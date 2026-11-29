@@ -302,6 +302,15 @@ t.test('flag off: the legacy single model and no disclosure, exactly as before',
         const msg = await request(off.base, 'POST', '/v1/messages', { tok: service, body: { model: pin, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] } });
         assert.strictEqual(msg.status, 400, 'and on Messages');
         assert.match(msg.body.error.message, /ai\.model_unavailable/);
+        // 11-29: openvibe/private promises OpenVibe-run capacity only; with the catalog off the default upstream would
+        // answer it (production: the shared gpt-5-nano), so it is refused like a pin, on both protocols.
+        const priv = await request(off.base, 'POST', '/v1/chat/completions', { tok: service, body: { model: 'openvibe/private', messages: [{ role: 'user', content: 'hi' }] } });
+        assert.strictEqual(priv.status, 400, `private with the catalog off is refused: ${JSON.stringify(priv.body).slice(0, 200)}`);
+        assert.strictEqual(priv.body.error.code, 'ai.model_unavailable');
+        const privMsg = await request(off.base, 'POST', '/v1/messages', { tok: service, body: { model: 'OpenVibe/Private', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] } });
+        assert.strictEqual(privMsg.status, 400, 'and on Messages, whatever the case');
+        // The other aliases still run on the default, as before.
+        assert.strictEqual((await request(off.base, 'POST', '/v1/chat/completions', { tok: service, body: { model: 'openvibe/economy', messages: [{ role: 'user', content: 'hi' }] } })).status, 200);
     } finally { await off.stop(); }
 });
 

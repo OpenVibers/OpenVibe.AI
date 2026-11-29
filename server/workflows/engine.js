@@ -345,7 +345,12 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             if (!offers.length) throw new AiError(404, 'ai.model_not_found', 'No requested model is available');
             return { route: base, selection: { kind: 'compat', offers, policy } };
         }
-        if (!(config.modelCatalog && config.modelCatalog.enabled) || typeof input.model !== 'string' || !input.model.trim()) return { route: base, selection: null };
+        const catalogOn = Boolean(config.modelCatalog && config.modelCatalog.enabled);
+        // A run that asks for openvibe/private is refused with the catalog off, never run on the default upstream (11-29).
+        if (!catalogOn && typeof input.model === 'string' && input.model.trim().toLowerCase() === 'openvibe/private') {
+            throw new AiError(400, 'ai.model_unavailable', 'openvibe/private needs the model catalog, which is off: nothing here can promise OpenVibe-run capacity only');
+        }
+        if (!catalogOn || typeof input.model !== 'string' || !input.model.trim()) return { route: base, selection: null };
         const selection = await modelCatalog.select({ registry, model: input.model.trim(), route: base });
         return { route: selection.route, selection };
     }

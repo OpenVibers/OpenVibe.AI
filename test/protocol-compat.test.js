@@ -456,6 +456,26 @@ t.test('Anthropic aliases: every dynamic alias answers, and x_openvibe names its
     }
 });
 
+t.test('private never leaves: with OpenVibe\'s own capacity down, openvibe/private fails instead of going outside (11-29)', async () => {
+    scenario(alpha, 'text'); scenario(beta, 'text'); scenario(local, 'text');
+    const base = openaiFixture.scenarios.text.request;
+    const off = await request(h.base, 'PATCH', '/api/v1/providers/local', { tok: service, body: { status: 'disabled' } });
+    assert.strictEqual(off.status, 200, off.text);
+    try {
+        const before = callCounts();
+        const r = await post('/v1/chat/completions', { ...base, model: 'openvibe/private' });
+        assert.notStrictEqual(r.status, 200, `private answered from outside: ${r.text.slice(0, 300)}`);
+        assert.deepStrictEqual(callCounts(), before, 'no provider was called: not alpha (own-labelled), not beta (wholesale), not Anthropic');
+        // The same request on another alias still answers (only private is held to OpenVibe-run capacity).
+        const economy = await post('/v1/chat/completions', { ...base, model: 'openvibe/economy' });
+        assert.strictEqual(economy.status, 200, economy.text);
+        assert.notStrictEqual(economy.body.x_openvibe.deployment, 'local');
+    } finally {
+        const on = await request(h.base, 'PATCH', '/api/v1/providers/local', { tok: service, body: { status: 'active' } });
+        assert.strictEqual(on.status, 200, on.text);
+    }
+});
+
 t.test('stop', async () => {
     await h.stop();
     await Promise.all([alpha.close(), beta.close(), local.close(), delta.close(), deltaLocal.close()]);
