@@ -345,7 +345,14 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             if (!offers.length) throw new AiError(404, 'ai.model_not_found', 'No requested model is available');
             return { route: base, selection: { kind: 'compat', offers, policy } };
         }
-        if (!(config.modelCatalog && config.modelCatalog.enabled) || typeof input.model !== 'string' || !input.model.trim()) return { route: base, selection: null };
+        const catalogOn = Boolean(config.modelCatalog && config.modelCatalog.enabled);
+        // openvibe/private with the catalog off (11-29): the route keeps to OpenVibe's own providers (provider_scope
+        // local: the local models on its own hardware) under the private objective. It used to run on the default
+        // upstream; with no local provider up it now fails instead of leaving.
+        if (!catalogOn && modelCatalog.isPrivateAlias(input.model)) {
+            return { route: { ...base, constraints: { ...(base.constraints || {}), provider_scope: 'local', objective: 'private' } }, selection: null };
+        }
+        if (!catalogOn || typeof input.model !== 'string' || !input.model.trim()) return { route: base, selection: null };
         const selection = await modelCatalog.select({ registry, model: input.model.trim(), route: base });
         return { route: selection.route, selection };
     }

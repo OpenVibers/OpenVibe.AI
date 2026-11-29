@@ -289,7 +289,14 @@ async function disclosureOf({ registry, run }) {
     return base;
 }
 
+/**
+ * openvibe/private, named in any case (11-29). With the catalog off the router ran the default upstream whatever the
+ * name, so private ran on the shared gpt-5-nano while its description says "never an external provider" (Mail's inbox
+ * triage asks for it). It is held to OpenVibe's own providers instead (workflows/engine.js selectedRoute).
+ */
+const isPrivateAlias = (model) => typeof model === 'string' && model.trim().toLowerCase() === 'openvibe/private';
+
 module.exports = {
-    ACCESS, MANAGED_ACCESS, ALIASES, EXACT_ID, FEATURE_KEYS,
+    ACCESS, MANAGED_ACCESS, ALIASES, EXACT_ID, FEATURE_KEYS, isPrivateAlias,
     accessOf, managedAccessAllowed, artifactOf, entryOf, entries, exactOffers, select, facts, disclosureOf, retailRate, kindOf, featuresOf,
 };

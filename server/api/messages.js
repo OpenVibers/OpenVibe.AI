@@ -203,6 +203,8 @@ function messagesRouter({ runs, auth, config, registry, presets = null, receipts
         if (!catalogOn && typeof b.model === 'string' && EXACT_ID.test(b.model.trim())) {
             return anthropicError(res, 400, 'model: an exact model id needs the model catalog, which is off: name a dynamic model (openvibe) instead (ai.model_unavailable)');
         }
+        // Private keeps its promise with the catalog off too: the run is held to OpenVibe's own providers (11-29).
+        if (!catalogOn && modelCatalog.isPrivateAlias(b.model)) input.model = 'openvibe/private';
         if (catalogOn) {
             if (b.model !== undefined && b.model !== null && typeof b.model !== 'string') return anthropicError(res, 400, 'model: must be a string');
             const requested = (b.model == null || presetModel) ? 'openvibe/auto' : rawModel;

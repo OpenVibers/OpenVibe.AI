@@ -1061,10 +1061,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const addOffer = async (p, model, caps) => {
             const id = offerId(p.key, model);
             if (seen.has(id)) return;
-            // The private objective means first-party capacity only; operator-paid public APIs never receive it.
+            // The private objective means OpenVibe-run capacity only (openvibe/private: "never an external provider").
+            // 11-29: only Anthropic was kept out, so a private request was answered by the shared pool's gpt-5-nano
+            // (its own receipt said "anonymized"). Only a provider OpenVibe runs itself (metadata.local: the local
+            // models on its own hardware) receives one; with none up, the request fails rather than leaving.
             if ((ctx.aliasPolicy === 'private' || (route.constraints && route.constraints.objective === 'private'))
-                && p.kind === 'anthropic' && !(p.metadata && p.metadata.local === true && modelCatalog.accessOf(p) === 'OWN_DEPLOYMENT')) {
-                accessExcluded.push({ provider: p.key, model, eligible: false, excluded_reason: 'private requests exclude operator-paid Anthropic capacity', cost: null, latency: null });
+                && !(p.metadata && p.metadata.local === true)) {
+                accessExcluded.push({ provider: p.key, model, eligible: false, excluded_reason: 'private requests use only capacity OpenVibe runs itself', cost: null, latency: null });
                 return;
             }
             // The content policy narrows the pool before placement: an uncensored offer never answers a standard
