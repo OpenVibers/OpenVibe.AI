@@ -158,3 +158,30 @@ t.test('JSON goes to the machine with the schema in its instructions, and must p
     answer = '[1, 2]';
     assert.strictEqual((await a.chat({ messages: [{ role: 'user', content: 'x' }], json: { schema: { type: 'array' } } })).text, '[1, 2]');
 });
+
+t.test('the OpenAI pass-through (complete) goes to the machine too; tools stay on the host (11-29: private via Exchange)', async () => {
+    const asked = [];
+    const host = [];
+    let answer = 'Paris.';
+    const machines = { chat: async (a) => { asked.push(a); return { text: answer, model: a.model, machine: a.machine, usage: { input: 7, output: 2, cached: 0 } }; } };
+    const adapter = { key: 'local', kind: 'openai', supports: () => true, chat: async () => ({ text: 'host', json: null }),
+        complete: async (req) => { host.push(req); return { completion: { choices: [{ index: 0, message: { role: 'assistant', content: 'from the host' }, finish_reason: 'stop' }] }, text: 'from the host', model: 'h', usage: { input: 1, output: 1, cached: 0 } }; } };
+    const a = machineBacked(adapter, { machines, machine: MACHINE, subject: OWNER, model: 'qwen2.5:1.5b', log: { warn() {} } });
+    const out = await a.complete({ openai: { messages: [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: [{ type: 'text', text: 'Capital of France?' }] }] }, maxTokens: 30 });
+    assert.deepStrictEqual(out.completion.choices, [{ index: 0, message: { role: 'assistant', content: 'Paris.' }, finish_reason: 'stop' }]);
+    assert.deepStrictEqual([out.text, out.machine, host.length], ['Paris.', MACHINE, 0]);
+    assert.deepStrictEqual(asked[0].messages, [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'Capital of France?' }]);
+    // Streamed: the whole answer as one delta, then the stop.
+    const deltas = [];
+    await a.complete({ openai: { messages: [{ role: 'user', content: 'x' }] }, onDelta: (d) => deltas.push(d) });
+    assert.deepStrictEqual(deltas.map((d) => [d.delta.content || null, d.finish_reason]), [['Paris.', null], [null, 'stop']]);
+    // json_object: the instruction travels and the answer must parse.
+    answer = '```json\n{"ok": true}\n```';
+    const j = await a.complete({ openai: { messages: [{ role: 'user', content: 'x' }], response_format: { type: 'json_object' } } });
+    assert.strictEqual(j.text, '{"ok": true}');
+    assert.match(asked[asked.length - 1].messages[0].content, /JSON/);
+    // Tools: the host, untouched.
+    const before = asked.length;
+    assert.strictEqual((await a.complete({ openai: { messages: [{ role: 'user', content: 'x' }], tools: [{ type: 'function', function: { name: 'f' } }] } })).text, 'from the host');
+    assert.deepStrictEqual([asked.length, host.length], [before, 1]);
+});
