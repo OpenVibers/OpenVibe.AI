@@ -181,11 +181,11 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         const rawModel = b.model == null ? '' : String(b.model).trim();
         // A preset named as the model is the router's own choice with the preset's rules: the model is the alias.
         const presetModel = rawModel.toLowerCase().startsWith('@preset/');
-        if (!catalogOn && modelCatalog.needsCatalog(b.model)) {
-            return openaiError(res, 400, EXACT_ID.test(String(b.model).trim())
-                ? 'an exact model id needs the model catalog, which is off: name a dynamic model (openvibe) instead'
-                : 'openvibe/private needs the model catalog, which is off: nothing here can promise OpenVibe-run capacity only', 'ai.model_unavailable');
+        if (!catalogOn && typeof b.model === 'string' && EXACT_ID.test(b.model.trim())) {
+            return openaiError(res, 400, 'an exact model id needs the model catalog, which is off: name a dynamic model (openvibe) instead', 'ai.model_unavailable');
         }
+        // Private keeps its promise with the catalog off too: the run is held to OpenVibe's own providers (11-29).
+        if (!catalogOn && modelCatalog.isPrivateAlias(b.model)) input.model = 'openvibe/private';
         if (catalogOn) {
             if (b.model !== undefined && b.model !== null && typeof b.model !== 'string') return openaiError(res, 400, 'model must be a string', 'input.invalid');
             const requested = (b.model == null || presetModel) ? 'openvibe/auto' : rawModel;

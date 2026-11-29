@@ -302,15 +302,32 @@ t.test('flag off: the legacy single model and no disclosure, exactly as before',
         const msg = await request(off.base, 'POST', '/v1/messages', { tok: service, body: { model: pin, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] } });
         assert.strictEqual(msg.status, 400, 'and on Messages');
         assert.match(msg.body.error.message, /ai\.model_unavailable/);
-        // 11-29: openvibe/private promises OpenVibe-run capacity only; with the catalog off the default upstream would
-        // answer it (production: the shared gpt-5-nano), so it is refused like a pin, on both protocols.
+        // 11-29: openvibe/private promises OpenVibe-run capacity only; with the catalog off the default upstream
+        // answered it (production: the shared gpt-5-nano). This server has no local provider, so private finds no
+        // provider and fails, on both protocols, while the other aliases still run on the default.
         const priv = await request(off.base, 'POST', '/v1/chat/completions', { tok: service, body: { model: 'openvibe/private', messages: [{ role: 'user', content: 'hi' }] } });
-        assert.strictEqual(priv.status, 400, `private with the catalog off is refused: ${JSON.stringify(priv.body).slice(0, 200)}`);
-        assert.strictEqual(priv.body.error.code, 'ai.model_unavailable');
+        assert.notStrictEqual(priv.status, 200, `private with no own provider must not answer: ${JSON.stringify(priv.body).slice(0, 200)}`);
         const privMsg = await request(off.base, 'POST', '/v1/messages', { tok: service, body: { model: 'OpenVibe/Private', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] } });
-        assert.strictEqual(privMsg.status, 400, 'and on Messages, whatever the case');
-        // The other aliases still run on the default, as before.
+        assert.notStrictEqual(privMsg.status, 200, 'and on Messages, whatever the case');
         assert.strictEqual((await request(off.base, 'POST', '/v1/chat/completions', { tok: service, body: { model: 'openvibe/economy', messages: [{ role: 'user', content: 'hi' }] } })).status, 200);
+        // With OpenVibe's own model up (metadata.local) beside an outside one, private is answered by its own, and the
+        // outside provider is never called.
+        const outside = openAiUpstream();
+        const own = openAiUpstream();
+        await Promise.all([outside.ready, own.ready]);
+        try {
+            const mk = (body) => request(off.base, 'POST', '/api/v1/providers', { tok: service, body });
+            assert.strictEqual((await mk({ key: 'outside', kind: 'openai', base_url: outside.url, auth_mode: 'none', capabilities: ['chat', 'complete'], default_model: 'out-1', provider_access: 'OWN_DEPLOYMENT' })).status, 201);
+            assert.strictEqual((await mk({ key: 'local', kind: 'openai', base_url: own.url, auth_mode: 'none', capabilities: ['chat', 'complete'], default_model: 'own-1', provider_access: 'OWN_DEPLOYMENT', metadata: { local: true } })).status, 201);
+            const mine = await request(off.base, 'POST', '/v1/chat/completions', { tok: service, body: { model: 'openvibe/private', messages: [{ role: 'user', content: 'hi' }] } });
+            assert.strictEqual(mine.status, 200, JSON.stringify(mine.body).slice(0, 300));
+            assert.deepStrictEqual([own.calls.length, outside.calls.length], [1, 0], 'private ran on OpenVibe\'s own model only');
+            // Messages needs a provider that speaks it; with none of OpenVibe's own, it fails, and still never goes outside.
+            await request(off.base, 'POST', '/v1/messages', { tok: service, body: { model: 'openvibe/private', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] } });
+            assert.strictEqual(outside.calls.length, 0, 'Messages never reaches the outside provider either');
+        } finally {
+            await Promise.all([outside.close(), own.close()]);
+        }
     } finally { await off.stop(); }
 });
 

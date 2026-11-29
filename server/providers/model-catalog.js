@@ -290,13 +290,13 @@ async function disclosureOf({ registry, run }) {
 }
 
 /**
- * A model name that only the catalog can honour (11-29): an exact id (a pin) or openvibe/private (OpenVibe-run capacity
- * only). With the catalog off the router runs the default upstream whatever the name, so these are refused instead:
- * openvibe/private ran on the shared gpt-5-nano while its description says "never an external provider".
+ * openvibe/private, named in any case (11-29). With the catalog off the router ran the default upstream whatever the
+ * name, so private ran on the shared gpt-5-nano while its description says "never an external provider" (Mail's inbox
+ * triage asks for it). It is held to OpenVibe's own providers instead (workflows/engine.js selectedRoute).
  */
-const needsCatalog = (model) => typeof model === 'string' && (EXACT_ID.test(model.trim()) || model.trim().toLowerCase() === 'openvibe/private');
+const isPrivateAlias = (model) => typeof model === 'string' && model.trim().toLowerCase() === 'openvibe/private';
 
 module.exports = {
-    ACCESS, MANAGED_ACCESS, ALIASES, EXACT_ID, FEATURE_KEYS, needsCatalog,
+    ACCESS, MANAGED_ACCESS, ALIASES, EXACT_ID, FEATURE_KEYS, isPrivateAlias,
     accessOf, managedAccessAllowed, artifactOf, entryOf, entries, exactOffers, select, facts, disclosureOf, retailRate, kindOf, featuresOf,
 };
