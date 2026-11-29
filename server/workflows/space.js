@@ -34,6 +34,7 @@ const SDK_REFERENCE = [
     '- OV.kv.get(key), OV.kv.set(key, value), OV.kv.remove(key): the signed-in visitor\'s private storage in this space (values up to 16 KB).',
     '- OV.ai.ask(text or { messages: [{ role: "user" | "assistant", content }] }): an answer from OpenVibe AI that follows the space\'s instructions (signed in; it counts against the visitor\'s daily AI allowance).',
     '- OV.fn(name, body): runs the space\'s server function functions/<name>.js (a POST with body as JSON; OV.fn(name) alone is a GET) and returns what it answered.',
+    '- OV.channel(username?): a streamer\'s public face on OpenVibe.Live (the space\'s maker when no username): { username, name, title, about, avatar, category, followers, color, url, live: { title, viewers, started_at, thumbnail } | null, last_stream, recent_starts (ISO times), videos and clips: [{ title, url, thumbnail, duration_seconds, created_at, views }], links: [{ name, url, handle }] }, or null when there is no such channel. No sign-in and no capability; use it for channel sites, live banners and "latest streams" lists, and put its text in with textContent.',
     'Every call returns a Promise. Failures are Errors with a .code: "auth.required" (call OV.signIn()), "quota" (try later) or another code: show a short friendly message.',
     'Collection names and keys: 1-64 characters of letters, digits, "-", "_" and ".".',
 ].join('\n');
