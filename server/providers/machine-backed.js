@@ -12,8 +12,13 @@
  * of EMBED_BATCH, asked twice before the host's own embedding server; the vectors keep the model name asked for (the
  * node runs the host's own file, so a stored vector and a new one compare as before).
  *
+ * JSON (11-29) goes to the machine too: the host's own servers are off since the move, so every summary and every
+ * structured answer asked of `local` failed ("connection failed") and went to a paid provider. The schema travels in the
+ * instructions (as for a gateway with no json_schema) and the answer must parse as JSON, or the host is asked.
+ *
  *   machineBacked(adapter, { machines, machine, subject, model, embedModel, log }) → the adapter, through the machine
  */
+const { schemaInstruction } = require('./common');
 const MACHINE_RE = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const RETRY_MS = Number(process.env.AI_LOCAL_LLM_MACHINE_RETRY_MS) >= 0 ? Number(process.env.AI_LOCAL_LLM_MACHINE_RETRY_MS) : 2500;
@@ -22,21 +27,42 @@ const EMBED_BATCH = 32;   // Link takes 64 texts an answer, and 450 KB: 32 vecto
 
 const textOf = (content) => (Array.isArray(content) ? content.filter((p) => p && p.type === 'text').map((p) => p.text).join('\n') : String(content == null ? '' : content));
 
+/** The JSON a small model wrote: inside a ``` fence or around words, the outermost object or array; null when none parses. */
+function jsonOf(text) {
+    const s = String(text || '').replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
+    const starts = [s.indexOf('{'), s.indexOf('[')].filter((i) => i >= 0);
+    if (!starts.length) return null;
+    const from = Math.min(...starts);
+    const to = s.lastIndexOf(s[from] === '{' ? '}' : ']');
+    if (to <= from) return null;
+    const body = s.slice(from, to + 1);
+    try { JSON.parse(body); return body; } catch { return null; }
+}
+
 function machineBacked(adapter, { machines, machine, subject, model, embedModel = '', log = console } = {}) {
     if (!adapter || !machines || !MACHINE_RE.test(String(machine || '')) || !SUBJECT_RE.test(String(subject || ''))) return adapter;
     const embedHere = !!embedModel && typeof adapter.embed === 'function' && typeof machines.embed === 'function';
     if (!model && !embedHere) return adapter;
     const lastWarn = new Map();   // per message, at most once a minute
     async function chat(req = {}) {
-        // A picture, a tool call or JSON goes to the host's own server as before: the machine answers plain text.
-        if (req.image || req.json || (req.openai && req.openai.tools)) return adapter.chat(req);
-        const sys = (req.system || []).map((x) => x && x.text).filter(Boolean).join('\n\n');
+        // A picture or a tool call goes to the host's own server as before: the machine answers text (JSON included).
+        if (req.image || (req.openai && req.openai.tools)) return adapter.chat(req);
+        const hint = req.json ? (schemaInstruction(req.json) || 'Answer with one JSON object and nothing else.') : '';
+        const sys = [...(req.system || []).map((x) => x && x.text), hint].filter(Boolean).join('\n\n');
         const messages = [
             ...(sys ? [{ role: 'system', content: sys }] : []),
             ...(req.messages || []).map((m) => ({ role: m.role === 'assistant' ? 'assistant' : m.role === 'system' ? 'system' : 'user', content: textOf(m.content) })),
         ];
         const ask = () => machines.chat({ machine, subject, model, messages, maxTokens: req.maxTokens, temperature: req.temperature, signal: req.signal, timeoutMs: req.timeoutMs });
-        const out = (r) => ({ text: r.text || '', json: null, model: r.model || model, usage: r.usage || { input: 0, output: 0, cached: 0 }, machine: r.machine || machine });
+        const out = (r) => {
+            let text = r.text || '';
+            if (req.json) {
+                const body = jsonOf(text);
+                if (body == null) throw Object.assign(new Error('the machine\'s model did not answer with JSON'), { code: 'machine.not_json' });
+                text = body;
+            }
+            return { text, json: null, model: r.model || model, usage: r.usage || { input: 0, output: 0, cached: 0 }, machine: r.machine || machine };
+        };
         try {
             return out(await ask());
         } catch (first) {
@@ -50,7 +76,7 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
         }
     }
     async function chatOrHost(req = {}) {
-        if (req.image || req.json || (req.openai && req.openai.tools)) return adapter.chat(req);
+        if (req.image || (req.openai && req.openai.tools)) return adapter.chat(req);
         try {
             return await chat(req);
         } catch (err) {
