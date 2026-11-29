@@ -2,7 +2,7 @@
 /**
  * The host's local models answered by a Link machine (plan §AD.23 step 2, server/providers/machine-backed.js): with
  * AI_LOCAL_LLM_MACHINE the `local` provider's chat goes to that machine through Bot as its owner; the host's own server
- * answers when the machine cannot; pictures, JSON and tools stay on the host.
+ * answers when the machine cannot; pictures and tools stay on the host; JSON goes to the machine (11-29).
  */
 const assert = require('assert');
 const t = require('node:test');
@@ -33,7 +33,7 @@ t.test('chat goes to the machine as its owner, with the system and the messages 
     assert.strictEqual(typeof a.embed, 'function', 'the rest of the adapter is the host\'s');
 });
 
-t.test('the host answers when the machine cannot, and for pictures, JSON and tools', async () => {
+t.test('the host answers when the machine cannot, and for pictures and tools', async () => {
     const f = fakes({ fail: true });
     const warned = [];
     const a = machineBacked(f.adapter, { machines: f.machines, machine: MACHINE, subject: OWNER, model: 'qwen2.5:1.5b', log: { warn: (m) => warned.push(m) } });
@@ -42,8 +42,8 @@ t.test('the host answers when the machine cannot, and for pictures, JSON and too
     assert.strictEqual(f.asked.length, 2, 'the machine is asked twice before the host');
     const g = fakes();
     const b = machineBacked(g.adapter, { machines: g.machines, machine: MACHINE, subject: OWNER, model: 'qwen2.5:1.5b' });
-    for (const req of [{ image: { base64: 'x' } }, { json: { schema: {} } }, { openai: { tools: [{}] } }]) await b.chat({ messages: [{ role: 'user', content: 'x' }], ...req });
-    assert.deepStrictEqual([g.asked.length, g.host.length], [0, 3]);
+    for (const req of [{ image: { base64: 'x' } }, { openai: { tools: [{}] } }]) await b.chat({ messages: [{ role: 'user', content: 'x' }], ...req });
+    assert.deepStrictEqual([g.asked.length, g.host.length], [0, 2]);
     // Nothing named, or a malformed id: the host's adapter as it was.
     assert.strictEqual(machineBacked(g.adapter, { machines: g.machines, machine: 'nope', subject: OWNER, model: 'm' }), g.adapter);
     assert.strictEqual(machineBacked(g.adapter, { machines: g.machines, machine: MACHINE, subject: '', model: 'm' }), g.adapter);
@@ -131,4 +131,30 @@ t.test('in AI: the local provider is machine-backed when AI_LOCAL_LLM_MACHINE is
         assert.strictEqual((await a.chat({ messages: [{ role: 'user', content: 'Capital of France?' }], maxTokens: 20 })).text, 'Paris.');
         assert.strictEqual(f.asked[0].subject, OWNER);
     } finally { await h.stop(); }
+});
+
+t.test('JSON goes to the machine with the schema in its instructions, and must parse (11-29: the host\'s servers are off)', async () => {
+    const schema = { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] };
+    let answer = 'Sure! ```json\n{"title": "Paris"}\n```';
+    const asked = [];
+    const host = [];
+    const machines = { chat: async (a) => { asked.push(a); return { text: answer, model: a.model, machine: a.machine, usage: { input: 9, output: 4, cached: 0 } }; } };
+    const adapter = { key: 'local', kind: 'openai', supports: () => true, chat: async (req) => { host.push(req); return { text: '{"title":"host"}', json: null, model: 'h', usage: { input: 1, output: 1, cached: 0 } }; } };
+    const a = machineBacked(adapter, { machines, machine: MACHINE, subject: OWNER, model: 'qwen2.5:1.5b', log: { warn() {} } });
+    const out = await a.chat({ system: [{ text: 'Name the city.' }], messages: [{ role: 'user', content: 'Capital of France?' }], json: { name: 'r', schema } });
+    assert.strictEqual(out.text, '{"title": "Paris"}', 'the JSON alone, out of its fence and words');
+    assert.strictEqual(out.machine, MACHINE);
+    assert.strictEqual(host.length, 0);
+    const sys = asked[0].messages[0];
+    assert.strictEqual(sys.role, 'system');
+    assert.match(sys.content, /^Name the city\.\n\nAnswer with one JSON object that matches this JSON Schema/);
+    assert.ok(sys.content.includes('"required":["title"]'), 'the schema travels in the instructions');
+    // Words with no JSON: asked again, then the host.
+    answer = 'Paris is the capital.';
+    const again = await a.chat({ messages: [{ role: 'user', content: 'Capital of France?' }], json: { schema } });
+    assert.strictEqual(again.text, '{"title":"host"}');
+    assert.deepStrictEqual([asked.length, host.length], [3, 1]);
+    // An array answer parses too.
+    answer = '[1, 2]';
+    assert.strictEqual((await a.chat({ messages: [{ role: 'user', content: 'x' }], json: { schema: { type: 'array' } } })).text, '[1, 2]');
 });
