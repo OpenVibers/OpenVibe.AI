@@ -21,6 +21,7 @@ t.test('the builder\'s prompt: the SDK reference, and the current files when cha
     assert.match(sys, /Phones first: at 360 px wide nothing is squeezed/);
     assert.match(sys, /functions\/<name>\.js \(name: a-z, 0-9 and "-"\) is a plain script that defines async function handle\(request, ov\) \{ … \} \(no export, import, require or module\.exports\)/, 'server functions');
     assert.match(sys, /OV\.fn\(name, body\)/);
+    assert.match(sys, /OV\.channel\(username\?\): a streamer's public face on OpenVibe\.Live/, 'a channel site can be asked for (11-29)');
     assert.match(sys, /never request\.user or request\.ov/, 'the visitor is on ov, not on the request');
     assert.ok(!/There is no server code/.test(sys));
     assert.match(sys, /design\.component@1/, 'the registry is named as the interface vocabulary');
