@@ -75,6 +75,41 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
             return out(await ask());
         }
     }
+    /**
+     * The OpenAI pass-through (`complete`: /v1/chat/completions and Exchange, 11-29). It went to the host's own server
+     * even with a machine named, so openvibe/private (held to local/local2 since #715) failed "connection failed". Text
+     * and JSON go to the machine through chat() above; tool calls stay on the host. The answer is one OpenAI choice; a
+     * streamed call gets it as one delta (the machine answers whole).
+     */
+    async function completeOn(req = {}) {
+        const o = req.openai || {};
+        const rf = o.response_format && typeof o.response_format === 'object' ? o.response_format : null;
+        const json = rf && rf.type === 'json_schema' && rf.json_schema ? { name: rf.json_schema.name, schema: rf.json_schema.schema }
+            : rf && rf.type === 'json_object' ? { name: 'result' } : null;
+        const r = await chat({
+            messages: (Array.isArray(o.messages) ? o.messages : []).map((m) => ({ role: m && m.role, content: m && m.content })),
+            json, maxTokens: req.maxTokens || o.max_tokens || o.max_completion_tokens || null,
+            temperature: req.temperature != null ? req.temperature : (o.temperature != null ? o.temperature : null),
+            signal: req.signal, timeoutMs: req.timeoutMs,
+        });
+        const message = { role: 'assistant', content: r.text };
+        if (typeof req.onDelta === 'function') {
+            req.onDelta({ index: 0, delta: { role: 'assistant', content: r.text }, finish_reason: null, model: r.model });
+            req.onDelta({ index: 0, delta: {}, finish_reason: 'stop', model: r.model });
+        }
+        return { completion: { choices: [{ index: 0, message, finish_reason: 'stop' }], system_fingerprint: null }, text: r.text, model: r.model, serviceTier: null, usage: r.usage, machine: r.machine };
+    }
+    async function completeOrHost(req = {}) {
+        const o = req.openai || {};
+        if (req.image || (Array.isArray(o.tools) && o.tools.length) || typeof adapter.complete !== 'function') return adapter.complete(req);
+        try {
+            return await completeOn(req);
+        } catch (err) {
+            if (req.signal && req.signal.aborted) throw err;
+            warn(err, 'the host\'s own server answers');
+            return adapter.complete(req);
+        }
+    }
     async function chatOrHost(req = {}) {
         if (req.image || (req.openai && req.openai.tools)) return adapter.chat(req);
         try {
@@ -121,7 +156,7 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
         const say = `[ai] ${adapter.key} on ${machine}: ${String((err && (err.detail || err.message)) || err).slice(0, 200)}; ${then}`;
         if (log && typeof log.warn === 'function') log.warn(say); else console.warn(say);   // eslint-disable-line no-console
     }
-    return { ...adapter, ...(model ? { chat: chatOrHost } : {}), ...(embedHere ? { embed: embedOrHost } : {}), machine };
+    return { ...adapter, ...(model ? { chat: chatOrHost, ...(typeof adapter.complete === 'function' ? { complete: completeOrHost } : {}) } : {}), ...(embedHere ? { embed: embedOrHost } : {}), machine };
 }
 
 module.exports = { machineBacked };
