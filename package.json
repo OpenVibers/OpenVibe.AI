@@ -38,7 +38,7 @@
     "playwright-core": "^1.55.0"
   },
   "optionalDependencies": {
-    "sharp": "^0.33.5"
+    "sharp": "^0.35.6"
   },
   "engines": {
     "node": ">=20.0.0"
