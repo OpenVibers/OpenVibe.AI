@@ -238,6 +238,13 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         searchLimit,
         wrap((req) => search.read(req.body || {}, searchContext(req))),
     );
+    // Many pages read at once (12-04, Exa's Contents API; server/search/contents.js).
+    r.post(
+        '/v1/contents',
+        allow,
+        searchLimit,
+        wrap((req) => search.contents(req.body || {}, searchContext(req))),
+    );
     // Exchange keys only enter inference and the search surface. They never authorize management routes.
     async function keyMiddleware(req, res, next) {
         const token = String(req.headers.authorization || '').replace(
@@ -257,6 +264,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                     '/v1/search/images/unsplash/download',
                     '/v1/search/stop',
                     '/v1/fetch',
+                    '/v1/contents',
                 ].includes(req.path);
             const inference =
                 req.method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/completions', '/v1/embeddings', '/v1/images/generations'].includes(req.path);
@@ -285,6 +293,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             const planned = isSearch && req.path !== '/v1/search/images/unsplash/download' && req.path !== '/v1/search/stop';
             if (planned) {
                 const kind = req.path === '/v1/fetch' ? 'fetch'
+                    : req.path === '/v1/contents' ? 'contents'
                     : req.path === '/v1/search/reverse-image' ? 'reverse_image'
                     : req.path.split('/')[3] || 'web';
                 req.searchPlan = await search.prepare(kind, req.body || {}, { subject: key.owner });

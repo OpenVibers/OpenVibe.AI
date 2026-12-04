@@ -109,6 +109,33 @@ paths['/v1/search/images/unsplash/download'] = { post: {
         tracked: { type: 'boolean' }, already: { type: 'boolean' },
     } }) }, ...errors },
 } };
+paths['/v1/contents'] = { post: {
+    operationId: 'readContents', tags: ['exchange'], summary: 'Read many pages at once: text, key passages, summaries, links, pictures, an archived version', security: [{ bearer: [] }],
+    description: 'Each page through the same page readers as /v1/fetch (free first), held at every read\'s ceiling and charged what ran. A read kept here within max_age_hours costs nothing. as_of reads the Internet Archive\'s newest snapshot at or before the moment. statuses says for each address whether it was read (not_kept, no_snapshot, archive_unavailable, budget, timeout, page_refused).',
+    requestBody: { required: true, ...json({ type: 'object', required: ['urls'], properties: {
+        urls: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', format: 'uri', maxLength: 2000 }, description: 'https addresses (http is read as https)' },
+        text: { oneOf: [{ type: 'boolean' }, { type: 'object', properties: { max_characters: { type: 'integer', minimum: 200, maximum: 50000 } } }], description: 'The page text (answered when nothing else is asked; 10000 characters by default)' },
+        highlights: { oneOf: [{ type: 'boolean' }, { type: 'object', properties: { max_characters: { type: 'integer', minimum: 100, maximum: 8000 }, query: { type: 'string', maxLength: 500 } } }], description: 'The passages that answer query (or highlights.query), in page order' },
+        summary: { oneOf: [{ type: 'boolean' }, { type: 'object', properties: { query: { type: 'string', maxLength: 500 }, schema: { type: 'object' } } }], description: 'A short summary of each page, or an object shaped by summary.schema (one model step)' },
+        query: { type: 'string', maxLength: 500, description: 'What highlights and summaries are about' },
+        max_age_hours: { type: 'integer', minimum: -1, maximum: 8760, description: '-1: only a read kept here; 0: read now; else a kept read younger than this (default 24)' },
+        links: { type: 'integer', minimum: 0, maximum: 100, description: "How many of each page's links ({ url, text })" },
+        images: { type: 'integer', minimum: 0, maximum: 50, description: "How many of each page's pictures" },
+        subpages: { type: 'integer', minimum: 0, maximum: 10, description: 'More pages of the same site, followed from each page\'s links' },
+        subpage_target: { type: 'array', maxItems: 5, items: { type: 'string', maxLength: 60 }, description: 'Words the followed links should have (their address or words), closest first' },
+        as_of: { type: 'string', description: 'A date (YYYY-MM-DD) or date-time: the page as the Internet Archive kept it then' },
+        model: { type: 'string', description: 'For summary: the model to prefer (default deepseek/deepseek-flash)' }, max_cost_usd: properties.max_cost_usd, purpose: properties.purpose, private: properties.private,
+    } }) },
+    responses: { 200: { description: 'The pages read, a status for each address, and the receipt', ...json({ type: 'object', required: ['results', 'statuses', 'receipt'], properties: {
+        results: { type: 'array', items: { type: 'object', required: ['url'], properties: {
+            url: { type: 'string' }, final_url: { type: 'string' }, title: { type: ['string', 'null'] }, published: { type: ['string', 'null'] }, text: { type: 'string' },
+            highlights: { type: 'array', items: { type: 'string' } }, summary: {}, links: { type: 'array', items: { type: 'object' } }, images: { type: 'array', items: { type: 'string' } },
+            subpages: { type: 'array', items: { type: 'object' } }, snapshot: { type: 'object', properties: { url: { type: 'string' }, at: { type: 'string' } } }, read_at: { type: 'string' },
+        } } },
+        statuses: { type: 'array', items: { type: 'object', required: ['url', 'status'], properties: { url: { type: 'string' }, status: { type: 'string', enum: ['ok', 'error'] }, reason: { type: 'string' } } } },
+        receipt: { type: 'object' },
+    } }) }, ...errors },
+} };
 paths['/v1/fetch'] = { post: {
     operationId: 'fetchSearchPage', tags: ['exchange'], summary: 'Read a public HTTPS page as text or Markdown', security: [{ bearer: [] }],
     description: 'engine: auto, openvibe-egress, deepseek or jina. Auto prefers an eligible personal reader key, otherwise free local egress. Remote reader targets pass the existing public DNS/address guard before submission. Direct reads recheck DNS at connect time. Remote reader redirects are subject to the provider security policy. Receipt and cap semantics match search.',
