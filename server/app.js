@@ -155,6 +155,7 @@ function createApp({ choices = null, searchFetch = null, config, db, registry, p
     // Search monitors run on a timer the server starts (server/index.js), never in a test.
     app.locals.searchMonitors = exchangePlatform.monitors;
     app.locals.searchBatches = exchangePlatform.batches;
+    app.locals.searchLists = exchangePlatform.lists;
     app.use(exchangePlatform.keyMiddleware);
     app.use(exchangePlatform.router);
     // OpenVibe.Exchange's read API (server/api/exchange.js): the public catalog and aggregate usage. Public on

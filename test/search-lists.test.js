@@ -1,0 +1,99 @@
+'use strict';
+// Search lists (12-04, Exa's Websets): "find me a list of …", each candidate checked against criteria with its sources,
+// columns filled in, built in the background a step at a time. Over a migrated test database, a fake search and a fake
+// model: what is asked, what is kept (match, partial, rejected and why), what the key pays, the CSV.
+const assert = require('node:assert/strict');
+const { testDb } = require('./db');
+const { createKeys } = require('../server/platform/keys');
+const { CHARGE } = require('../server/search');
+const { createLists, specOf } = require('../server/search/lists');
+
+const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+const MAKERS = [
+    { name: 'Alfama Lanterns', url: 'https://alfama-lanterns.example/', city: 'Lisbon', founded: 2021, staff: 4 },
+    { name: 'Tejo Light Works', url: 'https://tejo.example/', city: 'Lisbon', founded: 2015, staff: 9 },
+    { name: 'Porto Lamps', url: 'https://portolamps.example/', city: 'Porto', founded: 2022, staff: 3 },
+    { name: 'Mouraria Glass', url: null, city: 'Lisbon', founded: null, staff: null },
+];
+
+(async () => {
+    let pass = 0;
+    const ok = (m) => { pass++; console.log(`  ✓ ${m}`); };
+    assert.throws(() => specOf({ query: '' }), /query must say what the list is of/);
+    assert.throws(() => specOf({ query: 'x', criteria: ['a', 'b', 'c', 'd', 'e', 'f'] }), /up to 5 conditions/);
+    assert.throws(() => specOf({ query: 'x', enrichments: [{ name: 'a b', instructions: 'x' }] }), /letters, digits and _/);
+    assert.throws(() => specOf({ query: 'x', enrichments: [{ name: 'kind', type: 'choice', instructions: 'x', options: ['one'] }] }), /2–10 choices/);
+    assert.throws(() => specOf({ query: 'x', count: 50 }, { person: true }), /count must be 5–25/);
+    assert.equal(specOf({ query: 'x' }).count, 25);
+    ok('a list\'s ask is checked: what it is of, up to 5 criteria, up to 10 columns, how many');
+
+    const dbh = await testDb();
+    const asked = [];
+    const search = { search: async (kind, body) => {
+        asked.push(body);
+        const hit = MAKERS.find((m) => body.q.startsWith(m.name));
+        const results = hit
+            ? [{ title: `${hit.name}, lantern makers`, url: hit.url || 'https://directory.example/mouraria', excerpt: `${hit.name} is a lantern workshop in ${hit.city}${hit.founded ? `, founded in ${hit.founded}` : ''}.` }]
+            : [{ title: 'Lantern makers of Portugal: a directory', url: 'https://directory.example/portugal', snippet: MAKERS.map((m) => m.name).join(', ') }];
+        return Object.defineProperty({ results }, CHARGE, { value: body.free_only ? 0 : 0.002 });
+    } };
+    const llm = { call: async (req) => {
+        if (req.schemaName === 'list_queries') return { json: { queries: ['lantern workshop Lisbon', 'Lisbon lantern makers directory'] }, cost_usd: 0.0005 };
+        if (req.schemaName === 'list_candidates') return { json: { candidates: [...MAKERS.map((m) => ({ name: m.name, url: m.url, source: 1 })), { name: 'alfama  lanterns', source: 1 }] }, cost_usd: 0.001 };
+        if (req.schemaName === 'list_item') {
+            const m = MAKERS.find((x) => req.user.includes(`Candidate: ${x.name}`));
+            assert.ok(req.schema.properties.enrichments.properties.staff, 'the columns are in the answer\'s shape');
+            const yes = (b) => (b === null ? 'unknown' : b ? 'yes' : 'no');
+            return { json: {
+                criteria: { c1: { value: yes(m.city === 'Lisbon'), reason: `In ${m.city}.`, cited: [1] }, c2: { value: yes(m.founded == null ? null : m.founded >= 2020), reason: m.founded ? `Founded ${m.founded}.` : 'The sources do not say.', cited: [1, 9] } },
+                enrichments: { staff: m.staff, kind: m.staff > 5 ? 'workshop' : 'studio' },
+            }, cost_usd: 0.001 };
+        }
+        throw new Error('unexpected ' + req.schemaName);
+    } };
+    const keys = createKeys({ db: dbh.db });
+    const made = await keys.create(OWNER, { name: 'Lists', monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 600000).toISOString() });
+    const lists = createLists({ db: dbh.db, search, llm, keys, log: { warn() {}, log() {}, error() {} }, CHARGE });
+    try {
+        const spec = { query: 'lantern makers in Lisbon', entity: 'company', criteria: ['Based in Lisbon', 'Founded in 2020 or later'],
+            enrichments: [{ name: 'staff', type: 'number', instructions: 'How many people work there' }, { name: 'kind', type: 'choice', instructions: 'A workshop or a studio', options: ['workshop', 'studio'] }], count: 10, max_cost_usd: 0.5 };
+        const made1 = await lists.create(OWNER, spec, { keyId: made.key.id });
+        assert.deepEqual([made1.status, made1.billing, made1.count], ['queued', 'key', 10]);
+        await lists.drain();
+        const done = await lists.get(OWNER, made1.id);
+        assert.equal(done.status, 'done', JSON.stringify(done));
+        assert.equal(done.candidates, 4, 'the same name twice is one candidate');
+        assert.deepEqual(done.items.map((i) => [i.name, i.status]), [['Alfama Lanterns', 'match'], ['Mouraria Glass', 'partial']], 'matches first, then partials; rejected left out');
+        const alfama = done.items[0];
+        assert.deepEqual([alfama.criteria['Based in Lisbon'].value, alfama.criteria['Founded in 2020 or later'].citations.map((c) => c.n), alfama.enrichments], ['yes', [1], { staff: 4, kind: 'studio' }], 'a source that does not exist is dropped');
+        assert.equal(alfama.url, 'https://alfama-lanterns.example/');
+        const all = await lists.get(OWNER, made1.id, { rejected: true });
+        assert.deepEqual(all.items.filter((i) => i.status === 'rejected').map((i) => [i.name, i.criteria[i.name === 'Porto Lamps' ? 'Based in Lisbon' : 'Founded in 2020 or later'].reason]), [['Tejo Light Works', 'Founded 2015.'], ['Porto Lamps', 'In Porto.']], 'what was thrown away, and why');
+        assert.ok(asked.some((b) => b.category === 'company'), 'a company list searches as a company search');
+        ok('discover, then verify each candidate: matches, partials, and the rejected with their reasons');
+
+        const m = await dbh.db.prepare('SELECT spent,reserved FROM exchange_key_months WHERE key_id = ?').get(made.key.id);
+        assert.equal(Number(m.reserved), 0, 'the hold is released');
+        assert.ok(Math.abs(Number(m.spent) - done.cost_usd) < 1e-9 && done.cost_usd > 0, `the key pays what the list cost (${m.spent} / ${done.cost_usd})`);
+        ok('a key\'s list: its hold settled at what the searches and model steps cost');
+
+        const csv = await lists.csv(OWNER, made1.id);
+        const [head, first] = csv.trim().split('\n');
+        assert.equal(head, 'name,url,status,Based in Lisbon,Founded in 2020 or later,staff,kind,sources');
+        assert.equal(first, 'Alfama Lanterns,https://alfama-lanterns.example/,match,yes,yes,4,studio,https://directory.example/portugal https://alfama-lanterns.example/');
+        ok('the items as CSV: each criterion and each column');
+
+        asked.length = 0;
+        const mine = await lists.create(OWNER, { query: 'lantern makers in Lisbon', criteria: ['Based in Lisbon'], count: 5 });
+        assert.equal(mine.billing, 'free_only');
+        await lists.drain();
+        assert.ok(asked.length && asked.every((b) => b.free_only === true), 'a person\'s own list searches free engines only');
+        const stop = await lists.create(OWNER, { query: 'lantern makers in Porto', count: 5 });
+        const cancelled = await lists.cancel(OWNER, stop.id);
+        assert.equal(cancelled.status, 'cancelled');
+        await assert.rejects(() => lists.get('usr_01JAB2C3D4E5F6G7H8J9K0MNPR', made1.id), /no list/);
+        assert.deepEqual(await lists.remove(OWNER, made1.id), { id: made1.id, removed: true });
+        ok('a person\'s list is free engines only; cancel stops it; a list is its owner\'s alone');
+    } finally { await dbh.close(); }
+    console.log(`search lists: ${pass} checks passed`);
+})().catch((e) => { console.error(e); process.exit(1); });
