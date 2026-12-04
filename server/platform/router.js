@@ -248,7 +248,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     // Search monitors: an Exchange key's monitor is billed to that key; a person's own runs on free engines only.
     const monitorOwner = (req) => {
         const subject = req.principal && req.principal.kind === 'user' ? req.principal.subject.id : null;
-        if (!subject) throw new AiError(403, 'search.monitor_owner', 'Monitors belong to a person: use an Exchange key or sign in');
+        if (!subject) throw new AiError(403, 'search.monitor_owner', 'Monitors, batches and lists belong to a person: use an Exchange key or sign in');
         return subject;
     };
     r.post('/v1/search/monitors', allow, wrap((req, res) => monitors.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((m) => { res.status(201); return m; })));
