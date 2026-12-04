@@ -314,6 +314,8 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     if (listen && config.nodeEnv !== 'test') webhooks.start();
     // Search monitors (server/search/monitors.js): due searches, once a minute.
     if (listen && config.nodeEnv !== 'test' && app.locals.searchMonitors) app.locals.searchMonitors.start();
+    // Search batches (server/search/batches.js): their items, three at a time.
+    if (listen && config.nodeEnv !== 'test' && app.locals.searchBatches) app.locals.searchBatches.start();
     if (listen) balance.start();
     let creditTimer = null;
     if (listen && config.balance.enabled) {
@@ -393,6 +395,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         batcher.stop();
         webhooks.stop();
         if (app.locals.searchMonitors) app.locals.searchMonitors.stop();
+        if (app.locals.searchBatches) app.locals.searchBatches.stop();
         if (credits) credits.stopSettlements();
         if (jwks) jwks.stop();
         if (server) {

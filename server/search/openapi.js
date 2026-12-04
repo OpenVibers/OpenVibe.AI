@@ -170,6 +170,26 @@ paths['/v1/search/monitors/{id}/run'] = { post: { operationId: 'runSearchMonitor
     responses: { 200: { description: 'The run: what was new and what it cost', ...json(runView) }, ...errors } } };
 paths['/v1/search/monitors/{id}/runs'] = { get: { operationId: 'listSearchMonitorRuns', tags: ['exchange'], summary: 'A monitor\'s runs, newest first', security: [{ bearer: [] }], parameters: [...idParam, { in: 'query', name: 'limit', schema: { type: 'integer', minimum: 1, maximum: 100 } }],
     responses: { 200: { description: 'The runs', ...json({ type: 'object', properties: { data: { type: 'array', items: runView } } }) }, ...errors } } };
+// Search batches (12-04, Exa's Batch API; server/search/batches.js).
+const batchView = { type: 'object', properties: {
+    id: { type: 'string', pattern: '^sbat_' }, status: { type: 'string', enum: ['queued', 'running', 'done', 'cancelled'] }, total: { type: 'integer' }, done: { type: 'integer' }, failed: { type: 'integer' },
+    cost_usd: { type: 'number' }, max_cost_usd: { type: 'number' }, billing: { type: 'string', enum: ['key', 'free_only'] }, created_at: { type: 'string' }, finished_at: { type: ['string', 'null'] },
+    items: { type: 'array', items: { type: 'object', properties: { custom_id: { type: 'string' }, path: { type: 'string' }, status: { type: 'string', enum: ['queued', 'running', 'ok', 'error', 'skipped'] }, cost_usd: { type: 'number' }, error: { type: 'string' } } } },
+} };
+const batchId = [{ in: 'path', name: 'id', required: true, schema: { type: 'string', pattern: '^sbat_[0-9A-Z]{26}$' } }];
+paths['/v1/search/batches'] = {
+    post: { operationId: 'createSearchBatch', tags: ['exchange'], summary: 'Many searches and page reads at once, answered later', security: [{ bearer: [] }],
+        description: 'Up to 100 requests, each a /v1/search or /v1/contents body, run in the background three at a time and checked as the endpoint itself checks them. Made with an Exchange key, each item is held and settled on that key at its own cost, and no item starts once the batch\'s max_cost_usd (default 1, at most 50) is spent (it is skipped). Made with a person\'s own sign-in, every search runs on free engines only. Kept 7 days; at most 5 running at once.',
+        requestBody: { required: true, ...json({ type: 'object', required: ['requests'], properties: {
+            requests: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'object', required: ['body'], properties: { custom_id: { type: 'string', pattern: '^[A-Za-z0-9._:-]{1,64}$' }, path: { type: 'string', enum: ['/v1/search', '/v1/contents'] }, body: { type: 'object' } } } },
+            max_cost_usd: { type: 'number', minimum: 0, maximum: 50 },
+        } }) }, responses: { 201: { description: 'The batch, queued', ...json(batchView) }, ...errors } },
+    get: { operationId: 'listSearchBatches', tags: ['exchange'], summary: 'Your search batches (the last 50)', security: [{ bearer: [] }], responses: { 200: { description: 'The batches', ...json({ type: 'object', properties: { data: { type: 'array', items: batchView } } }) }, ...errors } },
+};
+paths['/v1/search/batches/{id}'] = { get: { operationId: 'getSearchBatch', tags: ['exchange'], summary: 'A batch: where it stands, item by item', security: [{ bearer: [] }], parameters: batchId, responses: { 200: { description: 'The batch', ...json(batchView) }, ...errors } } };
+paths['/v1/search/batches/{id}/results'] = { get: { operationId: 'getSearchBatchResults', tags: ['exchange'], summary: 'The answers, one JSON line per request in order', security: [{ bearer: [] }], parameters: batchId,
+    responses: { 200: { description: 'JSON Lines: { custom_id, path, status, cost_usd, result | error }', content: { 'application/x-ndjson': { schema: { type: 'string' } } } }, ...errors } } };
+paths['/v1/search/batches/{id}/cancel'] = { post: { operationId: 'cancelSearchBatch', tags: ['exchange'], summary: 'Cancel what has not started (it is skipped)', security: [{ bearer: [] }], parameters: batchId, responses: { 200: { description: 'The batch', ...json(batchView) }, ...errors } } };
 paths['/v1/fetch'] = { post: {
     operationId: 'fetchSearchPage', tags: ['exchange'], summary: 'Read a public HTTPS page as text or Markdown', security: [{ bearer: [] }],
     description: 'engine: auto, openvibe-egress, deepseek or jina. Auto prefers an eligible personal reader key, otherwise free local egress. Remote reader targets pass the existing public DNS/address guard before submission. Direct reads recheck DNS at connect time. Remote reader redirects are subject to the provider security policy. Receipt and cap semantics match search.',

@@ -202,6 +202,16 @@ event): `{ monitor: { id, name }, run: { id, at, new_count, cost_usd }, results:
   waits), `POST /v1/search/monitors/:id/run` (now), `GET /v1/search/monitors/:id/runs` (newest first, the new results
   kept with each). At most 20 a person; due monitors run once a minute.
 
+## Batches: many requests, answered later
+
+`POST /v1/search/batches { "requests": [{ "custom_id", "path": "/v1/search" | "/v1/contents", "body" }], "max_cost_usd" }`
+(`server/search/batches.js`, 12-04, Exa's Batch API): up to 100 requests, each checked as its endpoint checks it, run in
+the background three at a time. `GET /v1/search/batches/:id` says where each item stands; `GET …/:id/results` answers
+JSON Lines (`{ custom_id, path, status, cost_usd, result | error }`, in order); `POST …/:id/cancel` skips what has not
+started. Made with an Exchange key, each item is held and settled on that key at its own cost, and none starts once
+the batch's `max_cost_usd` (default 1, at most 50) is spent; made with a person's own sign-in, every search runs on
+free engines only. Kept 7 days; at most 5 running at once.
+
 ## Search v2
 
 `POST /v1/search` with any of these fields runs search v2 (`server/search/multi.js`); a plain `{ q }` is still one

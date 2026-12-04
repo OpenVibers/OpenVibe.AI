@@ -81,7 +81,7 @@ const excluded = (key) => {
         const documented = Object.entries(doc.paths).flatMap(([p, item]) => Object.keys(item).map((m) => `${m.toUpperCase()} ${p}`)).sort();
         assert.ok(documented.length > 0, 'paths is not empty');
         for (const [p, item] of Object.entries(doc.paths)) {
-            assert.ok(p.startsWith('/api/') || ['/v1/search', '/v1/search/images', '/v1/search/icons', '/v1/search/reverse-image', '/v1/search/images/unsplash/download', '/v1/fetch', '/v1/contents', '/v1/search/monitors', '/v1/search/monitors/{id}', '/v1/search/monitors/{id}/run', '/v1/search/monitors/{id}/runs', ...Object.keys(require('../server/exchange/compat-openapi').paths)].includes(p), `${p} is outside /api`);
+            assert.ok(p.startsWith('/api/') || ['/v1/search', '/v1/search/images', '/v1/search/icons', '/v1/search/reverse-image', '/v1/search/images/unsplash/download', '/v1/fetch', '/v1/contents', '/v1/search/monitors', '/v1/search/monitors/{id}', '/v1/search/monitors/{id}/run', '/v1/search/monitors/{id}/runs', '/v1/search/batches', '/v1/search/batches/{id}', '/v1/search/batches/{id}/results', '/v1/search/batches/{id}/cancel', ...Object.keys(require('../server/exchange/compat-openapi').paths)].includes(p), `${p} is outside /api`);
             for (const [method, op] of Object.entries(item)) {
                 assert.ok(op.operationId, `${method.toUpperCase()} ${p} has an operationId`);
                 assert.ok(op.responses && Object.keys(op.responses).length, `${method.toUpperCase()} ${p} describes its responses`);
@@ -93,7 +93,7 @@ const excluded = (key) => {
             assert.ok(!text.includes(`"${field}"`), `the document must not name ${field}`);
         }
 
-        const live = [...mounted(h.app)].filter((key) => (key.split(' ')[1].startsWith(`${MOUNT}/`) || Object.keys(require('../server/exchange/compat-openapi').paths).includes(key.split(' ')[1]) || (/^POST \/v1\/(search|search\/images|search\/icons|search\/reverse-image|search\/images\/unsplash\/download|fetch|contents)$/.test(key) || /^(GET|POST|PATCH|DELETE) \/v1\/search\/monitors(\/\{id\}(\/(run|runs))?)?$/.test(key))) && !excluded(key)).sort();
+        const live = [...mounted(h.app)].filter((key) => (key.split(' ')[1].startsWith(`${MOUNT}/`) || Object.keys(require('../server/exchange/compat-openapi').paths).includes(key.split(' ')[1]) || (/^POST \/v1\/(search|search\/images|search\/icons|search\/reverse-image|search\/images\/unsplash\/download|fetch|contents)$/.test(key) || /^(GET|POST|PATCH|DELETE) \/v1\/search\/monitors(\/\{id\}(\/(run|runs))?)?$/.test(key) || /^(GET|POST) \/v1\/search\/batches(\/\{id\}(\/(results|cancel))?)?$/.test(key))) && !excluded(key)).sort();
         // The owner's admin routes may be described in the document, but they are not public API surface:
         // both lists leave them out before they are compared.
         assert.deepStrictEqual(documented.filter((key) => !excluded(key)), live, 'every mounted public /api/v1 route is documented and vice versa');
