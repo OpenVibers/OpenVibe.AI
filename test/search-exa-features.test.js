@@ -37,6 +37,9 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
     const page = 'Menu\n\nFive lantern makers in Lisbon open their workshops to visitors this winter. The oldest has made lanterns since 1932.\n\nTickets for the lantern workshop tour in Lisbon cost 5 euros.\n\nContact.';
     assert.deepEqual(highlights(page, 'lantern workshop Lisbon', { max: 400 }), ['Five lantern makers in Lisbon open their workshops to visitors this winter.', 'Tickets for the lantern workshop tour in Lisbon cost 5 euros.']);
     assert.deepEqual(highlights(page, 'quantum chromodynamics'), []);
+    // 12-04 live: Wikipedia's citation JSON and a BibTeX line came back as highlights; data is not a passage.
+    const noisy = 'Shrimp eat algae and small animals in the tank, and they graze all day.\n\n↑ "},"date":{"wt":""},"publisher":{"wt":"Museum Victoria"},"shrimp eat"\n\ntitle = "{S}hrimp eat algae: a study of shrimp", author = "Smith"';
+    assert.deepEqual(highlights(noisy, 'what shrimp eat'), ['Shrimp eat algae and small animals in the tank, and they graze all day.']);
     const rows = [{ url: 'https://blog.example.com/a', published: '2020-01-01' }, { url: 'https://arxiv.org/abs/1', engines: ['brave'] }, { url: 'https://x.org/p', engines: ['openalex'] }];
     assert.deepEqual(extras.rankForCategory('research', rows).map((r) => r.url), ['https://arxiv.org/abs/1', 'https://x.org/p', 'https://blog.example.com/a']);
     assert.equal(extras.inCategory('pdf', { url: 'https://a.org/report.pdf' }), true);
