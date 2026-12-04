@@ -258,6 +258,9 @@ the background, a step at a time (a restart resumes it):
    reason and the sources) and fills every column from those sources. `match`: every criterion yes; `partial`: none
    no; `rejected` is kept (`?rejected=1`) so the list says what it threw away and why.
 
+`candidates` (up to 100 names, or `{ name, url }`) skips discovery: your own list is checked and filled in (Exa's
+imports). `exclude` (up to 500 names) are never checked: the ones you already have.
+
 It stops at `count` matches, when the candidates run out, or at `max_cost_usd`. `GET /v1/search/lists/:id` (progress:
 candidates, verified, matched; and the items), `GET …/:id/items.csv`, `POST …/:id/cancel`, `DELETE …/:id`. Made with an
 Exchange key it holds `max_cost_usd` (default 0.5, at most 20) on the key while it builds and settles at what it cost; a

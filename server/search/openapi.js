@@ -209,6 +209,8 @@ paths['/v1/search/lists'] = {
             criteria: { type: 'array', maxItems: 5, items: { type: 'string', maxLength: 300 } },
             enrichments: { type: 'array', maxItems: 10, items: { type: 'object', required: ['name', 'instructions'], properties: { name: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,39}$' }, type: { type: 'string', enum: ['text', 'number', 'date', 'url', 'choice', 'yes_no'] }, instructions: { type: 'string', maxLength: 500 }, options: { type: 'array', items: { type: 'string' } } } } },
             count: { type: 'integer', minimum: 5, maximum: 100 }, max_cost_usd: { type: 'number', minimum: 0, maximum: 20 },
+            candidates: { type: 'array', maxItems: 100, description: 'Your own candidates (a name, or { name, url }): checked and filled in instead of found', items: { oneOf: [{ type: 'string' }, { type: 'object', required: ['name'], properties: { name: { type: 'string' }, url: { type: 'string' } } }] } },
+            exclude: { type: 'array', maxItems: 500, items: { type: 'string' }, description: 'Names never checked (ones you already have)' },
         } }) }, responses: { 201: { description: 'The list, queued', ...json(listView) }, ...errors } },
     get: { operationId: 'listSearchLists', tags: ['exchange'], summary: 'Your lists (the last 50)', security: [{ bearer: [] }], responses: { 200: { description: 'The lists', ...json({ type: 'object', properties: { data: { type: 'array', items: listView } } }) }, ...errors } },
 };

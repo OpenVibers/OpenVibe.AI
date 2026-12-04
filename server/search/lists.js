@@ -40,7 +40,7 @@ const keyOf = (name) => String(name || '').toLowerCase().replace(/[^\p{L}\p{N}]+
 /** The list's spec, checked. */
 function specOf(b, { person = false } = {}) {
     if (!b || typeof b !== 'object' || Array.isArray(b)) throw invalid('A JSON object is required');
-    for (const k of Object.keys(b)) if (!['query', 'entity', 'criteria', 'enrichments', 'count', 'max_cost_usd'].includes(k)) throw invalid(`"${String(k).slice(0, 40)}" is not a list setting (query, entity, criteria, enrichments, count, max_cost_usd)`);
+    for (const k of Object.keys(b)) if (!['query', 'entity', 'criteria', 'enrichments', 'count', 'max_cost_usd', 'candidates', 'exclude'].includes(k)) throw invalid(`"${String(k).slice(0, 40)}" is not a list setting (query, entity, criteria, enrichments, count, candidates, exclude, max_cost_usd)`);
     if (typeof b.query !== 'string' || !b.query.trim() || b.query.length > 500) throw invalid('query must say what the list is of, in 1–500 characters');
     const entity = b.entity == null ? 'other' : String(b.entity);
     if (!Object.prototype.hasOwnProperty.call(ENTITIES, entity)) throw invalid(`entity must be one of ${Object.keys(ENTITIES).join(', ')}`);
@@ -68,7 +68,23 @@ function specOf(b, { person = false } = {}) {
     const count = b.count == null ? Math.min(25, max) : b.count;
     if (!Number.isInteger(count) || count < 5 || count > max) throw invalid(`count must be 5–${max}`);
     if (b.max_cost_usd != null && (!Number.isFinite(b.max_cost_usd) || b.max_cost_usd < 0 || b.max_cost_usd > 20)) throw invalid('max_cost_usd must be 0–20 (the whole list)');
-    return { query: b.query.trim(), entity, criteria: criteria.map((c) => c.trim()), enrichments: cols, count, max_cost_usd: b.max_cost_usd == null ? null : b.max_cost_usd };
+    // Imports (Exa's Websets imports): your own candidates, checked and filled in instead of found (up to 100; a name,
+    // or { name, url }). Exclusions: names already known, never checked again (up to 500).
+    let candidates = null;
+    if (b.candidates != null) {
+        if (!Array.isArray(b.candidates) || !b.candidates.length || b.candidates.length > 100) throw invalid('candidates must be a list of 1–100 names, or { "name", "url" }');
+        candidates = b.candidates.map((c, i) => {
+            const name = typeof c === 'string' ? c : c && typeof c === 'object' ? c.name : null;
+            if (typeof name !== 'string' || !name.trim() || name.length > 200) throw invalid(`candidates[${i}] must have a name of 1–200 characters`);
+            const url = c && typeof c === 'object' && typeof c.url === 'string' && /^https?:\/\//.test(c.url) ? c.url.slice(0, 500) : null;
+            return { name: name.trim(), url };
+        });
+    }
+    const exclude = b.exclude == null ? [] : b.exclude;
+    if (!Array.isArray(exclude) || exclude.length > 500 || exclude.some((x) => typeof x !== 'string' || x.length > 200)) throw invalid('exclude must be up to 500 names');
+    const max2 = candidates ? Math.min(max, candidates.length) : max;
+    return { query: b.query.trim(), entity, criteria: criteria.map((c) => c.trim()), enrichments: cols, count: candidates && b.count == null ? max2 : Math.min(count, candidates ? Math.max(candidates.length, 5) : count),
+        ...(candidates ? { candidates } : {}), ...(exclude.length ? { exclude: exclude.map((x) => x.trim()).filter(Boolean) } : {}), max_cost_usd: b.max_cost_usd == null ? null : b.max_cost_usd };
 }
 
 /** The JSON schema one candidate's check answers in. */
@@ -90,8 +106,10 @@ function itemSchema(spec, nSources) {
 const csvCell = (v) => { const s = v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
 
 function createLists({ db, search, llm = null, keys = null, now = () => Date.now(), log = console, CHARGE }) {
+    // The imports and exclusions are kept with the list but shown as counts (a list of lists stays small).
+    const specView = (spec) => { const { candidates: given, exclude, ...rest } = spec; return { ...rest, ...(given ? { imported: given.length } : {}), ...(exclude ? { excluded: exclude.length } : {}) }; };
     const view = (r) => ({
-        id: r.id, status: r.status, ...(typeof r.spec === 'string' ? JSON.parse(r.spec) : r.spec),
+        id: r.id, status: r.status, ...specView(typeof r.spec === 'string' ? JSON.parse(r.spec) : r.spec),
         candidates: Number(r.candidates), verified: Number(r.verified), matched: Number(r.matched),
         cost_usd: usd(r.cost_usd), max_cost_usd: Number(r.max_cost_usd), billing: r.key_id ? 'key' : 'free_only',
         ...(r.error ? { error: r.error } : {}), created_at: iso(Date.parse(r.created_at)), finished_at: r.finished_at ? iso(Date.parse(r.finished_at)) : null,
@@ -257,8 +275,10 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
                 catch (err) { return finish(r, 'error', String(err.message || 'the key could not hold the list').slice(0, 300)); }
             }
             await db.prepare("UPDATE search_lists SET status = 'discovering', updated_at = ? WHERE id = ?").run(iso(now()), r.id);
-            const found = await discover(r, spec);
-            if (!found.length) return finish(r, 'done', 'nothing found to check');
+            const skip = new Set((spec.exclude || []).map(keyOf));
+            const given = spec.candidates ? spec.candidates.filter((c, i, a) => keyOf(c.name) && a.findIndex((x) => keyOf(x.name) === keyOf(c.name)) === i).map((c) => ({ ...c, evidence: [] })) : null;
+            const found = (given || await discover(r, spec)).filter((c) => !skip.has(keyOf(c.name)));
+            if (!found.length) return finish(r, 'done', given ? 'every candidate given was excluded' : 'nothing found to check');
             await db.prepare("UPDATE search_lists SET status = 'verifying', pending = ?, candidates = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(found), found.length, iso(now()), r.id);
             return;
         }
