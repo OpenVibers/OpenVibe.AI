@@ -25,6 +25,10 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     // Search monitors (12-04, Exa's Monitors; server/search/monitors.js): searches on a schedule as their owner, billed to
     // the Exchange key that made them (or on free engines only), new results to the owner's webhooks.
     const monitors = require('../search/monitors').createMonitors({ db, search, keys, webhooks, now: () => clock.now(), log, CHARGE });
+    // Search batches (12-04, Exa's Batch API; server/search/batches.js): many requests, answered later.
+    const batches = require('../search/batches').createBatches({ db, search, keys, now: () => clock.now(), log, CHARGE });
+    // Search lists (12-04, Exa's Websets; server/search/lists.js): a list found, each item checked against criteria.
+    const lists = require('../search/lists').createLists({ db, search, llm, keys, now: () => clock.now(), log, CHARGE });
     const r = express.Router();
     const wrap = (fn) => async (req, res) => {
         try {
@@ -244,7 +248,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     // Search monitors: an Exchange key's monitor is billed to that key; a person's own runs on free engines only.
     const monitorOwner = (req) => {
         const subject = req.principal && req.principal.kind === 'user' ? req.principal.subject.id : null;
-        if (!subject) throw new AiError(403, 'search.monitor_owner', 'Monitors belong to a person: use an Exchange key or sign in');
+        if (!subject) throw new AiError(403, 'search.monitor_owner', 'Monitors, batches and lists belong to a person: use an Exchange key or sign in');
         return subject;
     };
     r.post('/v1/search/monitors', allow, wrap((req, res) => monitors.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((m) => { res.status(201); return m; })));
@@ -254,6 +258,29 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     r.delete('/v1/search/monitors/:id', allow, wrap((req) => monitors.remove(monitorOwner(req), req.params.id)));
     r.post('/v1/search/monitors/:id/run', allow, searchLimit, wrap((req) => monitors.runNow(monitorOwner(req), req.params.id)));
     r.get('/v1/search/monitors/:id/runs', allow, wrap((req) => monitors.runs(monitorOwner(req), req.params.id, { limit: req.query.limit })));
+    // Search batches: an Exchange key's batch is billed to that key item by item; a person's runs on free engines only.
+    r.post('/v1/search/batches', allow, searchLimit, wrap((req, res) => batches.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((b) => { res.status(201); return b; })));
+    r.get('/v1/search/batches', allow, wrap((req) => batches.list(monitorOwner(req))));
+    r.get('/v1/search/batches/:id', allow, wrap((req) => batches.get(monitorOwner(req), req.params.id)));
+    r.get('/v1/search/batches/:id/results', allow, async (req, res) => {
+        try {
+            const text = await batches.results(monitorOwner(req), req.params.id);
+            res.set('Cache-Control', 'no-store').type('application/x-ndjson').send(text);
+        } catch (err) { sendError(res, err, req.ov, log); }
+    });
+    r.post('/v1/search/batches/:id/cancel', allow, wrap((req) => batches.cancel(monitorOwner(req), req.params.id)));
+    // Search lists: an Exchange key's list holds its max_cost_usd on the key while it builds; a person's searches free engines.
+    r.post('/v1/search/lists', allow, searchLimit, wrap((req, res) => lists.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((l) => { res.status(201); return l; })));
+    r.get('/v1/search/lists', allow, wrap((req) => lists.list(monitorOwner(req))));
+    r.get('/v1/search/lists/:id', allow, wrap((req) => lists.get(monitorOwner(req), req.params.id, { rejected: req.query.rejected === '1' || req.query.rejected === 'true' })));
+    r.get('/v1/search/lists/:id/items.csv', allow, async (req, res) => {
+        try {
+            const text = await lists.csv(monitorOwner(req), req.params.id);
+            res.set('Cache-Control', 'no-store').set('Content-Disposition', `attachment; filename="${req.params.id}.csv"`).type('text/csv').send(text);
+        } catch (err) { sendError(res, err, req.ov, log); }
+    });
+    r.post('/v1/search/lists/:id/cancel', allow, wrap((req) => lists.cancel(monitorOwner(req), req.params.id)));
+    r.delete('/v1/search/lists/:id', allow, wrap((req) => lists.remove(monitorOwner(req), req.params.id)));
     // Many pages read at once (12-04, Exa's Contents API; server/search/contents.js).
     r.post(
         '/v1/contents',
@@ -286,7 +313,9 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                 req.method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/completions', '/v1/embeddings', '/v1/images/generations'].includes(req.path);
             const models = req.method === 'GET' && ['/v1/models', '/v1/generation'].includes(req.path);
             // A key manages its owner's search monitors (each run is billed to the key that made the monitor).
-            const monitorCall = /^\/v1\/search\/monitors(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|runs))?)?$/.test(req.path);
+            const monitorCall = /^\/v1\/search\/monitors(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|runs))?)?$/.test(req.path)
+                || /^\/v1\/search\/batches(\/sbat_[0-9A-HJKMNP-TV-Z]{26}(\/(results|cancel))?)?$/.test(req.path)
+                || /^\/v1\/search\/lists(\/slst_[0-9A-HJKMNP-TV-Z]{26}(\/(items\.csv|cancel))?)?$/.test(req.path);
             if (monitorCall) {
                 const key = await keys.resolve(token);
                 if (!key) throw new AiError(401, 'token.invalid', 'Invalid, expired or revoked Exchange key');
@@ -420,6 +449,6 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             sendError(res, e, req.ov, log);
         }
     }
-    return { router: r, keyMiddleware, monitors };
+    return { router: r, keyMiddleware, monitors, batches, lists };
 }
 module.exports = { platform };

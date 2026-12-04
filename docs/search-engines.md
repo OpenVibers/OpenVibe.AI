@@ -202,6 +202,32 @@ event): `{ monitor: { id, name }, run: { id, at, new_count, cost_usd }, results:
   waits), `POST /v1/search/monitors/:id/run` (now), `GET /v1/search/monitors/:id/runs` (newest first, the new results
   kept with each). At most 20 a person; due monitors run once a minute.
 
+## Batches: many requests, answered later
+
+`POST /v1/search/batches { "requests": [{ "custom_id", "path": "/v1/search" | "/v1/contents", "body" }], "max_cost_usd" }`
+(`server/search/batches.js`, 12-04, Exa's Batch API): up to 100 requests, each checked as its endpoint checks it, run in
+the background three at a time. `GET /v1/search/batches/:id` says where each item stands; `GET …/:id/results` answers
+JSON Lines (`{ custom_id, path, status, cost_usd, result | error }`, in order); `POST …/:id/cancel` skips what has not
+started. Made with an Exchange key, each item is held and settled on that key at its own cost, and none starts once
+the batch's `max_cost_usd` (default 1, at most 50) is spent; made with a person's own sign-in, every search runs on
+free engines only. Kept 7 days; at most 5 running at once.
+
+## Lists: find a list, each item checked
+
+`POST /v1/search/lists { "query", "entity", "criteria": [up to 5], "enrichments": [{ "name", "type", "instructions",
+"options" }] (up to 10), "count", "max_cost_usd" }` (`server/search/lists.js`, 12-04, Exa's Websets). It builds in
+the background, a step at a time (a restart resumes it):
+1. **Discover:** a model plans five queries from different angles; they are searched (a company, person or paper list
+   uses that category); a model picks the distinct candidates the results name (never one they do not).
+2. **Verify:** each candidate gets its own search, then one model step answers every criterion (yes, no or unknown, a
+   reason and the sources) and fills every column from those sources. `match`: every criterion yes; `partial`: none
+   no; `rejected` is kept (`?rejected=1`) so the list says what it threw away and why.
+
+It stops at `count` matches, when the candidates run out, or at `max_cost_usd`. `GET /v1/search/lists/:id` (progress:
+candidates, verified, matched; and the items), `GET …/:id/items.csv`, `POST …/:id/cancel`, `DELETE …/:id`. Made with an
+Exchange key it holds `max_cost_usd` (default 0.5, at most 20) on the key while it builds and settles at what it cost; a
+person's own list searches free engines only (at most 25 items, 5 lists a day). Kept 30 days.
+
 ## Search v2
 
 `POST /v1/search` with any of these fields runs search v2 (`server/search/multi.js`); a plain `{ q }` is still one
