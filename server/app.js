@@ -156,6 +156,7 @@ function createApp({ choices = null, searchFetch = null, config, db, registry, p
     app.locals.searchMonitors = exchangePlatform.monitors;
     app.locals.searchBatches = exchangePlatform.batches;
     app.locals.searchLists = exchangePlatform.lists;
+    app.locals.searchResearch = exchangePlatform.research;
     app.use(exchangePlatform.keyMiddleware);
     app.use(exchangePlatform.router);
     // OpenVibe.Exchange's read API (server/api/exchange.js): the public catalog and aggregate usage. Public on

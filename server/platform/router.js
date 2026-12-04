@@ -29,6 +29,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     const batches = require('../search/batches').createBatches({ db, search, keys, now: () => clock.now(), log, CHARGE });
     // Search lists (12-04, Exa's Websets; server/search/lists.js): a list found, each item checked against criteria.
     const lists = require('../search/lists').createLists({ db, search, llm, keys, now: () => clock.now(), log, CHARGE });
+    // Research runs (12-04, Exa's Agent; server/search/research.js): instructions in, a cited report or a filled schema out.
+    const research = require('../search/research').createResearch({ db, search, llm, keys, now: () => clock.now(), log, CHARGE });
     const r = express.Router();
     const wrap = (fn) => async (req, res) => {
         try {
@@ -281,6 +283,32 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     });
     r.post('/v1/search/lists/:id/cancel', allow, wrap((req) => lists.cancel(monitorOwner(req), req.params.id)));
     r.delete('/v1/search/lists/:id', allow, wrap((req) => lists.remove(monitorOwner(req), req.params.id)));
+    // Research runs: an Exchange key's run holds its max_cost_usd on the key while it runs; a person's searches free engines.
+    r.post('/v1/search/research', allow, searchLimit, wrap((req, res) => research.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((x) => { res.status(201); return x; })));
+    r.get('/v1/search/research', allow, wrap((req) => research.list(monitorOwner(req))));
+    r.get('/v1/search/research/:id', allow, wrap((req) => research.get(monitorOwner(req), req.params.id)));
+    r.post('/v1/search/research/:id/cancel', allow, wrap((req) => research.cancel(monitorOwner(req), req.params.id)));
+    // The run's events as Server-Sent Events: what happened so far, then each new one, then the run itself; ten minutes
+    // at most (the run goes on; GET …/:id reads it).
+    r.get('/v1/search/research/:id/events', allow, async (req, res) => {
+        let owner, first;
+        try { owner = monitorOwner(req); first = await research.eventsSince(owner, req.params.id, 0); } catch (err) { return sendError(res, err, req.ov, log); }
+        res.status(200).set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+        res.flushHeaders();
+        let open = true;
+        req.on('close', () => { open = false; });
+        const send = (name, data) => { if (open && !res.writableEnded) res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`); };
+        let cur = first;
+        const until = clock.now() + 600000;
+        for (;;) {
+            for (const e of cur.events) send(e.type, e);
+            if (cur.ended || !open || clock.now() > until) break;
+            await new Promise((ok) => setTimeout(ok, 1000));
+            try { cur = await research.eventsSince(owner, req.params.id, cur.next); } catch { break; }
+        }
+        if (open && cur.ended) send('run', research.view(cur.run));
+        res.end();
+    });
     // Many pages read at once (12-04, Exa's Contents API; server/search/contents.js).
     r.post(
         '/v1/contents',
@@ -315,7 +343,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             // A key manages its owner's search monitors (each run is billed to the key that made the monitor).
             const monitorCall = /^\/v1\/search\/monitors(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|runs))?)?$/.test(req.path)
                 || /^\/v1\/search\/batches(\/sbat_[0-9A-HJKMNP-TV-Z]{26}(\/(results|cancel))?)?$/.test(req.path)
-                || /^\/v1\/search\/lists(\/slst_[0-9A-HJKMNP-TV-Z]{26}(\/(items\.csv|cancel))?)?$/.test(req.path);
+                || /^\/v1\/search\/lists(\/slst_[0-9A-HJKMNP-TV-Z]{26}(\/(items\.csv|cancel))?)?$/.test(req.path)
+                || /^\/v1\/search\/research(\/sres_[0-9A-HJKMNP-TV-Z]{26}(\/(events|cancel))?)?$/.test(req.path);
             if (monitorCall) {
                 const key = await keys.resolve(token);
                 if (!key) throw new AiError(401, 'token.invalid', 'Invalid, expired or revoked Exchange key');
@@ -449,6 +478,6 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             sendError(res, e, req.ov, log);
         }
     }
-    return { router: r, keyMiddleware, monitors, batches, lists };
+    return { router: r, keyMiddleware, monitors, batches, lists, research };
 }
 module.exports = { platform };

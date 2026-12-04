@@ -77,6 +77,20 @@ const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
         assert.equal((await request(h.base, 'GET', `/v1/search/batches/${res.body.id}`, { tok: other.secret })).status, 404);
         assert.equal((await request(h.base, 'GET', '/v1/search/batches', { tok: made.secret })).body.data.length, 3);
         ok('a batch is its owner\'s alone');
+
+        // Research runs share this door (server/search/research.js; its own test runs the steps): the SSE stream sends
+        // every event so far, then the run, and ends once the run has ended.
+        const rid = 'sres_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+        const at = new Date().toISOString();
+        await h.db.prepare(`INSERT INTO search_research (id, owner_subject, key_id, status, spec, events, output, max_cost_usd, created_at, updated_at, finished_at) VALUES (?, ?, NULL, 'done', ?, ?, ?, 0, ?, ?, ?)`)
+            .run(rid, OWNER, JSON.stringify({ instructions: 'lanterns', effort: 'minimal' }), JSON.stringify([{ at, type: 'queued' }, { at, type: 'plan', questions: ['lanterns'] }, { at, type: 'done' }]), JSON.stringify({ content: 'Lanterns [1].', citations: [{ n: 1, title: 'L', url: 'https://example.org/' }] }), at, at, at);
+        const sse = await fetch(`${h.base}/v1/search/research/${rid}/events`, { headers: { authorization: `Bearer ${made.secret}` } });
+        assert.match(sse.headers.get('content-type'), /text\/event-stream/);
+        const text = await sse.text();
+        assert.deepEqual([...text.matchAll(/^event: (\w+)$/gm)].map((x) => x[1]), ['queued', 'plan', 'done', 'run']);
+        assert.match(text, /"content":"Lanterns \[1\]\."/);
+        assert.equal((await fetch(`${h.base}/v1/search/research/${rid}/events`, { headers: { authorization: `Bearer ${other.secret}` } })).status, 404);
+        ok('a research run\'s events stream (SSE), then the run; another person\'s is not found');
     } finally { await h.stop(); }
     console.log(`search batches: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -212,6 +212,22 @@ started. Made with an Exchange key, each item is held and settled on that key at
 the batch's `max_cost_usd` (default 1, at most 50) is spent; made with a person's own sign-in, every search runs on
 free engines only. Kept 7 days; at most 5 running at once.
 
+## Research: instructions in, a cited report out
+
+`POST /v1/search/research { "instructions", "effort": "minimal" | "low" | "medium" | "high", "output_schema",
+"max_cost_usd" }` (`server/search/research.js`, 12-04, Exa's Agent). It runs in the background a step at a time:
+1. **Plan:** a model breaks the instructions into short searches (minimal 1, low 3, medium 4, high 6).
+2. **Search:** each is a search v2 call with a sourced answer (high: depth deep, medium: standard, else fast).
+3. **Gaps** (medium: one round, high: two): a model lists what is still missing; those are searched too.
+4. **Write:** the findings' citations become one numbered source list; a report is written with every claim cited
+   `[n]` (`output.content`, `output.citations`), or with `output_schema` the object is filled with the sources and
+   confidence of each field (`output.structured`, `output.grounding`).
+
+Every step is an event (`plan`, `finding`, `gaps`, `writing`, `output`, then `done`, `cancelled` or `error`):
+`GET /v1/search/research/:id` lists them, `GET …/:id/events` streams them as Server-Sent Events and ends with the run.
+`POST …/:id/cancel` stops it. Made with an Exchange key it holds `max_cost_usd` (default by effort 0.05, 0.15, 0.4, 1;
+at most 10) and settles at what it cost; a person's own run searches free engines only (10 a day). Kept 30 days.
+
 ## Lists: find a list, each item checked
 
 `POST /v1/search/lists { "query", "entity", "criteria": [up to 5], "enrichments": [{ "name", "type", "instructions",
