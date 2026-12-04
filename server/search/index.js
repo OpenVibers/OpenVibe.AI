@@ -448,6 +448,8 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
      * page read rather than a result, or when a same-person cache has no person to name it after.
      */
     function cachePlanFor(c, plan) {
+        // cache: false (search v2's, 12-04: a monitor's run wants what the engine says now) skips the engine's cache too.
+        if (plan.b.cache === false) return null;
         const policy = cachePolicyFor(c.a.id, { kind: plan.kind, private: plan.b.private === true, subject: plan.subject });
         if (!policy) return null;
         const key = searchCacheKey({ scope: policy.scope, engine: c.a.id, kind: plan.kind, body: plan.b,

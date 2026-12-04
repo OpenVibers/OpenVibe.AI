@@ -151,7 +151,9 @@ function createApp({ choices = null, searchFetch = null, config, db, registry, p
         return (req, res, next) => { if (req.exchangePrincipal) { req.principal = req.exchangePrincipal; return next(); } return guard(req, res, next); };
     } };
     const searchLlm = registry && pool ? require('./deep-dive/llm').createLlm({ registry, pool, config, log, clock }) : null;
-    const exchangePlatform = require('./platform/router').platform({ db, auth, clock, log, credentials, registry, env, searchFetch, publicBase: config.baseUrl, valkey, llm: searchLlm });
+    const exchangePlatform = require('./platform/router').platform({ db, auth, clock, log, credentials, registry, env, searchFetch, publicBase: config.baseUrl, valkey, llm: searchLlm, webhooks });
+    // Search monitors run on a timer the server starts (server/index.js), never in a test.
+    app.locals.searchMonitors = exchangePlatform.monitors;
     app.use(exchangePlatform.keyMiddleware);
     app.use(exchangePlatform.router);
     // OpenVibe.Exchange's read API (server/api/exchange.js): the public catalog and aggregate usage. Public on

@@ -1,0 +1,224 @@
+'use strict';
+/**
+ * Search monitors (12-04, Exa's Monitors; ~/openvibe/research-2026-12-04/exa.md): a search run on a schedule as its
+ * owner. Each run keeps only the results no earlier run of the monitor returned (by canonical address), keeps the run
+ * (what was new, what it cost), and sends a `search.monitor` event to the owner's Exchange webhooks when something new
+ * turned up (signed and retried like every Exchange webhook).
+ *
+ * Money: a monitor made with an Exchange key bills that key's monthly cap, run by run, never more than its max_cost_usd
+ * a run (the same hold and settle as a search with the key). One made with a person's own sign-in runs on free engines
+ * only (search v2's free_only): it costs nothing.
+ *
+ *   createMonitors({ db, search, keys, webhooks, now, log, CHARGE })
+ *     → { create, list, get, update, remove, runNow, runs, tick, start, stop }
+ *   POST /v1/search/monitors { name, search: { …a /v1/search body }, every: 1h|6h|12h|1d|1w|30d, max_cost_usd?, status? }
+ */
+const { ids } = require('openvibe-contracts');
+const { AiError } = require('../util');
+const { canonicalUrl } = require('./fusion');
+const { inputOf: checkSearch } = require('./multi');
+
+const invalid = (m) => new AiError(422, 'ai.invalid', m);
+const notFound = (id) => new AiError(404, 'search.monitor_not_found', `no monitor ${String(id).slice(0, 40)}`);
+const EVERY = { '1h': 3600, '6h': 21600, '12h': 43200, '1d': 86400, '1w': 604800, '30d': 2592000 };
+const MAX_PER_OWNER = 20;
+const KEEP_NEW = 50;          // new results kept on a run, and sent
+const SEND_NEW = 25;          // new results in a webhook event
+const TICK_MS = 60_000;
+const DUE_PER_TICK = 5;
+const ID = /^mon_[0-9A-HJKMNP-TV-Z]{26}$/;
+const iso = (ms) => new Date(ms).toISOString();
+const usd = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
+const everyOf = (s) => Object.keys(EVERY).find((k) => EVERY[k] === s) || `${Math.round(s / 3600)}h`;
+
+/** The search a monitor runs, checked as /v1/search checks it (never a stream, never a fixed id). */
+function searchOf(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw invalid('search must be a /v1/search body, like { "q": "…", "depth": "fast" }');
+    if (JSON.stringify(raw).length > 16000) throw invalid('search must be at most 16 KB');
+    const body = { ...raw };
+    for (const k of ['stream', 'search_id', 'cache']) delete body[k];
+    if (body.depth == null) body.depth = 'fast';
+    checkSearch(body);
+    return body;
+}
+
+function createMonitors({ db, search, keys = null, webhooks = null, now = () => Date.now(), log = console, CHARGE }) {
+    const view = (r, extra = {}) => ({
+        id: r.id, name: r.name, search: typeof r.search === 'string' ? JSON.parse(r.search) : r.search,
+        every: everyOf(Number(r.interval_s)), max_cost_usd: Number(r.max_cost_usd), status: r.status,
+        billing: r.key_id ? 'key' : 'free_only', next_run_at: r.next_run_at ? iso(Date.parse(r.next_run_at)) : null,
+        last_run_at: r.last_run_at ? iso(Date.parse(r.last_run_at)) : null, last_error: r.last_error || null, runs: Number(r.runs) || 0,
+        created_at: iso(Date.parse(r.created_at)), updated_at: iso(Date.parse(r.updated_at)), ...extra,
+    });
+    const runView = (r) => ({
+        id: r.id, started_at: iso(Date.parse(r.started_at)), finished_at: r.finished_at ? iso(Date.parse(r.finished_at)) : null, status: r.status,
+        found: Number(r.found) || 0, new_count: Number(r.new_count) || 0, cost_usd: usd(r.cost_usd),
+        results: r.results ? (typeof r.results === 'string' ? JSON.parse(r.results) : r.results) : [], ...(r.error ? { error: r.error } : {}),
+    });
+    async function own(owner, id) {
+        if (!ID.test(String(id || ''))) throw notFound(id);
+        const r = await db.prepare('SELECT * FROM search_monitors WHERE id = ? AND owner_subject = ?').get(String(id), String(owner));
+        if (!r) throw notFound(id);
+        return r;
+    }
+    function fieldsOf(b, { creating }) {
+        if (!b || typeof b !== 'object' || Array.isArray(b)) throw invalid('A JSON object is required');
+        for (const k of Object.keys(b)) if (!['name', 'search', 'every', 'max_cost_usd', 'status'].includes(k)) throw invalid(`"${String(k).slice(0, 40)}" is not a monitor setting (name, search, every, max_cost_usd, status)`);
+        const out = {};
+        if (creating || b.name != null) {
+            if (typeof b.name !== 'string' || !b.name.trim() || b.name.length > 80) throw invalid('name must be 1–80 characters');
+            out.name = b.name.trim();
+        }
+        if (creating || b.search != null) out.search = searchOf(b.search);
+        if (creating || b.every != null) {
+            const e = b.every == null ? '1d' : String(b.every);
+            if (!EVERY[e]) throw invalid(`every must be one of ${Object.keys(EVERY).join(', ')}`);
+            out.interval_s = EVERY[e];
+        }
+        if (b.max_cost_usd != null) {
+            if (!Number.isFinite(b.max_cost_usd) || b.max_cost_usd < 0 || b.max_cost_usd > 5) throw invalid('max_cost_usd must be 0–5 (a run never spends more)');
+            out.max_cost_usd = b.max_cost_usd;
+        }
+        if (b.status != null) {
+            if (!['active', 'paused'].includes(b.status)) throw invalid('status must be active or paused');
+            out.status = b.status;
+        }
+        return out;
+    }
+
+    /** A new monitor: its first run is due now. keyId: the Exchange key that made it (it pays), or null. */
+    async function create(owner, body, { keyId = null } = {}) {
+        if (!owner) throw new AiError(401, 'token.invalid', 'Sign in, or use an Exchange key');
+        const f = fieldsOf(body, { creating: true });
+        const n = await db.prepare('SELECT count(*)::int AS n FROM search_monitors WHERE owner_subject = ?').get(String(owner));
+        if (n && n.n >= MAX_PER_OWNER) throw new AiError(409, 'search.monitor_limit', `at most ${MAX_PER_OWNER} monitors per account`);
+        const at = iso(now());
+        const row = { id: `mon_${ids.ulid()}`, owner, key_id: keyId, name: f.name, search: f.search, interval_s: f.interval_s,
+            max_cost_usd: f.max_cost_usd == null ? (keyId ? 0.05 : 0) : f.max_cost_usd, status: f.status || 'active' };
+        await db.prepare(`INSERT INTO search_monitors (id, owner_subject, key_id, name, search, interval_s, max_cost_usd, status, next_run_at, runs, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`)
+            .run(row.id, row.owner, row.key_id, row.name, JSON.stringify(row.search), row.interval_s, row.max_cost_usd, row.status, at, at, at);
+        kick();
+        return view({ ...row, search: row.search, next_run_at: at, runs: 0, created_at: at, updated_at: at });
+    }
+    async function list(owner) {
+        const rows = await db.prepare('SELECT * FROM search_monitors WHERE owner_subject = ? ORDER BY created_at DESC').all(String(owner));
+        return { data: rows.map((r) => view(r)) };
+    }
+    async function get(owner, id) {
+        const r = await own(owner, id);
+        const last = await db.prepare('SELECT * FROM search_monitor_runs WHERE monitor_id = ? ORDER BY started_at DESC LIMIT 5').all(r.id);
+        return view(r, { last_runs: last.map(runView) });
+    }
+    async function update(owner, id, body) {
+        const r = await own(owner, id);
+        const f = fieldsOf(body, { creating: false });
+        const next = { ...r, ...f, search: f.search ? JSON.stringify(f.search) : (typeof r.search === 'string' ? r.search : JSON.stringify(r.search)) };
+        const at = iso(now());
+        // A new schedule or a resume counts from now; a new search starts over (what earlier runs saw no longer applies).
+        const nextRun = f.interval_s || (f.status === 'active' && r.status !== 'active') ? iso(now() + (f.search ? 0 : 1000 * Number(next.interval_s))) : (f.search ? at : iso(Date.parse(r.next_run_at)));
+        await db.prepare('UPDATE search_monitors SET name = ?, search = ?, interval_s = ?, max_cost_usd = ?, status = ?, next_run_at = ?, updated_at = ? WHERE id = ?')
+            .run(next.name, next.search, next.interval_s, next.max_cost_usd, next.status, nextRun, at, r.id);
+        if (f.search) await db.prepare('DELETE FROM search_monitor_seen WHERE monitor_id = ?').run(r.id);
+        return get(owner, id);
+    }
+    async function remove(owner, id) {
+        const r = await own(owner, id);
+        await db.prepare('DELETE FROM search_monitors WHERE id = ?').run(r.id);
+        return { id: r.id, removed: true };
+    }
+    async function runs(owner, id, { limit = 20 } = {}) {
+        const r = await own(owner, id);
+        const rows = await db.prepare('SELECT * FROM search_monitor_runs WHERE monitor_id = ? ORDER BY started_at DESC LIMIT ?').all(r.id, Math.max(1, Math.min(100, Number(limit) || 20)));
+        return { data: rows.map(runView) };
+    }
+
+    /** One run of a monitor: the search as its owner, what is new kept and sent. Never throws: the run says what failed. */
+    async function runOne(m) {
+        const runId = `monr_${ids.ulid()}`;
+        const started = now();
+        await db.prepare("INSERT INTO search_monitor_runs (id, monitor_id, started_at, status) VALUES (?, ?, ?, 'running')").run(runId, m.id, iso(started));
+        const body = { ...(typeof m.search === 'string' ? JSON.parse(m.search) : m.search), cache: false };
+        let hold = null, cost = 0, out = null, error = null;
+        try {
+            if (m.key_id && keys) {
+                const key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(m.key_id);
+                if (!key) throw new AiError(401, 'token.invalid', 'The Exchange key that pays for this monitor is gone');
+                const maxCost = Number(m.max_cost_usd) || 0;
+                if (maxCost <= 0) body.free_only = true;
+                else {
+                    body.max_cost_usd = maxCost;
+                    hold = await keys.reserve(key, 'search:/v1/search/monitors', false, maxCost, true);
+                }
+            } else body.free_only = true;
+            out = await search.search('web', body, { subject: m.owner_subject, ...(hold ? { budget: hold.amount } : {}) });
+            cost = Number(out[CHARGE]) || 0;
+        } catch (err) {
+            error = (err && err.message) ? String(err.message).slice(0, 300) : 'the search failed';
+            if (err && err[CHARGE] != null) cost = Number(err[CHARGE]) || 0;
+        } finally {
+            if (hold) await hold.settle({ cost_usd: cost }).catch((e) => log.warn(`[monitors] settle ${m.id}: ${e.message}`));
+        }
+        const fresh = [];
+        if (out) {
+            for (const r of out.results || []) {
+                const key = canonicalUrl(r.url);
+                if (!key) continue;
+                const added = await db.prepare('INSERT INTO search_monitor_seen (monitor_id, url_key, first_seen) VALUES (?, ?, ?) ON CONFLICT DO NOTHING RETURNING url_key').get(m.id, key, iso(started));
+                if (added) fresh.push({ title: r.title, url: r.url, snippet: r.snippet || '', published: r.published || null, ...(r.highlights ? { highlights: r.highlights } : {}), ...(r.summary ? { summary: r.summary } : {}) });
+            }
+        }
+        const kept = fresh.slice(0, KEEP_NEW);
+        await db.prepare('UPDATE search_monitor_runs SET finished_at = ?, status = ?, found = ?, new_count = ?, cost_usd = ?, results = ?, error = ? WHERE id = ?')
+            .run(iso(now()), error ? 'error' : 'ok', out ? (out.results || []).length : 0, fresh.length, usd(cost), JSON.stringify(kept), error, runId);
+        await db.prepare('UPDATE search_monitors SET last_run_at = ?, last_error = ?, runs = runs + 1, updated_at = ? WHERE id = ?').run(iso(started), error, iso(now()), m.id);
+        if (fresh.length && webhooks && typeof webhooks.emit === 'function') {
+            await webhooks.emit({ owner: m.owner_subject, type: 'search.monitor', source: runId, data: {
+                monitor: { id: m.id, name: m.name }, run: { id: runId, at: iso(started), new_count: fresh.length, cost_usd: usd(cost) },
+                results: kept.slice(0, SEND_NEW),
+            } }).catch((e) => log.warn(`[monitors] webhook ${m.id}: ${e.message}`));
+        }
+        return { id: runId, status: error ? 'error' : 'ok', new_count: fresh.length, cost_usd: usd(cost), ...(error ? { error } : {}) };
+    }
+
+    /** Run it now (outside its schedule), and say what was new. */
+    async function runNow(owner, id) {
+        const r = await own(owner, id);
+        const run = await runOne(r);
+        const last = await db.prepare('SELECT * FROM search_monitor_runs WHERE id = ?').get(run.id);
+        return runView(last);
+    }
+
+    /** The due monitors, each taken (its next time moved on first, so one run never happens twice), then run. */
+    let busy = false;
+    async function tick() {
+        if (busy) return 0;
+        busy = true;
+        let ran = 0;
+        try {
+            const due = await db.prepare("SELECT * FROM search_monitors WHERE status = 'active' AND next_run_at <= ? ORDER BY next_run_at LIMIT ?").all(iso(now()), DUE_PER_TICK);
+            for (const m of due) {
+                const taken = await db.prepare('UPDATE search_monitors SET next_run_at = ? WHERE id = ? AND next_run_at = ? RETURNING id')
+                    .get(iso(now() + 1000 * Number(m.interval_s)), m.id, m.next_run_at);
+                if (!taken) continue;
+                await runOne(m);
+                ran++;
+            }
+        } catch (err) {
+            log.warn(`[monitors] tick: ${err && err.message}`);
+        } finally { busy = false; }
+        return ran;
+    }
+    let timer = null;
+    function kick() { if (timer) setImmediate(() => { tick().catch(() => {}); }); }
+    function start() {
+        if (timer) return;
+        timer = setInterval(() => { tick().catch(() => {}); }, TICK_MS);
+        if (timer.unref) timer.unref();
+    }
+    function stop() { if (timer) clearInterval(timer); timer = null; }
+
+    return { create, list, get, update, remove, runNow, runs, tick, start, stop, EVERY };
+}
+
+module.exports = { createMonitors, searchOf, EVERY };

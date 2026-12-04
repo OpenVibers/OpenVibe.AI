@@ -24,7 +24,8 @@ const egress = require('openvibe-shared/egress');
 const { ids } = require('openvibe-contracts');
 const { AiError, parseJson, sha256 } = require('../util');
 
-const EVENTS = Object.freeze(['usage', 'earnings', 'offer.down']);
+// search.monitor (12-04): a search monitor's run found results no earlier run had (server/search/monitors.js).
+const EVENTS = Object.freeze(['usage', 'earnings', 'offer.down', 'search.monitor']);
 const EVENT_SET = new Set(EVENTS);
 const OWNER_RE = /^(?:usr|prj)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ENDPOINT_ID = /^whk_[0-9A-HJKMNP-TV-Z]{26}$/;

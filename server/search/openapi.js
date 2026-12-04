@@ -136,6 +136,40 @@ paths['/v1/contents'] = { post: {
         receipt: { type: 'object' },
     } }) }, ...errors },
 } };
+// Search monitors (12-04, Exa's Monitors; server/search/monitors.js).
+const monitorBody = { type: 'object', properties: {
+    name: { type: 'string', maxLength: 80 },
+    search: { type: 'object', description: 'A POST /v1/search body (q, depth, category, highlights, decisions …); never a stream or a fixed search_id' },
+    every: { type: 'string', enum: ['1h', '6h', '12h', '1d', '1w', '30d'], description: 'How often it runs (default 1d)' },
+    max_cost_usd: { type: 'number', minimum: 0, maximum: 5, description: 'The most one run may spend (a key\'s monitor; default 0.05). 0, or a monitor made with a person\'s own sign-in: free engines only' },
+    status: { type: 'string', enum: ['active', 'paused'] },
+} };
+const monitorView = { type: 'object', properties: {
+    id: { type: 'string', pattern: '^mon_' }, name: { type: 'string' }, search: { type: 'object' }, every: { type: 'string' }, max_cost_usd: { type: 'number' },
+    status: { type: 'string' }, billing: { type: 'string', enum: ['key', 'free_only'] }, next_run_at: { type: ['string', 'null'] }, last_run_at: { type: ['string', 'null'] },
+    last_error: { type: ['string', 'null'] }, runs: { type: 'integer' }, last_runs: { type: 'array', items: { type: 'object' } },
+} };
+const runView = { type: 'object', properties: { id: { type: 'string' }, started_at: { type: 'string' }, finished_at: { type: ['string', 'null'] }, status: { type: 'string', enum: ['running', 'ok', 'error'] },
+    found: { type: 'integer' }, new_count: { type: 'integer' }, cost_usd: { type: 'number' }, results: { type: 'array', items: { type: 'object' } }, error: { type: 'string' } } };
+const idParam = [{ in: 'path', name: 'id', required: true, schema: { type: 'string', pattern: '^mon_[0-9A-Z]{26}$' } }];
+paths['/v1/search/monitors'] = {
+    post: { operationId: 'createSearchMonitor', tags: ['exchange'], summary: 'Watch a search: run it on a schedule and get only what is new', security: [{ bearer: [] }],
+        description: 'Each run searches as its owner and keeps only the results no earlier run returned (by canonical address); new results go to the owner\'s Exchange webhooks as a search.monitor event (signed, retried). Made with an Exchange key, each run is held and settled on that key\'s monthly cap (at most max_cost_usd); made with a person\'s own sign-in, it runs on free engines only. At most 20 a person.',
+        requestBody: { required: true, ...json({ ...monitorBody, required: ['name', 'search'] }) }, responses: { 201: { description: 'The monitor (its first run is due now)', ...json(monitorView) }, ...errors } },
+    get: { operationId: 'listSearchMonitors', tags: ['exchange'], summary: 'Your search monitors', security: [{ bearer: [] }],
+        responses: { 200: { description: 'The monitors', ...json({ type: 'object', properties: { data: { type: 'array', items: monitorView } } }) }, ...errors } },
+};
+paths['/v1/search/monitors/{id}'] = {
+    get: { operationId: 'getSearchMonitor', tags: ['exchange'], summary: 'A search monitor and its last runs', security: [{ bearer: [] }], parameters: idParam, responses: { 200: { description: 'The monitor', ...json(monitorView) }, ...errors } },
+    patch: { operationId: 'updateSearchMonitor', tags: ['exchange'], summary: 'Change, pause or resume a monitor (a new search starts over)', security: [{ bearer: [] }], parameters: idParam,
+        requestBody: { required: true, ...json(monitorBody) }, responses: { 200: { description: 'The monitor', ...json(monitorView) }, ...errors } },
+    delete: { operationId: 'deleteSearchMonitor', tags: ['exchange'], summary: 'Remove a monitor and its runs', security: [{ bearer: [] }], parameters: idParam,
+        responses: { 200: { description: 'Removed', ...json({ type: 'object', properties: { id: { type: 'string' }, removed: { type: 'boolean' } } }) }, ...errors } },
+};
+paths['/v1/search/monitors/{id}/run'] = { post: { operationId: 'runSearchMonitor', tags: ['exchange'], summary: 'Run a monitor now, outside its schedule', security: [{ bearer: [] }], parameters: idParam,
+    responses: { 200: { description: 'The run: what was new and what it cost', ...json(runView) }, ...errors } } };
+paths['/v1/search/monitors/{id}/runs'] = { get: { operationId: 'listSearchMonitorRuns', tags: ['exchange'], summary: 'A monitor\'s runs, newest first', security: [{ bearer: [] }], parameters: [...idParam, { in: 'query', name: 'limit', schema: { type: 'integer', minimum: 1, maximum: 100 } }],
+    responses: { 200: { description: 'The runs', ...json({ type: 'object', properties: { data: { type: 'array', items: runView } } }) }, ...errors } } };
 paths['/v1/fetch'] = { post: {
     operationId: 'fetchSearchPage', tags: ['exchange'], summary: 'Read a public HTTPS page as text or Markdown', security: [{ bearer: [] }],
     description: 'engine: auto, openvibe-egress, deepseek or jina. Auto prefers an eligible personal reader key, otherwise free local egress. Remote reader targets pass the existing public DNS/address guard before submission. Direct reads recheck DNS at connect time. Remote reader redirects are subject to the provider security policy. Receipt and cap semantics match search.',
