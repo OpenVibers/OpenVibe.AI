@@ -1,0 +1,38 @@
+{
+ "response": {
+  "results": [
+   {
+    "id": "https://openalex.org/W1",
+    "doi": null,
+    "title": "Lantern",
+    "display_name": "Lantern",
+    "publication_date": "2026-11-08T12:00:00Z",
+    "primary_location": {
+     "landing_page_url": "https://example.org/article"
+    },
+    "abstract_inverted_index": {
+     "A": [
+      0
+     ],
+     "new": [
+      1
+     ],
+     "lantern": [
+      2
+     ]
+    },
+    "cited_by_count": 3,
+    "authorships": []
+   }
+  ]
+ },
+ "request": {
+  "host": "api.openalex.org",
+  "path": "/works",
+  "method": "GET"
+ },
+ "expected": {
+  "title": "Lantern",
+  "cost": 0
+ }
+}

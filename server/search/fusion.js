@@ -166,6 +166,41 @@ function excerpt(text, query, { max = 600 } = {}) {
 }
 
 /**
+ * Highlights (12-04, Exa's own word for it): the passages of a page that answer the query, several of them, in the
+ * page's order, within `max` characters in all. Each passage is one or two sentences; passages that share no word with
+ * the query, or overlap a better one, are left out. A page that answers nothing gives none.
+ */
+function highlights(text, query, { max = 1200, min = 0.25 } = {}) {
+    const q = words(query);
+    if (!q.size || !text) return [];
+    const sentences = decode(text).replace(/\r/g, '').split(/\n+|(?<=[.!?])\s+(?=[\p{Lu}\d“"(])/u)
+        .map((x) => x.replace(/\s+/g, ' ').trim()).filter((x) => x.length >= 25 && x.length <= 900 && prose(x));
+    const windows = [];
+    for (let i = 0; i < sentences.length; i++) {
+        for (let n = 1; n <= 2 && i + n <= sentences.length; n++) {
+            const p = sentences.slice(i, i + n).join(' ');
+            const w = words(p);
+            let hit = 0;
+            for (const x of q) if (w.has(x)) hit++;
+            windows.push({ i, n, p, score: hit / q.size - (n - 1) * 0.05 + Math.min(0.08, p.length / 8000) });
+        }
+    }
+    windows.sort((a, b) => b.score - a.score || a.i - b.i);
+    const taken = [];
+    let used = 0;
+    for (const w of windows) {
+        if (w.score < min) break;
+        if (taken.some((t) => w.i < t.i + t.n && t.i < w.i + w.n)) continue;
+        const room = max - used;
+        if (room < 60) break;
+        const p = w.p.length > room ? `${w.p.slice(0, room).replace(/\s+\S*$/, '')}…` : w.p;
+        taken.push({ ...w, p });
+        used += p.length;
+    }
+    return taken.sort((a, b) => a.i - b.i).map((t) => t.p);
+}
+
+/**
  * Does a result talk about the question at all? At least two of the question's words (or two in five, for a long one)
  * in its title, snippet or passage. One shared word is not enough: a search for a tile museum's hours matched a dress
  * and a Bluetooth tracker named "Tile" (11-20). Questions of one or two words are not judged. `share` asks for more
@@ -180,4 +215,4 @@ function onTopic(r, query, share = 0.4) {
     return hit >= Math.min(q.size, Math.max(2, Math.ceil(q.size * share)));
 }
 
-module.exports = { canonicalUrl, siteOf, similar, fuse, excerpt, onTopic, decode, words, TRACKING };
+module.exports = { canonicalUrl, siteOf, similar, fuse, excerpt, highlights, onTopic, decode, words, TRACKING };

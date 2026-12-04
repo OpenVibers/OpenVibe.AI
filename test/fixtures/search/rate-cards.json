@@ -245,6 +245,27 @@
             "unit": "result",
             "checked_on": "2026-11-13",
             "ceiling": "0"
+        },
+        "openalex": {
+            "price_per_1000": 0,
+            "price": "0",
+            "unit": "request",
+            "checked_on": "2026-12-04",
+            "ceiling": "0"
+        },
+        "hackernews": {
+            "price_per_1000": 0,
+            "price": "0",
+            "unit": "request",
+            "checked_on": "2026-12-04",
+            "ceiling": "0"
+        },
+        "nvd": {
+            "price_per_1000": 0,
+            "price": "0",
+            "unit": "request",
+            "checked_on": "2026-12-04",
+            "ceiling": "0"
         }
     }
 }
