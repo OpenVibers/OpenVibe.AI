@@ -186,6 +186,22 @@ Each answer has `title`, `published` (from the page's own metadata), `statuses` 
 `no_snapshot`, `archive_unavailable`, `budget`, `timeout`, `page_refused`) and a receipt with every read. A read now
 also answers `title`, `published`, `final_url`, `links` and `images` on `/v1/fetch`.
 
+## Monitors: a search on a schedule
+
+`POST /v1/search/monitors { "name", "search": { a /v1/search body }, "every": "1h" | "6h" | "12h" | "1d" | "1w" | "30d",
+"max_cost_usd" }` (`server/search/monitors.js`, 12-04, Exa's Monitors). Each run searches as its owner and keeps only
+the results no earlier run of the monitor returned (by canonical address; the first run's are all new). A run that
+finds something new sends `search.monitor` to the owner's Exchange webhooks (signed and retried like every Exchange
+event): `{ monitor: { id, name }, run: { id, at, new_count, cost_usd }, results: [up to 25] }`.
+
+- **Money:** made with an Exchange key, each run is held and settled on that key's monthly cap, never more than
+  `max_cost_usd` (0.05 by default, at most 5; 0 means free engines only). Made with a person's own sign-in, it runs on
+  free engines only.
+- **Fresh:** a run never answers from a cache (search v2's `cache: false`, which now also skips each engine's cache).
+- `GET /v1/search/monitors`, `GET|PATCH|DELETE /v1/search/monitors/:id` (a new `search` starts over; `status: paused`
+  waits), `POST /v1/search/monitors/:id/run` (now), `GET /v1/search/monitors/:id/runs` (newest first, the new results
+  kept with each). At most 20 a person; due monitors run once a minute.
+
 ## Search v2
 
 `POST /v1/search` with any of these fields runs search v2 (`server/search/multi.js`); a plain `{ q }` is still one

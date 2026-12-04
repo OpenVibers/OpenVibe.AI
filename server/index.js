@@ -312,6 +312,8 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     if (listen) userModules.start();
     // The signed webhook retry worker: never in test mode (tests call deliverDue with their own clock).
     if (listen && config.nodeEnv !== 'test') webhooks.start();
+    // Search monitors (server/search/monitors.js): due searches, once a minute.
+    if (listen && config.nodeEnv !== 'test' && app.locals.searchMonitors) app.locals.searchMonitors.start();
     if (listen) balance.start();
     let creditTimer = null;
     if (listen && config.balance.enabled) {
@@ -390,6 +392,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         batches.stop();
         batcher.stop();
         webhooks.stop();
+        if (app.locals.searchMonitors) app.locals.searchMonitors.stop();
         if (credits) credits.stopSettlements();
         if (jwks) jwks.stop();
         if (server) {

@@ -7,7 +7,7 @@ const { claimRequest } = require('./idempotency');
 const { createSearch, CHARGE } = require('../search');
 const { usdOf } = require('../search/rate-cards');
 const { createAssetEvents } = require('../search/events');
-function platform({ db, auth, clock, log, searchFetch, credentials, registry, env = process.env, publicBase, valkey = null, llm = null }) {
+function platform({ db, auth, clock, log, searchFetch, credentials, registry, env = process.env, publicBase, valkey = null, llm = null, webhooks = null }) {
     const keys = createKeys({ db, clock });
     const presets = require('../exchange/compat-presets').createCompatPresets(db);
     const search = createSearch({
@@ -22,6 +22,9 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         // Search v2's model steps (query rewrites, follow-ups, sourced answers): the deep dive's JSON model client.
         llm, log,
     });
+    // Search monitors (12-04, Exa's Monitors; server/search/monitors.js): searches on a schedule as their owner, billed to
+    // the Exchange key that made them (or on free engines only), new results to the owner's webhooks.
+    const monitors = require('../search/monitors').createMonitors({ db, search, keys, webhooks, now: () => clock.now(), log, CHARGE });
     const r = express.Router();
     const wrap = (fn) => async (req, res) => {
         try {
@@ -238,6 +241,19 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         searchLimit,
         wrap((req) => search.read(req.body || {}, searchContext(req))),
     );
+    // Search monitors: an Exchange key's monitor is billed to that key; a person's own runs on free engines only.
+    const monitorOwner = (req) => {
+        const subject = req.principal && req.principal.kind === 'user' ? req.principal.subject.id : null;
+        if (!subject) throw new AiError(403, 'search.monitor_owner', 'Monitors belong to a person: use an Exchange key or sign in');
+        return subject;
+    };
+    r.post('/v1/search/monitors', allow, wrap((req, res) => monitors.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((m) => { res.status(201); return m; })));
+    r.get('/v1/search/monitors', allow, wrap((req) => monitors.list(monitorOwner(req))));
+    r.get('/v1/search/monitors/:id', allow, wrap((req) => monitors.get(monitorOwner(req), req.params.id)));
+    r.patch('/v1/search/monitors/:id', allow, wrap((req) => monitors.update(monitorOwner(req), req.params.id, req.body || {})));
+    r.delete('/v1/search/monitors/:id', allow, wrap((req) => monitors.remove(monitorOwner(req), req.params.id)));
+    r.post('/v1/search/monitors/:id/run', allow, searchLimit, wrap((req) => monitors.runNow(monitorOwner(req), req.params.id)));
+    r.get('/v1/search/monitors/:id/runs', allow, wrap((req) => monitors.runs(monitorOwner(req), req.params.id, { limit: req.query.limit })));
     // Many pages read at once (12-04, Exa's Contents API; server/search/contents.js).
     r.post(
         '/v1/contents',
@@ -269,6 +285,14 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             const inference =
                 req.method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/completions', '/v1/embeddings', '/v1/images/generations'].includes(req.path);
             const models = req.method === 'GET' && ['/v1/models', '/v1/generation'].includes(req.path);
+            // A key manages its owner's search monitors (each run is billed to the key that made the monitor).
+            const monitorCall = /^\/v1\/search\/monitors(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|runs))?)?$/.test(req.path);
+            if (monitorCall) {
+                const key = await keys.resolve(token);
+                if (!key) throw new AiError(401, 'token.invalid', 'Invalid, expired or revoked Exchange key');
+                req.exchangePrincipal = { kind: 'user', sub: key.owner, subject: { type: 'user', id: key.owner }, ns: ['ai.*'], claims: {}, exchangeKeyId: key.id };
+                return next();
+            }
             if (!isSearch && !inference && !models)
                 throw new AiError(
                     403,
@@ -396,6 +420,6 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             sendError(res, e, req.ov, log);
         }
     }
-    return { router: r, keyMiddleware };
+    return { router: r, keyMiddleware, monitors };
 }
 module.exports = { platform };

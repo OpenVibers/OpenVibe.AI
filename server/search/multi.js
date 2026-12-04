@@ -384,7 +384,7 @@ function createMulti({ prepare, execute, llm = null, now = () => Date.now(), CHA
             if (spentNano() + held + ceiling > limitNano) { calls.push({ engine: c.a.id, query, status: 'skipped', reason: 'budget', results: 0, cost_usd: 0, time_ms: 0 }); return null; }
             held += ceiling;
             try {
-                const sub = await prepare('web', { ...v.single, q: query, engine: c.a.id, limit: Math.min(20, Math.max(5, v.limit)) }, ctx);
+                const sub = await prepare('web', { ...v.single, q: query, engine: c.a.id, limit: Math.min(20, Math.max(5, v.limit)), ...(v.cache === false ? { cache: false } : {}) }, ctx);
                 // Free work stops with the search (and the own index has its own short limit); a paid call finishes.
                 let running = execute(sub, usdOf(ceiling));
                 if (timeoutMs) running = Promise.race([running, new Promise((_, no) => setTimeout(() => no(Object.assign(new Error('timed out'), { code: 'timeout' })), timeoutMs).unref())]);
