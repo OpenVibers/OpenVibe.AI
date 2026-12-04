@@ -13,6 +13,12 @@
  *   exchange_search  POST /v1/search -- search v2 (plan AD.34): a depth (instant, fast, standard, deep), up to five more
  *                    queries merged and deduplicated, a sourced answer or JSON shaped by a schema, sites and a date
  *   exchange_fetch   POST /v1/fetch -- one public page as text, for reading a result in full
+ *   exchange_contents POST /v1/contents -- up to 20 pages at once: text, key passages, summaries, links, a past version
+ *   exchange_research POST /v1/search/research -- instructions in, a cited report (or a filled schema) out; waits for
+ *                    it up to wait_s, else answers the run's id to read later with { id }
+ *   exchange_list    POST /v1/search/lists -- a list found on the web (or your own names), each checked against
+ *                    conditions with its sources, columns filled; waits like exchange_research
+ *                    (12-04: Exa's MCP tools, web search, contents, research and Websets, all here)
  *
  * The server never stores a key, a prompt or an answer, and it does not answer a tool call without a token: a
  * missing token is refused before any request, and a 401 from the Exchange is refused back as the tool's error.
@@ -126,6 +132,58 @@ const TOOLS = [
             type: 'object', required: ['url'], properties: {
                 url: { type: 'string', maxLength: 8192, description: 'The https address' },
                 max_cost_usd: { type: 'number', minimum: 0 },
+            },
+        },
+    },
+    {
+        name: 'exchange_contents',
+        description: 'Read up to 20 public pages at once (12-04, like Exa\'s contents): each page\'s clean text, the passages that answer a query, a short summary, its links and pictures, more pages of the same site, or the page as it was on a past date (the Internet Archive). Billed at what the reads cost.',
+        inputSchema: {
+            type: 'object', required: ['urls'], properties: {
+                urls: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', maxLength: 2000 }, description: 'https addresses' },
+                text: { oneOf: [{ type: 'boolean' }, { type: 'object', properties: { max_characters: { type: 'integer', minimum: 200, maximum: 50000 } } }], description: 'The page text (the default when nothing else is asked)' },
+                highlights: { oneOf: [{ type: 'boolean' }, { type: 'object', properties: { max_characters: { type: 'integer', minimum: 100, maximum: 8000 }, query: { type: 'string', maxLength: 500 } } }], description: 'The passages that answer query' },
+                summary: { oneOf: [{ type: 'boolean' }, { type: 'object', properties: { query: { type: 'string', maxLength: 500 }, schema: { type: 'object' } } }], description: 'A short summary of each page (or an object shaped by schema)' },
+                query: { type: 'string', maxLength: 500, description: 'What the passages and summaries are about' },
+                max_age_hours: { type: 'integer', minimum: -1, maximum: 8760, description: '0: read it now; -1: only a kept read; default 24' },
+                links: { type: 'integer', minimum: 0, maximum: 100, description: 'Each page\'s links' },
+                images: { type: 'integer', minimum: 0, maximum: 50, description: 'Each page\'s pictures' },
+                subpages: { type: 'integer', minimum: 0, maximum: 10, description: 'More pages of the same site, followed from its links' },
+                as_of: { type: 'string', maxLength: 40, description: 'A date: the page as the Internet Archive kept it then' },
+                max_cost_usd: { type: 'number', minimum: 0 },
+            },
+        },
+    },
+    {
+        name: 'exchange_research',
+        description: 'Research a question on the live web (12-04, like Exa\'s Agent): questions are planned and searched with sources, gaps searched again at medium and high effort, then a report is written with every claim cited [n] (or output_schema filled, each field with its sources and confidence). It waits up to wait_s (default 120); a run still going answers its id: call again with { id } to read it. On a key it is billed at cost, never past max_cost_usd; on the person\'s own sign-in it searches free engines only.',
+        inputSchema: {
+            type: 'object', properties: {
+                instructions: { type: 'string', maxLength: 4000, description: 'What to find out' },
+                effort: { type: 'string', enum: ['minimal', 'low', 'medium', 'high'], description: 'minimal: one search; low (default): three; medium: four and a round for gaps; high: six deep searches and two rounds' },
+                output_schema: { type: 'object', description: 'A JSON schema of an object to fill instead of a report' },
+                max_cost_usd: { type: 'number', minimum: 0, maximum: 10 },
+                id: { type: 'string', pattern: '^sres_[0-9A-Z]{26}$', description: 'Read a run already started instead' },
+                wait_s: { type: 'integer', minimum: 0, maximum: 280, description: 'How long to wait for it to finish (default 120)' },
+            },
+        },
+    },
+    {
+        name: 'exchange_list',
+        description: 'Build a list from the web (12-04, like Exa\'s Websets): companies, people, papers, places… found by searching (or your own names in candidates), each checked against up to 5 conditions (yes, no or unknown, with the reason and sources) and up to 10 columns filled from its sources. It waits up to wait_s (default 120); a list still building answers its id: call again with { id } to read it.',
+        inputSchema: {
+            type: 'object', properties: {
+                query: { type: 'string', maxLength: 500, description: 'What the list is of' },
+                entity: { type: 'string', enum: ['company', 'person', 'paper', 'article', 'place', 'product', 'other'] },
+                criteria: { type: 'array', maxItems: 5, items: { type: 'string', maxLength: 300 }, description: 'Conditions each must meet' },
+                enrichments: { type: 'array', maxItems: 10, items: { type: 'object', required: ['name', 'instructions'], properties: { name: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,39}$' }, type: { type: 'string', enum: ['text', 'number', 'date', 'url', 'choice', 'yes_no'] }, instructions: { type: 'string', maxLength: 500 }, options: { type: 'array', items: { type: 'string' } } } }, description: 'Columns to fill' },
+                count: { type: 'integer', minimum: 5, maximum: 100 },
+                candidates: { type: 'array', maxItems: 100, items: { oneOf: [{ type: 'string' }, { type: 'object', properties: { name: { type: 'string' }, url: { type: 'string' } } }] }, description: 'Your own names: checked and filled in instead of searched for' },
+                exclude: { type: 'array', maxItems: 500, items: { type: 'string' }, description: 'Names never checked' },
+                max_cost_usd: { type: 'number', minimum: 0, maximum: 20 },
+                rejected: { type: 'boolean', description: 'Also answer the candidates that failed a condition, with why' },
+                id: { type: 'string', pattern: '^slst_[0-9A-Z]{26}$', description: 'Read a list already started instead' },
+                wait_s: { type: 'integer', minimum: 0, maximum: 280, description: 'How long to wait for it to finish (default 120)' },
             },
         },
     },
@@ -337,6 +395,45 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
             const data = await call('/v1/fetch', { method: 'POST', body, timeout: FETCH_TIMEOUT_MS });
             const full = text(data && data.text);
             return { url: (data && data.url) || parsed.href, text: full.slice(0, FETCH_TEXT_MAX), cut: full.length > FETCH_TEXT_MAX, receipt: data && data.receipt ? { id: data.receipt.id || null, cost_usd: data.receipt.cost_usd == null ? null : data.receipt.cost_usd } : null };
+        }
+        if (name === 'exchange_contents') {
+            const a = args && typeof args === 'object' ? args : {};
+            if (!Array.isArray(a.urls) || !a.urls.length || a.urls.length > 20) throw new McpError('urls is a list of 1–20 https addresses', 'input.invalid');
+            const body = {};
+            for (const k of ['urls', 'text', 'highlights', 'summary', 'query', 'max_age_hours', 'links', 'images', 'subpages', 'as_of', 'max_cost_usd']) if (a[k] != null) body[k] = a[k];
+            const data = await call('/v1/contents', { method: 'POST', body, timeout: FETCH_TIMEOUT_MS * 2 });
+            const results = (data && Array.isArray(data.results) ? data.results : []).map((r) => (r && typeof r.text === 'string' && r.text.length > FETCH_TEXT_MAX ? { ...r, text: r.text.slice(0, FETCH_TEXT_MAX), cut: true } : r));
+            return { results, statuses: (data && data.statuses) || [], receipt: data && data.receipt ? { id: data.receipt.id || null, cost_usd: data.receipt.cost_usd } : null };
+        }
+        if (name === 'exchange_research' || name === 'exchange_list') {
+            const research = name === 'exchange_research';
+            const a = args && typeof args === 'object' ? args : {};
+            const path = research ? '/v1/search/research' : '/v1/search/lists';
+            const wait = a.wait_s == null ? 120 : Number(a.wait_s);
+            if (!Number.isInteger(wait) || wait < 0 || wait > 280) throw new McpError('wait_s is 0–280', 'input.invalid');
+            const read = (id) => call(`${path}/${encodeURIComponent(id)}${!research && a.rejected ? '?rejected=1' : ''}`);
+            let run;
+            if (a.id != null) {
+                if (!(research ? /^sres_[0-9A-Z]{26}$/ : /^slst_[0-9A-Z]{26}$/).test(text(a.id))) throw new McpError(`id is a ${research ? 'research run' : 'list'} id`, 'input.invalid');
+                run = await read(text(a.id));
+            } else {
+                const fields = research ? ['instructions', 'effort', 'output_schema', 'max_cost_usd'] : ['query', 'entity', 'criteria', 'enrichments', 'count', 'candidates', 'exclude', 'max_cost_usd'];
+                const body = {};
+                for (const k of fields) if (a[k] != null) body[k] = a[k];
+                if (research ? !body.instructions : !body.query) throw new McpError(research ? 'instructions say what to find out' : 'query says what the list is of', 'input.invalid');
+                run = await call(path, { method: 'POST', body });
+            }
+            const open = (r) => r && ['queued', 'planning', 'searching', 'reflecting', 'writing', 'discovering', 'verifying'].includes(r.status);
+            const until = Date.now() + wait * 1000;
+            while (open(run) && Date.now() < until) {
+                await new Promise((ok) => setTimeout(ok, Math.min(3000, Math.max(0, until - Date.now()))));
+                run = await read(run.id);
+            }
+            if (research && run) {
+                const { events, ...rest } = run;
+                return { ...rest, ...(open(run) ? { note: `still working: call exchange_research again with { "id": "${run.id}" }` } : {}), steps: (events || []).map((e) => e.type) };
+            }
+            return { ...run, ...(open(run) ? { note: `still building: call exchange_list again with { "id": "${run.id}" }` } : {}) };
         }
         if (name === 'exchange_usage') {
             const a = args && typeof args === 'object' ? args : {};

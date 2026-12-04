@@ -805,7 +805,11 @@ data policy), `exchange_chat` (one completion on the person's allowance, or thei
 `credential` names a provider), `exchange_search` (search v2: `depth` instant/fast/standard/deep, up to five more
 `queries` merged and deduplicated, `output` results/answer/structured, sites and a date; each result names the engines
 that agreed and carries the passage that answers, and the receipt names any call the budget left out),
-`exchange_fetch` (one public https page as text, cut at 60,000 characters) and `exchange_usage` (the person's own
+`exchange_fetch` (one public https page as text, cut at 60,000 characters), `exchange_contents` (up to 20 pages at
+once: text, key passages, summaries, links, a past version), `exchange_research` (instructions in, a cited report or a
+filled schema out; it waits up to `wait_s`, else answers the run's id to read later with `{ id }`), `exchange_list`
+(a list found on the web or given as `candidates`, each checked against conditions with its sources, columns filled;
+waits the same way) and `exchange_usage` (the person's own
 requests, tokens and spend by day and model, from `GET /api/v1/exchange/me/usage`). `exchange_models` is public; the
 others refuse a call without a token before any request, and a 401 from the Exchange is refused back as the tool's
 error. A bad search argument is refused before anything is spent. The token is never printed,
