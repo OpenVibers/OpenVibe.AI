@@ -137,6 +137,11 @@ function prose(s) {
     const w = s.split(/\s+/).filter(Boolean);
     if (w.length < 6) return false;
     const capped = w.filter((x) => /^[\p{Lu}]/u.test(x)).length / w.length;
+    // Data, not words (12-04, a live highlight was Wikipedia's citation JSON and a BibTeX line): code-like marks, or too
+    // few letters for the length.
+    if (/[{}]|":|=\s*["{]|\\"|<\/?[a-z]/i.test(s)) return false;
+    const letters = (s.match(/\p{L}/gu) || []).length;
+    if (letters / s.length < 0.6) return false;
     return capped < 0.6 && /[.!?:;)]$|[,;]/.test(s.trim());
 }
 /**

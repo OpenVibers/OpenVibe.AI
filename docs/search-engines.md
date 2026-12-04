@@ -167,6 +167,25 @@ Every provider API call uses a module-owned host allowlist, HTTPS, disabled redi
 
 `ov test search-adapters search-image-adapters search-download-event search-routing search-attempts search-rate-cards exchange-platform openapi me-credentials credentials ssrf` uses saved synthetic answers in `test/fixtures/search/` and injected transports; it needs no provider accounts, keys or internet access.
 
+## Contents: many pages at once
+
+`POST /v1/contents { "urls": [up to 20] }` (`server/search/contents.js`, 12-04, Exa's Contents API) reads pages you
+already have, through the same readers as `/v1/fetch` (OpenVibe's free reader first):
+
+| Field | What it does |
+|---|---|
+| `text` | `true` or `{ "max_characters": 200–50000 }`: the page text (answered when nothing else is asked) |
+| `highlights` | `true` or `{ "max_characters", "query" }`: the passages that answer `query`, in page order |
+| `summary` | `true` or `{ "query", "schema" }`: a short summary of each page, or an object shaped by `schema` (one model step) |
+| `links`, `images` | how many of each page's links (`{ url, text }`) and pictures |
+| `subpages`, `subpage_target` | up to 10 more pages of the same site, followed from each page's links, those whose address or words have the target words first |
+| `max_age_hours` | `-1` only a read kept here (one process, the last 500), `0` read now, else a kept read younger than this (default 24) |
+| `as_of` | a date or date-time: the Internet Archive's newest snapshot at or before it, read without its toolbar (`snapshot { url, at }`) |
+
+Each answer has `title`, `published` (from the page's own metadata), `statuses` for every address (`not_kept`,
+`no_snapshot`, `archive_unavailable`, `budget`, `timeout`, `page_refused`) and a receipt with every read. A read now
+also answers `title`, `published`, `final_url`, `links` and `images` on `/v1/fetch`.
+
 ## Search v2
 
 `POST /v1/search` with any of these fields runs search v2 (`server/search/multi.js`); a plain `{ q }` is still one

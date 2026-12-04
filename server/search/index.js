@@ -14,6 +14,7 @@ const { createCircuit } = require('./circuit');
 const { createSearchCache, keyOf: searchCacheKey, policyFor: cachePolicyFor } = require('./cache');
 const { redactError } = require('../redact');
 const { createMulti, isMulti } = require('./multi');
+const { createContents } = require('./contents');
 const adapters = ['openverse', 'commons', 'searxng', 'openvibe', 'iconify',
     'deepseek', 'brave', 'exa', 'tavily', 'serper', 'serpapi', 'jina',
     'openvibe-egress', 'perplexity', 'kagi', 'google', 'unsplash', 'pexels', 'pixabay', 'brave-images',
@@ -282,7 +283,9 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     // v2 (multi.js): depth, several queries and engines merged, answers. Any v2 field in the request turns it on; the
     // v1 planner and executor run every engine call it makes.
     let multi = null;
+    let contents = null;
     async function prepare(kind, body, context = {}) {
+        if (kind === 'contents') return contents.prepareContents(body, context);
         if (isMulti(body)) return multi.prepareMulti(kind, body, context);
         return prepareOne(kind, body, context);
     }
@@ -515,8 +518,12 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                         : (c.estimateNano == null ? 0n : c.estimateNano);
                 const results = plan.kind === 'fetch' ? null : normalize(rows, c.a.id, plan.kind, plan.b, c.a);
                 const rec = receipt(plan, c.a.id, costNano + incurredNano, start, [...attempts, attempt(c, 'ok', attemptStart, rateCards.usdOf(costNano))], c.a.class, c.card, c.ceilingNano, kept ? { hit: false } : null);
+                // A read says what the page said of itself when the reader saw it (12-04: title, date, links, pictures).
                 const out = plan.kind === 'fetch'
-                    ? { url: plan.b.url, text: String(raw.text || '').slice(0, 200000), receipt: rec }
+                    ? { url: plan.b.url, text: String(raw.text || '').slice(0, 200000), receipt: rec,
+                        ...(raw.title ? { title: String(raw.title).slice(0, 300) } : {}), ...(raw.published ? { published: String(raw.published).slice(0, 40) } : {}),
+                        ...(raw.url && raw.url !== plan.b.url ? { final_url: String(raw.url) } : {}),
+                        ...(Array.isArray(raw.links) ? { links: raw.links.slice(0, 200) } : {}), ...(Array.isArray(raw.images) ? { images: raw.images.slice(0, 60) } : {}) }
                     : { results, receipt: rec };
                 if (plan.kind !== 'fetch' && !searchContract.check(plan.kind === 'web' ? 'web' : 'images', out).valid) throw new Error('Invalid search response');
                 // A miss stores the normalized results for as long as the provider's own terms allow.
@@ -563,6 +570,10 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
             kept: measured.kept,
         };
     }
+    /** POST /v1/contents (server/search/contents.js): many pages read at once. */
+    async function readContents(body, context = {}) {
+        return contents.executeContents(context.plan || await prepare('contents', body, context), context.budget);
+    }
     async function read(body, context = {}) {
         const b = typeof body === 'string' ? { url: body } : body;
         return execute(context.plan || await prepare('fetch', b, context), context.budget);
@@ -602,6 +613,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         return a.image(id, { fetchImpl });
     }
     multi = createMulti({ prepare: prepareOne, execute, llm, now, CHARGE, usdOf: rateCards.usdOf, log });
-    return { engines, depths, search, read, prepare, trackDownload, pixabayImage };
+    contents = createContents({ prepare: prepareOne, execute, llm, now, CHARGE, usdOf: rateCards.usdOf, fetchImpl, log });
+    return { engines, depths, search, read, contents: readContents, prepare, trackDownload, pixabayImage };
 }
 module.exports = { createSearch, adapters, credentialId, CHARGE, rightsOf, shortQuery };
