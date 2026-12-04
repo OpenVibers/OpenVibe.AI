@@ -85,7 +85,7 @@ t.test('initialize and tools/list', async () => {
     assert.strictEqual(init.result.protocolVersion, '2024-11-05');
     assert.strictEqual(init.result.serverInfo.name, 'openvibe-exchange');
     const list = await mcp.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.deepStrictEqual(list.result.tools.map((x) => x.name).sort(), ['exchange_chat', 'exchange_fetch', 'exchange_models', 'exchange_search', 'exchange_usage']);
+    assert.deepStrictEqual(list.result.tools.map((x) => x.name).sort(), ['exchange_chat', 'exchange_contents', 'exchange_fetch', 'exchange_list', 'exchange_models', 'exchange_research', 'exchange_search', 'exchange_usage']);
     assert.strictEqual(await mcp.handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
     assert.strictEqual((await mcp.handle({ jsonrpc: '2.0', id: 3, method: 'nope' })).error.code, -32601);
 });
