@@ -31,6 +31,9 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     const lists = require('../search/lists').createLists({ db, search, llm, keys, now: () => clock.now(), log, CHARGE });
     // Research runs (12-04, Exa's Agent; server/search/research.js): instructions in, a cited report or a filled schema out.
     const research = require('../search/research').createResearch({ db, search, llm, keys, now: () => clock.now(), log, CHARGE });
+    // Exa-compatible search (12-04, "Even implement [Exa]"; server/search/exa-compat.js): Exa's SDKs with our base URL.
+    const exa = require('../search/exa-compat');
+    const exaCompat = exa.createExaCompat({ db, search, keys, CHARGE, now: () => clock.now() });
     const r = express.Router();
     const wrap = (fn) => async (req, res) => {
         try {
@@ -283,6 +286,15 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     });
     r.post('/v1/search/lists/:id/cancel', allow, wrap((req) => lists.cancel(monitorOwner(req), req.params.id)));
     r.delete('/v1/search/lists/:id', allow, wrap((req) => lists.remove(monitorOwner(req), req.params.id)));
+    // Exa's API, answered by ours: /exa/search, /exa/findSimilar, /exa/contents, /exa/answer. Errors as Exa answers them.
+    for (const [path, call] of [['/exa/search', 'search'], ['/exa/findSimilar', 'findSimilar'], ['/exa/contents', 'contents'], ['/exa/answer', 'answer']]) {
+        r.post(path, allow, searchLimit, async (req, res) => {
+            try {
+                const who = { owner: monitorOwner(req), keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null };
+                res.set('Cache-Control', 'no-store').json(await exaCompat[call](req.body || {}, who));
+            } catch (err) { exa.exaError(res, err); }
+        });
+    }
     // Research runs: an Exchange key's run holds its max_cost_usd on the key while it runs; a person's searches free engines.
     r.post('/v1/search/research', allow, searchLimit, wrap((req, res) => research.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((x) => { res.status(201); return x; })));
     r.get('/v1/search/research', allow, wrap((req) => research.list(monitorOwner(req))));
@@ -318,6 +330,9 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     );
     // Exchange keys only enter inference and the search surface. They never authorize management routes.
     async function keyMiddleware(req, res, next) {
+        // Exa's SDKs send their key as x-api-key: on /exa/* an Exchange key there counts as a Bearer token.
+        const exaCall = req.method === 'POST' && ['/exa/search', '/exa/findSimilar', '/exa/contents', '/exa/answer'].includes(req.path);
+        if (exaCall && !req.headers.authorization && /^ovx_/.test(String(req.headers['x-api-key'] || ''))) req.headers.authorization = `Bearer ${req.headers['x-api-key']}`;
         const token = String(req.headers.authorization || '').replace(
             /^Bearer /,
             '',
@@ -345,7 +360,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                 || /^\/v1\/search\/batches(\/sbat_[0-9A-HJKMNP-TV-Z]{26}(\/(results|cancel))?)?$/.test(req.path)
                 || /^\/v1\/search\/lists(\/slst_[0-9A-HJKMNP-TV-Z]{26}(\/(items\.csv|cancel))?)?$/.test(req.path)
                 || /^\/v1\/search\/research(\/sres_[0-9A-HJKMNP-TV-Z]{26}(\/(events|cancel))?)?$/.test(req.path);
-            if (monitorCall) {
+            if (monitorCall || exaCall) {
                 const key = await keys.resolve(token);
                 if (!key) throw new AiError(401, 'token.invalid', 'Invalid, expired or revoked Exchange key');
                 req.exchangePrincipal = { kind: 'user', sub: key.owner, subject: { type: 'user', id: key.owner }, ns: ['ai.*'], claims: {}, exchangeKeyId: key.id };

@@ -212,6 +212,25 @@ started. Made with an Exchange key, each item is held and settled on that key at
 the batch's `max_cost_usd` (default 1, at most 50) is spent; made with a person's own sign-in, every search runs on
 free engines only. Kept 7 days; at most 5 running at once.
 
+## Exa-compatible: Exa's SDKs, our engines
+
+`server/search/exa-compat.js` (12-04, the owner: "Even implement [Exa]"): code written for Exa's API works against
+Exchange by changing the base URL to `https://api.openvibe.exchange/exa` and the key to an Exchange key
+(`new Exa(process.env.OPENVIBE_EXCHANGE_KEY, 'https://api.openvibe.exchange/exa')` in exa-js; `Exa(api_key=…,
+base_url=…)` in exa-py). The key may come as Exa sends it (`x-api-key`) or as a Bearer token.
+
+| Exa | Ours |
+| --- | --- |
+| `POST /exa/search` | search v2: `type` instant/lite → instant, fast/keyword/auto → fast, neural/hybrid/deep-lite → standard, deep → deep; `numResults` (≤ 50), domains (≤ 20 each), published dates, `category`, `includeText`/`excludeText`, `objective` + `systemPrompt`, `additionalQueries`, `outputSchema` (text → a sourced answer, object → structured with grounding), `decisions` (noul → yes_no), `contents.text/highlights/summary` |
+| `POST /exa/findSimilar` | search v2's `similar_to` (`excludeSourceDomain` leaves the page's site out) |
+| `POST /exa/contents` | `/v1/contents`: `urls` or `ids` (≤ 20), text, highlights, summary, `maxAgeHours` (or `livecrawl: "always"`), `subpages`, `subpageTarget`, `extras.links`/`imageLinks`, `snapshotAsOf` (the Internet Archive); `statuses` per URL |
+| `POST /exa/answer` | search v2 at standard with a sourced answer (or `outputSchema` filled); `citations` as results; not streamed |
+
+Responses carry Exa's shapes (`requestId`, `results[].id/url/title/publishedDate/text/highlights/summary`,
+`costDollars.total`, `output.content/grounding` with low/medium/high confidence). A field we do not have is named in
+`warnings` (`IGNORED_FIELD`), never dropped silently. Errors answer `{ requestId, error, tag }`. Each call is held and
+settled on the key at what it cost; with a person's own sign-in it runs on free engines only.
+
 ## Research: instructions in, a cited report out
 
 `POST /v1/search/research { "instructions", "effort": "minimal" | "low" | "medium" | "high", "output_schema",
