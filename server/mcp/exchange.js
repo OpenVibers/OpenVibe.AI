@@ -17,6 +17,7 @@
  * The server never stores a key, a prompt or an answer, and it does not answer a tool call without a token: a
  * missing token is refused before any request, and a 401 from the Exchange is refused back as the tool's error.
  */
+const { CATEGORY_NAMES } = require('../search/extras');
 const pkg = require('../../package.json');
 
 const MCP_PROTOCOL = '2024-11-05';
@@ -81,7 +82,7 @@ const TOOLS = [
     },
     {
         name: 'exchange_search',
-        description: "Search the live web through OpenVibe.Exchange on the person's account. depth: instant (one engine, about 1 s), fast (two engines merged, the default), standard (three engines, rewritten queries, the best pages read for the passage that answers), deep (plus a second round for what is missing). output: results (a merged, deduplicated list; each result names the engines that agreed), answer (a short answer citing [n] results), structured (JSON shaped by `schema`, from the sources only). Cost is held up front and capped by max_cost_usd; the receipt says what was charged. To spend less: max_time_ms answers with what was found by then (charged only what ran), free_only uses only engines that cost nothing, steps turns a depth's rewrites, second round and page reads up or down. OpenVibe's own index (deals, jobs, tours, reviews, the network's pages) is searched alongside for free, and the same search again within minutes is answered free from memory.",
+        description: "Search the live web through OpenVibe.Exchange on the person's account. depth: instant (one engine, about 1 s), fast (two engines merged, the default), standard (three engines, rewritten queries, the best pages read for the passage that answers), deep (plus a second round for what is missing). output: results (a merged, deduplicated list; each result names the engines that agreed), answer (a short answer citing [n] results), structured (JSON shaped by `schema`, from the sources only). Cost is held up front and capped by max_cost_usd; the receipt says what was charged. To spend less: max_time_ms answers with what was found by then (charged only what ran), free_only uses only engines that cost nothing, steps turns a depth's rewrites, second round and page reads up or down. OpenVibe's own index (deals, jobs, tours, reviews, the network's pages) is searched alongside for free, and the same search again within minutes is answered free from memory. Also: category (news, tech_news, research, company, people, code, financial, pdf, security, personal_site, podcast) aims the search at that kind of page and its free indexes; highlights / text / summary add each result's answering passages, page text or a summary; include_text / exclude_text keep or drop pages by phrase; from / to bound the dates; objective says what the search is for; similar_to finds pages like a page; decisions answers typed questions (yes_no, choice, score, number, text) about what was found, with a confidence and sources; structured output names the sources behind each field (grounding).",
         inputSchema: {
             type: 'object', properties: {
                 q: { type: 'string', maxLength: 500, description: 'The question or query' },
@@ -104,7 +105,17 @@ const TOOLS = [
                         rerank: { type: 'boolean', description: 'Order the top results by meaning' },
                     },
                 },
-                model: { type: 'string', maxLength: 100, description: 'For output answer or structured: the model to prefer (e.g. deepseek/deepseek-flash)' },
+                model: { type: 'string', maxLength: 100, description: 'For output answer or structured, summary or decisions: the model to prefer (e.g. deepseek/deepseek-flash)' },
+                category: { type: 'string', enum: CATEGORY_NAMES, description: 'Aim at one kind of page: its sites, its words and its free index (research: OpenAlex; tech_news: Hacker News; security: NVD), its pages first' },
+                highlights: { oneOf: [{ type: 'boolean' }, { type: 'object', properties: { max_characters: { type: 'integer', minimum: 100, maximum: 8000 } } }], description: "Each result's passages that answer the query (the pages are read)" },
+                text: { oneOf: [{ type: 'boolean' }, { type: 'object', properties: { max_characters: { type: 'integer', minimum: 200, maximum: 20000 } } }], description: "Each read result's page text" },
+                summary: { oneOf: [{ type: 'boolean' }, { type: 'object', properties: { query: { type: 'string', maxLength: 500 }, schema: { type: 'object' } } }], description: 'A short summary of each read result (or an object shaped by schema)' },
+                include_text: { type: 'array', maxItems: 5, items: { type: 'string', maxLength: 100 }, description: 'Phrases every result must contain' },
+                exclude_text: { type: 'array', maxItems: 5, items: { type: 'string', maxLength: 100 }, description: 'Phrases no result may contain' },
+                to: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Nothing published after this day, YYYY-MM-DD' },
+                objective: { type: 'string', maxLength: 1000, description: 'What the search is for: which pages should rank first, what to pull from them' },
+                similar_to: { type: 'string', maxLength: 2000, description: "A page's https address: find pages like it (q is then optional)" },
+                decisions: { type: 'object', description: 'Typed questions about what is found: { prompt?, questions: { name: { type: yes_no | choice | score | number | text, instructions, criteria? } } } (choice: { option: meaning }; score: levels, lowest first)' },
             },
         },
     },
@@ -214,7 +225,9 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
             const more = a.queries.map((x) => text(x).trim()).filter(Boolean).map((x) => x.slice(0, 500));
             if (more.length) body.queries = more;
         }
-        if (!body.q && !body.queries) throw new McpError('exchange_search needs q (or queries)', 'input.invalid');
+        // Exa's fields (12-04): Exchange checks them and says what is wrong (a 422 with the reason).
+        for (const k of ['category', 'highlights', 'text', 'summary', 'include_text', 'exclude_text', 'to', 'objective', 'similar_to', 'decisions']) if (a[k] != null) body[k] = a[k];
+        if (!body.q && !body.queries && !body.similar_to) throw new McpError('exchange_search needs q (or queries, or similar_to)', 'input.invalid');
         const depth = a.depth == null ? 'fast' : text(a.depth);
         if (!DEPTHS.includes(depth)) throw new McpError(`depth is ${DEPTHS.join(', ')}`, 'input.invalid');
         body.depth = depth;

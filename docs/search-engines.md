@@ -186,6 +186,20 @@ engine. The page is [openvibe.exchange/search](https://openvibe.exchange/search)
 | `steps` | `{ "rewrites": 0–5, "second_round": 0–5, "pages_read": 0–10, "rerank": true/false }`: the depth's steps, changed for this search |
 | `model` | for `answer` or `structured`: the model to prefer (default `deepseek/deepseek-flash`) |
 | `own_index`, `cache` | `false` leaves OpenVibe's own index out, or never answers from memory |
+| `category` | `news`, `tech_news`, `research`, `company`, `people`, `code`, `financial`, `pdf`, `security`, `personal_site`, `podcast`: one more query with the category's words, searches on its sites, its free vertical index (research: OpenAlex; tech_news: Hacker News; security: NVD), and its pages ranked first; Exa is told the category in its own words |
+| `highlights` | `true` or `{ "max_characters": 100–8000 }`: every result gets the passages of its page that answer the query, in page order |
+| `text` | `true` or `{ "max_characters": 200–20000 }`: every read result gets its page text |
+| `summary` | `true` or `{ "query", "schema" }`: every read result gets a short summary, or an object shaped by `schema` (one model step) |
+| `include_text`, `exclude_text` | up to 5 phrases each: every result must contain / must not contain them (checked on the page when it was read) |
+| `to` | YYYY-MM-DD: nothing published after it (with `from`, a date range) |
+| `objective` | what the search is for: steers the rewrites, the ranking by meaning, and every written answer, summary and decision |
+| `similar_to` | a page's https address: the page is read, queries for pages like it are written, and the search runs on them (`q` optional; the page and its site are left out) |
+| `decisions` | typed questions about what was found: `{ "prompt", "questions": { "<name>": { "type": "yes_no" \| "choice" \| "score" \| "number" \| "text", "instructions", "criteria" } } }`; each answer has its value, a confidence, probabilities (yes/no, choice, score), its sources and a reason |
+
+With `output: "structured"` the answer also has `grounding`: for each field the model filled, its path, the sources
+behind it and a confidence. Highlights, page text, summaries and the text filters read every result shown (up to ten).
+These fields came from a feature-by-feature comparison with Exa (2026-12-04): categories, highlights, summaries, phrase
+filters, a date range, an objective, find-similar, Decisions and field-level grounding.
 
 How it runs:
 

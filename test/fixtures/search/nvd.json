@@ -1,0 +1,28 @@
+{
+ "response": {
+  "vulnerabilities": [
+   {
+    "cve": {
+     "id": "CVE-2026-0001",
+     "published": "2026-11-08T12:00:00Z",
+     "descriptions": [
+      {
+       "lang": "en",
+       "value": "A new lantern"
+      }
+     ],
+     "metrics": {}
+    }
+   }
+  ]
+ },
+ "request": {
+  "host": "services.nvd.nist.gov",
+  "path": "/rest/json/cves/2.0",
+  "method": "GET"
+ },
+ "expected": {
+  "title": "CVE-2026-0001",
+  "cost": 0
+ }
+}

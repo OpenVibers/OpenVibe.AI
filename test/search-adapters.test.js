@@ -46,8 +46,9 @@ const json = value => new Response(JSON.stringify(value), { status: 200 });
         assert.ok(!JSON.stringify(out).includes(KEY));
         if (kind === 'web') {
             // Wikipedia's results are its articles: the address is the article's, and an article has no publication date.
-            assert.equal(out.results[0].url, a.id === 'wikipedia' ? 'https://en.wikipedia.org/wiki/Lantern' : 'https://example.org/article');
-            assert.equal(out.results[0].snippet, 'A new lantern', a.id);
+            // NVD's results are its CVE pages; a Hacker News story says how much it was discussed after its text.
+            assert.equal(out.results[0].url, a.id === 'wikipedia' ? 'https://en.wikipedia.org/wiki/Lantern' : a.id === 'nvd' ? 'https://nvd.nist.gov/vuln/detail/CVE-2026-0001' : 'https://example.org/article');
+            assert.equal(out.results[0].snippet, a.id === 'hackernews' ? 'A new lantern (10 points, 2 comments on Hacker News)' : 'A new lantern', a.id);
             assert.equal(out.results[0].published, ['google', 'meta', 'dataforseo', 'wikipedia'].includes(a.id) ? null : '2026-11-08T12:00:00Z');
         } else if (kind === 'images' || kind === 'reverse_image') {
             const row = out.results[0];
@@ -118,7 +119,7 @@ const json = value => new Response(JSON.stringify(value), { status: 200 });
         if (a.freshness.length) {
             await search.search(kind, { q: 'lantern', engine: a.id, freshness: 'day' });
             const last = calls.at(-1), sent = last.u.href + (last.init.body || '');
-            assert.match(sent, /after|freshness|PublishedDate|time_range|tbs|dateRestrict|since/);
+            assert.match(sent, /after|freshness|PublishedDate|time_range|tbs|dateRestrict|since|created_at/);
         }
     }
     for (const id of ['deepseek', 'jina']) {

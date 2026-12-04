@@ -94,6 +94,42 @@ const TERMS = Object.freeze({
             + 'share-alike; the API asks for a descriptive User-Agent and one request at a time (mediawiki.org API:Etiquette). '
             + 'Wikimedia keeps request logs under its privacy policy.',
     },
+    openalex: {
+        reviewed_on: '2026-12-04',
+        source: 'https://help.openalex.org/hc/en-us/articles/24397285563671-About-the-data',
+        storage: 'allowed',
+        query_retention: 'retained',
+        ai_use: true,
+        resale: 'allowed',
+        cache: { scope: 'shared', ttl_s: 86400 },
+        cache_clause: 'The catalog is CC0 (no rights reserved) and the results are public scholarly records: kept a day for anyone.',
+        clauses: 'OpenAlex data is released under CC0; the API is free without a key (a polite daily limit of 100,000 calls). '
+            + 'Each result links the work (its DOI or landing page), the attribution scholarship expects.',
+    },
+    hackernews: {
+        reviewed_on: '2026-12-04',
+        source: 'https://hn.algolia.com/api',
+        storage: 'allowed',
+        query_retention: 'retained',
+        ai_use: true,
+        resale: 'unknown',
+        cache: { scope: 'shared', ttl_s: 600 },
+        cache_clause: 'Public stories and their counts, which change by the minute: kept ten minutes for anyone.',
+        clauses: 'Algolia\'s public Hacker News Search API is free without a key (10,000 requests an hour per address). Stories '
+            + 'and comments are the posters\' (Y Combinator\'s site terms); results link the story and its discussion.',
+    },
+    nvd: {
+        reviewed_on: '2026-12-04',
+        source: 'https://nvd.nist.gov/developers/terms-of-use',
+        storage: 'allowed',
+        query_retention: 'retained',
+        ai_use: true,
+        resale: 'allowed',
+        cache: { scope: 'shared', ttl_s: 3600 },
+        cache_clause: 'US government data in the public domain: kept an hour for anyone.',
+        clauses: 'NVD data is a work of the US government, not subject to copyright in the US; NIST asks for a notice that a '
+            + 'product uses the NVD API but is not endorsed by NVD, and limits keyless use to 5 requests in 30 seconds.',
+    },
     mojeek: {
         reviewed_on: '2026-11-13',
         source: 'https://www.mojeek.com/about/legal/api-terms.html',
