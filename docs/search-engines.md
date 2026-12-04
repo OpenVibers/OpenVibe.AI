@@ -212,6 +212,41 @@ started. Made with an Exchange key, each item is held and settled on that key at
 the batch's `max_cost_usd` (default 1, at most 50) is spent; made with a person's own sign-in, every search runs on
 free engines only. Kept 7 days; at most 5 running at once.
 
+## Exa-compatible: Exa's SDKs, our engines
+
+`server/search/exa-compat.js` (12-04, the owner: "Even implement [Exa]"): code written for Exa's API works against
+Exchange by changing the base URL to `https://api.openvibe.exchange/exa` and the key to an Exchange key
+(`new Exa(process.env.OPENVIBE_EXCHANGE_KEY, 'https://api.openvibe.exchange/exa')` in exa-js; `Exa(api_key=…,
+base_url=…)` in exa-py). The key may come as Exa sends it (`x-api-key`) or as a Bearer token.
+
+| Exa | Ours |
+| --- | --- |
+| `POST /exa/search` | search v2: `type` instant/lite → instant, fast/keyword/auto → fast, neural/hybrid/deep-lite → standard, deep → deep; `numResults` (≤ 50), domains (≤ 20 each), published dates, `category`, `includeText`/`excludeText`, `objective` + `systemPrompt`, `additionalQueries`, `outputSchema` (text → a sourced answer, object → structured with grounding), `decisions` (noul → yes_no), `contents.text/highlights/summary` |
+| `POST /exa/findSimilar` | search v2's `similar_to` (`excludeSourceDomain` leaves the page's site out) |
+| `POST /exa/contents` | `/v1/contents`: `urls` or `ids` (≤ 20), text, highlights, summary, `maxAgeHours` (or `livecrawl: "always"`), `subpages`, `subpageTarget`, `extras.links`/`imageLinks`, `snapshotAsOf` (the Internet Archive); `statuses` per URL |
+| `POST /exa/answer` | search v2 at standard with a sourced answer (or `outputSchema` filled); `citations` as results; not streamed |
+
+Responses carry Exa's shapes (`requestId`, `results[].id/url/title/publishedDate/text/highlights/summary`,
+`costDollars.total`, `output.content/grounding` with low/medium/high confidence). A field we do not have is named in
+`warnings` (`IGNORED_FIELD`), never dropped silently. Errors answer `{ requestId, error, tag }`. Each call is held and
+settled on the key at what it cost; with a person's own sign-in it runs on free engines only.
+
+## Research: instructions in, a cited report out
+
+`POST /v1/search/research { "instructions", "effort": "minimal" | "low" | "medium" | "high", "output_schema",
+"max_cost_usd" }` (`server/search/research.js`, 12-04, Exa's Agent). It runs in the background a step at a time:
+1. **Plan:** a model breaks the instructions into short searches (minimal 1, low 3, medium 4, high 6).
+2. **Search:** each is a search v2 call with a sourced answer (high: depth deep, medium: standard, else fast).
+3. **Gaps** (medium: one round, high: two): a model lists what is still missing; those are searched too.
+4. **Write:** the findings' citations become one numbered source list; a report is written with every claim cited
+   `[n]` (`output.content`, `output.citations`), or with `output_schema` the object is filled with the sources and
+   confidence of each field (`output.structured`, `output.grounding`).
+
+Every step is an event (`plan`, `finding`, `gaps`, `writing`, `output`, then `done`, `cancelled` or `error`):
+`GET /v1/search/research/:id` lists them, `GET …/:id/events` streams them as Server-Sent Events and ends with the run.
+`POST …/:id/cancel` stops it. Made with an Exchange key it holds `max_cost_usd` (default by effort 0.05, 0.15, 0.4, 1;
+at most 10) and settles at what it cost; a person's own run searches free engines only (10 a day). Kept 30 days.
+
 ## Lists: find a list, each item checked
 
 `POST /v1/search/lists { "query", "entity", "criteria": [up to 5], "enrichments": [{ "name", "type", "instructions",
@@ -222,6 +257,9 @@ the background, a step at a time (a restart resumes it):
 2. **Verify:** each candidate gets its own search, then one model step answers every criterion (yes, no or unknown, a
    reason and the sources) and fills every column from those sources. `match`: every criterion yes; `partial`: none
    no; `rejected` is kept (`?rejected=1`) so the list says what it threw away and why.
+
+`candidates` (up to 100 names, or `{ name, url }`) skips discovery: your own list is checked and filled in (Exa's
+imports). `exclude` (up to 500 names) are never checked: the ones you already have.
 
 It stops at `count` matches, when the candidates run out, or at `max_cost_usd`. `GET /v1/search/lists/:id` (progress:
 candidates, verified, matched; and the items), `GET …/:id/items.csv`, `POST …/:id/cancel`, `DELETE …/:id`. Made with an

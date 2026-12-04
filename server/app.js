@@ -104,7 +104,7 @@ function createApp({ choices = null, searchFetch = null, config, db, registry, p
     // Terms, Privacy and DMCA moved with the human site: /terms, /privacy and /dmca answer 301 to
     // OpenVibe.Exchange's own legal pages (see the page map below).
     // Inline images arrive as data URLs; the per-run input cap is enforced again in runs.create.
-    app.use(['/api', '/v1', '/v1beta'], express.json({ limit: Math.ceil(config.runs.maxInputBytes * 1.5), type: ['application/json', 'application/*+json'] }));
+    app.use(['/api', '/v1', '/v1beta', '/exa'], express.json({ limit: Math.ceil(config.runs.maxInputBytes * 1.5), type: ['application/json', 'application/*+json'] }));
 
     app.get('/api/health', (_req, res) => {
         res.json({ status: 'ok', service: 'openvibe-ai', version: pkg.version });
@@ -156,6 +156,7 @@ function createApp({ choices = null, searchFetch = null, config, db, registry, p
     app.locals.searchMonitors = exchangePlatform.monitors;
     app.locals.searchBatches = exchangePlatform.batches;
     app.locals.searchLists = exchangePlatform.lists;
+    app.locals.searchResearch = exchangePlatform.research;
     app.use(exchangePlatform.keyMiddleware);
     app.use(exchangePlatform.router);
     // OpenVibe.Exchange's read API (server/api/exchange.js): the public catalog and aggregate usage. Public on

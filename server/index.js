@@ -318,6 +318,8 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     if (listen && config.nodeEnv !== 'test' && app.locals.searchBatches) app.locals.searchBatches.start();
     // Search lists (server/search/lists.js): a step of each building list every few seconds.
     if (listen && config.nodeEnv !== 'test' && app.locals.searchLists) app.locals.searchLists.start();
+    // Research runs (server/search/research.js): a step of each open run every few seconds.
+    if (listen && config.nodeEnv !== 'test' && app.locals.searchResearch) app.locals.searchResearch.start();
     if (listen) balance.start();
     let creditTimer = null;
     if (listen && config.balance.enabled) {
@@ -399,6 +401,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         if (app.locals.searchMonitors) app.locals.searchMonitors.stop();
         if (app.locals.searchBatches) app.locals.searchBatches.stop();
         if (app.locals.searchLists) app.locals.searchLists.stop();
+        if (app.locals.searchResearch) app.locals.searchResearch.stop();
         if (credits) credits.stopSettlements();
         if (jwks) jwks.stop();
         if (server) {

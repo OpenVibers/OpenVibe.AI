@@ -209,6 +209,8 @@ paths['/v1/search/lists'] = {
             criteria: { type: 'array', maxItems: 5, items: { type: 'string', maxLength: 300 } },
             enrichments: { type: 'array', maxItems: 10, items: { type: 'object', required: ['name', 'instructions'], properties: { name: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,39}$' }, type: { type: 'string', enum: ['text', 'number', 'date', 'url', 'choice', 'yes_no'] }, instructions: { type: 'string', maxLength: 500 }, options: { type: 'array', items: { type: 'string' } } } } },
             count: { type: 'integer', minimum: 5, maximum: 100 }, max_cost_usd: { type: 'number', minimum: 0, maximum: 20 },
+            candidates: { type: 'array', maxItems: 100, description: 'Your own candidates (a name, or { name, url }): checked and filled in instead of found', items: { oneOf: [{ type: 'string' }, { type: 'object', required: ['name'], properties: { name: { type: 'string' }, url: { type: 'string' } } }] } },
+            exclude: { type: 'array', maxItems: 500, items: { type: 'string' }, description: 'Names never checked (ones you already have)' },
         } }) }, responses: { 201: { description: 'The list, queued', ...json(listView) }, ...errors } },
     get: { operationId: 'listSearchLists', tags: ['exchange'], summary: 'Your lists (the last 50)', security: [{ bearer: [] }], responses: { 200: { description: 'The lists', ...json({ type: 'object', properties: { data: { type: 'array', items: listView } } }) }, ...errors } },
 };
@@ -218,6 +220,29 @@ paths['/v1/search/lists/{id}'] = {
 };
 paths['/v1/search/lists/{id}/items.csv'] = { get: { operationId: 'getSearchListCsv', tags: ['exchange'], summary: 'The items as CSV (name, url, status, each criterion, each column, sources)', security: [{ bearer: [] }], parameters: listId, responses: { 200: { description: 'CSV', content: { 'text/csv': { schema: { type: 'string' } } } }, ...errors } } };
 paths['/v1/search/lists/{id}/cancel'] = { post: { operationId: 'cancelSearchList', tags: ['exchange'], summary: 'Stop building a list (what was checked stays)', security: [{ bearer: [] }], parameters: listId, responses: { 200: { description: 'The list', ...json(listView) }, ...errors } } };
+// Research runs (12-04, Exa's Agent; server/search/research.js).
+const researchView = { type: 'object', properties: {
+    id: { type: 'string', pattern: '^sres_' }, status: { type: 'string', enum: ['queued', 'planning', 'searching', 'reflecting', 'writing', 'done', 'cancelled', 'error'] },
+    instructions: { type: 'string' }, effort: { type: 'string', enum: ['minimal', 'low', 'medium', 'high'] }, output_schema: { type: 'object' },
+    questions: { type: 'integer' }, rounds: { type: 'integer' }, cost_usd: { type: 'number' }, max_cost_usd: { type: 'number' }, billing: { type: 'string', enum: ['key', 'free_only'] },
+    output: { type: 'object', description: '{ content (markdown, every claim cited [n]), citations } or { structured, grounding: [{ field, citations, confidence }], citations }' },
+    events: { type: 'array', items: { type: 'object', properties: { at: { type: 'string' }, type: { type: 'string', enum: ['queued', 'plan', 'finding', 'gaps', 'writing', 'output', 'done', 'cancelled', 'error'] } } } },
+    error: { type: 'string' }, created_at: { type: 'string' }, finished_at: { type: ['string', 'null'] },
+} };
+const researchId = [{ in: 'path', name: 'id', required: true, schema: { type: 'string', pattern: '^sres_[0-9A-Z]{26}$' } }];
+paths['/v1/search/research'] = {
+    post: { operationId: 'createResearch', tags: ['exchange'], summary: 'Research: instructions in, a cited report or a filled JSON schema out', security: [{ bearer: [] }],
+        description: 'It runs in the background: questions are planned from the instructions, each searched with a sourced answer, gaps looked for and searched (medium: one more round, high: two), then a report is written with every claim cited [n] against one source list, or, with output_schema, the object is filled with the sources and confidence of each field. Efforts: minimal (1 question), low (3), medium (4 + a round), high (6, deep searches, + two rounds). Made with an Exchange key it holds max_cost_usd (default by effort: 0.05, 0.15, 0.4, 1; at most 10) and settles at what it cost; a person\'s own run searches free engines only (10 a day). Follow it at GET …/:id or as Server-Sent Events at GET …/:id/events. Kept 30 days.',
+        requestBody: { required: true, ...json({ type: 'object', required: ['instructions'], properties: {
+            instructions: { type: 'string', maxLength: 4000 }, effort: { type: 'string', enum: ['minimal', 'low', 'medium', 'high'] },
+            output_schema: { type: 'object', description: 'A JSON schema of an object (at most 8 KB)' }, max_cost_usd: { type: 'number', minimum: 0, maximum: 10 },
+        } }) }, responses: { 201: { description: 'The run, queued', ...json(researchView) }, ...errors } },
+    get: { operationId: 'listResearch', tags: ['exchange'], summary: 'Your research runs (the last 50)', security: [{ bearer: [] }], responses: { 200: { description: 'The runs', ...json({ type: 'object', properties: { data: { type: 'array', items: researchView } } }) }, ...errors } },
+};
+paths['/v1/search/research/{id}'] = { get: { operationId: 'getResearch', tags: ['exchange'], summary: 'A research run: its events and, when done, its output', security: [{ bearer: [] }], parameters: researchId, responses: { 200: { description: 'The run', ...json(researchView) }, ...errors } } };
+paths['/v1/search/research/{id}/events'] = { get: { operationId: 'streamResearch', tags: ['exchange'], summary: 'The run\'s events as Server-Sent Events, then the run', security: [{ bearer: [] }], parameters: researchId,
+    responses: { 200: { description: 'event: plan | finding | gaps | writing | output | done | cancelled | error, then event: run with the whole run', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errors } } };
+paths['/v1/search/research/{id}/cancel'] = { post: { operationId: 'cancelResearch', tags: ['exchange'], summary: 'Stop a run (what it found stays)', security: [{ bearer: [] }], parameters: researchId, responses: { 200: { description: 'The run', ...json(researchView) }, ...errors } } };
 paths['/v1/fetch'] = { post: {
     operationId: 'fetchSearchPage', tags: ['exchange'], summary: 'Read a public HTTPS page as text or Markdown', security: [{ bearer: [] }],
     description: 'engine: auto, openvibe-egress, deepseek or jina. Auto prefers an eligible personal reader key, otherwise free local egress. Remote reader targets pass the existing public DNS/address guard before submission. Direct reads recheck DNS at connect time. Remote reader redirects are subject to the provider security policy. Receipt and cap semantics match search.',

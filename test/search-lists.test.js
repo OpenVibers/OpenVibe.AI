@@ -25,6 +25,9 @@ const MAKERS = [
     assert.throws(() => specOf({ query: 'x', enrichments: [{ name: 'kind', type: 'choice', instructions: 'x', options: ['one'] }] }), /2–10 choices/);
     assert.throws(() => specOf({ query: 'x', count: 50 }, { person: true }), /count must be 5–25/);
     assert.equal(specOf({ query: 'x' }).count, 25);
+    assert.throws(() => specOf({ query: 'x', candidates: [] }), /1–100 names/);
+    assert.deepEqual(specOf({ query: 'x', candidates: ['A', { name: 'B', url: 'https://b.example/' }], exclude: [' C '] }), { query: 'x', entity: 'other', criteria: [], enrichments: [], count: 2,
+        candidates: [{ name: 'A', url: null }, { name: 'B', url: 'https://b.example/' }], exclude: ['C'], max_cost_usd: null });
     ok('a list\'s ask is checked: what it is of, up to 5 criteria, up to 10 columns, how many');
 
     const dbh = await testDb();
@@ -37,7 +40,9 @@ const MAKERS = [
             : [{ title: 'Lantern makers of Portugal: a directory', url: 'https://directory.example/portugal', snippet: MAKERS.map((m) => m.name).join(', ') }];
         return Object.defineProperty({ results }, CHARGE, { value: body.free_only ? 0 : 0.002 });
     } };
+    const prompts = [];
     const llm = { call: async (req) => {
+        prompts.push(req);
         if (req.schemaName === 'list_queries') return { json: { queries: ['lantern workshop Lisbon', 'Lisbon lantern makers directory'] }, cost_usd: 0.0005 };
         if (req.schemaName === 'list_candidates') return { json: { candidates: [...MAKERS.map((m) => ({ name: m.name, url: m.url, source: 1 })), { name: 'alfama  lanterns', source: 1 }] }, cost_usd: 0.001 };
         if (req.schemaName === 'list_item') {
@@ -88,6 +93,18 @@ const MAKERS = [
         assert.equal(mine.billing, 'free_only');
         await lists.drain();
         assert.ok(asked.length && asked.every((b) => b.free_only === true), 'a person\'s own list searches free engines only');
+        // Imports: your own names checked and filled in, none searched for; an excluded name is never checked.
+        const before = prompts.length;
+        const given = await lists.create(OWNER, { query: 'lantern makers in Lisbon', criteria: ['Based in Lisbon', 'Founded in 2020 or later'], enrichments: spec.enrichments,
+            candidates: ['Alfama Lanterns', { name: 'Porto Lamps', url: 'https://portolamps.example/' }, 'alfama lanterns', 'Tejo Light Works'], exclude: ['Tejo Light Works'] });
+        await lists.drain();
+        const checked = await lists.get(OWNER, given.id, { rejected: true });
+        assert.deepEqual(checked.items.map((i) => [i.name, i.status]), [['Alfama Lanterns', 'match'], ['Porto Lamps', 'rejected']]);
+        assert.ok(!prompts.slice(before).some((p) => p.schemaName === 'list_queries' || p.schemaName === 'list_candidates'), 'nothing searched for: the names were given');
+        assert.equal(checked.candidates, 2, 'a name twice is one; an excluded one is left out');
+        assert.deepEqual([checked.imported, checked.excluded], [4, 1], 'what it was given, as counts');
+        ok('imports: your own names checked and filled in; exclusions never checked');
+
         const stop = await lists.create(OWNER, { query: 'lantern makers in Porto', count: 5 });
         const cancelled = await lists.cancel(OWNER, stop.id);
         assert.equal(cancelled.status, 'cancelled');
