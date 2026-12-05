@@ -31,7 +31,7 @@ const { perThousand } = require('../search/rate-cards');
 
 const MONTH_MS = 30 * 24 * 3600 * 1000;
 /** The voice each speech provider's own test speaks with: one of that provider's own voices. */
-const TEST_VOICE = Object.freeze({ polly: 'pl_joanna_neural', 'google-tts': 'gc_neural_chad', elevenlabs: 'eleven_voice' });
+const TEST_VOICE = Object.freeze({ polly: 'pl_joanna_neural', 'google-tts': 'gc_neural_chad', elevenlabs: 'eleven_voice', 'gemini-tts': 'gm_kore' });
 const MAX_KEY = 400;
 const money = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
 
@@ -469,7 +469,11 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
             } else if (step.operation === 'embed') {
                 out = await pool.execute(testRoute, 'embed', { model: modelKey, input: ['OpenVibe answers by meaning.'] }, { contentPolicy: 'standard' });
             } else if (step.operation === 'speak') {
-                out = await pool.execute(testRoute, 'speak', { model: modelKey, voice: TEST_VOICE[providerKey] || 'gc_neural_chad', text: 'OpenVibe is ready.', format: 'mp3' }, { contentPolicy: 'standard' });
+                // The voice tested is the one chosen when it is a voice of that provider (12-05: the Gemini voices were
+                // tested with Google's gc_neural_chad and refused), else that provider's own test voice.
+                const { VOICES } = require('../providers/speech');
+                const chosen = VOICES[modelKey] && VOICES[modelKey].provider === providerKey ? modelKey : null;
+                out = await pool.execute(testRoute, 'speak', { model: modelKey, voice: chosen || TEST_VOICE[providerKey] || 'gc_neural_chad', text: 'OpenVibe is ready.', format: 'mp3' }, { contentPolicy: 'standard' });
             } else if (step.operation === 'transcribe') {
                 const clip = wavClip();
                 try {

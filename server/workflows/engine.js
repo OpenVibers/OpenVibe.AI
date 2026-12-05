@@ -574,12 +574,35 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             // the deterministic stub in keyless environments — rather than failing a known voice. Any
             // other refusal (quota, payer, an unknown voice) still fails, never silently another voice.
             if (!err || err.code !== 'ai.model_unavailable') throw err;
-            exec = await pool.execute(route, 'speak', req, base);
+            // A voice whose provider has no key (Google's and Polly's, 12-05) is read by the route's working voice
+            // provider in a voice of the same gender, said in the output (stand_in), never silently.
+            const standIn = standInVoice(entry, route);
+            // The caller's own pin (ctx.exact, the API layer's voice:<id>) names the voice that cannot answer: the retry
+            // pins the stand-in instead, or, without one, leaves the pool its own order.
+            exec = standIn
+                ? await pool.execute(route, 'speak', { ...req, voice: standIn, model: standIn }, { ...base, exact: { id: `voice:${standIn}`, offers: [{ provider: VOICES[standIn].provider, model: standIn }] } })
+                : await pool.execute(route, 'speak', req, base);
+            if (standIn && exec && exec.result) exec.result.standIn = standIn;
         }
         const audio = exec.result.audio;
         if (!audio || !audio.length) throw new AiError(502, 'output.invalid', 'the provider answered, but with no audio');
         return { output: { audio: Buffer.isBuffer(audio) ? audio.toString('base64') : String(audio),
-            mime_type: exec.result.mimeType || 'audio/mpeg', voice, characters: text.length }, exec, route };
+            mime_type: exec.result.mimeType || 'audio/mpeg', voice, ...(exec.result.standIn ? { stand_in: exec.result.standIn } : {}), characters: text.length }, exec, route };
+    }
+
+    /**
+     * The voice that reads for one whose provider cannot answer: a Gemini voice of the same gender when the route
+     * reaches Gemini's voices (the route's pin or a fallback names gemini-tts), else none (the pool's own order).
+     */
+    function standInVoice(entry, route) {
+        const { VOICES } = require('../providers/speech');
+        const names = [route.primary && route.primary.provider, ...((route.fallbacks || []).map((f) => f && f.provider)),
+            route.constraints && typeof route.constraints.authority === 'string' ? route.constraints.authority.split(':')[0] : null];
+        if (!names.includes('gemini-tts') || entry.provider === 'gemini-tts') return null;
+        const POLLY_MALE = new Set(['Matthew', 'Brian', 'Joey', 'Stephen', 'Arthur', 'Gregory', 'Kevin', 'Justin', 'Russell']);
+        const gender = String(entry.gender || (entry.voiceId ? (POLLY_MALE.has(entry.voiceId) ? 'MALE' : 'FEMALE') : '')).toUpperCase();
+        const pick = { MALE: 'gm_charon', FEMALE: 'gm_kore' }[gender] || 'gm_kore';
+        return VOICES[pick] ? pick : null;
     }
 
     /** research: no model call. A developer app's run leaves the paid web search out (its DeepSeek calls are ours). */
