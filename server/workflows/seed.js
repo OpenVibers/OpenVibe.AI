@@ -116,6 +116,16 @@ function speechProviderRecords(config, env) {
         default_model: 'pl_joanna_std', capabilities: ['speak'],
         timeout_ms: (config.speech && config.speech.timeoutMs) || 60000, priority: 20, provider_access: 'OWN_DEPLOYMENT',
         metadata: { configured_by: 'AI_POLLY_ACCESS_KEY_ID', provider_name: 'polly', billing_profile: 'metered' } });
+    // Gemini's voices (2026-12-05): the Gemini API key (vault:gemini) speaks too, 30 natural multilingual voices, on the
+    // free tier while it lasts. Active whenever that key is set.
+    const gmkey = resolveSecret('vault:gemini', env) || resolveSecret('env:AI_GEMINI_API_KEY', env);
+    out.push({ key: 'gemini-tts', display_name: 'Gemini voices', kind: 'gemini-tts',
+        status: gmkey ? 'active' : 'disabled',
+        base_url: 'https://generativelanguage.googleapis.com',
+        auth_mode: 'x-api-key', secret_ref: 'vault:gemini',
+        default_model: 'gm_kore', capabilities: ['speak'],
+        timeout_ms: (config.speech && config.speech.timeoutMs) || 60000, priority: 15, provider_access: 'OWN_DEPLOYMENT',
+        metadata: { configured_by: 'the Gemini key', provider_name: 'gemini-tts', billing_profile: 'metered' } });
     // ElevenLabs (2026-11-13): the third voice. The key is the owner's (AI_ELEVENLABS_API_KEY in the
     // server's settings, or the key the guided setup stores in ai.provider_keys). UNVERIFIED until the
     // owner reads its terms, so it serves the network's own work and stays out of paid managed routes.
@@ -219,9 +229,10 @@ async function seed({ registry, quotas, config, env = process.env, db }) {
             const prev = await registry.getModel(v.provider, id);
             if (prev && !(prev.metadata && prev.metadata.configured_by === 'AI_SPEECH_SEED')) continue;
             const source = v.provider === 'google-tts' ? 'https://cloud.google.com/text-to-speech/pricing'
-                : v.provider === 'elevenlabs' ? 'https://elevenlabs.io/pricing/api' : 'https://aws.amazon.com/polly/pricing/';
+                : v.provider === 'elevenlabs' ? 'https://elevenlabs.io/pricing/api'
+                : v.provider === 'gemini-tts' ? 'https://ai.google.dev/gemini-api/docs/pricing' : 'https://aws.amazon.com/polly/pricing/';
             // The day that voice's own price was read (the Google and Polly voices on 2026-11-10, ElevenLabs on 2026-11-13).
-            const checked = v.provider === 'elevenlabs' ? '2026-11-13' : '2026-11-10';
+            const checked = v.provider === 'elevenlabs' ? '2026-11-13' : v.provider === 'gemini-tts' ? '2026-12-05' : '2026-11-10';
             await registry.upsertModel({ provider_key: v.provider, model_key: id,
                 display_name: v.voiceId ? `${v.voiceId} (${v.engine})` : (v.label || v.voice || v.voiceName || v.id),
                 type: 'speech', status: 'active', context_window: null, max_output: null,
@@ -230,7 +241,8 @@ async function seed({ registry, quotas, config, env = process.env, db }) {
                 supports: { json: false, tools: false, streaming: false, vision: false },
                 metadata: { configured_by: 'AI_SPEECH_SEED', unit: 'characters', price_per_million_chars_usd: v.price_per_million_chars_usd,
                     cloud_voice: v.voice || v.voiceId || null, cloud_engine: v.engine || googleTierOf(v.voice),
-                    ...(v.voice && /Journey/i.test(v.voice) ? { pricing_note: 'Journey has no row on the current pricing page; priced at the Neural2 SKU until Google publishes one.' } : {}) },
+                    ...(v.voice && /Journey/i.test(v.voice) ? { pricing_note: 'Journey has no row on the current pricing page; priced at the Neural2 SKU until Google publishes one.' } : {}),
+                    ...(v.provider === 'gemini-tts' ? { style: v.style, pricing_note: 'Free on the Gemini free tier; the paid price is estimated from Gemini 2.5 Flash TTS ($10 per million audio tokens, about $16 per million characters).' } : {}) },
             }, { actor: 'seed' });
         }
     } catch (err) { console.warn(`[seed] speech voices were not seeded: ${String((err && err.message) || err).slice(0, 160)}`); }

@@ -425,6 +425,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             case 'http': return createHttpSeamProvider(p, { apiKey, fetchImpl });
             case 'whisper': return createWhisperProvider(p, { config });
             case 'google-tts':
+            case 'gemini-tts':
             case 'polly':
             case 'elevenlabs': return createSpeechProvider(p, { apiKey, fetchImpl, env });
             case 'fal': return createFalProvider(p, { apiKey, fetchImpl });

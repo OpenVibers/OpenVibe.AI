@@ -7,6 +7,9 @@
  *   google-tts   Google Cloud Text-to-Speech (`texttospeech.googleapis.com/v1/text:synthesize`).
  *                Auth is the service account (`AI_GOOGLE_TTS_SERVICE_ACCOUNT_JSON`, a JWT minted here)
  *                else the API key (`AI_GOOGLE_TTS_API_KEY`, the record's secret_ref).
+ *   gemini-tts   Gemini's speech models (`generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`
+ *                with responseModalities AUDIO), on the Gemini API key (the record's secret_ref, `vault:gemini`).
+ *                30 prebuilt voices; the answer is WAV (24 kHz mono), raw L16 from older models is wrapped as WAV.
  *   polly        Amazon Polly (`POST polly.{region}.amazonaws.com/v1/speech`, SigV4-signed).
  *                Auth is the access key id (`AI_POLLY_ACCESS_KEY_ID`, the record's secret_ref) plus
  *                `AI_POLLY_SECRET_ACCESS_KEY` and `AI_POLLY_REGION` (default `us-east-1`).
@@ -42,6 +45,22 @@ const POLLY_PRICE = { standard: 4, neural: 16, 'long-form': 100, generative: 30 
 // multilingual models and $0.04 for Flash and Turbo (elevenlabs.io/pricing/api, read 2026-11-13).
 // The rate cards price `in_per_mtok` as dollars per million characters for these models.
 const ELEVEN_PRICE = { 'multilingual-v2': 80, turbo: 40, flash: 40 };
+// Gemini's speech models bill audio output tokens (25 a second of speech), and the free tier on our key covers them
+// (2026-12-05). The paid rate for Gemini 2.5 Flash TTS is $10 per million audio tokens (ai.google.dev/gemini-api/docs/pricing);
+// at about 15 characters a second that is about $16 per million characters, the price shown until Google lists 3.8's.
+const GEMINI_TTS_PRICE = 16;
+const GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
+// Gemini's prebuilt voices and the character Google gives each (ai.google.dev/gemini-api/docs/speech-generation).
+const GEMINI_VOICES = [
+    ['Zephyr', 'Bright', 'FEMALE'], ['Puck', 'Upbeat', 'MALE'], ['Charon', 'Informative', 'MALE'], ['Kore', 'Firm', 'FEMALE'],
+    ['Fenrir', 'Excitable', 'MALE'], ['Leda', 'Youthful', 'FEMALE'], ['Orus', 'Firm', 'MALE'], ['Aoede', 'Breezy', 'FEMALE'],
+    ['Callirrhoe', 'Easy-going', 'FEMALE'], ['Autonoe', 'Bright', 'FEMALE'], ['Enceladus', 'Breathy', 'MALE'], ['Iapetus', 'Clear', 'MALE'],
+    ['Umbriel', 'Easy-going', 'MALE'], ['Algieba', 'Smooth', 'MALE'], ['Despina', 'Smooth', 'FEMALE'], ['Erinome', 'Clear', 'FEMALE'],
+    ['Algenib', 'Gravelly', 'MALE'], ['Rasalgethi', 'Informative', 'MALE'], ['Laomedeia', 'Upbeat', 'FEMALE'], ['Achernar', 'Soft', 'FEMALE'],
+    ['Alnilam', 'Firm', 'MALE'], ['Schedar', 'Even', 'MALE'], ['Gacrux', 'Mature', 'FEMALE'], ['Pulcherrima', 'Forward', 'FEMALE'],
+    ['Achird', 'Friendly', 'MALE'], ['Zubenelgenubi', 'Casual', 'MALE'], ['Vindemiatrix', 'Gentle', 'FEMALE'], ['Sadachbia', 'Lively', 'MALE'],
+    ['Sadaltager', 'Knowledgeable', 'MALE'], ['Sulafat', 'Warm', 'FEMALE'],
+];
 
 const googleTierOf = (name) => {
     const n = String(name || '');
@@ -107,11 +126,15 @@ const VOICES = {
     // ElevenLabs' voices are named, not numbered: the account's own voice list is the authority,
     // because ElevenLabs replaces its default voices over time and the old ids expire.
     eleven_voice: { provider: 'elevenlabs', voiceName: null, engine: 'multilingual-v2', locale: 'en-US', gender: 'FEMALE', label: 'ElevenLabs voice' },
+    // Gemini's voices (2026-12-05): gm_<name>, natural and multilingual, on the Gemini key.
+    ...Object.fromEntries(GEMINI_VOICES.map(([name, style, gender]) => [`gm_${name.toLowerCase()}`,
+        { provider: 'gemini-tts', voiceName: name, engine: GEMINI_TTS_MODEL, style, locale: 'multi', gender, label: `${name} (${style.toLowerCase()})` }])),
 };
 for (const [id, v] of Object.entries(VOICES)) {
     v.id = id;
     v.price_per_million_chars_usd = v.provider === 'google-tts' ? GOOGLE_PRICE[googleTierOf(v.voice)]
-        : v.provider === 'elevenlabs' ? ELEVEN_PRICE[v.engine] : POLLY_PRICE[v.engine];
+        : v.provider === 'elevenlabs' ? ELEVEN_PRICE[v.engine]
+        : v.provider === 'gemini-tts' ? GEMINI_TTS_PRICE : POLLY_PRICE[v.engine];
 }
 
 const FORMATS = {
@@ -183,6 +206,16 @@ function pollyHeaders({ region, accessKey, secretKey, body }) {
     return { host, headers: { ...headers, Authorization: `AWS4-HMAC-SHA256 Credential=${accessKey}/${scope}, SignedHeaders=${signed}, Signature=${crypto.createHmac('sha256', signing).update(toSign).digest('hex')}` } };
 }
 
+/** 16-bit little-endian mono PCM → a WAV file. */
+function wavFromPcm(pcm, rate = 24000, channels = 1) {
+    const h = Buffer.alloc(44);
+    h.write('RIFF', 0); h.writeUInt32LE(36 + pcm.length, 4); h.write('WAVE', 8); h.write('fmt ', 12);
+    h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(channels, 22); h.writeUInt32LE(rate, 24);
+    h.writeUInt32LE(rate * channels * 2, 28); h.writeUInt16LE(channels * 2, 32); h.writeUInt16LE(16, 34);
+    h.write('data', 36); h.writeUInt32LE(pcm.length, 40);
+    return Buffer.concat([h, pcm]);
+}
+
 function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetch, env = process.env } = {}) {
     const kind = record.key;
     // The test seam may point these at a local fake (AI_GOOGLE_TTS_BASE_URL / AI_POLLY_BASE_URL);
@@ -190,6 +223,7 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     const googleBase = String(env.AI_GOOGLE_TTS_BASE_URL || 'https://texttospeech.googleapis.com').replace(/\/+$/, '');
     const pollyBase = String(env.AI_POLLY_BASE_URL || '').replace(/\/+$/, '');
     const elevenBase = String(record.base_url || env.AI_ELEVENLABS_BASE_URL || 'https://api.elevenlabs.io').replace(/\/+$/, '');
+    const geminiBase = String(env.AI_GEMINI_TTS_BASE_URL || (kind === 'gemini-tts' && record.base_url) || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
     const svcAccount = () => {
         const raw = env.AI_GOOGLE_TTS_SERVICE_ACCOUNT_JSON || '';
         if (!raw) return null;
@@ -213,6 +247,30 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         const j = await postJson(url, headers, body, { fetchImpl, timeoutMs, signal });
         if (!j.audioContent) throw new ProviderError('google TTS returned no audio', { code: 'provider.output' });
         return { audio: Buffer.from(j.audioContent, 'base64'), mimeType: f.mime };
+    }
+
+    // Gemini answers WAV from 3.8 on; older speech models answer raw 16-bit PCM ("audio/l16; rate=24000"), wrapped here.
+    async function speakGemini(entry, { text, speed, timeoutMs, signal }) {
+        if (!apiKey) throw new ProviderError('the Gemini key is not set', { code: 'provider.auth' });
+        const model = String(record.default_model && !VOICES[record.default_model] ? record.default_model : entry.engine);
+        // Gemini takes pace as a direction in the prompt, not a number.
+        const pace = speed && speed >= 1.2 ? 'Say quickly: ' : speed && speed <= 0.85 ? 'Say slowly: ' : '';
+        const body = {
+            contents: [{ parts: [{ text: `${pace}${text}` }] }],
+            generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: entry.voiceName } } } },
+        };
+        const j = await postJson(`${geminiBase}/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+            { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, body, { fetchImpl, timeoutMs, signal });
+        const parts = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
+        const inline = parts.map((p) => p.inlineData || p.inline_data).find((d) => d && d.data);
+        if (!inline) throw new ProviderError('Gemini returned no audio', { code: 'provider.output' });
+        let audio = Buffer.from(inline.data, 'base64');
+        const mime = String(inline.mimeType || inline.mime_type || '');
+        if (!/wav/i.test(mime)) {
+            const rate = Number((/rate=(\d+)/i.exec(mime) || [])[1]) || 24000;
+            audio = wavFromPcm(audio, rate);
+        }
+        return { audio, mimeType: 'audio/wav' };
     }
 
     async function speakPolly(entry, { text, format, speed, timeoutMs, signal }) {
@@ -320,6 +378,7 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         if (!text.trim()) throw new ProviderError('speech needs text', { code: 'provider.input' });
         const out = entry.provider === 'google-tts' ? await speakGoogle(entry, req)
             : entry.provider === 'elevenlabs' ? await speakEleven(entry, req)
+            : entry.provider === 'gemini-tts' ? await speakGemini(entry, req)
             : await speakPolly(entry, req);
         const characters = text.length;
         return { ...out, model: entry.id, usage: { input: characters, output: 0, cached: 0, characters } };
@@ -328,4 +387,4 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     return { key: record.key, kind: 'speech', synthetic: false, speak, supports: (f) => f === 'speak' };
 }
 
-module.exports = { createSpeechProvider, VOICES, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GOOGLE_ENDPOINT };
+module.exports = { createSpeechProvider, VOICES, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };

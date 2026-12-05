@@ -117,6 +117,7 @@ Two providers, each its own adapter (`server/providers/speech.js`), each a regis
 |---|---|---|---|
 | `google-tts` | Google Cloud TTS | 24 Chat voice ids (`gc_*`, `voice_*`) | `AI_GOOGLE_TTS_API_KEY`, else `AI_GOOGLE_TTS_SERVICE_ACCOUNT_JSON` |
 | `polly` | Amazon Polly | 22 Chat voice ids (`pl_*`) | `AI_POLLY_ACCESS_KEY_ID` + `AI_POLLY_SECRET_ACCESS_KEY` + `AI_POLLY_REGION` |
+| `gemini-tts` | Gemini speech (`gemini-3.8-flash-tts`, `generateContent` with audio out) | 30 prebuilt voices (`gm_*`, e.g. `gm_kore`), answered as WAV | the Gemini key (`vault:gemini`, shared with the `gemini` provider) |
 
 Voices are Chat's voice ids one to one (so Chat switches without anyone hearing a difference); an unknown
 voice is refused 404, never spoken in another voice. The voice pins its exact offer, so the run never lands
