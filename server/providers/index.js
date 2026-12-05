@@ -1162,6 +1162,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 // keeps the old reading.
                 if (pinnedModel && !(await registry.getModel(p.key, pinnedModel))
                     && (await registry.listModels({ provider: p.key })).some((m) => m.status === 'active')) continue;
+                // A pin that names its provider ("gemini:gemini-flash-latest", the setup's pin) is that provider's model:
+                // another provider that keeps a model list without it stays a failover with its own model; one with no
+                // list at all (a local model, a seam) keeps the old reading (12-05: Mistral got
+                // "gemini-flash-latest" on every vision call and answered 400 "Invalid model").
+                const pinAuthority = route.constraints && typeof route.constraints.authority === 'string' ? route.constraints.authority.split(':')[0] : '';
+                if (pinnedModel && pinAuthority && pinAuthority !== p.key && !(await registry.getModel(p.key, pinnedModel))
+                    && (await registry.listModels({ provider: p.key })).length > 0) {
+                    if (p.default_model) await addOffer(p, p.default_model, caps);
+                    continue;
+                }
                 await addOffer(p, pinnedModel || p.default_model || null, caps);
             }
         }
