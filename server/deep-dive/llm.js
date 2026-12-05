@@ -49,9 +49,12 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
         let valid = json && (!schema || schemas.validate(schema, json).valid);
         if (!valid && retry) {
             const problem = json ? schemas.validate(schema, json).errors.map((e) => `${e.path} ${e.message}`).join('; ') : 'the answer was not JSON';
+            // Asked again with what was wrong, and by another model first: the same model tended to repeat the same
+            // mistake (12-05: 3 of 11 deep dives failed output.invalid after its own retry).
+            const avoidOffers = [...(ctx.avoidOffers || []), ...(exec.provider ? [`${exec.provider}:${exec.model || ''}`] : [])];
             const again = await call({
                 routeKey, system, user: `${user}\n\nYour previous answer was not valid (${problem.slice(0, 400)}). Answer again with only the JSON object the instructions name, nothing before or after it.`,
-                image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx, retry: false, prefer,
+                image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx: { ...ctx, avoidOffers }, retry: false, prefer,
             });
             return again;
         }
