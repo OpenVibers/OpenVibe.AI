@@ -122,6 +122,20 @@ t.test('an out-of-balance provider is down, with a plain reason, and its free of
     await h.db.prepare("DELETE FROM provider_health WHERE provider_key = 'deepseek'").run();
 });
 
+t.test('an offer carries how the model came and went: switched on by the probe, what it follows, what supersedes it', async () => {
+    const flashRow = await h.registry.getModel('deepseek', 'deepseek-flash');
+    await h.registry.upsertModel({ provider_key: 'deepseek', model_key: 'deepseek-flash',
+        metadata: { ...(flashRow.metadata || {}), verified: { at: '2026-12-05T13:00:00.000Z', via: 'successor-probe', successor_of: 'deepseek-chat' }, superseded_by: 'deepseek-flash-2' } }, { actor: 'test' });
+    // A catalog of its own (the route's answer is cached for 30 s).
+    const { createCatalog } = require('../server/exchange/catalog');
+    const out = await createCatalog({ db: h.db, registry: h.registry, pool: h.pool, env: h.env, config: h.config }).models({ days: 7 });
+    const r = { body: out };
+    const flash = r.body.models.find((m) => m.slug === 'deepseek/deepseek-flash');
+    assert.deepStrictEqual(flash.offers.find((o) => o.provider === 'deepseek').lifecycle, { switched_on_at: '2026-12-05T13:00:00.000Z', successor_of: 'deepseek-chat', superseded_by: 'deepseek-flash-2', restored_at: null });
+    const pro = r.body.models.find((m) => m.slug === 'deepseek/deepseek-v4-pro');
+    assert.strictEqual(pro.offers.find((o) => o.provider === 'deepseek').lifecycle, null, 'nothing happened to it: null');
+});
+
 t.test('an unknown shared upstream is no offer at all', async () => {
     const unknown = upstream.upstreamOf({ key: 'shared', display_name: 'Shared provider', base_url: 'https://proxy.internal/v1', metadata: {} });
     assert.strictEqual(unknown, null);
