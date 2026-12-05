@@ -32,3 +32,23 @@ const fetchImpl = async (url, init) => {
     assert.strictEqual(sent[0].max_tokens, 900);
     console.log('gemini openai-compat thinking: 3.x and -latest get thinking room through the OpenAI-compatible endpoint');
 })().catch((e) => { console.error(e); process.exit(1); });
+
+// Gemma 4 writes its reasoning into the answer (12-05: "<thought>The user wants to know…"): the block is not the answer.
+(async () => {
+    const { withoutThoughts } = require('../server/providers/openai');
+    assert.strictEqual(withoutThoughts('<thought>The user wants...\nI see pink.</thought>\nA pink square.'), 'A pink square.');
+    assert.strictEqual(withoutThoughts('<thought>cut off in the middle'), '', 'an answer cut off inside its thoughts is empty');
+    assert.strictEqual(withoutThoughts('Plain answer.'), 'Plain answer.');
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push(body);
+        const content = body.max_completion_tokens > 3000 ? '<thought>Looking at it.</thought>\nA pink square.' : '<thought>Looking at it carefully and';
+        const json = { choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: body.max_completion_tokens > 3000 ? 'stop' : 'length' }], usage: { prompt_tokens: 5, completion_tokens: 20 } };
+        return { ok: true, status: 200, headers: new Map(), text: async () => JSON.stringify(json), json: async () => json };
+    };
+    const p = createOpenAiProvider({ key: 'gemini', kind: 'openai', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai' }, { apiKey: 'k', fetchImpl });
+    const r = await p.chat({ model: 'gemma-4-26b-a4b-it', maxTokens: 32, messages: [{ role: 'user', content: 'What is in this picture?' }] });
+    assert.strictEqual(r.text, 'A pink square.', 'the thoughts are stripped from the answer');
+    console.log('gemma thoughts: the <thought> block is stripped; Gemma 4 gets thinking room');
+})().catch((e) => { console.error(e); process.exit(1); });
