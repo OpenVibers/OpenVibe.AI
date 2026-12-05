@@ -13,7 +13,11 @@
  *
  *   familyOf(id)               → { family, version: [numbers] } or null for snapshots, previews, tunes and media
  *   candidates(models)         → [{ model, successorOf }] newest first
- *   probeSuccessors({ registry, pool, provider, now, log, limit }) → { enabled: [...], failed: [...] }
+ *   probeSuccessors({ registry, pool, provider, now, log, limit }) → { enabled: [...], failed: [...], restored: [...] }
+ *
+ * A model retired because the provider said it was gone (metadata.retired, providers/index.js) is asked again once a
+ * week while the provider still lists it: providers bring models back (a region, a quota, a re-release), and a model
+ * retired for good otherwise never returns. One that answers is switched back on (metadata.restored keeps the story).
  */
 
 // Names that are not a family's general release: dated snapshots, previews and experiments, fine-tunes, live/audio
@@ -72,21 +76,50 @@ function candidates(models, { now = Date.now() } = {}) {
     return out.sort((a, b) => (newer(a.version, b.version) ? -1 : newer(b.version, a.version) ? 1 : 0));
 }
 
-async function probeSuccessors({ registry, pool, provider, now = () => Date.now(), log = console, limit = 4 }) {
-    const result = { enabled: [], failed: [] };
+/** Retired models the provider still lists, last asked (or retired) more than a week ago, oldest first. */
+function retiredDue(models, { now = Date.now() } = {}) {
+    return models.filter((m) => {
+        const md = m.metadata || {};
+        if (!md.retired || md.listed === false || m.status === 'active' || !['chat', 'vision'].includes(m.type)) return false;
+        const last = Date.parse((md.retired_recheck && md.retired_recheck.at) || md.retired.at || 0) || 0;
+        return now - last >= WEEK_MS;
+    }).sort((a, b) => String((a.metadata.retired_recheck || a.metadata.retired).at || '').localeCompare(String((b.metadata.retired_recheck || b.metadata.retired).at || '')));
+}
+
+async function probeSuccessors({ registry, pool, provider, now = () => Date.now(), log = console, limit = 4, retiredLimit = 2 }) {
+    const result = { enabled: [], failed: [], restored: [] };
     if (!pool || typeof pool.adapter !== 'function') return result;
     const models = await registry.listModels({ provider: provider.key });
     const list = candidates(models, { now: now() }).slice(0, limit);
-    if (!list.length) return result;
+    const again = retiredDue(models, { now: now() }).slice(0, retiredLimit);
+    if (!list.length && !again.length) return result;
     let adapter;
     try { adapter = await pool.adapter(provider.key); } catch { return result; }
     if (!adapter || typeof adapter.chat !== 'function') return result;
     const at = () => new Date(now()).toISOString();
+    const ask = async (model) => {
+        const r = await adapter.chat({ model: model.model_key, messages: [{ role: 'user', content: 'Reply with the single word OK.' }], maxTokens: 16, timeoutMs: 30000 });
+        return String((r && r.text) || '').trim();
+    };
+    for (const model of again) {
+        let text = '';
+        let error = null;
+        try { text = await ask(model); } catch (err) { error = String((err && err.message) || err).slice(0, 200); }
+        if (!text) {
+            await registry.upsertModel({ provider_key: provider.key, model_key: model.model_key,
+                metadata: { ...(model.metadata || {}), retired_recheck: { at: at(), error: error || 'empty answer' } } }, { actor: 'system:retired-recheck' });
+            continue;
+        }
+        const { retired, retired_recheck: _r, ...rest } = model.metadata || {};
+        await registry.upsertModel({ provider_key: provider.key, model_key: model.model_key, status: 'active',
+            metadata: { ...rest, restored: { at: at(), was_retired: retired } } }, { actor: 'system:retired-recheck' });
+        log.info && log.info(`[ai] ${provider.key}/${model.model_key} switched back on: retired ${retired && retired.at}, it answers again`);
+        result.restored.push(model.model_key);
+    }
     for (const { model, successorOf } of list) {
         let text = '';
         try {
-            const r = await adapter.chat({ model: model.model_key, messages: [{ role: 'user', content: 'Reply with the single word OK.' }], maxTokens: 16, timeoutMs: 30000 });
-            text = String((r && r.text) || '').trim();
+            text = await ask(model);
         } catch (err) {
             await registry.upsertModel({ provider_key: provider.key, model_key: model.model_key,
                 metadata: { ...(model.metadata || {}), successor_probe: { failed_at: at(), error: String(err && err.message || err).slice(0, 200) } } }, { actor: 'system:successor-probe' });
@@ -112,4 +145,4 @@ async function probeSuccessors({ registry, pool, provider, now = () => Date.now(
     return result;
 }
 
-module.exports = { familyOf, candidates, probeSuccessors, newer };
+module.exports = { familyOf, candidates, retiredDue, probeSuccessors, newer };

@@ -58,5 +58,34 @@ const M = (k, status, extra = {}) => ({ model_key: k, status, type: 'chat', meta
     await probeSuccessors({ registry, pool, provider: { key: 'gemini' }, now: () => clock, log: { info() {} } });
     assert.ok(asked.includes('gemini-3.6-flash'), 'asked again after a week');
 
+    // A retired model the provider still lists is asked again once a week; an answer switches it back on.
+    const { retiredDue } = require('../server/providers/successors');
+    const t0 = Date.parse('2026-12-01T00:00:00Z');
+    const rrows = new Map([
+        M('mistral-small-2501', 'disabled', { metadata: { retired: { reason: '404 not found', at: '2026-11-20T00:00:00Z' } } }),
+        M('mistral-tiny', 'disabled', { metadata: { retired: { reason: 'gone', at: '2026-11-30T00:00:00Z' } } }),
+        M('mistral-old', 'disabled', { metadata: { listed: false, retired: { reason: 'gone', at: '2026-10-01T00:00:00Z' } } }),
+        M('mistral-large-2411', 'disabled', { metadata: { retired: { reason: 'gone', at: '2026-11-01T00:00:00Z' } } }),
+    ].map((m) => [m.model_key, m]));
+    rrows.get('mistral-old').metadata.listed = false;
+    assert.deepStrictEqual(retiredDue([...rrows.values()], { now: t0 }).map((m) => m.model_key), ['mistral-large-2411', 'mistral-small-2501'],
+        'retired over a week ago and still listed, oldest first');
+    const rreg = {
+        async listModels() { return [...rrows.values()].map((r) => ({ ...r, metadata: { ...r.metadata } })); },
+        async upsertModel(input) { const prev = rrows.get(input.model_key); rrows.set(input.model_key, { ...prev, ...input, status: input.status || prev.status, metadata: input.metadata || prev.metadata }); },
+    };
+    const rpool = { async adapter() { return { async chat(req) {
+        if (req.model === 'mistral-large-2411') throw Object.assign(new Error('404 model not found'), { status: 404 });
+        return { text: 'OK' };
+    } }; } };
+    const rr = await probeSuccessors({ registry: rreg, pool: rpool, provider: { key: 'mistral' }, now: () => t0, log: { info() {} } });
+    assert.deepStrictEqual(rr.restored, ['mistral-small-2501']);
+    assert.strictEqual(rrows.get('mistral-small-2501').status, 'active');
+    assert.strictEqual(rrows.get('mistral-small-2501').metadata.retired, undefined);
+    assert.strictEqual(rrows.get('mistral-small-2501').metadata.restored.was_retired.reason, '404 not found');
+    assert.strictEqual(rrows.get('mistral-large-2411').status, 'disabled');
+    assert.ok(rrows.get('mistral-large-2411').metadata.retired_recheck.at, 'the failed recheck is dated');
+    assert.deepStrictEqual(retiredDue([...rrows.values()], { now: t0 + 24 * 3600 * 1000 }).map((m) => m.model_key), [], 'not asked again within the week');
+
     console.log('model successors: newer versions are tried with our key and switched on when they answer');
 })().catch((e) => { console.error(e); process.exit(1); });
