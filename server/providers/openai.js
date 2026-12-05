@@ -30,7 +30,17 @@ const TEXT_OPS = ['chat', 'generate', 'summarize', 'classify', 'extract', 'enric
 // Gemini 3.x and Google's -latest aliases think out of the same allowance too, also through Gemini's OpenAI-compatible
 // endpoint (12-05: production's gemini provider is kind openai; max_tokens 32 came back finish 'length' with no text, so
 // every vision test said "the provider answered with nothing").
-function isReasoningModel(m) { return /^(gpt-[56]|o\d)/i.test(m || '') || /^(models\/)?gemini-([3-9]|.*-latest$)/i.test(m || ''); }
+// Some models write their reasoning into the answer itself (12-05: Gemma 4 through Gemini's OpenAI-compatible endpoint
+// answered "<thought>The user wants to know…" before the answer). The thought block is not the answer; an answer cut off
+// inside it is empty, so the empty-answer retry gives it room.
+function withoutThoughts(text) {
+    let t = String(text || '');
+    if (!/<(thought|think|thinking)>/i.test(t)) return t;
+    t = t.replace(/<(thought|think|thinking)>[\s\S]*?<\/\1>\s*/gi, '');
+    return t.replace(/<(thought|think|thinking)>[\s\S]*$/i, '');
+}
+
+function isReasoningModel(m) { return /^(gpt-[56]|o\d)/i.test(m || '') || /^(models\/)?(gemini-([3-9]|.*-latest$)|gemma-[4-9])/i.test(m || ''); }
 
 /** The thinking room a reasoning model gets on top of the answer's own allowance. */
 let lastEmptyLog = 0;
@@ -149,7 +159,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             try {
                 const j = await postJson(`${baseUrl}/chat/completions`, headers(), body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
                 const msg = j.choices && j.choices[0] && j.choices[0].message;
-                const text = (msg && typeof msg.content === 'string' ? msg.content : '').trim();
+                const text = withoutThoughts(msg && typeof msg.content === 'string' ? msg.content : '').trim();
                 const finish = j.choices && j.choices[0] && j.choices[0].finish_reason;
                 if (!text && isReasoningModel(req.model) && !req.thinkRoom) {
                     // Nothing to show: say why once, then give the model room to finish its thinking and answer.
@@ -329,4 +339,4 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     return effortPolicy.wrapAdapter(adapter, { ...record, base_url: baseUrl });
 }
 
-module.exports = { createOpenAiProvider, buildBody, buildCompleteBody, fitted, DEFAULT_BASE_URL };
+module.exports = { createOpenAiProvider, buildBody, buildCompleteBody, fitted, withoutThoughts, DEFAULT_BASE_URL };
