@@ -86,7 +86,8 @@ function buildBody(req, jsonMode) {
         // answer with on a longer prompt (2026-11-10 to 11-13: gpt-5-nano answered "ok" with no text on ~80% of the
         // background routes' calls). The allowance is a cap: only the tokens used are billed.
         body.max_completion_tokens = Math.max(maxTokens, 256) + (req.thinkRoom || REASONING_HEADROOM);
-        body.reasoning_effort = req.retryEffort || (/^gpt-5/i.test(model) ? 'minimal' : 'low');
+        // Gemma thinks without a level: Gemini answers 400 "Thinking level is not supported" (12-05).
+        if (!/^(models\/)?gemma-/i.test(model)) body.reasoning_effort = req.retryEffort || (/^gpt-5/i.test(model) ? 'minimal' : 'low');
     } else {
         body.max_tokens = maxTokens;
         if (temperature != null) body.temperature = temperature;
@@ -124,7 +125,7 @@ function buildCompleteBody(req = {}) {
         // with a long question (2026-11-17: every Vision UI review answered "length" with 0 characters, even at 2000).
         // A caller's own effort still wins (effortPolicy.apply below); with tools, low, as before.
         if (maxTokens) body.max_completion_tokens = Math.max(maxTokens, 256) + (req.thinkRoom || REASONING_HEADROOM);
-        body.reasoning_effort = req.retryEffort || (/^gpt-5/i.test(model) && !body.tools ? 'minimal' : 'low');
+        if (!/^(models\/)?gemma-/i.test(model)) body.reasoning_effort = req.retryEffort || (/^gpt-5/i.test(model) && !body.tools ? 'minimal' : 'low');
         for (const k of ['top_p', 'presence_penalty', 'frequency_penalty']) delete body[k];
     } else {
         if (maxTokens) body.max_tokens = maxTokens;
