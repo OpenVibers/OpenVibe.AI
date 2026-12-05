@@ -109,6 +109,8 @@ const workflows = [
             audio: STR(8000000),
             mime_type: STR(80),
             voice: STR(80),
+            // The voice that read it when the asked one's provider could not (12-05): never silent.
+            stand_in: STR(80),
             characters: { type: 'integer', minimum: 1 },
         }, ['audio', 'mime_type', 'voice', 'characters']),
         steps: [{ kind: 'speak', route: 'default.speech' }], cache_mode: 'none',
