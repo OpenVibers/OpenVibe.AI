@@ -59,5 +59,22 @@ const dead = (id) => ({ id, state: 'failed', error: { code: 'run.job.worker_fail
     const d = await make(down).decode(wav, { timeoutMs: 30000 });
     assert.strictEqual(d.ok, false);
     assert.match(d.error, /run\.job\.worker_failed/);
+    // A busy node (its worker at max_jobs: Run ends the job failed, detail "bot:not_ready") is waited for, not a miss.
+    const busyDead = (id) => ({ id, state: 'failed', error: { code: 'run.job.worker_failed', detail: 'bot:not_ready' } });
+    const busy = fakeRun((id) => (['job_0', 'job_1'].includes(id) ? busyDead(id) : ok(id)));
+    const warns = [];
+    const asrBusy = createAsrRun({ config: { asrRun: ASR }, fetchImpl: busy.fetchImpl, tokens, now: () => (clock += 10), sleep: async () => {}, log: { warn: (m) => warns.push(m) } });
+    const b = await asrBusy.decode(wav, { timeoutMs: 30000 });
+    assert.strictEqual(b.ok, true, 'decoded once the node had room');
+    assert.strictEqual(busy.keys.length, 3, 'asked again under new names until it ran');
+    assert.strictEqual(new Set(busy.keys).size, 3);
+    assert.deepStrictEqual(warns, [], 'a busy node is not a miss: no cooldown');
+    assert.strictEqual(asrBusy.configured(), true, 'and the node stays in use');
+    // Busy the whole time: this piece fails, still without the five-minute cooldown.
+    const always = fakeRun(busyDead);
+    const asrAlways = createAsrRun({ config: { asrRun: ASR }, fetchImpl: always.fetchImpl, tokens, now: () => (clock += 10), sleep: async () => {}, log: { warn() {} } });
+    const a = await asrAlways.decode(wav, { timeoutMs: 30000 });
+    assert.strictEqual(a.ok, false);
+    assert.strictEqual(asrAlways.configured(), true, 'no cooldown for a busy node');
     console.log('asr-run fresh retry: a piece the node failed once runs again under a new name');
 })().catch((e) => { console.error(e); process.exit(1); });
