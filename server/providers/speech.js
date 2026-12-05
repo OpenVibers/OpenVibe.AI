@@ -197,8 +197,9 @@ function pollyHeaders({ region, accessKey, secretKey, body }) {
     const host = `polly.${region}.amazonaws.com`;
     const headers = { host, 'x-amz-date': amz, 'content-type': 'application/json' };
     const signed = Object.keys(headers).map((k) => k.toLowerCase()).sort().join(';');
+    // Method, path, query, the headers (each line ends in \n, hence the empty item), the signed header names, the body hash.
     const canonical = ['POST', '/v1/speech', '', ...Object.keys(headers).map((k) => `${k.toLowerCase()}:${String(headers[k]).trim()}`).sort(), '',
-        crypto.createHash('sha256').update(body).digest('hex')].join('\n');
+        signed, crypto.createHash('sha256').update(body).digest('hex')].join('\n');
     const scope = `${date}/${region}/polly/aws4_request`;
     const toSign = ['AWS4-HMAC-SHA256', amz, scope, crypto.createHash('sha256').update(canonical).digest('hex')].join('\n');
     const hmac = (key, data) => crypto.createHmac('sha256', key).update(data).digest();
@@ -387,4 +388,4 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     return { key: record.key, kind: 'speech', synthetic: false, speak, supports: (f) => f === 'speak' };
 }
 
-module.exports = { createSpeechProvider, VOICES, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };
+module.exports = { createSpeechProvider, pollyHeaders, VOICES, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };
