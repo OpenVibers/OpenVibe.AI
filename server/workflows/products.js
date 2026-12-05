@@ -56,6 +56,8 @@ const templates = [
         'Offer as submitted:\n{{json offer}}\n\n'),
     productTemplate('coupons.extract_coupon', 'Coupons: extract coupons', 'Extract every coupon code the sources state, with its restrictions and expiry. If the expiry is not stated, expires_at is null and expiry_known is false. Never mark a code as working; validity is decided by reports, not by you.', 'coupons.extract',
         '{{#merchant}}Merchant: {{json merchant}}\n\n{{/merchant}}'),
+    productTemplate('trade.summarize_person', 'Trade: a person\'s dossier', 'Write a short factual dossier about one person from the numbered sources: their own filings with the SEC (Form 4 insider trades and the roles they report), the trades they reported as a member of Congress (periodic transaction reports, amounts as ranges), and news articles about them. `summary`: two to four plain sentences saying who they are (their role, company or seat, exactly as the sources state it) and what they reported trading lately (what, when, how much), cited. `facts`: one per notable fact (a role, a large or unusual trade, a trade reported late, a news story), each a plain sentence with the date the source gives and its citations; at most twelve, the newest and largest first. Never state anything a source does not: no net worth, family, health, politics, motives, or what a trade means for the stock. Attribute news claims to their outlet. Informational only: no advice, no predictions, no opinion about the person, nothing that tells a reader to buy or sell.', 'background.json',
+        'Person: {{person.name}}{{#person.role}}\nRole: {{person.role}}{{/person.role}}{{#person.kind}}\nKind: {{person.kind}}{{/person.kind}}\n\n'),
     productTemplate('trade.summarize_market_context', 'Trade: market context', 'Summarize the sourced market and filing context for the instrument. Return: summary (two to four plain sentences on what the latest figures and filings show, such as the latest period\'s numbers next to the same period a year before, exactly as the sources state them); observations (one per notable figure or filing: text, observed_at as the period end or date the source gives, and citations); stale_sources (the numbers of sources older than the staleness window); disclaimer (exactly "Informational only; not investment advice."); citations; gaps. Do arithmetic only on numbers the sources give, and say what you compared. Every observation carries the observation time from its source. Informational only: no advice, no predictions, no recommendations, no price targets.', 'background.json',
         'Instrument: {{json instrument}}{{#stale_after_hours}}\nStaleness window: {{stale_after_hours}} hours{{/stale_after_hours}}\n\n'),
     productTemplate('codes.generate_docs', 'Codes: generate documentation', 'Write developer documentation for the project from the provided source files: an overview and sections in Markdown. Cite the files each section describes. Do not document behaviour the files do not show.', 'codes.generate_docs',
@@ -266,6 +268,20 @@ const workflows = [
                 start_url: 'https://openvibe.trade/',
             },
         },
+    },
+    {
+        // A person's dossier (12-05; OpenVibe.Trade's people and Congress pages): from their own filings, reported trades
+        // and news, every fact cited; never advice, never anything about them a source does not state.
+        key: 'trade.summarize_person', name: 'Summarize a person from their filings and news (informational)', namespace: 'trade',
+        input_schema: OBJ({ person: { type: 'object', required: ['name'], properties: { name: STR(200), role: STR(300), kind: { type: 'string', enum: ['insider', 'congress', 'fund'] } } }, sources: SOURCES(1) }, ['person', 'sources']),
+        output_schema: OBJ({
+            summary: STR(1500),
+            facts: ARR(OBJ({ text: STR(500), date: { type: ['string', 'null'], maxLength: 40 }, citations: CITED }), 12),
+            disclaimer: { const: 'Informational only; not investment advice.' },
+            citations: CITES, gaps: GAPS,
+        }),
+        default_route: 'background.json',
+        metadata: { internal: true },
     },
     {
         key: 'codes.generate_docs', name: 'Generate documentation from code', namespace: 'codes',
