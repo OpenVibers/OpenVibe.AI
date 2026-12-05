@@ -12,7 +12,7 @@ function control({ kind, key = '', model = '', base_url = '' }, effort) {
     if (effort == null) return { applied: null, fields: {} };
     checkEffort(effort);
     if (effort === 'auto') throw new AiError(422, 'input.invalid', 'resolve auto against task defaults before calling a provider');
-    const m = String(model).replace(/^models\//, '').toLowerCase();
+    let m = String(model).replace(/^models\//, '').toLowerCase();
     const source = `${key} ${base_url}`.toLowerCase();
     // https://developers.openai.com/api/docs/guides/reasoning?api-mode=chat
     if (['openai', 'responses'].includes(kind) && /openai|api\.openai\.com/.test(source) && /^(gpt-[56]|o[134])/.test(m) && !/chat|non-reasoning/.test(m)) {
@@ -25,6 +25,9 @@ function control({ kind, key = '', model = '', base_url = '' }, effort) {
         return { applied: effort, fields: { thinking: { type: 'adaptive' }, output_config: { effort } } };
     }
     // https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
+    // Google's -latest aliases (gemini-flash-latest, gemini-flash-lite-latest, gemini-pro-latest) name the newest models,
+    // which think by level like the 3.x family (12-05: gemini-flash-latest answers as Gemini 3.8 Flash).
+    if (kind === 'gemini' && /-latest$/.test(m)) m = 'gemini-3-' + m.replace(/^gemini-/, '');
     if (kind === 'gemini' && /^gemini-[234]/.test(m)) {
         if (/^gemini-[34]/.test(m)) {
             const level = effort === 'max' ? 'high' : effort === 'medium' && /^gemini-3-pro/.test(m) ? 'high' : effort;

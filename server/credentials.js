@@ -78,7 +78,7 @@ const PROVIDER_BASE_URL = Object.fromEntries(CREDENTIAL_PROVIDERS
 const PROVIDER_KIND = Object.fromEntries(CREDENTIAL_PROVIDERS.map((id) => [id, (credentialProvider(id) || {}).kind || 'openai']));
 /** The model a provider's test uses when it lists no models (and a saved key names none). */
 const DEFAULT_MODEL = {
-    anthropic: 'claude-haiku-5-5', openai: 'gpt-4o-mini', gemini: 'gemini-2.5-flash', deepseek: 'deepseek-chat',
+    anthropic: 'claude-haiku-5-5', openai: 'gpt-4o-mini', gemini: 'gemini-flash-latest', deepseek: 'deepseek-chat',
     mistral: 'mistral-small-latest', xai: 'grok-4-fast', groq: 'openai/gpt-oss-20b', cerebras: 'llama-3.3-70b',
     together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo', fireworks: 'accounts/fireworks/models/llama-v3p3-70b-instruct',
     openrouter: 'openrouter/auto', minimax: 'MiniMax-M2', tencent: 'hy4-flash', custom: null,
