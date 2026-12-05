@@ -79,14 +79,19 @@ function createAsrRun({ config = {}, env = process.env, fetchImpl = globalThis.f
         };
         const t0 = now();
         // One job; its outcome (never the cooldown: decode decides that after a second ask).
-        const once = async () => { try {
+        // The first ask is named by the audio, so a piece the node already decoded is answered from that job. Run answers a
+        // name it knows with that job, however it ended: a piece that failed once (12-05 04:11, the node's worker not ready)
+        // got the same dead job back on every later ask, and no VOD was transcribed for a day (95 waiting, ids 6650+). The
+        // second ask is named afresh, so it really runs again.
+        const hash = crypto.createHash('sha256').update(wav).digest('hex').slice(0, 32);
+        const once = async (key) => { try {
             const sub = await call('POST', '/api/v1/jobs', {
                 class: 'linux', artifact: { name: 'openvibe-asr', version: '1.0.0' },
                 args: { audio_b64: wav.toString('base64'), threads: 4 }, egress: 'none',
                 requirements: { kind: 'ai.asr', mobility: 'job', latency_class: 'background', objective: 'balanced', trust: ['first-party', 'user-owned'] },
                 limits: { wall_ms: 60000, cpu_ms: 240000, mem_bytes: 2 * 1024 * 1024 * 1024 },
                 ttl_ms: Math.max(10000, Math.min(120000, timeoutMs)),
-                idempotency_key: `ai-asr:${crypto.createHash('sha256').update(wav).digest('hex').slice(0, 32)}`,
+                idempotency_key: key,
             });
             const id = sub.doc && (sub.doc.id || (sub.doc.job && sub.doc.job.id));
             if (!(sub.status === 200 || sub.status === 201) || !id) return { ok: false, error: `Run answered ${sub.status}${sub.doc && sub.doc.code ? ` ${sub.doc.code}` : ''}` };
@@ -108,8 +113,8 @@ function createAsrRun({ config = {}, env = process.env, fetchImpl = globalThis.f
         } };
         // A node that misses once (a reconnect, a worker restarting) is asked once more (11-18: the work runs on the shared
         // node, not on production); a second miss is a failure, and the cooldown starts.
-        let r = await once();
-        if (!r.ok && !r.final && !(signal && signal.aborted) && now() + RETRY_MS < deadline) { await sleep(RETRY_MS); r = await once(); }
+        let r = await once(`ai-asr:${hash}`);
+        if (!r.ok && !r.final && !(signal && signal.aborted) && now() + RETRY_MS < deadline) { await sleep(RETRY_MS); r = await once(`ai-asr:${hash}:${t0.toString(36)}`); }
         if (r.ok) { lastNote = ''; return r; }
         if (r.error === 'cancelled') return { ok: false, error: 'cancelled' };
         return fail(r.error);
