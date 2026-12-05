@@ -27,7 +27,10 @@ const { toStrict, fitAnswer } = require('./strict-schema');
 const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
 const TEXT_OPS = ['chat', 'generate', 'summarize', 'classify', 'extract', 'enrich'];
 
-function isReasoningModel(m) { return /^(gpt-[56]|o\d)/i.test(m || ''); }
+// Gemini 3.x and Google's -latest aliases think out of the same allowance too, also through Gemini's OpenAI-compatible
+// endpoint (12-05: production's gemini provider is kind openai; max_tokens 32 came back finish 'length' with no text, so
+// every vision test said "the provider answered with nothing").
+function isReasoningModel(m) { return /^(gpt-[56]|o\d)/i.test(m || '') || /^(models\/)?gemini-([3-9]|.*-latest$)/i.test(m || ''); }
 
 /** The thinking room a reasoning model gets on top of the answer's own allowance. */
 let lastEmptyLog = 0;
