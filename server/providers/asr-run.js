@@ -24,6 +24,8 @@ const PIECE_SEC = 10;
 const POLL_MS = 250;
 const COOL_MS = 5 * 60 * 1000;
 const RETRY_MS = 2000;
+const BUSY_MS = 1500;     // a busy node is asked again after 1.5 s, 3 s, 4.5 s …
+const BUSY_TRIES = 6;
 const DONE = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
 
 /** May a piece the node missed decode on this host? AI_ASR_LOCAL_FALLBACK=off (production, 11-18: heavy work runs on the
@@ -103,6 +105,10 @@ function createAsrRun({ config = {}, env = process.env, fetchImpl = globalThis.f
                 const j = r.doc && (r.doc.state ? r.doc : r.doc.job);
                 if (!j || !DONE.has(j.state)) continue;
                 const result = j.result && typeof j.result === 'object' ? j.result : null;
+                // The node was busy (its worker runs worker.caps.max_jobs at a time) or still starting, and never ran the
+                // piece: Run ends that job failed with "bot:not_ready" (12-05: most pieces, the node then cooled for 5 min
+                // and no VOD was transcribed). Not a miss: the piece is asked again in a moment.
+                if (j.state === 'failed' && /not_ready/.test(String((j.error && j.error.detail) || ''))) return { ok: false, busy: true, error: 'the node was busy' };
                 if (j.state !== 'succeeded' || !result || result.code !== 0 || typeof result.stderr !== 'string') {
                     return { ok: false, error: `the job ended ${j.state}${j.error && j.error.code ? ` (${j.error.code})` : ''}${result && result.code ? `, exit ${result.code}` : ''}` };
                 }
@@ -114,6 +120,12 @@ function createAsrRun({ config = {}, env = process.env, fetchImpl = globalThis.f
         // A node that misses once (a reconnect, a worker restarting) is asked once more (11-18: the work runs on the shared
         // node, not on production); a second miss is a failure, and the cooldown starts.
         let r = await once(`ai-asr:${hash}`);
+        // A busy node is waited for (fresh names, a growing pause, while the deadline allows); it is never a miss.
+        for (let n = 1; !r.ok && r.busy && !(signal && signal.aborted) && now() + BUSY_MS * n < deadline && n <= BUSY_TRIES; n++) {
+            await sleep(BUSY_MS * n);
+            r = await once(`ai-asr:${hash}:${t0.toString(36)}:b${n}`);
+        }
+        if (r.busy) return { ok: false, error: 'the node stayed busy' };
         if (!r.ok && !r.final && !(signal && signal.aborted) && now() + RETRY_MS < deadline) { await sleep(RETRY_MS); r = await once(`ai-asr:${hash}:${t0.toString(36)}`); }
         if (r.ok) { lastNote = ''; return r; }
         if (r.error === 'cancelled') return { ok: false, error: 'cancelled' };
