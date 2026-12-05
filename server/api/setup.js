@@ -252,7 +252,12 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         }
         const offered = new Set(routedOffers.map((o) => `${o.provider}/${o.model || ''}`));
         const readyOffer = routedOffers.find((o) => configured(providers.get(o.provider)));
-        const failing = Boolean(route && !route.disabled && routedOffers.length && routedOffers.some((o) => health.has(`${o.provider}/${o.model || ''}`) || health.has(`${o.provider}/`)))
+        // A step fails only when every provider on its route is failing (12-05: Chat and Vision showed "failing" while
+        // DeepSeek answered thousands of calls, because Gemini, one offer among several, had a few minutes of 503 "high
+        // demand"). One failing offer among working ones is a warning on that offer, not a failed step.
+        const unhealthy = (o) => health.has(`${o.provider}/${o.model || ''}`) || health.has(`${o.provider}/`);
+        const failingOffers = routedOffers.filter(unhealthy);
+        const failing = Boolean(route && !route.disabled && routedOffers.length && failingOffers.length === routedOffers.length)
             || Boolean(route && route.disabled);
 
         let searchState = null;
@@ -293,6 +298,8 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         return {
             id: step.id, name: step.name, short: step.short, what: step.what, uses: step.uses,
             route: step.route, state, ready: state === 'ready',
+            // Offers on the route whose provider is failing right now while others still answer (12-05).
+            failing_offers: failing ? [] : failingOffers.map((o) => ({ provider: o.provider, model: o.model || null })),
             recommended, alternatives, options,
             current, route_version: route ? route.version : null,
             offers: routedOffers,
