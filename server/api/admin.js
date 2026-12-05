@@ -29,6 +29,9 @@ const { originOf } = require('../settings');
 
 function adminRouter({ config = {}, db, registry, pool, quotas, cache, runs, auth, settings = null, ops = createOps({ db, registry, pool, quotas, cache, runs }), log = console }) {
     const r = express.Router();
+    // The routes listing's cache (below). Any write here (providers, models, routes, quotas) clears it.
+    const listing = new Map();
+    r.use((req, _res, next) => { if (req.method !== 'GET' && req.method !== 'HEAD') listing.clear(); next(); });
     const provRead = auth.requireCap(CAPS.providerManage, CAPS.usageRead);
     const provWrite = auth.requireCap(CAPS.providerManage);
     const defRead = auth.requireCap(CAPS.workflowManage, CAPS.runCreate, CAPS.usageRead);
@@ -182,7 +185,31 @@ function adminRouter({ config = {}, db, registry, pool, quotas, cache, runs, aut
             return [];
         }
     }
+    // The listing, answered from a short cache (12-05: p95 8.75 s; Design's /create, Network's AI setup and Vision's
+    // /compare each waited on it). Kept per caller (offers depend on who asks) and per query; fresh for 30 s, then
+    // the last answer is served at once while one refresh runs, for up to 10 minutes. A registry write clears it.
+    const LISTING_FRESH_MS = 30_000;
+    const LISTING_STALE_MS = 10 * 60_000;
     r.get('/api/v1/routes', defRead, wrap(async (req) => {
+        const key = JSON.stringify([req.principal.subject.type, req.principal.subject.id, req.query.operation || null, req.query.history === '1', req.query.namespace || null]);
+        const hit = listing.get(key);
+        const age = hit ? Date.now() - hit.at : Infinity;
+        if (hit && age < LISTING_FRESH_MS) return hit.value;
+        const refresh = () => {
+            if (hit && hit.pending) return hit.pending;
+            const entry = hit || {};
+            entry.pending = buildListing(req).then((value) => {
+                listing.set(key, { value, at: Date.now() });
+                if (listing.size > 200) listing.delete(listing.keys().next().value);
+                return value;
+            }).finally(() => { entry.pending = null; });
+            if (!hit) listing.set(key, entry);
+            return entry.pending;
+        };
+        if (hit && hit.value && age < LISTING_STALE_MS) { refresh().catch((err) => log.warn(`[ai] routes listing refresh: ${err.message}`)); return hit.value; }
+        return await refresh();
+    }));
+    async function buildListing(req) {
         const operation = req.query.operation ? String(req.query.operation) : null;
         const routes = await registry.listRoutes({ history: req.query.history === '1', namespace: req.query.namespace });
         // Six routes at a time (11-28: one after another, 45 routes took ~25 s, each placement ~0.5 s, and Vision's
@@ -211,7 +238,7 @@ function adminRouter({ config = {}, db, registry, pool, quotas, cache, runs, aut
             offers.push(o);
         }
         return { routes, offers };
-    }));
+    }
     r.get('/api/v1/routes/:key', defRead, wrap(async (req) => {
         const latest = await registry.getRoute(req.params.key, req.query.version ? Number(req.query.version) : undefined);
         if (!latest) throw new AiError(404, 'ai.not_found', `no route ${req.params.key}`);
