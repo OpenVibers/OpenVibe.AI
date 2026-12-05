@@ -50,6 +50,7 @@ const SOURCES = Object.freeze({
     recraft: 'https://www.recraft.ai/docs/api-reference/models/recraft-v4-1',
     ideogram: 'https://ideogram.ai/pricing',
     elevenLabs: 'https://elevenlabs.io/pricing/api',
+    geminiSpeech: 'https://ai.google.dev/gemini-api/docs/pricing',
     deepgram: 'https://deepgram.com/pricing',
     voyage: 'https://docs.voyageai.com/docs/pricing',
 });
@@ -180,6 +181,10 @@ const STEPS = Object.freeze([
             { why: 'natural voices, fair price', key_page: { url: 'https://console.cloud.google.com/apis/credentials', how: 'Create an API key in a Google Cloud project, then enable the Text-to-Speech API in that project.' },
               note: 'Neural2 is Google\'s mid-tier voice; Standard costs $4 per 1M characters.' }),
         alternatives: [
+            offer('gemini-tts', 'gm_kore', 'Gemini voices', charsPrice(16), SOURCES.geminiSpeech,
+                { why: 'natural voices, free tier first', checked: '2026-12-05',
+                  key_page: { url: 'https://aistudio.google.com/apikey', how: 'Uses the Gemini key from the Vision step; paste the same key here if it asks.' },
+                  note: 'Gemini 3.8 Flash speech: 30 voices that follow directions like "say cheerfully". Free on the Gemini free tier; paid use is billed per audio token (about $16 per 1M characters).' }),
             offer('google-tts', 'gc_smooth_operator', 'Google Standard', charsPrice(4), SOURCES.googleSpeech),
             offer('polly', 'pl_joanna_neural', 'Amazon Polly Neural', charsPrice(16), SOURCES.polly,
                 { key_page: { url: 'https://console.aws.amazon.com/iam/home#/security_credentials', how: 'Create an access key for a user that may call Polly, then paste the access key id here.' } }),

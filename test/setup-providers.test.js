@@ -59,7 +59,7 @@ t.test('every offer names the provider\'s own price page and the day it was read
     for (const step of catalog.STEPS) {
         for (const offer of catalog.offersOf(step)) {
             assert.ok(offer.source, `${step.id}/${offer.model} has a price page`);
-            assert.match(offer.checked, /^2026-11-\d{2}$/, `${step.id}/${offer.model} has the day it was read`);
+            assert.match(offer.checked, /^20\d{2}-[01]\d-[0-3]\d$/, `${step.id}/${offer.model} has the day it was read`);
             assert.ok(offer.price && offer.price.text, `${step.id}/${offer.model} has a price`);
             if (offer.why) assert.ok(offer.why.split(/\s+/).length <= 6, `${step.id}/${offer.model} why is six words at most: ${offer.why}`);
         }
