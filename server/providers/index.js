@@ -678,6 +678,21 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 return { ...failure, class: 'empty', ...(await emptyBreak(key, String(model || ''), counted, current, row)) };
             }
         }
+        // The model is gone at this provider: switch its catalogue row off with the provider's words, so routes and the
+        // setup stop offering it (the catalogue sync keeps a known model's status, so it stays off). A model this
+        // provider does not list (a name sent to the wrong provider) has no row and nothing changes.
+        if (failure.class === 'gone' && model) {
+            try {
+                const row = await registry.getModel(key, String(model));
+                if (row && row.status === 'active') {
+                    await registry.upsertModel({ provider_key: key, model_key: String(model), status: 'disabled',
+                        metadata: { ...(row.metadata || {}), retired: { reason: String(failure.message || '').slice(0, 300), at: new Date(clock.now()).toISOString() } } }, { actor: 'system:retire' });
+                    log.warn(`[ai] ${key}/${model} retired: the provider says it is gone (${String(failure.message || '').slice(0, 160)})`);
+                    return { ...failure, opened: false, retired: true };
+                }
+            } catch (e) { log.warn(`[ai] ${key}/${model} could not be retired: ${e.message}`); }
+            return { ...failure, opened: false };
+        }
         if (!['balance', 'auth', 'transient'].includes(failure.class)) return { ...failure, opened: false };
 
         const modelKey = String(model || '');

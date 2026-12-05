@@ -19,7 +19,11 @@
  */
 const { insufficientBalance, retryable } = require('./common');
 
-const CLASSES = Object.freeze(['balance', 'auth', 'rate_limit', 'transient', 'request']);
+const CLASSES = Object.freeze(['balance', 'auth', 'rate_limit', 'transient', 'request', 'gone']);
+
+// The provider says the model itself is gone for us (12-05: Google answered every gemini-2.5-flash call "no longer
+// available to new users" for hours while the catalog kept it active). Only a 400/404/410 that names the model.
+const GONE_RE = /no longer (available|supported)|has been (deprecated|decommissioned|retired|shut ?down)|model[^.]{0,60}(is )?(deprecated|decommissioned|retired|not found|does not exist|not supported for)|(unknown|invalid|unsupported) model|model[_ ]not[_ ]found|is not found for api version/i;
 
 /** The provider's error code and message, wherever its shape puts them (OpenAI, Anthropic, Gemini, OpenRouter). */
 function detailOf(err) {
@@ -59,6 +63,7 @@ function classifyFailure(err) {
     if (err.code === 'provider.timeout' || err.code === 'provider.unreachable' || err.code === 'provider.stream_broken') return { class: 'transient', code, status, message };
     if (/fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|connection (failed|reset)|no response within/i.test(text)) return { class: 'transient', code, status, message };
 
+    if ((status === 400 || status === 404 || status === 410) && GONE_RE.test(text)) return { class: 'gone', code, status, message };
     if (status != null && status >= 400) return { class: 'request', code, status, message };
     if (err.code === 'provider.output' || err.code === 'provider.unsupported' || err.code === 'media.unreadable' || err.code === 'policy.floor_refused') return { class: 'request', code, status, message };
     if (/context (length|window)|too long|maximum context|invalid (request|schema|image)|could not (decode|read)|refus/i.test(text)) return { class: 'request', code, status, message };
@@ -70,6 +75,7 @@ function reasonForClass(failureClass) {
     if (failureClass === 'balance') return 'the provider says the account is out of credit';
     if (failureClass === 'auth') return 'the key was refused';
     if (failureClass === 'empty') return 'too many empty answers in 15 minutes: off the routes for an hour';
+    if (failureClass === 'gone') return 'the provider says this model is gone: retired from the catalogue';
     return 'too many errors in the last hour';
 }
 
