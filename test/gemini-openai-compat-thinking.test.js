@@ -50,5 +50,7 @@ const fetchImpl = async (url, init) => {
     const p = createOpenAiProvider({ key: 'gemini', kind: 'openai', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai' }, { apiKey: 'k', fetchImpl });
     const r = await p.chat({ model: 'gemma-4-26b-a4b-it', maxTokens: 32, messages: [{ role: 'user', content: 'What is in this picture?' }] });
     assert.strictEqual(r.text, 'A pink square.', 'the thoughts are stripped from the answer');
+    assert.ok(calls.every((c) => c.reasoning_effort === undefined), 'Gemma takes no thinking level (Gemini answers 400)');
+    assert.ok(calls[0].max_completion_tokens > 32, 'but it gets room to think');
     console.log('gemma thoughts: the <thought> block is stripped; Gemma 4 gets thinking room');
 })().catch((e) => { console.error(e); process.exit(1); });
