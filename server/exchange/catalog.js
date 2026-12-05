@@ -37,6 +37,20 @@ const ORG_BY_FAMILY = {
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
 
+
+/** The model's own story on its provider, from the registry metadata the probes write; null when there is none. */
+function lifecycleOf(row) {
+    const md = (row && row.metadata) || {};
+    const v = md.verified && md.verified.via === 'successor-probe' ? md.verified : null;
+    const out = {
+        switched_on_at: v && v.at ? String(v.at) : null,
+        successor_of: v && v.successor_of ? String(v.successor_of) : null,
+        superseded_by: md.superseded_by ? String(md.superseded_by) : null,
+        restored_at: md.restored && md.restored.at ? String(md.restored.at) : null,
+    };
+    return Object.values(out).some(Boolean) ? out : null;
+}
+
 function familyFrom(text) {
     const s = String(text || '').toLowerCase();
     for (const [prefix, name] of FAMILY_BY_PREFIX) if (s.includes(prefix)) return name;
@@ -295,6 +309,10 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
                 // it was compared on and when. Null when nobody measured it (missing is not zero).
                 fidelity: fidelityMap.get(`${String(up.key).toLowerCase()}\0${String(row.model_key).toLowerCase()}`) || null,
                 updated_at: row.updated_at || provider.updated_at || null,
+                // How the model came and went on this provider (server/providers/successors.js): when the successor
+                // probe switched it on and which model it follows, the newer model that supersedes it, and when a
+                // model the provider had called gone answered again. null when none of that happened.
+                lifecycle: lifecycleOf(row),
             };
             if (!groups.has(slug)) {
                 groups.set(slug, {
