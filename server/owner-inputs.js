@@ -102,12 +102,33 @@ function refused(name, r) {
     return `${name} answered ${r.status}${says ? `: ${says}` : '.'}`;
 }
 
+/** The voice each speech provider's key test speaks with (one of its own). */
+const SPEECH_TEST_VOICE = Object.freeze({ polly: 'pl_joanna_neural', 'google-tts': 'gc_neural_chad' });
+
+/** Speak "OpenVibe is ready." with the key; ok when audio comes back. The message never carries a secret. */
+async function testSpeechKey(provider, key, { fetchImpl, env, name }) {
+    const { createSpeechProvider } = require('./providers/speech');
+    const secrets = [key, env.AI_POLLY_SECRET_ACCESS_KEY].filter(Boolean);
+    try {
+        const sp = createSpeechProvider(provider, { apiKey: key, fetchImpl, env });
+        const out = await sp.speak({ model: provider.key, voice: SPEECH_TEST_VOICE[provider.kind], text: 'OpenVibe is ready.', format: 'mp3', timeoutMs: TEST_TIMEOUT_MS });
+        const bytes = out && out.audio ? out.audio.length : 0;
+        if (!bytes) return { ok: false, message: `${name} answered without audio.` };
+        return { ok: true, message: `${name} accepted the key and spoke a test line (${bytes} bytes of audio).` };
+    } catch (err) {
+        return { ok: false, message: oneLine(`${name} refused the test line: ${(err && err.message) || err}`, secrets) };
+    }
+}
+
 /**
  * Test one provider key: the provider's model list, which every OpenAI-compatible API, Anthropic and Gemini serve
  * for free. provider is the registry record; key the value to test.
  */
-async function testProviderKey(provider, key, { fetchImpl }) {
+async function testProviderKey(provider, key, { fetchImpl, env = process.env }) {
     const name = provider.display_name || provider.key;
+    // A voice provider has no model list: it speaks one short line with the key (Amazon Polly signs with the key and
+    // its secret; 12-05 the generic test asked https://polly.amazonaws.com/models, which does not exist).
+    if (SPEECH_TEST_VOICE[provider.kind]) return testSpeechKey(provider, key, { fetchImpl, env, name });
     const base = String(provider.base_url || '').replace(/\/+$/, '');
     if (!base) return { ok: false, message: `${name} has no base URL, so there is nothing to send the key to.` };
     let url = `${base}/models`;
