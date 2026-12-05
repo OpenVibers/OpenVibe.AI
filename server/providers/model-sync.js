@@ -33,7 +33,7 @@ function enrichment(provider, dev, router) {
     };
 }
 
-function createModelSync({ db, registry, env = process.env, fetchImpl = globalThis.fetch, clock = { now: Date.now }, log = console, metadata = null, routerMetadata = null }) {
+function createModelSync({ db, registry, env = process.env, fetchImpl = globalThis.fetch, clock = { now: Date.now }, log = console, metadata = null, routerMetadata = null, providerPool = null }) {
     const now = () => clock.now();
     const source = metadata || createModelMetadata({ db, fetchImpl, now, log });
     const routerSource = routerMetadata || createModelMetadata({ db, fetchImpl, now, log, sourceId: 'openrouter',
@@ -72,9 +72,16 @@ function createModelSync({ db, registry, env = process.env, fetchImpl = globalTh
                 const [dev, router] = await Promise.all([source.read(), provider.key === 'openrouter' ? Promise.resolve({ entries: [], stale: true }) : routerSource.read()]);
                 const result = await catalog.sync({ registry, provider, apiKey, actor, now, enrich: enrichment(provider, dev, router),
                     fetchImpl: fetchImpl === globalThis.fetch ? guardedFetch : fetchImpl });
+                // Newer versions of models we run are tried with our key and switched on when they answer
+                // (server/providers/successors.js). A probe failure never fails the sync.
+                let successors = { enabled: [], failed: [] };
+                if (providerPool && apiKey) {
+                    try { successors = await require('./successors').probeSuccessors({ registry, pool: providerPool, provider, now, log }); }
+                    catch (e) { log.warn(`[ai] successor probe for ${key}: ${e.message}`); }
+                }
                 await db.prepare("UPDATE provider_model_syncs SET status = 'succeeded', finished_at = ?, added = ?, updated = ?, missing = ?, added_models = ?, missing_models = ? WHERE id = ?")
                     .run(iso(), result.added.length, result.updated.length, result.missing.length, JSON.stringify(result.added), JSON.stringify(result.missing), row.id);
-                return { id: row.id, provider: key, ...result };
+                return { id: row.id, provider: key, ...result, switched_on: successors.enabled, probe_failed: successors.failed };
             } catch (err) {
                 const safe = ['provider.auth', 'provider.http', 'provider.unreachable', 'provider.timeout', 'provider.catalog_invalid', 'provider.catalog_unsupported', 'provider.config', 'provider.no_credentials'].includes(err.code) ? err.code : 'provider.sync_failed';
                 await db.prepare("UPDATE provider_model_syncs SET status = 'failed', finished_at = ?, error_code = ? WHERE id = ?").run(iso(), safe, row.id);

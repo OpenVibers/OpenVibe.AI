@@ -234,7 +234,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // keeps the price the router charges in step with it. A change of more than 20% waits for the owner on the
     // operator console. Off in test mode (the tests replay the recorded listings) and off under a drill.
     const priceBook = require('./pricebook').createPriceBook({ db, registry, config, clock, log, offPeak });
-    const modelSync = require('./providers/model-sync').createModelSync({ db, registry, env, fetchImpl, clock, log });
+    const modelSync = require('./providers/model-sync').createModelSync({ db, registry, env, fetchImpl, clock, log, providerPool: pool });
     const modelDiscovery = require('./providers/model-discovery').createModelDiscovery({ db, registry, fetchImpl, clock, log });
     // The measured refusal rates (server/refusal/): the weekly job that asks every offer the same published,
     // harmless questions and publishes how often it refused them. Due-based, like the price book.
