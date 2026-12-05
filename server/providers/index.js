@@ -1972,6 +1972,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // The floor (server/policy/floor.js) and the 18+ gate run before/after every attempt
         // regardless of this order; there is no switch that skips either.
         if (!exact) list = await applyOwner(list, explain, { operation, ctx, req, economy: ownerEconomy });
+        // A caller retrying after an unusable answer can name the offers that gave it (ctx.avoidOffers, 'provider:model'):
+        // they go last for this request, never out of it, so a run that has nothing else still runs (12-05: deep dives
+        // asked the same model again and failed the same way).
+        if (Array.isArray(ctx.avoidOffers) && ctx.avoidOffers.length && list.length > 1) {
+            const avoid = new Set(ctx.avoidOffers.map(String));
+            const isAvoided = (c) => avoid.has(`${c.provider}:${c.model || ''}`);
+            list = [...list.filter((c) => !isAvoided(c)), ...list.filter(isAvoided)];
+        }
         // AI Exchange P7: an alias route (economy/fast/balanced/auto) is ranked by measured evidence when
         // AI_ROUTING_EVIDENCE is on. planAi (openvibe-sdk/placement) is the planner: this only prepares its
         // inputs, keeps the incumbent for N decisions and explains the answer. Private never leaves local
