@@ -123,7 +123,7 @@ const STEPS = Object.freeze([
         id: 'vision', name: 'Vision', short: 'Vision', route: 'default.json', 'capability': 'chat', operation: 'chat', modelType: 'chat',
         what: 'Reads a picture and answers with what is in it, usually as JSON.',
         uses: 'Food\'s pantry photos and receipts, Pics\' alt text, and Media\'s picture checks.',
-        recommended: offer('gemini', 'gemini-2.5-flash', 'Gemini 2.5 Flash', tokenPrice(0.3, 2.5), SOURCES.gemini,
+        recommended: offer('gemini', 'gemini-flash-latest', 'Gemini Flash (newest: 3.8)', tokenPrice(0.75, 3.75), SOURCES.gemini,
             { why: 'cheapest that looks good' }),
         alternatives: [
             offer('openai', 'gpt-5-mini', 'GPT-5 mini', tokenPrice(0.25, 2), SOURCES.openaiImages),
@@ -137,7 +137,7 @@ const STEPS = Object.freeze([
         recommended: offer('openai', 'gpt-image-1', 'OpenAI gpt-image-1', picturePrice(0.04), SOURCES.openaiImages,
             { why: 'cheapest that looks good', note: 'A 1024 px picture at medium quality. Small sizes may be refused; the page shows it at 256 px.' }),
         alternatives: [
-            offer('gemini', 'gemini-2.5-flash-image', 'Gemini 2.5 Flash Image', picturePrice(0.039), SOURCES.gemini),
+            offer('gemini', 'gemini-3.1-flash-image', 'Gemini 3.1 Flash Image (paid tier)', picturePrice(0.039), SOURCES.gemini),
             offer('xai', 'grok-2-image', 'xAI Grok Image', picturePrice(0.07), 'https://docs.x.ai/docs/models'),
             offer('fal', 'flux-schnell', 'FLUX.1 [schnell] on fal', picturePrice(0.003), SOURCES.fal,
                 { why: 'the cheapest picture we found', checked: READ,
@@ -197,7 +197,7 @@ const STEPS = Object.freeze([
             { why: 'cheapest that looks good' }),
         alternatives: [
             offer('local', 'nomic-embed-text', 'nomic-embed-text on this machine', FREE, 'https://ollama.com/library/nomic-embed-text', { keyless: true }),
-            offer('gemini', 'text-embedding-004', 'Gemini Embedding', tokenPrice(0.1, 0), SOURCES.gemini),
+            offer('gemini', 'gemini-embedding-2', 'Gemini Embedding 2', tokenPrice(0.15, 0), SOURCES.gemini),
             offer('voyage', 'voyage-4-lite', 'Voyage 4 Lite', tokenPrice(0.02, 0), SOURCES.voyage,
                 { why: '200M free tokens to start', rerank: true, checked: READ,
                   key_page: { url: 'https://dashboard.voyageai.com/api-keys', how: 'Sign in, open API keys and create a key for the account that pays.' },

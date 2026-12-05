@@ -1,4 +1,10 @@
 'use strict';
+// The model a Gemini call uses when nothing names one: Google's own alias for its newest Flash (12-05 it answers as
+// Gemini 3.8 Flash). A fixed name went stale: Google refuses gemini-2.5-flash to new accounts, and a new key answered
+// 404 on every vision call. The alias moves with Google's releases, so a default never has to be edited again.
+const DEFAULT_MODEL = 'gemini-flash-latest';
+// Thinking room added to a caller's maxTokens on models that think (by thinking level).
+const THINK_HEADROOM = { minimal: 512, low: 1024, medium: 4096, high: 8192 };
 /**
  * Google Gemini's own API (the native generateContent endpoint), for a provider of kind 'gemini'.
  *
@@ -34,7 +40,7 @@ function contentsOf({ system, messages, image }) {
 
 function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetch } = {}) {
     const baseUrl = String(record.base_url || DEFAULT_BASE_URL).replace(/\/+$/, '');
-    const model = (req) => String((req && req.model) || record.default_model || 'gemini-2.5-flash').replace(/^models\//, '');
+    const model = (req) => String((req && req.model) || record.default_model || DEFAULT_MODEL).replace(/^models\//, '');
     const caps = new Set(record.capabilities && record.capabilities.length ? record.capabilities : [...TEXT_OPS, 'json', 'vision']);
 
     async function generate(req) {
@@ -50,10 +56,27 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         }
         if (Object.keys(generationConfig).length) body.generationConfig = generationConfig;
         effortPolicy.apply(body, req, { kind: 'gemini' });
+        // Gemini 3.x (and the -latest aliases) count their thinking against maxOutputTokens: a short limit was spent
+        // thinking and the answer came back empty (12-05: 64 tokens, 61 of them thoughts, "the provider answered with
+        // nothing" on every vision test). The caller's limit is for the answer, so thinking gets headroom on top.
+        const thinks = /^gemini-([34]|.*-latest$)/.test(model(req));
+        if (thinks && req.maxTokens) {
+            const level = String((((body.generationConfig || {}).thinkingConfig || {}).thinkingLevel) || '').toLowerCase();
+            body.generationConfig = body.generationConfig || {};
+            if (!level) body.generationConfig.thinkingConfig = { ...(body.generationConfig.thinkingConfig || {}), thinkingLevel: 'LOW' };
+            body.generationConfig.maxOutputTokens = req.maxTokens + (THINK_HEADROOM[level] || THINK_HEADROOM.low);
+        }
         const url = `${baseUrl}/models/${encodeURIComponent(model(req))}:generateContent`;
-        const j = await postJson(url, apiKey ? { 'x-goog-api-key': apiKey } : {}, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
-        const parts = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
-        const text = parts.map((p) => p && p.text ? p.text : '').join('').trim();
+        const headers = apiKey ? { 'x-goog-api-key': apiKey } : {};
+        let j = await postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+        const textOf = (x) => (((x.candidates && x.candidates[0] && x.candidates[0].content && x.candidates[0].content.parts) || [])
+            .map((p) => p && p.text ? p.text : '').join('').trim());
+        // Still cut off before any answer: once more with four times the room.
+        if (!textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
+            body.generationConfig.maxOutputTokens *= 4;
+            j = await postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+        }
+        const text = textOf(j);
         const u = usage.geminiUsage(j.usageMetadata || {});
         return { text, json: null, model: j.modelVersion || model(req), usage: u };
     }
