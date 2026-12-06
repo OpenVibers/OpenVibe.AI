@@ -69,10 +69,11 @@ function oneLine(text, secrets = []) {
 }
 
 /** A fetch with a time limit; never throws, answers { status, json, error }. */
-async function probe(fetchImpl, url, { headers = {}, method = 'GET', timeoutMs = TEST_TIMEOUT_MS } = {}) {
+async function probe(fetchImpl, url, { headers = {}, method = 'GET', body, timeoutMs = TEST_TIMEOUT_MS } = {}) {
     let res;
     try {
-        res = await fetchImpl(url, { method, headers: { Accept: 'application/json', ...headers }, signal: AbortSignal.timeout(timeoutMs) });
+        const h = { Accept: 'application/json', ...headers, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) };
+        res = await fetchImpl(url, { method, headers: h, ...(body !== undefined ? { body } : {}), signal: AbortSignal.timeout(timeoutMs) });
     } catch (err) {
         return { status: 0, json: null, error: err && err.name === 'TimeoutError' ? 'it did not answer within 10 seconds' : `it could not be reached (${(err && (err.code || err.message)) || 'network error'})` };
     }
@@ -140,9 +141,11 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
     if (kc && kc.url) {
         try { if (new URL(kc.url).origin !== new URL(base).origin) return { ok: false, message: `${name} has a key-check address on a different origin.` }; }
         catch { return { ok: false, message: `${name} has an invalid key-check address.` }; }
-        const header = provider.metadata.auth_header || (provider.auth_mode === 'x-api-key' ? 'x-api-key' : 'Authorization');
-        const kh = provider.auth_mode === 'none' ? {} : { [header]: header.toLowerCase() === 'authorization' ? `Bearer ${key}` : key };
-        const r = await probe(fetchImpl, kc.url, { headers: kh });
+        const header = (provider.metadata || {}).auth_header || (provider.auth_mode === 'x-api-key' ? 'x-api-key' : 'Authorization');
+        // the scheme the provider wants before the key (Deepgram: "Token"), a POST and its body when the only free check
+        // is a request the provider rejects as incomplete (Exa, Voyage: 12-06, all answered 404 to the /models test)
+        const kh = provider.auth_mode === 'none' ? {} : { [header]: header.toLowerCase() === 'authorization' ? `${kc.scheme || 'Bearer'} ${key}` : key };
+        const r = await probe(fetchImpl, kc.url, { headers: kh, method: kc.method || 'GET', body: kc.body });
         const no = Array.isArray(kc.refused) && kc.refused.length ? kc.refused : [401, 403];
         if (r.status > 0 && r.status < 500 && r.status !== 429 && !no.includes(r.status)) return { ok: true, message: `${name} accepted the key.` };
         return { ok: false, message: refused(name, r) };
@@ -152,19 +155,20 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
     if (provider.kind === 'anthropic') {
         headers = /anthropic\.com/i.test(base) ? { 'x-api-key': key, 'anthropic-version': '2023-06-01' } : { 'x-api-key': key, Authorization: `Bearer ${key}`, 'anthropic-version': '2023-06-01' };
         if (!/\/v1$/.test(base) && /anthropic\.com/i.test(base)) url = `${base}/v1/models`;
-    } else if (provider.key === 'gemini' || provider.kind === 'gemini' || provider.metadata?.api_family === 'google') {
+    } else if (provider.key === 'gemini' || provider.kind === 'gemini' || provider.kind === 'gemini-tts' || provider.metadata?.api_family === 'google') {
+        // Gemini's voices speak with the Gemini key (12-06: the test asked generativelanguage.googleapis.com/models, 404)
         url = 'https://generativelanguage.googleapis.com/v1beta/models';
         headers = { 'x-goog-api-key': key };
     }
     if (provider.metadata && provider.metadata.models_endpoint) url = provider.metadata.models_endpoint;
     if (provider.auth_mode === 'none') headers = {};
-    else if (provider.kind !== 'anthropic' && provider.key !== 'gemini' && provider.kind !== 'gemini' && provider.metadata?.api_family !== 'google' && provider.auth_mode === 'x-api-key') headers = { 'x-api-key': key };
+    else if (provider.kind !== 'anthropic' && provider.key !== 'gemini' && provider.kind !== 'gemini' && provider.kind !== 'gemini-tts' && provider.metadata?.api_family !== 'google' && provider.auth_mode === 'x-api-key') headers = { 'x-api-key': key };
     // A configured models endpoint receives a key only on the origin the owner entered it for.
     try { if (new URL(url).origin !== new URL(base).origin) return { ok: false, message: `${name} has a model-list address on a different origin.` }; }
     catch { return { ok: false, message: `${name} has an invalid model-list address.` }; }
     const r = await probe(fetchImpl, url, { headers });
     if (r.status >= 200 && r.status < 300) {
-        const list = r.json && (Array.isArray(r.json.data) ? r.json.data : Array.isArray(r.json.models) ? r.json.models : null);
+        const list = Array.isArray(r.json) ? r.json : r.json && (Array.isArray(r.json.data) ? r.json.data : Array.isArray(r.json.models) ? r.json.models : null);
         if (!list) return { ok: false, message: `${name} answered without a model list.` };
         return { ok: true, message: `${name} accepted the key and lists ${list.length} model${list.length === 1 ? '' : 's'}.`, models: list.map(m => m.id || m.name).filter(x => typeof x === 'string') };
     }
