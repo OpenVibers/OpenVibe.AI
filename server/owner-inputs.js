@@ -134,7 +134,9 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
     // A provider with no model list (a search API) names one free authenticated read and the answers that mean the key
     // itself was refused; any other answer under 500 means the key got past the provider's check (12-06: Parallel has
     // no /models, so its good key showed Not working on Setup).
-    const kc = provider.metadata && provider.metadata.key_check;
+    // the stored row, else the pool entry itself: a row seeded before key_check existed has none until its next seed
+    // (12-06: Parallel's row, updated before the deploy, still went to /models)
+    const kc = (provider.metadata && provider.metadata.key_check) || ((require('./providers/pool-providers').byKey.get(provider.key) || {}).key_check);
     if (kc && kc.url) {
         try { if (new URL(kc.url).origin !== new URL(base).origin) return { ok: false, message: `${name} has a key-check address on a different origin.` }; }
         catch { return { ok: false, message: `${name} has an invalid key-check address.` }; }
