@@ -237,6 +237,7 @@ async function testHostKey(host, key, { fetchImpl, parts = {} } = {}) {
     else if (spec.auth === 'basic') headers = { Authorization: `Basic ${Buffer.from(`${parts.user || ''}:${key}`).toString('base64')}` };
     else if (spec.auth === 'x-api-key') headers = { 'X-API-Key': key };
     else if (spec.auth === 'x-auth-token') headers = { 'X-Auth-Token': key };
+    else if (spec.auth === 'salad') headers = { 'Salad-Api-Key': key };
     else if (spec.auth === 'ovh') {
         if (!parts.application_key || !parts.consumer_key) return { ok: false, message: `${name} needs its application key and consumer key before the key can be tested.` };
         headers = ovhHeaders({ applicationKey: parts.application_key, applicationSecret: key, consumerKey: parts.consumer_key, method: 'GET', url });

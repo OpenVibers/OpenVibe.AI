@@ -75,7 +75,8 @@ const GPU_HOSTS = Object.freeze([
             { key: 'organization', title: 'Salad organization name', description: 'The Salad organization the key belongs to, as it is spelled in the portal (a name, not an id). The container list is read inside it.' },
             { key: 'project', title: 'Salad project name', description: 'The project inside that organization the agent\'s own containers belong to, as it is spelled in the portal.' },
         ],
-        test: { url: 'https://api.salad.com/api/public/organizations/{organization}/projects/{project}/containers', auth: 'x-api-key', name: 'Salad', list: 'container groups', list_path: 'items' },
+        // Salad reads its key from a Salad-Api-Key header (12-06: X-API-Key answered 401 to the good key)
+        test: { url: 'https://api.salad.com/api/public/organizations/{organization}/projects/{project}/containers', auth: 'salad', name: 'Salad', list: 'container groups', list_path: 'items' },
         price: { kind: 'recorded', source_url: 'https://salad.com/pricing' },
     },
     {
@@ -89,11 +90,13 @@ const GPU_HOSTS = Object.freeze([
         price: { kind: 'recorded', source_url: 'https://www.tensordock.com/' },
     },
     {
-        id: 'hyperbolic', name: 'Hyperbolic', group: GPU_GROUP, origin: 'https://api.hyperbolic.xyz',
+        id: 'hyperbolic', name: 'Hyperbolic', group: GPU_GROUP, origin: 'https://api.hyperbolic.ai',
         keys_page: 'https://app.hyperbolic.ai/settings',
         keys_how: 'Sign in to the Hyperbolic console, open Settings, API keys, and create a key for the account that pays.',
         unlocks: 'Lets AI rent Hyperbolic GPUs to run open models when they are needed, and for a person\'s own endpoint. Without a GPU key and a monthly cap nothing is rented.',
-        test: { url: 'https://api.hyperbolic.xyz/v1/models', auth: 'bearer', name: 'Hyperbolic', list: 'models', list_path: 'data' },
+        // the GPU marketplace's own read (12-06: the inference /v1/models on .xyz refused the GPU key with 401; the
+        // active-rentals list on api.hyperbolic.ai answers 200 to it and 401 to a bad key, and rents nothing)
+        test: { url: 'https://api.hyperbolic.ai/v2/on-demand/rentals/active', auth: 'bearer', name: 'Hyperbolic' },
         price: null,
     },
     {

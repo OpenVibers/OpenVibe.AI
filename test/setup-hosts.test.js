@@ -34,6 +34,7 @@ async function fakeFetch(url, init = {}) {
     const u = String(url);
     const headers = init.headers || {};
     const auth = String(headers.Authorization || headers.authorization || headers['x-api-key'] || headers['X-API-Key'] || '');
+    const saladKey = headers['Salad-Api-Key'] || '';
     calls.push({ url: u, auth, method: String(init.method || 'GET') });
     const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
     const text = (status, body) => new Response(body, { status, headers: { 'Content-Type': 'text/html' } });
@@ -49,8 +50,9 @@ async function fakeFetch(url, init = {}) {
     if (u === 'https://api.upcloud.com/1.3/server') return json(200, { servers: [{ uuid: 's1' }] });
     if (u === 'https://api.digitalocean.com/v2/account') return json(200, { email: 'owner@example.com', status: 'active' });
     if (u === 'https://cloud.lambdalabs.com/api/v1/instance-types') return json(200, [{ name: 'gpu_1x_a100', price_cents_per_hour: 99 }]);
-    if (u.startsWith('https://api.salad.com/api/public/organizations/')) return json(200, { items: [{ id: 'g1' }] });
-    if (u === 'https://api.hyperbolic.xyz/v1/models') return json(200, { data: [{ id: 'm-1' }] });
+    // Salad reads its key from Salad-Api-Key only, like the real API (12-06: X-API-Key was refused there)
+    if (u.startsWith('https://api.salad.com/api/public/organizations/')) return saladKey ? json(200, { items: [{ id: 'g1' }] }) : json(401, { title: 'Unauthorized', status: 401 });
+    if (u === 'https://api.hyperbolic.ai/v2/on-demand/rentals/active') return auth.startsWith('Bearer ') ? json(200, { rentals: [] }) : json(401, { message: 'Invalid token' });
     if (u === 'https://api.shadeform.ai/v1/user') return json(200, { id: 'u1' });
     if (u === 'https://api.ovh.com/v1/me') return json(200, { nichandle: 'owner', firstname: 'Owner' });
 
