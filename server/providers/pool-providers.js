@@ -928,10 +928,14 @@ const PROVIDERS = [
     { key: 'brave', display_name: 'Brave Search', kind: 'http', base_url: 'https://api.search.brave.com/res/v1',
         auth_header: 'x-subscription-token', models_endpoint: null, capabilities: ['web-search', 'image-search'],
         search_adapters: ['brave', 'brave-images'], docs_url: 'https://api-dashboard.search.brave.com/documentation/services/web-search' },
+    // key_check (12-06): Tavily's usage read is free and answers 401 to a bad key (the /models test answered 404)
     { key: 'tavily', display_name: 'Tavily', kind: 'http', base_url: 'https://api.tavily.com', models_endpoint: null,
+        key_check: { url: 'https://api.tavily.com/usage', refused: [401, 403] },
         check_endpoint: 'https://api.tavily.com/usage',
         capabilities: ['web-search'], search_adapters: ['tavily'], docs_url: 'https://docs.tavily.com/documentation/api-reference/endpoint/search' },
+    // key_check (12-06): a search with no query is free; Exa answers 401 to a bad key, 400 to a good one
     { key: 'exa', display_name: 'Exa', kind: 'http', base_url: 'https://api.exa.ai', auth_mode: 'x-api-key', models_endpoint: null,
+        key_check: { url: 'https://api.exa.ai/search', method: 'POST', body: '{}', refused: [401, 403] },
         capabilities: ['web-search'], search_adapters: ['exa'], docs_url: 'https://docs.exa.ai/reference/search' },
     { key: 'serper', display_name: 'Serper', kind: 'http', base_url: 'https://google.serper.dev', auth_mode: 'x-api-key', models_endpoint: null,
         capabilities: ['web-search', 'image-search'], search_adapters: ['serper', 'serper-images'], docs_url: 'https://serper.dev/' },
@@ -1002,8 +1006,10 @@ const PROVIDERS = [
         docs_url: 'https://nano-gpt.com/pricing', capabilities: ['chat'] },
     { key: 'infermatic', display_name: 'Infermatic', base_url: 'https://api.totalgpt.ai/v1',
         docs_url: 'https://ui.infermatic.ai/docs', capabilities: ['chat'] },
+    // key_check (12-06): the public model list proves nothing about a key; /v1/models answers 401 to a bad one
     { key: 'arliai', display_name: 'ArliAI', base_url: 'https://api.arliai.com/v1',
         models_endpoint: 'https://api.arliai.com/model/all', models_public: true,
+        key_check: { url: 'https://api.arliai.com/v1/models', refused: [401, 403] },
         docs_url: 'https://www.arliai.com/', capabilities: ['chat', 'embed', 'image'] },
     { key: 'friendli', display_name: 'Friendli', base_url: 'https://api.friendli.ai/serverless/v1', models_public: true,
         docs_url: 'https://friendli.ai/docs/guides/model-apis/introduction', capabilities: ['chat'] },
@@ -1315,6 +1321,8 @@ const PROVIDERS = [
     },
     {
         key: 'deepgram', display_name: 'Deepgram', kind: 'deepgram', base_url: 'https://api.deepgram.com',
+        // key_check (12-06): the project list is free; Deepgram wants "Token KEY" and answers 401 to a bad key
+        key_check: { url: 'https://api.deepgram.com/v1/projects', scheme: 'Token', refused: [401, 403] },
         keys_url: 'https://console.deepgram.com/', docs_url: 'https://developers.deepgram.com/docs/pre-recorded-audio',
         models_endpoint: null, capabilities: ['transcribe'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
         privacy: privacy({ label: 'anonymized', wording: 'the pricing page read on 2026-11-13 publishes the prices and the $200 of free credit; the retention and training terms were not read', checked: '2026-11-13' }),
@@ -1322,6 +1330,9 @@ const PROVIDERS = [
     },
     {
         key: 'voyage', display_name: 'Voyage AI', kind: 'voyage', base_url: 'https://api.voyageai.com',
+        // key_check (12-06): Voyage checks the body before the key, so the check embeds one word (a few tokens of the
+        // free 200 million); 401 to a bad key
+        key_check: { url: 'https://api.voyageai.com/v1/embeddings', method: 'POST', body: '{"input":["ok"],"model":"voyage-3-lite"}', refused: [401, 403] },
         keys_url: 'https://dashboard.voyageai.com/api-keys', docs_url: 'https://docs.voyageai.com/docs/pricing',
         models_endpoint: null, capabilities: ['embed', 'rerank'], timeout_ms: 60000, provider_access: 'UNVERIFIED',
         privacy: privacy({ label: 'anonymized', wording: 'the pricing page read on 2026-11-13 publishes the prices and the free tokens; the retention and training terms were not read', checked: '2026-11-13' }),

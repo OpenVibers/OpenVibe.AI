@@ -45,5 +45,32 @@ const pool = require('../server/providers/pool-providers');
     assert.equal(yok.ok, true, yok.message);
     // UplinkSwitch's catalogue address resolves (api.uplinkswitch.com, not .ai)
     assert.ok(/api\.uplinkswitch\.com/.test(pool.byKey.get('uplinkswitch').base_url), 'UplinkSwitch points at api.uplinkswitch.com');
+    // 12-06: Deepgram ("Token" scheme), Tavily, Exa (POST), Voyage (POST with a body), ArliAI each name a check on their
+    // own origin; the scheme, method and body reach the request
+    for (const [k, want] of [['deepgram', { scheme: 'Token' }], ['tavily', {}], ['exa', { method: 'POST' }], ['voyage', { method: 'POST' }], ['arliai', {}]]) {
+        const e = pool.byKey.get(k);
+        assert.ok(e && e.key_check && new URL(e.key_check.url).origin === new URL(e.base_url).origin, `${k} names a key check on its own origin`);
+        let seen = null;
+        const res = await testProviderKey({ key: k, kind: e.kind || 'http', display_name: e.display_name, base_url: e.base_url, auth_mode: e.auth_mode, metadata: {} }, `${k}-good`,
+            { fetchImpl: async (url, init) => { seen = { url: String(url), init }; return new Response('{"error":"missing query"}', { status: 400 }); } });
+        assert.equal(res.ok, true, `${k}: ${res.message}`);
+        assert.equal(seen.url, e.key_check.url);
+        assert.equal(seen.init.method, want.method || 'GET', `${k} method`);
+        if (want.method === 'POST') assert.ok(seen.init.body, `${k} sends its body`);
+        const auth = seen.init.headers.Authorization || seen.init.headers['x-api-key'];
+        assert.ok(auth && auth.endsWith(`${k}-good`), `${k} sends the key`);
+        if (want.scheme) assert.equal(seen.init.headers.Authorization, `${want.scheme} ${k}-good`, `${k} scheme`);
+        const bad = await testProviderKey({ key: k, kind: e.kind || 'http', display_name: e.display_name, base_url: e.base_url, auth_mode: e.auth_mode, metadata: {} }, 'bad', { fetchImpl: async () => new Response('{}', { status: 401 }) });
+        assert.equal(bad.ok, false, `${k}: a 401 is a refusal`);
+    }
+    // a model list sent as a bare array is a model list; Gemini's voices use the Gemini model list with the key
+    const arr = await testProviderKey({ key: 'x', kind: 'http', display_name: 'X', base_url: 'https://x.example/v1', metadata: {} }, 'k', { fetchImpl: async () => new Response('[{"id":"a"},{"id":"b"}]', { status: 200 }) });
+    assert.equal(arr.ok, true, arr.message);
+    let gurl = null, gh = null;
+    const gm = await testProviderKey({ key: 'gemini-tts', kind: 'gemini-tts', display_name: 'Gemini voices', base_url: 'https://generativelanguage.googleapis.com', auth_mode: 'x-api-key', metadata: {} }, 'gm-key',
+        { fetchImpl: async (url, init) => { gurl = String(url); gh = init.headers; return new Response('{"models":[{"name":"models/gemini-2.5-flash"}]}', { status: 200 }); } });
+    assert.equal(gm.ok, true, gm.message);
+    assert.equal(gurl, 'https://generativelanguage.googleapis.com/v1beta/models');
+    assert.equal(gh['x-goog-api-key'], 'gm-key');
     console.log('key check: a search provider is tested with its own free check, never /models: passed');
 })().catch((e) => { console.error(e); process.exit(1); });
