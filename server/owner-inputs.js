@@ -131,6 +131,20 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
     if (SPEECH_TEST_VOICE[provider.kind]) return testSpeechKey(provider, key, { fetchImpl, env, name });
     const base = String(provider.base_url || '').replace(/\/+$/, '');
     if (!base) return { ok: false, message: `${name} has no base URL, so there is nothing to send the key to.` };
+    // A provider with no model list (a search API) names one free authenticated read and the answers that mean the key
+    // itself was refused; any other answer under 500 means the key got past the provider's check (12-06: Parallel has
+    // no /models, so its good key showed Not working on Setup).
+    const kc = provider.metadata && provider.metadata.key_check;
+    if (kc && kc.url) {
+        try { if (new URL(kc.url).origin !== new URL(base).origin) return { ok: false, message: `${name} has a key-check address on a different origin.` }; }
+        catch { return { ok: false, message: `${name} has an invalid key-check address.` }; }
+        const header = provider.metadata.auth_header || (provider.auth_mode === 'x-api-key' ? 'x-api-key' : 'Authorization');
+        const kh = provider.auth_mode === 'none' ? {} : { [header]: header.toLowerCase() === 'authorization' ? `Bearer ${key}` : key };
+        const r = await probe(fetchImpl, kc.url, { headers: kh });
+        const no = Array.isArray(kc.refused) && kc.refused.length ? kc.refused : [401, 403];
+        if (r.status > 0 && r.status < 500 && r.status !== 429 && !no.includes(r.status)) return { ok: true, message: `${name} accepted the key.` };
+        return { ok: false, message: refused(name, r) };
+    }
     let url = `${base}/models`;
     let headers = { Authorization: `Bearer ${key}` };
     if (provider.kind === 'anthropic') {

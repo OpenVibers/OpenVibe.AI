@@ -951,7 +951,9 @@ const PROVIDERS = [
         capabilities: ['web-search'], search_adapters: ['kagi'], docs_url: 'https://help.kagi.com/kagi/api/search-legacy.html' },
     { key: 'mojeek', display_name: 'Mojeek', kind: 'http', base_url: 'https://api.mojeek.com', models_endpoint: null,
         capabilities: ['web-search'], search_adapters: ['mojeek'], docs_url: 'https://www.mojeek.com/services/search/web-search-api' },
+    // key_check (12-06): Parallel has no model list; a run that does not exist answers 404 to a good key, 401 to a bad one
     { key: 'parallel', display_name: 'Parallel', kind: 'http', base_url: 'https://api.parallel.ai', auth_mode: 'x-api-key', models_endpoint: null, keys_url: 'https://platform.parallel.ai/',
+        key_check: { url: 'https://api.parallel.ai/v1/tasks/runs/trun_openvibe_key_check', refused: [401, 403] },
         capabilities: ['web-search'], search_adapters: ['parallel'], docs_url: 'https://docs.parallel.ai/search/search-quickstart' },
     { key: 'you', display_name: 'You.com', kind: 'http', base_url: 'https://ydc-index.io', auth_mode: 'x-api-key', models_endpoint: null, keys_url: 'https://you.com/platform',
         capabilities: ['web-search'], search_adapters: ['you'], docs_url: 'https://documentation.you.com/api-reference/search' },
