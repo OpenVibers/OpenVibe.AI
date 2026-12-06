@@ -34,6 +34,7 @@ function recordOf(p) {
             api_family: p.api_family, models_endpoint: p.models_endpoint,
             model_sync_interval_minutes: p.models_endpoint ? 1440 : 0,
             check_endpoint: p.check_endpoint || null,
+            key_check: p.key_check || null,
             models_public: p.models_public === true, models_dev_id: p.models_dev_id || null,
             auth_header: p.auth_header || null, docs_url: p.docs_url || null,
             search_adapters: p.search_adapters || [],
