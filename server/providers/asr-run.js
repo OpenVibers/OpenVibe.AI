@@ -23,6 +23,7 @@ const MAX_WAV = 360 * 1024;
 const PIECE_SEC = 10;
 const POLL_MS = 250;
 const COOL_MS = 5 * 60 * 1000;
+const COOL_NO_FALLBACK_MS = 30 * 1000;
 const RETRY_MS = 2000;
 const BUSY_MS = 1500;     // a busy node is asked again after 1.5 s, 3 s, 4.5 s …
 const BUSY_TRIES = 6;
@@ -56,7 +57,9 @@ function createAsrRun({ config = {}, env = process.env, fetchImpl = globalThis.f
         return client;
     };
     const fail = (error) => {
-        coolUntil = now() + COOL_MS;
+        // The pause exists so this host decodes instead (AI_ASR_LOCAL_FALLBACK). With no fallback (production: the host
+        // does not decode) a 5-minute pause only refused every piece (12-05: 1,361 refusals in a day): pause 30 s.
+        coolUntil = now() + (localFallback(config) ? COOL_MS : COOL_NO_FALLBACK_MS);
         if (error !== lastNote) { lastNote = error; if (log && log.warn) log.warn(`[ai] parakeet on the shared node: ${error}; decoding here for 5 minutes`); }
         return { ok: false, error };
     };
@@ -135,4 +138,4 @@ function createAsrRun({ config = {}, env = process.env, fetchImpl = globalThis.f
     return { configured, decode };
 }
 
-module.exports = { createAsrRun, settingsOf, localFallback, MAX_WAV, PIECE_SEC, COOL_MS };
+module.exports = { createAsrRun, settingsOf, localFallback, MAX_WAV, PIECE_SEC, COOL_MS, COOL_NO_FALLBACK_MS };

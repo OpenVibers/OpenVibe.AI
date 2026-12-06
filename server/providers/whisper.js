@@ -290,7 +290,7 @@ function createWhisperProvider(record, { config, asrRun = null }) {
         // The node is set up but cooling down after a miss, and this host may not decode (AI_ASR_LOCAL_FALLBACK=off):
         // unavailable now, tried again later by the caller.
         const hereOk = localFallback(config);
-        if (!onNode && !hereOk && settingsOf(config)) throw Object.assign(new ProviderError('the shared node missed a piece a moment ago; try again later', { code: 'provider.unavailable' }), { nodeMiss: true });
+        if (!onNode && !hereOk && settingsOf(config)) throw Object.assign(new ProviderError('the shared node is pausing after a miss; try again in a moment', { code: 'provider.unavailable' }), { nodeMiss: true, cooling: true });
         const pieceSec = onNode ? NODE_PIECE_SEC : CHUNK_SEC;
         let pieces = [wavPath], dir = null;
         if (wavSeconds(wavPath) > (onNode ? NODE_PIECE_SEC : CHUNK_MAX_SEC)) {
