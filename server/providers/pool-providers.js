@@ -810,7 +810,7 @@ const PROVIDERS = [
     ...[
         ['venice', 'Venice AI', 'https://api.venice.ai/api/v1', 'venice-uncensored-1-2', 'https://docs.venice.ai/overview/pricing', 'PRIVATE', 'UNVERIFIED', { in: 0.20, cached: null, out: 0.90 }, 131072, true],
         ['abliteratedmodels', 'abliteratedmodels.cc', 'https://api.abliteratedmodels.cc/v1', 'uncensored', 'https://abliteratedmodels.cc/es/', 'UNKNOWN', 'UNVERIFIED', { in: 0.15, cached: null, out: 0.50 }, 100000, true],
-        ['uplinkswitch', 'UplinkSwitch', 'https://api.uplinkswitch.ai/v1', 'abliterated', 'https://uplinkswitch.ai/acceptable-use', 'UNKNOWN', 'UNVERIFIED', { in: null, cached: null, out: null }, null, true],
+        ['uplinkswitch', 'UplinkSwitch', 'https://api.uplinkswitch.com/v1',   /* .ai never resolved; uplinkswitch.ai documents api.uplinkswitch.com (12-06) */ 'abliterated', 'https://uplinkswitch.ai/acceptable-use', 'UNKNOWN', 'UNVERIFIED', { in: null, cached: null, out: null }, null, true],
         ['chutes', 'Chutes', 'https://llm.chutes.ai/v1', 'Qwen/Qwen3-32B-TEE', 'https://www.chutes.ai/pricing', 'UNKNOWN', 'UNVERIFIED', { in: 0.104, cached: null, out: 0.416 }, 40960, false],
         ['siliconflow', 'SiliconFlow', 'https://api.siliconflow.com/v1', 'Qwen/Qwen3-32B', 'https://docs.siliconflow.com/', 'UNKNOWN', 'UNVERIFIED', { in: null, cached: null, out: null }, null, false],
         ['nebius', 'Nebius Token Factory', 'https://api.tokenfactory.nebius.com/v1', 'Qwen/Qwen3-30B-A3B-Instruct-2507', 'https://nebius.com/services/token-factory/models/qwen-models-inference', 'UNKNOWN', 'UNVERIFIED', { in: 0.10, cached: null, out: 0.30 }, 262144, false, 'https://docs.tokenfactory.nebius.com/quickstart'],
@@ -955,7 +955,9 @@ const PROVIDERS = [
     { key: 'parallel', display_name: 'Parallel', kind: 'http', base_url: 'https://api.parallel.ai', auth_mode: 'x-api-key', models_endpoint: null, keys_url: 'https://platform.parallel.ai/',
         key_check: { url: 'https://api.parallel.ai/v1/tasks/runs/trun_openvibe_key_check', refused: [401, 403] },
         capabilities: ['web-search'], search_adapters: ['parallel'], docs_url: 'https://docs.parallel.ai/search/search-quickstart' },
+    // key_check (12-06): You.com has no model list; a search with no query answers 422 to a good key, 403 to a bad one (free)
     { key: 'you', display_name: 'You.com', kind: 'http', base_url: 'https://ydc-index.io', auth_mode: 'x-api-key', models_endpoint: null, keys_url: 'https://you.com/platform',
+        key_check: { url: 'https://ydc-index.io/v1/search', refused: [401, 403] },
         capabilities: ['web-search'], search_adapters: ['you'], docs_url: 'https://documentation.you.com/api-reference/search' },
     { key: 'dataforseo', display_name: 'DataForSEO', kind: 'http', base_url: 'https://api.dataforseo.com', models_endpoint: null, keys_url: 'https://app.dataforseo.com/api-access',
         capabilities: ['web-search'], search_adapters: ['dataforseo'], docs_url: 'https://docs.dataforseo.com/v3/serp/google/organic/live/advanced/' },
