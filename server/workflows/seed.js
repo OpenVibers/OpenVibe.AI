@@ -65,7 +65,8 @@ function deepseekProviderRecord(config, env) {
         // tools (11-17): DeepSeek's chat completions call tools (its models say supports.tools, and the pool preset lists
         // it). Without it every tool-using free run (Actor's loop) found no capable free source and failed as a 402.
         capabilities: ['chat', 'generate', 'summarize', 'classify', 'extract', 'enrich', 'json', 'vision', 'tools'],
-        timeout_ms: config.deepseek.timeoutMs, priority: 20, provider_access: 'OWN_DEPLOYMENT',
+        // A hosted API, not our machine (12-06: the admin said "Runs on our own machine"); the owner allows reselling it.
+        timeout_ms: config.deepseek.timeoutMs, priority: 20, provider_access: 'AUTHORIZED_WHOLESALE',
         metadata: { configured_by: 'DEEPSEEK_API_KEY', provider_name: 'deepseek', billing_profile: 'metered' },
     };
 }
@@ -101,12 +102,13 @@ function sharedProviderRecord(config, env) {
 function speechProviderRecords(config, env) {
     const out = [];
     const gkey = config.speech ? resolveSecret(config.speech.googleKeyRef, env) : '';
+    // Cloud voices are the providers' services, not our machines (12-06): their terms allow speech in our product.
     out.push({ key: 'google-tts', display_name: 'Google Cloud Text-to-Speech', kind: 'google-tts',
         status: gkey ? 'active' : 'disabled',
         base_url: (config.speech && config.speech.googleBaseUrl) || 'https://texttospeech.googleapis.com',
         auth_mode: 'bearer', secret_ref: config.speech ? config.speech.googleKeyRef : 'env:AI_GOOGLE_TTS_API_KEY',
         default_model: 'gc_smooth_operator', capabilities: ['speak'],
-        timeout_ms: (config.speech && config.speech.timeoutMs) || 60000, priority: 20, provider_access: 'OWN_DEPLOYMENT',
+        timeout_ms: (config.speech && config.speech.timeoutMs) || 60000, priority: 20, provider_access: 'AUTHORIZED_WHOLESALE',
         metadata: { configured_by: 'AI_GOOGLE_TTS_API_KEY', provider_name: 'google-tts', billing_profile: 'metered' } });
     const pkey = config.speech ? resolveSecret(config.speech.pollyKeyRef, env) : '';
     out.push({ key: 'polly', display_name: 'Amazon Polly', kind: 'polly',
@@ -114,7 +116,7 @@ function speechProviderRecords(config, env) {
         base_url: (config.speech && config.speech.pollyBaseUrl) || 'https://polly.amazonaws.com',
         auth_mode: 'bearer', secret_ref: config.speech ? config.speech.pollyKeyRef : 'env:AI_POLLY_ACCESS_KEY_ID',
         default_model: 'pl_joanna_std', capabilities: ['speak'],
-        timeout_ms: (config.speech && config.speech.timeoutMs) || 60000, priority: 20, provider_access: 'OWN_DEPLOYMENT',
+        timeout_ms: (config.speech && config.speech.timeoutMs) || 60000, priority: 20, provider_access: 'AUTHORIZED_WHOLESALE',
         metadata: { configured_by: 'AI_POLLY_ACCESS_KEY_ID', provider_name: 'polly', billing_profile: 'metered' } });
     // Gemini's voices (2026-12-05): the Gemini API key (vault:gemini) speaks too, 30 natural multilingual voices, on the
     // free tier while it lasts. Active whenever that key is set.
@@ -124,7 +126,7 @@ function speechProviderRecords(config, env) {
         base_url: 'https://generativelanguage.googleapis.com',
         auth_mode: 'x-api-key', secret_ref: 'vault:gemini',
         default_model: 'gm_kore', capabilities: ['speak'],
-        timeout_ms: (config.speech && config.speech.timeoutMs) || 60000, priority: 15, provider_access: 'OWN_DEPLOYMENT',
+        timeout_ms: (config.speech && config.speech.timeoutMs) || 60000, priority: 15, provider_access: 'AUTHORIZED_WHOLESALE',
         metadata: { configured_by: 'the Gemini key', provider_name: 'gemini-tts', billing_profile: 'metered' } });
     // ElevenLabs (2026-11-13): the third voice. The key is the owner's (AI_ELEVENLABS_API_KEY in the
     // server's settings, or the key the guided setup stores in ai.provider_keys). UNVERIFIED until the
