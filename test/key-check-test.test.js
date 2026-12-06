@@ -27,6 +27,11 @@ const pool = require('../server/providers/pool-providers');
     assert.ok(!bad.message.includes('par-bad-key'), 'the answer never carries the key');
     const down = await testProviderKey(parallel, 'par-good-key', { fetchImpl: async () => new Response('{}', { status: 503 }) });
     assert.equal(down.ok, false, 'a server error is not a pass');
+    // a row stored before key_check existed (no metadata) still uses the pool entry's check
+    const seenOld = [];
+    const legacy = await testProviderKey({ key: 'parallel', kind: 'http', display_name: 'Parallel', base_url: entry.base_url, auth_mode: entry.auth_mode, metadata: {} }, 'par-good-key', { fetchImpl: async (url, init) => { seenOld.push(String(url)); return answer(true)(url, init); } });
+    assert.equal(legacy.ok, true, legacy.message);
+    assert.equal(seenOld[0], entry.key_check.url, 'the pool entry\'s check, not /models');
     // a key check on another origin is never sent the key
     const elsewhere = await testProviderKey({ ...parallel, metadata: { key_check: { url: 'https://evil.example/check' } } }, 'k', { fetchImpl: async () => { throw new Error('must not be called'); } });
     assert.equal(elsewhere.ok, false);
