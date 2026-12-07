@@ -85,6 +85,9 @@ t.test('the traits read an allowance, a period and training honestly', () => {
     assert.strictEqual(traits.trainsOrRetains({ metadata: { data_policy: { trains: false, retention: 'limited' } } }), true, 'retaining counts');
     assert.strictEqual(traits.trainsOrRetains({ metadata: { data_policy: { trains: false, retention: 'none' } } }), false);
     assert.strictEqual(traits.trainsOrRetains({ metadata: {} }), true, 'saying nothing is not a promise');
+    assert.strictEqual(traits.trainsOrRetains({ metadata: { local: true } }), false, 'a model OpenVibe runs itself keeps nothing');
+    assert.strictEqual(traits.trainsOrRetains({ metadata: { local: 'true' } }), true, 'only the real mark counts');
+    assert.strictEqual(traits.trainsOrRetains({ metadata: { local: true, data_policy: { trains: true, retention: 'none' } } }), true, 'a declared policy still decides');
     assert.strictEqual(traits.isPrivateRequest({ presetPolicy: { data_policy: 'private' } }), true);
     assert.strictEqual(traits.isPrivateRequest({}), false);
 });
