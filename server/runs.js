@@ -515,7 +515,9 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
                 ...(communityOptIn ? { community: true } : {}), ...(prefer ? { prefer } : {}),
                 ...(contentPolicy !== 'standard' ? { policy: contentPolicy } : {}),
                 ...(taskParent ? { task_parent: taskParent } : {}),
-                ...(preset ? { preset: { name: String(preset.name).trim(), scope: preset.scope || 'owner', policy: presetPolicy } } : {}) }), created_at: now,
+                // The policy the run keeps is the one that is enforced: execute() reads it from here. A caller's own data_policy, without a
+                // preset, was checked and then not kept (2026-11-10 to 2026-12-06), so "private" was answered by any offer.
+                ...(preset || presetPolicy ? { preset: { name: presetName, scope: preset ? preset.scope || 'owner' : 'request', policy: presetPolicy } } : {}) }), created_at: now,
         };
         base.input = stableStringify(kept.value);
 
