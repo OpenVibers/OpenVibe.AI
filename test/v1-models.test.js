@@ -8,7 +8,7 @@
 //   - with the flag off, the legacy single `openvibe` model and no disclosure, exactly as before.
 const assert = require('assert');
 const http = require('http');
-const { boot, request, token, suite, ALL } = require('./helpers');
+const { boot, request, token, suite, ALL, privateKey, ISSUER } = require('./helpers');
 
 const t = suite('v1-models');
 const service = token('live', ALL);
@@ -114,6 +114,15 @@ const credentialFetch = async (url, init) => {
 };
 const post = (path, body, tok = service, headers = {}) => fetch(`${h.base}${path}`, { method: 'POST', headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
 const chat = (model, extra = {}) => request(h.base, 'POST', '/v1/chat/completions', { tok: service, body: { model, messages: [{ role: 'user', content: 'Say hello' }], ...extra } });
+// The resale gate judges outside callers (12-07): a person, an app or an Exchange key, never OpenVibe's own services.
+// An Exchange key runs as its owner (a person, requester type user): a person's own AI-audience token is that caller.
+function personToken() {
+    const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+    const now = Math.floor(Date.now() / 1000);
+    const input = `${b64({ alg: 'RS256', typ: 'JWT' })}.${b64({ iss: ISSUER, sub: PERSON, subject_id: PERSON, aud: ['openvibe.ai'], iat: now, exp: now + 3600, jti: `tok_${require('crypto').randomBytes(8).toString('hex')}` })}`;
+    return `${input}.${require('crypto').sign('RSA-SHA256', Buffer.from(input), privateKey).toString('base64url')}`;
+}
+const chatAsPerson = (model, extra = {}) => request(h.base, 'POST', '/v1/chat/completions', { tok: personToken(), body: { model, messages: [{ role: 'user', content: 'Say hello' }], ...extra } });
 const mkProvider = (body) => request(h.base, 'POST', '/api/v1/providers', { tok: service, body });
 const mkModel = (body) => request(h.base, 'POST', '/api/v1/models', { tok: service, body });
 
@@ -195,7 +204,7 @@ t.test('an exact id runs only that artifact; an alias is dynamic and says which 
     assert.deepStrictEqual([exactBody.model, exactBody.x_openvibe.rate_version], ['alpha-1', 'rr-1']);
 
     alpha.calls.length = 0; beta.calls.length = 0; gamma.calls.length = 0;
-    const alias = await chat('openvibe/economy');
+    const alias = await chatAsPerson('openvibe/economy');
     assert.strictEqual(alias.status, 200, alias.text);
     const aliasBody = alias.body;
     assert.strictEqual(alpha.calls.length, 1, 'economy picked the cheapest eligible offer, alpha');
@@ -223,12 +232,15 @@ t.test('an exact id whose artifact is down fails, and never substitutes another 
 
 t.test('the UNVERIFIED gate: gamma is never resold, while own and wholesale offers work', async () => {
     gamma.calls.length = 0;
-    const blocked = await chat(GAMMA_ID);
+    const blocked = await chatAsPerson(GAMMA_ID);
     assert.deepStrictEqual([blocked.status, blocked.body.error.code], [400, 'ai.model_unavailable']);
     assert.strictEqual(gamma.calls.length, 0, 'the UNVERIFIED offer was never called');
     // Both allowed accesses still serve a paid managed request.
-    assert.strictEqual((await chat(BETA_ID)).status, 200);
-    assert.strictEqual((await chat(ALPHA_ID)).status, 200);
+    assert.strictEqual((await chatAsPerson(BETA_ID)).status, 200);
+    assert.strictEqual((await chatAsPerson(ALPHA_ID)).status, 200);
+    // OpenVibe's own service uses it inside our products (integrated use, not resale).
+    assert.strictEqual((await chat(GAMMA_ID)).status, 200, 'a first-party service may use an UNVERIFIED offer');
+    assert.strictEqual(gamma.calls.length, 1, 'and only the service reached it');
 });
 
 t.test('BYOK still works with the catalog on, disclosed as CUSTOMER_BYOK', async () => {

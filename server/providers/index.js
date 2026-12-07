@@ -1033,8 +1033,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * owned deployment or an authorized wholesale agreement may be resold; UNVERIFIED (the default), RESTRICTED and
      * CUSTOMER_BYOK offers stay out of the pool. A person's own key and their own machine never pass through here.
      */
-    function accessOffered(p) {
+    function accessOffered(p, ctx) {
         if (!(config.modelCatalog && config.modelCatalog.enabled)) return true;
+        // OpenVibe's own services (Live's summaries, Chat, Media…) use a provider inside our products: integrated use,
+        // not resale. The gate is for outside callers (a person, an app, an Exchange key). It applied to every route
+        // until 2026-12-07: switching the catalog on cut OpenVibe's own features off from every UNVERIFIED provider.
+        if (ctx && ctx.requesterType === 'service') return Boolean(p);
         return Boolean(p) && modelCatalog.managedAccessAllowed(p);
     }
     /** Operations served only by registered models of one type (never a provider's default chat model). */
@@ -1156,7 +1160,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             if (!appOffered(ctx, p)) continue;
             if (scope === 'local' && !isLocalProvider(p)) continue;
             if (scope === 'paid' && isFreeProvider(p)) continue;
-            if (!accessOffered(p)) {
+            if (!accessOffered(p, ctx)) {
                 // A commercial-gate exclusion is provider-wide: it names no model, so explain's entry has the
                 // same id shape as the placement candidate it stands for.
                 accessExcluded.push({ provider: p.key, model: null, eligible: false,
@@ -1203,7 +1207,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             if (!appOffered(ctx, p)) continue;
             if (scope === 'local' && !isLocalProvider(p)) continue;
             if (scope === 'paid' && isFreeProvider(p)) continue;
-            if (!accessOffered(p)) {
+            if (!accessOffered(p, ctx)) {
                 accessExcluded.push({ provider: p.key, model: null, eligible: false,
                     excluded_reason: `provider_access ${modelCatalog.accessOf(p)}`, cost: null, latency: null });
                 continue;
@@ -1294,7 +1298,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const modelId = c.model || (p && p.default_model) || null;
             const why = await skipReason(p, entry && entry.adapter, features, modelId);
             const offered = appOffered(ctx, p);
-            const access = accessOffered(p);
+            const access = accessOffered(p, ctx);
             const policyOk = p ? await policyAllows(registry, p, modelId, ctx.contentPolicy || 'standard') : false;
             const row = p && modelId ? await registry.getModel(p.key, modelId) : null;
             const excludedModel = isRoutingExcludedModel(modelId, row);
@@ -1871,7 +1875,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const price = freeCeiling != null && !isFreeProvider(p) ? await priceFor(offer.provider, offer.model) : null;
                     if (price && Number(price.out) > freeCeiling) { why.push('over_price_ceiling'); freeCeilingSkipped = true; }
                     else {
-                        if (!accessOffered(p)) why.push(`provider_access ${modelCatalog.accessOf(p)}`);
+                        if (!accessOffered(p, ctx)) why.push(`provider_access ${modelCatalog.accessOf(p)}`);
                         const skip = await skipReason(p, entry && entry.adapter, features, offer.model);
                         if (skip) why.push(skip);
                     }

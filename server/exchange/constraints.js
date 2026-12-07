@@ -61,6 +61,9 @@ function reasonFor(facts, policy) {
     if (policy.max_price != null && Number.isFinite(priceOut) && priceOut > Number(policy.max_price)) {
         return `over_max_price (${priceOut} > ${policy.max_price} USD/Mtok)`;
     }
+    // A hard max_price is the payer's limit: an offer whose price is not known cannot be shown to fit it (as an
+    // unknown quantization never fits a quantization rule). 12-07: a seeded provider with no price slipped past it.
+    if (policy.max_price != null && !Number.isFinite(priceOut)) return 'price_unknown (max_price)';
     if (policy.quantization && policy.quantization.length) {
         const quant = String(facts.quant || '').trim().toLowerCase();
         if (!quant) return 'quantization_unknown';
