@@ -67,6 +67,35 @@ const pool = require('../server/providers/pool-providers');
         const bad = await testProviderKey({ key: k, kind: e.kind || 'http', display_name: e.display_name, base_url: e.base_url, auth_mode: e.auth_mode, metadata: {} }, 'bad', { fetchImpl: async () => new Response('{}', { status: 401 }) });
         assert.equal(bad.ok, false, `${k}: a 401 is a refusal`);
     }
+    // 12-07: fal.ai's good key showed Not working (404 from fal.run/models), and seven more had the same test. Each sends the key the way its own
+    // adapter does, to an address that answers differently to a bad one (tried with a made-up key on that day).
+    for (const [k, sent] of [['brave', (u, h) => h['x-subscription-token']], ['jina', (u, h) => h.Authorization === 'Bearer jina-good' && 'jina-good'], ['serpapi', (u) => u.searchParams.get('api_key')],
+        ['kagi', (u, h) => h.Authorization === 'Bot kagi-good' && 'kagi-good'], ['dataforseo', (u, h) => Buffer.from(String(h.Authorization).replace(/^Basic /, ''), 'base64').toString()],
+        ['fal', (u, h) => h.Authorization === 'Key fal-good' && 'fal-good'], ['bfl', (u, h) => h['x-key']], ['recraft', (u, h) => h.Authorization === 'Bearer recraft-good' && 'recraft-good']]) {
+        const e = pool.byKey.get(k);
+        const row = { key: k, kind: e.kind || 'http', display_name: e.display_name, base_url: e.base_url, auth_mode: e.auth_mode, metadata: { auth_header: e.auth_header } };
+        let got = null;
+        const good = await testProviderKey(row, `${k}-good`, { fetchImpl: async (url, init) => { const u = new URL(String(url)); got = sent(u, init.headers); assert.ok(!/\/models$/.test(u.pathname) || u.hostname === 'api.fal.ai', `${k}: not the model list it does not have`); return new Response('{}', { status: 200 }); } });
+        assert.equal(good.ok, true, `${k}: ${good.message}`);
+        assert.equal(got, `${k}-good`, `${k} sends the key as its adapter does`);
+        const no = await testProviderKey(row, `${k}-bad`, { fetchImpl: async () => new Response('{"error":{"message":"no"}}', { status: 401 }) });
+        assert.equal(no.ok, false, `${k}: a refusal is a refusal`);
+        assert.ok(!no.message.includes(`${k}-bad`), `${k}: the answer never carries the key`);
+    }
+    const braveRow = { key: 'brave', kind: 'http', display_name: 'Brave', base_url: pool.byKey.get('brave').base_url, auth_mode: 'bearer', metadata: {} };
+    assert.equal((await testProviderKey(braveRow, 'x', { fetchImpl: async () => new Response('{"error":{"code":"SUBSCRIPTION_TOKEN_INVALID","detail":"The provided API key is invalid."}}', { status: 422 }) })).ok, false, 'Brave says 422 to a bad key');
+    assert.equal((await testProviderKey(braveRow, 'x', { fetchImpl: async () => new Response('{"error":{"code":"VALIDATION"}}', { status: 422 }) })).ok, true, 'and 422 to a good key with no question');
+    const stolen = await testProviderKey({ key: 'fal', kind: 'fal', display_name: 'fal.ai', base_url: 'https://fal.run', auth_mode: 'bearer', metadata: { key_check: { url: 'https://evil.example/v1', also: 'https://evil.example' } } }, 'k', { fetchImpl: async () => { throw new Error('must not be called'); } });
+    assert.equal(stolen.ok, false, 'a stored row cannot name a second address for the key');
+
+    // The rule, so this cannot come back: a provider that takes a key has a model list, its own key check, a kind this file tests in its own way,
+    // or says here why nothing can be asked for free.
+    const NO_FREE_CHECK = { ideogram: 'it reads the question before the key, so only a paid picture would tell', mojeek: 'it answers 404 to every request without a paid question' };
+    const OWN_TEST = new Set(['polly', 'google-tts', 'gemini', 'gemini-tts', 'anthropic']);
+    for (const e of pool.byKey.values()) {
+        if (e.auth_mode === 'none' || !e.base_url || e.models_endpoint || e.key_check || OWN_TEST.has(e.kind)) continue;
+        assert.ok(NO_FREE_CHECK[e.key], `${e.key} has no model list and no key_check: a good key would show Not working. Give it a key_check (server/providers/pool-providers.js), tried with a made-up key.`);
+    }
     // a model list sent as a bare array is a model list; Gemini's voices use the Gemini model list with the key
     const arr = await testProviderKey({ key: 'x', kind: 'http', display_name: 'X', base_url: 'https://x.example/v1', metadata: {} }, 'k', { fetchImpl: async () => new Response('[{"id":"a"},{"id":"b"}]', { status: 200 }) });
     assert.equal(arr.ok, true, arr.message);

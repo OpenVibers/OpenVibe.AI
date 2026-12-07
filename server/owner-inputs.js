@@ -137,16 +137,25 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
     // no /models, so its good key showed Not working on Setup).
     // the stored row, else the pool entry itself: a row seeded before key_check existed has none until its next seed
     // (12-06: Parallel's row, updated before the deploy, still went to /models)
-    const kc = (provider.metadata && provider.metadata.key_check) || ((require('./providers/pool-providers').byKey.get(provider.key) || {}).key_check);
+    const ours = (require('./providers/pool-providers').byKey.get(provider.key) || {}).key_check;
+    const kc = (provider.metadata && provider.metadata.key_check) || ours;
     if (kc && kc.url) {
-        try { if (new URL(kc.url).origin !== new URL(base).origin) return { ok: false, message: `${name} has a key-check address on a different origin.` }; }
+        // A second address of the same company (fal.ai's account API beside fal.run) only when this code names it, never from a stored row.
+        try { if (new URL(kc.url).origin !== new URL(base).origin && !(ours && ours.also && ours.also === new URL(kc.url).origin)) return { ok: false, message: `${name} has a key-check address on a different origin.` }; }
         catch { return { ok: false, message: `${name} has an invalid key-check address.` }; }
-        const header = (provider.metadata || {}).auth_header || (provider.auth_mode === 'x-api-key' ? 'x-api-key' : 'Authorization');
+        const header = kc.header || (provider.metadata || {}).auth_header || (provider.auth_mode === 'x-api-key' ? 'x-api-key' : 'Authorization');
         // the scheme the provider wants before the key (Deepgram: "Token"), a POST and its body when the only free check
         // is a request the provider rejects as incomplete (Exa, Voyage: 12-06, all answered 404 to the /models test)
-        const kh = provider.auth_mode === 'none' ? {} : { [header]: header.toLowerCase() === 'authorization' ? `${kc.scheme || 'Bearer'} ${key}` : key };
-        const r = await probe(fetchImpl, kc.url, { headers: kh, method: kc.method || 'GET', body: kc.body });
+        // basic: the key is login:password; query: a provider that only takes its key in the address (SerpApi), as its adapter does
+        const value = kc.basic ? `Basic ${Buffer.from(String(key)).toString('base64')}` : header.toLowerCase() === 'authorization' ? `${kc.scheme || 'Bearer'} ${key}` : key;
+        const kh = provider.auth_mode === 'none' || kc.query ? {} : { [header]: value };
+        const at = new URL(kc.url);
+        if (kc.query) at.searchParams.set(kc.query, key);
+        const r = await probe(fetchImpl, at.href, { headers: kh, method: kc.method || 'GET', body: kc.body });
         const no = Array.isArray(kc.refused) && kc.refused.length ? kc.refused : [401, 403];
+        // refused_code: a provider that says 422 both to a bad key and to an incomplete question (Brave) names the reason in its answer
+        const code = r.json && r.json.error && r.json.error.code;
+        if (kc.refused_code && code === kc.refused_code) return { ok: false, message: refused(name, { ...r, status: 401 }) };
         if (r.status > 0 && r.status < 500 && r.status !== 429 && !no.includes(r.status)) return { ok: true, message: `${name} accepted the key.` };
         return { ok: false, message: refused(name, r) };
     }
@@ -243,6 +252,14 @@ async function testHostKey(host, key, { fetchImpl, parts = {} } = {}) {
     else if (spec.auth === 'x-api-key') headers = { 'X-API-Key': key };
     else if (spec.auth === 'x-auth-token') headers = { 'X-Auth-Token': key };
     else if (spec.auth === 'salad') headers = { 'Salad-Api-Key': key };
+    else if (spec.auth === 'verda') {
+        const verda = require('./gpu/verda');
+        const pair = verda.pairOf(key);
+        if (!pair) return { ok: false, message: `${name} needs its client id and client secret as one value: client_id:client_secret.` };
+        const t = await probe(fetchImpl, new URL('/v1/oauth2/token', url).href, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grant_type: 'client_credentials', client_id: pair.id, client_secret: pair.secret }) });
+        if (!(t.status >= 200 && t.status < 300) || !t.json || !t.json.access_token) return { ok: false, message: refused(name, t) };
+        headers = { Authorization: `Bearer ${t.json.access_token}` };
+    }
     else if (spec.auth === 'ovh') {
         if (!parts.application_key || !parts.consumer_key) return { ok: false, message: `${name} needs its application key and consumer key before the key can be tested.` };
         headers = ovhHeaders({ applicationKey: parts.application_key, applicationSecret: key, consumerKey: parts.consumer_key, method: 'GET', url });
