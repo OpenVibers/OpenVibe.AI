@@ -15,5 +15,6 @@ assert.ok(/^https:\/\//.test(m.api), 'its API, absolute');
 assert.strictEqual(m.llms, 'https://ai.openvibe.services/llms.txt');
 assert.ok(Array.isArray(m.policy.auth) && m.policy.auth.length, 'how it is called');
 const app = fs.readFileSync(path.join(__dirname, '..', 'server', 'app.js'), 'utf8');
-assert.match(app, /require\('openvibe-shared\/agent-layer'\)\.mount\(app, \{ descriptor: require\('\.\/agent-descriptor'\) \}\);/);
+// auto: false: no Markdown twins of its own (agent-twins.test.js).
+assert.match(app, /require\('openvibe-shared\/agent-layer'\)\.mount\(app, \{ descriptor: require\('\.\/agent-descriptor'\), auto: false \}\);/);
 console.log('agent.json: ok');
