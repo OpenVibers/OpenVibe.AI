@@ -86,6 +86,9 @@ function adminRouter({ config = {}, db, registry, pool, quotas, cache, runs, aut
             await settings.providerKeys.setOrigin(prev.key, b.base_url, { actor: { type: 'service', id: 'ai' }, reason: 'provider base_url changed' });
         }
         const access = ['OWN_DEPLOYMENT', 'AUTHORIZED_WHOLESALE', 'CUSTOMER_BYOK', 'RESTRICTED', 'UNVERIFIED'];
+        // Network's admin page sent the access only inside metadata (2026-12-06: Save closed the form and changed nothing):
+        // taken from there when the top level does not say it
+        if (b.provider_access === undefined && b.metadata && b.metadata.provider_access !== undefined) b.provider_access = b.metadata.provider_access;
         if (b.provider_access !== undefined && !access.includes(b.provider_access)) throw new AiError(422, 'ai.invalid', 'provider_access is not a supported access mode');
         if (b.status !== undefined && !['active', 'disabled'].includes(b.status)) throw new AiError(422, 'ai.invalid', 'status must be active or disabled');
         const meta = { ...(prev.metadata || {}), ...(b.metadata || {}) };
