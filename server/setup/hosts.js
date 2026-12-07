@@ -142,11 +142,11 @@ const GPU_HOSTS = Object.freeze([
         price: null,
     },
     {
-        id: 'verda', name: 'Verda (DataCrunch)', group: GPU_GROUP, origin: 'https://api.datacrunch.io',
-        keys_page: 'https://verda.com/console/',
-        keys_how: 'Sign in to the Verda console, open API keys, and create a key for the account that pays.',
+        id: 'verda', name: 'Verda (DataCrunch)', group: GPU_GROUP, origin: 'https://api.verda.com',
+        keys_page: 'https://console.verda.com/',
+        keys_how: 'Sign in to the Verda console, open Keys, Cloud API credentials, and create a pair for the account that pays. Enter both as client_id:client_secret.',
         unlocks: 'Lets AI rent Verda GPUs to run open models when they are needed, and for a person\'s own endpoint. Without a GPU key and a monthly cap nothing is rented.',
-        test: { url: 'https://api.datacrunch.io/v1/user', auth: 'bearer', name: 'Verda' },
+        test: { url: 'https://api.verda.com/v1/balance', auth: 'verda', name: 'Verda' },
         price: null,
     },
     {

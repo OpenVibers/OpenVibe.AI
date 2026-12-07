@@ -925,7 +925,7 @@ const PROVIDERS = [
         free_tier: FREE_TIERS.cohere },
     { key: 'perplexity', display_name: 'Perplexity', kind: 'responses', base_url: 'https://api.perplexity.ai/v1',
         docs_url: 'https://docs.perplexity.ai/docs/agent-api/openai-compatibility', capabilities: ['chat', 'web-search'], search_adapters: ['perplexity'] },
-    { key: 'brave', display_name: 'Brave Search', kind: 'http', base_url: 'https://api.search.brave.com/res/v1',
+    { key: 'brave', key_check: { url: 'https://api.search.brave.com/res/v1/web/search', header: 'x-subscription-token', refused: [401, 403], refused_code: 'SUBSCRIPTION_TOKEN_INVALID' }, display_name: 'Brave Search', kind: 'http', base_url: 'https://api.search.brave.com/res/v1',
         auth_header: 'x-subscription-token', models_endpoint: null, capabilities: ['web-search', 'image-search'],
         search_adapters: ['brave', 'brave-images'], docs_url: 'https://api-dashboard.search.brave.com/documentation/services/web-search' },
     // key_check (12-06): Tavily's usage read is free and answers 401 to a bad key (the /models test answered 404)
@@ -941,7 +941,7 @@ const PROVIDERS = [
     { key: 'serper', display_name: 'Serper', kind: 'http', base_url: 'https://google.serper.dev', auth_mode: 'x-api-key', models_endpoint: null,
         key_check: { url: 'https://google.serper.dev/account', refused: [401, 403] },
         capabilities: ['web-search', 'image-search'], search_adapters: ['serper', 'serper-images'], docs_url: 'https://serper.dev/' },
-    { key: 'jina', display_name: 'Jina', kind: 'http', base_url: 'https://s.jina.ai', models_endpoint: null,
+    { key: 'jina', key_check: { url: 'https://s.jina.ai/', refused: [401, 403] }, display_name: 'Jina', kind: 'http', base_url: 'https://s.jina.ai', models_endpoint: null,
         capabilities: ['web-search'], search_adapters: ['jina'], docs_url: 'https://jina.ai/reader/' },
     { key: 'searxng', display_name: 'SearXNG', kind: 'http', base_url: null, auth_mode: 'none', models_endpoint: null,
         capabilities: ['web-search'], search_adapters: ['searxng'], docs_url: 'https://docs.searxng.org/dev/search_api.html' },
@@ -951,9 +951,9 @@ const PROVIDERS = [
         capabilities: ['image-search'], search_adapters: ['commons'], docs_url: 'https://www.mediawiki.org/wiki/API:Search' },
     // Every web engine Search can call takes its key here too (the owner on /admin/ai/setup, 2026-11-15: "missing
     // configuration for our tons of providers"). The adapter does the auth and the key check runs one real search.
-    { key: 'serpapi', display_name: 'SerpApi', kind: 'http', base_url: 'https://serpapi.com', models_endpoint: null, keys_url: 'https://serpapi.com/manage-api-key',
+    { key: 'serpapi', key_check: { url: 'https://serpapi.com/account.json', query: 'api_key', refused: [401, 403] }, display_name: 'SerpApi', kind: 'http', base_url: 'https://serpapi.com', models_endpoint: null, keys_url: 'https://serpapi.com/manage-api-key',
         capabilities: ['web-search'], search_adapters: ['serpapi'], docs_url: 'https://serpapi.com/search-api' },
-    { key: 'kagi', display_name: 'Kagi', kind: 'http', base_url: 'https://kagi.com/api/v0', models_endpoint: null, keys_url: 'https://kagi.com/settings?p=api',
+    { key: 'kagi', key_check: { url: 'https://kagi.com/api/v0/search', scheme: 'Bot', refused: [401, 403] }, display_name: 'Kagi', kind: 'http', base_url: 'https://kagi.com/api/v0', models_endpoint: null, keys_url: 'https://kagi.com/settings?p=api',
         capabilities: ['web-search'], search_adapters: ['kagi'], docs_url: 'https://help.kagi.com/kagi/api/search-legacy.html' },
     { key: 'mojeek', display_name: 'Mojeek', kind: 'http', base_url: 'https://api.mojeek.com', models_endpoint: null,
         capabilities: ['web-search'], search_adapters: ['mojeek'], docs_url: 'https://www.mojeek.com/services/search/web-search-api' },
@@ -965,7 +965,7 @@ const PROVIDERS = [
     { key: 'you', display_name: 'You.com', kind: 'http', base_url: 'https://ydc-index.io', auth_mode: 'x-api-key', models_endpoint: null, keys_url: 'https://you.com/platform',
         key_check: { url: 'https://ydc-index.io/v1/search', refused: [401, 403] },
         capabilities: ['web-search'], search_adapters: ['you'], docs_url: 'https://documentation.you.com/api-reference/search' },
-    { key: 'dataforseo', display_name: 'DataForSEO', kind: 'http', base_url: 'https://api.dataforseo.com', models_endpoint: null, keys_url: 'https://app.dataforseo.com/api-access',
+    { key: 'dataforseo', key_check: { url: 'https://api.dataforseo.com/v3/appendix/user_data', basic: true, refused: [401, 403] }, display_name: 'DataForSEO', kind: 'http', base_url: 'https://api.dataforseo.com', models_endpoint: null, keys_url: 'https://app.dataforseo.com/api-access',
         capabilities: ['web-search'], search_adapters: ['dataforseo'], docs_url: 'https://docs.dataforseo.com/v3/serp/google/organic/live/advanced/' },
 
     // Cheap hosted inference (owner, 2026-11-10): every endpoint below was read and probed keyless today.
@@ -1294,21 +1294,21 @@ const PROVIDERS = [
     // it does with a prompt. UNVERIFIED until the owner reads the terms, so they serve the network's
     // own work and stay out of paid managed routes.
     {
-        key: 'fal', display_name: 'fal.ai', kind: 'fal', base_url: 'https://fal.run',
+        key: 'fal', key_check: { url: 'https://api.fal.ai/v1/models?limit=1', also: 'https://api.fal.ai', scheme: 'Key', refused: [401, 403] }, display_name: 'fal.ai', kind: 'fal', base_url: 'https://fal.run',
         keys_url: 'https://fal.ai/dashboard/keys', docs_url: 'https://fal.ai/models/fal-ai/flux/schnell',
         models_endpoint: null, capabilities: ['image'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
         privacy: privacy({ label: 'anonymized', wording: 'the model page read on 2026-11-13 says commercial usage rights are included; the retention and training terms were not read', checked: '2026-11-13' }),
         data_policy: policy({ trains: null, retention: null, checked: '2026-11-13' }),
     },
     {
-        key: 'bfl', display_name: 'Black Forest Labs (FLUX)', kind: 'bfl', base_url: 'https://api.bfl.ai',
+        key: 'bfl', key_check: { url: 'https://api.bfl.ai/v1/credits', header: 'x-key', refused: [401, 403] }, display_name: 'Black Forest Labs (FLUX)', kind: 'bfl', base_url: 'https://api.bfl.ai',
         keys_url: 'https://dashboard.bfl.ai', docs_url: 'https://docs.bfl.ai/flux_3/flux3_image_generate',
         models_endpoint: null, capabilities: ['image'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
         privacy: privacy({ label: 'anonymized', wording: 'the pricing page read on 2026-11-13 publishes the list price only; the retention and training terms were not read', checked: '2026-11-13' }),
         data_policy: policy({ trains: null, retention: null, checked: '2026-11-13' }),
     },
     {
-        key: 'recraft', display_name: 'Recraft', kind: 'recraft', base_url: 'https://external.api.recraft.ai/v1',
+        key: 'recraft', key_check: { url: 'https://external.api.recraft.ai/v1/users/me', refused: [401, 403] }, display_name: 'Recraft', kind: 'recraft', base_url: 'https://external.api.recraft.ai/v1',
         keys_url: 'https://www.recraft.ai/app/api/api-keys', docs_url: 'https://www.recraft.ai/docs/api-reference',
         models_endpoint: null, capabilities: ['image'], timeout_ms: 60000, provider_access: 'UNVERIFIED',
         privacy: privacy({ label: 'anonymized', wording: 'the model page read on 2026-11-13 prices the models and says a vector picture is editable SVG; the retention and training terms were not read', checked: '2026-11-13' }),

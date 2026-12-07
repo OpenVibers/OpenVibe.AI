@@ -121,13 +121,19 @@ const spec = { key: 'deepseek-r1-32b', model_key: 'deepseek-r1-32b', runtime: { 
     // ── Verda: on demand and spot, delete through the action endpoint ──
     {
         const f = fake((c) => {
+            if (c.url === 'https://api.verda.com/v1/oauth2/token') return c.body.client_id === 'cid' && c.body.client_secret === 'sec:ret' ? { body: { access_token: 'tok-1', expires_in: 3600 } } : { status: 401, body: { code: 'unauthorized_request' } };
+            if (c.headers.Authorization !== 'Bearer tok-1') return { status: 401, body: {} };
             if (c.url.endsWith('/v1/instance-types')) return { body: [{ instance_type: '1H100.80S.30V', name: 'H100 SXM5 80GB', gpu: { number_of_gpus: 1 }, gpu_memory: { size_in_gigabytes: 80 }, price_per_hour: '3.17', spot_price: '1.29' }] };
             if (c.url.endsWith('/v1/instances') && c.method === 'POST') return { body: { id: 'v-1', status: 'provisioning' } };
             if (c.url.endsWith('/v1/instances/v-1')) return { body: { id: 'v-1', status: 'running', ip: '5.6.7.8' } };
             if (c.url.endsWith('/v1/instances') && c.method === 'PUT') return { body: { deleted: true } };
             return { status: 404, body: {} };
         });
-        const a = verdaAdapter({ fetchImpl: f.fetchImpl, key: 'verda-key' });
+        // Verda knows no plain key: client_id:client_secret buys a token, once (until 12-07 the pair itself went out as the token and was refused)
+        const a = verdaAdapter({ fetchImpl: f.fetchImpl, key: 'cid:sec:ret' });
+        await assert.rejects(verdaAdapter({ fetchImpl: f.fetchImpl, key: 'verda-key' }).searchOffers({}), /client id and client secret/);
+        await assert.rejects(verdaAdapter({ fetchImpl: f.fetchImpl, key: 'cid:wrong' }).searchOffers({}), /refused \(401\)/);
+        f.calls.length = 0;
         const spot = await a.searchOffers({ gpuNames: ['H100'], vramMb: 80000, numGpus: 1, interruptible: true });
         assert.equal(spot[0].price_per_hour, '1.29');
         assert.equal(spot[0].interruptible, true);
@@ -137,6 +143,12 @@ const spec = { key: 'deepseek-r1-32b', model_key: 'deepseek-r1-32b', runtime: { 
         assert.equal((await a.showInstance('v-1')).endpoint, 'http://5.6.7.8:8000');
         assert.equal(await a.destroyInstance('v-1'), true);
         assert.equal(f.calls.find((c) => c.method === 'PUT').body.action, 'delete');
+        assert.equal(f.calls.filter((c) => c.url.endsWith('/oauth2/token')).length, 1, 'one token for all of it');
+        const { testHostKey } = require('../server/owner-inputs'); const { GPU_HOSTS } = require('../server/setup/hosts'); const row = GPU_HOSTS.find((h) => h.id === 'verda');
+        const g = fake((c) => (c.url.endsWith('/oauth2/token') ? (c.body.client_secret === 'good' ? { body: { access_token: 't' } } : { status: 401, body: { message: 'Invalid client' } }) : c.url.endsWith('/v1/balance') && c.headers.Authorization === 'Bearer t' ? { body: { amount: 0, currency: 'usd' } } : { status: 404, body: {} }));
+        assert.equal((await testHostKey(row, 'cid:good', { fetchImpl: g.fetchImpl })).ok, true);
+        assert.match((await testHostKey(row, 'cid:bad', { fetchImpl: g.fetchImpl })).message, /refused the key \(401\)/);
+        assert.match((await testHostKey(row, 'only-one-part', { fetchImpl: g.fetchImpl })).message, /client_id:client_secret/);
     }
 
     // ── Thunder Compute: on demand, per-minute billing, only published rates ──
