@@ -146,6 +146,25 @@ t.test('a run names the preset by name and the router resolves the one policy', 
     assert.strictEqual(run.explain.privacy.label, 'private', 'the run’s own explain carries the label');
 });
 
+t.test('a caller’s own data_policy, without a preset, is enforced: on the run, in its options, and with a model named', async () => {
+    const run = (body) => request(h.base, 'POST', '/api/v1/runs?wait=10000', { tok: service, body: { workflow: 'ai.complete', ...body } });
+    const ask = (n) => ({ messages: [{ role: 'user', content: `a private thing, number ${n}` }] });
+    const before = { open: calls('open'), community: calls('community') };
+    for (const [n, body] of [{ data_policy: 'private', input: ask(1) }, { options: { data_policy: 'private' }, input: ask(2) }].entries()) {
+        const r = await run(body);
+        assert.strictEqual(r.status, 201, r.text);
+        assert.strictEqual(r.body.run.status, 'succeeded', JSON.stringify(r.body.run.error));
+        assert.strictEqual(r.body.run.provenance.provider, 'private', `form ${n + 1}: the private offer answered`);
+        assert.strictEqual(r.body.run.explain.privacy.label, 'private');
+    }
+    // A preset of the caller's beside it: the stricter of the two holds, and with nothing that fits the run is refused.
+    const none = await run({ data_policy: 'private', options: { preset: { name: 'eu', policy: { region: ['eu'] } } }, input: ask(3) });
+    assert.notStrictEqual(none.body.run && none.body.run.status, 'succeeded', 'no private offer in the EU: refused, not answered elsewhere');
+    assert.deepStrictEqual({ open: calls('open'), community: calls('community') }, before, 'no offer that may keep or train on it was called');
+    const bad = await run({ data_policy: 'secret', input: ask(4) });
+    assert.strictEqual(bad.status, 422, 'a word that is no policy is refused, never ignored');
+});
+
 t.test('a developer key’s default preset is strict privacy for every request that names none', async () => {
     // With no default, the key's free run uses the community machine (the only free offer that answers a
     // long-enough answer; the host's short-text model is not offered above 800 tokens).
