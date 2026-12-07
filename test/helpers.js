@@ -104,6 +104,9 @@ async function seamServer(handler) {
             }
         });
     });
+    // As server/index.js: Node closes an idle connection after 5 s, and a request that just then reuses it fails ("fetch failed"), which on a busy
+    // machine sent a test's call to the next provider.
+    s.server.keepAliveTimeout = 65000;
     await new Promise((r) => s.server.listen(0, '127.0.0.1', r));
     s.url = `http://127.0.0.1:${s.server.address().port}`;
     s.close = () => new Promise((r) => { s.server.closeAllConnections?.(); s.server.close(() => r()); });

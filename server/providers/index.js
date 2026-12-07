@@ -290,6 +290,24 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     // Per-provider in-flight calls, for the concurrency cap a provider states (IteraCompute: 1 per account).
     const activeCalls = new Map();
     let localActive = 0;
+    // Work only the local model may do waits its turn (2026-12-06): private data has nowhere else to go, and another model's vectors cannot be
+    // compared with the stored ones. While Search embedded its backlog, every private request was refused within half a second.
+    // First come, first served, a few at most; everything else still goes on to the next offer at once.
+    const LOCAL_QUEUE_MAX = 8;
+    const localWaitMs = config.localLlm && Number.isFinite(config.localLlm.waitMs) ? config.localLlm.waitMs : 20000;
+    const localQueue = [];
+    const releaseLocal = () => { const next = localQueue.shift(); if (next) next(true); else localActive--; };
+    /** → true: the slot is this caller's now (never given back in between); false: not in time, a full queue, or the caller left. */
+    function localTurn(signal) {
+        if (localWaitMs <= 0 || localQueue.length >= LOCAL_QUEUE_MAX || (signal && signal.aborted)) return Promise.resolve(false);
+        return new Promise((resolve) => {
+            const settle = (mine) => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', leave); resolve(mine); };
+            const leave = () => { const at = localQueue.indexOf(settle); if (at >= 0) localQueue.splice(at, 1); settle(false); };
+            const timer = setTimeout(leave, localWaitMs);
+            if (signal) signal.addEventListener('abort', leave, { once: true });
+            localQueue.push(settle);
+        });
+    }
     const exhaustedCooldownMs = () => Math.max(60000, Number(config.breaker.exhaustedCooldownMs) || 10 * 60000);
     // L36 Y7: the provider that last answered this prompt, for five minutes (server/providers/warm-cache.js).
     const warm = createWarmCache({ now: () => clock.now() });
@@ -2185,7 +2203,19 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'unsupported' });
                 continue;
             }
-            if (local && localActive >= localLimit) {
+            let holdsLocal = false;
+            if (local && localActive >= localLimit && attemptsMade < maxAttempts) {
+                const privateOnly = (!allowPrivateTraining && traits.isPrivateRequest(ctx)) || Boolean(route.constraints && route.constraints.provider_scope === 'local');
+                let elsewhere = !privateOnly;
+                for (const other of privateOnly ? list.slice(i + 1) : []) {
+                    const next = await adapter(other.provider);
+                    const r = next && next.record;
+                    if (!r || isLocalModel(r) || traits.trainsOrRetains(r)) continue;
+                    if (!await skipReason(r, next.adapter, features, other.model || r.default_model || null)) { elsewhere = true; break; }   // one that is on and able
+                }
+                if (operation === 'embed' || !elsewhere) holdsLocal = localActive < localLimit ? false : await localTurn(ctx.signal);
+            }
+            if (local && !holdsLocal && localActive >= localLimit) {
                 resting = true;
                 statFor(c.provider).skipped++;
                 tried.push({ provider: c.provider, skipped: 'busy' });
@@ -2199,7 +2229,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             rateGate.take(p, model);
             // Claim the local slot and the provider's concurrency slot synchronously, before any await, so two
             // requests cannot both pass the check.
-            if (local) localActive++;
+            if (local && !holdsLocal) localActive++;
             if (concurrencyCap != null) activeCalls.set(c.provider, (activeCalls.get(c.provider) || 0) + 1);
             let lastErr = null;
             try {
@@ -2394,7 +2424,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 }
             }
             } finally {
-                if (local) localActive--;
+                if (local) releaseLocal();
                 if (concurrencyCap != null) activeCalls.set(c.provider, Math.max(0, (activeCalls.get(c.provider) || 1) - 1));
             }
             if (lastErr && lastErr.code === 'media.unreadable') unreadable = lastErr;

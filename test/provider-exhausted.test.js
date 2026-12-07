@@ -138,4 +138,58 @@ t.test('the local model is short text only, capped, and one request at a time', 
     await h.stop(); await paid.close(); await local.close();
 });
 
+// 2026-12-06: while Search embedded its backlog on the shared node, every private request was refused at once. It has nowhere else to go.
+t.test('work only the local model may do waits its turn: private data and embeddings, in order, and not for ever', async () => {
+    const order = [];
+    let active = 0; let most = 0; let held = null;
+    const paid = await seamServer((body) => (body.input ? { data: [{ index: 0, embedding: [1, 2, 3, 4] }], model: body.model, usage: { prompt_tokens: 1, total_tokens: 1 } }
+        : { choices: [{ message: { content: 'paid' } }], model: 'paid-model', usage: { prompt_tokens: 3, completion_tokens: 2 } }));
+    const local = await seamServer(async (body) => {
+        active++; most = Math.max(most, active);
+        order.push(body.input ? `embed ${body.input[0]}` : body.messages.at(-1).content);
+        await (held || new Promise((r) => setTimeout(r, 200)));
+        active--;
+        return body.input ? { data: [{ index: 0, embedding: [0.1, 0.2] }], model: body.model, usage: { prompt_tokens: 1, total_tokens: 1 } }
+            : { choices: [{ message: { content: 'own' } }], model: 'local-model', usage: { prompt_tokens: 3, completion_tokens: 2 } };
+    });
+    const env = {
+        AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '50',
+        AI_PROVIDER: 'openai', AI_BASE_URL: `${paid.url}/v1`, AI_API_KEY: 'test-key', AI_MODEL: 'paid-model',
+        AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_LOCAL_EMBED_MODEL: 'local-embed',
+    };
+    const run = async (h) => {
+        const chat = await h.registry.resolveRoute('default.chat');
+        const embedding = await h.registry.resolveRoute('default.embedding');
+        return {
+            ask: (text) => h.pool.execute(chat, 'chat', { messages: [{ role: 'user', content: text }], maxTokens: 100, timeoutMs: 20000 }, { routeKey: chat.key, presetPolicy: { data_policy: 'private' } }),
+            embed: (text) => h.pool.execute(embedding, 'embed', { input: [text], timeoutMs: 20000 }, { routeKey: embedding.key }),
+        };
+    };
+    let h = await boot({ env });
+    let { ask, embed } = await run(h);
+    const first = embed('page one');
+    while (!active) await new Promise((r) => setTimeout(r, 5));
+    const answers = await Promise.all([first, ask('private A'), embed('page two'), ask('private B')]);
+    assert.deepStrictEqual(answers.map((r) => r.provider), ['local', 'local', 'local', 'local'], `nobody was refused, and nothing went outside: ${JSON.stringify(answers.map((r) => r.explain && r.explain.attempts))}`);
+    assert.strictEqual(most, 1, 'one at a time, as before');
+    assert.strictEqual(order[0], 'embed page one');
+    assert.deepStrictEqual([...order].sort(), ['embed page one', 'embed page two', 'private A', 'private B']);
+    assert.strictEqual(paid.calls, 0, 'the outside provider was never asked');
+    assert.strictEqual((await ask('private C')).provider, 'local', 'the slot was given back');
+    await h.stop();
+
+    h = await boot({ env: { ...env, AI_LOCAL_LLM_WAIT_MS: '40' } });
+    ({ ask, embed } = await run(h));
+    let free; held = new Promise((r) => { free = r; });
+    const busy = ask('private D');
+    while (!active) await new Promise((r) => setTimeout(r, 5));
+    await assert.rejects(ask('private E'), (err) => err.code === 'ai.resting', 'the wait has an end');
+    held = null; free();
+    assert.strictEqual((await busy).provider, 'local');
+    assert.strictEqual((await ask('private F')).provider, 'local', 'one that gave up holds no slot');
+    assert.ok(!order.includes('private E'));
+    assert.strictEqual(paid.calls, 0, 'and it was not sent outside instead');
+    await h.stop(); await paid.close(); await local.close();
+});
+
 t.run();

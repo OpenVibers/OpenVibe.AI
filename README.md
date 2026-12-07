@@ -975,7 +975,8 @@ The local model is a **last offer for short text** (summaries, titles, moderatio
 for code or long reasoning: routes with `max_output_tokens` over 800 or `outlast_provider_timeout` (an app or a
 wiki page) never offer it. It answers with `AI_LOCAL_LLM_MAX_TOKENS` (512) at most, and one request at a time
 (`AI_LOCAL_LLM_CONCURRENCY`, 1) across `local` and `local2`, so a paid outage cannot starve the streams sharing
-the host. A run that it answered names `local`/`local2` as its provider and marks the receipt local.
+the host. Private data with no other private offer, and embeddings, wait for their turn (`AI_LOCAL_LLM_WAIT_MS`,
+20 seconds, eight at most); anything else goes on to the next offer. A run that it answered names `local`/`local2` as its provider and marks the receipt local.
 
 Local embeddings are off unless `AI_LOCAL_EMBED_MODEL` names an embedding model the server at `AI_LOCAL_LLM_URL`
 answers at `/embeddings`. Then `local` advertises `embed`, the model is registered as an `embedding` model, and
