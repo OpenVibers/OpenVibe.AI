@@ -276,8 +276,13 @@ function createAuth({ config, log = console }) {
         };
     }
 
-    /** A service token on anyOf as requireCap, or a person's own token (who runs for themselves only). */
+    /**
+     * A service token on anyOf as requireCap, or a person's own token (who runs for themselves only). A trailing
+     * { exchangeSession: true } also takes the person's site session when Exchange's server forwards it (fromExchange),
+     * as appOrCap does: Exchange's Keys and Presets pages answered 502 (401 token.wrong_audience here) until 2026-12-07.
+     */
     function personOrCap(...anyOf) {
+        const opts = anyOf.length && typeof anyOf[anyOf.length - 1] === 'object' ? anyOf.pop() : {};
         const serviceGuard = requireCap(...anyOf);
         return async function personOrCapGuard(req, res, next) {
             const ctx = req.ov;
@@ -286,7 +291,7 @@ function createAuth({ config, log = console }) {
             try {
                 const r = await verify(token);
                 if (r.ok) return await serviceGuard(req, res, next);
-                const person = await personFor(token);
+                const person = await personFor(token, { siteSession: opts.exchangeSession === true && fromExchange(req) });
                 if (person) { req.principal = person; return next(); }
                 return await serviceGuard(req, res, next);
             } catch (err) {
