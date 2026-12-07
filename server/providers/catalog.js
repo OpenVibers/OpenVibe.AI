@@ -76,7 +76,7 @@ function describe(id, hints = {}) {
 
 async function getJson(url, headers, { timeoutMs = 20000, fetchImpl = globalThis.fetch } = {}) {
     let res;
-    try { res = await fetchImpl(url, { headers, redirect: 'error', signal: deadline(null, timeoutMs) }); } catch (err) {
+    try { res = await fetchImpl(url, { headers: { 'User-Agent': require('./common').AGENT, ...headers }, redirect: 'error', signal: deadline(null, timeoutMs) }); } catch (err) {
         throw describeAbort(err, null, timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
     }
     const text = await res.text().catch(() => '');

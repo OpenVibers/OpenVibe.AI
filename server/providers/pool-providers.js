@@ -955,7 +955,7 @@ const PROVIDERS = [
         capabilities: ['web-search'], search_adapters: ['serpapi'], docs_url: 'https://serpapi.com/search-api' },
     { key: 'kagi', key_check: { url: 'https://kagi.com/api/v0/search', scheme: 'Bot', refused: [401, 403] }, display_name: 'Kagi', kind: 'http', base_url: 'https://kagi.com/api/v0', models_endpoint: null, keys_url: 'https://kagi.com/settings?p=api',
         capabilities: ['web-search'], search_adapters: ['kagi'], docs_url: 'https://help.kagi.com/kagi/api/search-legacy.html' },
-    { key: 'mojeek', display_name: 'Mojeek', kind: 'http', base_url: 'https://api.mojeek.com', models_endpoint: null,
+    { key: 'mojeek', no_free_check: 'it answers only paid searches', display_name: 'Mojeek', kind: 'http', base_url: 'https://api.mojeek.com', models_endpoint: null,
         capabilities: ['web-search'], search_adapters: ['mojeek'], docs_url: 'https://www.mojeek.com/services/search/web-search-api' },
     // key_check (12-06): Parallel has no model list; a run that does not exist answers 404 to a good key, 401 to a bad one
     { key: 'parallel', display_name: 'Parallel', kind: 'http', base_url: 'https://api.parallel.ai', auth_mode: 'x-api-key', models_endpoint: null, keys_url: 'https://platform.parallel.ai/',
@@ -1301,7 +1301,7 @@ const PROVIDERS = [
         data_policy: policy({ trains: null, retention: null, checked: '2026-11-13' }),
     },
     {
-        key: 'bfl', key_check: { url: 'https://api.bfl.ai/v1/credits', header: 'x-key', refused: [401, 403] }, display_name: 'Black Forest Labs (FLUX)', kind: 'bfl', base_url: 'https://api.bfl.ai',
+        key: 'bfl', key_check: { url: 'https://api.bfl.ai/v1/credits', header: 'x-key', refused: [401, 403, 422] }, display_name: 'Black Forest Labs (FLUX)', kind: 'bfl', base_url: 'https://api.bfl.ai',
         keys_url: 'https://dashboard.bfl.ai', docs_url: 'https://docs.bfl.ai/flux_3/flux3_image_generate',
         models_endpoint: null, capabilities: ['image'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
         privacy: privacy({ label: 'anonymized', wording: 'the pricing page read on 2026-11-13 publishes the list price only; the retention and training terms were not read', checked: '2026-11-13' }),
@@ -1315,7 +1315,7 @@ const PROVIDERS = [
         data_policy: policy({ trains: null, retention: null, checked: '2026-11-13' }),
     },
     {
-        key: 'ideogram', display_name: 'Ideogram', kind: 'ideogram', base_url: 'https://api.ideogram.ai',
+        key: 'ideogram', no_free_check: 'it reads the question before the key, so only a paid picture would tell', display_name: 'Ideogram', kind: 'ideogram', base_url: 'https://api.ideogram.ai',
         keys_url: 'https://developer.ideogram.ai/', docs_url: 'https://developer.ideogram.ai/v2/ideogram-api/api-overview',
         models_endpoint: null, capabilities: ['image'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
         privacy: privacy({ label: 'anonymized', terms_url: 'https://ideogram.ai/legal/api-tos', wording: 'the API setup page read on 2026-11-13 says the API is prepaid by credit and that the developer API agreement applies; the retention and training terms were not read', checked: '2026-11-13' }),

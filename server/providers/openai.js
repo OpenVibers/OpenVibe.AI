@@ -18,7 +18,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction } = require('./common');
+const { AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction } = require('./common');
 const { sseEvents, createAccumulator } = require('./stream');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
@@ -143,7 +143,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     // A local llama.cpp process serves one model, so the embedding endpoint may live on another local
     // server (AI_LOCAL_EMBED_URL, seeded as metadata.embed_url). Every other operation stays on base_url.
     const embedBaseUrl = String((record.metadata && record.metadata.embed_url) || baseUrl).replace(/\/+$/, '');
-    const headers = () => (apiKey ? { Authorization: `Bearer ${apiKey}` } : {});
+    const headers = () => ({ 'User-Agent': AGENT, ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) });
     const caps = new Set(record.capabilities && record.capabilities.length ? record.capabilities : [...TEXT_OPS, 'json', 'vision', 'embed', 'transcribe', 'image']);
 
     const noSchema = new Map();   // model -> the JSON mode it answered in after refusing json_schema ('object' or null)

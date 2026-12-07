@@ -90,12 +90,42 @@ const pool = require('../server/providers/pool-providers');
 
     // The rule, so this cannot come back: a provider that takes a key has a model list, its own key check, a kind this file tests in its own way,
     // or says here why nothing can be asked for free.
-    const NO_FREE_CHECK = { ideogram: 'it reads the question before the key, so only a paid picture would tell', mojeek: 'it answers 404 to every request without a paid question' };
     const OWN_TEST = new Set(['polly', 'google-tts', 'gemini', 'gemini-tts', 'anthropic']);
     for (const e of pool.byKey.values()) {
         if (e.auth_mode === 'none' || !e.base_url || e.models_endpoint || e.key_check || OWN_TEST.has(e.kind)) continue;
-        assert.ok(NO_FREE_CHECK[e.key], `${e.key} has no model list and no key_check: a good key would show Not working. Give it a key_check (server/providers/pool-providers.js), tried with a made-up key.`);
+        assert.ok(e.no_free_check, `${e.key} has no model list and no key_check: a good key would show Not working. Give it a key_check (server/providers/pool-providers.js), tried with a made-up key, or no_free_check with the reason.`);
+        const r = await testProviderKey({ key: e.key, kind: e.kind, display_name: e.display_name, base_url: e.base_url, auth_mode: e.auth_mode, metadata: {} }, 'k', { fetchImpl: async () => { throw new Error('nothing to ask'); } });
+        assert.ok(r.ok && r.unproven && r.message.includes(e.no_free_check), `${e.key} says why it cannot be checked`);
     }
+
+    // The control (12-07): twelve providers show their list to everyone, and passed with a made-up key. A public list proves nothing, so a question that
+    // costs nothing and needs a key decides. Every request says who asks.
+    const world = ({ publicList = true, looksAt = 'key', good = 'real-key', balance = true } = {}) => {
+        const seen = [];
+        return { seen, fetchImpl: async (url, init) => {
+            assert.match(init.headers['User-Agent'], /^OpenVibe\.AI/, 'not "node", which some refuse');
+            const k = String(init.headers.Authorization).replace('Bearer ', ''), u = String(url), b = init.body ? JSON.parse(init.body) : null;
+            seen.push([u.replace('https://x.example/v1', ''), k === good ? 'real' : 'made up', b && b.model]);
+            const no = new Response('{"error":{"message":"bad key"}}', { status: 401 });
+            if (u.endsWith('/models')) return publicList || k === good ? new Response('{"data":[{"id":"m-1"},{"id":"m-2"}]}') : no;
+            if (looksAt === 'model' && b.model !== 'm-1') return new Response('{"error":{"message":"no such model"}}', { status: 404 });
+            if (looksAt === 'nothing') return new Response('{"error":{"message":"say something"}}', { status: 400 });
+            if (k !== good) return no;
+            assert.ok(b.model === 'openvibe-key-check' || b.messages.length === 0, 'a question that can never run, so it never costs');
+            return new Response('{"error":{"message":"x"}}', { status: balance ? 404 : 402 });
+        } };
+    };
+    const row = { key: 'x', kind: 'openai', display_name: 'X', base_url: 'https://x.example/v1', auth_mode: 'bearer', metadata: {} };
+    const tell = async (opts, key) => { const w = world(opts); const r = await testProviderKey(row, key, { fetchImpl: w.fetchImpl }); return { ...r, seen: w.seen }; };
+    assert.deepEqual([(await tell({}, 'real-key')).ok, (await tell({}, 'wrong')).ok], [true, false], 'a public list: the key is asked elsewhere');
+    assert.match((await tell({}, 'wrong')).message, /refused the key \(401\)/);
+    assert.deepEqual([(await tell({ looksAt: 'model' }, 'real-key')).ok, (await tell({ looksAt: 'model' }, 'wrong')).ok], [true, false], 'one that looks at the model first');
+    const blind = await tell({ looksAt: 'nothing' }, 'wrong');
+    assert.ok(blind.ok && blind.unproven && /nothing free tells whether this key works/.test(blind.message), 'one that answers both alike is not called working');
+    assert.match((await tell({ balance: false }, 'real-key')).message, /no balance yet \(402\)/);
+    const closed = await tell({ publicList: false }, 'real-key');
+    assert.equal(closed.message, 'X accepted the key and lists 2 models.');
+    assert.equal(closed.seen.length, 2, 'a list that needs a key: one more request, the control');
     // a model list sent as a bare array is a model list; Gemini's voices use the Gemini model list with the key
     const arr = await testProviderKey({ key: 'x', kind: 'http', display_name: 'X', base_url: 'https://x.example/v1', metadata: {} }, 'k', { fetchImpl: async () => new Response('[{"id":"a"},{"id":"b"}]', { status: 200 }) });
     assert.equal(arr.ok, true, arr.message);
