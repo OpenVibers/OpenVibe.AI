@@ -10,7 +10,7 @@
 //     the per-attempt request log still there.
 const assert = require('assert');
 const contracts = require('openvibe-contracts');
-const { boot, request, token, suite, seamServer, ALL } = require('./helpers');
+const { boot, request, token, suite, seamServer, tmpDir, ALL } = require('./helpers');
 
 const t = suite('provider-router');
 const tok = token('live', ALL);
@@ -150,6 +150,42 @@ t.test('the local provider embeds on AI_LOCAL_EMBED_URL while chat stays on AI_L
     assert.strictEqual(embedSrv.calls, 1, 'the embedding model is called on AI_LOCAL_EMBED_URL');
     assert.strictEqual(chat.calls, 1, 'and never on the chat server');
     await h.stop(); await chat.close(); await embedSrv.close();
+});
+
+t.test('the local embedding model goes with its setting and comes back with it; one a person switched off stays off', async () => {
+    const dir = tmpDir();
+    const on = { AI_STUB_FALLBACK: 'false', AI_LOCAL_LLM_URL: 'http://127.0.0.1:9/v1', AI_LOCAL_LLM_MODEL: 'chat-model', AI_LOCAL_EMBED_MODEL: 'bge-small-en-v1.5' };
+    const off = { ...on, AI_LOCAL_LLM_URL: '' };
+    const restart = async (env, act = async () => {}) => {
+        const b = await boot({ dir, env });
+        try { await act(b.registry); const m = await b.registry.getModel('local', 'bge-small-en-v1.5'); return [m.status, m.metadata]; } finally { await b.stop(); }
+    };
+    assert.deepStrictEqual(await restart(on), ['active', { seeded: true }]);
+    assert.deepStrictEqual(await restart(off), ['disabled', { seeded: true, retired_by: 'seed' }]);
+    assert.deepStrictEqual(await restart(on), ['active', { seeded: true }], 'the setting is back, and so is the model');
+    await restart(on, (registry) => registry.upsertModel({ provider_key: 'local', model_key: 'bge-small-en-v1.5', status: 'disabled' }, { actor: 'owner' }));
+    assert.strictEqual((await restart(on))[0], 'disabled', 'a person switched it off');
+});
+
+t.test('vectors a stand-in made are not handed out again once the local embedding model is back', async () => {
+    let away = true;
+    const own = await seamServer((body) => (away ? { status: 500, body: { error: { message: 'away' } } }
+        : { data: [{ index: 0, embedding: [0.3, 0.4, 0.5] }], model: body.model, usage: { prompt_tokens: 2, total_tokens: 2 } }));
+    const standIn = await seamServer((body) => ({ data: [{ index: 0, embedding: [1, 2, 3, 4, 5, 6] }], model: body.model, usage: { prompt_tokens: 2, total_tokens: 2 } }));
+    h = await boot({ env: {
+        AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '50',
+        AI_PROVIDER: 'openai', AI_BASE_URL: `${standIn.url}/v1`,
+        AI_LOCAL_LLM_URL: `${own.url}/v1`, AI_LOCAL_LLM_MODEL: 'chat-model', AI_LOCAL_EMBED_MODEL: 'bge-small-en-v1.5',
+    } });
+    const embed = async () => {
+        const r = await request(h.base, 'POST', '/api/v1/embed?wait=5000', { tok, body: { input: ['the same page'] } });
+        return [r.body.run.status, r.body.run.provenance.model, r.body.run.output && r.body.run.output.dimensions];
+    };
+    assert.deepStrictEqual(await embed(), ['succeeded', 'text-embedding-3-small', 6], 'the local model is away: the other one answers');
+    away = false;
+    assert.deepStrictEqual(await embed(), ['succeeded', 'bge-small-en-v1.5', 3], 'back: asked again, not answered from the cache');
+    assert.deepStrictEqual(await embed(), ['cached', 'bge-small-en-v1.5', 3], 'and its own vectors are kept');
+    await h.stop(); await own.close(); await standIn.close();
 });
 
 t.test('two providers on one capability: the cheaper is chosen; a circuit-open one is excluded', async () => {

@@ -242,6 +242,19 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
      * principal: { sub, subject: {type, id} }
      * Returns { run, created, promise? }.
      */
+    /**
+     * The model that embeds here when it can: OpenVibe's own, or null without one. Vectors of two models cannot be compared, so what a
+     * stand-in made while it was away is not handed out again once it is back. On 2026-12-05 Search's next 32 pages were kept for a week in
+     * the stand-in's 1,536 numbers, and every retry got those again.
+     */
+    async function embeddingHome() {
+        const key = config.localLlm && config.localLlm.url && config.localLlm.embedModel;
+        if (!key) return null;
+        const provider = await registry.getProvider('local');
+        const model = provider && provider.status === 'active' ? await registry.getModel('local', key) : null;
+        return model && model.status === 'active' ? key : null;
+    }
+
     async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null } = {}) {
         if (!body || typeof body !== 'object') throw new AiError(400, 'input.invalid', 'JSON body required');
         const namedTask = choices && body.task ? await choices.task(String(body.task)) : null;
@@ -532,7 +545,9 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
             // Some workflows key the cache on less than their whole input (hooks.js CACHE_INPUT: a signed URL's signature).
             const keyInput = CACHE_INPUT[wf.key] ? sha256({ input: CACHE_INPUT[wf.key](input), effortPolicy }) : inputHash;
             cacheKey = cache.keyFor({ scope, workflowKey: wf.key, workflowVersion: wf.version, templateVersion: base.template_version, routeKey: base.route_key, routeVersion: base.route_version, inputHash: keyInput });
-            const hit = await cache.get(cacheKey, scope);
+            const stored = await cache.get(cacheKey, scope);
+            const home = stored && wf.key === 'ai.embed' && !input.compat_routing ? await embeddingHome() : null;
+            const hit = home && stored.model_key !== home ? null : stored;   // a miss: the new answer takes its place
             if (hit) {
                 const cacheExplain = { objective: 'cache', reasons: ["the answer was already in this scope's cache; no provider was called"], paid_by: 'cache', selected: null, candidates: [], attempts: [] };
                 await db.tx(async () => {

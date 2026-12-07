@@ -257,10 +257,15 @@ async function seed({ registry, quotas, config, env = process.env, db }) {
     // The local embedding model joins default.embedding as its free member (vectors differ per upstream).
     const localEmbed = config.localLlm && config.localLlm.url && config.localLlm.embedModel;
     if (localEmbed && !await registry.getModel('local', localEmbed)) await registry.upsertModel({ provider_key: 'local', model_key: localEmbed, type: 'embedding', metadata: { seeded: true } }, { actor: 'seed' });
-    // Never mix vectors: a seeded local embedding model that is no longer the configured one is retired.
+    // Never mix vectors: a seeded local embedding model that is no longer the configured one is retired. Configured again, it comes back:
+    // on 2026-12-05 the setting was away for a restart and Search's embeddings went to another model until somebody looked. Only what
+    // was retired here returns (metadata.retired_by); a model a person switched off stays off.
     if (await registry.getProvider('local')) {
         for (const m of await registry.listModels({ provider: 'local' })) {
-            if (m.type === 'embedding' && m.status === 'active' && m.metadata && m.metadata.seeded && m.model_key !== localEmbed) await registry.upsertModel({ provider_key: 'local', model_key: m.model_key, status: 'disabled' }, { actor: 'seed' });
+            if (m.type !== 'embedding' || !(m.metadata && m.metadata.seeded)) continue;
+            const { retired_by: retiredBy, ...metadata } = m.metadata;
+            if (m.status === 'active' && m.model_key !== localEmbed) await registry.upsertModel({ provider_key: 'local', model_key: m.model_key, status: 'disabled', metadata: { ...metadata, retired_by: 'seed' } }, { actor: 'seed' });
+            else if (m.status === 'disabled' && m.model_key === localEmbed && retiredBy === 'seed') await registry.upsertModel({ provider_key: 'local', model_key: m.model_key, status: 'active', metadata }, { actor: 'seed' });
         }
     }
 
