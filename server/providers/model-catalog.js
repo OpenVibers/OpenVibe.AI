@@ -112,6 +112,10 @@ function modalitiesOf(row) {
 function availabilityOf(row, provider) {
     if (row && row.metadata && row.metadata.missing_since) return 'deprecated';
     if (!row || row.status !== 'active' || !provider || provider.status !== 'active') return 'unavailable';
+    // Managed routing (every API caller: an Exchange key, an app, a person paying from their allowance) runs only on
+    // offers the network may resell (OWN_DEPLOYMENT, AUTHORIZED_WHOLESALE). A model listed as available from an
+    // UNVERIFIED provider answered 404 ai.model_not_found when asked for (12-07: 867 listed, 2 answered).
+    if (!managedAccessAllowed(provider)) return 'unavailable';
     return 'available';
 }
 
