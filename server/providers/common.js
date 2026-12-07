@@ -27,10 +27,13 @@ function describeAbort(err, signal, timeoutMs) {
     return null;
 }
 
+/** Who is asking. Node's own "node" is refused by some (Featherless answers it 404 "Gone." with a good key, 2026-12-07). */
+const AGENT = 'OpenVibe.AI/0.1 (+https://ai.openvibe.services)';
+
 async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch } = {}) {
     let res;
     try {
-        res = await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body), signal: deadline(signal, timeoutMs) });
+        res = await fetchImpl(url, { method: 'POST', headers: { 'User-Agent': AGENT, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body), signal: deadline(signal, timeoutMs) });
     } catch (err) {
         throw describeAbort(err, signal, timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
     }
@@ -54,7 +57,7 @@ async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchIm
 async function getJson(url, headers = {}, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch } = {}) {
     let res;
     try {
-        res = await fetchImpl(url, { method: 'GET', headers: { Accept: 'application/json', ...headers }, signal: deadline(signal, timeoutMs) });
+        res = await fetchImpl(url, { method: 'GET', headers: { 'User-Agent': AGENT, Accept: 'application/json', ...headers }, signal: deadline(signal, timeoutMs) });
     } catch (err) {
         throw describeAbort(err, signal, timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
     }
@@ -128,4 +131,5 @@ function schemaInstruction(json) {
 }
 
 module.exports = {
+    AGENT,
     schemaInstruction, ProviderError, deadline, describeAbort, postJson, getJson, retryable, approxTokens, estimateUsage, sleep, insufficientBalance };

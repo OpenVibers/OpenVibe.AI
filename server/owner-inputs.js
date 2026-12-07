@@ -72,7 +72,7 @@ function oneLine(text, secrets = []) {
 async function probe(fetchImpl, url, { headers = {}, method = 'GET', body, timeoutMs = TEST_TIMEOUT_MS } = {}) {
     let res;
     try {
-        const h = { Accept: 'application/json', ...headers, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) };
+        const h = { 'User-Agent': require('./providers/common').AGENT, Accept: 'application/json', ...headers, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) };
         res = await fetchImpl(url, { method, headers: h, ...(body !== undefined ? { body } : {}), signal: AbortSignal.timeout(timeoutMs) });
     } catch (err) {
         return { status: 0, json: null, error: err && err.name === 'TimeoutError' ? 'it did not answer within 10 seconds' : `it could not be reached (${(err && (err.code || err.message)) || 'network error'})` };
@@ -121,6 +121,28 @@ async function testSpeechKey(provider, key, { fetchImpl, env, name }) {
     }
 }
 
+/** A key nobody has: what a provider answers to it is what its answer to a real one is measured against. */
+const madeUpKey = () => `ov-made-up-${require('crypto').randomBytes(12).toString('hex')}`;
+
+/**
+ * Many providers show their model list to everyone, so "it lists 70 models" says nothing about the key (2026-12-07: twelve of them passed the test
+ * with a made-up key). Then the question is one that only a key opens and that costs nothing: a chat with a model that does not exist, and, where
+ * the model is looked at before the key, one of its own models with no message. → 'good' | 'bad' | 'unknown' (it answers both keys alike)
+ */
+async function tellsApart({ fetchImpl, base, headersFor, key, models }) {
+    const ask = (k, body) => probe(fetchImpl, `${base}/chat/completions`, { headers: headersFor(k), method: 'POST', body: JSON.stringify(body) });
+    const no = (r) => r.status === 401 || r.status === 403;
+    const questions = [{ model: 'openvibe-key-check', messages: [{ role: 'user', content: '.' }], max_tokens: 1 }, ...(models.length ? [{ model: models[0], messages: [] }] : [])];
+    for (const body of questions) {
+        const fake = await ask(madeUpKey(), body);
+        if (!no(fake)) continue;   // it does not look at the key here
+        const real = await ask(key, body);
+        if (real.status === 0 || real.status === 429 || real.status >= 500) return { verdict: 'unknown', r: real };
+        return { verdict: no(real) ? 'bad' : 'good', r: real };
+    }
+    return { verdict: 'unknown', r: null };
+}
+
 /**
  * Test one provider key: the provider's model list, which every OpenAI-compatible API, Anthropic and Gemini serve
  * for free. provider is the registry record; key the value to test.
@@ -139,6 +161,9 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
     // (12-06: Parallel's row, updated before the deploy, still went to /models)
     const ours = (require('./providers/pool-providers').byKey.get(provider.key) || {}).key_check;
     const kc = (provider.metadata && provider.metadata.key_check) || ours;
+    // A provider with nothing free to ask says so instead of showing a good key as not working.
+    const none = (require('./providers/pool-providers').byKey.get(provider.key) || {}).no_free_check;
+    if (none && !kc) return { ok: true, unproven: true, message: `Saved. ${name} has no free way to check a key: ${none}.` };
     if (kc && kc.url) {
         // A second address of the same company (fal.ai's account API beside fal.run) only when this code names it, never from a stored row.
         try { if (new URL(kc.url).origin !== new URL(base).origin && !(ours && ours.also && ours.also === new URL(kc.url).origin)) return { ok: false, message: `${name} has a key-check address on a different origin.` }; }
@@ -179,7 +204,20 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
     if (r.status >= 200 && r.status < 300) {
         const list = Array.isArray(r.json) ? r.json : r.json && (Array.isArray(r.json.data) ? r.json.data : Array.isArray(r.json.models) ? r.json.models : null);
         if (!list) return { ok: false, message: `${name} answered without a model list.` };
-        return { ok: true, message: `${name} accepted the key and lists ${list.length} model${list.length === 1 ? '' : 's'}.`, models: list.map(m => m.id || m.name).filter(x => typeof x === 'string') };
+        const models = list.map(m => m.id || m.name).filter(x => typeof x === 'string');
+        const lists = `lists ${list.length} model${list.length === 1 ? '' : 's'}`;
+        // The control: does the same list open for a key nobody has? Only where the key is sent as a bearer token or x-api-key of an OpenAI-like API.
+        const headersFor = (k) => Object.fromEntries(Object.entries(headers).map(([h, v]) => [h, String(v).split(key).join(k)]));
+        if (provider.auth_mode !== 'none' && (headers.Authorization || headers['x-api-key']) && provider.kind !== 'anthropic') {
+            const fake = await probe(fetchImpl, url, { headers: headersFor(madeUpKey()) });
+            if (fake.status >= 200 && fake.status < 300) {
+                const { verdict, r: asked } = await tellsApart({ fetchImpl, base, headersFor, key, models });
+                if (verdict === 'bad') return { ok: false, message: refused(name, asked) };
+                if (verdict === 'unknown') return { ok: true, unproven: true, message: `${name} ${lists}, but to anyone: nothing free tells whether this key works.`, models };
+                if (asked.status === 402) return { ok: true, message: `${name} accepted the key and ${lists}. The account has no balance yet (402).`, models };
+            }
+        }
+        return { ok: true, message: `${name} accepted the key and ${lists}.`, models };
     }
     return { ok: false, message: refused(name, r) };
 }
