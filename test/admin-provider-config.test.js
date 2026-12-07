@@ -46,6 +46,15 @@ app.use(adminRouter({ config: {}, db: {}, registry, pool: { stats: {} }, quotas:
         assert.strictEqual(state.model.metadata.owner_override.reason, 'Owner verified negotiated price');
         assert.strictEqual(state.audit[1][0], 'model');
 
+        // The admin page that sends the access only inside metadata still changes it (12-06: it was silently ignored)
+        response = await fetch(`${base}/api/v1/providers/venice`, { method: 'PATCH', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ metadata: { provider_access: 'CUSTOMER_BYOK' } }) });
+        assert.strictEqual(response.status, 200, await response.text());
+        assert.strictEqual(state.provider.provider_access, 'CUSTOMER_BYOK', 'access sent in metadata is applied');
+        response = await fetch(`${base}/api/v1/providers/venice`, { method: 'PATCH', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ metadata: { provider_access: 'NONSENSE' } }) });
+        assert.strictEqual(response.status, 422, 'an unknown access in metadata is refused too');
+
         response = await fetch(`${base}/api/v1/providers/venice`, { method: 'PATCH', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ markup_percent: 501 }) });
         assert.strictEqual(response.status, 422);
