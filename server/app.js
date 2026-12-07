@@ -28,7 +28,9 @@ const ownerInputs = require('./owner-inputs');
 function createApp({ choices = null, searchFetch = null, config, db, registry, pool, quotas, cache, runs, auth, keys, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, credentials = null, preferences = null, grants = null, vault = null, settings = null, benchEvents = null, runBudgets = null, memory = null, memoryImport = null, memoryServices = null, memorySharing = null, community = null, endpoints = null, webhooks = null, presets = null, receipts = null, balance = null, creditGrants = null, sessionCookies = null, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, modelDiscovery = null, ownEndpoints = null, refusal = null, willingness = null, abliterationTax = null, batches = null, share = null, deepDive = null, videoAnalysis = null, mediaStore = null, search = null, valkey = null, decisionModels = null }) {
     const app = express();
     // /.well-known/agent.json (openvibe-shared/agent-layer, SEO-2): what this site serves, for agents.
-    require('openvibe-shared/agent-layer').mount(app, { descriptor: require('./agent-descriptor') });
+    // auto: false: the public pages moved to Exchange, and so did their Markdown twins (home.js sends each old address there). A twin made
+    // here would only point to one Exchange does not have, as /console.md did.
+    require('openvibe-shared/agent-layer').mount(app, { descriptor: require('./agent-descriptor'), auto: false });
     app.disable('x-powered-by');
     app.set('trust proxy', 'loopback');
     const release = createRelease({ service: 'ai', root: path.join(__dirname, '..') });
