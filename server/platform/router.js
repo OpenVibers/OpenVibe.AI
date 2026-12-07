@@ -46,6 +46,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         }
     };
     const person = auth.personOrCap(CAPS.runCreate);
+    // Exchange's dashboard (Keys, key usage, Presets) calls these as the signed-in person with their site session.
+    const exchangePerson = auth.personOrCap(CAPS.runCreate, { exchangeSession: true });
     const owner = (req) => {
         if (req.principal?.kind !== 'user')
             throw new AiError(
@@ -57,12 +59,12 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     };
     r.get(
         '/api/v1/exchange/keys',
-        person,
+        exchangePerson,
         wrap((req) => keys.list(owner(req)).then((keys) => ({ keys }))),
     );
     r.post(
         '/api/v1/exchange/keys',
-        person,
+        exchangePerson,
         wrap((req, res) => {
             res.status(201);
             return keys.create(owner(req), req.body || {});
@@ -70,18 +72,18 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     );
     r.delete(
         '/api/v1/exchange/keys/:id',
-        person,
+        exchangePerson,
         wrap((req) => keys.revoke(owner(req), req.params.id)),
     );
     r.get(
         '/api/v1/exchange/key-usage',
-        person,
+        exchangePerson,
         wrap((req) => keys.usage(owner(req))),
     );
-    r.get('/api/v1/exchange/presets', person, wrap(async req => ({ data: await presets.list(owner(req)) })));
-    r.post('/api/v1/exchange/presets', person, wrap(req => presets.put(owner(req), req.body)));
+    r.get('/api/v1/exchange/presets', exchangePerson, wrap(async req => ({ data: await presets.list(owner(req)) })));
+    r.post('/api/v1/exchange/presets', exchangePerson, wrap(req => presets.put(owner(req), req.body)));
     r.post('/v1/presets/import', person, wrap(req => presets.put(owner(req), req.body)));
-    r.delete('/api/v1/exchange/presets/:name', person, wrap(req => presets.remove(owner(req), req.params.name)));
+    r.delete('/api/v1/exchange/presets/:name', exchangePerson, wrap(req => presets.remove(owner(req), req.params.name)));
     const searchContext = req => ({
         subject: req.principal?.kind === 'user' ? req.principal.subject.id : null,
         plan: req.searchPlan, budget: req.searchBudget,
