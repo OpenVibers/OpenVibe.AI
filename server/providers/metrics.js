@@ -119,7 +119,10 @@ function createProviderMetrics({ db, clock = { now: () => Date.now() }, alpha = 
             next.cache_hit_ratio = clamp01(ewma(next.cache_hit_ratio, clamp01(cached / input), alphaNow()));
             next.cache_samples += 1;
         }
-        await upsert.run(next);
+        // No cache measurement yet is null for the reader, but the column is NOT NULL DEFAULT 0 (cache_samples 0 says
+        // "unknown"): a first record without tokens, a failed call, wrote null and was refused (12-07: 66 refusals in 3
+        // hours, nothing measured, since routing evidence was switched on).
+        await upsert.run({ ...next, cache_hit_ratio: next.cache_hit_ratio == null ? 0 : next.cache_hit_ratio });
         return next;
     }
 

@@ -49,6 +49,18 @@ async function harness({ prices = {}, config = CONFIG(), bench = null, metrics: 
     return { db, metrics, ev, stop: () => db.close() };
 }
 
+t.test('a first call that failed before any tokens is measured too (no cache number yet)', async () => {
+    const db = await testDb();
+    const m = createProviderMetrics({ db: db.db, clock: CLOCK });
+    await m.record({ provider: 'fresh', model: 'm', ok: false, latencyMs: 300 });
+    await m.record({ provider: 'fresh', model: 'm', ok: false, latencyMs: 300, inputTokens: 0, cachedTokens: 0 });
+    const row = await m.get('fresh', 'm');
+    assert.strictEqual(row.sample_count, 2);
+    assert.strictEqual(row.cache_samples, 0);
+    assert.strictEqual(row.success_rate, 0);
+    await db.close();
+});
+
 t.test('the EWMA updates and the table keeps the measurements for a new reader', async () => {
     const db = await testDb();
     const first = createProviderMetrics({ db: db.db, clock: CLOCK });
