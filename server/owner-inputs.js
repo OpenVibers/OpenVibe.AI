@@ -231,7 +231,12 @@ async function testHostKey(host, key, { fetchImpl, parts = {} } = {}) {
     const spec = host && host.test;
     const name = (host && (host.test && host.test.name)) || (host && host.name) || 'The host';
     if (!spec) return { ok: false, message: `${name} has no public API to read, so there is nothing to test.` };
-    const url = fillUrl(spec.url, parts);
+    let url = fillUrl(spec.url, parts);
+    if (spec.regions && parts.region) {
+        const region = String(parts.region).trim().toLowerCase();
+        if (!Object.hasOwn(spec.regions, region)) return { ok: false, message: `${name}'s region is one of ${Object.keys(spec.regions).join(', ')}.` };
+        url = spec.regions[region];
+    }
     let headers = {};
     if (spec.auth === 'bearer') headers = { Authorization: `Bearer ${key}` };
     else if (spec.auth === 'basic') headers = { Authorization: `Basic ${Buffer.from(`${parts.user || ''}:${key}`).toString('base64')}` };
