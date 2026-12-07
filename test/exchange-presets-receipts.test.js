@@ -181,7 +181,9 @@ t.test('the rules of a preset take the offers out, each with its reason', async 
 
 t.test('a hard max_price that no offer fits is refused before the call', async () => {
     const before = { swift: callsOf('swift'), crowd: callsOf('crowd'), dear: callsOf('dear') };
-    const r = await post({ model: 'openvibe/auto', max_price: 0.1, messages: [{ role: 'user', content: 'hello' }] });
+    // max_price is an API caller's limit: asked as an app, the resale gate keeps the seeded UNVERIFIED providers out,
+    // so only this test's three priced offers are in play (a first-party service may also use those, 12-07)
+    const r = await post({ model: 'openvibe/auto', max_price: 0.1, messages: [{ role: 'user', content: 'hello' }] }, app);
     assert.strictEqual(r.status, 400, r.text);
     assert.strictEqual(r.body.error.code, 'ai.max_price_exceeded');
     assert.match(r.body.error.message, /max_price/);
