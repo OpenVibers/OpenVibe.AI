@@ -17,15 +17,14 @@ function b64url(input) {
 }
 
 /**
- * OVHcloud's signature (https://api.ovh.com/createToken/): HMAC-SHA1 of the consumer key, the method, the
- * query, the body and the timestamp, keyed with the application secret. The answer carries the headers the
- * call needs and nothing else.
+ * OVHcloud's signature (https://support.us.ovhcloud.com/hc/en-us/articles/360018130839): "$1$" and the SHA-1, in hex, of the
+ * application secret, the consumer key, the method, the whole address, the body and the timestamp, joined by "+". Until 2026-12-06 this was an
+ * HMAC over the path, which OVHcloud refuses for every key. The answer carries the headers the call needs and nothing else.
  */
 function ovhHeaders({ applicationKey, applicationSecret, consumerKey, method = 'GET', url, body = '', timestamp }) {
     const at = String(timestamp || Math.floor(Date.now() / 1000));
-    const target = new URL(url);
-    const toSign = [consumerKey, method.toUpperCase(), target.pathname + target.search, body, at].join('+');
-    const signature = crypto.createHmac('sha1', String(applicationSecret)).update(toSign).digest('base64');
+    const toSign = [applicationSecret, consumerKey, method.toUpperCase(), url, body, at].join('+');
+    const signature = crypto.createHash('sha1').update(toSign).digest('hex');
     return {
         'X-Ovh-Application': String(applicationKey),
         'X-Ovh-Consumer': String(consumerKey),

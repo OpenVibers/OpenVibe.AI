@@ -22,6 +22,7 @@ const KEK = crypto.randomBytes(32).toString('base64');
 const VULTR_KEY = 'made-up-vultr-key-NEVER-IN-A-LOG-OR-ANSWER-4c1d9e0a';
 const BAD_KEY = 'made-up-bad-key-THE-PROVIDER-ECHOES-THIS-BACK-5e2f';
 const LAMBDA_KEY = 'made-up-lambda-key-NEVER-IN-A-LOG-OR-ANSWER-11d0ffee';
+const ovhAsked = [];
 const SECRETS = [VULTR_KEY, BAD_KEY, LAMBDA_KEY];
 const cfgTok = token('network', ['ai.config.manage', 'ai.provider.manage', 'ai.usage.read']);
 const owner = { 'X-OV-Subject': OWNER, 'X-OV-Fresh': '1' };
@@ -54,7 +55,7 @@ async function fakeFetch(url, init = {}) {
     if (u.startsWith('https://api.salad.com/api/public/organizations/')) return saladKey ? json(200, { items: [{ id: 'g1' }] }) : json(401, { title: 'Unauthorized', status: 401 });
     if (u === 'https://api.hyperbolic.ai/v2/on-demand/rentals/active') return auth.startsWith('Bearer ') ? json(200, { rentals: [] }) : json(401, { message: 'Invalid token' });
     if (u === 'https://api.shadeform.ai/v1/user') return json(200, { id: 'u1' });
-    if (u === 'https://api.ovh.com/v1/me') return json(200, { nichandle: 'owner', firstname: 'Owner' });
+    if (u === 'https://eu.api.ovh.com/1.0/me' || u === 'https://api.us.ovhcloud.com/1.0/me') { ovhAsked.push(u); return json(200, { nichandle: 'owner', firstname: 'Owner' }); }
 
     // Google's own: the service account buys an access token, then the models are listed.
     if (u === 'https://oauth2.googleapis.com/token') return json(200, { access_token: 'made-up-access-token', expires_in: 3600 });
@@ -193,6 +194,12 @@ t.test('a row with more than one field is tested with all of them', async () => 
     await cfg(h, 'POST', '/internal/config/ai.servers', { values: { 'ovh.application_key': 'app-1', 'ovh.consumer_key': 'con-1' }, reason: 'setup', merge: true });
     const r = await cfg(h, 'POST', '/internal/config/ai.servers/test/ovh.key');
     assert.strictEqual(r.body.ok, true, r.text);
+    assert.strictEqual(ovhAsked.at(-1), 'https://eu.api.ovh.com/1.0/me', 'no region: Europe, as before');
+    await cfg(h, 'POST', '/internal/config/ai.servers', { values: { 'ovh.region': 'US' }, reason: 'setup', merge: true });
+    assert.strictEqual((await cfg(h, 'POST', '/internal/config/ai.servers/test/ovh.key')).body.ok, true);
+    assert.strictEqual(ovhAsked.at(-1), 'https://api.us.ovhcloud.com/1.0/me', 'an account in the United States is asked there');
+    await cfg(h, 'POST', '/internal/config/ai.servers', { values: { 'ovh.region': 'mars' }, reason: 'setup', merge: true });
+    assert.match((await cfg(h, 'POST', '/internal/config/ai.servers/test/ovh.key')).body.message, /region is one of eu, ca, us/);
 });
 
 t.test('the account row signs its own request and lists the models of that region', async () => {
@@ -275,12 +282,13 @@ t.test('the two providers that publish their prices as an API are read there', a
 
 t.test('the signatures follow their own schemes', async () => {
     const { ovhHeaders, ociHeaders } = require('../server/setup/signing');
-    const ovh = ovhHeaders({ applicationKey: 'AK', applicationSecret: 'AS', consumerKey: 'CK', method: 'GET', url: 'https://api.ovh.com/v1/me', timestamp: 1405415936 });
+    const ovh = ovhHeaders({ applicationKey: 'AK', applicationSecret: 'AS', consumerKey: 'CK', method: 'GET', url: 'https://eu.api.ovh.com/1.0/me', timestamp: 1405415936 });
     assert.strictEqual(ovh['X-Ovh-Application'], 'AK');
     assert.strictEqual(ovh['X-Ovh-Consumer'], 'CK');
     assert.strictEqual(ovh['X-Ovh-Timestamp'], '1405415936');
-    // OVH signs the consumer key, the method, the query, the body and the timestamp with the application secret.
-    assert.strictEqual(ovh['X-Ovh-Signature'], '$1$' + crypto.createHmac('sha1', 'AS').update('CK+GET+/v1/me++1405415936').digest('base64'));
+    // OVH's guide: the SHA-1, in hex, of AS+CK+METHOD+QUERY+BODY+TSTAMP, where QUERY is the whole address.
+    assert.strictEqual(ovh['X-Ovh-Signature'], '$1$' + crypto.createHash('sha1').update('AS+CK+GET+https://eu.api.ovh.com/1.0/me++1405415936').digest('hex'));
+    assert.match(ovh['X-Ovh-Signature'], /^\$1\$[0-9a-f]{40}$/);
 
     const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
     const oci = ociHeaders({

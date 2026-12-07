@@ -198,13 +198,15 @@ const SERVER_HOSTS = Object.freeze([
     {
         id: 'ovh', name: 'OVHcloud', group: SERVER_GROUP, origin: 'https://api.ovh.com',
         keys_page: 'https://api.ovh.com/createToken/',
-        keys_how: 'Create an application at the OVH token page, then create a token with the read rights you need; copy the application key, the application secret and the consumer key.',
+        keys_how: 'Open the token page of the region your account is in (Europe: eu.api.ovh.com/createToken, Canada: ca.api.ovh.com/createToken, United States: api.us.ovhcloud.com/createToken), create a token with the read rights you need (GET /me for the test), and copy the application key, the application secret and the consumer key.',
         unlocks: 'Lets OpenVibe run agent desktops, Codes runners and routers on OVHcloud.',
         parts: [
             { key: 'application_key', title: 'OVHcloud application key', description: 'The application key the token belongs to, as the OVH token page shows it (it starts with an app key id). It is not a secret on its own.' },
             { key: 'consumer_key', title: 'OVHcloud consumer key', description: 'The consumer key the token belongs to, as the OVH token page shows it. It is not a secret on its own.' },
+            { key: 'region', title: 'OVHcloud region', description: 'Where the OVHcloud account is: eu (Europe), ca (Canada) or us (United States, us.ovhcloud.com). Keys work only in their own region. Empty means eu.' },
         ],
-        test: { url: 'https://api.ovh.com/v1/me', auth: 'ovh', name: 'OVHcloud' },
+        // An account and its keys live in one region: the others refuse them. Empty is Europe, as before.
+        test: { url: 'https://eu.api.ovh.com/1.0/me', auth: 'ovh', name: 'OVHcloud', regions: { eu: 'https://eu.api.ovh.com/1.0/me', ca: 'https://ca.api.ovh.com/1.0/me', us: 'https://api.us.ovhcloud.com/1.0/me' } },
         price: { kind: 'ovh', source_url: 'https://eu.api.ovh.com/1.0/order/catalog/public/vps?ovhSubsidiary=IE' },
     },
     {
