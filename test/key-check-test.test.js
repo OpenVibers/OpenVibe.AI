@@ -37,6 +37,10 @@ const pool = require('../server/providers/pool-providers');
     assert.equal(elsewhere.ok, false);
     assert.equal(asked[0], entry.key_check.url);
     // You.com: a search with no query is free and answers 422 to a good key
+    // Serper (12-06): a good key answered 404 to /models and was called not working; every path answers 403 to a bad one
+    const sp = require('../server/providers/pool-providers').byKey.get('serper'); const spRow = { key: 'serper', kind: 'http', display_name: 'Serper', base_url: sp.base_url, auth_mode: sp.auth_mode, metadata: { key_check: sp.key_check } };
+    const serper = async (url, init) => { assert.equal(String(url), 'https://google.serper.dev/account'); return new Response('{}', { status: init.headers['x-api-key'] === 'sp-good' ? 200 : 403 }); };
+    assert.equal((await testProviderKey(spRow, 'sp-good', { fetchImpl: serper })).ok, true); assert.equal((await testProviderKey(spRow, 'sp-bad', { fetchImpl: serper })).ok, false);
     const you = pool.byKey.get('you');
     assert.ok(you && you.key_check && you.key_check.url.startsWith(you.base_url), 'You.com names its key check on its own origin');
     const yok = await testProviderKey({ key: 'you', kind: 'http', display_name: 'You.com', base_url: you.base_url, auth_mode: you.auth_mode, metadata: {} }, 'you-good', { fetchImpl: async (url, init) => {

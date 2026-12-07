@@ -937,7 +937,9 @@ const PROVIDERS = [
     { key: 'exa', display_name: 'Exa', kind: 'http', base_url: 'https://api.exa.ai', auth_mode: 'x-api-key', models_endpoint: null,
         key_check: { url: 'https://api.exa.ai/search', method: 'POST', body: '{}', refused: [401, 403] },
         capabilities: ['web-search'], search_adapters: ['exa'], docs_url: 'https://docs.exa.ai/reference/search' },
+    // key_check (12-06): the account read is free; Serper answers 403 to a bad key on every path (the /models test answered 404)
     { key: 'serper', display_name: 'Serper', kind: 'http', base_url: 'https://google.serper.dev', auth_mode: 'x-api-key', models_endpoint: null,
+        key_check: { url: 'https://google.serper.dev/account', refused: [401, 403] },
         capabilities: ['web-search', 'image-search'], search_adapters: ['serper', 'serper-images'], docs_url: 'https://serper.dev/' },
     { key: 'jina', display_name: 'Jina', kind: 'http', base_url: 'https://s.jina.ai', models_endpoint: null,
         capabilities: ['web-search'], search_adapters: ['jina'], docs_url: 'https://jina.ai/reader/' },
