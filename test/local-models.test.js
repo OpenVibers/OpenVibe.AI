@@ -44,6 +44,21 @@ t.test('a pin to each local offer calls only that model', async () => {
     }
 });
 
+// 2026-12-06: Chat names private Vibe chats on openvibe/private and says data_policy: private as well. The rule that keeps private data from a
+// provider that declares nothing refused OpenVibe's own machines too, so nothing could answer.
+t.test('private data may go to OpenVibe’s own model, by the private alias or by the policy alone', async () => {
+    const run = (body) => request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: firstParty, body: { workflow: 'ai.complete', data_policy: 'private', options: { cache: false }, ...body } });
+    for (const model of ['openvibe/private', undefined]) {
+        const before = calls.qwen + calls.llama;
+        const r = await run({ input: { ...(model ? { model } : {}), messages: [{ role: 'user', content: `name this chat (${model || 'no model'})` }] } });
+        assert.strictEqual(r.status, 201, r.text);
+        assert.strictEqual(r.body.run.status, 'succeeded', JSON.stringify(r.body.run.error));
+        assert.match(r.body.run.provenance.provider, /^local2?$/);
+        assert.strictEqual(r.body.run.explain.privacy.label, 'private');
+        assert.strictEqual(calls.qwen + calls.llama, before + 1);
+    }
+});
+
 t.test('shutdown', async () => {
     await h.stop();
     await qwen.close();

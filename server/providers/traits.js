@@ -114,11 +114,13 @@ function allowancePeriodStart(record, now = Date.now()) {
 
 /**
  * Does this provider train on or retain a prompt? The two facts the private rule reads. A provider that
- * says nothing is not trusted with a person's private data: unknown counts as retaining.
+ * says nothing is not trusted with a person's private data: unknown counts as retaining. The exception is a model
+ * OpenVibe runs itself (metadata.local), which the privacy label calls private too: until 2026-12-06 a request for
+ * private data was refused by the only machines it never has to leave.
  */
 function trainsOrRetains(record) {
     const p = policyOf(record);
-    if (!p) return true;
+    if (!p) return !(record && record.metadata && record.metadata.local === true);
     // Training must be an explicit "no": a provider that says nothing is not trusted with private data.
     if (p.trains !== false && p.training !== false) return true;
     if (p.retention == null) return true;
