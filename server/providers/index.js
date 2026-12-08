@@ -867,12 +867,15 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      */
     async function orderFreeAllowance(list, ctx = {}) {
         const rules = ownerSettings ? await ownerSettings.getRules().catch(() => null) : null;
-        if (rules && rules.free_allowance_first === false) return list;
         const privateRequest = !(rules && rules.private_training === true) && traits.isPrivateRequest(ctx);
+        const freeFirst = !(rules && rules.free_allowance_first === false);
         const first = [];
         const rest = [];
+        const rank = new Map();
         for (const c of list) {
             const p = await registry.getProvider(c.provider);
+            rank.set(c, p ? traits.trainingRank(p) : 1);
+            if (!freeFirst) { rest.push(c); continue; }
             // A provider that is off or has no key is never moved ahead: its free tokens cannot be spent yet.
             const usable = p && p.status === 'active' && (p.auth_mode === 'none' || credentialNotRequired(p) || Boolean(providerSecret(p, env)));
             if (!usable) { rest.push(c); continue; }
@@ -883,7 +886,15 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             if (a && !a.ended && a.left > 0 && traits.traitsOf(p) && traits.traitsOf(p).free_only === true) first.push(c);
             else rest.push(c);
         }
-        return first.length ? [...first, ...rest] : list;
+        // Prefer providers that never train on a prompt (the owner, 12-07: people's content goes first to providers whose
+        // terms say no-train; the free tiers that train, Gemini's and Mistral's, "if it has the spare usage"). Within the
+        // free allowances and within the rest, the no-train offers lead and the training ones follow as overflow, so a free
+        // tier that trains is still used before anything paid. Stated no-train first, terms not recorded next, stated
+        // training last; the order within each is kept.
+        // A route that names its authority (the offer tried first, the rest only if it fails) keeps that order.
+        if (ctx.authority) return first.length ? [...first, ...rest] : list;
+        const noTrainFirst = (xs) => [0, 1, 2].flatMap((r) => xs.filter((c) => rank.get(c) === r));
+        return [...noTrainFirst(first), ...noTrainFirst(rest)];
     }
 
     /**
@@ -1999,7 +2010,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             explain.preset = { name: ctx.presetName || null, policy: ctx.presetPolicy };
         }
         // A free allowance is spent first for the work it can answer (2026-11-10).
-        if (!exact && !ordered) list = await orderFreeAllowance(list, { ...ctx, latencyClass: ctx.latencyClass || (route.constraints && route.constraints.latency_class) || 'interactive' });
+        if (!exact && !ordered) list = await orderFreeAllowance(list, { ...ctx, latencyClass: ctx.latencyClass || (route.constraints && route.constraints.latency_class) || 'interactive', authority: (route.constraints && route.constraints.authority) || null });
         // The owner's fixed/cheapest/fastest order survives the router's re-ranking: re-apply
         // here, on the authoritative list, so an owner's uncensored first/second always holds.
         // The floor (server/policy/floor.js) and the 18+ gate run before/after every attempt
