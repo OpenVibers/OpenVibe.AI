@@ -87,6 +87,11 @@ t.test('the traits read an allowance, a period and training honestly', () => {
     assert.strictEqual(traits.trainsOrRetains({ metadata: {} }), true, 'saying nothing is not a promise');
     assert.strictEqual(traits.trainsOrRetains({ metadata: { local: true } }), false, 'a model OpenVibe runs itself keeps nothing');
     assert.strictEqual(traits.trainsOrRetains({ metadata: { local: 'true' } }), true, 'only the real mark counts');
+    // The "prefer no-train" order (12-07): stated no-train 0, not recorded 1, stated training 2.
+    assert.strictEqual(traits.trainingRank({ metadata: { data_policy: { trains: false, retention: 'standard' } } }), 0, 'no training, even with retention');
+    assert.strictEqual(traits.trainingRank({ metadata: {} }), 1, 'terms not recorded sit in the middle');
+    assert.strictEqual(traits.trainingRank({ metadata: { data_policy: { trains: true } } }), 2);
+    assert.strictEqual(traits.trainingRank({ metadata: { local: true } }), 0, 'OpenVibe\'s own model');
     assert.strictEqual(traits.trainsOrRetains({ metadata: { local: true, data_policy: { trains: true, retention: 'none' } } }), true, 'a declared policy still decides');
     assert.strictEqual(traits.isPrivateRequest({ presetPolicy: { data_policy: 'private' } }), true);
     assert.strictEqual(traits.isPrivateRequest({}), false);
@@ -122,7 +127,7 @@ t.test('boot with a seam provider and a fallback', async () => {
 });
 
 t.test('a background-only provider never answers an interactive request, and answers a background one', async () => {
-    await provider({ key: 'slowpool', base_url: seam.url, timeout_ms: 5000, metadata: { traits: { latency_classes: ['background', 'batch'], source: 'https://example.test/terms', checked: '2026-11-10' } } });
+    await provider({ key: 'slowpool', base_url: seam.url, timeout_ms: 5000, metadata: { data_policy: { trains: false, retention: 'none' }, traits: { latency_classes: ['background', 'batch'], source: 'https://example.test/terms', checked: '2026-11-10' } } });
     await model('slowpool', 'm', { in_per_mtok: 0, out_per_mtok: 0 });
     const route = { key: 'wave-latency', primary: { provider: 'slowpool', model: 'm' }, fallbacks: [{ provider: 'fallback-open', model: 'm' }] };
     const interactive = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 5 });
@@ -140,12 +145,36 @@ t.test('a provider that trains on prompts never receives a person\'s private dat
         { presetPolicy: { data_policy: 'private' }, presetName: 'private' });
     assert.strictEqual(privateRun.provider, 'fallback-open', 'the private request never reaches the trainer');
     assert.ok(privateRun.explain.candidates.some((c) => c.provider === 'trainer' && /private|train/i.test(c.excluded_reason || '')), 'the reason is named');
+    // 12-07, the owner: people's content prefers providers that never train; a training one is the overflow.
     const ordinary = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'a public question' }], maxTokens: 5 });
-    assert.strictEqual(ordinary.provider, 'trainer', 'work not marked private may use it');
+    assert.strictEqual(ordinary.provider, 'fallback-open', 'an ordinary request prefers the provider that never trains');
+    const onlyTrainer = { key: 'wave-overflow', primary: { provider: 'trainer', model: 'm' }, fallbacks: [] };
+    const overflow = await h.pool.execute(onlyTrainer, 'chat', { messages: [{ role: 'user', content: 'a public question' }], maxTokens: 5 });
+    assert.strictEqual(overflow.provider, 'trainer', 'with nothing else, work not marked private may still use it (overflow)');
+});
+
+t.test('a free tier that trains is overflow: after free no-train capacity, before anything paid', async () => {
+    // 12-07, the owner: "still use these models that train if it has the spare usage" — Gemini's and Mistral's free tiers.
+    const month = new Date(Date.now() + 30 * 864e5).toISOString();
+    await provider({ key: 'free-trainer', base_url: seam.url, timeout_ms: 5000, metadata: { data_policy: { trains: true, retention: 'standard' },
+        traits: { free_only: true, free_allowance: { tokens: 1000, period: 'month', ends_at: month }, source: 'https://example.test/free', checked: '2026-12-08' } } });
+    await model('free-trainer', 'm', { in_per_mtok: 0, out_per_mtok: 0 });
+    await provider({ key: 'free-private', base_url: seam.url, timeout_ms: 5000, metadata: { data_policy: { trains: false, training: false, retention: 'none' },
+        traits: { free_only: true, free_allowance: { tokens: 1000, period: 'month', ends_at: month }, source: 'https://example.test/free', checked: '2026-12-08' } } });
+    await model('free-private', 'm', { in_per_mtok: 0, out_per_mtok: 0 });
+    const both = { key: 'wave-free-order', primary: { provider: 'free-trainer', model: 'm' }, fallbacks: [{ provider: 'free-private', model: 'm' }, { provider: 'fallback-open', model: 'm' }] };
+    const run = await h.pool.execute(both, 'chat', { messages: [{ role: 'user', content: 'hello' }], maxTokens: 5 });
+    assert.strictEqual(run.provider, 'free-private', 'free capacity that never trains goes first');
+    const noFreePrivate = { key: 'wave-free-overflow', primary: { provider: 'fallback-open', model: 'm' }, fallbacks: [{ provider: 'free-trainer', model: 'm' }] };
+    const over = await h.pool.execute(noFreePrivate, 'chat', { messages: [{ role: 'user', content: 'hello' }], maxTokens: 5 });
+    assert.strictEqual(over.provider, 'free-trainer', 'a free tier that trains is used before a paid offer');
+    const privateRun = await h.pool.execute(noFreePrivate, 'chat', { messages: [{ role: 'user', content: 'my note' }], maxTokens: 5 }, { presetPolicy: { data_policy: 'private' }, presetName: 'private' });
+    assert.strictEqual(privateRun.provider, 'fallback-open', 'private data still never goes to it');
+    for (const key of ['free-trainer', 'free-private']) await provider({ key, base_url: seam.url, status: 'disabled' });   // out of the later tests' way
 });
 
 t.test('a concurrency cap skips to the next offer, never errors', async () => {
-    await provider({ key: 'one-at-a-time', base_url: slowSeam.url, timeout_ms: 10000, metadata: { traits: { concurrency: 1, source: 'https://example.test/limits', checked: '2026-11-10' } } });
+    await provider({ key: 'one-at-a-time', base_url: slowSeam.url, timeout_ms: 10000, metadata: { data_policy: { trains: false, retention: 'none' }, traits: { concurrency: 1, source: 'https://example.test/limits', checked: '2026-11-10' } } });
     await model('one-at-a-time', 'm', { in_per_mtok: 0, out_per_mtok: 0 });
     const route = { key: 'wave-cap', primary: { provider: 'one-at-a-time', model: 'm' }, fallbacks: [{ provider: 'fallback-open', model: 'm' }] };
     const first = h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'first' }], maxTokens: 5 });

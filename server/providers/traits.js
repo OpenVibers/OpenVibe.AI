@@ -127,6 +127,20 @@ function trainsOrRetains(record) {
     return RETENTION_KEEPS.has(String(p.retention));
 }
 
+/**
+ * Where a provider stands for the owner's "prefer no-train" order (12-07): 0 its terms say it never trains on a prompt
+ * (or OpenVibe runs it), 1 its terms are not recorded, 2 its terms say it trains. Unlike trainsOrRetains (the private
+ * rule's fence, where silence counts as training), silence here is the middle: only a stated "trains" is overflow.
+ */
+function trainingRank(record) {
+    if (record && record.metadata && record.metadata.local === true) return 0;
+    const p = policyOf(record);
+    if (!p) return 1;
+    if (p.trains === true || p.training === true) return 2;
+    if (p.trains === false || p.training === false) return 0;
+    return 1;
+}
+
 /** Is this request a person's private data? A preset that asks for strict privacy is; so is `options.private`. */
 function isPrivateRequest(ctx = {}) {
     if (ctx.private === true) return true;
@@ -136,5 +150,5 @@ function isPrivateRequest(ctx = {}) {
 
 module.exports = {
     CLASSES, traitsOf, policyOf, latencyClassesOf, latencyAllows, freeAllowanceOf, concurrencyOf,
-    allowanceLeft, allowancePeriodStart, trainsOrRetains, isPrivateRequest,
+    allowanceLeft, allowancePeriodStart, trainsOrRetains, trainingRank, isPrivateRequest,
 };
