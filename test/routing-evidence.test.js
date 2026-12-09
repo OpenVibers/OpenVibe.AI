@@ -302,6 +302,36 @@ t.test('with the flag off nothing is written and the alias order is unchanged', 
     await one.close(); await two.close();
 });
 
+t.test('the quality floor: the host\'s own small model is never ranked for an alias unless the route asks for it', async () => {
+    // The 12-07 probe: with measured routing on, openvibe/auto answered from the host's Llama 3.2 1B (free and fast).
+    const paid = await seamServer(() => ({ text: 'from the paid offer', model: 'm', usage: { input: 10, output: 5 } }));
+    const small = await seamServer(() => ({ text: 'from the small local model', model: 'm', usage: { input: 10, output: 5 } }));
+    const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_ROUTING_EVIDENCE: '1', AI_ROUTING_EVIDENCE_MIN_SAMPLES: '1', AI_ROUTING_EVIDENCE_DECISIONS: '1' } });
+    const mk = async (key, url, cost, metadata = {}) => {
+        const p = await request(h.base, 'POST', '/api/v1/providers', { tok, body: { kind: 'http', auth_mode: 'none', timeout_ms: 3000, key, base_url: url, capabilities: ['chat', 'generate'], default_model: 'm', metadata } });
+        assert.strictEqual(p.status, 201, p.text);
+        const m = await request(h.base, 'POST', '/api/v1/models', { tok, body: { provider_key: key, model_key: 'm', type: 'chat', status: 'active', cost: { in_per_mtok: cost, out_per_mtok: cost }, supports: { json: true } } });
+        assert.strictEqual(m.status, 201, m.text);
+    };
+    await mk('paidone', paid.url, 10);
+    await mk('smalllocal', small.url, 0, { local: true });
+    const ask = async (key, constraints) => {
+        const r = await request(h.base, 'POST', `/api/v1/routes/${key}/versions`, { tok, body: { capability: 'chat', constraints, timeout_ms: 3000 } });
+        assert.strictEqual(r.status, 201, r.text);
+        return h.pool.execute(r.body.route, 'chat', { messages: [{ role: 'user', content: 'hello there' }], timeoutMs: 3000 },
+            { routeKey: r.body.route.key, routeVersion: r.body.route.version, aliasPolicy: 'cheapest', policy: 'cheapest' });
+    };
+    const plain = await ask('floor.plain', { objective: 'cheapest' });
+    assert.strictEqual(plain.provider, 'paidone', 'the cheapest alias answers from a real offer, not the free small model');
+    assert.ok(plain.explain.evidence && Array.isArray(plain.explain.evidence.held_back), 'the explanation says what was held back');
+    assert.strictEqual(plain.explain.evidence.held_back[0].provider, 'smalllocal');
+    assert.ok(!plain.explain.evidence.candidates.some((c) => c.provider === 'smalllocal'), 'the small model was not ranked');
+    const opted = await ask('floor.optin', { objective: 'cheapest', allow_local: true });
+    assert.strictEqual(opted.provider, 'smalllocal', 'a route that asks for the host\'s model ranks it (free wins on cost)');
+    await h.stop();
+    await paid.close(); await small.close();
+});
+
 t.test('the Bench client marks a sparse or absent exact id and never throws', async () => {
     const responses = [];
     const fetchImpl = async (url) => {
