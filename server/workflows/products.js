@@ -48,6 +48,10 @@ const templates = [
         'Desk: {{desk}}{{#about}}\nThe desk covers: {{about}}{{/about}}\nPeriod: {{period}}\n\n'),
     productTemplate('news.summarize_story', 'News: summarize a story', 'Write a neutral, factual summary of the story the sources report: a headline, a summary, key points and a timeline, all cited. Attribute contested claims to their source. The tone, when given, changes the length and the explaining, never the facts or the neutrality: brief is two or three sentences and at most three key points; explained also says, from the sources, what the subject is and why it matters, for someone new to it.', 'background.json',
         '{{#topic}}Topic: {{topic}}\n\n{{/topic}}{{#tone}}Tone: {{tone}}\n\n{{/tone}}'),
+    // OpenVibe.News' AI editor (12-09): a brief is indexed once an editor approves it; nothing reviewed the 152 briefs,
+    // so every one stayed out of search. This checks the brief against the reports it cites, never writes one.
+    productTemplate('news.review_brief', 'News: review an AI brief', 'You are the AI editor of OpenVibe.News. Check the AI-written brief below against the numbered sources. A paragraph passes when every fact in it (names, numbers, dates, places, quotes, who said what) appears in or follows directly from the sources it cites, contested claims are attributed to their source, and it adds no opinion of its own. `decision`: approved only when every paragraph passes; otherwise rejected. `problems`: each statement that fails, quoted in `text`, saying what is wrong and what the sources say instead, citing them. `note`: one or two plain sentences for the editor saying why. Do not judge the subject\'s importance or the sources\' politics, only whether the brief says what its sources say.', 'background.json',
+        'Brief headline: {{headline}}\n\nBrief paragraphs, each with the source numbers it cites:\n{{json paragraphs}}\n\n'),
     productTemplate('news.compare_perspectives', 'News: compare perspectives', 'Group the sources into distinct perspectives on the question, summarize each fairly in its own terms, and list where they agree and disagree. Do not pick a winner.', 'news.summarize',
         'Question or topic: {{topic}}\n\n'),
     productTemplate('reviews.summarize_entity', 'Reviews: summarize an entity', 'Summarize what the review signals say about the entity: themes, pros and cons, each cited, and how strong the coverage is. Never produce or imply a star rating or aggregate score.', 'reviews.summarize',
@@ -191,6 +195,14 @@ const workflows = [
                 start_url: 'https://openvibe.news/stories',
             },
         },
+    },
+    {
+        // News' AI editor (server/domain/brief-editor.js there): approve or reject one brief against its reports.
+        key: 'news.review_brief', name: 'Review an AI news brief', namespace: 'news',
+        input_schema: OBJ({ headline: STR(300), paragraphs: ARR(OBJ({ text: STR(4000), citations: CITES }), 30), sources: SOURCES(1) }, ['paragraphs', 'sources']),
+        output_schema: OBJ({ decision: { enum: ['approved', 'rejected'] }, problems: ARR(CLAIM, 20), note: STR(600), citations: CITES, gaps: GAPS }),
+        default_route: 'background.json',
+        metadata: { internal: true },
     },
     {
         key: 'news.compare_perspectives', name: 'Compare perspectives on a story', namespace: 'news',
