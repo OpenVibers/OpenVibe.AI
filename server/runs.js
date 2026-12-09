@@ -140,6 +140,24 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
     let shuttingDown = false;
 
     const agentDefaults = effortDefaults.createDefaults({ db, registry, clock });
+    /**
+     * What a free run counts on the person's daily allowance (12-09, Codex's walk: a three-word task through Actor counted
+     * 24k tokens, Actor's own instructions and tool list, and spent the whole 20k day): what the person said (the user
+     * messages, never more than the run's input) and what came back. A calling service's system prompt, tools and
+     * earlier context are its own overhead, never the person's. An input without messages counts as before.
+     */
+    function personTokens(input, usage = {}) {
+        const inTok = Number(usage.input) || 0;
+        const outTok = Number(usage.output) || 0;
+        const msgs = input && Array.isArray(input.messages) ? input.messages : null;
+        if (!msgs || !msgs.length) return inTok + outTok;
+        const last = [...msgs].reverse().find((m) => m && m.role === 'user');
+        if (!last) return inTok + outTok;
+        const text = typeof last.content === 'string' ? last.content
+            : Array.isArray(last.content) ? last.content.map((part) => (part && typeof part.text === 'string' ? part.text : '')).join(' ') : '';
+        return Math.min(inTok, require('./providers/task').tokensOf(text)) + outTok;
+    }
+
     function decode(r) {
         if (!r) return null;
         const run = decodeRow(r);
@@ -1224,7 +1242,7 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
             // Plan E5: the free tokens this run spent go on its allowance (or its shared device counter) and on the
             // per-minute velocity buckets. A failure here is logged, never allowed to fail an answer already made.
             if (abuse && ctx.abuse && !usedOwnKey && !String(r.provider || '').startsWith('byo:')) {
-                try { await abuse.record({ admission: ctx.abuse, tokens: (r.usage.input || 0) + (r.usage.output || 0), inputHash: row.input_hash }); }
+                try { await abuse.record({ admission: ctx.abuse, tokens: personTokens(input, r.usage), inputHash: row.input_hash }); }
                 catch (err) { log.warn(`[runs] ${id}: the abuse counters were not written: ${err && err.message}`); }
             }
             // The record of the run (L40): the tokens with the cache apart, the money and who paid.

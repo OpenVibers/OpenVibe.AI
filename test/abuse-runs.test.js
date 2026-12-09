@@ -33,6 +33,21 @@ t.test('a free run spends the day\'s allowance; the next one is refused with 402
     assert.ok(second.headers.get('retry-after'), 'the refusal says when the UTC day resets');
 });
 
+t.test('the meter counts what the person said and got back, never the caller\'s own instructions (12-09)', async () => {
+    // Codex's walk: a three-word task through Actor counted 24k tokens (Actor's instructions and tool list).
+    const OTHER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+    const acting = token('actor', ALL, { extra: { on_behalf_of: OTHER } });
+    const instructions = 'You are a careful assistant with many tools. '.repeat(90);   // ~4,000 characters of overhead
+    const body = { workflow: 'ai.complete', input: { messages: [{ role: 'system', content: instructions }, { role: 'user', content: 'hi' }] } };
+    const r = await request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: acting, body });
+    assert.strictEqual(r.status, 201, r.text);
+    const row = await h.db.prepare('SELECT tokens FROM abuse_daily_usage WHERE subject = ?').get(`user:${OTHER}`);
+    const usage = r.body.run.usage || {};
+    const counted = Number(row && row.tokens) || 0;
+    assert.ok(counted > 0, 'the run is counted');
+    assert.ok(counted < 200, `only the person's own words and the answer count: ${counted} (the run's input was ${usage.tokens_in || usage.input || '?'})`);
+});
+
 t.test('stop', async () => { await h.stop(); });
 
 t.test('boot for the anonymous Try it: proof of work required', async () => {
