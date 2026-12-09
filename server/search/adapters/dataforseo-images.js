@@ -3,7 +3,8 @@ const { requestFor, post } = require('../transport');
 // DataForSEO's Google Images operation. The supplier is DataForSEO, the upstream index is Google, and a
 // search result grants no reuse rights: the licence and the author stay unknown, like every other discovery
 // engine.
-const basic = (key) => ({ authorization: 'Basic ' + Buffer.from(String(key)).toString('base64') });
+// login:password, or its base64 already (12-08: a key saved ready to send was encoded twice and refused)
+const basic = (key) => ({ authorization: require('../../basic-auth').basicAuthOf(key) });
 const collect = (items, out = []) => {
     for (const item of items || []) {
         if (!item || typeof item !== 'object') continue;
