@@ -1051,6 +1051,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // not resale. The gate is for outside callers (a person, an app, an Exchange key). It applied to every route
         // until 2026-12-07: switching the catalog on cut OpenVibe's own features off from every UNVERIFIED provider.
         if (ctx && ctx.requesterType === 'service') return Boolean(p);
+        // A person on Exchange's own search page, through their forwarded site session, is the same integrated use
+        // (12-08): the gate means API access only (an Exchange key, an app, a person's own AI token).
+        if (ctx && ctx.siteSession === true) return Boolean(p);
         return Boolean(p) && modelCatalog.managedAccessAllowed(p);
     }
     /** Operations served only by registered models of one type (never a provider's default chat model). */

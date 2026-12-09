@@ -225,7 +225,19 @@ const chargeOf = (x, CHARGE) => (x && x[CHARGE] != null ? Number(x[CHARGE]) || 0
  *   prepareMulti(kind, body, { subject }) → plan (multi: true, ceiling, candidates for the key's minimum check)
  *   executeMulti(plan, budget)            → { results, answer, structured, queries, receipt } with [CHARGE]
  */
-function createMulti({ prepare, execute, llm = null, now = () => Date.now(), CHARGE, usdOf, log = console }) {
+/** The model, with who asked added to each call's context (the resale gate in server/providers reads it). */
+function withCaller(llm, caller) {
+    if (!llm || !caller || !caller.requesterType) return llm;
+    const who = { requesterType: String(caller.requesterType), ...(caller.siteSession === true ? { siteSession: true } : {}) };
+    return {
+        ...llm,
+        call: (req = {}) => llm.call({ ...req, ctx: { ...(req.ctx || {}), ...who } }),
+        ...(typeof llm.embed === 'function' ? { embed: (texts, opts = {}) => llm.embed(texts, { ...opts, ctx: { ...(opts.ctx || {}), ...who } }) } : {}),
+    };
+}
+
+function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.now(), CHARGE, usdOf, log = console }) {
+    const llm = baseLlm;   // executeMulti uses its own, which says who asked
     // Identical searches answered from memory (one process; a restart forgets them). Keyed by everything that changes
     // the answer, never by who asked: these are public web results. A private search, one on a person's own keys, a
     // stopped one and a failed one are never kept.
@@ -307,13 +319,16 @@ function createMulti({ prepare, execute, llm = null, now = () => Date.now(), CHA
             if (cap < ceilingNano) ceilingNano = cap;
         }
         return {
-            multi: true, kind, v, b: body, subject: ctx.subject || null, engines, extra, cheap, reader,
+            multi: true, kind, v, b: body, subject: ctx.subject || null, caller: ctx.caller || null, engines, extra, cheap, reader,
             // The key's minimum check reads candidates: the cheapest engine is the least a v2 search needs.
             candidates: engines, ceilingNano, ceiling: usdOf(ceilingNano),
         };
     }
 
     async function executeMulti(plan, budget = Infinity, { onEvent = null, signal = null } = {}) {
+        // Every model step says who asked (12-08): without it the pool took each search for an outside caller, so with
+        // the catalog on OpenVibe's own services and Exchange's own search page lost every UNVERIFIED offer.
+        const llm = withCaller(baseLlm, plan.caller);
         const started = now();
         // A search answered a moment ago is answered again from memory, at no cost.
         const cacheKey = cacheable(plan) ? cacheKeyOf(plan) : null;
