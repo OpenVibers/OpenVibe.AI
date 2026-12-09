@@ -172,7 +172,7 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
         // the scheme the provider wants before the key (Deepgram: "Token"), a POST and its body when the only free check
         // is a request the provider rejects as incomplete (Exa, Voyage: 12-06, all answered 404 to the /models test)
         // basic: the key is login:password; query: a provider that only takes its key in the address (SerpApi), as its adapter does
-        const value = kc.basic ? `Basic ${Buffer.from(String(key)).toString('base64')}` : header.toLowerCase() === 'authorization' ? `${kc.scheme || 'Bearer'} ${key}` : key;
+        const value = kc.basic ? require('./basic-auth').basicAuthOf(key) : header.toLowerCase() === 'authorization' ? `${kc.scheme || 'Bearer'} ${key}` : key;
         const kh = provider.auth_mode === 'none' || kc.query ? {} : { [header]: value };
         const at = new URL(kc.url);
         if (kc.query) at.searchParams.set(kc.query, key);

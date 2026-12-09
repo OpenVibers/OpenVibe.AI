@@ -3,7 +3,8 @@ const { requestFor, post, web } = require('../transport');
 // DataForSEO is a SERP proxy for Google: the upstream index is Google, not DataForSEO's own.
 // It authenticates with HTTP Basic: the key is the login and the password joined by a colon.
 // Live mode answers in one POST; the queued modes are cheaper but take minutes, so they are not used here.
-const basic = (key) => ({ authorization: 'Basic ' + Buffer.from(String(key)).toString('base64') });
+// login:password, or its base64 already (12-08: a key saved ready to send was encoded twice and refused)
+const basic = (key) => ({ authorization: require('../../basic-auth').basicAuthOf(key) });
 module.exports = {
     id: 'dataforseo', byok: true,
     kinds: ['web'], key_env: 'SEARCH_DATAFORSEO_KEY', hosts: ['api.dataforseo.com'],
