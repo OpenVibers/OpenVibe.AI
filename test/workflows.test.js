@@ -57,7 +57,7 @@ const EXAMPLES = {
     'blog.write_satire': { topic: 'Is it safe to let your air fryer vote?', angle: 'a consumer safety explainer' },
     'news.summarize_story': { topic: 'Example', sources: SRC(3) },
     'news.compare_perspectives': { topic: 'Example', sources: SRC(2) },
-    'news.review_brief': { headline: 'Example', paragraphs: [{ text: 'Source 0 reports an example.', citations: [0] }], sources: SRC(2) },
+    'news.review_brief': { topic: 'Example', headline: 'Example', paragraphs: [{ text: 'Source 0 reports an example.', citations: [0] }], sources: SRC(2) },
     'reviews.summarize_entity': { entity: { name: 'Widget', type: 'product' }, sources: SRC(2) },
     'deals.enrich_deal': { offer: { title: 'Widget 50% off', merchant: 'Shop' }, sources: SRC(1) },
     'coupons.extract_coupon': { merchant: { name: 'Shop', domain: 'shop.example' }, sources: SRC(1) },
