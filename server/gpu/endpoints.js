@@ -100,6 +100,7 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
                 gpu_names: (m.requirements && m.requirements.gpu_names) || [],
             })),
             idle_minutes: cfg.idle_minutes,
+            markup_percent: Math.max(0, Math.min(100, Math.trunc(Number(cfg.markup_percent) || 0))),
             max_idle_minutes: MAX_IDLE_MINUTES,
             max_runtime_minutes: Math.min(cfg.max_runtime_minutes || MAX_RUNTIME_MINUTES, MAX_RUNTIME_MINUTES),
             public_base: publicBase(),
@@ -144,6 +145,10 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
             hourly_nano: row.hourly_nano == null ? null : String(row.hourly_nano),
             reserved_nano: String(row.reserved_nano == null ? '0' : row.reserved_nano),
             charged_nano: String(row.charged_nano == null ? '0' : row.charged_nano),
+            markup_percent: Number(row.markup_percent || 0),
+            // Open prices (the owner, 12-08: "transparent and straight forward"): what the GPU itself costs an hour,
+            // beside hourly_nano (what the person pays) and the margin between them.
+            gpu_hourly_nano: instance && instance.hourly_nano != null ? String(instance.hourly_nano) : null,
             url: row.url || (publicBase() + '/' + row.id + '/v1'),
             model: row.id,
             instance: instance ? {
@@ -268,8 +273,16 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
     async function takeHold(row, { hourly, reserved, maxMinutes, marketplace, offerPrice }) {
         const mgr = manager();
         if (!mgr) throw new AiError(409, 'own_endpoint.billing_off', BILLING_OFF);
+        // The person pays the GPU's cost plus the owner's margin (ai.gpus markup_percent): the hold covers that
+        // worst case, and the row keeps the percent so a later change of the setting never re-prices this rent.
+        // The owner's monthly cap stays on what the GPUs cost (the provisioner checks it on the cost itself).
+        const markup = Math.max(0, Math.min(100, Math.trunc(Number(gpuConfig().markup_percent) || 0)));
+        const costHourly = hourly;
+        hourly = money.withMarkup(hourly, markup);
+        reserved = money.withMarkup(reserved, markup);
+        if (markup > 0) offerPrice = money.usdText(hourly).slice(1);
         const key = 'gpu-hold:' + row.id;
-        const fingerprint = sha256([row.id, row.subject, String(hourly), String(reserved), String(maxMinutes), marketplace].join(':'));
+        const fingerprint = sha256([row.id, row.subject, String(costHourly), String(reserved), String(maxMinutes), marketplace, String(markup)].join(':'));
         const hold = await mgr.hold({
             idempotency_key: key,
             subject: { type: 'user', id: row.subject },
@@ -281,8 +294,8 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
         const holdId = hold && (hold.hold_id || hold.id);
         if (!holdId) throw new AiError(503, 'billing.unavailable', 'Billing did not answer with a hold');
         await db.prepare(`UPDATE own_endpoints SET billing_hold_id = ?, marketplace = ?, price_per_hour = ?, hourly_nano = ?,
-                reserved_nano = ?, max_runtime_minutes = ?, updated_at = ? WHERE id = ?`)
-            .run(String(holdId), marketplace, String(offerPrice || ''), String(hourly), String(reserved), Number(maxMinutes), at(now()), row.id);
+                reserved_nano = ?, max_runtime_minutes = ?, markup_percent = ?, updated_at = ? WHERE id = ?`)
+            .run(String(holdId), marketplace, String(offerPrice || ''), String(hourly), String(reserved), Number(maxMinutes), markup, at(now()), row.id);
         return holdId;
     }
 
@@ -358,15 +371,17 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
             await releaseHold(row, 'it never ran');
             return null;
         }
+        // What the person pays: the GPU ledger's cost plus the margin kept on the row when the hold was taken.
+        const charged = money.withMarkup(spent, row.markup_percent);
         const startMs = Date.parse((inst && inst.started_at) || row.started_at || at(now()));
         const endMs = Date.parse((inst && inst.destroyed_at) || at(now()));
         const ms = Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, endMs - startMs)) : 0;
         let rate = 0n;
-        let perRequest = spent;
+        let perRequest = charged;
         if (ms > 0) {
-            rate = (spent * 1000000n) / BigInt(ms);
+            rate = (charged * 1000000n) / BigInt(ms);
             const part = (BigInt(ms) * rate + 999999n) / 1000000n;
-            perRequest = spent > part ? spent - part : 0n;
+            perRequest = charged > part ? charged - part : 0n;
         }
         const body = {
             idempotency_key: 'gpu-settle:' + row.id,
@@ -390,8 +405,8 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
             }
         }
         await db.prepare('UPDATE own_endpoints SET billing_settled_at = ?, charged_nano = ?, updated_at = ? WHERE id = ?')
-            .run(at(now()), spent.toString(), at(now()), row.id);
-        return spent.toString();
+            .run(at(now()), charged.toString(), at(now()), row.id);
+        return charged.toString();
     }
 
     /** The provisioner calls this when a rent becomes ready: the public URL is the AI proxy. */

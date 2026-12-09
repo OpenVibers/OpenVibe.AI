@@ -275,5 +275,48 @@ t.test('a person sees only their own endpoints', async () => {
     } finally { await h.stop(); await billing.close(); }
 });
 
+t.test('the owner margin (ai.gpus markup_percent 5): the hold and the charge are the cost +5 %, shown beside the cost; Billing still sees the real cost', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    let now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        const ep = created.body.endpoint;
+        await h.ownEndpoints.tick();
+        const inst = await h.db.prepare('SELECT hourly_nano, reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(ep.id);
+        const plus5 = (n) => (BigInt(n) * 105n + 99n) / 100n;
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual(hold.body.max_nano_usd, String(plus5(inst.reserved_nano)), 'the hold covers the cost +5 %');
+        let cur = await h.ownEndpoints.get(PERSON, ep.id);
+        assert.strictEqual(cur.hourly_nano, String(plus5(inst.hourly_nano)), 'the person sees their own hourly price');
+        assert.strictEqual(cur.markup_percent, 5);
+        assert.strictEqual(cur.gpu_hourly_nano, String(inst.hourly_nano), 'and the GPU\'s own cost beside it');
+
+        // a change of the setting later never re-prices this rent
+        await h.settings.gpus.store.apply({ markup_percent: 10 }, { merge: true, actor: OWNER, reason: 'the test' });
+        now += 60_000;
+        await h.gpus.tick();
+        now += 61_000;
+        await h.gpus.tick();
+        cur = await h.ownEndpoints.get(PERSON, ep.id);
+        assert.strictEqual(cur.status, 'stopped');
+        const spent = BigInt((await h.db.prepare('SELECT spent_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(ep.id)).spent_nano);
+        assert.ok(spent > 0n);
+        const settle = billing.calls.find((c) => /\/settle$/.test(c.path));
+        assert.strictEqual(settle.body.supply_cost_nano_usd, String(spent), 'Billing records what the GPU really cost');
+        const settled = [...billing.settlements.values()][0];
+        assert.strictEqual(settled.charge_nano_usd, String(plus5(spent)), 'the person pays the cost +5 %, not the +10 % set later');
+        const row = await h.db.prepare('SELECT charged_nano FROM own_endpoints WHERE id = ?').get(ep.id);
+        assert.strictEqual(String(row.charged_nano), settled.charge_nano_usd);
+        const listed = await request(h.base, 'GET', '/api/v1/own-endpoints', { tok: userToken() });
+        assert.strictEqual(listed.status, 200, listed.text);
+        assert.strictEqual(listed.body.status.markup_percent, 10, 'the page shows the margin in force now');
+    } finally { await h.stop(); await billing.close(); }
+});
+
 if (require.main === module) t.run();
 module.exports = { suite: t };

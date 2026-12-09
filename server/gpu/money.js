@@ -38,6 +38,17 @@ function nanoForSeconds(hourlyNano, seconds) {
     return (BigInt(hourlyNano) * s + SECONDS_PER_HOUR - 1n) / SECONDS_PER_HOUR;
 }
 
+/**
+ * What a person pays for a GPU that cost nano: the cost plus the owner's margin (ai.gpus markup_percent, the
+ * owner's decision of 12-08: a small margin, shown openly beside the cost), rounded up to the nano. 0 % is the cost itself.
+ */
+function withMarkup(nano, percent) {
+    const p = BigInt(Math.max(0, Math.min(100, Math.trunc(Number(percent) || 0))));
+    const n = BigInt(nano == null ? 0 : nano);
+    if (p === 0n || n <= 0n) return n;
+    return (n * (100n + p) + 99n) / 100n;
+}
+
 /** nano-USD as a dollar string (exact; for a page only). */
 function usdText(nano) {
     const n = BigInt(nano == null ? 0 : nano);
@@ -59,4 +70,4 @@ function usdPerMillionTokens(hourlyNano, tokensPerHour) {
     return Number(nano) / 1e9;
 }
 
-module.exports = { NANO_PER_USD, NANO_PER_MILLION, nanoCount, nanoUsd, nanoForSeconds, usdText, usdPerMillionTokens };
+module.exports = { withMarkup, NANO_PER_USD, NANO_PER_MILLION, nanoCount, nanoUsd, nanoForSeconds, usdText, usdPerMillionTokens };
