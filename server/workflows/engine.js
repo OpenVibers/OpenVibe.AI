@@ -336,7 +336,9 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
                     const wantedType = base.capability === 'embed' ? 'embedding' : base.capability === 'image' ? 'image' : 'chat';
                     if (row.type !== wantedType && !(wantedType === 'chat' && row.type === 'vision')) continue;
                     if (!modelCatalog.managedAccessAllowed(provider) || provider.metadata?.hidden || provider.metadata?.synthetic) continue;
-                    if (!dynamic && require('../exchange/catalog').canonicalOf(row, provider) !== entry.model && row.metadata?.id !== entry.model) continue;
+                    // A listed id routes in every form the lists show it (12-07: /v1/models listed gemini/gemma-4-26b-a4b-it, the
+                    // provider's own key and model, and asking for it answered 404 because only the canonical id matched).
+                    if (!dynamic && ![require('../exchange/catalog').canonicalOf(row, provider), row.metadata?.id, `${row.provider_key}/${row.model_key}`].includes(entry.model)) continue;
                     if (row.metadata?.hidden || row.metadata?.synthetic || row.metadata?.restricted || row.metadata?.byok) continue;
                     if (['CUSTOMER_BYOK', 'RESTRICTED'].includes(row.provider_access || row.metadata?.provider_access)) continue;
                     offers.push({ provider: row.provider_key, model: row.model_key, group, variant: entry.variant });

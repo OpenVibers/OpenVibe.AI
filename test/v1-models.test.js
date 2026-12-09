@@ -294,6 +294,24 @@ t.test("D8': developer apps use ai.app.run on /v1/models and /v1/chat/completion
     assert.strictEqual(appRes.status, 200, appRes.text);
 });
 
+t.test('every id the list shows can be asked for: none answers model not found (12-07: gemini/gemma-… did)', async () => {
+    // Like Gemini's Gemma: listed by its provider and model (beta/gemma-3-4b), while its canonical id names the maker
+    // (google/gemma-3-4b). Only the canonical form routed, so the listed id answered 404.
+    const added = await mkModel({ provider_key: 'beta', model_key: 'gemma-3-4b', type: 'chat', status: 'active', context_window: 32768, max_output: 4096,
+        supports: { json: true, tools: true, streaming: true, vision: false }, metadata: {},
+        cost: { in_per_mtok: 1, out_per_mtok: 2, cached_per_mtok: 0.1, source: 'https://example.com/pricing', verified_at: '2026-11-01' } });
+    assert.strictEqual(added.status, 201);
+    const list = await request(h.base, 'GET', '/v1/models', { tok: service });
+    assert.ok(list.body.data.some((m) => m.id === 'beta/gemma-3-4b'), 'the list shows it by provider and model');
+    // The chat models a chat request may name (a transcription or embedding model is listed too, for its own endpoint).
+    const ids = list.body.data.filter((m) => !/^openvibe(\/|$)/i.test(m.id) && m.availability !== 'unavailable' && (m.kind || 'chat') === 'chat').map((m) => m.id);
+    assert.ok(ids.length > 0, 'the list has models to ask for');
+    for (const id of ids) {
+        const res = await chat(id);
+        assert.notStrictEqual((res.body && res.body.error && res.body.error.code) || '', 'ai.model_not_found', `${id}: ${JSON.stringify(res.body).slice(0, 200)}`);
+    }
+});
+
 t.test('flag off: the legacy single model and no disclosure, exactly as before', async () => {
     const off = await boot();
     try {
