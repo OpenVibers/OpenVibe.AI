@@ -59,6 +59,13 @@ const EXCHANGE_SCHEMA = Object.freeze({
             type: 'boolean', title: 'Charge Credits for paid AI', 'x-group': GROUP, 'x-env': 'AI_CREDITS', 'x-danger': true,
             description: 'When on, a paid AI request first holds Credits from the person\'s balance and then spends what it used. Off (the default) charges nothing. Turn it on only after Billing\'s Credits are open; turning it off again stops charging at once.',
         },
+        // Try it first (12-08, plan AD.43): Credits charge these people while Charge Credits is off for everyone else,
+        // so the owner tests the money path before it opens. The same people as Billing's "Try Balance first".
+        credits_testers: {
+            type: 'array', items: { type: 'string', pattern: '^usr_[0-9A-Za-z]{8,40}$' }, maxItems: 20, uniqueItems: true,
+            title: 'Charge Credits for these people first', 'x-group': GROUP, 'x-env': 'AI_CREDITS_TESTERS', 'x-danger': true,
+            description: 'People (their usr_ ids) whose paid AI requests hold and spend Credits while Charge Credits is off for everyone else. Use the same people as Billing\'s "Try Balance first". Empty: nobody. Has no effect once Charge Credits is on.',
+        },
         routing_evidence: {
             type: 'boolean', title: 'Pick models by measured results', 'x-group': GROUP, 'x-env': 'AI_ROUTING_EVIDENCE',
             description: 'When on, AI orders the models of a route by what each one really cost per good answer, measured from recent requests. Off (the default) keeps the order the route was written in.',
@@ -201,6 +208,7 @@ function applyExchange(config, values = {}) {
     const has = (k) => Object.prototype.hasOwnProperty.call(values, k) && values[k] !== undefined;
     if (has('model_catalog')) config.modelCatalog.enabled = Boolean(values.model_catalog);
     if (has('credits')) config.credits.enabled = Boolean(values.credits);
+    if (has('credits_testers')) config.credits.testers = (Array.isArray(values.credits_testers) ? values.credits_testers : []).filter((t) => typeof t === 'string' && /^usr_[0-9A-Za-z]{8,40}$/.test(t));
     const re = config.routingEvidence;
     if (has('routing_evidence')) re.enabled = Boolean(values.routing_evidence);
     for (const key of ['alpha', 'min_samples', 'success_floor', 'hysteresis_decisions', 'exploration_share', 'affinity_gain', 'min_gain', 'expected_output_tokens']) {

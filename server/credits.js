@@ -479,7 +479,8 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
  */
 function createCredits({ config, db = null, registry = null, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, tokens = null, networkUrl = '' }) {
     const cfg = (config && config.credits) || {};
-    if (!cfg.enabled) return null;
+    // On for everyone, or the owner's testers try it first (12-08): the facade decides per person (server/index.js).
+    if (!cfg.enabled && !(Array.isArray(cfg.testers) && cfg.testers.length)) return null;
     const billingUrl = String(cfg.billingUrl || '').replace(/\/+$/, '');
     const clientSecret = env.OV_OAUTH_CLIENT_SECRET;
     const network = String(networkUrl || cfg.networkUrl || 'http://127.0.0.1:4000').replace(/\/+$/, '');

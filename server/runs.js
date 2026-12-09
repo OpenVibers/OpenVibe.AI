@@ -1077,6 +1077,7 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
             });
         };
         let credit = null;
+        let creditsOn = false;
         let billingDelta = null;
         let firstDeltaAt = null;
         let streamed = false;
@@ -1085,7 +1086,9 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
             // AI Exchange F: hold prepaid Balance before the first managed provider call (AI_CREDITS, off by
             // default). A run with no project to bill (a first-party service, a cache hit, BYOK) begins no session
             // and never touches Billing.
-            if (credits && credits.enabled) {
+            // On for everyone, or the paying person is a tester (12-08: the owner tries the money path first).
+            creditsOn = Boolean(credits && (credits.enabled || (typeof credits.enabledFor === 'function' && ctx.personPays !== false && !ctx.appId && credits.enabledFor(ctx.onBehalfOf))));
+            if (creditsOn) {
                 credit = credits.begin({ requestId: row.request_id || id, ctx, input, attribution: parseJson(row.attribution, null), onBehalfOf: ctx.onBehalfOf || null, personPayer: ctx.personPays !== false });
                 // No payer (or no project) on a run that is not BYOK: the pool must not serve a paid managed offer
                 // with a versioned card, because nobody could be charged for it. The exception is a calling service's
@@ -1134,7 +1137,7 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
             } : undefined;
             // With Credits off there is no Balance payer at all, so every run is the free tier for a new community machine;
             // with it on only a run that could not hold a paid offer is.
-            const communityFree = !(credits && credits.enabled) || Boolean(ctx.creditsRequired);
+            const communityFree = !creditsOn || Boolean(ctx.creditsRequired);
             // BA2: a batch run's answer is the provider's own batch answer, not a provider call. The hold
             // for the customer's money is taken here, on the card the ordinary path would have used.
             const batchAnswer = ctx.batchAnswer ? await ctx.batchAnswer : null;
