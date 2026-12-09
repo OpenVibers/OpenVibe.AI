@@ -115,7 +115,7 @@ async function fakeBilling() {
             m = /^\/internal\/credits\/prices\/([^/]+)$/.exec(path);
             if (m) {
                 const value = state.lockedMargin == null ? '3' : String(state.lockedMargin);
-                return send(200, { subject: decodeURIComponent(m[1]), locked_at: '2026-12-08T00:00:00.000Z', prices: [{ item: 'ai.credits', kind: 'margin_percent', unit: null, value, effective_from: '2026-12-08T00:00:00.000Z', today: '3', locked: value !== '3' }] });
+                return send(200, { subject: decodeURIComponent(m[1]), locked_at: '2026-12-08T00:00:00.000Z', membership: state.membership || null, prices: [{ item: 'ai.credits', kind: 'margin_percent', unit: null, value, effective_from: '2026-12-08T00:00:00.000Z', today: '3', locked: value !== '3' }] });
             }
             return send(404, { code: 'not_found', detail: path });
         });
@@ -627,6 +627,36 @@ t.test('a person whose price is locked lower is charged their locked margin (Bil
         assert.strictEqual(settle.body.retail.nano_usd_per_m.input, '1010000000', 'locked at +1 %, not today\'s +3 %');
         assert.strictEqual(settle.body.retail.version, 'retail-1+m1');
         assert.ok(billing.calls.some((c) => c.path === `/internal/credits/prices/${PERSON}`), 'asked Billing for the person\'s prices');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('a Pro member runs an open model on OpenVibe\'s own machines at cost (plan §2.6)', async () => {
+    const billing = await fakeBilling();
+    billing.membership = 'pro';
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up);   // the offer's provider_access is OWN_DEPLOYMENT
+        const set = await request(h.base, 'PATCH', '/api/v1/providers/up', { tok: service, body: { markup_percent: 3 } });
+        assert.strictEqual(set.status, 200, set.text);
+        await personRun(h);
+        const settle = billing.calls.find((c) => /\/settle$/.test(c.path));
+        assert.strictEqual(settle.body.retail.nano_usd_per_m.input, '1000000000', 'at cost: no margin');
+        assert.strictEqual(settle.body.retail.version, 'retail-1', 'the cost card itself');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('a Plus member pays the usual margin on the same offer', async () => {
+    const billing = await fakeBilling();
+    billing.membership = 'plus';
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up);
+        await request(h.base, 'PATCH', '/api/v1/providers/up', { tok: service, body: { markup_percent: 3 } });
+        await personRun(h);
+        const settle = billing.calls.find((c) => /\/settle$/.test(c.path));
+        assert.strictEqual(settle.body.retail.nano_usd_per_m.input, '1030000000', '+3 %');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 

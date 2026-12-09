@@ -240,7 +240,7 @@ function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalT
  *   settle({...})          once, after the answer (or after the partial usage of an abort/failure)
  *   release()              once, when no token was produced at all
  */
-function createSession({ manager, requestId, payer, projectId, credentialId = null, inputTokens, maxCostNano = null, startedAt, discount = null, costCheck = null, lockedMargin = null }) {
+function createSession({ manager, requestId, payer, projectId, credentialId = null, inputTokens, maxCostNano = null, startedAt, discount = null, costCheck = null, lockedMargin = null, memberPlan = null }) {
     const s = {
         requestId: String(requestId),
         payer, projectId, credentialId,
@@ -272,7 +272,11 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
         // A person's locked margin (Billing's price book, 12-08: the prices in force when you joined are the most you pay),
         // read once per request; the card is then the lower one. Unknown (Billing unreachable, an app): today's card.
         if (s.lockedMargin === undefined) s.lockedMargin = typeof lockedMargin === 'function' ? await lockedMargin(s.subject).catch(() => null) : null;
-        const rate = s.lockedMargin != null && typeof meta.retailFor === 'function' ? meta.retailFor(s.lockedMargin) : meta.retail;
+        // Pro: an open model on OpenVibe's own machines (the offer's provider_access OWN_DEPLOYMENT) at cost, margin 0
+        // (the owner's membership decision of 12-07, plan §2.6). Unknown membership: the card as before.
+        if (s.plan === undefined) s.plan = typeof memberPlan === 'function' ? await memberPlan(s.subject).catch(() => null) : null;
+        const margin = s.plan === 'pro' && facts && facts.provider_access === 'OWN_DEPLOYMENT' ? 0 : s.lockedMargin;
+        const rate = margin != null && typeof meta.retailFor === 'function' ? meta.retailFor(margin) : meta.retail;
         // The card this request is charged on: the retail card, halved when the request is a batch.
         const base = retailOf(rate);
         const card = applyDiscount(base, discount);
@@ -518,6 +522,8 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
             try {
                 const out = await billing.prices(payer.id);
                 list = out && Array.isArray(out.prices) ? out.prices : [];
+                // The person's membership rides along (Billing #419): Pro runs OpenVibe's own machines at cost (plan §2.6).
+                list.membership = out && typeof out.membership === 'string' ? out.membership : null;
             } catch (err) {
                 log.warn && log.warn(`[credits] the price lock of ${payer.id} could not be read; today's price applies: ${err && err.message}`);
                 return null;   // not cached: the next request asks again
@@ -529,11 +535,19 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
         const n = row ? Number(row.value) : NaN;
         return Number.isFinite(n) && n >= 0 ? n : null;
     }
+    /** The person's membership plan (plus, pro) from the same cached read, or null (unknown counts as none). */
+    async function memberPlan(payer) {
+        if (!payer || payer.type !== 'user') return null;
+        await lockedMargin(payer).catch(() => null);
+        const hit = margins.get(payer.id);
+        return hit && hit.list && typeof hit.list.membership === 'string' ? hit.list.membership : null;
+    }
 
     const manager = {
         enabled: true,
         log,
         lockedMargin,
+        memberPlan,
         accessOf: accessOfProvider,
         async hold(body, requestId) {
             if (!billing) throw new AiError(503, 'billing.unavailable', 'Billing is not configured on this service, so Balance cannot be held');
@@ -605,7 +619,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
             if (ctx.maxCostNano != null) {
                 try { maxCostNano = BigInt(String(ctx.maxCostNano)); } catch { throw new AiError(422, 'input.invalid', 'max_cost_usd is invalid'); }
             } else if (ctx.maxCostUsd != null) maxCostNano = parseCostUsd(ctx.maxCostUsd);
-            return createSession({ manager, requestId: requestKey, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), discount: ctx.discount || null, costCheck: ctx.costCheck || null, lockedMargin });
+            return createSession({ manager, requestId: requestKey, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), discount: ctx.discount || null, costCheck: ctx.costCheck || null, lockedMargin, memberPlan });
         },
     };
     return manager;
