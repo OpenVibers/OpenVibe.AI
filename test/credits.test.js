@@ -180,7 +180,7 @@ t.test('a 402 from Billing is AI\'s own 402, raised before the provider (onRoute
     const billing = fakeBilling({ balance: '0' });
     const manager = managerFor(billing);
     const session = begin(manager);
-    await assert.rejects(session.onRoute(FACTS, { retail: R1, maxTokens: 100 }), (err) => err.status === 402 && err.code === 'billing.insufficient_funds' && err.detail === 'Not enough Balance');
+    await assert.rejects(session.onRoute(FACTS, { retail: R1, maxTokens: 100 }), (err) => err.status === 402 && err.code === 'billing.insufficient_funds' && err.detail === 'Not enough Vibes for this');
     assert.strictEqual(session.holdId, null, 'no hold exists to settle or release');
     assert.strictEqual(billing.state.settlements.size, 0);
 });

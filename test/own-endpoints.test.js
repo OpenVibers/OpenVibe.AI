@@ -146,17 +146,17 @@ t.test('off without a GPU key or a cap, with a plain reason; nothing is rented',
     } finally { await h.stop(); }
 });
 
-t.test('off when Balance billing is not on, even with a key and a cap', async () => {
+t.test('off when pay-as-you-go is not on, even with a key and a cap', async () => {
     const now = T0;
     const h = await boot({ clock: { now: () => now } });
     try {
         await setGpus(h);
         const st = h.ownEndpoints.status();
         assert.strictEqual(st.enabled, false);
-        assert.match(st.reason, /Balance billing is not on/);
+        assert.match(st.reason, /Pay-as-you-go is not on/);
         const r = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
         assert.strictEqual(r.status, 409);
-        assert.match(r.text, /Balance billing is not on/);
+        assert.match(r.text, /Pay-as-you-go is not on/);
     } finally { await h.stop(); }
 });
 

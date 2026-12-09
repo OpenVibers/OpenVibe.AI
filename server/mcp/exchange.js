@@ -69,7 +69,7 @@ const TOOLS = [
     },
     {
         name: 'exchange_chat',
-        description: "Run one chat completion on the person's OpenVibe.Exchange account: the person's daily free allowance or Balance, or their own stored provider key when `credential` names the provider. Returns the OpenAI-shaped answer and the receipt (x_openvibe). The prompt and the answer are not stored by the MCP server.",
+        description: "Run one chat completion on the person's OpenVibe.Exchange account: the person's daily free allowance or their Vibes, or their own stored provider key when `credential` names the provider. Returns the OpenAI-shaped answer and the receipt (x_openvibe). The prompt and the answer are not stored by the MCP server.",
         inputSchema: {
             type: 'object', required: ['model', 'messages'], properties: {
                 model: { type: 'string', description: 'A model id (deepseek/deepseek-flash), openvibe/auto, or @preset/<name>' },

@@ -1904,7 +1904,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 ...(freeCeiling != null ? { free_ceiling_usd_per_mtok: freeCeiling } : {}),
                 ...(freeSources ? { free_providers: [...freeSources] } : {}) };
             if (!usable.length) {
-                if (payerSkipped) throw new AiError(402, 'billing.payer_required', `the exact model ${exact.id} needs a Balance payer (a person, or an app with its project); it was not run`, { explain });
+                if (payerSkipped) throw new AiError(402, 'billing.payer_required', `the exact model ${exact.id} needs someone to pay for it (a person's Vibes, or an app's project); it was not run`, { explain });
                 if (freeProviderSkipped) throw new AiError(402, 'billing.payer_required', `the exact model ${exact.id} comes from a provider the free allowance may not use (${[...freeSources].join(', ')}); use your own key, or run with your own token so your Balance pays`, { explain });
                 if (freeCeilingSkipped) throw new AiError(402, 'billing.payer_required', `the exact model ${exact.id} is above the free-use ceiling of $${freeCeiling} per 1M output tokens; use your own key, or run with your own token so your Balance pays`, { explain });
                 throw new AiError(400, 'ai.model_unavailable', `the artifact ${exact.id} cannot run this request`, { explain });
