@@ -136,6 +136,7 @@ function createGpuProvisioner({
             cap_nano: cap,
             extra_hourly_nano: extraHourly,
             idle_minutes: clampInt(v.idle_minutes, 1, 1440, DEFAULT_IDLE_MINUTES),
+            markup_percent: clampInt(v.markup_percent, 0, 100, 0),
             max_runtime_minutes: clampInt(v.max_runtime_minutes, 1, 10080, DEFAULT_MAX_RUNTIME_MINUTES),
             warm_window: String(v.warm_window || '').trim(),
             region: String(v.region || DEFAULT_REGION).trim().toUpperCase() || DEFAULT_REGION,

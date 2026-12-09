@@ -277,6 +277,11 @@ const GPU_SCHEMA = Object.freeze({
             },
             'x-required-for': 'Renting GPUs and own endpoints',
         },
+        markup_percent: {
+            type: 'integer', title: 'Your margin on GPU rentals (percent)', 'x-group': GPU_GROUP,
+            minimum: 0, maximum: 100, 'x-example': 5,
+            description: 'What a person pays on top of what their rented GPU costs, shown to them beside the cost: 5 means a GPU that costs $1.00 an hour is $1.05 to them. 0 (the default) passes the cost on as it is. Keep it small: prices are open. The hold before a rent covers it too.',
+        },
         idle_minutes: {
             type: 'integer', title: 'Minutes a GPU may sit unused (minutes)', 'x-group': GPU_GROUP,
             minimum: 1, maximum: 1440, 'x-example': 10,
@@ -622,6 +627,7 @@ async function createGpuSettings({ db, env = process.env, log = console, onChang
                 Object.fromEntries(h.parts.map((part) => [part.key, String(v[`${h.id}.${part.key}`] || '')]))])),
             monthly_cap: v.monthly_cap == null ? null : String(v.monthly_cap),
             idle_minutes: v.idle_minutes == null ? null : Number(v.idle_minutes),
+            markup_percent: v.markup_percent == null ? 0 : Number(v.markup_percent),
             max_runtime_minutes: v.max_runtime_minutes == null ? null : Number(v.max_runtime_minutes),
             warm_window: String(v.warm_window || ''),
             region: String(v.region || ''),
