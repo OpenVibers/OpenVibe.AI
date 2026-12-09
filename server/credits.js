@@ -226,6 +226,8 @@ function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalT
         extend: (id, body, requestId) => call('POST', `/internal/credits/holds/${encodeURIComponent(id)}/extend`, body, requestId),
         settle: (id, body, requestId) => call('POST', `/internal/credits/holds/${encodeURIComponent(id)}/settle`, body, requestId),
         release: (id, requestId) => call('POST', `/internal/credits/holds/${encodeURIComponent(id)}/release`, {}, requestId),
+        // A person's prices from Billing's price book (each item: the lower of today's and their lock day's).
+        prices: (subject) => call('GET', `/internal/credits/prices/${encodeURIComponent(subject)}`),
     };
 }
 
@@ -238,7 +240,7 @@ function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalT
  *   settle({...})          once, after the answer (or after the partial usage of an abort/failure)
  *   release()              once, when no token was produced at all
  */
-function createSession({ manager, requestId, payer, projectId, credentialId = null, inputTokens, maxCostNano = null, startedAt, discount = null, costCheck = null }) {
+function createSession({ manager, requestId, payer, projectId, credentialId = null, inputTokens, maxCostNano = null, startedAt, discount = null, costCheck = null, lockedMargin = null }) {
     const s = {
         requestId: String(requestId),
         payer, projectId, credentialId,
@@ -267,8 +269,12 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
     async function onRoute(facts, meta) {
         if (s.settled || s.released) return null;
         if (!meta) return null;                                                   // a person's own key or machine
+        // A person's locked margin (Billing's price book, 12-08: the prices in force when you joined are the most you pay),
+        // read once per request; the card is then the lower one. Unknown (Billing unreachable, an app): today's card.
+        if (s.lockedMargin === undefined) s.lockedMargin = typeof lockedMargin === 'function' ? await lockedMargin(s.subject).catch(() => null) : null;
+        const rate = s.lockedMargin != null && typeof meta.retailFor === 'function' ? meta.retailFor(s.lockedMargin) : meta.retail;
         // The card this request is charged on: the retail card, halved when the request is a batch.
-        const base = retailOf(meta.retail);
+        const base = retailOf(rate);
         const card = applyDiscount(base, discount);
         // The answering offer's own price before the batch discount, and which offer answered: a batch's
         // settle check needs both to know what the route really cost.
@@ -461,6 +467,8 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
         get holdId() { return s.holdId; }, get heldNano() { return s.heldNano; }, get retail() { return s.retail; },
         get streamedChars() { return s.streamedChars; }, get settled() { return s.settled; }, get released() { return s.released; },
         get inputTokens() { return s.inputTokens; }, get payer() { return s.payer; },
+        // Which offer answered: the supply cost Billing books is that offer's own price (runs.js settleCredits).
+        get answered() { return { provider: s.answeredProvider || null, model: s.answeredModel || null }; },
     };
 }
 
@@ -495,9 +503,33 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
         })
         : null;
 
+    // A person's locked AI margin (Billing's price book, 12-08), cached five minutes per person. null when it cannot be
+    // read or there is no row: the request is then charged today's card (the lock only ever lowers a price).
+    const MARGIN_TTL_MS = 5 * 60 * 1000;
+    const margins = new Map();
+    async function lockedMargin(payer) {
+        if (!billing || typeof billing.prices !== 'function' || !payer || payer.type !== 'user') return null;
+        const hit = margins.get(payer.id);
+        if (hit && clock.now() - hit.at < MARGIN_TTL_MS) return hit.value;
+        let value = null;
+        try {
+            const out = await billing.prices(payer.id);
+            const row = out && Array.isArray(out.prices) ? out.prices.find((x) => x.item === 'ai.credits' && x.kind === 'margin_percent') : null;
+            const n = row ? Number(row.value) : NaN;
+            value = Number.isFinite(n) && n >= 0 ? n : null;
+        } catch (err) {
+            log.warn && log.warn(`[credits] the price lock of ${payer.id} could not be read; today's price applies: ${err && err.message}`);
+            return null;   // not cached: the next request asks again
+        }
+        margins.set(payer.id, { value, at: clock.now() });
+        if (margins.size > 5000) margins.delete(margins.keys().next().value);
+        return value;
+    }
+
     const manager = {
         enabled: true,
         log,
+        lockedMargin,
         accessOf: accessOfProvider,
         async hold(body, requestId) {
             if (!billing) throw new AiError(503, 'billing.unavailable', 'Billing is not configured on this service, so Balance cannot be held');
@@ -569,7 +601,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
             if (ctx.maxCostNano != null) {
                 try { maxCostNano = BigInt(String(ctx.maxCostNano)); } catch { throw new AiError(422, 'input.invalid', 'max_cost_usd is invalid'); }
             } else if (ctx.maxCostUsd != null) maxCostNano = parseCostUsd(ctx.maxCostUsd);
-            return createSession({ manager, requestId: requestKey, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), discount: ctx.discount || null, costCheck: ctx.costCheck || null });
+            return createSession({ manager, requestId: requestKey, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), discount: ctx.discount || null, costCheck: ctx.costCheck || null, lockedMargin });
         },
     };
     return manager;

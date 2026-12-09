@@ -85,18 +85,35 @@ function nanoPerMtok(usd) {
     return Number.isSafeInteger(n) ? String(n) : null;
 }
 
-function retailRate(row) {
-    const cost = (row && row.cost) || {};
+/** The provider's margin on top of what a model costs (metadata.markup_percent; 3 % on paid providers since 12-08). */
+function markupOf(provider) {
+    const n = Number(provider && provider.metadata && provider.metadata.markup_percent);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * The card a Balance charge is settled on: the model's price with the owner's override, plus the provider's margin
+ * when the provider is given, never more than maxMarkup (a person's locked margin, Billing's price book).
+ * Until 12-08 this was the bare row cost while the catalog and the receipt showed the marked-up price, and the supply
+ * cost Billing booked was the marked-up one: charge and cost were swapped. The version names the override and the
+ * margin, so a card at another margin is another card.
+ */
+function retailRate(row, provider = null, { maxMarkup = null } = {}) {
+    const override = row && row.metadata && row.metadata.owner_override && row.metadata.owner_override.cost;
+    const cost = { ...((row && row.cost) || {}), ...(override || {}) };
+    let markup = provider ? markupOf(provider) : 0;
+    if (maxMarkup != null && Number.isFinite(Number(maxMarkup))) markup = Math.max(0, Math.min(markup, Number(maxMarkup)));
+    const scale = (usd) => (usd == null || usd === '' ? usd : Number(usd) * (1 + markup / 100));
     const rate = {};
     const put = (key, value) => { if (value != null) rate[key] = value; };
-    put('input_nano_usd_per_m', nanoPerMtok(cost.in_per_mtok));
-    put('cached_read_nano_usd_per_m', nanoPerMtok(cost.cached_per_mtok));
-    put('cache_write_nano_usd_per_m', nanoPerMtok(cost.cache_write_per_mtok));
-    put('output_nano_usd_per_m', nanoPerMtok(cost.out_per_mtok));
+    put('input_nano_usd_per_m', nanoPerMtok(scale(cost.in_per_mtok)));
+    put('cached_read_nano_usd_per_m', nanoPerMtok(scale(cost.cached_per_mtok)));
+    put('cache_write_nano_usd_per_m', nanoPerMtok(scale(cost.cache_write_per_mtok)));
+    put('output_nano_usd_per_m', nanoPerMtok(scale(cost.out_per_mtok)));
     if (!Object.keys(rate).length) return null;
     rate.per_request_nano_usd = '0';
     const version = row.metadata && row.metadata.rate_version;
-    if (typeof version === 'string' && version) rate.version = version;
+    if (typeof version === 'string' && version) rate.version = version + (override ? '+o' : '') + (markup > 0 ? `+m${markup}` : '');
     return rate;
 }
 
@@ -201,7 +218,8 @@ function entryOf(row, provider) {
         if (meta.license) out.license = meta.license;
     }
     if (Number(row.context_window) > 0) out.context = Number(row.context_window);
-    const retail = retailRate({ ...row, cost });
+    // The same card the router charges (override and margin in one place, retailRate).
+    const retail = retailRate(row, provider);
     if (retail) out.retail_rate = retail;
     return out;
 }
@@ -300,7 +318,7 @@ async function disclosureOf({ registry, run }) {
  */
 const isPrivateAlias = (model) => typeof model === 'string' && model.trim().toLowerCase() === 'openvibe/private';
 
-module.exports = {
+module.exports = { markupOf,
     ACCESS, MANAGED_ACCESS, ALIASES, EXACT_ID, FEATURE_KEYS, isPrivateAlias,
     accessOf, managedAccessAllowed, artifactOf, entryOf, entries, exactOffers, select, facts, disclosureOf, retailRate, kindOf, featuresOf,
 };

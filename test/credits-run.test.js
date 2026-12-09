@@ -110,6 +110,13 @@ async function fakeBilling() {
                 }
                 return send(200, state.releases[state.releases.length - 1] || { hold_id: id, released_nano_usd: '0' });
             }
+            // Billing's price book (12-08): the public list, and one person's prices (the lower of today's and their lock day's).
+            if (path === '/api/v1/prices') return send(200, { rule: 'x', current: [{ item: 'ai.credits', kind: 'margin_percent', unit: null, value: '3' }] });
+            m = /^\/internal\/credits\/prices\/([^/]+)$/.exec(path);
+            if (m) {
+                const value = state.lockedMargin == null ? '3' : String(state.lockedMargin);
+                return send(200, { subject: decodeURIComponent(m[1]), locked_at: '2026-12-08T00:00:00.000Z', prices: [{ item: 'ai.credits', kind: 'margin_percent', unit: null, value, effective_from: '2026-12-08T00:00:00.000Z', today: '3', locked: value !== '3' }] });
+            }
             return send(404, { code: 'not_found', detail: path });
         });
     });
@@ -551,6 +558,55 @@ t.test('with AI_CREDITS off, a request runs exactly as before and Billing is nev
         assert.strictEqual(r.body.choices[0].message.content, 'an answer from upstream');
         assert.strictEqual(up.calls, 1);
         assert.strictEqual(billing.calls.length, 0, 'no hold, extend, settle or release');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+// 12-08: the charge was the bare model price while the catalog and the receipt showed the marked-up one, and the supply
+// cost Billing booked was the marked-up one. Now the charge carries the provider's margin, the supply cost is the
+// provider's own price, and a person whose price is locked lower (Billing's price book) is charged the lower margin.
+async function personRun(h) {
+    const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: userToken('openvibe.ai'), body: {
+        workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'what does this cost me' }] } } });
+    assert.ok(r.status < 300, r.text);
+    assert.strictEqual(r.body.run.status, 'succeeded', JSON.stringify(r.body.run.error));
+    return r;
+}
+
+t.test('the charge carries the provider\'s margin, and the supply cost is the provider\'s own price (12-08)', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up);
+        const set = await request(h.base, 'PATCH', '/api/v1/providers/up', { tok: service, body: { markup_percent: 3 } });
+        assert.strictEqual(set.status, 200, set.text);
+        await personRun(h);
+        const settle = billing.calls.find((c) => /\/settle$/.test(c.path));
+        assert.ok(settle, 'settled');
+        assert.strictEqual(settle.body.retail.nano_usd_per_m.input, '1030000000', '$1.00 a million + 3 %');
+        assert.strictEqual(settle.body.retail.nano_usd_per_m.output, '2060000000', '$2.00 a million + 3 %');
+        assert.strictEqual(settle.body.retail.version, 'retail-1+m3', 'the card says its margin');
+        const usage = settle.body.usage;
+        const own = (Number(usage.input_tokens) + Number(usage.cached_read_tokens || 0)) * 1 + Number(usage.output_tokens) * 2;   // nano-USD at the provider's own price
+        const supply = Number(settle.body.supply_cost_nano_usd);
+        assert.ok(Math.abs(supply - own * 1000) <= 2, `the supply cost is the provider's own price (${supply} vs ${own * 1000})`);
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('a person whose price is locked lower is charged their locked margin (Billing\'s price book, 12-08)', async () => {
+    const billing = await fakeBilling();
+    billing.lockedMargin = 1;
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up);
+        const set = await request(h.base, 'PATCH', '/api/v1/providers/up', { tok: service, body: { markup_percent: 3 } });
+        assert.strictEqual(set.status, 200, set.text);
+        await personRun(h);
+        const settle = billing.calls.find((c) => /\/settle$/.test(c.path));
+        assert.strictEqual(settle.body.retail.nano_usd_per_m.input, '1010000000', 'locked at +1 %, not today\'s +3 %');
+        assert.strictEqual(settle.body.retail.version, 'retail-1+m1');
+        assert.ok(billing.calls.some((c) => c.path === `/internal/credits/prices/${PERSON}`), 'asked Billing for the person\'s prices');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
