@@ -507,23 +507,26 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
     // read or there is no row: the request is then charged today's card (the lock only ever lowers a price).
     const MARGIN_TTL_MS = 5 * 60 * 1000;
     const margins = new Map();
-    async function lockedMargin(payer) {
+    // The person's whole price list is cached (ai.credits for a request, ai.gpu for a rented GPU, 12-08).
+    async function lockedMargin(payer, item = 'ai.credits') {
         if (!billing || typeof billing.prices !== 'function' || !payer || payer.type !== 'user') return null;
+        let list = null;
         const hit = margins.get(payer.id);
-        if (hit && clock.now() - hit.at < MARGIN_TTL_MS) return hit.value;
-        let value = null;
-        try {
-            const out = await billing.prices(payer.id);
-            const row = out && Array.isArray(out.prices) ? out.prices.find((x) => x.item === 'ai.credits' && x.kind === 'margin_percent') : null;
-            const n = row ? Number(row.value) : NaN;
-            value = Number.isFinite(n) && n >= 0 ? n : null;
-        } catch (err) {
-            log.warn && log.warn(`[credits] the price lock of ${payer.id} could not be read; today's price applies: ${err && err.message}`);
-            return null;   // not cached: the next request asks again
+        if (hit && clock.now() - hit.at < MARGIN_TTL_MS) list = hit.list;
+        else {
+            try {
+                const out = await billing.prices(payer.id);
+                list = out && Array.isArray(out.prices) ? out.prices : [];
+            } catch (err) {
+                log.warn && log.warn(`[credits] the price lock of ${payer.id} could not be read; today's price applies: ${err && err.message}`);
+                return null;   // not cached: the next request asks again
+            }
+            margins.set(payer.id, { list, at: clock.now() });
+            if (margins.size > 5000) margins.delete(margins.keys().next().value);
         }
-        margins.set(payer.id, { value, at: clock.now() });
-        if (margins.size > 5000) margins.delete(margins.keys().next().value);
-        return value;
+        const row = list.find((x) => x.item === item && x.kind === 'margin_percent');
+        const n = row ? Number(row.value) : NaN;
+        return Number.isFinite(n) && n >= 0 ? n : null;
     }
 
     const manager = {

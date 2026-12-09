@@ -61,6 +61,9 @@ async function fakeBilling({ balance = 10_000_000_000n } = {}) {
                 state.balance -= charge;
                 return send(201, out);
             }
+            // Billing's price book (12-08): one person's prices, the GPU margin locked as the test says.
+            m = /^\/internal\/credits\/prices\/([^/]+)$/.exec(path);
+            if (m) return send(200, { subject: decodeURIComponent(m[1]), prices: state.gpuLocked == null ? [] : [{ item: 'ai.gpu', kind: 'margin_percent', value: String(state.gpuLocked) }] });
             m = /^\/internal\/credits\/holds\/([^/]+)\/release$/.exec(path);
             if (m) {
                 const id = decodeURIComponent(m[1]);
@@ -315,6 +318,26 @@ t.test('the owner margin (ai.gpus markup_percent 5): the hold and the charge are
         const listed = await request(h.base, 'GET', '/api/v1/own-endpoints', { tok: userToken() });
         assert.strictEqual(listed.status, 200, listed.text);
         assert.strictEqual(listed.body.status.markup_percent, 10, 'the page shows the margin in force now');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('a person whose GPU margin is locked lower pays that one (Billing\'s price book, 12-08)', async () => {
+    const billing = await fakeBilling();
+    billing.gpuLocked = 2;
+    const m = marketplace(billing);
+    let now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        await h.ownEndpoints.tick();
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(created.body.endpoint.id);
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 102n + 99n) / 100n), 'the hold is the cost +2 %, not +5 %');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, created.body.endpoint.id)).markup_percent, 2);
+        assert.ok(billing.calls.some((c) => c.path === `/internal/credits/prices/${PERSON}`), 'Billing was asked for the person\'s prices');
     } finally { await h.stop(); await billing.close(); }
 });
 
