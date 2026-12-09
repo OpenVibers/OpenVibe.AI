@@ -2030,12 +2030,31 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // inputs, keeps the incumbent for N decisions and explains the answer. Private never leaves local
         // capacity, and an exact id never reaches here.
         if (routingEvidence && routingEvidence.enabled() && ctx.aliasPolicy && ctx.aliasPolicy !== 'private' && !exact) {
-            const picked = await routingEvidence.choose({ routeKey: route.key, policy: ctx.aliasPolicy, list, req, ctx, warmDeployment, preferred: prefer });
+            // The quality floor (plan AD.43 B; the 12-07 probe: openvibe/auto, balanced and economy answered from the
+            // host's own Llama 3.2 1B because a free, fast offer wins on cost and latency alone). The host's small
+            // models are not ranked for an alias unless the route opts in (constraints.allow_local, the same rule as
+            // orderForWaiting): they wait behind every other offer, never out of the list, so a run with nothing else
+            // still answers.
+            const allowLocal = Boolean(route && route.constraints && route.constraints.allow_local === true);
+            let ranked = list;
+            let held = [];
+            if (!allowLocal) {
+                const local = [];
+                const rest = [];
+                for (const c of list) {
+                    const p = c && c.provider ? await registry.getProvider(c.provider).catch(() => null) : null;
+                    (p && isLocalModel(p) ? local : rest).push(c);
+                }
+                if (local.length && rest.length) { ranked = rest; held = local; }
+            }
+            const picked = await routingEvidence.choose({ routeKey: route.key, policy: ctx.aliasPolicy, list: ranked, req, ctx, warmDeployment, preferred: prefer });
             if (picked && picked.view) {
-                list = picked.order;
-                explain.evidence = picked.view;
+                list = [...picked.order, ...held];
+                explain.evidence = held.length ? { ...picked.view, held_back: held.map((c) => ({ provider: c.provider, model: c.model || null, why: 'the host\'s own small model: this route does not ask for it' })) } : picked.view;
                 explain.policy = ctx.aliasPolicy;
                 explain.reasons = [picked.view.reason, ...(explain.reasons || [])];
+            } else if (held.length) {
+                list = [...ranked, ...held];
             }
         }
         if (ctx.compatRouting) {
