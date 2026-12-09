@@ -1034,7 +1034,20 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
         if (!credit || !credit.holdId) return null;
         try {
             const attempts = await billingAttempts({ explain, logged, startedAt, endedAt });
-            return await credit.settle({ usage, supplyCostUsd: costUsd, attempts });
+            // The supply cost Billing books is what the answering provider charges OpenVibe: its own price, without
+            // the margin or the owner's override (12-08: it was the marked-up price, the charge the bare one).
+            let supplyCostUsd = costUsd;
+            const answered = credit.answered;
+            // The run's cost keeps whatever it was priced at (a batch at half); only the margin and the override come off:
+            // cost × (the provider's own price ÷ the priced one) for the same usage.
+            if (pool && answered && answered.provider && Number(costUsd) > 0) {
+                try {
+                    const own = await pool.costOf(answered.provider, answered.model, usage, { supply: true });
+                    const priced = await pool.costOf(answered.provider, answered.model, usage);
+                    if (Number(priced) > 0 && Number.isFinite(Number(own))) supplyCostUsd = Number(costUsd) * (Number(own) / Number(priced));
+                } catch { supplyCostUsd = costUsd; }
+            }
+            return await credit.settle({ usage, supplyCostUsd, attempts });
         } catch (err) {
             log.warn(`[credits] settle ${credit.holdId} failed; queued for retry (a 409/422 needs review): ${err && err.message}`);
             return null;

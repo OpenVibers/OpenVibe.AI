@@ -414,7 +414,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 exactId: artifact ? artifact.id : null,
                 access: modelCatalog.accessOf(p),
                 free: isFreeProvider(p),
-                retail: row ? modelCatalog.retailRate(row) : null,
+                retail: row ? modelCatalog.retailRate(row, p) : null,
                 cards: isFreeProvider(p) ? null : await rateCardsFor(p.key, model),
             };
         },
@@ -808,12 +808,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
 
     // ── Pricing: platform.rate-card@1 per metric (server/providers/rate-cards.js; models row -> AI_PRICING_JSON -> flat) ──
     /** The { in, cached, out } rate cards for a provider + model, or null for a provider that is never billed. */
-    async function rateCardsFor(providerKey, model) {
+    // supply: what the provider charges OpenVibe (the row's own price, no override and no margin): Billing's supply cost.
+    async function rateCardsFor(providerKey, model, { supply = false } = {}) {
         const p = await registry.getProvider(providerKey);
         if (!p || isFreeProvider(p)) return null;
         const row = model ? await registry.getModel(providerKey, model) : null;
-        const markup = Number(p.metadata && p.metadata.markup_percent) || 0;
-        const override = row && row.metadata && row.metadata.owner_override && row.metadata.owner_override.cost;
+        const markup = supply ? 0 : (Number(p.metadata && p.metadata.markup_percent) || 0);
+        const override = !supply && row && row.metadata && row.metadata.owner_override && row.metadata.owner_override.cost;
         const baseCost = row ? { ...row.cost, ...(override || {}) } : null;
         const billable = row && override ? { ...row, cost: baseCost } : row;
         const cards = rates.buildCards({ providerKey, model: model || null, row: billable, pricing: config.pricing });
@@ -824,8 +825,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const cards = await rateCardsFor(providerKey, model);
         return cards ? rates.pricesOf(cards) : { in: 0, out: 0, cached: 0 };
     }
-    async function costOf(providerKey, model, usage) {
-        const cards = await rateCardsFor(providerKey, model);
+    async function costOf(providerKey, model, usage, { supply = false } = {}) {
+        const cards = await rateCardsFor(providerKey, model, { supply });
         if (!cards) return 0;
         const longContext = providerKey === 'meta' && model === 'muse-ember-1.0' && Number(usage && usage.input) > 200000;
         return rates.costOfUsage(longContext ? rates.applyMultiplier(cards, 3, 'long_context') : cards, usage);
@@ -1871,7 +1872,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const row = offer.model ? await registry.getModel(offer.provider, offer.model) : null;
                 const missing = hardNeeds(capabilitiesOf(row, p), task);
                 const why = [];
-                const card = row ? modelCatalog.retailRate(row) : null;
+                const card = row ? modelCatalog.retailRate(row, p) : null;
                 const policyOk = p ? await policyAllows(registry, p, offer.model, ctx.contentPolicy || 'standard') : false;
                 if (!p) why.push('unknown_provider');
                 else if (!appOffered(ctx, p)) why.push('app_provider_not_allowed');
@@ -2189,7 +2190,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // today's behaviour, as do free and prepaid ones.
             if (ctx.creditsRequired && p && !isFreeProvider(p)) {
                 const row = model ? await registry.getModel(p.key, model) : null;
-                const card = row ? modelCatalog.retailRate(row) : null;
+                const card = row ? modelCatalog.retailRate(row, p) : null;
                 if (card && card.version) {
                     statFor(c.provider).skipped++;
                     tried.push({ provider: c.provider, skipped: 'payer_required' });
@@ -2306,7 +2307,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const modelMax = ownerCap != null && Number.isSafeInteger(ownerCap) && ownerCap >= 1
                     ? Math.min(Number(modelMaxBase) || ownerCap, ownerCap)
                     : modelMaxBase;
-                const attemptMeta = { provider: p ? p.key : null, model, maxTokens: modelMax, paid: !isFreeProvider(p), retail: modelCatalog.retailRate(attemptRow) };
+                const attemptMeta = { provider: p ? p.key : null, model, maxTokens: modelMax, paid: !isFreeProvider(p), retail: modelCatalog.retailRate(attemptRow, p),
+                    // A person's locked margin (Billing's price book) charges the lower one: the Balance session asks for it.
+                    retailFor: (maxMarkup) => modelCatalog.retailRate(attemptRow, p, { maxMarkup }) };
                 const routed = typeof ctx.onRoute === 'function' ? await ctx.onRoute(attemptFacts, attemptMeta) : null;
                 if (routed && routed.skip) {
                     statFor(c.provider).skipped++;
