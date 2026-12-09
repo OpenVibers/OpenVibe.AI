@@ -58,6 +58,25 @@ t.test('an outside caller (an app key) is never answered by it', async () => {
     assert.strictEqual(upstream.calls, before, 'the UNVERIFIED provider was not called for the app');
 });
 
+// Search's model steps reach the pool directly (server/search/multi.js), saying who asked (12-08).
+async function poolAsk(ctx) {
+    const r = await request(h.base, 'POST', '/api/v1/routes/gate.search/versions', { tok: service, body: { capability: 'chat', timeout_ms: 3000 } });
+    assert.ok(r.status === 201 || r.status === 200, r.text);
+    const before = upstream.calls;
+    try {
+        await h.pool.execute(r.body.route, 'chat', { messages: [{ role: 'user', content: 'hello' }], timeoutMs: 3000 }, { routeKey: r.body.route.key, routeVersion: r.body.route.version, ...ctx });
+    } catch { /* nothing cleared may answer: refused is the expected outcome for an outside caller */ }
+    return upstream.calls > before;
+}
+
+t.test('a person on Exchange\'s own search page (their forwarded site session) is answered by it: first-party use', async () => {
+    assert.equal(await poolAsk({ requesterType: 'user', siteSession: true }), true, 'the UNVERIFIED provider answered the site session');
+});
+
+t.test('the same person without the site session (their own AI token, an Exchange key) is not', async () => {
+    assert.equal(await poolAsk({ requesterType: 'user' }), false, 'a person\'s API access reached the UNVERIFIED provider');
+});
+
 t.test('shutdown', async () => {
     await new Promise((r) => { upstream.server.closeAllConnections?.(); upstream.server.close(() => r()); });
     await h.stop();
