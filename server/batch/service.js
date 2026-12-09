@@ -397,7 +397,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
             // given the work: the item fails with the reason and the network owes nobody anything.
             if (err && err.status === 402) {
                 await db.prepare("UPDATE batch_items SET status = 'failed', error_code = ?, error_detail = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?")
-                    .run(code, String((err && err.detail) || 'Not enough Balance').slice(0, 300), iso(), batch.id, item.idx);
+                    .run(code, String((err && err.detail) || 'Not enough Vibes for this').slice(0, 300), iso(), batch.id, item.idx);
             }
             return { ok: false, code };
         }

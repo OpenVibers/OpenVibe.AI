@@ -304,7 +304,7 @@ t.test('insufficient credit: a 402 billing.insufficient_funds, and the provider 
         const r = await chat(h, {});
         assert.strictEqual(r.status, 402, r.text);
         assert.strictEqual(r.body.error.code, 'billing.insufficient_funds');
-        assert.strictEqual(r.body.error.message, 'Not enough Balance');
+        assert.strictEqual(r.body.error.message, 'Not enough Vibes for this');
         assert.strictEqual(up.calls, 0, 'no provider call was made');
         assert.strictEqual(billing.settlements.size, 0);
     } finally { await h.stop(); await up.close(); await billing.close(); }

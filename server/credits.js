@@ -198,7 +198,7 @@ function projectOf({ projectId = null, attribution = null } = {}) {
 function billingError(status, body, what) {
     const detail = (body && (body.detail || body.title || body.message)) || `Billing ${what} failed`;
     // The public word is Balance, never Credits: 402 keeps its code and says what is short.
-    if (status === 402) return new AiError(402, 'billing.insufficient_funds', 'Not enough Balance');
+    if (status === 402) return new AiError(402, 'billing.insufficient_funds', 'Not enough Vibes for this');
     if (status === 409) return new AiError(409, 'billing.conflict', String(detail).slice(0, 500));
     if (status === 422) return new AiError(422, 'billing.invalid_request', String(detail).slice(0, 500));
     return new AiError(503, 'billing.unavailable', `Billing ${what} is unavailable (${status})`);
@@ -576,7 +576,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
                 await session.holdRoute({ card, provider, model, access, maxTokens });
             } catch (err) {
                 if (err && (err.status === 402 || err.code === 'billing.insufficient_funds')) {
-                    return { ok: false, reason: 'billing.insufficient_funds', detail: String((err && err.detail) || 'Not enough Balance') };
+                    return { ok: false, reason: 'billing.insufficient_funds', detail: String((err && err.detail) || 'Not enough Vibes for this') };
                 }
                 throw err;
             }
