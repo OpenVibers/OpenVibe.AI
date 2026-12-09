@@ -97,11 +97,17 @@ function policyOf(provider) {
     const p = provider && provider.metadata && provider.metadata.data_policy;
     if (!p || typeof p !== 'object') return null;
     const trains = typeof p.trains === 'boolean' ? p.trains : (typeof p.training === 'boolean' ? p.training : null);
-    const retention = Number.isFinite(Number(p.retention_days)) ? Number(p.retention_days) : null;
+    // 12-09 (Codex): Number(null) is 0, so a row with no stated retention showed "kept 0 days", a claim of none. Only a
+    // number (or a numeric string) is a number of days; the private rule's own word (providers/traits.js: none, limited,
+    // standard) is shown beside it, and "none" is 0 days.
+    const raw = p.retention_days;
+    const days = (typeof raw === 'number' && Number.isFinite(raw)) || (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))) ? Number(raw) : null;
+    const word = ['none', 'limited', 'standard'].includes(p.retention) ? p.retention : null;
+    const retention = days != null ? days : (word === 'none' ? 0 : null);
     const region = typeof p.region === 'string' && p.region ? p.region : null;
     const anonymized = typeof p.anonymized === 'boolean' ? p.anonymized : null;
-    if (trains == null && retention == null && region == null && anonymized == null) return null;
-    return { trains, retention_days: retention, region, anonymized };
+    if (trains == null && retention == null && word == null && region == null && anonymized == null) return null;
+    return { trains, retention_days: retention, retention: word, region, anonymized };
 }
 
 // A community machine is a person's machine offering capacity (Node's "Offer to the network"). The host's own
@@ -451,4 +457,4 @@ createCatalog.dayOf = dayOf;
 createCatalog.slugOf = slugOf;
 createCatalog.familyOf = familyOf;
 createCatalog.kindOf = kindOf;
-module.exports = { createCatalog, slugOf, canonicalOf, dayOf, kindOf, KINDS };
+module.exports = { createCatalog, slugOf, canonicalOf, dayOf, kindOf, policyOf, KINDS };
