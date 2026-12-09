@@ -57,6 +57,7 @@ const EXAMPLES = {
     'blog.write_satire': { topic: 'Is it safe to let your air fryer vote?', angle: 'a consumer safety explainer' },
     'news.summarize_story': { topic: 'Example', sources: SRC(3) },
     'news.compare_perspectives': { topic: 'Example', sources: SRC(2) },
+    'news.review_brief': { headline: 'Example', paragraphs: [{ text: 'Source 0 reports an example.', citations: [0] }], sources: SRC(2) },
     'reviews.summarize_entity': { entity: { name: 'Widget', type: 'product' }, sources: SRC(2) },
     'deals.enrich_deal': { offer: { title: 'Widget 50% off', merchant: 'Shop' }, sources: SRC(1) },
     'coupons.extract_coupon': { merchant: { name: 'Shop', domain: 'shop.example' }, sources: SRC(1) },
@@ -144,7 +145,7 @@ t.test('boot seeds every required workflow key', async () => {
     // AI_IMAGE_MODEL seeds default.image, so ai.image runs end to end on the stub's PNG like every other workflow.
     h = await boot({ env: { OV_MEDIA_INTERNAL_URL: mediaBase, AI_IMAGE_MODEL: 'gpt-image-1', AI_VIDEO_ANALYSIS_DIR: require('path').join(require('os').tmpdir(), 'ov-ai-video-workflows'), AI_VIDEO_ANALYSIS_DISK_RESERVE_BYTES: '0' } });
     const keys = (await h.registry.listWorkflows()).map(w => w.key);
-    for (const k of ['content.wiki', 'wiki.generate_space', 'wiki.generate_page', 'blog.draft_post', 'blog.write_digest', 'blog.write_satire', 'news.summarize_story', 'news.compare_perspectives', 'reviews.summarize_entity', 'deals.enrich_deal',
+    for (const k of ['content.wiki', 'wiki.generate_space', 'wiki.generate_page', 'blog.draft_post', 'blog.write_digest', 'blog.write_satire', 'news.summarize_story', 'news.compare_perspectives', 'news.review_brief', 'reviews.summarize_entity', 'deals.enrich_deal',
         'coupons.extract_coupon', 'trade.summarize_market_context', 'trade.summarize_person', 'codes.generate_docs', 'games.generate_lore', 'moderation.classify', 'tools.describe', 'food.suggest_recipes', 'food.read_pantry_photo', 'pics.describe_image', 'rent.screen_listing', 'chat.member.reply', 'chat.member.turn', 'chat.vibe.listen', 'chat.persona.image',
         'live.translate', 'live.stream.describe_frame', 'live.stream.summarize', 'live.viewers.reply', 'live.chat.insight', 'live.hero.slogans', 'live.stream.recap', 'network.site_copy', 'network.guest_answer']) {
         assert.ok(keys.includes(k), `missing ${k}`);
