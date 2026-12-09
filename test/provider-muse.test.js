@@ -53,7 +53,7 @@ t.test('Exchange catalog carries Muse prices and an explicit off state before ow
             assert.ok(entry, `${id} is listed`);
             assert.strictEqual(entry.offers[0].price.in, expected);
             assert.strictEqual(entry.offers[0].status, 'down');
-            assert.strictEqual(entry.offers[0].status_reason, 'off until the owner turns it on');
+            assert.strictEqual(entry.offers[0].status_reason, 'not offered right now');   // public words, never owner wording (UI note #213)
         }
         const under = await host.pool.costOf('meta', 'muse-ember-1.0', { input: 200000, cached: 100000, output: 100000 });
         const over = await host.pool.costOf('meta', 'muse-ember-1.0', { input: 200001, cached: 100000, output: 100000 });

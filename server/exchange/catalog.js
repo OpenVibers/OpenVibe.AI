@@ -279,7 +279,7 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
                 free_tier: allowsOffer({ providerKey: provider.key, providerRecord: provider, outputPrice: price ? price.out : null }, freeUse),
                 // up | degraded | down, measured from this offer's circuit and the last hour of requests.
                 status: provider.status === 'active' ? health.status : 'down',
-                status_reason: provider.status === 'active' ? health.status_reason : 'off until the owner turns it on',
+                status_reason: provider.status === 'active' ? health.status_reason : 'not offered right now',   // said to the public (Exchange): never owner wording (UI note #213, 12-09)
                 status_since: health.status_since,
                 status_class: health.status_class,
                 // Rounded to the micro-dollar: a derived cached price was printed as 0.020000000000000004.
