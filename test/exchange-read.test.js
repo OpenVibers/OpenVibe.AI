@@ -101,7 +101,7 @@ t.test('catalog groups the same model across providers, with prices, speed, upti
     assert.strictEqual(cheap.uptime, null, 'no data is unknown, not 0');
     assert.strictEqual(cheap.requests_7d, 0);
     assert.deepStrictEqual(cheap.speed, { p50_ms: null, p95_ms: null });
-    assert.deepStrictEqual(dear.data_policy, { trains: false, retention_days: 0, region: 'cn', anonymized: null });
+    assert.deepStrictEqual(dear.data_policy, { trains: false, retention_days: 0, retention: null, region: 'cn', anonymized: null });
     assert.strictEqual(cheap.data_policy && cheap.data_policy.trains, false, 'DeepInfra carries its published policy (seeded by AI #307): no training');
     assert.strictEqual(m.requests_7d, 20);
     assert.strictEqual(m.cached_7d, 3);
