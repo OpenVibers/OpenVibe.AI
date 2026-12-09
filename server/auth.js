@@ -224,11 +224,11 @@ function createAuth({ config, log = console }) {
         if (claims.on_behalf_of != null) return null;
         const id = SUBJECT_RE.test(String(claims.subject_id || '')) ? claims.subject_id : (SUBJECT_RE.test(String(claims.sub || '')) ? claims.sub : null);
         if (!id) return null;
-        // A site session that Exchange's server forwarded (audience openvibe.network, not AI's): the person is on
-        // Exchange's own pages (its search), which is OpenVibe's product, not API access. The resale gate reads it (12-08).
-        const aud = [].concat(claims.aud || []);
-        const viaSite = siteSession && aud.includes('openvibe.network') && !aud.includes(config.audience);
-        return { kind: 'user', sub: claims.sub, subject: { type: 'user', id }, ns: [...PERSON_NS], cap: claims.cap, claims, ...(viaSite ? { siteSession: true } : {}) };
+        // The person's session forwarded by Exchange's server (fromExchange): the person is on Exchange's own pages (its
+        // search), which is OpenVibe's product, not API access. The resale gate reads it (12-08). Marked whatever the token's
+        // audiences: a Network session names AI's audience as well as its own, so the 12-08 audience test never marked one
+        // (12-09: with the catalog on, signed-in searches on Exchange lost their answers).
+        return { kind: 'user', sub: claims.sub, subject: { type: 'user', id }, ns: [...PERSON_NS], cap: claims.cap, claims, ...(siteSession ? { siteSession: true } : {}) };
     }
 
     /**
