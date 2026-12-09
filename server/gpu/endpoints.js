@@ -276,7 +276,13 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
         // The person pays the GPU's cost plus the owner's margin (ai.gpus markup_percent): the hold covers that
         // worst case, and the row keeps the percent so a later change of the setting never re-prices this rent.
         // The owner's monthly cap stays on what the GPUs cost (the provisioner checks it on the cost itself).
-        const markup = Math.max(0, Math.min(100, Math.trunc(Number(gpuConfig().markup_percent) || 0)));
+        let markup = Math.max(0, Math.min(100, Math.trunc(Number(gpuConfig().markup_percent) || 0)));
+        // A person whose GPU margin is locked lower (Billing's price book: the prices in force when they joined are the
+        // most they pay) gets the lower one. Unreadable: today's.
+        if (markup > 0 && typeof mgr.lockedMargin === 'function') {
+            const locked = await mgr.lockedMargin({ type: 'user', id: row.subject }, 'ai.gpu').catch(() => null);
+            if (locked != null && locked < markup) markup = Math.max(0, Math.trunc(locked));
+        }
         const costHourly = hourly;
         hourly = money.withMarkup(hourly, markup);
         reserved = money.withMarkup(reserved, markup);
