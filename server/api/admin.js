@@ -27,7 +27,7 @@ const { AiError, sendError } = require('../util');
 const { createOps } = require('../ops');
 const { originOf } = require('../settings');
 
-function adminRouter({ config = {}, db, registry, pool, quotas, cache, runs, auth, settings = null, ops = createOps({ db, registry, pool, quotas, cache, runs }), log = console }) {
+function adminRouter({ config = {}, db, registry, pool, quotas, cache, runs, auth, settings = null, priceBook = require('../price-book').createPriceBook({ billingUrl: config.credits && config.credits.billingUrl }), ops = createOps({ db, registry, pool, quotas, cache, runs }), log = console }) {
     const r = express.Router();
     // The routes listing's cache (below). Any write here (providers, models, routes, quotas) clears it.
     const listing = new Map();
@@ -101,6 +101,14 @@ function adminRouter({ config = {}, db, registry, pool, quotas, cache, runs, aut
             const markup = Number(b.markup_percent);
             if (!Number.isFinite(markup) || markup < 0 || markup > 500) throw new AiError(422, 'ai.invalid', 'markup_percent must be between 0 and 500');
             meta.markup_percent = markup;
+        }
+        // Billing's price book is the authority on margins (12-08, locked prices): a provider's markup may be lower than
+        // the book's AI margin, never higher, so no price rises without the owner's row in the book first.
+        const before = Number(prev.metadata && prev.metadata.markup_percent) || 0;
+        const after = Number(meta.markup_percent) || 0;
+        if (after > before && priceBook) {
+            const top = await priceBook.ceiling('ai.credits');
+            if (top != null && after > top) throw new AiError(422, 'ai.price_book', `markup_percent ${after} is above OpenVibe's published AI margin of ${top} %: a higher price needs the owner's new row in Billing's price book first (people who joined before it keep the lower one)`);
         }
         const provider = await registry.upsertProvider({ ...b, metadata: meta, key: req.params.key }, { ...actor(req), origin: 'admin' });
         const answer = { provider: await view(provider) };
