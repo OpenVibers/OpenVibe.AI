@@ -2390,6 +2390,15 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     attempts.push({ key: 'openvibe', provider: c.provider, model: result.model || model, why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: 'ok', error: null });
                     warm.remember(warmSubject(ctx, route), leadingText(req), c.provider, model);
                     explain.attempts = attempts;
+                    // The receipt names the model that answered (12-07: local2 was asked for deepseek-flash, a name it has no
+                    // record of, answered as llama3.2:1b, and the receipt still said deepseek-flash). The facts were set before
+                    // the call; when the registry knows nothing of the requested model and the provider reports another, the
+                    // reported one is what ran. A known row (an exact artifact) keeps its own id.
+                    const answeredModel = result && typeof result.model === 'string' ? result.model.trim() : '';
+                    if (attemptFacts && answeredModel && answeredModel !== model && !attemptRow) {
+                        attemptFacts.requested_model = attemptFacts.resolved_model;
+                        attemptFacts.resolved_model = `${c.provider}/${answeredModel}`;
+                    }
                     explain.openvibe = attemptFacts;
                     if (local) explain.provider_local = true;   // the Exchange receipt labels the offer local (server/exchange/receipts.js)
                     // BA1: the tier the run really ran on, and what waiting earned.
