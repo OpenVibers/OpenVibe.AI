@@ -43,7 +43,8 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // flag is on, including when an owner turns it on live (D11 onExchange below); runs use the facade.
     let credits = null;
     function ensureCredits() {
-        if (credits || !(config.credits && config.credits.enabled)) return credits;
+        const testers = config.credits && Array.isArray(config.credits.testers) ? config.credits.testers : [];
+        if (credits || !(config.credits && (config.credits.enabled || testers.length))) return credits;
         credits = require('./credits').createCredits({ config, db, registry, env, fetchImpl, clock, log, networkUrl: config.networkInternalUrl });
         if (credits && !(config.modelCatalog && config.modelCatalog.enabled)) {
             log.warn('[credits] AI_CREDITS is on but AI_MODEL_CATALOG is off: no offer declares managed access, so no request is charged');
@@ -174,6 +175,12 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // keep the same object. enabled is the live flag, so turning Credits off stops new holds at once.
     const creditsRef = {
         get enabled() { return Boolean(credits && config.credits && config.credits.enabled); },
+        // On for everyone, or this person is one of the owner's testers (Charge Credits for these people first).
+        enabledFor(subject) {
+            if (!credits || !config.credits) return false;
+            if (config.credits.enabled) return true;
+            return typeof subject === 'string' && Array.isArray(config.credits.testers) && config.credits.testers.includes(subject);
+        },
         get accessOf() { return credits ? credits.accessOf : require('./credits').accessOfProvider; },
         get manager() { return credits; },
         begin(o) {

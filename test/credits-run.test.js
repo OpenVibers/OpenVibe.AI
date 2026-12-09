@@ -547,6 +547,26 @@ t.test('a sandbox app token never reaches paid supply, and is never charged (D10
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+// 12-08 (plan AD.43): the owner tries the money path before it opens. With Charge Credits off for everyone, a tester's
+// own request holds and settles their Balance; anyone else's runs as before.
+t.test('Credits off for everyone, on for a tester: only the tester\'s request holds Balance', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing, { AI_CREDITS: '0', AI_CREDITS_TESTERS: JSON.stringify([PERSON]) });
+    try {
+        await seed(h, up);
+        assert.strictEqual(h.config.credits.enabled, false, 'off for everyone');
+        assert.deepStrictEqual(h.config.credits.testers, [PERSON]);
+        await personRun(h);
+        const holds = billing.calls.filter((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual(holds.length, 1, 'the tester\'s request held their Balance');
+        assert.deepStrictEqual(holds[0].body.subject, { type: 'user', id: PERSON });
+        const app = await chat(h, {});
+        assert.strictEqual(app.status, 200, app.text);
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 1, 'an app\'s request is not charged while Credits are off');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('with AI_CREDITS off, a request runs exactly as before and Billing is never called', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');
