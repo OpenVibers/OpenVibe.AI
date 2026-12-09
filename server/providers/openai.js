@@ -147,6 +147,17 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     const caps = new Set(record.capabilities && record.capabilities.length ? record.capabilities : [...TEXT_OPS, 'json', 'vision', 'embed', 'transcribe', 'image']);
 
     const noSchema = new Map();   // model -> the JSON mode it answered in after refusing json_schema ('object' or null)
+    // The provider's own routing (plan 3.3, 12-09): an account-wide promise such as OpenRouter's { zdr: true,
+    // data_collection: 'deny' } goes with every call. An offer's routing adds to it but never turns zero retention or
+    // 'deny' off, so a provider whose data_policy says retention none because of it stays true to it on every call.
+    const recordRouting = providerRouting(record.metadata && record.metadata.routing);
+    const routed = (req) => {
+        if (!recordRouting) return req;
+        const merged = { ...recordRouting, ...(req.routing && typeof req.routing === 'object' && !Array.isArray(req.routing) ? req.routing : {}) };
+        if (recordRouting.zdr === true) merged.zdr = true;
+        if (recordRouting.data_collection === 'deny') merged.data_collection = 'deny';
+        return { ...req, routing: merged };
+    };
 
     async function chat(req) {
         // A loose schema goes strict first; refused, it goes as the caller wrote it, then json_object, then prose. A
@@ -156,7 +167,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         if (jsonMode && noSchema.has(req.model)) jsonMode = noSchema.get(req.model);
         let refused = false;
         for (let attempt = 0; attempt < 4; attempt++) {
-            const body = buildBody({ ...req, baseUrl }, jsonMode);
+            const body = buildBody(routed({ ...req, baseUrl }), jsonMode);
             try {
                 const j = await postJson(`${baseUrl}/chat/completions`, headers(), body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
                 const msg = j.choices && j.choices[0] && j.choices[0].message;
@@ -245,7 +256,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
      */
     async function complete(req) {
         const o = req.openai || {};
-        const body = buildCompleteBody({ ...req, openai: o });
+        const body = buildCompleteBody(routed({ ...req, openai: o }));
         if (typeof req.onDelta === 'function') return await completeStreaming(body, req);
         const j = await postJson(`${baseUrl}/chat/completions`, headers(), body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
         if (!Array.isArray(j.choices) || !j.choices.length) throw new ProviderError('completion has no choices', { code: 'provider.output' });
