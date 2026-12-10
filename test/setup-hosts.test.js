@@ -31,6 +31,17 @@ const cfg = (h, method, path, body) => request(h.base, method, path, { tok: cfgT
 const calls = [];
 
 /** The recorded answers of the hosts and the price APIs. Nothing here reaches the internet. */
+// Google checks the JWT's signature with the service account's public key and refuses a bad one (12-10: the fake answered
+// 200 to any assertion, so a double-encoded signature passed here and failed for every real key).
+let googlePublicKey = null;
+function googleAssertionValid(body) {
+    const assertion = decodeURIComponent((String(body || '').match(/assertion=([^&]+)/) || [])[1] || '');
+    const parts = assertion.split('.');
+    if (parts.length !== 3 || !googlePublicKey) return false;
+    const sig = Buffer.from(parts[2].replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+    return crypto.verify('RSA-SHA256', Buffer.from(parts[0] + '.' + parts[1]), googlePublicKey, sig);
+}
+
 async function fakeFetch(url, init = {}) {
     const u = String(url);
     const headers = init.headers || {};
@@ -58,7 +69,10 @@ async function fakeFetch(url, init = {}) {
     if (u === 'https://eu.api.ovh.com/1.0/me' || u === 'https://api.us.ovhcloud.com/1.0/me') { ovhAsked.push(u); return json(200, { nichandle: 'owner', firstname: 'Owner' }); }
 
     // Google's own: the service account buys an access token, then the models are listed.
-    if (u === 'https://oauth2.googleapis.com/token') return json(200, { access_token: 'made-up-access-token', expires_in: 3600 });
+    if (u === 'https://oauth2.googleapis.com/token') {
+        return googleAssertionValid(init.body) ? json(200, { access_token: 'made-up-access-token', expires_in: 3600 })
+            : json(400, { error: 'invalid_grant', error_description: 'Invalid JWT Signature.' });
+    }
     // As Google answers (12-10, Codex on the real project): the v1 project path is 404; the v1beta1 publisher list
     // answers with the project named as the quota project.
     if (u.includes('aiplatform.googleapis.com')) {
@@ -210,7 +224,8 @@ t.test('a row with more than one field is tested with all of them', async () => 
 });
 
 t.test('the account row signs its own request and lists the models of that region', async () => {
-    const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
+    googlePublicKey = publicKey;
     const account = JSON.stringify({ type: 'service_account', project_id: 'my-project', client_email: 'ai@my-project.iam.gserviceaccount.com', private_key: privateKey, token_uri: 'https://oauth2.googleapis.com/token' });
     const put = await cfg(h, 'PUT', '/internal/config/ai.accounts/secrets/vertex.key', { value: account, reason: 'setup' });
     assert.strictEqual(put.status, 200, put.text);
