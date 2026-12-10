@@ -173,7 +173,7 @@ function reasonFor({ policy, chosen = null, samples = 0, sparse = true }) {
 function createIncumbents({ db, clock = { now: () => Date.now() }, decisions = 3 } = {}) {
     const decisionsNow = () => Math.max(1, Number(typeof decisions === 'function' ? decisions() : decisions) || 3);
     const select = db.prepare('SELECT * FROM routing_incumbents WHERE decision_key = ?');
-    const upsert = db.prepare(`INSERT INTO routing_incumbents
+    const upsertRow = db.prepare(`INSERT INTO routing_incumbents
             (decision_key, provider_key, model_key, challenger_provider, challenger_model, challenger_streak, updated_at)
         VALUES (@decision_key, @provider_key, @model_key, @challenger_provider, @challenger_model, @challenger_streak, @updated_at)
         ON CONFLICT(decision_key) DO UPDATE SET
@@ -190,8 +190,10 @@ function createIncumbents({ db, clock = { now: () => Date.now() }, decisions = 3
     /**
      * planAi chose `chosen` under the configured minGain. The incumbent is replaced only after `decisions`
      * consecutive choices of the same challenger; a challenger that goes away resets the streak.
+     * `write: false` (a routing plan) answers the same decision and stores nothing.
      */
-    async function apply(key, chosenId, inPool) {
+    async function apply(key, chosenId, inPool, { write = true } = {}) {
+        const upsert = write ? upsertRow : { run: async () => {} };
         const row = await select.get(String(key));
         if (!row || !row.provider_key) {
             const chosen = split(chosenId);
@@ -338,8 +340,10 @@ function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now(
     /**
      * The router's evidence decision for one alias request. Returns the full order and the explain view.
      * `list` is the router's already-eligible order; `ctx.exact` is never passed here.
+     * `dryRun` (a routing plan, ctx.planOnly) answers what this request would rank and stores nothing: the
+     * incumbent and its streak are read, never written, and no exploration pick is drawn.
      */
-    async function choose({ routeKey = null, policy, list = [], req = {}, ctx = {}, warmDeployment = null, preferred = null } = {}) {
+    async function choose({ routeKey = null, policy, list = [], req = {}, ctx = {}, warmDeployment = null, preferred = null, dryRun = false } = {}) {
         refreshCfg();
         const preparedRaw = [];
         const promptTokens = promptTokensOf(req);
@@ -405,7 +409,7 @@ function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now(
                 evidence: evidenceMap, rates: plannerRates, pFloor: floor, prior, sparseSampleFloor: minSamples },
         ) : { chosen: null, explain: { candidates: [] } };
         let chosenId = planned.chosen || (sorted[0] && sorted[0].id) || null;
-        const decision = await incumbents.apply(decisionKey, chosenId, inPool);
+        const decision = await incumbents.apply(decisionKey, chosenId, inPool, { write: !dryRun });
         const keeperId = decision.incumbent || chosenId;
         const chosen = prepared.find((p) => p.id === keeperId) || sorted[0] || null;
 
@@ -418,7 +422,7 @@ function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now(
         if (warmFirst) order = [warmFirst.id, ...order.filter((id) => id !== warmFirst.id)];
         else if (chosen) order = [chosen.id, ...order.filter((id) => id !== chosen.id)];
         let exploration = null;
-        if (share > 0 && !optOut(ctx, ctx.selfPreferences) && sorted.length > 1 && random() < share) {
+        if (!dryRun && share > 0 && !optOut(ctx, ctx.selfPreferences) && sorted.length > 1 && random() < share) {
             const pick = sorted.find((p) => p.id !== keeperId);
             if (pick) {
                 exploration = { share, provider: pick.provider, model: pick.model };
@@ -476,6 +480,8 @@ function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now(
             exploration: exploration ? { ...exploration, used: true } : { share, used: false },
             preferred: preferredOffer ? { provider: preferredOffer.provider, model: preferredOffer.model } : null,
             candidates: candidatesView,
+            // A plan's decision was not stored, and a real request may still explore one alternative at `share`.
+            ...(dryRun ? { dry_run: true } : {}),
         };
         return { order: [...orderAsCandidates, ...unplanned], view };
     }

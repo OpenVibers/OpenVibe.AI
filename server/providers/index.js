@@ -57,7 +57,7 @@ const modelCatalog = require('./model-catalog');
 const { createWarmCache } = require('./warm-cache');
 const { createProviderMetrics } = require('./metrics');
 const { createVariantEvidence } = require('./bench-variant');
-const { createRoutingEvidence } = require('./evidence');
+const { createRoutingEvidence, POLICIES: EVIDENCE_POLICIES } = require('./evidence');
 const exchangeConstraints = require('../exchange/constraints');
 const exchangePrivacy = require('../exchange/privacy');
 const floor = require('../policy/floor');
@@ -507,10 +507,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * refused. The provider record's secret_ref alone is not enough (an env value can change under the
      * same reference), so the resolved key's fingerprint is compared. Nothing about the key is stored.
      */
-    async function resetForNewKey(key, stamp) {
+    async function keyChanged(key, stamp) {
         const rows = await listCircuits.all(key);
-        if (!rows.length) return false;
-        if (rows.every((r) => (r.key_stamp || null) === (stamp || null))) return false;
+        return rows.length > 0 && !rows.every((r) => (r.key_stamp || null) === (stamp || null));
+    }
+    async function resetForNewKey(key, stamp) {
+        if (!(await keyChanged(key, stamp))) return false;
         await db.prepare('DELETE FROM provider_circuits WHERE provider_key = ?').run(key);
         await db.prepare('DELETE FROM provider_health WHERE provider_key = ?').run(key);
         await registry.audit('system', 'provider.circuit_reset', 'provider', key, { metadata: { reason: 'the provider key changed' } });
@@ -585,10 +587,18 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     /**
      * The health of one offer (model given) or of the provider as a whole (model omitted).
      * A provider-level answer carries every offer's circuit in `circuits`.
+     * `readOnly` (a routing plan) writes nothing: circuits a key change would reset read as the closed ones the
+     * reset leaves behind (it deletes the provider's circuits and its provider_health row).
      */
-    async function health(key, model = undefined, { stamp } = {}) {
+    async function health(key, model = undefined, { stamp, readOnly = false } = {}) {
         const current = stamp !== undefined ? stamp : await keyStamp(key);
-        await resetForNewKey(key, current);
+        if (readOnly) {
+            if (await keyChanged(key, current)) {
+                return model !== undefined
+                    ? { ...CLOSED, provider_key: key, model_key: String(model || ''), status: 'up', status_reason: null, status_since: null }
+                    : { ...CLOSED, provider_key: key, status: 'up', status_reason: null, status_since: null, circuits: [] };
+            }
+        } else await resetForNewKey(key, current);
         if (model !== undefined) {
             const row = await getCircuit.get(key, String(model || ''));
             if (row) return circuitView(row);
@@ -964,14 +974,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     const getPeriodUsage = db.prepare(`SELECT day, model_key, SUM(tokens_in)::bigint AS tokens_in, SUM(tokens_out)::bigint AS tokens_out, SUM(tokens_cached)::bigint AS tokens_cached
         FROM usage_daily WHERE provider_key = ? AND day >= ? GROUP BY day, model_key`);
     /** One state per provider over the cards the plan uses (cards: { provider: [card, ...] }); each card counts its own period. */
-    async function providerStates(cardsByProvider) {
+    async function providerStates(cardsByProvider, { readOnly = false } = {}) {
         const now = clock.now();
         const out = [];
         for (const [key, cards] of Object.entries(cardsByProvider)) {
             const usageRows = (await getPeriodUsage.all(key, rates.usageSince(cards, now)))
                 .map(r => ({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) }));
             const p = await registry.getProvider(key);
-            out.push(rates.providerState({ provider: key, cards, usageRows, breaker: (await health(key)).state, reserve: p && p.metadata ? p.metadata.reserve : null, now }));
+            out.push(rates.providerState({ provider: key, cards, usageRows, breaker: (await health(key, undefined, { readOnly })).state, reserve: p && p.metadata ? p.metadata.reserve : null, now }));
         }
         return out;
     }
@@ -1147,7 +1157,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             if (traitReason) traitExcluded.push({ provider: p.key, model, eligible: false, excluded_reason: traitReason, cost: null, latency: null });
             seen.add(id);
             const creds = p.auth_mode === 'none' || credentialNotRequired(p) || Boolean(providerSecret(p, env));
-            const h = await health(p.key);
+            const h = await health(p.key, undefined, { readOnly: Boolean(ctx.planOnly) });
             const st = stats.get(p.key) || { p95: null, requests: 0, errors: 0 };
             const errorRate = st.requests ? st.errors / st.requests : 0;
             const status = traitReason || p.status !== 'active' || !creds ? 'down' : h.state === 'open' ? 'down' : (h.state === 'half_open' || errorRate > 0.5) ? 'degraded' : 'up';
@@ -1250,7 +1260,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (!validation.valid) throw new Error(`invalid platform.workload-requirements@1: ${JSON.stringify(validation.errors)}`);
         const state = await getRouteState.get(route.key);
         const current = state && state.current_provider ? offerId(state.current_provider, state.current_model) : null;
-        const states = await providerStates(cardsByProvider);
+        const states = await providerStates(cardsByProvider, { readOnly: Boolean(ctx.planOnly) });
         const result = placement.plan(requirements, offers, {
             rateCards, states, now: clock.now(), current, minGain: config.placement.minGain,
             weights: { cost: config.placement.costWeight, latency: config.placement.latencyWeight },
@@ -1311,7 +1321,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const entry = await adapter(c.provider);
             const p = entry && entry.record;
             const modelId = c.model || (p && p.default_model) || null;
-            const why = await skipReason(p, entry && entry.adapter, features, modelId);
+            const why = await skipReason(p, entry && entry.adapter, features, modelId, { readOnly: Boolean(ctx.planOnly) });
             const offered = appOffered(ctx, p);
             const access = accessOffered(p, ctx);
             const policyOk = p ? await policyAllows(registry, p, modelId, ctx.contentPolicy || 'standard') : false;
@@ -1482,7 +1492,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return { order, ranked: view, reasons, keepOrder };
     }
 
-    async function skipReason(p, a, features, model = undefined) {
+    async function skipReason(p, a, features, model = undefined, { readOnly = false } = {}) {
         if (!p || !a) return 'unknown_provider';
         if (p.status !== 'active') return 'disabled';
         // Read the current model state even on pinned/default routes: a sync retirement or owner switch
@@ -1494,7 +1504,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (features.some(f => !a.supports(f))) return 'unsupported';
         // Its published limit for this minute is used up (Altare's 60 a minute, 30 for each flagship): the next offer.
         if (rateGate.full(p, model)) return 'rate_limited';
-        const h = await health(p.key, model, { stamp: stampFor(p) });
+        const h = await health(p.key, model, { stamp: stampFor(p), readOnly });
         if (h.state === 'open') {
             if (h.failure_class === 'balance' || h.exhausted_at) return 'exhausted';
             if (h.failure_class === 'auth') return 'key_refused';
@@ -1701,7 +1711,59 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return !String(result.text == null ? '' : result.text).trim();
     }
 
+    /**
+     * A routing plan's order: each candidate as the loop below would meet it, with the reason it is where it is.
+     * The evidence step's own numbers ride along when it ranked the candidate; the pool's exclusion, when it
+     * marked one, is kept as eligible: false (such a candidate stays in the order and the loop skips it). Reads only.
+     */
+    async function planOrder(list, explain, ranked) {
+        const idOf = (provider, model) => `${provider}:${model || ''}`;
+        const index = (rows) => new Map((rows || []).map((x) => [idOf(x.provider, x.model), x]));
+        const pooled = index(explain.candidates);
+        const ev = explain.evidence || null;
+        const measured = index(ev && ev.candidates);
+        const held = index(ev && ev.held_back);
+        const whyOf = (c, id, m, i) => {
+            if (c.provider === 'stub') return 'the synthetic fallback, always last (AI_STUB_FALLBACK)';
+            if (held.has(id)) return held.get(id).why;
+            if (m && m.selected) return ev.reason;
+            if (m) {
+                const cost = m.cost_per_success_nano_usd == null ? 'unknown' : `${m.cost_per_success_nano_usd} nano-USD`;
+                return `${EVIDENCE_POLICIES[ev.policy] || ev.policy}: measured evidence, cost per success ${cost} (n=${m.samples})`;
+            }
+            return ranked.reasons.get(id) || (i === 0 && explain.reasons && explain.reasons[0]) || 'the router\'s order';
+        };
+        const out = [];
+        for (const [i, c] of list.entries()) {
+            const p = c.provider === 'stub' ? null : await registry.getProvider(c.provider).catch(() => null);
+            const model = c.model || (p && p.default_model) || null;
+            const id = idOf(c.provider, model);
+            const seen = pooled.get(id) || pooled.get(idOf(c.provider, c.model));
+            const m = measured.get(id);
+            const why = whyOf(c, id, m, i);
+            out.push({
+                position: i + 1, provider: c.provider, model, why,
+                eligible: !(seen && seen.eligible === false), ...(seen && seen.eligible === false ? { excluded_reason: seen.excluded_reason || null } : {}),
+                ...(m ? { evidence: { cost_per_success_nano_usd: m.cost_per_success_nano_usd, p_success: m.p_success, samples: m.samples,
+                    sparse_evidence: m.sparse_evidence, ttft_ms: m.ttft_ms, decode_tokens_per_s: m.decode_tokens_per_s } } : {}),
+            });
+        }
+        return out;
+    }
+
+    /**
+     * ctx.planOnly (GET /api/v1/admin/console/aliases/:alias/route, server/routing/alias-plan.js): the order the
+     * network router would try and why, returned just before the candidate loop as { planOnly, order, explain,
+     * maxAttempts }. No provider is called, nothing is held, logged or stored: health reads skip the key-change
+     * reset (readOnly), the evidence step is a dry run (no incumbent write, no exploration pick) and Auto's
+     * decision step, which asks a model, is left out. ctx.planEvidence (true/false) plans as if routing_evidence
+     * were on/off without changing the setting. A plan covers the network router only: a personal key, a person's
+     * own keys, a task choice or community capacity would be tried before it, so such a ctx is refused.
+     */
     async function execute(route, operation, req, ctx = {}) {
+        if (ctx.planOnly && (ctx.credential || ctx.taskChoice || ctx.communityOptIn
+            || (Array.isArray(ctx.selfCredentials) && ctx.selfCredentials.length) || (ctx.selfSubject && ctx.selfPreferences?.only_my_keys)))
+            throw new AiError(400, 'input.invalid', 'a routing plan covers the network router only: not a personal key, own keys, a task choice or community capacity');
         if (ctx.compatRouting && (ctx.credential || ctx.byok || ctx.selfPreferences?.only_my_keys))
             throw new AiError(400, 'input.invalid', 'Provider routing cannot be combined with an explicit credential or only_my_keys');
         if (ctx.taskChoice) return require('../choices/execute').executeChoice({ execute, registry, poolRates: rateCardsFor, maxAttempts: config.providerRetries + 1, route, operation, req, ctx });
@@ -1891,7 +1953,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (price && Number(price.out) > freeCeiling) { why.push('over_price_ceiling'); freeCeilingSkipped = true; }
                     else {
                         if (!accessOffered(p, ctx)) why.push(`provider_access ${modelCatalog.accessOf(p)}`);
-                        const skip = await skipReason(p, entry && entry.adapter, features, offer.model);
+                        const skip = await skipReason(p, entry && entry.adapter, features, offer.model, { readOnly: Boolean(ctx.planOnly) });
                         if (skip) why.push(skip);
                     }
                 }
@@ -2032,7 +2094,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // AI_ROUTING_EVIDENCE is on. planAi (openvibe-sdk/placement) is the planner: this only prepares its
         // inputs, keeps the incumbent for N decisions and explains the answer. Private never leaves local
         // capacity, and an exact id never reaches here.
-        if (routingEvidence && routingEvidence.enabled() && ctx.aliasPolicy && ctx.aliasPolicy !== 'private' && !exact) {
+        // A plan may ask what evidence would do while the flag is off, or the order without it while it is on.
+        const evidenceOn = ctx.planOnly && typeof ctx.planEvidence === 'boolean' ? ctx.planEvidence : Boolean(routingEvidence && routingEvidence.enabled());
+        if (routingEvidence && evidenceOn && ctx.aliasPolicy && ctx.aliasPolicy !== 'private' && !exact) {
             // The quality floor (plan AD.43 B; the 12-07 probe: openvibe/auto, balanced and economy answered from the
             // host's own Llama 3.2 1B because a free, fast offer wins on cost and latency alone). The host's small
             // models are not ranked for an alias unless the route opts in (constraints.allow_local, the same rule as
@@ -2050,7 +2114,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 }
                 if (local.length && rest.length) { ranked = rest; held = local; }
             }
-            const picked = await routingEvidence.choose({ routeKey: route.key, policy: ctx.aliasPolicy, list: ranked, req, ctx, warmDeployment, preferred: prefer });
+            const picked = await routingEvidence.choose({ routeKey: route.key, policy: ctx.aliasPolicy, list: ranked, req, ctx, warmDeployment, preferred: prefer, dryRun: Boolean(ctx.planOnly) });
             if (picked && picked.view) {
                 list = [...picked.order, ...held];
                 explain.evidence = held.length ? { ...picked.view, held_back: held.map((c) => ({ provider: c.provider, model: c.model || null, why: 'the host\'s own small model: this route does not ask for it' })) } : picked.view;
@@ -2100,7 +2164,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             if (!list.length) throw new AiError(503, 'ai.routing_unavailable', 'No provider satisfies the requested routing policy', { explain });
         }
         // Auto's decision step (plan 16d): on openvibe/auto, one calibrated question may put the cheaper model first.
-        if (autoDecision && !ordered) list = await autoDecision.step({ list, ctx, req, route, operation, explain, describe: describeCandidate, exact: Boolean(exact) });
+        // A plan never asks: the step is a model call (Decisions) and a stored route_decisions row.
+        if (autoDecision && !ordered) {
+            if (!ctx.planOnly) list = await autoDecision.step({ list, ctx, req, route, operation, explain, describe: describeCandidate, exact: Boolean(exact) });
+            else if (ctx.aliasPolicy === 'auto') explain.reasons = [...(explain.reasons || []), 'plan only: Auto\'s decision step was not asked (it is a model call); a real request may put the cheaper model first'];
+        }
         const evidenceReason = explain.evidence ? explain.evidence.reason : null;
         explain.content_policy = contentPolicy;
         if (uncensored) explain.label = tier.LABEL;
@@ -2142,6 +2210,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             list = await orderForWaiting(list, { route, operation, req });
             explain.latency_class = latencyClass;
         }
+        // The plan ends here, before any candidate is tried: no provider request, no request-log row, no hold.
+        if (ctx.planOnly) return { planOnly: true, order: await planOrder(list, explain, ranked), explain, maxAttempts };
         candidate:
         for (let i = 0; i < list.length; i++) {
             const c = list[i];
