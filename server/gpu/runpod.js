@@ -109,7 +109,10 @@ function runpodAdapter({ fetchImpl = globalThis.fetch, key = null, baseUrl = BAS
                 env: { MODEL_FILE: (r.weights && r.weights.file) || '', MODEL_URL: opts.weights_url || '', MODEL_ALIAS: spec.model_key },
                 start: true,
             };
-            if (offer.data_center_id) body.dataCenterId = offer.data_center_id;
+            // RunPod's v2 create-pod takes dataCenterIds, an array (12-10, docs.runpod.io create-a-pod): the singular
+            // dataCenterId was not a field, so a pod could start in another data center than the one its price came
+            // from. No mounts are sent: no volume disk or network volume, nothing billed after the pod is deleted.
+            if (offer.data_center_id) body.dataCenterIds = [String(offer.data_center_id)];
             const out = await apiJson(fetchImpl, baseUrl + '/v2/pods', { method: 'POST', body, ...auth, label: 'RunPod' });
             const remoteId = String((out && out.id) || '');
             if (!remoteId) {
