@@ -301,7 +301,9 @@ const ACCOUNTS = Object.freeze([
             { key: 'project', title: 'Google Cloud project id', description: 'The id of the Google Cloud project the service account belongs to, as the console shows it (the project id, not the project name).' },
             { key: 'region', title: 'Vertex AI region', description: 'The region the models are served from, as Vertex names it (for example us-central1). A region may serve a model another does not.' },
         ],
-        test: { url: 'https://{region}-aiplatform.googleapis.com/v1/projects/{project}/locations/{region}/publishers/google/models', auth: 'google-jwt', name: 'Vertex AI', list: 'publisher models', list_path: 'publisherModels' },
+        // 12-10 (Codex on the real project): the v1 project path answers 404; the publisher list is v1beta1, read with the
+        // project as the quota project (x-goog-user-project), and two models are enough to prove the key.
+        test: { url: 'https://{region}-aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=2', auth: 'google-jwt', quota_project: true, name: 'Vertex AI', list: 'publisher models', list_path: 'publisherModels' },
         price: null,
     },
 ]);
