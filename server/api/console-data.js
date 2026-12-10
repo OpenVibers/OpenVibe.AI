@@ -9,6 +9,7 @@ const providerCatalog = require('../providers/catalog');
 const poolSeed = require('../providers/pool-seed');
 const gpuCatalog = require('../gpu/catalog');
 const { tokenCosts } = require('../gpu/token-cost');
+const aliasPlan = require('../routing/alias-plan');
 
 /** Read-only JSON read models for Exchange's owner console. Every query is bounded and the query module redacts runs. */
 /** A provider key a credit record may name: Anthropic, OpenAI or any catalogued or registered provider (a lowercase key). */
@@ -65,6 +66,19 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         const price = body.price && typeof body.price === 'object' ? body.price : null;
         return await offerRoutes.open(req.params.provider, req.params.model, { price, actor: actor(req), trace: req.ov && req.ov.traceId });
     }));
+    // The order an alias would try, and why (server/routing/alias-plan.js): the router's own execute() stopped before
+    // its first candidate, so no model is called and nothing is written. ?input_tokens=&output_tokens=&evidence=on|off.
+    // A refused request (an unknown alias, a bad count) answers its own reason; anything else is the usual failure.
+    r.get('/api/v1/admin/console/aliases/:alias/route', read, async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        try { res.json(await aliasPlan.plan({ registry, pool, config, alias: req.params.alias, query: req.query })); }
+        catch (err) {
+            const status = (err && err.status) || 500;
+            if (status < 500 && err.code) return res.status(status).json({ error: String(err.detail || err.message).slice(0, 300), code: err.code });
+            log.error(`[console-json] ${req.method} ${req.path} failed (${err && err.code || 'ai.internal'})`);
+            res.status(status).json({ error: 'AI admin data is unavailable.', code: (err && err.code) || 'ai.internal' });
+        }
+    });
     r.get('/api/v1/admin/console/:section', read, wrap(async (req) => {
         const section = req.params.section;
         if (section === 'gpu-policy') return gpuPolicy ? gpuPolicy.read() : { global: null, providers: [] };

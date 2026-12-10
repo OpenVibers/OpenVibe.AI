@@ -497,6 +497,16 @@ AI takes one on these routes alone, and every other route refuses `env: sandbox`
 
 The owner-only AI operator console is on [OpenVibe.Exchange](https://openvibe.exchange/console). It uses Exchange sign-in and Exchange's page shell; Exchange reads and writes AI's JSON admin API with the `exchange` service grant. The old `ai.openvibe.services/console` paths return 301 to the matching Exchange path. AI keeps its JSON admin APIs and run receipts, not operator-console HTML.
 
+`GET /api/v1/admin/console/aliases/:alias/route?input_tokens=1000&output_tokens=500` (`ai.usage.read`) answers the
+order an alias (`openvibe/economy`, or `economy`) would try and why, without trying it: the router's own `execute()`
+runs with `ctx.planOnly` and stops before its first candidate, so no model is called and nothing is written (no
+request-log row, hold, incumbent, metric or circuit reset; the evidence step is a dry run with no exploration pick, and
+Auto's decision step is left out). `evidence=on|off` plans as if measured routing (`routing_evidence`) were on or off
+without changing it; `caller=outside|service` picks who asks (the resale gate applies to `outside`, the default). The
+answer is `{ alias, policy, caller, input_tokens, output_tokens, evidence_on, evidence_planned, model_catalog_on, route,
+max_attempts, first_eligible, order: [{ position, provider, model, why, eligible, excluded_reason?, evidence? }],
+explain }` (`server/routing/alias-plan.js`).
+
 A person's provider keys and supported browser session cookies are managed at [Your keys and accounts](https://openvibe.exchange/privacy/keys). AI's `/api/v1/me/credentials` endpoints remain person-authenticated JSON APIs; list and balance responses contain metadata only, never secret values.
 
 ## Run receipts
@@ -1000,6 +1010,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
 | 402/insufficient-quota opens the long exhausted circuit, never retries, fails over, then `ai.resting` | `test/provider-exhausted.test.js` |
 | Every provider error shape maps to balance/auth/rate_limit/transient/request; per-offer circuits, 30 s doubling backoff, persistence, key reset, catalogue status and the owner alert | `test/provider-circuits.test.js` |
+| An alias's routing plan (`GET /api/v1/admin/console/aliases/:alias/route`): the order and why, no provider request, no table changed (incumbents, metrics, circuits, request log, usage, runs), a dry-run evidence decision equal to the real one, the real call answering from the plan's first eligible offer, staff only | `test/explain-route.test.js` |
 | Hourly DeepSeek balance gauge, no key in logs, off under a drill | `test/provider-balance.test.js` |
 | Quotas refuse with 429 + Retry-After **before** any provider call; per-service, attribution, cost caps | `test/quota.test.js` |
 | Free allowance: free up to the card's allowance then fully priced, reset per day/month (never for `none`), per subject, never past the cap under concurrent claims, absent at 0 | `test/free-allowance.test.js` |
