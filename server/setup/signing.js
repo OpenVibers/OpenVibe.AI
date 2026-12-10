@@ -93,7 +93,9 @@ async function googleAccessToken({ serviceAccount, fetchImpl, now = Date.now, ti
     const signed = b64url(JSON.stringify(header)) + '.' + b64url(JSON.stringify(claims));
     let signature;
     try {
-        signature = crypto.createSign('RSA-SHA256').update(signed).sign(String(account.private_key).replace(/\\n/g, '\n'), 'base64');
+        // The signature's bytes, base64url-encoded once below (12-10: sign(…, 'base64') then b64url() encoded the Base64
+        // TEXT a second time, so Google answered "Invalid JWT Signature" for every valid key; Codex reproduced it).
+        signature = crypto.createSign('RSA-SHA256').update(signed).sign(String(account.private_key).replace(/\\n/g, '\n'));
     } catch (err) {
         return { ok: false, message: 'the service account key could not sign a request: ' + (err && err.message ? String(err.message).slice(0, 120) : 'the private key is not readable') };
     }
