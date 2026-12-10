@@ -40,7 +40,11 @@ const tokensOf = (text) => Math.ceil(String(text || '').length / 4);
 function leadingText(req = {}) {
     const sys = Array.isArray(req.system) ? req.system.map((x) => (typeof x === 'string' ? x : (x && x.text) || '')).join('\n')
         : (typeof req.system === 'string' ? req.system : '');
-    const msgs = Array.isArray(req.messages) ? req.messages.map((m) => {
+    // An OpenAI-shaped request (/v1/chat/completions) carries its messages in req.openai.messages (12-10: read only
+    // req.messages, every chat completion counted as a 1-token prompt: a long one never weighed heavy, the warm-cache
+    // key was the same for all of them and evidence priced them all at one token).
+    const list = Array.isArray(req.messages) ? req.messages : (req.openai && Array.isArray(req.openai.messages) ? req.openai.messages : null);
+    const msgs = list ? list.map((m) => {
         if (!m) return '';
         const c = m.content;
         if (typeof c === 'string') return c;
