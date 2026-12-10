@@ -308,7 +308,13 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
         const inputJson = stableStringify(input);
         if (Buffer.byteLength(inputJson) > config.runs.maxInputBytes) throw new AiError(413, 'input.too_large', `input is larger than ${config.runs.maxInputBytes} bytes`);
         const v = schemas.validate(wf.input_schema, input);
-        if (!v.valid) throw new AiError(422, 'input.invalid', `input does not match ${wf.key} v${wf.version}`, { errors: v.errors });
+        // Where it failed, in the message too (12-10: Claude Code showed only "input does not match ai.messages v5", and
+        // nothing was logged): the first error's path and rule, never a value.
+        if (!v.valid) {
+            const first = (v.errors || [])[0];
+            const where = first ? `: ${String(first.path || '/').slice(0, 120)} ${String(first.message || '').slice(0, 160)}` : '';
+            throw new AiError(422, 'input.invalid', `input does not match ${wf.key} v${wf.version}${where}`, { errors: v.errors });
+        }
         const inputHash = sha256({ input, effortPolicy, advisorPolicy, choice: body.choice || null, task: body.task || null });
         const requester = principal.subject;
         // A developer app (ADR-014): the requester IS its project, the run is metered with the project's
