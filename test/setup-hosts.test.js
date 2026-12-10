@@ -59,7 +59,14 @@ async function fakeFetch(url, init = {}) {
 
     // Google's own: the service account buys an access token, then the models are listed.
     if (u === 'https://oauth2.googleapis.com/token') return json(200, { access_token: 'made-up-access-token', expires_in: 3600 });
-    if (u.includes('aiplatform.googleapis.com')) return json(200, { publisherModels: [{ name: 'publishers/google/models/gemini-2.5-flash' }] });
+    // As Google answers (12-10, Codex on the real project): the v1 project path is 404; the v1beta1 publisher list
+    // answers with the project named as the quota project.
+    if (u.includes('aiplatform.googleapis.com')) {
+        if (u === 'https://us-central1-aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=2' && headers['x-goog-user-project'] === 'my-project') {
+            return json(200, { publisherModels: [{ name: 'publishers/google/models/gemini-2.5-flash' }] });
+        }
+        return json(404, { error: { code: 404, message: 'Requested entity was not found.', status: 'NOT_FOUND' } });
+    }
 
     // The price APIs.
     // Shadeform's own instance types (recorded 2026-11-14): the price is in cents, and a card with no free

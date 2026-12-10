@@ -337,7 +337,8 @@ async function testAccountKey(account, key, { fetchImpl, parts = {} } = {}) {
     const token = await googleAccessToken({ serviceAccount: parsed, fetchImpl });
     if (!token.ok) return { ok: false, message: token.message };
     const url = fillUrl(spec.url, Object.assign({}, parts, { project, region }));
-    const r = await probe(fetchImpl, url, { headers: { Authorization: `Bearer ${token.token}` } });
+    const headers = { Authorization: `Bearer ${token.token}`, ...(spec.quota_project ? { 'x-goog-user-project': project } : {}) };
+    const r = await probe(fetchImpl, url, { headers });
     if (r.status >= 200 && r.status < 300) {
         const items = listOf(r.json, spec.list_path || spec.list || 'models');
         if (items == null) return { ok: false, message: `${name} answered without a model list.` };
