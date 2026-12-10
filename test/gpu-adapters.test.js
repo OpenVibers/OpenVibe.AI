@@ -18,6 +18,8 @@ const {vastAdapter}=require('../server/gpu/vast');
  await p.createInstance(offers[0],{key:'model',model_key:'model',requirements:{num_gpus:2,disk_gb:60},runtime:{image:'image'}},{command:'run'});
  const body=JSON.parse(calls.find(x=>x.url.endsWith('/pods')).body);
  assert.equal(body.disk,60);assert.equal(body.cloud,'SECURE');assert.equal(body.args,'run');assert.equal(Array.isArray(body.env),false);
+ // RunPod v2 names the data center as dataCenterIds (an array) and the pod gets no volume (nothing billed after delete).
+ assert.deepEqual(body.dataCenterIds,[offers[0].data_center_id]);assert.equal(body.dataCenterId,undefined);assert.equal(body.mounts,undefined);
  assert.equal(await p.destroyInstance('pod'),true);
  await vastAdapter({fetchImpl,key:'stub'}).createInstance({id:'1'},{key:'m',runtime:{image:'image'},requirements:{disk_gb:60}});
  assert.equal(calls.find(x=>x.url.includes('/asks/')).method,'PUT');
