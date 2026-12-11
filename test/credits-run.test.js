@@ -660,4 +660,82 @@ t.test('a Plus member pays the usual margin on the same offer', async () => {
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+// "You start it, your Vibes pay" (12-11, server/spend-consents.js): the person says yes for one service, with their own
+// token; that service's runs for them may then hold their Balance (pay: 'person', or once the free allowance is spent),
+// never above their cap a run, never without the yes, never while Credits is off for them.
+t.test('a person lets one service spend their Vibes: its runs for them hold their Balance, capped; no yes, no hold', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up);
+        const me = userToken('openvibe.ai');
+        // Only the person writes it; a service cannot say yes for them.
+        const byService = await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: service, body: { task_cap_vibes: 50 } });
+        assert.ok(byService.status === 401 || byService.status === 403, byService.text);
+        const unknown = await request(h.base, 'PUT', '/api/v1/me/spend/nowhere', { tok: me, body: {} });
+        assert.strictEqual(unknown.status, 404, unknown.text);
+        const tooMuch = await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 1000000 } });
+        assert.strictEqual(tooMuch.status, 422, tooMuch.text);
+        const yes = await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 50 } });
+        assert.strictEqual(yes.status, 200, yes.text);
+        assert.strictEqual(yes.body.task_cap_vibes, 50);
+        assert.strictEqual(yes.body.task_cap_usd, 0.5, '100 Vibes = $1');
+        const listed = await request(h.base, 'GET', '/api/v1/me/spend', { tok: me });
+        assert.deepStrictEqual(listed.body.services.map((x) => [x.service, x.task_cap_vibes]), [['live', 50]]);
+        assert.strictEqual(listed.body.credits_on, true);
+
+        // The service asks for a paid run for them: their Balance holds it, at most their cap.
+        const run = (body) => request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: service, body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, ...body } });
+        const paid = await run({ pay: 'person', max_cost_usd: 5 });
+        assert.ok(paid.status < 300, paid.text);
+        assert.strictEqual(paid.body.run.status, 'succeeded', JSON.stringify(paid.body.run.error));
+        const holds = billing.calls.filter((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual(holds.length, 1);
+        assert.deepStrictEqual(holds[0].body.subject, { type: 'user', id: PERSON }, 'their own Balance');
+        assert.ok(BigInt(holds[0].body.max_nano_usd || holds[0].body.held_nano_usd || '0') <= 500000000n, `never above their cap of 50 Vibes: ${JSON.stringify(holds[0].body)}`);
+
+        // A harness that cannot add a body field (Codes' Claude Code) asks in a header on the compatible routes.
+        const viaHeader = await chat(h, { tok: service, headers: { 'x-openvibe-pay': 'person' }, body: { x_openvibe: { on_behalf_of: { type: 'user', id: PERSON } } } });
+        assert.strictEqual(viaHeader.status, 200, viaHeader.text);
+        assert.deepStrictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds')[1].body.subject, { type: 'user', id: PERSON });
+        // Without pay: 'person' (and no free capacity), the answer says they may pay.
+        const asked = await run({});
+        assert.strictEqual(asked.body.run.error.code, 'ai.allowance_spent');
+        assert.match(asked.body.run.error.detail, /ask again with pay: 'person'/);
+
+        // Another service they never said yes to: no hold.
+        const other = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: token('codes', ALL), body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'x' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person' } });
+        assert.strictEqual(other.body.run.error.code, 'ai.allowance_spent');
+
+        // No: the yes is gone, so is the hold.
+        const no = await request(h.base, 'DELETE', '/api/v1/me/spend/live', { tok: me });
+        assert.strictEqual(no.status, 200, no.text);
+        const after = await run({ pay: 'person' });
+        assert.strictEqual(after.body.run.error.code, 'ai.allowance_spent');
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 2, 'the two holds of the yes, none after');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('with Credits off for them a yes never charges', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing, { AI_CREDITS: '0' });
+    try {
+        await seed(h, up);
+        const me = userToken('openvibe.ai');
+        const yes = await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: {} });
+        assert.strictEqual(yes.status, 200, yes.text);
+        assert.strictEqual(yes.body.task_cap_vibes, 100, 'the default cap: 100 Vibes = $1');
+        assert.strictEqual((await request(h.base, 'GET', '/api/v1/me/spend', { tok: me })).body.credits_on, false);
+        const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: service, body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'x' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person' } });
+        assert.notStrictEqual(r.body.run.status, 'succeeded', 'no paid capacity for a run nobody can charge');
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 0);
+        assert.strictEqual(up.calls, 0);
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.run();

@@ -219,6 +219,9 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         if (preset && preset.policy.adult && b.policy == null) body = { ...body, policy: 'uncensored' };
         // A caller must opt in before a person's machine sees the prompt.
         if (req.get('x-openvibe-community') === '1' || (b.x_openvibe && b.x_openvibe.community === true)) body.community = true;
+        // "You start it, your Vibes pay" (12-11): a service whose harness cannot add a body field (Codes' Claude Code, Codex)
+        // asks in a header; it pays only if the person said yes to that service (runs.js, server/spend-consents.js).
+        if (String(req.get('x-openvibe-pay') || '').toLowerCase() === 'person' || (b.x_openvibe && b.x_openvibe.pay === 'person')) body.pay = 'person';
         // L37: the soft preference (provider, and a model if the caller wants one). A wish, not a pin.
         if (b.prefer) body = { ...body, prefer: b.prefer };
         // The Exchange remake's content policy (`policy: "uncensored"`): an OpenVibe extension, enforced by the router

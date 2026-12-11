@@ -1,0 +1,88 @@
+'use strict';
+/**
+ * "You start it, your Vibes pay" (the owner, 2026-12-11, AI inside our own products; ~/Claude/Notes/plan-vibes-ai-pay-1211.md):
+ * a person lets ONE first-party service spend their Vibes on AI, at most a cap a run. Off is no row. Only the person writes
+ * it (server/me.js, /api/v1/me/spend, their own token); runs.js reads it for a run a service starts for them:
+ *
+ *   - after their free allowance is spent (the run would have been refused with ai.allowance_spent), or
+ *   - when the service asks for a paid run (`pay: 'person'`, e.g. Codes' review on a paid model),
+ *
+ * the run is theirs to pay: a Billing hold against their own Balance (server/credits.js), never above the cap. It is never
+ * charged while Credits is off for them (AI_CREDITS, or the owner's testers), so turning the switch is the owner's.
+ *
+ * 100 Vibes = $1 (Vibes v2, Billing #442): the cap is kept in nano-USD, given and shown in Vibes.
+ */
+const { AiError } = require('./util');
+
+const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+const SERVICE_RE = /^[a-z][a-z0-9-]{1,39}$/;
+const NANO_PER_VIBE = 10000000n;          // $0.01
+const DEFAULT_CAP_VIBES = 100;            // $1 a run (the plan's default)
+const MAX_CAP_VIBES = 10000;              // $100 a run at most
+const CACHE_MS = 30000;
+
+/** The first-party services a person may let spend for them: the ones that start AI runs for a person. */
+const SERVICES = Object.freeze({
+    codes: 'OpenVibe.Codes', actor: 'OpenVibe.Actor', chat: 'OpenVibe.Chat', space: 'OpenVibe.Space', live: 'OpenVibe.Live',
+    design: 'OpenVibe.Design', blog: 'OpenVibe.Blog', tools: 'OpenVibe.Tools', computer: 'OpenVibe.Computer',
+});
+
+function capVibesOf(value) {
+    if (value == null) return DEFAULT_CAP_VIBES;
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 1 || n > MAX_CAP_VIBES) throw new AiError(422, 'input.invalid', `task_cap_vibes must be a whole number from 1 to ${MAX_CAP_VIBES}`);
+    return n;
+}
+
+function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
+    const cache = new Map();   // `${subject}\u0001${service}` → { at, row }
+    const key = (s, v) => `${s}\u0001${v}`;
+    const shape = (r) => ({
+        service: r.service, name: SERVICES[r.service] || r.service,
+        task_cap_vibes: Number(BigInt(String(r.task_cap_nano)) / NANO_PER_VIBE),
+        task_cap_usd: Number(BigInt(String(r.task_cap_nano))) / 1e9,
+        since: new Date(r.created_at).toISOString(), updated_at: new Date(r.updated_at).toISOString(),
+    });
+
+    /** The person's yes for this service, or null. Cached 30 s; a write clears it at once. */
+    async function get(subject, service) {
+        if (!SUBJECT_RE.test(String(subject || '')) || !SERVICE_RE.test(String(service || ''))) return null;
+        const k = key(subject, service);
+        const hit = cache.get(k);
+        if (hit && clock.now() - hit.at < CACHE_MS) return hit.row;
+        const row = await db.prepare('SELECT subject, service, task_cap_nano, created_at, updated_at FROM spend_consents WHERE subject = ? AND service = ?').get(subject, service);
+        const out = row ? { ...shape(row), task_cap_nano: BigInt(String(row.task_cap_nano)) } : null;
+        cache.set(k, { at: clock.now(), row: out });
+        if (cache.size > 5000) cache.delete(cache.keys().next().value);
+        return out;
+    }
+
+    async function list(subject) {
+        if (!SUBJECT_RE.test(String(subject || ''))) return [];
+        const rows = await db.prepare('SELECT subject, service, task_cap_nano, created_at, updated_at FROM spend_consents WHERE subject = ? ORDER BY service').all(subject);
+        return rows.map(shape);
+    }
+
+    async function put(subject, service, { task_cap_vibes: capVibes } = {}) {
+        if (!SUBJECT_RE.test(String(subject || ''))) throw new AiError(403, 'capability.denied', 'only a person may say yes for themselves');
+        if (!Object.hasOwn(SERVICES, service)) throw new AiError(404, 'spend.unknown_service', `no OpenVibe service called ${String(service).slice(0, 40)} starts AI runs for people`);
+        const cap = BigInt(capVibesOf(capVibes)) * NANO_PER_VIBE;
+        const now = new Date(clock.now()).toISOString();
+        await db.prepare(`INSERT INTO spend_consents (subject, service, task_cap_nano, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (subject, service) DO UPDATE SET task_cap_nano = excluded.task_cap_nano, updated_at = excluded.updated_at`).run(subject, service, String(cap), now, now);
+        cache.delete(key(subject, service));
+        const row = await db.prepare('SELECT subject, service, task_cap_nano, created_at, updated_at FROM spend_consents WHERE subject = ? AND service = ?').get(subject, service);
+        return shape(row);
+    }
+
+    async function remove(subject, service) {
+        if (!SUBJECT_RE.test(String(subject || ''))) throw new AiError(403, 'capability.denied', 'only a person may say no for themselves');
+        await db.prepare('DELETE FROM spend_consents WHERE subject = ? AND service = ?').run(subject, String(service || ''));
+        cache.delete(key(subject, service));
+        return { service, on: false };
+    }
+
+    return { get, list, put, remove };
+}
+
+module.exports = { createSpendConsents, SERVICES, NANO_PER_VIBE, DEFAULT_CAP_VIBES, MAX_CAP_VIBES };

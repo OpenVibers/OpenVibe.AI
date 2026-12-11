@@ -205,7 +205,9 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // BA3: the runs and the batcher need each other (a batch-class run is created first, then queued), so
     // the runs hold this facade and the batcher fills it in below, before any request can arrive.
     const batchRef = {};
-    const runs = createRuns({ choices, db, registry, engine, cache, quotas, config, clock, log, userModules, credentials, preferences, tiers, projectSecrets, pool, runBudgets, credits: creditsRef, community, presets, receipts, abuse, webhooks, batch: batchRef, ownerConfig, caps: taskKindCaps,
+    // "You start it, your Vibes pay" (12-11): who let which service spend their Vibes on AI (server/spend-consents.js).
+    const spendConsents = require('./spend-consents').createSpendConsents({ db, clock });
+    const runs = createRuns({ choices, db, registry, engine, cache, quotas, config, clock, log, userModules, credentials, preferences, tiers, projectSecrets, pool, runBudgets, credits: creditsRef, community, presets, receipts, abuse, webhooks, batch: batchRef, spendConsents, ownerConfig, caps: taskKindCaps,
         // BA2: a run that waits for a provider's batch answer is not interrupted by a restart: it stays
         // queued until the batcher finishes it (the provider is still working on it).
         batchWaiting: async (runId) => {
@@ -267,7 +269,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     const benchEvents = createBenchEvents({ bench, accountData, accountSend, config, log, fetchImpl, clientSecret: env.OV_OAUTH_CLIENT_SECRET });
     // The models that can answer decisions (2026-11-14): one list, read from the catalogue and cached for ten minutes.
     const decisionModels = require('./decisions/models').createDecisionModels({ db, registry, pool, config, env, clock, log });
-    const app = createApp({ choices, searchFetch, config, db, registry, pool, quotas, cache, runs, auth, keys, env, clock, fetchImpl, log, credentials, preferences, grants, vault, settings, benchEvents, runBudgets, memory, memoryImport, memoryServices, memorySharing, community, endpoints, webhooks, presets, receipts, balance, creditGrants, sessionCookies, gpus, gpuMarket, supply, abuse, priceBook, modelSync, modelDiscovery, ownEndpoints, refusal, willingness, abliterationTax, batches, share, deepDive, videoAnalysis, mediaStore, search, valkey, decisionModels });
+    const app = createApp({ spendConsents, choices, searchFetch, config, db, registry, pool, quotas, cache, runs, auth, keys, env, clock, fetchImpl, log, credentials, preferences, grants, vault, settings, benchEvents, runBudgets, memory, memoryImport, memoryServices, memorySharing, community, endpoints, webhooks, presets, receipts, balance, creditGrants, sessionCookies, gpus, gpuMarket, supply, abuse, priceBook, modelSync, modelDiscovery, ownEndpoints, refusal, willingness, abliterationTax, batches, share, deepDive, videoAnalysis, mediaStore, search, valkey, decisionModels });
     let jwks = null;
     let keyLoaded = Promise.resolve(null);
     if (!keys.pinned && config.nodeEnv !== 'test') {

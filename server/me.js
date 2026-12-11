@@ -69,7 +69,7 @@ function sameOrigin(req, config, { write = false } = {}) {
     return true;
 }
 
-function meRouter({ choices = null, credentials, preferences, grants, auth, registry, config, clock = { now: () => Date.now() }, log = console, personSessions = null, sessionCookies = null, sendError, abuse = null }) {
+function meRouter({ choices = null, credentials, preferences, grants, auth, registry, config, clock = { now: () => Date.now() }, log = console, personSessions = null, sessionCookies = null, sendError, abuse = null, spendConsents = null }) {
     const r = express.Router();
 
     /** Authenticate a person, never a principal. Sets req.principal = { kind: 'user', subject }. */
@@ -151,6 +151,21 @@ function meRouter({ choices = null, credentials, preferences, grants, auth, regi
         r.put('/api/v1/me/choices/:task', guard, reply(async req => ({ choice: await choices.save(personOf(req), req.params.task, req.body) })));
         r.get('/api/v1/admin/task-defaults', guard, admin, reply(async () => ({ tasks: await choices.tasks(), defaults: await choices.defaults() })));
         r.put('/api/v1/admin/task-defaults', guard, admin, reply(async req => ({ defaults: await choices.putDefaults(req.body, personOf(req)) })));
+    }
+    // "You start it, your Vibes pay" (12-11, server/spend-consents.js): which services may spend this person's Vibes on AI
+    // after their free allowance, and at most how much a run. Only the person: their own token, as every route here.
+    if (spendConsents) {
+        r.get('/api/v1/me/spend', guard, run(async req => ({ services: await spendConsents.list(personOf(req)), credits_on: Boolean(config.credits && (config.credits.enabled || (Array.isArray(config.credits.testers) && config.credits.testers.includes(personOf(req))))) })));
+        r.put('/api/v1/me/spend/:service', guard, run(async req => {
+            const out = await spendConsents.put(personOf(req), String(req.params.service || ''), req.body || {});
+            await audit(req, 'spend.consent.put', { service: out.service, task_cap_vibes: out.task_cap_vibes });
+            return out;
+        }));
+        r.delete('/api/v1/me/spend/:service', guard, run(async req => {
+            const out = await spendConsents.remove(personOf(req), String(req.params.service || ''));
+            await audit(req, 'spend.consent.delete', { service: out.service });
+            return out;
+        }));
     }
     r.get('/api/v1/me/search-credentials', guard, run(async req => ({ engines: await credentials.listSearch(personOf(req)) })));
     r.put('/api/v1/me/search-credentials/:engine', guard, run(async req => {

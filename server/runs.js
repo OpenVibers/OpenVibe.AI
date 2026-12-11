@@ -128,7 +128,7 @@ function routePinRequest(value, principal, wf, internal = false) {
     return { provider, model };
 }
 
-function createRuns({ choices = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null }) {
+function createRuns({ choices = null, spendConsents = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null }) {
     // The owner's economy switches (server/owner-config.js). An unconfigured kind keeps its old
     // behaviour (ECONOMY_DEFAULTS), so this only ever turns a way of paying less off.
     const economyConfig = ownerConfig || (() => { try { return require('./owner-config').createOwnerConfig({ db, registry, clock }); } catch { return null; } })();
@@ -444,14 +444,23 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
         const personSubject = body.on_behalf_of && body.on_behalf_of.type === 'user' && typeof body.on_behalf_of.id === 'string' ? body.on_behalf_of.id : null;
         // A person running with their own token: the run is theirs. They may only name themselves, and their own
         // allowance or Balance pays. A service naming a person (body, x_openvibe, or a run token claim) draws only
-        // that person's free allowance and cache scope, never their Balance, until the person authorises the charge
-        // with a subject assertion (H1, openvibe-sdk #122; not accepted yet).
+        // that person's free allowance and cache scope, never their Balance, until the person authorises the charge:
+        // since 12-11 their own yes for that service (server/spend-consents.js, "you start it, your Vibes pay").
         const personOwnToken = principal.kind === 'user' && requester.type === 'user';
         if (personOwnToken && personSubject && personSubject !== requester.id) {
             throw new AiError(403, 'capability.denied', 'a person runs for themselves, never for someone else');
         }
         const runPerson = personOwnToken ? requester.id : personSubject;
-        const personPays = Boolean(runPerson) && personOwnToken;
+        // "You start it, your Vibes pay" (12-11): a service the person said yes to may have them pay, never while Credits is
+        // off for them (AI_CREDITS, or the owner's testers). It pays when the service asks for a paid run (pay: 'person',
+        // e.g. a review on a paid model), or below, once their free allowance is spent; at most their cap a run.
+        let spendConsent = null;
+        if (!personOwnToken && runPerson && requester.type === 'service' && spendConsents && credits
+            && (credits.enabled || (typeof credits.enabledFor === 'function' && credits.enabledFor(runPerson)))) {
+            spendConsent = await spendConsents.get(runPerson, String(requester.id || '')).catch(() => null);
+        }
+        const askedPaid = body.pay === 'person' || (options && options.pay === 'person');
+        let personPays = Boolean(runPerson) && (personOwnToken || Boolean(spendConsent && askedPaid));
         if (body.choice && !choices) throw new AiError(503, 'choice.unavailable', 'task choices are unavailable');
         if (body.choice && (pinned || body.credential || projectProvider)) throw new AiError(422, 'choice.invalid', 'choice cannot be combined with another routing control');
         const taskChoice = choices && (namedTask || body.choice || await choices.task(wf.key))
@@ -470,7 +479,7 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
         // project's run, a service's own run-token budget and a person's own key are paid by someone else, so
         // neither rule applies to them.
         const anonymousTryIt = principal.kind !== 'app' && requester.type === 'service' && requester.id === 'exchange';
-        const freeUse = !personPays && !serviceBudgeted && !app && credentialSubject === null && !projectProvider
+        let freeUse = !personPays && !serviceBudgeted && !app && credentialSubject === null && !projectProvider
             && (Boolean(runPerson) || (anonymousTryIt && wf.key === 'ai.complete'));
         // The injected run record names the person a user runs for, so preferences and cache scope follow them.
         if (runPerson && !personSubject) body = { ...body, on_behalf_of: { type: 'user', id: runPerson } };
@@ -487,6 +496,8 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
         const rawMaxCost = body.max_cost_usd != null ? body.max_cost_usd : options.max_cost_usd != null ? options.max_cost_usd : input.max_cost_usd;
         let maxCostNano = rawMaxCost == null ? null : parseCostUsd(rawMaxCost);
         if (taskChoice?.max_cost_usd != null) { const cap = parseCostUsd(taskChoice.max_cost_usd); maxCostNano = maxCostNano == null || cap < maxCostNano ? cap : maxCostNano; }
+        // The person's cap a run binds whenever their yes may pay (12-11): never more than they said, whatever the caller asks.
+        if (spendConsent && spendConsent.task_cap_nano > 0n) maxCostNano = maxCostNano == null || spendConsent.task_cap_nano < maxCostNano ? spendConsent.task_cap_nano : maxCostNano;
         const ctx = {
             requesterType: requester.type, requesterId: requester.id,
             ...(principal.jti ? { runJti: principal.jti } : {}),
@@ -497,6 +508,8 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
             // Only the person's own token may hold their Balance; a service naming them draws free capacity only
             // (or its own run-token budget). The run still records the person, so preferences and cache follow them.
             personSubject: runPerson || null, personPays, serviceBudgeted, freeUse,
+            ...(spendConsent && personPays ? { paidBy: 'consent' } : {}),
+            ...(spendConsent ? { spendConsentOn: true } : {}),
             ...(contentPolicy !== 'standard' ? { contentPolicy } : {}),
             // A credential or a project's own provider never reaches managed supply: no Balance hold for that run.
             ...(credentialSubject !== null || projectProvider ? { byok: true } : {}),
@@ -529,7 +542,15 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
         // teach the device table; a refusal here is a 402 (allowance spent) or a 429 (throttled) before any
         // provider or queue slot is touched.
         if (abuse && requestAbuse) {
-            const admission = await abuse.admit({ principal, ctx, request: requestAbuse, inputHash, free: freeUse, anonymous: freeUse && anonymousTryIt, selfKeys });
+            let admission = null;
+            try {
+                admission = await abuse.admit({ principal, ctx, request: requestAbuse, inputHash, free: freeUse, anonymous: freeUse && anonymousTryIt, selfKeys });
+            } catch (err) {
+                // Their free allowance is spent and they said yes to this service: from here their Vibes pay (12-11).
+                if (!(err instanceof AiError && err.code === 'ai.allowance_spent' && spendConsent && freeUse)) throw err;
+                personPays = true; freeUse = false;
+                ctx.personPays = true; ctx.freeUse = false; ctx.paidBy = 'consent';
+            }
             if (admission) ctx.abuse = admission;
         }
         const kept = retainedInput(input, wf, Boolean(config.debugRawLog && options.debug));
@@ -1291,6 +1312,10 @@ function createRuns({ choices = null, db, registry, engine, cache, quotas, confi
                 && (code === 'billing.payer_required' || (code === 'provider.unavailable' && payerSkipped))) {
                 code = 'ai.allowance_spent';
                 detail = `The free AI allowance for ${ctx.personSubject} is spent, and the calling service has no budget to cover this run. Add a key for the person, or wait for the allowance to reset.`;
+            }
+            // They said yes to this service (12-11): the product asks again with pay: 'person' and their Vibes pay.
+            if (ctx.spendConsentOn && ctx.personPays === false && (code === 'ai.allowance_spent' || code === 'ai.free_unavailable')) {
+                detail = `${detail} They let this service spend their Vibes: ask again with pay: 'person'.`;
             }
             if (!(err instanceof AiError) && !cancelled) log.error(`[runs] ${id} crashed: ${err && err.stack || err}`);
             // ai.resting's detail is the one sentence products show; its tries and Retry-After live in the problem body
