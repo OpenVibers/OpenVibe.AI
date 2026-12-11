@@ -467,6 +467,35 @@ workflows.push({
     },
 });
 
+// The cover kit (server/covers/, POST /v1/images/covers, 12-11): one look at every screenshot of a post (a numbered
+// contact sheet) with its words, to art-direct a cover in OpenVibe's house look. The kit draws the cover itself.
+templates.push({
+    key: 'ai.cover_brief', name: 'Covers: art-direct a cover',
+    description: 'Picks the screenshots, the part worth showing, the colours and the motif for a cover picture.',
+    input_schema: { type: 'object' }, output_schema: { type: 'object' },
+    system_prompt: 'You art-direct a cover picture for a post on OpenVibe. You get the post\'s title and words and one contact sheet of its screenshots, each numbered in a yellow circle in its top-left corner. Answer JSON only. hero: the number of the screenshot that best shows what the post is about (the clearest and most visual one, never a mostly empty page). supporting: up to two other numbers worth showing beside it (different views, never near-duplicates of the hero; an empty list when there is only one). focus: the part of the hero worth showing, as fractions of its width and height (x, y, w, h, each between 0 and 1; w and h at least 0.4), cropping away browser bars and empty space. palette: three #rrggbb colours: two vivid accents taken from the screenshots or the subject, then one very dark base. motif: one of nodes (networks, systems, accounts), waves (audio, video, streaming), grid (pages, layouts, design), orbit (many things around one), bars (numbers, speed, performance), spark (a launch, a fix, something new). subject: what the post is about in one plain sentence. mood: two or three words. alt: one sentence describing the finished cover for people who cannot see it.',
+    user_prompt: 'Title: {{title}}\n{{#captions}}Captions:\n{{captions}}\n{{/captions}}{{#text}}The post:\n{{text}}\n{{/text}}The contact sheet has {{count}} screenshot(s).',
+    default_route: 'cover.vision', owner: 'ai', metadata: { json_name: 'cover_brief' },
+});
+const COVER_MOTIFS = ['nodes', 'waves', 'grid', 'orbit', 'bars', 'spark'];
+const UNIT = { type: 'number', minimum: 0, maximum: 1 };
+const SHOT = { type: 'integer', minimum: 1, maximum: 8 };
+workflows.push({
+    key: 'ai.cover_brief', name: 'Art-direct a cover', namespace: 'ai',
+    input_schema: OBJ({ image: IMAGE, title: STR(200), text: STR(12000), captions: STR(2000), count: { type: 'integer', minimum: 1, maximum: 8 } }, ['image', 'title']),
+    output_schema: OBJ({
+        hero: SHOT, supporting: ARR(SHOT, 2), focus: OBJ({ x: UNIT, y: UNIT, w: UNIT, h: UNIT }),
+        // Colours are cleaned by the kit (server/covers/compose.js paletteOf): a short or odd colour never fails the brief.
+        palette: ARR(STR(9), 3), motif: { type: 'string', enum: COVER_MOTIFS },
+        subject: STR(200), mood: STR(60), alt: STR(240),
+    }),
+    steps: [{ kind: 'llm', template: 'ai.cover_brief', operation: 'generate', output: 'json', image: 'image', image_max_width: 1680, prepare: 'ai.cover_brief', params: { max_tokens: 700, temperature: 0.4 } }],
+    default_route: 'cover.vision',
+    // A person's screenshots: never shared between callers.
+    cache_mode: 'none',
+    metadata: { seed: true },
+});
+
 // OpenVibe.Blog's satire desk ("Is This Real?"): invented on purpose, so it is not a sourced evidence package and has its
 // own rules. The page labels every post as satire written by AI; the rules keep the jokes away from real people.
 templates.push({

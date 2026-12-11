@@ -74,6 +74,7 @@ const EXAMPLES = {
     'chat.member.reply': { ai_name: 'Pantry', persona: 'A cheerful cook who keeps it cheap.', room: 'Kim and Lee\'s kitchen', memory: 'Lee is vegetarian.', context: 'Pantry: rice, onions, canned tomatoes, lentils.', context_source: 'OpenVibe.Food household', transcript: 'kim: home late tonight\nlee: same', asked_by: 'kim', message: '@Pantry what can we cook in 20 minutes?' },
     'food.read_pantry_photo': { image: { data_url: PNG }, kind: 'receipt', foods: ['Large Eggs (1 dozen)', 'Whole Milk (1 gallon)'] },
     'pics.describe_image': { image: { data_url: PNG }, title: 'The coast' },
+    'ai.cover_brief': { image: { data_url: PNG }, title: 'Game night on Space', text: 'We made a sign-up sheet for game night.', count: 1 },
     'pics.orientation': { image: { data_url: PNG } },
     'chat.member.turn': { messages: [{ role: 'system', content: 'You are Pantry.' }, { role: 'user', content: 'kim: @Pantry roll a die' }], tools: [{ type: 'function', function: { name: 'roll_dice', parameters: { type: 'object', properties: { sides: { type: 'integer' } } } } }] },
     'chat.persona.image': { prompt: 'A small square avatar for a chat called Keyboard Scout about mechanical keyboards: one bold keyboard, flat vector, no text.', size: '256x256', n: 1 },
