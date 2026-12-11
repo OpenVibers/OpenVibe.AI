@@ -696,6 +696,10 @@ t.test('a person lets one service spend their Vibes: its runs for them hold thei
         assert.deepStrictEqual(holds[0].body.subject, { type: 'user', id: PERSON }, 'their own Balance');
         assert.ok(BigInt(holds[0].body.max_nano_usd || holds[0].body.held_nano_usd || '0') <= 500000000n, `never above their cap of 50 Vibes: ${JSON.stringify(holds[0].body)}`);
 
+        // A harness that cannot add a body field (Codes' Claude Code) asks in a header on the compatible routes.
+        const viaHeader = await chat(h, { tok: service, headers: { 'x-openvibe-pay': 'person' }, body: { x_openvibe: { on_behalf_of: { type: 'user', id: PERSON } } } });
+        assert.strictEqual(viaHeader.status, 200, viaHeader.text);
+        assert.deepStrictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds')[1].body.subject, { type: 'user', id: PERSON });
         // Without pay: 'person' (and no free capacity), the answer says they may pay.
         const asked = await run({});
         assert.strictEqual(asked.body.run.error.code, 'ai.allowance_spent');
@@ -711,7 +715,7 @@ t.test('a person lets one service spend their Vibes: its runs for them hold thei
         assert.strictEqual(no.status, 200, no.text);
         const after = await run({ pay: 'person' });
         assert.strictEqual(after.body.run.error.code, 'ai.allowance_spent');
-        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 1, 'one hold only, from the yes');
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 2, 'the two holds of the yes, none after');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
