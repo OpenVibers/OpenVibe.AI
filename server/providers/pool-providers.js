@@ -1326,6 +1326,16 @@ const PROVIDERS = [
         data_policy: policy({ trains: null, retention: null, checked: '2026-12-11' }),
     },
     {
+        // 12-11 (the owner: "implement all the image models we can"): Replicate's official image models (FLUX schnell, dev
+        // and 1.1 pro, Recraft V3, Ideogram V3) on one token; its free trial runs a few pictures without a card.
+        key: 'replicate', key_check: { url: 'https://api.replicate.com/v1/account', refused: [401, 403] }, display_name: 'Replicate', kind: 'replicate',
+        base_url: 'https://api.replicate.com/v1', default_model: 'black-forest-labs/flux-schnell',
+        keys_url: 'https://replicate.com/account/api-tokens', docs_url: 'https://replicate.com/docs/reference/http',
+        models_endpoint: null, capabilities: ['image'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
+        privacy: privacy({ label: 'anonymized', wording: 'the HTTP API reference read on 2026-12-11 says an API prediction\'s input and output are removed after one hour by default; training terms were not read', checked: '2026-12-11' }),
+        data_policy: policy({ trains: null, retention: 'limited', checked: '2026-12-11' }),   // an hour, by default
+    },
+    {
         key: 'ideogram', no_free_check: 'it reads the question before the key, so only a paid picture would tell', display_name: 'Ideogram', kind: 'ideogram', base_url: 'https://api.ideogram.ai',
         keys_url: 'https://developer.ideogram.ai/', docs_url: 'https://developer.ideogram.ai/v2/ideogram-api/api-overview',
         models_endpoint: null, capabilities: ['image'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
