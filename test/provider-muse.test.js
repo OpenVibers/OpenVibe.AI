@@ -60,8 +60,13 @@ t.test('Exchange catalog carries Muse prices and an explicit off state before ow
         assert.ok(Math.abs(under - 0.0604) < 1e-10, `200K uses standard rates across uncached, cached and output tokens: ${under}`);
         assert.ok(Math.abs(over - 0.1812003) < 1e-10, `over 200K scales the entire request, not only excess tokens: ${over}`);
         await host.registry.upsertProvider({ key: 'meta', status: 'active' });
+        // Active but UNVERIFIED: managed routing cannot run it, so the chip does not offer it (12-11).
+        const before = require('../server/choices').createChoices({ db: host.db, registry: host.registry, catalog, ratings: async () => [] });
+        await before.seed();
+        assert.ok(!(await before.get('chat.reply')).options.openvibe.some((row) => row.model.startsWith('meta/')), 'not offered while its access is UNVERIFIED');
+        // The owner raises its access after the agreement: offered.
+        await host.registry.upsertProvider({ key: 'meta', provider_access: 'AUTHORIZED_WHOLESALE' });
         const choices = require('../server/choices').createChoices({ db: host.db, registry: host.registry, catalog, ratings: async () => [] });
-        await choices.seed();
         const chip = await choices.get('chat.reply');
         const ember = chip.options.openvibe.filter((row) => row.model === 'meta/muse-ember-1.0');
         const spark = chip.options.openvibe.filter((row) => row.model === 'meta/muse-spark-1.3');

@@ -127,6 +127,8 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     // the menu's Vibe waited on it (11-18).
     const { memo } = require('../api/exchange');
     const catalogs = new Map();
+    // The providers, kept 30 s like the catalogue: the OpenVibe group lists only what managed routing can run.
+    const providersNow = memo(async () => new Map((await registry.listProviders()).map((p) => [p.key, p])), 30_000, clock);
     const catalogFor = (kind) => {
         if (!catalogs.has(kind)) catalogs.set(kind, memo(() => catalog.models({ kind }), 30_000, clock));
         return catalogs.get(kind)();
@@ -287,20 +289,26 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
                 },
             };
         }
-        const [qualityRows, adult, raw, keys, own] = await Promise.all([
+        const [qualityRows, adult, raw, keys, own, providerBy] = await Promise.all([
             ratings(),
             subject && adultStatus ? adultStatus.adultFor(subject).catch(() => false) : false,
             catalogFor(resolved.task.kind === 'image' ? 'image' : 'chat'),
             subject && credentials ? credentials.listSelf(subject) : [],
             subject && machines ? machines.mine(subject).catch(() => []) : [],
+            providersNow(),
         ]);
         const options = { openvibe: [], keys: [], machines: [] };
+        const { managedAccessAllowed } = require('../providers/model-catalog');
         for (const m of raw.models) {
             if (m.uncensored && !adult) continue;
             if (resolved.task.kind === 'vision' && !(m.capabilities && m.capabilities.vision)) continue;
+            // OpenVibe's own supply is what managed routing may run: offers the network may resell (12-11: Actor's
+            // picker offered Free Gemma 4 26B from an UNVERIFIED provider, and the run answered "No requested model is
+            // available"). The person's own key still reaches every offer of its provider (the Keys group below).
+            const managed = m.offers.filter((o) => { const p = providerBy && providerBy.get(o.provider); return !providerBy || (p && managedAccessAllowed(p)); });
             // An estimate for one run: 1,000 input and 1,000 output tokens, the plan's own measure.
-            const prices = m.offers.filter((o) => o.price).map((o) => (o.price.in + o.price.out) / 1000);
-            const speeds = m.offers.map((o) => o.speed && o.speed.p50_ms).filter((n) => n != null).sort((a, b) => a - b);
+            const prices = managed.filter((o) => o.price).map((o) => (o.price.in + o.price.out) / 1000);
+            const speeds = managed.map((o) => o.speed && o.speed.p50_ms).filter((n) => n != null).sort((a, b) => a - b);
             const rated = qualityRows.find((r) => r.id === m.canonical);
             const row = {
                 model: m.canonical, source: 'openvibe', name: m.name, maker: m.canonical.split('/')[0],
@@ -309,7 +317,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
                 quality: rated && rated.rating ? (rated.rating.value ?? rated.rating.rating ?? null) : null,
                 adult: Boolean(m.uncensored),
             };
-            options.openvibe.push(row);
+            if (managed.length) options.openvibe.push(row);
             if (keys.some((key) => m.offers.some((o) => o.provider === key.provider))) options.keys.push({ ...row, source: 'keys', price_estimate_usd: 0 });
         }
         for (const machine of own) {

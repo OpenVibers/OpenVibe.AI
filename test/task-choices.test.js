@@ -99,6 +99,21 @@ t.test('the cheapest is never the stub: a dynamic choice answers with a real mod
  await executeChoice({registry,poolRates:async(p)=>rates[p]||null,route:{},operation:'chat',req:{},ctx:{taskChoice:named,choiceBudget:{used:0}},execute:async(r,o,q,ctx)=>{seen=ctx.exact.offers.map(x=>x.provider);return {model:'stub-1'};}});
  assert.deepEqual(seen,['stub'],'a choice that names the stub still gets it');
 });
+t.test('the OpenVibe group lists only what managed routing can run (12-11: Free Gemma from an UNVERIFIED provider)',async()=>{
+ const offer=(provider,price)=>({provider,price:{in:price,out:price}});
+ const catalog={models:async()=>({models:[
+  {canonical:'google/gemma-4-26b-a4b-it',name:'Gemma 4 26B',offers:[offer('gem',0)]},
+  {canonical:'deepseek/deepseek-chat',name:'DeepSeek Chat',offers:[offer('ds',0.3),offer('gem',0.1)]},
+ ]})};
+ const registry={...h.registry,listProviders:async()=>[
+  {key:'gem',status:'active',provider_access:'UNVERIFIED',metadata:{}},
+  {key:'ds',status:'active',provider_access:'AUTHORIZED_WHOLESALE',metadata:{}},
+ ]};
+ const store=createChoices({db:h.db,registry,clock:{now:()=>Date.now()},preferences:{get:async()=>null},catalog,ratings:async()=>[]});
+ const out=await store.get('chat.reply');
+ assert.deepEqual(out.options.openvibe.map((o)=>o.model),['deepseek/deepseek-chat'],'the Gemma no managed offer can run is not offered');
+ assert.equal(out.options.openvibe[0].price_estimate_usd,0.0006,'priced from the offers routing may use (not the UNVERIFIED one)');
+});
 t.test('the model sheet keeps its catalogue 30 s and reads Report behind a stale answer (11-18: 4.8 s at p95)',async()=>{
  let now=500000,builds=0,reads=0,slow=null;
  const catalog={models:async()=>{builds++;return {models:[]};}};
