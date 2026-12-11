@@ -1315,6 +1315,17 @@ const PROVIDERS = [
         data_policy: policy({ trains: null, retention: null, checked: '2026-11-13' }),
     },
     {
+        // 12-11 (the owner: "implement all the image models we can"): Workers AI's own image models (a free daily
+        // allowance in Neurons) and the third-party ones Cloudflare serves through AI Gateway (Unified Billing: FLUX 2 and
+        // 3, Kontext, Seedream, Grok Imagine, Recraft, Kling, Nano Banana, P-Image) on one account and one token.
+        key: 'cloudflare', key_check: { url: 'https://api.cloudflare.com/client/v4/user/tokens/verify', refused: [401, 403] }, display_name: 'Cloudflare AI (Workers AI + AI Gateway)', kind: 'cloudflare',
+        base_url: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID', default_model: '@cf/black-forest-labs/flux-1-schnell',
+        keys_url: 'https://dash.cloudflare.com/profile/api-tokens', docs_url: 'https://developers.cloudflare.com/ai-gateway/usage/rest-api/',
+        models_endpoint: null, capabilities: ['image'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
+        privacy: privacy({ label: 'anonymized', wording: 'the model pages read on 2026-12-11 mark some third-party models Zero data retention (Recraft, Grok Imagine, Nano Banana); the others and Workers AI were not read for retention or training', checked: '2026-12-11' }),
+        data_policy: policy({ trains: null, retention: null, checked: '2026-12-11' }),
+    },
+    {
         key: 'ideogram', no_free_check: 'it reads the question before the key, so only a paid picture would tell', display_name: 'Ideogram', kind: 'ideogram', base_url: 'https://api.ideogram.ai',
         keys_url: 'https://developer.ideogram.ai/', docs_url: 'https://developer.ideogram.ai/v2/ideogram-api/api-overview',
         models_endpoint: null, capabilities: ['image'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
