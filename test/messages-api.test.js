@@ -29,6 +29,11 @@ function messageFor(body) {
             { type: 'tool_use', id: 'toolu_01', name: 'get_weather', input: { city: 'Lisbon' } },
         ], stop_reason: 'tool_use', stop_sequence: null, usage: { input_tokens: 21, output_tokens: 9 } };
     }
+    // Today's Anthropic answer: fields the workflow did not name, and no content block (stopped at max_tokens).
+    if (upstream.mode === 'newer') {
+        return { id: 'msg_newer_1', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: 'max_tokens', stop_sequence: null,
+            usage: { input_tokens: 8, output_tokens: 16 }, container: null, context_management: { applied_edits: [] }, stop_details: null };
+    }
     return { id: 'msg_test_1', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: 'Hello there' }],
         stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 11, output_tokens: 2 } };
 }
@@ -117,6 +122,18 @@ t.test('a message answers Anthropic\'s shape, from a run of ai.messages that kee
     const sent = upstream.calls[upstream.calls.length - 1].body;
     assert.deepStrictEqual([sent.model, sent.system, sent.max_tokens], ['claude-test-1', 'Be brief.', 64]);
     assert.deepStrictEqual(sent.messages, [{ role: 'user', content: 'Say hello' }]);
+});
+
+t.test('a message with fields the workflow does not name, and no content, comes back as Anthropic sent it', async () => {
+    // 12-11: with the anthropic provider on, every real reply was refused "output does not match ai.messages v6".
+    upstream.mode = 'newer';
+    const res = await post({ max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] });
+    assert.strictEqual(res.status, 200, await res.clone().text());
+    const body = await res.json();
+    assert.deepStrictEqual(body.content, []);
+    assert.strictEqual(body.stop_reason, 'max_tokens');
+    assert.deepStrictEqual(body.context_management, { applied_edits: [] }, 'a field Anthropic added passes through');
+    upstream.mode = 'text';
 });
 
 t.test('tools and tool_choice pass through; a tool_use comes back as Anthropic sends it', async () => {
