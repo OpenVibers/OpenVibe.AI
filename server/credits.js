@@ -240,10 +240,13 @@ function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalT
  *   settle({...})          once, after the answer (or after the partial usage of an abort/failure)
  *   release()              once, when no token was produced at all
  */
-function createSession({ manager, requestId, payer, projectId, credentialId = null, inputTokens, maxCostNano = null, startedAt, discount = null, costCheck = null, lockedMargin = null, memberPlan = null }) {
+function createSession({ manager, requestId, payer, projectId, credentialId = null, inputTokens, maxCostNano = null, startedAt, discount = null, costCheck = null, lockedMargin = null, memberPlan = null, forService = null }) {
     const s = {
         requestId: String(requestId),
         payer, projectId, credentialId,
+        // The OpenVibe service a person's yes paid for (spend consents): the hold names it and their wallet line shows it
+        // (contracts 0.462.0 for_service: "Codes · claude-sonnet-5-5 · 3 requests").
+        forService: /^[a-z][a-z0-9-]{0,39}$/.test(String(forService || '')) ? String(forService) : null,
         // A batch's settle is refused when the route really cost more than the customer was charged.
         costCheck: typeof costCheck === 'function' ? costCheck : null,
         subject: payer,
@@ -313,6 +316,7 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
             const created = await manager.hold({
                 idempotency_key: holdKey, subject: s.subject, ...(s.projectId ? { project_id: s.projectId } : {}), ...(s.credentialId ? { credential_id: s.credentialId } : {}),
                 max_nano_usd: String(plan.amount), rate_version: retail.version, request_fingerprint: fingerprint, service: 'ai',
+                ...(s.forService ? { for_service: s.forService } : {}),
             }, s.requestId);
             s.holdId = created.hold_id;
             s.heldNano = BigInt(String(created.held_nano_usd == null ? plan.amount : created.held_nano_usd));
@@ -360,6 +364,7 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
             const created = await manager.hold({
                 idempotency_key: holdKey, subject: s.subject, ...(s.projectId ? { project_id: s.projectId } : {}), ...(s.credentialId ? { credential_id: s.credentialId } : {}),
                 max_nano_usd: String(plan.amount), rate_version: retail.version, request_fingerprint: fingerprint, service: 'ai',
+                ...(s.forService ? { for_service: s.forService } : {}),
             }, s.requestId);
             s.holdId = created.hold_id;
             s.heldNano = BigInt(String(created.held_nano_usd == null ? plan.amount : created.held_nano_usd));
@@ -619,7 +624,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
             if (ctx.maxCostNano != null) {
                 try { maxCostNano = BigInt(String(ctx.maxCostNano)); } catch { throw new AiError(422, 'input.invalid', 'max_cost_usd is invalid'); }
             } else if (ctx.maxCostUsd != null) maxCostNano = parseCostUsd(ctx.maxCostUsd);
-            return createSession({ manager, requestId: requestKey, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), discount: ctx.discount || null, costCheck: ctx.costCheck || null, lockedMargin, memberPlan });
+            return createSession({ manager, requestId: requestKey, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), forService: ctx.paidBy === 'consent' ? ctx.spendService : null, discount: ctx.discount || null, costCheck: ctx.costCheck || null, lockedMargin, memberPlan });
         },
     };
     return manager;
