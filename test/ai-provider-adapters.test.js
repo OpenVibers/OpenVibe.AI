@@ -53,7 +53,7 @@ t.test('provider presets are OpenAI-compatible, with a base URL, a timeout, an a
     assert.deepStrictEqual(pool.PROVIDERS.slice(0, 23).map((p) => p.key),
         ['qwen', 'kimi', 'glm', 'minimax', 'deepinfra', 'novita', 'featherless', 'refuseless', 'abliteration', 'openrouter', 'venice', 'abliteratedmodels', 'uplinkswitch', 'chutes', 'siliconflow', 'nebius', 'together', 'fireworks', 'groq', 'cerebras', 'sambanova', 'baseten', 'hyperbolic']);
     assert.deepStrictEqual(pool.PROVIDER_KEYS, pool.PROVIDERS.map((p) => p.key));
-    assert.strictEqual(new Set(pool.PROVIDER_KEYS).size, 69, 'the six researched providers of 2026-11-13 joined the pool, six web search engines on 2026-11-15, and Tencent Hy on 2026-11-17');
+    assert.strictEqual(new Set(pool.PROVIDER_KEYS).size, 70, 'the six researched providers of 2026-11-13 joined the pool, six web search engines on 2026-11-15, Tencent Hy on 2026-11-17, and Cloudflare AI on 2026-12-11');
     const hy = pool.byKey.get('tencent');
     assert.deepStrictEqual([hy.base_url, hy.default_model, hy.models.map((m) => [m.model_key, m.cost.in_per_mtok, m.cost.out_per_mtok, m.supports.vision])],
         ['https://tokenhub-intl.tencentcloudmaas.com/v1', 'hy4-flash', [['hy4-flash', 0.07, 0.281, true], ['hy4', 0.9, 2.7, true]]], 'Hy4 flash and Hy4 at Tencent\'s list prices, with vision');

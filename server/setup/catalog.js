@@ -47,6 +47,7 @@ const SOURCES = Object.freeze({
     geminiDecision: 'https://blog.google/innovation-and-ai/technology/developers-tools/gemini-decisions-api/',
     fal: 'https://fal.ai/models/fal-ai/flux/schnell',
     bfl: 'https://bfl.ai/pricing',
+    cloudflare: 'https://developers.cloudflare.com/ai/models/',
     recraft: 'https://www.recraft.ai/docs/api-reference/models/recraft-v4-1',
     ideogram: 'https://ideogram.ai/pricing',
     elevenLabs: 'https://elevenlabs.io/pricing/api',
@@ -138,6 +139,24 @@ const STEPS = Object.freeze([
         recommended: offer('openai', 'gpt-image-1', 'OpenAI gpt-image-1', picturePrice(0.04), SOURCES.openaiImages,
             { why: 'cheapest that looks good', note: 'A 1024 px picture at medium quality. Small sizes may be refused; the page shows it at 256 px.' }),
         alternatives: [
+            // 12-11 (the owner: "implement all the image models we can … interconnected with OpenVibe.exchange"): Cloudflare
+            // serves Workers AI's own models and many third-party ones on one account and one token; prices are the ones
+            // Cloudflare's model pages publish (read 2026-12-11), per 1024 px picture.
+            ...[
+                ['@cf/black-forest-labs/flux-1-schnell', 'FLUX.1 [schnell] on Workers AI', 0.0007, { why: 'free each day within limits', note: 'Billed in Neurons: about 58 Neurons for a 1024 px picture at 4 steps, inside the 10,000 free each day; past it $0.011 per 1,000 Neurons.' }],
+                ['pruna/p-image', 'Pruna P-Image', 0.005, { why: 'cheapest third-party picture' }],
+                ['black-forest-labs/flux-3-image-klein', 'FLUX 3 Image Klein', 0.009, { note: '$0.009 for the first megapixel, $0.001667 for each more.' }],
+                ['xai/grok-imagine-image', 'Grok Imagine Image', 0.02, { note: 'Zero data retention.' }],
+                ['bytedance/seedream-4.0', 'Seedream 4.0', 0.03],
+                ['black-forest-labs/flux-2-pro-preview', 'FLUX.2 [pro]', 0.03, { note: '$0.03 for the first megapixel, $0.015 for each more.' }],
+                ['recraft/recraftv4-1', 'Recraft V4.1', 0.035, { note: 'Zero data retention.' }],
+                ['google/nano-banana', 'Nano Banana (Gemini image)', 0.039, { note: 'Billed by tokens: $30 per million output tokens, about 1,290 tokens a picture.' }],
+                ['black-forest-labs/flux-1-kontext-pro', 'FLUX.1 Kontext [pro]', 0.04],
+                ['bytedance/seedream-4.5', 'Seedream 4.5', 0.04],
+                ['klingai/kling-v4-image', 'Kling Image 4.0', 0.063],
+                ['recraft/recraftv4-1-vector', 'Recraft V4.1 SVG', 0.08, { svg: true, icons: true, note: 'Editable SVG. Zero data retention.' }],
+            ].map(([model, name, usd, extra]) => offer('cloudflare', model, `${name} on Cloudflare`, picturePrice(usd), SOURCES.cloudflare + model.replace(/^@cf\//, '@cf/'),
+                { checked: '2026-12-11', key_page: { url: 'https://dash.cloudflare.com/profile/api-tokens', how: 'Create a token with Workers AI (and AI Gateway) permissions; put the account id in the base address.' }, ...(extra || {}) })),
             offer('gemini', 'gemini-3.1-flash-image', 'Gemini 3.1 Flash Image (paid tier)', picturePrice(0.039), SOURCES.gemini),
             offer('xai', 'grok-2-image', 'xAI Grok Image', picturePrice(0.07), 'https://docs.x.ai/docs/models'),
             offer('fal', 'flux-schnell', 'FLUX.1 [schnell] on fal', picturePrice(0.003), SOURCES.fal,
