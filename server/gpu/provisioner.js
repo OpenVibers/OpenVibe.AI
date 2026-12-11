@@ -45,6 +45,20 @@ const LABEL_RE = /^openvibe-[0-9a-f]{12}$/;
 const ALERT_AFTER = 3;
 const PRICE_SOURCE = { vast: 'https://vast.ai/pricing', runpod: 'https://www.runpod.io/pricing' };
 
+
+// A rental's storage and network cost an hour, in nano-dollars, when the marketplace makes it knowable (plan 3.4b):
+// RunPod bills its container disk at $0.10 per GB-month while running, transfer free, nothing after delete
+// (docs.runpod.io/pods/pricing). Null for every other marketplace: Vast bills bandwidth per use outside its hourly
+// price (docs.vast.ai billing), the others say nothing Bot can bound.
+const RUNPOD_DISK_USD_PER_GB_MONTH = 0.10;
+const HOURS_PER_MONTH = 730;
+function offerExtraHourlyNano(offer) {
+    if (!offer || offer.marketplace !== 'runpod') return null;
+    const gb = Number(offer.disk_gb);
+    if (!Number.isFinite(gb) || gb < 0) return null;
+    return BigInt(Math.ceil((gb * RUNPOD_DISK_USD_PER_GB_MONTH / HOURS_PER_MONTH) * 1e9));
+}
+
 function clampInt(value, min, max, fallback) {
     if (value == null || value === '') return fallback;
     const n = Number(value);
@@ -337,6 +351,15 @@ function createGpuProvisioner({
                     if (below.length < fitting.length) failures.push(name + ': offers above the owner’s hourly ceiling were left out');
                     fitting = below;
                 }
+                // Storage and network costs per offer (plan 3.4b, 12-11): an offer whose extra is known (RunPod's
+                // container disk; transfer is free) is held to the owner's allowance by that figure; any other offer is
+                // counted at the allowance, as before. Vast, which bills bandwidth per use outside its hourly price, is
+                // kept out of rentals by its provider policy (enabled: false), not here.
+                if (cfg.extra_hourly_nano != null) {
+                    const within = fitting.filter((o) => { const x = offerExtraHourlyNano(o); return x == null || x <= cfg.extra_hourly_nano; });
+                    if (within.length < fitting.length) failures.push(name + ': offers whose disk costs more than the hourly storage allowance were left out');
+                    fitting = within;
+                }
                 if (policy && Array.isArray(policy.regions) && policy.regions.length) {
                     const wanted = new Set(policy.regions.map(x => String(x).toUpperCase()));
                     fitting = fitting.filter(o => wanted.has(String(o.region || '').toUpperCase()));
@@ -431,7 +454,9 @@ function createGpuProvisioner({
 
         // 2. the cap: the reservation has to fit under what is left of it
         const baseHourly = money.nanoUsd(offer.price_per_hour, "the offer's price");
-        const hourly = baseHourly == null ? null : baseHourly + cfg.extra_hourly_nano;
+        // The offer's own storage and network cost when it is known (RunPod's disk), else the owner's allowance.
+        const extra = offerExtraHourlyNano(offer);
+        const hourly = baseHourly == null ? null : baseHourly + (extra != null ? extra : cfg.extra_hourly_nano);
         if (hourly == null || hourly <= 0n) {
             return { ok: false, code: 'gpu.bad_price', reason: "the offer has no usable price" };
         }
@@ -1088,4 +1113,4 @@ function createGpuProvisioner({
     };
 }
 
-module.exports = { createGpuProvisioner, HEALTH_INTERVAL_MS, HEALTH_FAILURES };
+module.exports = { createGpuProvisioner, offerExtraHourlyNano, HEALTH_INTERVAL_MS, HEALTH_FAILURES };
