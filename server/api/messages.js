@@ -38,6 +38,8 @@ const { EXACT_ID } = modelCatalog;
 const { resolveRequest } = require('../exchange/presets');
 const { compact, receiptId } = require('../exchange/receipts');
 
+// The run's own fields that never go back to an Anthropic client as message fields.
+const PASS_KEEP_OUT = new Set(['files', 'openvibe', 'provenance', 'debug']);
 const FIELDS = ['system', 'tools', 'tool_choice', 'stop_sequences', 'temperature', 'top_p', 'top_k', 'metadata', 'files', 'output_file'];
 const MAX_TOKENS = 64000;
 
@@ -304,6 +306,11 @@ function messagesRouter({ runs, auth, config, registry, presets = null, receipts
             },
         };
         if (Array.isArray(out.artifacts) && out.artifacts.length) message.artifacts = out.artifacts;
+        // What else the upstream's message carried (container, context_management, stop_details …) goes back as it came:
+        // an Anthropic client reads them (12-11).
+        for (const [k, v] of Object.entries(out)) {
+            if (!(k in message) && !PASS_KEEP_OUT.has(k) && /^[a-z][a-z0-9_]{0,63}$/.test(k)) message[k] = v;
+        }
         if (b.usage?.include === true) Object.assign(message.usage, require('./compat-extra').accounting(run));
         const disclosure = await models.disclosureOf({ registry, config, run });
         const community = (disclosure && disclosure.community) || (run.explain && run.explain.community) || null;

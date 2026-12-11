@@ -226,12 +226,16 @@ const workflows = [
             files: TURN_FILES,
             output_file: OUTPUT_FILE,
         }, ['messages', 'max_tokens']),
-        output_schema: OBJ({
+        // The upstream's message as Anthropic sends it (12-11: with the anthropic provider on, every real reply was
+        // refused "output does not match ai.messages v6": today's responses carry fields this list did not name, and a
+        // reply may have no content block, e.g. one that stops at max_tokens while thinking). Fields beyond these pass
+        // through; the content array may be empty.
+        output_schema: { ...OBJ({
             id: STR(200), type: STR(20), role: STR(20), model: { type: ['string', 'null'] },
-            content: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'object' } },
+            content: { type: 'array', minItems: 0, maxItems: 500, items: { type: 'object' } },
             stop_reason: { type: ['string', 'null'] }, stop_sequence: { type: ['string', 'null'] }, usage: { type: 'object' },
             artifacts: { type: 'array', maxItems: 10, items: { type: 'object' } },
-        }, ['content']),
+        }, ['content']), additionalProperties: true },
         metadata: { passthrough: true },
         steps: [{ kind: 'messages', route: 'default.messages' }], cache_mode: 'none',
     },
