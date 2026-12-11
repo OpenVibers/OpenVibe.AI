@@ -460,6 +460,16 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             spendConsent = await spendConsents.get(runPerson, String(requester.id || '')).catch(() => null);
         }
         const askedPaid = body.pay === 'person' || (options && options.pay === 'person');
+        // The cap is per task (the run token: one per Codes attempt), what the yes has paid on it so far counted (12-11).
+        let spendLeft = null;
+        if (spendConsent) {
+            const taskSpent = principal.jti ? await spendConsents.taskSpent(principal.jti).catch(() => 0n) : 0n;
+            spendLeft = spendConsent.task_cap_nano - taskSpent;
+            if (spendLeft <= 0n) {
+                if (askedPaid) throw new AiError(402, 'ai.task_cap_reached', `This task has spent the ${Number(spendConsent.task_cap_nano / 10000000n)} Vibes they allow a task. They can raise it at openvibe.exchange/privacy/spending.`, { cap_vibes: Number(spendConsent.task_cap_nano / 10000000n) });
+                spendConsent = null;   // nothing left to pay with: the free path, as before
+            }
+        }
         let personPays = Boolean(runPerson) && (personOwnToken || Boolean(spendConsent && askedPaid));
         if (body.choice && !choices) throw new AiError(503, 'choice.unavailable', 'task choices are unavailable');
         if (body.choice && (pinned || body.credential || projectProvider)) throw new AiError(422, 'choice.invalid', 'choice cannot be combined with another routing control');
@@ -497,7 +507,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         let maxCostNano = rawMaxCost == null ? null : parseCostUsd(rawMaxCost);
         if (taskChoice?.max_cost_usd != null) { const cap = parseCostUsd(taskChoice.max_cost_usd); maxCostNano = maxCostNano == null || cap < maxCostNano ? cap : maxCostNano; }
         // The person's cap a run binds whenever their yes may pay (12-11): never more than they said, whatever the caller asks.
-        if (spendConsent && spendConsent.task_cap_nano > 0n) maxCostNano = maxCostNano == null || spendConsent.task_cap_nano < maxCostNano ? spendConsent.task_cap_nano : maxCostNano;
+        if (spendConsent && spendLeft > 0n) maxCostNano = maxCostNano == null || spendLeft < maxCostNano ? spendLeft : maxCostNano;
         const ctx = {
             requesterType: requester.type, requesterId: requester.id,
             ...(principal.jti ? { runJti: principal.jti } : {}),
@@ -509,6 +519,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // (or its own run-token budget). The run still records the person, so preferences and cache follow them.
             personSubject: runPerson || null, personPays, serviceBudgeted, freeUse,
             ...(spendConsent && personPays ? { paidBy: 'consent' } : {}),
+            ...(spendConsent ? { spendService: String(requester.id || '') } : {}),
             ...(spendConsent ? { spendConsentOn: true } : {}),
             ...(contentPolicy !== 'standard' ? { contentPolicy } : {}),
             // A credential or a project's own provider never reaches managed supply: no Balance hold for that run.
@@ -1286,6 +1297,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // What the run spent goes on the budget of its run token (Codes C3): the same tokens and cost the
             // quota accounting counts, so the next request of a run over its budget is refused.
             if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: r.usage.input + r.usage.output, cost: r.cost });
+            if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti) await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost).catch(() => {});
             if (r.fallbackUsed) await registry.audit('system', 'run.fallback', 'run', id, { trace: row.trace_id, metadata: { workflow: row.workflow_key, provider: r.provider, route: r.route && r.route.key } });
             // Output shaped by someone's preferences, or kept for nobody (history off), is never cached for reuse.
             if (scope && row.cache_key && !r.synthetic && wf.cache_mode !== 'none' && preferences.history !== false && !preferenceLines(preferences)) {
