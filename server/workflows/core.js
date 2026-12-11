@@ -199,12 +199,16 @@ const workflows = [
             // CHECKPOINT D3: an exact id or a dynamic alias, when AI_MODEL_CATALOG is on (server/api/messages.js).
             model: STR(256),
             compat_routing: { type: 'object' },
-            messages: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'object', required: ['role'], properties: {
-                role: { enum: ['user', 'assistant'] },
+            // 12-11 (plan 8.9: hosted Claude Code was refused for everyone, 422 on its first call): Claude Code puts a
+            // role "system" message in `messages` (a captured request: /messages/1/role). The engine sends it on as a user
+            // turn (normMessages), which every provider takes. A long Claude Code task passes 500 messages and a job
+            // with its MCP servers can pass 128 tools: both have room now; tokens and the cost cap still bound a run.
+            messages: { type: 'array', minItems: 1, maxItems: 2000, items: { type: 'object', required: ['role'], properties: {
+                role: { enum: ['user', 'assistant', 'system'] },
                 content: { anyOf: [STR(400000), { type: 'array', maxItems: 500 }, { type: 'null' }] },
             } } },
             system: { anyOf: [STR(400000), { type: 'array', maxItems: 500, items: { type: 'object' } }] },
-            tools: { type: 'array', maxItems: 128, items: { type: 'object' } },
+            tools: { type: 'array', maxItems: 512, items: { type: 'object' } },
             tool_choice: { type: 'object' },
             max_tokens: { type: 'integer', minimum: 1, maximum: 64000 },
             max_cost_usd: { type: ['number', 'string', 'null'] },
