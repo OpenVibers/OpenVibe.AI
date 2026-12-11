@@ -220,6 +220,16 @@ function messagesRouter({ runs, auth, config, registry, presets = null, receipts
                     if (err && err.status) return anthropicError(res, err.status, err.detail || err.message, null, err.code);
                     throw err;
                 }
+            } else {
+                // Claude Code and other Anthropic clients always send their own model names ("claude-sonnet-5-5"). A name
+                // that is not an alias and that no active provider serves is the router's pick, as with the catalog off
+                // (12-11: Codes' hosted review failed 404 ai.model_not_found for claude-sonnet-5-5 once the catalog came on).
+                try {
+                    await modelCatalog.select({ registry, model: requested, route: null });
+                } catch (err) {
+                    if (err && err.code === 'ai.model_not_found') input.model = 'openvibe/auto';
+                    else throw err;
+                }
             }
         }
         try {
