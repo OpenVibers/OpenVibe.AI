@@ -1336,6 +1336,18 @@ const PROVIDERS = [
         data_policy: policy({ trains: null, retention: 'limited', checked: '2026-12-11' }),   // an hour, by default
     },
     {
+        // 12-11 (the owner: "implement all the image models we can"): Stability's image models. Stability moved its hosted
+        // image API to Comfy on 2026-12-10 (Codex's Outbox/stability-api-1211.md): the v2beta paths on stability.comfy.org
+        // with a Comfy workspace key. Comfy's compatibility host names no free key check, so only a picture would tell.
+        key: 'stability', no_free_check: 'Comfy\'s compatibility host publishes no free key check; only a paid picture would tell',
+        display_name: 'Stability AI', kind: 'stability',
+        base_url: 'https://stability.comfy.org', default_model: 'stable-image-core',
+        keys_url: 'https://platform.comfy.org/', docs_url: 'https://platform.stability.ai/docs/api-reference',
+        models_endpoint: null, capabilities: ['image'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
+        privacy: privacy({ label: 'anonymized', terms_url: 'https://stability.ai/api-terms-of-service', wording: 'the API terms read on 2026-12-11 allow the output inside your own product as an integrated part of it, not reselling the API; retention and training terms were not read', checked: '2026-12-11' }),
+        data_policy: policy({ trains: null, retention: null, terms: 'https://stability.ai/api-terms-of-service', checked: '2026-12-11' }),
+    },
+    {
         key: 'ideogram', no_free_check: 'it reads the question before the key, so only a paid picture would tell', display_name: 'Ideogram', kind: 'ideogram', base_url: 'https://api.ideogram.ai',
         keys_url: 'https://developer.ideogram.ai/', docs_url: 'https://developer.ideogram.ai/v2/ideogram-api/api-overview',
         models_endpoint: null, capabilities: ['image'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
