@@ -452,6 +452,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             case 'ideogram': return createIdeogramProvider(p, { apiKey, fetchImpl });
             case 'deepgram': return createDeepgramProvider(p, { apiKey, fetchImpl });
             case 'voyage': return createVoyageProvider(p, { apiKey, fetchImpl });
+            // CLIP on a Link machine (plan 3.3b): no host behind it.
+            case 'machine-embed': {
+                const c = config.localClip || {};
+                return require('./machine-embed').createMachineEmbedProvider(p, { machines, machine: c.machine, subject: c.machineSubject, model: c.model });
+            }
             default: throw new Error(`unknown provider kind ${p.kind}`);
         }
     }

@@ -529,8 +529,12 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
     }
 
     async function embedStep(step, input, wf, run, ctx) {
-        const { route, selection } = await selectedRoute(await routeFor(step.route || 'default.embedding'), input);
-        const inputs = Array.isArray(input.input) ? input.input : [input.input];
+        // An image among the items (plan 3.3b): CLIP's route, texts and images in one space; {text} items for a text model
+        // are plain texts again.
+        const given = Array.isArray(input.input) ? input.input : [input.input];
+        const images = input.modality === 'image' || given.some((x) => x && typeof x === 'object' && typeof x.image === 'string');
+        const { route, selection } = await selectedRoute(await routeFor(images ? 'default.image_embedding' : (step.route || 'default.embedding')), input);
+        const inputs = images ? given : given.map((x) => (x && typeof x === 'object' && typeof x.text === 'string' ? x.text : x));
         const exec = await pool.execute(route, 'embed', { input: inputs, timeoutMs: route.timeout_ms || 30000 }, { ...ctx, ...selectionCtx(selection), routeKey: route.key, routeVersion: route.version, promptHash: null });
         const vectors = exec.result.vectors || [];
         if (vectors.length !== inputs.length) throw new AiError(502, 'output.invalid', 'embedding count does not match the input');

@@ -818,7 +818,11 @@ function compatExtra({ runs, auth, config, log }) {
         if (b.encoding_format && b.encoding_format !== 'float') throw new AiError(400, 'input.invalid', 'Only float embeddings are supported');
         if (b.dimensions !== undefined) throw new AiError(400, 'input.invalid', 'Custom dimensions are not supported');
         const input = { input: b.input, max_cost_usd: b.max_cost_usd };
-        if (b.model || b.provider || b.models) input.compat_routing = require('../exchange/compat-routing').request(b);
+        // CLIP (plan 3.3b): texts and images in the image space, on its own pinned route; a text query for private Find
+        // must land beside the pictures' vectors, never in a text model's space.
+        const clip = /(^|\/)clip-vit-b-32$/.test(String(b.model || ''));
+        if (clip) input.modality = 'image';
+        else if (b.model || b.provider || b.models) input.compat_routing = require('../exchange/compat-routing').request(b);
         const created = await runs.create({ workflow: 'ai.embed', input, idempotency_key: req.get('idempotency-key') || undefined }, req.principal, { trace: req.ov?.traceId });
         res.locals.inferenceAdmitted = true;
         if (!created.created) res.set('x-openvibe-replayed', '1');
