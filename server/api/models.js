@@ -94,8 +94,19 @@ async function find({ registry, config, protocol, id }) {
     if (alias) return protocol === 'anthropic' ? anthropicAlias(alias) : aliasEntry(alias);
     const found = await modelCatalog.entries({ registry });
     const x = found.find((m) => m.entry.id === id) || found.find((m) => `${m.entry.provider_key}/${m.entry.model_key}` === id);
-    if (!x) return null;
-    return protocol === 'anthropic' ? catalogAnthropic(x) : catalogOpenAi(x);
+    if (x) return protocol === 'anthropic' ? catalogAnthropic(x) : catalogOpenAi(x);
+    // A model by its provider's own name ("deepseek-chat", "claude-sonnet-5-5"): the name the requests themselves accept
+    // (model-catalog select, 12-11), answered under the name asked.
+    const named = id && !id.includes('@') ? found.find((m) => m.row && m.provider && m.row.status === 'active' && m.provider.status === 'active' && m.row.model_key === id) : null;
+    if (named) return { ...(protocol === 'anthropic' ? catalogAnthropic(named) : catalogOpenAi(named)), id };
+    // An Anthropic client's own model name that no provider serves runs on the router's pick (server/api/messages.js,
+    // AI #826). Its lookup says so, under the name asked: Claude Code looks its model up first, and Codes' hosted review
+    // stopped at this 404 after the requests themselves were fixed (12-11).
+    if (protocol === 'anthropic' && id && !id.includes('@') && !id.includes('/') && id.length <= 256) {
+        const auto = modelCatalog.ALIASES.find((a) => a.id === 'openvibe/auto');
+        if (auto) return { ...anthropicAlias(auto), id, display_name: `${auto.name} (asked as ${id})`, runs_as: auto.id };
+    }
+    return null;
 }
 
 /** Write a list response in the handler's protocol. */
