@@ -168,6 +168,17 @@ const STEPS = Object.freeze([
                 ['ideogram-ai/ideogram-v3-quality', 'Ideogram V3 Quality', 0.09],
             ].map(([model, name, usd, extra]) => offer('replicate', model, `${name} on Replicate`, picturePrice(usd), `https://replicate.com/${model}`,
                 { checked: '2026-12-11', key_page: { url: 'https://replicate.com/account/api-tokens', how: 'Create an API token and paste it here.' }, ...(extra || {}) })),
+            // Stability's own models through Comfy's compatibility host (2026-12-10 move), at Stability's published per-picture
+            // prices, which it says stay the same (Codex's Outbox/stability-api-1211.md, read 2026-12-11).
+            ...[
+                ['sd3.5-flash', 'Stable Diffusion 3.5 Flash', 0.025, { why: 'Stability\'s cheapest' }],
+                ['stable-image-core', 'Stable Image Core', 0.03],
+                ['sd3.5-medium', 'Stable Diffusion 3.5 Medium', 0.035],
+                ['sd3.5-large-turbo', 'Stable Diffusion 3.5 Large Turbo', 0.04],
+                ['sd3.5-large', 'Stable Diffusion 3.5 Large', 0.065],
+                ['stable-image-ultra', 'Stable Image Ultra', 0.08, { why: 'Stability\'s best' }],
+            ].map(([model, name, usd, extra]) => offer('stability', model, `${name} on Stability (Comfy)`, picturePrice(usd), 'https://platform.stability.ai/pricing',
+                { checked: '2026-12-11', key_page: { url: 'https://platform.comfy.org/', how: 'Sign in to Comfy, create a workspace API key, and paste it here (Stability\'s API moved to Comfy on 2026-12-10).' }, ...(extra || {}) })),
             offer('gemini', 'gemini-3.1-flash-image', 'Gemini 3.1 Flash Image (paid tier)', picturePrice(0.039), SOURCES.gemini),
             offer('xai', 'grok-2-image', 'xAI Grok Image', picturePrice(0.07), 'https://docs.x.ai/docs/models'),
             offer('fal', 'flux-schnell', 'FLUX.1 [schnell] on fal', picturePrice(0.003), SOURCES.fal,

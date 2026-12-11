@@ -48,6 +48,7 @@ const { createRecraftProvider } = require('./recraft');
 const { createIdeogramProvider } = require('./ideogram');
 const { createCloudflareProvider } = require('./cloudflare');
 const { createReplicateProvider } = require('./replicate');
+const { createStabilityProvider } = require('./stability');
 const { createDeepgramProvider } = require('./deepgram');
 const { createVoyageProvider } = require('./voyage');
 const rates = require('./rate-cards');
@@ -454,6 +455,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             case 'ideogram': return createIdeogramProvider(p, { apiKey, fetchImpl });
             case 'cloudflare': return createCloudflareProvider(p, { apiKey, fetchImpl });
             case 'replicate': return createReplicateProvider(p, { apiKey, fetchImpl });
+            case 'stability': return createStabilityProvider(p, { apiKey, fetchImpl });
             case 'deepgram': return createDeepgramProvider(p, { apiKey, fetchImpl });
             case 'voyage': return createVoyageProvider(p, { apiKey, fetchImpl });
             // CLIP on a Link machine (plan 3.3b): no host behind it.
