@@ -329,6 +329,8 @@ async function seed({ registry, quotas, config, env = process.env, db }) {
     for (const key of HISTORICAL_ROUTES) await registry.seedVersioned('route', key, { primary: { provider: 'shared', model: null }, fallbacks: [], options: {}, max_output_tokens: null, response_format: 'json', timeout_ms: null, alias_of: 'default.json' });
     // Food's cupboard photos and receipts (food.read_pantry_photo): JSON from an image, on the JSON pool (its models read images).
     await registry.seedVersioned('route', 'food.vision', { primary: { provider: 'shared', model: null }, fallbacks: [], options: {}, max_output_tokens: 1200, response_format: 'json', timeout_ms: 60000, alias_of: 'default.json' });
+    // The cover kit's brief (ai.cover_brief, 12-11): JSON from one contact sheet of a post's screenshots, on the JSON pool.
+    await registry.seedVersioned('route', 'cover.vision', { primary: { provider: 'shared', model: null }, fallbacks: [], options: {}, max_output_tokens: 700, response_format: 'json', timeout_ms: 60000, alias_of: 'default.json' });
     // OpenVibe.Pics' alt text (pics.describe_image): JSON from an image, on the JSON pool like food.vision.
     await registry.seedVersioned('route', 'pics.vision', { primary: { provider: 'shared', model: null }, fallbacks: [], options: {}, max_output_tokens: 400, response_format: 'json', timeout_ms: 60000, alias_of: 'default.json' });
     // Writing people read for fun (The Rundown's desk, live.rundown.*): the chat pool with a stronger model as its

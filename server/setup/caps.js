@@ -19,7 +19,7 @@ const KIND_BY_ROUTE = Object.freeze({
 // Routes that are aliases of a step's route (food.vision → default.json, chat.member → default.chat).
 // The direct map wins; the alias map is for a run whose recorded route is the alias itself.
 const KIND_BY_ALIAS = Object.freeze({
-    'food.vision': 'vision', 'pics.vision': 'vision', 'space.ask': 'chat', 'chat.member': 'chat',
+    'food.vision': 'vision', 'pics.vision': 'vision', 'cover.vision': 'vision', 'space.ask': 'chat', 'chat.member': 'chat',
     'default.messages': 'chat', 'background.vision': 'vision',
 });
 

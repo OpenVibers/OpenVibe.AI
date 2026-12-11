@@ -361,6 +361,9 @@ const PREPARE = {
             },
         };
     },
+    'ai.cover_brief'(input) {
+        return { vars: { title: clean(input.title, 200), text: clean(input.text, 6000), captions: String(input.captions || '').replace(/[<>]/g, ' ').slice(0, 2000), count: Math.max(1, Math.min(8, Number(input.count) || 1)) } };
+    },
     'pics.describe_image'(input) {
         return { vars: { title: clean(input.title, 120) || '' } };
     },

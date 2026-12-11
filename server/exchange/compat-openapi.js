@@ -53,6 +53,12 @@ const paths = {
     '/v1/messages': { post: operation('compatMessages', 'Anthropic Messages with provider routing', { ...properties, messages: { type: 'array', items: { type: 'object' } }, max_tokens: { type: 'integer', minimum: 1 }, stream: { type: 'boolean' } }, ['messages', 'max_tokens']) },
     '/v1/completions': { post: operation('compatCompletions', 'Legacy string-prompt completion', { ...properties, prompt: { type: 'string', minLength: 1 }, stream: { type: 'boolean' } }, ['prompt']) },
     '/v1/embeddings': { post: operation('compatEmbeddings', 'Float embeddings from a registered provider', { ...properties, input: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] }, encoding_format: { const: 'float' } }, ['input']) },
+    '/v1/images/covers': { post: operation('imageCover', 'A cover picture from up to eight screenshots and a post\'s words: one vision brief picks the hero shot, its focus, colours and a motif; the cover is drawn in OpenVibe\'s house look (an image model\'s background when one is switched on)', {
+        title: { type: 'string', maxLength: 200 }, text: { type: 'string', maxLength: 12000 },
+        images: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'object', properties: { url: { type: 'string' }, data_url: { type: 'string' }, media: { type: 'object', properties: { media_id: { type: 'string' } } }, caption: { type: 'string', maxLength: 200 } } } },
+        size: { type: 'string', enum: ['1600x900', '1200x630', '1080x1080', '1080x1350'] }, art: { type: 'string', enum: ['auto', 'drawn', 'ai'] },
+        palette: { type: 'array', maxItems: 3, items: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' } }, motif: { type: 'string', enum: ['nodes', 'waves', 'grid', 'orbit', 'bars', 'spark'] }, seed: { type: 'string', maxLength: 80 },
+    }, ['title', 'images']) },
     '/v1/images/generations': { post: operation('compatImageGeneration', 'Image generation on configured non-metered capacity; paid image accounting is not yet supported', { ...properties, prompt: { type: 'string' }, n: { type: 'integer', minimum: 1, maximum: 4 }, size: { type: 'string' } }, ['prompt']) },
     '/v1/audio/transcriptions': { post: { operationId: 'compatTranscriptions', summary: 'Speech-to-text through the router\'s transcribe route', tags: ['exchange'], security: [{ bearer: [] }],
         parameters: [{ in: 'header', name: 'Idempotency-Key', schema: { type: 'string' } }],
