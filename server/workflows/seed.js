@@ -162,6 +162,10 @@ function providerRecords(config, env) {
         // The second local chat model: another llama.cpp process and another family, so a match has two sides.
         out.push({ key: 'local2', display_name: 'Local model 2 (OpenAI-compatible server on this host)', kind: 'openai', status: 'active', base_url: config.localLlm2.url, auth_mode: 'none', secret_ref: null, default_model: config.localLlm2.model || 'local2', capabilities: [...localTextCaps], timeout_ms: config.localLlm2.timeoutMs, priority: 5, provider_access: 'OWN_DEPLOYMENT', metadata: { configured_by: 'AI_LOCAL_LLM2_URL', local: true, paid: false, billing_profile: 'free' } });
     }
+    if (config.localClip && config.localClip.machine) {
+        // CLIP on a Link machine (plan 3.3b): image and text embeddings for private Find; never paid, the person's own node.
+        out.push({ key: 'clip', display_name: 'CLIP on the shared node (Link)', kind: 'machine-embed', status: 'active', auth_mode: 'none', secret_ref: null, default_model: config.localClip.model, capabilities: ['embed_image'], timeout_ms: 60000, priority: 5, provider_access: 'OWN_DEPLOYMENT', metadata: { configured_by: 'AI_CLIP_MACHINE', billing_profile: 'free', retention: 'none' } });
+    }
     if (config.httpSeamUrl) {
         out.push({ key: 'http-seam', display_name: 'Local HTTP seam', kind: 'http', status: 'active', base_url: config.httpSeamUrl, auth_mode: 'none', default_model: null, capabilities: [], timeout_ms: 30000, priority: 60, metadata: { configured_by: 'AI_HTTP_SEAM_URL', billing_profile: 'metered' } });
     }
@@ -303,6 +307,13 @@ async function seed({ registry, quotas, config, env = process.env, db }) {
     // Decisions without the Decisions API (2026-11-12): small JSON probabilities, the cheapest healthy structured offer.
     await registry.seedVersioned('route', 'decide.fallback', pool(60000, { constraints: { objective: 'cheapest', latency_class: 'interactive' }, options: { temperature: 0 }, max_output_tokens: 4000, response_format: 'json' }));
     await registry.seedVersioned('route', 'default.embedding', pool(30000, { 'capability': 'embed', constraints: { objective: 'balanced' } }));
+    // Image (and text, in the same space) embeddings (plan 3.3b): only CLIP answers them, and only where it is configured.
+    if (config.localClip && config.localClip.machine) {
+        if (!await registry.getModel('clip', config.localClip.model)) await registry.upsertModel({ provider_key: 'clip', model_key: config.localClip.model, type: 'embedding', metadata: { seeded: true, dimensions: 512 } }, { actor: 'seed' });
+        // Pinned to CLIP: a capability pool would take any text embedder for the `embed` operation, and CLIP's vectors
+        // must only ever be compared with CLIP's.
+        await registry.seedVersioned('route', 'default.image_embedding', pool(60000, { 'capability': null, primary: { provider: 'clip', model: config.localClip.model }, fallbacks: [], constraints: { objective: 'balanced' } }));
+    }
     // Speech (the Exchange speech route): the voice pins the exact offer, so the pool is only the fallback
     // order when no voice is pinned; every provider that declares `speak` may answer it.
     await registry.seedVersioned('route', 'default.speech', pool(60000, { 'capability': 'speak', constraints: { objective: 'balanced' } }));

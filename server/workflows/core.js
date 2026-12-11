@@ -117,7 +117,13 @@ const workflows = [
     },
     {
         key: 'ai.embed', name: 'Embed text', namespace: 'ai',
-        input_schema: OBJ({ compat_routing: { type: 'object' }, max_cost_usd: COMMON.max_cost_usd, input: { anyOf: [STR(32000), { type: 'array', minItems: 1, maxItems: 64, items: STR(32000) }] } }, ['input']),
+        // An item may also be {text} or {image: base64} (plan 3.3b, 12-11): with an image the run takes
+        // default.image_embedding (CLIP on the shared node), texts and images in one space; at most 8 images.
+        input_schema: OBJ({ compat_routing: { type: 'object' }, max_cost_usd: COMMON.max_cost_usd, modality: { enum: ['text', 'image'] }, input: { anyOf: [STR(32000), { type: 'array', minItems: 1, maxItems: 64, items: { anyOf: [
+            STR(32000),
+            { type: 'object', required: ['text'], additionalProperties: false, properties: { text: STR(32000) } },
+            { type: 'object', required: ['image'], additionalProperties: false, properties: { image: { type: 'string', minLength: 4, maxLength: 2796300, pattern: '^(data:image/[a-zA-Z0-9.+-]+;base64,)?[A-Za-z0-9+/=]+$' } } },
+        ] }, maxContains: 8, contains: { type: 'object', required: ['image'] }, minContains: 0 }] } }, ['input']),
         output_schema: OBJ({ vectors: { type: 'array', items: { type: 'array', items: { type: 'number' } } }, dimensions: { type: 'integer' } }, ['vectors', 'dimensions']),
         steps: [{ kind: 'embed', route: 'default.embedding' }], cache_mode: 'private',
     },

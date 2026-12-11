@@ -147,7 +147,9 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
     async function embed({ machine, subject, model, input, signal = null, timeoutMs = 60000 } = {}) {
         if (!enabled) throw new AiError(503, 'machine.unavailable', 'a person\'s own machine cannot be reached from this service (OV_BOT_INTERNAL_URL)');
         if (!MACHINE_RE.test(String(machine)) || !SUBJECT_RE.test(String(subject)) || !model) throw new AiError(422, 'credential.invalid', 'an embedding on a machine names a dev_ machine of a usr_ person and a model');
-        const texts = (Array.isArray(input) ? input : [input]).map((x) => String(x == null ? '' : x));
+        // A text, or (plan 3.3b, CLIP) {text} / {image: base64} as Link's ai plugin 0.6.0 takes them; anything else is text.
+        const texts = (Array.isArray(input) ? input : [input]).map((x) => (x && typeof x === 'object' && !Array.isArray(x) && (typeof x.image === 'string' || typeof x.text === 'string')
+            ? (typeof x.image === 'string' ? { image: x.image } : { text: x.text }) : String(x == null ? '' : x)));
         if (!texts.length) return { vectors: [], model, usage: { input: 0, output: 0, cached: 0 } };
         const body = await post(machine, subject, { model: String(model), input: texts }, { signal, timeoutMs });
         const d = body.data || {};

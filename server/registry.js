@@ -14,11 +14,11 @@ const schemas = require('./schemas');
 const { provenance } = require('./providers/rate-cards');
 
 const PROVIDER_KINDS = ['stub', 'openai', 'responses', 'anthropic', 'http', 'whisper', 'google-tts', 'gemini-tts', 'polly',
-    'elevenlabs', 'fal', 'bfl', 'recraft', 'ideogram', 'deepgram', 'voyage'];
+    'elevenlabs', 'fal', 'bfl', 'recraft', 'ideogram', 'deepgram', 'voyage', 'machine-embed'];
 const BILLING_PROFILES = ['metered', 'subscription', 'payg', 'free', 'byok'];
 // AI Exchange D3: who may resell this offer's capacity. Defaults to UNVERIFIED (migrations/0024).
 const PROVIDER_ACCESS = ['OWN_DEPLOYMENT', 'AUTHORIZED_WHOLESALE', 'CUSTOMER_BYOK', 'RESTRICTED', 'UNVERIFIED'];
-const FEATURES = ['chat', 'complete', 'messages', 'generate', 'summarize', 'classify', 'extract', 'enrich', 'embed', 'vision', 'json', 'tools', 'transcribe', 'image', 'video', 'speech', 'speak', 'rerank', 'web-search', 'image-search'];
+const FEATURES = ['chat', 'complete', 'messages', 'generate', 'summarize', 'classify', 'extract', 'enrich', 'embed', 'vision', 'json', 'tools', 'transcribe', 'image', 'video', 'speech', 'speak', 'rerank', 'web-search', 'image-search', 'embed_image'];
 const LIFECYCLE = ['draft', 'active', 'deprecated', 'archived'];
 const KEY_RE = /^[a-z][a-z0-9_-]*(\.[a-z0-9_-]+)*$/;
 const flag = (v) => v === true || v === 1 || /^(1|true|yes|on)$/i.test(String(v == null ? '' : v));

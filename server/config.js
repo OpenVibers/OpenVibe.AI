@@ -275,6 +275,14 @@ function load(env = process.env) {
             // host's own file, cosine 1.000000 against it): with it, `local`'s embeddings go there too. Unset: the host.
             machineEmbedModel: String(env.AI_LOCAL_EMBED_MACHINE_MODEL || '').trim(),
         },
+        // CLIP on a Link machine (plan 3.3b, 12-11): the provider `clip`, image and text embeddings in one space for private
+        // Find. A Bot machine (dev_…), its owner (usr_…, by default the local model's) and the model's name there.
+        // Unset: no `clip` provider, and an image embedding has no route.
+        localClip: {
+            machine: String(env.AI_CLIP_MACHINE || '').trim(),
+            machineSubject: String(env.AI_CLIP_MACHINE_SUBJECT || env.AI_LOCAL_LLM_MACHINE_SUBJECT || '').trim(),
+            model: String(env.AI_CLIP_MODEL || 'clip-vit-b-32').trim(),
+        },
         // A second local chat server (its own llama.cpp process, another model family): the provider `local2`.
         // Same rules as `local`: no key, never paid, no JSON. Two local offers let a caller pin a match
         // between models without sending either side to a paid provider.
