@@ -267,6 +267,18 @@ async function select({ registry, model, route }) {
         return { kind: 'alias', requested, alias, policy: alias.policy, route: { ...route, constraints } };
     }
     if (!EXACT_ID.test(requested)) {
+        // A model by its provider's own name (12-11): Codes' goal check sends "deepseek-chat", hosted Claude Code always
+        // sends its own "claude-sonnet-5-5", and Actor names its free model; with the catalog on, all of them answered
+        // ai.model_not_found. A name that active providers serve as their model (or "provider/model") runs on those
+        // offers, as it did before the catalog; a name nobody serves is still refused.
+        const named = requested ? (await entries({ registry })).filter((x) => x.row.status === 'active' && x.provider.status === 'active'
+            && (x.row.model_key === requested || `${x.provider.key}/${x.row.model_key}` === requested)) : [];
+        if (named.length) {
+            return {
+                kind: 'exact', requested, id: requested, policy: 'exact', route,
+                offers: named.map((x) => ({ provider: x.provider.key, model: x.row.model_key, row: x.row, providerRecord: x.provider })),
+            };
+        }
         throw new AiError(404, 'ai.model_not_found', `no model ${requested || '(none)'}: send an exact id <org>/<model>[:<quant>]@<revision> or one of ${ALIASES.map((a) => a.id).join(', ')}`);
     }
     const found = await exactOffers({ registry, id: requested });
