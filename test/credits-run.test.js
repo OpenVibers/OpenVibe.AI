@@ -710,6 +710,12 @@ t.test('a person lets one service spend their Vibes: its runs for them hold thei
             workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'x' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person' } });
         assert.strictEqual(other.body.run.error.code, 'ai.allowance_spent');
 
+        // The cap is per task (the run token), not per call: a task that has spent it is refused (12-11).
+        const jti = JSON.parse(Buffer.from(service.split('.')[1], 'base64url').toString()).jti;
+        await h.spendConsents.addTaskSpend(jti, PERSON, 'live', 0.6);   // $0.60 with the margin is past the 50 Vibes cap
+        const capped = await run({ pay: 'person' });
+        assert.strictEqual(capped.body.run ? capped.body.run.error && capped.body.run.error.code : capped.body.code, 'ai.task_cap_reached', JSON.stringify(capped.body).slice(0, 300));
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 2, 'no hold past the task cap');
         // No: the yes is gone, so is the hold.
         const no = await request(h.base, 'DELETE', '/api/v1/me/spend/live', { tok: me });
         assert.strictEqual(no.status, 200, no.text);
