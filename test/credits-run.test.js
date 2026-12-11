@@ -1,4 +1,5 @@
 'use strict';
+const contractsLib = require('openvibe-contracts');
 // AI Exchange F / P7 + D12 end to end, against a fake Billing. A paid managed request holds Balance before the
 // provider runs: an app against its project's Balance (subject app + project_id, no Network lookup) and a person
 // against their personal Balance (no project_id). max_cost_usd clamps the output; a pricier managed fallback
@@ -694,6 +695,8 @@ t.test('a person lets one service spend their Vibes: its runs for them hold thei
         const holds = billing.calls.filter((c) => c.path === '/internal/credits/holds');
         assert.strictEqual(holds.length, 1);
         assert.deepStrictEqual(holds[0].body.subject, { type: 'user', id: PERSON }, 'their own Balance');
+        assert.strictEqual(holds[0].body.for_service, 'live', 'the hold names the service their yes paid for (their wallet line shows it)');
+        assert.ok(contractsLib.validate('billing.credit-hold-create-request@1', holds[0].body).valid, 'a hold Billing takes');
         assert.ok(BigInt(holds[0].body.max_nano_usd || holds[0].body.held_nano_usd || '0') <= 500000000n, `never above their cap of 50 Vibes: ${JSON.stringify(holds[0].body)}`);
 
         // A harness that cannot add a body field (Codes' Claude Code) asks in a header on the compatible routes.
