@@ -317,7 +317,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
      * dynamic alias turns into the same route with that policy's placement constraints. With the flag off this is
      * never called, so today's route selection is unchanged.
      */
-    async function selectedRoute(base, input) {
+    async function selectedRoute(base, input, ctx = {}) {
         if (input.compat_routing) {
             const routing = require('../exchange/compat-routing');
             const source = input.compat_routing;
@@ -335,12 +335,18 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
                     if (!provider || row.status !== 'active' || provider.status !== 'active') continue;
                     const wantedType = base.capability === 'embed' ? 'embedding' : base.capability === 'image' ? 'image' : 'chat';
                     if (row.type !== wantedType && !(wantedType === 'chat' && row.type === 'vision')) continue;
-                    if (!modelCatalog.managedAccessAllowed(provider) || provider.metadata?.hidden || provider.metadata?.synthetic) continue;
+                    // OpenVibe's own services (Blog's covers, Live's pictures) use a provider inside our products: first-party use,
+                    // not resale, as accessOffered says for the native routes (12-11: Blog's covers through this compatible route
+                    // were refused every image offer, "No requested model is available"; Codex's terms review of the image hosts
+                    // found them RESTRICTED: first-party use only). An outside caller still gets only what the network may resell.
+                    const firstParty = ctx && ctx.requesterType === 'service';
+                    if ((!firstParty && !modelCatalog.managedAccessAllowed(provider)) || provider.metadata?.hidden || provider.metadata?.synthetic) continue;
                     // A listed id routes in every form the lists show it (12-07: /v1/models listed gemini/gemma-4-26b-a4b-it, the
                     // provider's own key and model, and asking for it answered 404 because only the canonical id matched).
                     if (!dynamic && ![require('../exchange/catalog').canonicalOf(row, provider), row.metadata?.id, `${row.provider_key}/${row.model_key}`].includes(entry.model)) continue;
                     if (row.metadata?.hidden || row.metadata?.synthetic || row.metadata?.restricted || row.metadata?.byok) continue;
-                    if (['CUSTOMER_BYOK', 'RESTRICTED'].includes(row.provider_access || row.metadata?.provider_access)) continue;
+                    const access = row.provider_access || row.metadata?.provider_access;
+                    if (access === 'CUSTOMER_BYOK' || (access === 'RESTRICTED' && !firstParty)) continue;
                     offers.push({ provider: row.provider_key, model: row.model_key, group, variant: entry.variant });
                 }
             }
@@ -393,7 +399,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             return { stepKind: 'llm', operation: step.operation || 'chat', route: p.route, maxTokens: p.req.maxTokens, bodyFor, prompt: lastUserText(p.req.messages) };
         }
         if (step.kind === 'complete') {
-            const { route } = await selectedRoute(await routeFor(step.route || 'default.chat'), input);
+            const { route } = await selectedRoute(await routeFor(step.route || 'default.chat'), input, ctx);
             const openai = {};
             for (const k of ['messages', 'tools', 'tool_choice', 'parallel_tool_calls', 'response_format', 'stop', 'seed', 'top_p', 'presence_penalty', 'frequency_penalty']) {
                 if (input[k] !== undefined) openai[k] = input[k];
@@ -425,7 +431,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
 
     /** complete: the OpenAI Chat Completions request as the caller wrote it (ai.complete), to an upstream that speaks it. */
     async function completeStep(step, input, wf, run, ctx) {
-        const { route, selection } = await selectedRoute(await routeFor(step.route || 'default.chat'), input);
+        const { route, selection } = await selectedRoute(await routeFor(step.route || 'default.chat'), input, ctx);
         // Media-backed files on the turn (ai.file@1) become text or image content for this call only.
         const turn = Array.isArray(input.files) && input.files.length
             ? await fileInputs.attachFiles(input, fetcher, { signal: ctx.signal, format: 'openai', vision: true, transcribe: transcribeAttachment })
@@ -474,7 +480,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
      * upstream that speaks that format. The run's output is the message (consumed by server/api/messages.js).
      */
     async function messagesStep(step, input, wf, run, ctx) {
-        const { route, selection } = await selectedRoute(await routeFor(step.route || 'default.messages'), input);
+        const { route, selection } = await selectedRoute(await routeFor(step.route || 'default.messages'), input, ctx);
         // Media-backed files on the turn (ai.file@1): text parts, or base64 image sources for a vision model.
         const turn = Array.isArray(input.files) && input.files.length
             ? await fileInputs.attachFiles(input, fetcher, { signal: ctx.signal, format: 'anthropic', vision: true, transcribe: transcribeAttachment })
@@ -533,7 +539,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         // are plain texts again.
         const given = Array.isArray(input.input) ? input.input : [input.input];
         const images = input.modality === 'image' || given.some((x) => x && typeof x === 'object' && typeof x.image === 'string');
-        const { route, selection } = await selectedRoute(await routeFor(images ? 'default.image_embedding' : (step.route || 'default.embedding')), input);
+        const { route, selection } = await selectedRoute(await routeFor(images ? 'default.image_embedding' : (step.route || 'default.embedding')), input, ctx);
         const inputs = images ? given : given.map((x) => (x && typeof x === 'object' && typeof x.text === 'string' ? x.text : x));
         const exec = await pool.execute(route, 'embed', { input: inputs, timeoutMs: route.timeout_ms || 30000 }, { ...ctx, ...selectionCtx(selection), routeKey: route.key, routeVersion: route.version, promptHash: null });
         const vectors = exec.result.vectors || [];
@@ -542,11 +548,11 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
     }
 
     async function imageStep(step, input, wf, run, ctx) {
-        const { route, selection } = await selectedRoute(await routeFor(step.route || 'default.image'), input);
+        const { route, selection } = await selectedRoute(await routeFor(step.route || 'default.image'), input, ctx);
         const prompt = String(input.prompt || '').trim();
         if (!prompt) throw new AiError(422, 'input.invalid', 'image needs a prompt');
         const req = { prompt, size: input.size || (step.params && step.params.size) || (config.image && config.image.size) || null, n: Math.max(1, Math.min(Number(input.n) || 1, 4)), timeoutMs: route.timeout_ms || 120000 };
-        const exec = await pool.execute(route, 'image', req, { ...ctx, ...(input.compat_routing ? { freeOnly: true } : {}), ...selectionCtx(selection), routeKey: route.key, routeVersion: route.version, promptHash: sha256({ p: prompt }) });
+        const exec = await pool.execute(route, 'image', req, { ...ctx, ...(input.compat_routing && !(ctx && ctx.requesterType === 'service') ? { freeOnly: true } : {}), ...selectionCtx(selection), routeKey: route.key, routeVersion: route.version, promptHash: sha256({ p: prompt }) });
         const images = (exec.result.images || []).filter(i => i && (i.b64 || i.url));
         if (!images.length) throw new AiError(502, 'output.invalid', 'no image was returned');
         return { output: { images: images.map(i => ({ b64: i.b64 || null, url: i.url || null })), count: images.length }, exec, route };
@@ -559,7 +565,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
      * characters (the voice models' rate cards price `in_per_mtok` per million characters).
      */
     async function speakStep(step, input, wf, run, ctx) {
-        const { route, selection } = await selectedRoute(await routeFor(step.route || 'default.speech'), input);
+        const { route, selection } = await selectedRoute(await routeFor(step.route || 'default.speech'), input, ctx);
         const { VOICES } = require('../providers/speech');
         const voice = String(input.voice || '');
         const entry = VOICES[voice];
