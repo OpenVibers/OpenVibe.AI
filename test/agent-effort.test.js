@@ -84,9 +84,13 @@ t.test('routes retain requested effort and ladder; invalid effort never creates 
         assert.strictEqual((await request(h.base, 'POST', '/v1/messages', { tok, body: { model: 'claude-sonnet-5-5', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }], thinking: { budget_tokens: 1000 } } })).status, 400);
         // A request outside the workflow's contract says where (12-10: Claude Code showed only "input does not match
         // ai.messages v5"): the path and the rule, never a value.
-        const many = await request(h.base, 'POST', '/v1/messages', { tok, body: { max_tokens: 64, messages: [{ role: 'user', content: 'hi' }], tools: Array.from({ length: 129 }, (_, i) => ({ name: `t${i}`, input_schema: { type: 'object' } })) } });
+        const many = await request(h.base, 'POST', '/v1/messages', { tok, body: { max_tokens: 64, messages: [{ role: 'user', content: 'hi' }], tools: Array.from({ length: 513 }, (_, i) => ({ name: `t${i}`, input_schema: { type: 'object' } })) } });
         assert.strictEqual(many.status, 422, many.text);
-        assert.match(many.text, /input does not match ai\.messages v\d+: \/tools must NOT have more than 128 items/);
+        assert.match(many.text, /input does not match ai\.messages v\d+: \/tools must NOT have more than 512 items/);
+        // Claude Code's own shape (12-11, a captured request: hosted Claude Code got 422 on its first call): a role
+        // "system" message inside `messages`, 21 tools, max_tokens 128000. It is answered, not refused.
+        const cc = await request(h.base, 'POST', '/v1/messages', { tok, body: { max_tokens: 128000, messages: [{ role: 'user', content: [{ type: 'text', text: 'say hi' }] }, { role: 'system', content: [{ type: 'text', text: 'a reminder from the harness' }] }], tools: Array.from({ length: 21 }, (_, i) => ({ name: `t${i}`, input_schema: { type: 'object' } })) } });
+        assert.strictEqual(cc.status, 200, cc.text);
     } finally { await h.stop(); }
 });
 t.test('owner role policy is audited; reviewer stays in a different family; auto reads defaults', async () => {
