@@ -87,8 +87,21 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
      * paid on one token so far, in nano-USD (the charge, counted from the run's cost and the margin, rounded up).
      */
     const MARGIN = 1.05;   // the charge is the cost and a small margin (AI +3 %); counted a little high, never low
-    async function taskSpent(jti) {
+    /** The task a run token is an attempt of (its registered budget's task_ref), or null. */
+    async function taskRefOf(jti) {
+        try { const r = await db.prepare('SELECT task_ref FROM run_budgets WHERE jti = ?').get(String(jti)); return (r && r.task_ref) || null; } catch { return null; }
+    }
+    /**
+     * What a person's yes has paid on this task: every attempt of the same task (12-12: Codes names it with each attempt's
+     * budget), else this run token alone.
+     */
+    async function taskSpent(jti, subject = null) {
         if (!jti) return 0n;
+        const ref = await taskRefOf(jti);
+        if (ref && SUBJECT_RE.test(String(subject || ''))) {
+            const row = await db.prepare('SELECT COALESCE(SUM(spent_nano), 0) AS n FROM spend_task_spend WHERE task_ref = ? AND subject = ?').get(ref, String(subject));
+            return row ? BigInt(String(row.n)) : 0n;
+        }
         const row = await db.prepare('SELECT spent_nano FROM spend_task_spend WHERE jti = ?').get(String(jti));
         return row ? BigInt(String(row.spent_nano)) : 0n;
     }
@@ -97,9 +110,10 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
         if (!jti || !SUBJECT_RE.test(String(subject || '')) || !(cost > 0)) return;
         const nano = BigInt(Math.ceil(cost * MARGIN * 1e9));
         const now = new Date(clock.now()).toISOString();
-        await db.prepare(`INSERT INTO spend_task_spend (jti, subject, service, spent_nano, updated_at) VALUES (?, ?, ?, ?, ?)
+        const ref = await taskRefOf(jti);
+        await db.prepare(`INSERT INTO spend_task_spend (jti, subject, service, spent_nano, updated_at, task_ref) VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT (jti) DO UPDATE SET spent_nano = spend_task_spend.spent_nano + excluded.spent_nano, updated_at = excluded.updated_at`)
-            .run(String(jti), subject, String(service || ''), String(nano), now);
+            .run(String(jti), subject, String(service || ''), String(nano), now, ref);
         // A token lives two hours: rows older than two days are done with.
         if (Math.random() < 0.02) await db.prepare("DELETE FROM spend_task_spend WHERE updated_at < now() - interval '2 days'").run().catch(() => {});
     }

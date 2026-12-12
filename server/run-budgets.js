@@ -35,6 +35,8 @@ function createRunBudgets(db, { clock = { now: () => Date.now() } } = {}) {
         ON CONFLICT (jti) DO NOTHING`);
     const bump = db.prepare('UPDATE run_budgets SET spent_usd = spent_usd + ?, spent_tokens = spent_tokens + ?, updated_at = ? WHERE jti = ?');
     const drop = db.prepare('DELETE FROM run_budgets WHERE jti = ?');
+    // 12-12: the task a run token is an attempt of (task_ref), set once with its budget.
+    const setRef = db.prepare('UPDATE run_budgets SET task_ref = ? WHERE jti = ? AND task_ref IS NULL');
 
     /** The budget a number is: null, or a finite number above zero. */
     function asLimit(value) {
@@ -63,7 +65,7 @@ function createRunBudgets(db, { clock = { now: () => Date.now() } } = {}) {
      * @param {number|null} [what.budgetTokens] the tokens the run may spend
      * @param {number|null} [what.expiresAt] epoch seconds: the token's expiry
      */
-    async function register({ jti, budgetUsd = null, budgetTokens = null, expiresAt = null }) {
+    async function register({ jti, budgetUsd = null, budgetTokens = null, expiresAt = null, taskRef = null }) {
         if (!jti) return null;
         const usd = asLimit(budgetUsd);
         const tokens = asLimit(budgetTokens);
@@ -72,9 +74,11 @@ function createRunBudgets(db, { clock = { now: () => Date.now() } } = {}) {
         // Set once: the first registration wins. The same numbers again are an idempotent retry; other numbers are a
         // conflict the caller is told about, never an update.
         await put.run(jti, usd, tokens == null ? null : Math.round(tokens), exp, nowIso(), nowIso());
+        if (taskRef) await setRef.run(String(taskRef), jti);
         const row = await getRow.get(jti);   // the row as it is stored: a budget that expired already is still a budget
         const same = row && Number(row.budget_usd == null ? -1 : row.budget_usd) === (usd == null ? -1 : usd)
-            && Number(row.budget_tokens == null ? -1 : row.budget_tokens) === (tokens == null ? -1 : Math.round(tokens));
+            && Number(row.budget_tokens == null ? -1 : row.budget_tokens) === (tokens == null ? -1 : Math.round(tokens))
+            && (!taskRef || row.task_ref === String(taskRef));
         return same ? row : { ...row, conflict: true };
     }
 
