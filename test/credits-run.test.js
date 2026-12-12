@@ -661,6 +661,39 @@ t.test('a Plus member pays the usual margin on the same offer', async () => {
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+// The cap counts every attempt of a task (12-12, plan item 17): Codes names the task (task_ref) with each attempt's run token
+// budget, so a retried task stops at the person's cap instead of starting again from nothing. A token with no task counts
+// alone, as before; a token's task is set once.
+t.test('the task cap sums every attempt Codes names for the task; an unnamed token counts alone', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up);
+        const codes = token('codes', ALL);
+        const reg = (jti, body) => request(h.base, 'PUT', `/api/v1/run-budgets/${jti}`, { tok: codes, body });
+        const a1 = await reg('run-a1', { budget_usd: 1, task_ref: 'codes:tsk_1' });
+        assert.strictEqual(a1.status, 200, a1.text);
+        assert.strictEqual(a1.body.task_ref, 'codes:tsk_1');
+        assert.strictEqual((await reg('run-a2', { budget_usd: 1, task_ref: 'codes:tsk_1' })).status, 200);
+        assert.strictEqual((await reg('run-x1', { budget_usd: 1 })).status, 200);
+        assert.strictEqual((await reg('run-x2', { budget_usd: 1 })).status, 200);
+        assert.strictEqual((await reg('run-bad', { budget_usd: 1, task_ref: 'not a task' })).status, 422, 'a task_ref is <service>:<id>');
+        assert.strictEqual((await reg('run-a1', { budget_usd: 1, task_ref: 'codes:tsk_2' })).status, 409, "a token's task is set once");
+        await h.spendConsents.addTaskSpend('run-a1', PERSON, 'codes', 0.3);
+        await h.spendConsents.addTaskSpend('run-a2', PERSON, 'codes', 0.2);
+        await h.spendConsents.addTaskSpend('run-x1', PERSON, 'codes', 0.3);
+        await h.spendConsents.addTaskSpend('run-x2', PERSON, 'codes', 0.2);
+        const x1 = await h.spendConsents.taskSpent('run-x1', PERSON);
+        const x2 = await h.spendConsents.taskSpent('run-x2', PERSON);
+        assert.ok(x1 > 0n && x2 > 0n);
+        assert.strictEqual(await h.spendConsents.taskSpent('run-a2', PERSON), x1 + x2, 'the second attempt sees what the first spent');
+        assert.strictEqual(await h.spendConsents.taskSpent('run-a1', PERSON), x1 + x2, 'and so does the first');
+        assert.strictEqual(await h.spendConsents.taskSpent('run-x2', PERSON), x2, 'a token with no task counts alone');
+        assert.strictEqual(await h.spendConsents.taskSpent('run-a2', 'usr_01HZZZZZZZZZZZZZZZZZZZZZZZ'), 0n, "another person's spend on the same task name is not theirs");
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 // "You start it, your Vibes pay" (12-11, server/spend-consents.js): the person says yes for one service, with their own
 // token; that service's runs for them may then hold their Balance (pay: 'person', or once the free allowance is spent),
 // never above their cap a run, never without the yes, never while Credits is off for them.

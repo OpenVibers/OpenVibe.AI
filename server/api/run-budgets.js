@@ -15,6 +15,12 @@ const express = require('express');
 const { AiError } = require('../util');
 
 const JTI_RE = /^[A-Za-z0-9_.:-]{1,200}$/;
+const TASK_REF_RE = /^[a-z][a-z0-9-]{0,30}:[A-Za-z0-9_.:-]{1,160}$/;
+function taskRefOf(v) {
+    const s = String(v);
+    if (!TASK_REF_RE.test(s)) throw new AiError(422, 'input.invalid', 'task_ref is <service>:<task id>');
+    return s;
+}
 
 function runBudgetsRouter({ runBudgets, auth, log = console, sendError }) {
     const r = express.Router();
@@ -47,6 +53,8 @@ function runBudgetsRouter({ runBudgets, auth, log = console, sendError }) {
                 budgetUsd: body.budget_usd == null ? null : Number(body.budget_usd),
                 budgetTokens: body.budget_tokens == null ? null : Number(body.budget_tokens),
                 expiresAt: body.expires_at == null ? null : Number(body.expires_at),
+                // 12-12: the task this run token is an attempt of, so a person's cap counts the whole task (codes:<id>).
+                taskRef: body.task_ref == null || body.task_ref === '' ? null : taskRefOf(body.task_ref),
             });
             if (!row) throw new AiError(422, 'input.invalid', 'a budget needs dollars or tokens');
             if (row.conflict) throw new AiError(409, 'ai.run_budget.exists', 'this run token already has a different budget; a budget is set once, when the token is minted');
@@ -55,6 +63,7 @@ function runBudgetsRouter({ runBudgets, auth, log = console, sendError }) {
                 budget_usd: row.budget_usd == null ? null : Number(row.budget_usd),
                 budget_tokens: row.budget_tokens == null ? null : Number(row.budget_tokens),
                 expires_at: Number(row.expires_at),
+                ...(row.task_ref ? { task_ref: row.task_ref } : {}),
             });
         } catch (err) { sendError(res, err, req.ov, log); }
     });

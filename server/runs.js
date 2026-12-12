@@ -460,10 +460,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             spendConsent = await spendConsents.get(runPerson, String(requester.id || '')).catch(() => null);
         }
         const askedPaid = body.pay === 'person' || (options && options.pay === 'person');
-        // The cap is per task (the run token: one per Codes attempt), what the yes has paid on it so far counted (12-11).
+        // The cap is per task, what the yes has paid on it so far counted (12-11): every attempt of the task when its
+        // budget names the task (12-12, task_ref), else this run token (one per Codes attempt).
         let spendLeft = null;
         if (spendConsent) {
-            const taskSpent = principal.jti ? await spendConsents.taskSpent(principal.jti).catch(() => 0n) : 0n;
+            const taskSpent = principal.jti ? await spendConsents.taskSpent(principal.jti, runPerson).catch(() => 0n) : 0n;
             spendLeft = spendConsent.task_cap_nano - taskSpent;
             if (spendLeft <= 0n) {
                 if (askedPaid) throw new AiError(402, 'ai.task_cap_reached', `This task has spent the ${Number(spendConsent.task_cap_nano / 10000000n)} Vibes they allow a task. They can raise it at openvibe.exchange/privacy/spending.`, { cap_vibes: Number(spendConsent.task_cap_nano / 10000000n) });
