@@ -41,6 +41,20 @@ function extractDescription(text, maxLen) {
     const t = text.trim();
     return /^[{[]/.test(t) ? '' : t.slice(0, maxLen);
 }
+/**
+ * A field of a JSON answer cut off mid string (12-12: 25 of Live's 130 streamer overviews were stored as the whole JSON,
+ * {"line":"…","overview":"… In the living room, fri, because a cut answer failed to parse and was taken as prose). The
+ * string's text, decoded; a cut one ends at its last full sentence. null when the field is not there.
+ */
+function cutJsonField(text, key) {
+    const m = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)("?)`).exec(String(text || ''));
+    if (!m) return null;
+    let s = m[1].replace(/\\$/, '');
+    try { s = JSON.parse(`"${s}"`); } catch { s = s.replace(/\\n/g, ' ').replace(/\\"/g, '"'); }
+    s = s.trim();
+    if (!m[2]) { const end = Math.max(s.lastIndexOf('. '), s.lastIndexOf('! '), s.lastIndexOf('? ')); if (end > 40) s = s.slice(0, end + 1); }
+    return s || null;
+}
 function extractTags(text, maxTags) {
     const j = parseJsonLoose(text);
     if (j && Array.isArray(j.tags)) return j.tags.slice(0, maxTags).map(String);
@@ -615,6 +629,15 @@ const POSTPROCESS = {
         if (j && typeof j.overview === 'string' && j.overview.trim()) {
             const overview = plainProse(j.overview, 4000);
             const line = typeof j.line === 'string' ? plainProse(j.line, 140) : '';
+            return overview ? { overview, ...(line ? { line } : {}) } : null;
+        }
+        // A JSON answer cut off before its end (12-12): its fields one by one; never the JSON itself as the prose.
+        if (/^\s*[{[]/.test(String(r.text || ''))) {
+            const cutOverview = cutJsonField(r.text, 'overview');
+            if (!cutOverview) return null;
+            const cutLine = cutJsonField(r.text, 'line');
+            const overview = plainProse(cutOverview, 4000);
+            const line = cutLine ? plainProse(cutLine, 140) : '';
             return overview ? { overview, ...(line ? { line } : {}) } : null;
         }
         const overview = plainProse(r.text, 4000);
