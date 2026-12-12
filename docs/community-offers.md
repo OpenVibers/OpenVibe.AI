@@ -1,5 +1,12 @@
 # Community AI offers ("Offer to the network")
 
+**In plain words (for anyone asking what this is):** nothing is shared unless the person who owns a computer installs
+OpenVibe Link, turns **Offer to the network** on for that computer, and picks which models, hours and price; a caller
+also has to ask for community capacity on each request. The offering computer sees the prompts it answers and nothing
+else of the caller's, and switching the offer off stops new requests going there. A visit to any OpenVibe site never
+uses anyone's computer for this. The whole picture, for people rather than developers:
+[How OpenVibe works](https://openvibe.network/how-it-works) (12-12, plan 10n).
+
 The design's community machines (`EXCHANGE-REMAKE-2026-11-06.md`, plan §3, stage 4): a person turns on **Offer to the
 network** in OpenVibe Link's `ai` plugin and their local models (Ollama, LM Studio, llama.cpp) or GPU become capacity
 OpenVibe.AI can place inference on. It is opt-in twice — the owner turns the offer on, and the caller asks for community
