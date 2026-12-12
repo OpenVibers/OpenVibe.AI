@@ -175,8 +175,49 @@ function sentences(text, max) {
     return end > max / 3 ? head.slice(0, end + 1).trim() : `${head.slice(0, max - 1).trim()}…`;
 }
 
-function extractive(facts, highlights) {
-    const parts = [facts.join(' ')];
+/**
+ * Up to `max` moments worth a look (12-12, the owner: uploads should have "all the AI analysis … like our live shit
+ * does"; a silent video got only measurements): the middle of each scene, the longest first when there are more scenes
+ * than frames, a long scene given more than one; never inside a black stretch; in time order.
+ */
+function framesAt(scenes, duration, black, max = 6) {
+    const isBlack = (t) => (black || []).some((b) => t >= b.start && t <= b.end);
+    const spans = (scenes && scenes.length ? scenes : [{ start: 0, end: duration }]).filter((s) => s.end - s.start >= 0.5);
+    let picks = [];
+    if (spans.length >= max) picks = spans.slice().sort((a, b) => (b.end - b.start) - (a.end - a.start)).slice(0, max).map((s) => (s.start + s.end) / 2);
+    else {
+        const total = spans.reduce((n, s) => n + (s.end - s.start), 0) || 1;
+        for (const s of spans) {
+            const k = Math.max(1, Math.round((max * (s.end - s.start)) / total));
+            for (let i = 0; i < k; i++) picks.push(s.start + ((s.end - s.start) * (i + 1)) / (k + 1));
+        }
+    }
+    return [...new Set(picks.filter((t) => t > 0 && t < duration && !isBlack(t)).map((t) => Math.round(t * 10) / 10))].sort((a, b) => a - b).slice(0, max);
+}
+
+/** A vision model's answer about one frame: { description, tags } from its JSON (a fenced block or bare), or null. */
+function frameAnswer(text) {
+    const raw = String(text || '').trim();
+    const m = /\{[\s\S]*\}/.exec(raw);
+    if (!m) return null;
+    let j; try { j = JSON.parse(m[0]); } catch { return null; }
+    const description = String((j && j.description) || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+    if (!description) return null;
+    const tags = [...new Set((Array.isArray(j.tags) ? j.tags : []).map((x) => String(x || '').toLowerCase().replace(/[^\p{L}\p{N} &'-]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40)).filter(Boolean))].slice(0, 8);
+    return { description, tags };
+}
+
+/** The tags of every frame, most seen first. */
+function tagsOf(seen) {
+    const n = new Map();
+    for (const f of seen || []) for (const t of f.tags || []) n.set(t, (n.get(t) || 0) + 1);
+    return [...n.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([t]) => t).slice(0, 16);
+}
+
+function extractive(facts, highlights, seen = []) {
+    // What the picture shows leads, when it was looked at: a video's overview says what it is, then what was measured.
+    const looked = (seen || []).filter((f) => f.description).slice(0, 3);
+    const parts = looked.length ? [`What it shows: ${looked.map((f) => f.description.replace(/[.!?]+$/, '')).join('; ')}.`, facts.join(' ')] : [facts.join(' ')];
     const quoted = highlights.filter((h) => h.excerpt).slice(0, 3);
     if (quoted.length) parts.push(`Highlights: ${quoted.map((h) => `${clock(h.start)}–${clock(h.end)} (${h.reasons.join(', ')}): "${h.excerpt.slice(0, 160)}"`).join('; ')}.`);
     else if (highlights.length) parts.push(`Highlights: ${highlights.slice(0, 5).map((h) => `${clock(h.start)}–${clock(h.end)} (${h.reasons.join(', ')})`).join('; ')}.`);
@@ -272,9 +313,62 @@ function createMediaAnalysis({ registry, pool, fetcher, quotas, config = {}, spa
         return Math.min(ma.maxBytes || 4 * 1024 ** 3, room);
     }
 
-    async function overview({ step, input, wf, run: runRow, ctx, facts, highlights, transcript, gaps }) {
+    /** One frame at `t` seconds as a JPEG at most 640 px wide (null when it cannot be read). */
+    function grab(file, t, signal) {
+        return new Promise((resolve) => {
+            let ch; const chunks = []; let size = 0;
+            try {
+                ch = spawnImpl('nice', ['-n', '15', ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error', '-ss', String(t), '-i', file, '-frames:v', '1',
+                    '-vf', "scale='min(640,iw)':-2", '-f', 'image2', '-c:v', 'mjpeg', '-q:v', '5', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] });
+            } catch { return resolve(null); }
+            const kill = () => { try { ch.kill('SIGKILL'); } catch { /* */ } };
+            const timer = setTimeout(kill, 30000);
+            if (signal) signal.addEventListener('abort', kill, { once: true });
+            ch.stdout.on('data', (c) => { size += c.length; if (size <= 2e6) chunks.push(c); });
+            ch.on('error', () => { clearTimeout(timer); resolve(null); });
+            ch.on('close', (code) => { clearTimeout(timer); resolve(code === 0 && size > 0 && size <= 2e6 ? Buffer.concat(chunks) : null); });
+        });
+    }
+
+    /**
+     * What the picture shows (input.vision, the caller's choice: it is a few vision calls, about $0.0001 each on the shared
+     * pool, the route Live's stream frames use): a frame of each scene described by the vision route, never a stub's
+     * made-up words. → { seen: [{ t, description, tags }], exec } or null when not asked.
+     */
+    async function look({ step: stepDef, input, ctx, file, duration, scenes, signals, gaps }) {
+        if (input.vision !== true) return null;
+        const route = await registry.resolveRoute(stepDef.vision_route || 'background.vision');
+        const template = await registry.activeTemplate(stepDef.frame_template || 'media.analyze.frame');
+        if (!route || route.disabled || !template) { gaps.push('No vision route (background.vision) or frame template: the picture was not looked at.'); return null; }
+        const times = framesAt(scenes, duration, signals.black, duration < 60 ? 4 : 6);
+        const seen = []; let exec = null; let failed = 0; let lastErr = null;
+        for (const t of times) {
+            if (ctx.signal && ctx.signal.aborted) break;
+            const jpg = await grab(file, t, ctx.signal);
+            if (!jpg) { failed++; continue; }
+            const vars = { at: clock(t), length: clock(duration) };
+            const req = { system: [{ text: render(template.system_prompt, vars).trim(), cache: true }], messages: [{ role: 'user', content: render(template.user_prompt, vars) }],
+                image: { base64: jpg.toString('base64'), mediaType: 'image/jpeg' }, json: null, maxTokens: 220, temperature: 0.2, timeoutMs: 45000 };
+            try {
+                const ex = await pool.execute(route, 'chat', req, { ...ctx, routeKey: route.key, routeVersion: route.version, promptHash: null });
+                const got = ex && !ex.synthetic ? frameAnswer(ex.result && ex.result.text) : null;
+                if (!got) { failed++; continue; }
+                exec = ex;
+                seen.push({ t: r2(t), description: got.description, tags: got.tags });
+            } catch (e) {
+                if (ctx.signal && ctx.signal.aborted) throw e;
+                failed++; lastErr = e;
+            }
+        }
+        if (failed && !seen.length) gaps.push(`The picture was not looked at: ${failed} frame(s) got no description${lastErr ? ` (${lastErr.code || lastErr.message})` : ''}.`);
+        else if (failed) gaps.push(`${failed} of ${times.length} frames got no description.`);
+        return { seen, exec };
+    }
+
+    async function overview({ step, input, wf, run: runRow, ctx, facts, highlights, transcript, gaps, seen = [] }) {
         const template = await registry.activeTemplate(step.template || 'media.analyze.overview');
         const vars = {
+            seen: seen.length ? seen.map((f) => `${clock(f.t)} ${f.description}`).join('\n') : '(the picture was not looked at)',
             facts: facts.join('\n'),
             highlights: highlights.map((h) => `${clock(h.start)}–${clock(h.end)} [${h.reasons.join(', ')}] ${h.excerpt}`).join('\n') || '(none)',
             transcript: (transcript.text || '').slice(0, 8000) || '(no transcript)',
@@ -310,7 +404,7 @@ function createMediaAnalysis({ registry, pool, fetcher, quotas, config = {}, spa
                 }
             }
         } else gaps.push('The overview template media.analyze.overview is missing.');
-        return { overview: { text: extractive(facts, highlights), source: 'extractive' } };
+        return { overview: { text: extractive(facts, highlights, seen), source: 'extractive' } };
     }
 
     async function step(stepDef, input, wf, runRow, ctx) {
@@ -377,13 +471,16 @@ function createMediaAnalysis({ registry, pool, fetcher, quotas, config = {}, spa
             const ratio = transcript.available ? speechRatio(transcript.segments, duration) : null;
             const highlights = highlightsOf({ duration, signals, perSecond, segments: transcript.segments });
             const facts = factsOf({ duration, streams, signals, scenes, highlights, ratio, transcript });
-            const ov = await overview({ step: stepDef, input, wf, run: runRow, ctx, facts, highlights, transcript, gaps });
+            const sight = streams.video ? await look({ step: stepDef, input, ctx, file, duration, scenes, signals, gaps }) : null;
+            const seen = sight ? sight.seen : [];
+            const ov = await overview({ step: stepDef, input, wf, run: runRow, ctx, facts, highlights, transcript, gaps, seen });
             const output = {
                 duration_seconds: r2(info.duration), analyzed_seconds: duration, streams,
                 signals, scenes, transcript, speech_ratio: ratio, highlights, overview: ov.overview, gaps: gaps.slice(0, 20),
             };
-            // The run's provider: the model that wrote the overview, else the speech-to-text engine that ran.
-            return { output, exec: ov.exec || sttExec || null, route: ov.route || null };
+            if (sight) { output.seen = seen; output.tags = tagsOf(seen); }
+            // The run's provider: the model that wrote the overview, else the vision model or the speech-to-text engine.
+            return { output, exec: ov.exec || (sight && sight.exec) || sttExec || null, route: ov.route || null };
         } finally {
             if (handle) handle.release();
             else { try { fs.unlinkSync(file); } catch { /* */ } }
@@ -393,4 +490,4 @@ function createMediaAnalysis({ registry, pool, fetcher, quotas, config = {}, spa
     return { step };
 }
 
-module.exports = { createMediaAnalysis, createSignalParser, parseSignals, scenesOf, highlightsOf, speechRatio, extractive, sentences, clock };
+module.exports = { createMediaAnalysis, createSignalParser, parseSignals, scenesOf, highlightsOf, speechRatio, extractive, sentences, clock, framesAt, frameAnswer, tagsOf };
