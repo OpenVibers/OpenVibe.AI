@@ -26,6 +26,7 @@ const EXAMPLES = {
     'live.paste.describe_image': { title: 'my screenshot', image: { data_url: PNG } },
     'live.paste.summarize_text': { title: 'notes', content: 'A list of things to buy: eggs, milk.' },
     'live.stream.describe_frame': { image: { data_url: PNG } },
+    'network.avatar_tune': { image: { data_url: PNG } },
     'live.stream.summarize': { observations: ['Streamer opens a code editor', 'Streamer fixes a bug'], speech: [{ start_sec: 12, text: 'ok so this function is broken' }], sounds: [{ start_sec: 30, label: 'Laughter', confidence: 0.8 }] },
     'live.streamer.overview': { streamer: { username: 'ann', display_name: 'Ann', bio: 'I code', category: 'desktop', category_inferred: true }, memories: ['coding in rust'], vods: [{ title: 'Rust night', category: 'desktop' }], pastes: [{ title: 'snippet', summary: 'a rust snippet' }] },
     'live.media.overview': { frames: ['a desk', 'a keyboard'], transcript: 'hello chat' },

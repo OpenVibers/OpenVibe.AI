@@ -610,6 +610,12 @@ const POSTPROCESS = {
     'live.paste.summarize_text'(r) {
         return r.text ? { description: r.text.slice(0, 300), tags: [] } : null;
     },
+    // network.avatar_tune (12-12, workflows/avatar.js): the corrections and crop, each inside its range.
+    // An answer without the JSON is "leave it as it is" (worth false): the person keeps their picture, never a guess.
+    'network.avatar_tune'(r) {
+        const { tuneOf } = require('./avatar');
+        return tuneOf(r.json || parseJsonLoose(r.text)) || tuneOf({ worth: false });
+    },
     'live.stream.describe_frame'(r) {
         const description = extractDescription(r.text, 400);
         if (!description) return null;
