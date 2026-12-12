@@ -19,9 +19,19 @@ const templates = [
         key: 'media.analyze.overview', name: 'Media: overview from signals and a transcript',
         description: 'The overview step of media.analyze, for a local model (media.local) or, with a budget, a paid one (media.paid).',
         input_schema: { type: 'object' }, output_schema: { type: 'object' },
-        system_prompt: 'You describe a video or audio recording for its creator, from facts a machine measured and from a speech transcript. Use only what is given. Do not guess what is on screen beyond what the transcript says, and never invent names, numbers or events. Write 2 to 4 plain sentences in English (at most 500 characters): what the recording is about and what happens in it, with the times of the highlights that matter. Do not retell or translate the transcript; quote at most one short phrase (under 60 characters). No markup, no emoji, no preamble.',
-        user_prompt: 'Measured facts:\n{{facts}}\n\nHighlights (time, why, what was said):\n{{highlights}}\n\nTranscript:\n{{transcript}}',
+        system_prompt: 'You describe a video or audio recording for its creator, from facts a machine measured, from what a vision model saw in a few of its frames, and from a speech transcript. Use only what is given. Say what is on screen only from the frames described, and never invent names, numbers or events. Write 2 to 4 plain sentences in English (at most 500 characters): what the recording is about and what happens in it, with the times of the highlights that matter. Do not retell or translate the transcript; quote at most one short phrase (under 60 characters). No markup, no emoji, no preamble.',
+        user_prompt: 'Measured facts:\n{{facts}}\n\nWhat the picture shows (time, what a vision model saw):\n{{seen}}\n\nHighlights (time, why, what was said):\n{{highlights}}\n\nTranscript:\n{{transcript}}',
         default_route: 'media.local', owner: 'media', metadata: {},
+    },
+    {
+        // 12-12 (the owner: uploads should have "all the AI analysis … like our live shit does"): media.analyze looks at a
+        // frame of each scene, as Live's stream frames are looked at (live.stream.describe_frame), on the same route.
+        key: 'media.analyze.frame', name: 'Media: what one frame of a video shows',
+        description: 'The vision step of media.analyze (input vision: true): one frame of a scene, described with a few tags.',
+        input_schema: { type: 'object' }, output_schema: { type: 'object' },
+        system_prompt: 'You describe one frame of a video for the person who made it, so the video can be summarised and found. Say plainly what is visible: people (by what they are doing, never by name), animals, objects, places, text on screen, the activity or game. One or two short sentences, no guessing beyond the picture.',
+        user_prompt: 'This frame is at {{at}} of a {{length}} video. Reply ONLY with JSON: {"description":"what the frame shows, one or two sentences","tags":["3 to 6 short lowercase tags"]}',
+        default_route: 'background.vision', owner: 'media', metadata: { json_name: 'frame' },
     },
 ];
 
@@ -36,6 +46,7 @@ const workflows = [
                 language: { type: 'string', pattern: '^(auto|[a-z]{2})$' },
                 seconds: { type: 'integer', minimum: 0, maximum: 36000, description: 'analyse at most this many seconds from the start (0: all)' },
                 allow_paid: { type: 'boolean', description: 'a paid provider may write the overview when no local model can and a budget allows it' },
+                vision: { type: 'boolean', description: 'look at the picture: a frame of each scene (4 under a minute, else 6) described by the vision route (background.vision); a few cents a hundred videos' },
             },
         },
         output_schema: {
@@ -68,9 +79,12 @@ const workflows = [
                 highlights: ARR({ type: 'object', additionalProperties: false, required: ['start', 'end', 'score', 'reasons', 'excerpt'], properties: { start: NUM, end: NUM, score: NUM, reasons: ARR({ type: 'string', enum: ['loud', 'scene changes', 'speech'] }, 3), excerpt: STR(300) } }, 10),
                 overview: { type: 'object', additionalProperties: false, required: ['text', 'source'], properties: { text: STR(1500), source: { type: 'string', enum: ['local_model', 'paid', 'extractive'] }, provider: { type: ['string', 'null'] }, model: { type: ['string', 'null'] } } },
                 gaps: ARR(STR(300), 20),
+                // With vision: what each looked-at frame shows, and their tags, most seen first.
+                seen: ARR({ type: 'object', additionalProperties: false, required: ['t', 'description', 'tags'], properties: { t: NUM, description: STR(400), tags: ARR(STR(40), 8) } }, 8),
+                tags: ARR(STR(40), 16),
             },
         },
-        steps: [{ kind: 'media_analysis', stt_route: 'live.stt', template: 'media.analyze.overview', local_route: 'media.local', paid_route: 'media.paid' }],
+        steps: [{ kind: 'media_analysis', stt_route: 'live.stt', template: 'media.analyze.overview', local_route: 'media.local', paid_route: 'media.paid', vision_route: 'background.vision', frame_template: 'media.analyze.frame' }],
         // BA1: the route this workflow runs on, and with it the class it may wait in. The step resolves its
         // own routes (the local model, the paid one, speech-to-text); this is the run's own route and the
         // class the router reads: nobody watches a VOD's overview arrive, so it is background work.

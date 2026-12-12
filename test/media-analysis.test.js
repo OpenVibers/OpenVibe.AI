@@ -177,6 +177,54 @@ t.test('local model down: extractive, and it says so; paid only with allow_paid 
     } finally { await h.stop(); await local.close(); await paid.close(); }
 });
 
+t.test('which frames are looked at, and what a vision answer becomes (no FFmpeg needed)', async () => {
+    const scenes = [{ start: 0, end: 8 }, { start: 8, end: 16 }, { start: 16, end: 20 }, { start: 20, end: 28 }];
+    assert.deepStrictEqual(ma.framesAt(scenes, 28, [{ start: 16, end: 20 }], 4), [4, 12, 24], 'the middle of each scene, never a black one');
+    assert.deepStrictEqual(ma.framesAt([], 30, [], 4), [6, 12, 18, 24], 'no cuts: even moments');
+    const spread = ma.framesAt([{ start: 0, end: 2 }, { start: 2, end: 30 }], 30, [], 4);
+    assert.ok(spread.length === 4 && spread[0] === 1 && spread.slice(1).every((t) => t > 2 && t < 30), `a long scene gets more than one (${spread})`);
+    assert.strictEqual(ma.framesAt(Array.from({ length: 10 }, (_, i) => ({ start: i * 10, end: i * 10 + (i === 3 ? 9 : 5) })), 100, [], 6).length, 6, 'at most the cap');
+    assert.deepStrictEqual(ma.frameAnswer('```json\n{"description":"A cat asleep on an orange blanket.","tags":["Cat","blanket","cat","a book!"]}\n```'),
+        { description: 'A cat asleep on an orange blanket.', tags: ['cat', 'blanket', 'a book'] });
+    assert.strictEqual(ma.frameAnswer('I cannot see that.'), null);
+    assert.strictEqual(ma.frameAnswer('{"description":"","tags":[]}'), null);
+    assert.deepStrictEqual(ma.tagsOf([{ tags: ['cat', 'book'] }, { tags: ['cat'] }]), ['cat', 'book']);
+    assert.match(ma.extractive(['Length analysed: 0:30.'], [], [{ t: 4, description: 'A cat asleep on a blanket.' }]), /^What it shows: A cat asleep on a blanket\. Length analysed: 0:30\./,
+        'a silent video\'s overview says what it shows first (MediaHub shows none that starts with the measurements)');
+});
+
+t.test('vision: a frame of each scene is described, and the overview hears it; never a stub, never unasked', async () => {
+    if (!HAS_FFMPEG) return console.log('media-analysis vision: skipped (no ffmpeg/ffprobe)');
+    const images = [];
+    const vision = await seamServer((reqBody) => {
+        const body = reqBody || {};
+        const parts = (body.messages || []).flatMap((m) => (Array.isArray(m.content) ? m.content : []));
+        const img = parts.find((x) => x && x.type === 'image_url');
+        if (img) { images.push(String(img.image_url.url).split(',')[0]); return completion(`{"description":"A test card in grey, frame ${images.length}.","tags":["test card","grey"]}`); }
+        return completion('A grey test card with a tone, a pause and a burst.');
+    });
+    const local = await seamServer(() => completion('A test card video: grey frames, a tone, a pause, then a loud burst.'));
+    const h = await boot({ env: { OV_MEDIA_INTERNAL_URL: mediaBase, AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'qwen-test', AI_STUB_FALLBACK: '0',
+        AI_PROVIDER: 'openai', AI_BASE_URL: `${vision.url}/v1`, AI_API_KEY: 'vision-key', AI_MODEL: 'vision-model', AI_PROVIDER_RETRIES: '0' } });
+    try {
+        let r = await run(h, {});
+        assert.strictEqual(r.body.run.status, 'succeeded', JSON.stringify(r.body.run.error));
+        assert.strictEqual(r.body.run.output.seen, undefined, 'not asked: not looked at');
+        assert.strictEqual(images.length, 0);
+        r = await run(h, { vision: true });
+        const out = r.body.run.output;
+        assert.strictEqual(r.body.run.status, 'succeeded', JSON.stringify(r.body.run.error));
+        assert.deepStrictEqual(out.seen.map((f) => f.t), [4, 12, 24], `a frame of each scene, not the black one: ${JSON.stringify(out.gaps)}`);
+        assert.ok(out.seen.every((f) => /^A test card in grey, frame \d\.$/.test(f.description) && f.tags.includes('test card')));
+        assert.deepStrictEqual(out.tags, ['grey', 'test card']);
+        assert.ok(images.length === 3 && images.every((u) => u === 'data:image/jpeg;base64'), `three JPEG frames went to the vision model (${images})`);
+        const prompt = JSON.stringify(local.last.messages);
+        assert.match(prompt, /What the picture shows/);
+        assert.match(prompt, /0:04 A test card in grey, frame 1\./, 'the overview model sees what the frames show');
+        assert.strictEqual(out.overview.source, 'local_model');
+    } finally { await h.stop(); await local.close(); await vision.close(); }
+});
+
 t.test('too little free disk refuses before downloading', async () => {
     if (!HAS_FFMPEG) return console.log('media-analysis free disk check: skipped (no ffmpeg/ffprobe)');
     let fetched = 0;
