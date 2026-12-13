@@ -12,6 +12,8 @@ t.test('catalogue, personal isolation and admin role gate',async()=>{
  h=await boot({dir:tmpDir()});
  let r=await request(h.base,'GET','/api/v1/tasks');assert.equal(r.status,200,r.text);assert(r.body.tasks.some(t=>t.name==='design.icon'));assert(r.body.tasks.some(t=>t.name==='design.name_effect'&&t.kind==='code'),'the name effect maker has its task');
  const changelogTask=r.body.tasks.find(t=>t.name==='blog.changelog.tag');assert.equal(changelogTask.workflow,'blog.changelog.tag');
+ // 12-13: a member's blog draft runs on the model they choose (Blog plan B4).
+ const draftTask=r.body.tasks.find(t=>t.name==='blog.draft_post');assert.equal(draftTask&&draftTask.workflow,'blog.draft_post');assert.equal(draftTask.kind,'text');
  r=await request(h.base,'PUT','/api/v1/me/choices/design.icon',{tok:svc,body:c('a/b')});assert.equal(r.status,403);
  r=await request(h.base,'PUT','/api/v1/me/choices/design.icon',{tok:user('user'),body:c('a/b')});assert.equal(r.status,200,r.text);
  r=await request(h.base,'GET','/api/v1/admin/task-defaults',{tok:user('user')});assert.equal(r.status,403);
