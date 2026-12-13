@@ -1096,6 +1096,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
     /** Operations served only by registered models of one type (never a provider's default chat model). */
     const MODEL_TYPE = { embed: 'embedding', transcribe: 'stt', image: 'image' };
+    // A model that only embeds, transcribes, speaks, ranks or draws never answers a text request (12-13: the shared
+    // provider's text-embedding-3-small, the cheapest offer, was tried first for Blog's JSON tagging and Design's chat,
+    // and OpenAI answered "You are not allowed to sample from this model" 31 times a day).
+    const NOT_TEXT = new Set(['embedding', 'stt', 'tts', 'rerank', 'image', 'video', 'moderation']);
+    const answersOperation = (row, operation) => !row || !row.type || (MODEL_TYPE[operation] ? row.type === MODEL_TYPE[operation] : !NOT_TEXT.has(row.type));
     const offerId = (provider, model) => (model ? `${provider}:${model}` : provider);
     const splitOfferId = (id) => {
         const i = String(id).indexOf(':');
@@ -1168,6 +1173,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // interactive request; a provider that trains on or retains a prompt never receives a person's
             // private data; a free-only allowance that ended or is spent is not called again.
             const row = model ? await registry.getModel(p.key, model) : null;
+            if (!answersOperation(row, operation)) {
+                traitExcluded.push({ provider: p.key, model, eligible: false, excluded_reason: `a ${row.type} model does not answer ${operation}`, cost: null, latency: null });
+                return;
+            }
             // A trait keeps the offer out of the call, not out of placement: it stays in the pool with its
             // reason (status down, like a credential-less offer), so explain has one entry per placement offer.
             let traitReason = null;
