@@ -761,6 +761,50 @@ t.test('a person lets one service spend their Vibes: its runs for them hold thei
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+// 12-13 (the owner turned Codes on at "$5 a day"): a yes may carry a daily cap beside the per-task one; every task of the
+// service for them today counts, and the hold is never above what is left of the day.
+t.test('a daily cap bounds what one service spends of their Vibes in a day, every task counted', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up);
+        const me = userToken('openvibe.ai');
+        const bad = await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 50, day_cap_vibes: 1000001 } });
+        assert.strictEqual(bad.status, 422, bad.text);
+        const yes = await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 50, day_cap_vibes: 100 } });
+        assert.strictEqual(yes.status, 200, yes.text);
+        assert.strictEqual(yes.body.day_cap_vibes, 100);
+        const kept = await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 60 } });
+        assert.strictEqual(kept.body.day_cap_vibes, 100, 'left out, the daily cap stays');
+        const listed = await request(h.base, 'GET', '/api/v1/me/spend', { tok: me });
+        assert.deepStrictEqual(listed.body.services.map((x) => [x.service, x.task_cap_vibes, x.day_cap_vibes]), [['live', 60, 100]]);
+
+        const run = (body) => request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: service, body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, ...body } });
+        // Another task today spent $0.63 with the margin: 37 Vibes are left of the day, under the 60 a task.
+        await h.spendConsents.addTaskSpend('run-day-1', PERSON, 'live', 0.6);
+        const paid = await run({ pay: 'person', max_cost_usd: 5 });
+        assert.strictEqual(paid.body.run.status, 'succeeded', JSON.stringify(paid.body.run.error));
+        const hold = billing.calls.filter((c) => c.path === '/internal/credits/holds')[0];
+        assert.ok(BigInt(hold.body.max_nano_usd || hold.body.held_nano_usd || '0') <= 370000000n, `held at most what is left of the day: ${JSON.stringify(hold.body)}`);
+
+        // More of today's tasks: past the 100 Vibes a day, refused before any hold.
+        await h.spendConsents.addTaskSpend('run-day-2', PERSON, 'live', 0.5);
+        const capped = await run({ pay: 'person' });
+        assert.strictEqual(capped.body.run ? capped.body.run.error && capped.body.run.error.code : capped.body.code, 'ai.day_cap_reached', JSON.stringify(capped.body).slice(0, 300));
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 1, 'no hold past the daily cap');
+        // Another service's spend today is not this one's.
+        assert.strictEqual(await h.spendConsents.daySpent(PERSON, 'codes'), 0n);
+
+        // 0 takes the daily cap away: the per-task cap alone, as before.
+        const none = await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 60, day_cap_vibes: 0 } });
+        assert.strictEqual(none.body.day_cap_vibes, null);
+        const again = await run({ pay: 'person', max_cost_usd: 5 });
+        assert.notStrictEqual(again.body.run && again.body.run.error && again.body.run.error.code, 'ai.day_cap_reached');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('with Credits off for them a yes never charges', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');
