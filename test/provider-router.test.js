@@ -415,5 +415,20 @@ t.test('a route whose named model no enabled provider serves falls back to the p
     await ok.close();
 });
 
+// 12-13: Mistral (a model list, no default) answered every call "Missing model parameter" once the creative pin fell back.
+t.test('a provider with a model list and no default is offered its first active model, or none', async () => {
+    const ok = await seam();
+    await provider({ key: 'nodefault', base_url: ok.url, capabilities: ['enrich'], default_model: null });
+    await model('nodefault', 'nd-small', 1);
+    await provider({ key: 'alloff', base_url: ok.url, capabilities: ['enrich'], default_model: null });
+    await h.registry.upsertModel({ provider_key: 'alloff', model_key: 'off-m', type: 'chat', status: 'disabled' });
+    const r = await route('test.no-default', { capability: 'enrich', constraints: { objective: 'cheapest' }, timeout_ms: 3000 });
+    const placed = await h.pool.candidates(r, ['enrich'], 'enrich');
+    const ids = placed.explain.candidates.map((c) => `${c.provider}:${c.model}`);
+    assert.ok(ids.includes('nodefault:nd-small'), `its first active model, never none (${ids})`);
+    assert.ok(!ids.some((id) => id.startsWith('alloff:')), 'a provider whose every model is off is not offered');
+    await ok.close();
+});
+
 t.test('shutdown', async () => { await h.stop(); });
 t.run();
