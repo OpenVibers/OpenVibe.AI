@@ -865,6 +865,23 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * local model serves short text only (localCanServe), and the attempt loop skips it when the host's one
      * local slot is busy, so a paid outage never turns into a stampede and a busy host never waits for it.
      */
+    /** Whether some enabled provider has this model active (a minute's answer). See the pin note in the offers loop. */
+    const pinChecks = new Map();
+    async function pinServed(model) {
+        const hit = pinChecks.get(model);
+        if (hit && Date.now() - hit.at < 60000) return hit.ok;
+        let ok = false;
+        for (const p of await registry.listProviders()) {
+            if (p.status === 'disabled') continue;
+            const m = await registry.getModel(p.key, model).catch(() => null);
+            if (m && m.status === 'active') { ok = true; break; }
+        }
+        if (!ok && (!hit || hit.ok)) console.warn(`[routing] no enabled provider serves the pinned model ${model}: its routes use their pools' own models`);
+        pinChecks.set(model, { at: Date.now(), ok });
+        if (pinChecks.size > 200) pinChecks.clear();
+        return ok;
+    }
+
     async function orderForWaiting(list, { route, operation, req }) {
         const c = (route && route.constraints) || {};
         if (c.model) return list;
@@ -1190,6 +1207,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             }
         };
         const scope = route.constraints && route.constraints.provider_scope;
+        // 12-13: a route's named model is the model it wants while some enabled provider serves it. When none does (the
+        // retire job took shared/gpt-5-mini on 12-11 17:14 after "You are not allowed to sample from this model", and
+        // The Rundown, Space's builder and Wiki writing answered provider.unavailable for a day and a half), the route
+        // falls back to its pool's own models instead of refusing everything.
+        let pinnedModel = route.constraints && route.constraints.model;
+        if (pinnedModel && !(await pinServed(pinnedModel))) pinnedModel = null;
         for (const p of await registry.listProviders()) {
             const caps = await offeredCapabilities(p);
             if (p.key === 'stub' || !caps.some(f => features.includes(f))) continue;
@@ -1214,7 +1237,6 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (models.length) for (const m of models) await addOffer(p, m.model_key, caps);
                 else await addOffer(p, p.default_model || null, caps);
             } else {
-                const pinnedModel = route.constraints && route.constraints.model;
                 // A route that names its model is offered only by the providers that list it. A provider that lists
                 // its models but not this one would only answer an error: DeepSeek's API got "gpt-5-mini" 26 times a
                 // day after the creative route's own provider timed out (2026-11-15). A provider with no model list

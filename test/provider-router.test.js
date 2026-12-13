@@ -395,5 +395,25 @@ t.test('a route that names its model is offered only by providers that list it (
     await ok.close();
 });
 
+// 12-13: the named model retired everywhere (system:retire took shared/gpt-5-mini on 12-11 after an auth error, and The
+// Rundown answered provider.unavailable for a day and a half): the route falls back to its pool's own models.
+t.test('a route whose named model no enabled provider serves falls back to the pool (12-13: The Rundown down 1.5 days)', async () => {
+    const ok = await seam();
+    await provider({ key: 'retiredhost', base_url: ok.url, capabilities: ['summarize'], default_model: 'gone-m' });
+    await model('retiredhost', 'gone-m', 2);
+    await h.registry.upsertModel({ provider_key: 'retiredhost', model_key: 'gone-m', type: 'chat', status: 'disabled' });
+    await provider({ key: 'workhost', base_url: ok.url, capabilities: ['summarize'], default_model: 'work-m' });
+    await model('workhost', 'work-m', 1);
+    const r = await route('test.pinned-retired', { capability: 'summarize', constraints: { objective: 'cheapest', model: 'gone-m' }, timeout_ms: 3000 });
+    const placed = await h.pool.candidates(r, ['summarize'], 'summarize');
+    const ids = placed.explain.candidates.map((c) => `${c.provider}:${c.model}`);
+    assert.ok(ids.includes('workhost:work-m'), `the pool's own model answers once the named one is gone (${ids})`);
+    assert.ok(!ids.includes('workhost:gone-m'), 'never the retired name on another provider');
+    // Still served somewhere: the pin holds (the 11-15 rule stays).
+    await h.registry.upsertModel({ provider_key: 'retiredhost', model_key: 'gone-m', type: 'chat', status: 'active' });
+    await new Promise((res) => setTimeout(res, 5));
+    await ok.close();
+});
+
 t.test('shutdown', async () => { await h.stop(); });
 t.run();
