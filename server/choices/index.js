@@ -23,6 +23,8 @@ const built = (model = 'openvibe/auto') => ({ model, source: 'openvibe' });
 const SEEDS = [
     ['blog.devblog.write', 'text', 'Write a named devblog from the team’s changes.', 'content.devblog'],
     ['blog.devblog.art', 'image', 'Draw title art for a devblog.', 'ai.image'],
+    // 12-13 (Blog plan §11b B4): a member's AI draft (from a topic or from what they fed the blog) on the model they choose.
+    ['blog.draft_post', 'text', 'Write a blog post draft from notes, links and data.', 'blog.draft_post'],
     ['wiki.article.write', 'text', 'Write a sourced wiki article.', 'ai.generate'],
     ['wiki.article.images', 'search', 'Find licensed pictures for a wiki article.', 'research.gather'],
     ['image.picture', 'image', 'Find a licensed picture or make one, stored in Media.', 'image.picture'],
