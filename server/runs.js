@@ -466,6 +466,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (spendConsent) {
             const taskSpent = principal.jti ? await spendConsents.taskSpent(principal.jti, runPerson).catch(() => 0n) : 0n;
             spendLeft = spendConsent.task_cap_nano - taskSpent;
+            // 12-13: and at most the yes's daily cap, every task of today counted.
+            if (spendLeft > 0n && spendConsent.day_cap_nano != null && typeof spendConsents.daySpent === 'function') {
+                const dayLeft = spendConsent.day_cap_nano - await spendConsents.daySpent(runPerson, String(requester.id || '')).catch(() => spendConsent.day_cap_nano);
+                if (dayLeft <= 0n) {
+                    if (askedPaid) throw new AiError(402, 'ai.day_cap_reached', `They have spent the ${Number(spendConsent.day_cap_nano / 10000000n)} Vibes they allow this service a day. They can raise it at openvibe.exchange/privacy/spending.`, { cap_vibes: Number(spendConsent.day_cap_nano / 10000000n) });
+                    spendLeft = 0n;
+                } else if (dayLeft < spendLeft) spendLeft = dayLeft;
+            }
             if (spendLeft <= 0n) {
                 if (askedPaid) throw new AiError(402, 'ai.task_cap_reached', `This task has spent the ${Number(spendConsent.task_cap_nano / 10000000n)} Vibes they allow a task. They can raise it at openvibe.exchange/privacy/spending.`, { cap_vibes: Number(spendConsent.task_cap_nano / 10000000n) });
                 spendConsent = null;   // nothing left to pay with: the free path, as before

@@ -11,6 +11,9 @@
  * charged while Credits is off for them (AI_CREDITS, or the owner's testers), so turning the switch is the owner's.
  *
  * 100 Vibes = $1 (Vibes v2, Billing #442): the cap is kept in nano-USD, given and shown in Vibes.
+ *
+ * 12-13: a yes may also carry a daily cap (day_cap_vibes; null = none): what the service has paid for them since the start of
+ * the UTC day, every task counted, never goes past it.
  */
 const { AiError } = require('./util');
 
@@ -19,6 +22,7 @@ const SERVICE_RE = /^[a-z][a-z0-9-]{1,39}$/;
 const NANO_PER_VIBE = 10000000n;          // $0.01
 const DEFAULT_CAP_VIBES = 100;            // $1 a run (the plan's default)
 const MAX_CAP_VIBES = 10000;              // $100 a run at most
+const MAX_DAY_CAP_VIBES = 100000;         // $1,000 a day at most
 const CACHE_MS = 30000;
 
 /** The first-party services a person may let spend for them: the ones that start AI runs for a person. */
@@ -34,6 +38,14 @@ function capVibesOf(value) {
     return n;
 }
 
+/** A daily cap: null, 0 or '' = none (null); else a whole number of Vibes from 1 to MAX_DAY_CAP_VIBES. */
+function dayCapVibesOf(value) {
+    if (value == null || value === '' || value === 0 || value === '0') return null;
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 1 || n > MAX_DAY_CAP_VIBES) throw new AiError(422, 'input.invalid', `day_cap_vibes must be a whole number from 1 to ${MAX_DAY_CAP_VIBES}, or 0 for none`);
+    return n;
+}
+
 function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
     const cache = new Map();   // `${subject}\u0001${service}` → { at, row }
     const key = (s, v) => `${s}\u0001${v}`;
@@ -41,6 +53,7 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
         service: r.service, name: SERVICES[r.service] || r.service,
         task_cap_vibes: Number(BigInt(String(r.task_cap_nano)) / NANO_PER_VIBE),
         task_cap_usd: Number(BigInt(String(r.task_cap_nano))) / 1e9,
+        day_cap_vibes: r.day_cap_nano == null ? null : Number(BigInt(String(r.day_cap_nano)) / NANO_PER_VIBE),
         since: new Date(r.created_at).toISOString(), updated_at: new Date(r.updated_at).toISOString(),
     });
 
@@ -50,8 +63,8 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
         const k = key(subject, service);
         const hit = cache.get(k);
         if (hit && clock.now() - hit.at < CACHE_MS) return hit.row;
-        const row = await db.prepare('SELECT subject, service, task_cap_nano, created_at, updated_at FROM spend_consents WHERE subject = ? AND service = ?').get(subject, service);
-        const out = row ? { ...shape(row), task_cap_nano: BigInt(String(row.task_cap_nano)) } : null;
+        const row = await db.prepare('SELECT subject, service, task_cap_nano, day_cap_nano, created_at, updated_at FROM spend_consents WHERE subject = ? AND service = ?').get(subject, service);
+        const out = row ? { ...shape(row), task_cap_nano: BigInt(String(row.task_cap_nano)), day_cap_nano: row.day_cap_nano == null ? null : BigInt(String(row.day_cap_nano)) } : null;
         cache.set(k, { at: clock.now(), row: out });
         if (cache.size > 5000) cache.delete(cache.keys().next().value);
         return out;
@@ -59,19 +72,23 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
 
     async function list(subject) {
         if (!SUBJECT_RE.test(String(subject || ''))) return [];
-        const rows = await db.prepare('SELECT subject, service, task_cap_nano, created_at, updated_at FROM spend_consents WHERE subject = ? ORDER BY service').all(subject);
+        const rows = await db.prepare('SELECT subject, service, task_cap_nano, day_cap_nano, created_at, updated_at FROM spend_consents WHERE subject = ? ORDER BY service').all(subject);
         return rows.map(shape);
     }
 
-    async function put(subject, service, { task_cap_vibes: capVibes } = {}) {
+    async function put(subject, service, { task_cap_vibes: capVibes, day_cap_vibes: dayVibes } = {}) {
         if (!SUBJECT_RE.test(String(subject || ''))) throw new AiError(403, 'capability.denied', 'only a person may say yes for themselves');
         if (!Object.hasOwn(SERVICES, service)) throw new AiError(404, 'spend.unknown_service', `no OpenVibe service called ${String(service).slice(0, 40)} starts AI runs for people`);
         const cap = BigInt(capVibesOf(capVibes)) * NANO_PER_VIBE;
+        // The daily cap: given (a number, or 0/null for none) replaces it; left out keeps what the yes had.
+        const dayGiven = dayVibes !== undefined;
+        const dayN = dayGiven ? dayCapVibesOf(dayVibes) : null;
+        const day = dayN == null ? null : String(BigInt(dayN) * NANO_PER_VIBE);
         const now = new Date(clock.now()).toISOString();
-        await db.prepare(`INSERT INTO spend_consents (subject, service, task_cap_nano, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (subject, service) DO UPDATE SET task_cap_nano = excluded.task_cap_nano, updated_at = excluded.updated_at`).run(subject, service, String(cap), now, now);
+        await db.prepare(`INSERT INTO spend_consents (subject, service, task_cap_nano, day_cap_nano, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (subject, service) DO UPDATE SET task_cap_nano = excluded.task_cap_nano, updated_at = excluded.updated_at${dayGiven ? ', day_cap_nano = excluded.day_cap_nano' : ''}`).run(subject, service, String(cap), day, now, now);
         cache.delete(key(subject, service));
-        const row = await db.prepare('SELECT subject, service, task_cap_nano, created_at, updated_at FROM spend_consents WHERE subject = ? AND service = ?').get(subject, service);
+        const row = await db.prepare('SELECT subject, service, task_cap_nano, day_cap_nano, created_at, updated_at FROM spend_consents WHERE subject = ? AND service = ?').get(subject, service);
         return shape(row);
     }
 
@@ -118,7 +135,19 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
         if (Math.random() < 0.02) await db.prepare("DELETE FROM spend_task_spend WHERE updated_at < now() - interval '2 days'").run().catch(() => {});
     }
 
-    return { get, list, put, remove, taskSpent, addTaskSpend };
+    /**
+     * What a person's yes to this service has paid since the start of today (UTC), every task counted (12-13). A task row
+     * updated today counts whole, so the sum errs high, never low.
+     */
+    async function daySpent(subject, service) {
+        if (!SUBJECT_RE.test(String(subject || '')) || !SERVICE_RE.test(String(service || ''))) return 0n;
+        const start = new Date(clock.now());
+        start.setUTCHours(0, 0, 0, 0);
+        const row = await db.prepare('SELECT COALESCE(SUM(spent_nano), 0) AS n FROM spend_task_spend WHERE subject = ? AND service = ? AND updated_at >= ?').get(subject, service, start.toISOString());
+        return row ? BigInt(String(row.n)) : 0n;
+    }
+
+    return { get, list, put, remove, taskSpent, addTaskSpend, daySpent };
 }
 
-module.exports = { createSpendConsents, SERVICES, NANO_PER_VIBE, DEFAULT_CAP_VIBES, MAX_CAP_VIBES };
+module.exports = { createSpendConsents, SERVICES, NANO_PER_VIBE, DEFAULT_CAP_VIBES, MAX_CAP_VIBES, MAX_DAY_CAP_VIBES };
