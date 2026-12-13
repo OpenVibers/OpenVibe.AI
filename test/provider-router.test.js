@@ -430,5 +430,24 @@ t.test('a provider with a model list and no default is offered its first active 
     await ok.close();
 });
 
+// 12-13: the shared provider's text-embedding-3-small, the cheapest offer, was tried first for Blog's JSON tagging and
+// Design's chat; OpenAI answered "You are not allowed to sample from this model" 31 times a day.
+t.test('an embedding model is never offered for a text request, and still is for embeddings', async () => {
+    const ok = await seam();
+    await provider({ key: 'embonly', base_url: ok.url, capabilities: ['generate', 'embed'], default_model: 'emb-1' });
+    await h.registry.upsertModel({ provider_key: 'embonly', model_key: 'emb-1', type: 'embedding', status: 'active' });
+    await provider({ key: 'textp', base_url: ok.url, capabilities: ['generate'], default_model: 'text-1' });
+    await model('textp', 'text-1', 5);
+    const r = await route('test.text-only', { capability: 'generate', constraints: { objective: 'cheapest' }, timeout_ms: 3000 });
+    const placed = await h.pool.candidates(r, ['generate'], 'generate');
+    const emb = placed.explain.candidates.find((c) => c.provider === 'embonly');
+    assert.ok(!emb || (emb.eligible === false && /embedding model does not answer generate/.test(emb.excluded_reason)), `excluded with its reason (${JSON.stringify(emb)})`);
+    assert.ok(placed.explain.candidates.some((c) => c.provider === 'textp' && c.eligible !== false), 'the text model is offered');
+    const er = await route('test.embed-only', { capability: 'embed', constraints: { objective: 'cheapest' }, timeout_ms: 3000 });
+    const embeds = await h.pool.candidates(er, ['embed'], 'embed');
+    assert.ok(embeds.explain.candidates.some((c) => c.provider === 'embonly' && c.model === 'emb-1' && c.eligible !== false), 'and it still embeds');
+    await ok.close();
+});
+
 t.test('shutdown', async () => { await h.stop(); });
 t.run();
