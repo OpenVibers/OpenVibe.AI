@@ -322,9 +322,14 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
             if (managed.length) options.openvibe.push(row);
             if (keys.some((key) => m.offers.some((o) => o.provider === key.provider))) options.keys.push({ ...row, source: 'keys', price_estimate_usd: 0 });
         }
+        // A machine's model is offered only for what it does (12-13, UI note #693): text, code and vision tasks take its
+        // chat models, an image task its image models; an embedding model answers neither.
+        const wants = resolved.task.kind === 'image' ? 'image' : resolved.task.kind === 'search' ? null : 'chat';
         for (const machine of own) {
             if (!machine.online) continue;
             for (const model of machine.models) {
+                const kind = (machine.kinds && machine.kinds[model]) || require('../machines').modelKind(model);
+                if (!wants || kind !== wants) continue;
                 options.machines.push({ model, source: 'machines', machine: machine.id, name: model, maker: null, machine_name: machine.name, price_estimate_usd: 0, speed_ms: null, quality: null, adult: false });
             }
         }

@@ -162,7 +162,8 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
 
     /**
      * The person's computers that let their AI use their models, for their own settings page: name, whether it is on,
-     * its models and whether its Link can pass tools. [] when Bot cannot be reached.
+     * its models (with kinds: what each one does, modelKind) and whether its Link can pass tools. [] when Bot cannot be
+     * reached.
      */
     async function mine(subject, signal = null) {
         if (!enabled || !SUBJECT_RE.test(String(subject))) return [];
@@ -170,6 +171,7 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
         return list.filter((m) => m && MACHINE_RE.test(String(m.id)) && m.ai_models !== false && m.computer && m.computer.ai).map((m) => ({
             id: m.id, name: String(m.name || 'A computer').slice(0, 80), online: !!m.online,
             models: Array.isArray(m.computer.ai.models) ? m.computer.ai.models.filter((x) => typeof x === 'string').slice(0, 40) : [],
+            kinds: kindsOf(m.computer.ai),
             tools: m.computer.ai.tools === true,
         }));
     }
@@ -177,4 +179,26 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
     return { enabled, chat, embed, mine };
 }
 
-module.exports = { createMachineModels };
+/**
+ * What a machine's model does (12-13, UI note #693: Blog's picture picker listed seven of ov-node-01's models, text,
+ * embedding and CLIP ones, as ways to draw a cover). Link reports Ollama's models by name only, and the models it
+ * serves itself with an `embedding` flag; the rest is told by the name's well-known families.
+ *   → 'embedding' | 'image' | 'chat'
+ */
+const EMBEDDING_NAME = /(^|[^a-z])(embed|embedding|bge|e5|gte|minilm|clip|siglip|nomic-embed|mxbai|arctic-embed|rerank)([^a-z]|$)/i;
+const IMAGE_NAME = /(^|[^a-z])(flux|stable-diffusion|sdxl|sd3|sd-?1\.5|sd-?2|playground-v|kandinsky|dall-?e)([^a-z]|$)/i;
+function modelKind(name, served = null) {
+    if (served && served.embedding === true) return 'embedding';
+    const n = String(name || '');
+    if (EMBEDDING_NAME.test(n)) return 'embedding';
+    if (IMAGE_NAME.test(n)) return 'image';
+    return 'chat';
+}
+function kindsOf(ai) {
+    const served = new Map((Array.isArray(ai && ai.serving) ? ai.serving : []).filter((s) => s && typeof s.model === 'string').map((s) => [s.model, s]));
+    const out = {};
+    for (const m of (Array.isArray(ai && ai.models) ? ai.models : []).filter((x) => typeof x === 'string').slice(0, 40)) out[m] = modelKind(m, served.get(m));
+    return out;
+}
+
+module.exports = { createMachineModels, modelKind, kindsOf };
