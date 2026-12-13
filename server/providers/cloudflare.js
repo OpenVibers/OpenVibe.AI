@@ -36,8 +36,18 @@ const ASPECT = (w, h) => {
 };
 
 /** The input a model takes: the prompt, and its size the way it names one. */
+// 12-13: Workers AI refuses a prompt over 2,048 characters ("Length of '/prompt' must be <= 2048"): The Rundown's picture
+// prompts are longer, and 36 of its pictures failed in six hours. A longer prompt is cut at a word under the limit.
+const PROMPT_MAX = 2048;
+function fitPrompt(prompt) {
+    const p = String(prompt || '');
+    if (p.length <= PROMPT_MAX) return p;
+    const cut = p.slice(0, PROMPT_MAX);
+    const at = cut.lastIndexOf(' ');
+    return (at > PROMPT_MAX - 200 ? cut.slice(0, at) : cut).trim();
+}
 function inputFor(model, prompt, size) {
-    const input = { prompt };
+    const input = { prompt: fitPrompt(prompt) };
     const m = /^(\d{2,5})x(\d{2,5})$/.exec(String(size || ''));
     const how = SIZE_INPUT[model] || 'none';
     if (model === '@cf/black-forest-labs/flux-1-schnell') input.steps = 4;
@@ -133,4 +143,4 @@ function createCloudflareProvider(record, { apiKey = '', fetchImpl = globalThis.
     return { key: record.key, kind: 'cloudflare', synthetic: false, image, supports: (f) => f === 'image' };
 }
 
-module.exports = { createCloudflareProvider, inputFor, picturesIn, SIZE_INPUT, DEFAULT_BASE_URL };
+module.exports = { createCloudflareProvider, inputFor, picturesIn, SIZE_INPUT, DEFAULT_BASE_URL, fitPrompt };

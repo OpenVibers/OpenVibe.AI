@@ -74,6 +74,12 @@ function fakeFetch(answer) {
     assert.deepStrictEqual(picturesIn({ result: { see_also: 'https://example.com/docs' } }), [], 'a link under another key is no picture');
     assert.deepStrictEqual(inputFor('black-forest-labs/flux-3-image-klein', 'p', '2048x2048'), { prompt: 'p', resolution: '2k' });
     assert.deepStrictEqual(inputFor('bytedance/seedream-4.0', 'p', '1024x1024'), { prompt: 'p' }, 'others pick their own size');
+    // 12-13: Workers AI refuses a prompt over 2,048 characters (The Rundown's pictures failed): cut at a word under it.
+    const long = Array.from({ length: 500 }, (_, i) => `word${i}`).join(' ');
+    const fitted = inputFor('@cf/black-forest-labs/flux-1-schnell', long, '1024x1024').prompt;
+    assert.ok(fitted.length <= 2048 && fitted.length > 1848, `fitted to the limit (${fitted.length})`);
+    assert.ok(long.startsWith(fitted) && !/\s$/.test(fitted) && long[fitted.length] === ' ', 'cut at a word');
+    assert.strictEqual(inputFor('@cf/black-forest-labs/flux-1-schnell', 'short', null).prompt, 'short', 'a short prompt as it is');
 
     // The catalogue offers them with prices and a source each.
     const catalog = require('../server/setup/catalog');
