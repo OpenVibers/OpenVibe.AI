@@ -1253,7 +1253,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (p.default_model) await addOffer(p, p.default_model, caps);
                     continue;
                 }
-                await addOffer(p, pinnedModel || p.default_model || null, caps);
+                // 12-13: a provider with no default model that keeps a model list (Mistral) answered every call with
+                // "Missing model parameter": it is offered its first active chat model, and skipped when it has none.
+                let offerModel = pinnedModel || p.default_model || null;
+                if (!offerModel) {
+                    const listed = await registry.listModels({ provider: p.key });
+                    const active = listed.filter((m) => m.status === 'active' && (!m.type || m.type === 'chat'));
+                    if (active.length) offerModel = active[0].model_key;
+                    else if (listed.length) continue;
+                }
+                await addOffer(p, offerModel, caps);
             }
         }
         // A pinned candidate stays in the pool even when the provider's capability list is incomplete (migration):
