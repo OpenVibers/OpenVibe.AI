@@ -41,6 +41,11 @@ function withoutThoughts(text) {
 }
 
 function isReasoningModel(m) { return /^(gpt-[56]|o\d)/i.test(m || '') || /^(models\/)?(gemini-([3-9]|.*-latest$)|gemma-[4-9])/i.test(m || ''); }
+// DeepSeek's V4 models think before they answer, out of max_tokens (they take max_tokens, not max_completion_tokens; the
+// router adds the model's registry reserve to it). 12-13: The Rundown's segments (1400 + the 1536 reserve) still came back
+// empty 43 times a day after ~11 s of thinking, and each fell through to Claude Opus ($0.72 a day, most of the global
+// cap). An empty answer cut off at the cap is asked once more with more room, as the other reasoning models are.
+function thinksInMaxTokens(m) { return /^deepseek-(flash|reasoner|v4)/i.test(m || ''); }
 
 /** The thinking room a reasoning model gets on top of the answer's own allowance. */
 let lastEmptyLog = 0;
@@ -89,7 +94,7 @@ function buildBody(req, jsonMode) {
         // Gemma thinks without a level: Gemini answers 400 "Thinking level is not supported" (12-05).
         if (!/^(models\/)?gemma-/i.test(model)) body.reasoning_effort = req.retryEffort || (/^gpt-5/i.test(model) ? 'minimal' : 'low');
     } else {
-        body.max_tokens = maxTokens;
+        body.max_tokens = thinksInMaxTokens(model) && req.thinkRoom && maxTokens ? maxTokens + req.thinkRoom : maxTokens;
         if (temperature != null) body.temperature = temperature;
     }
     // 'strict': a loose schema (strict: false) converted so the answer is decoded against it (./strict-schema.js); a
@@ -128,7 +133,7 @@ function buildCompleteBody(req = {}) {
         if (!/^(models\/)?gemma-/i.test(model)) body.reasoning_effort = req.retryEffort || (/^gpt-5/i.test(model) && !body.tools ? 'minimal' : 'low');
         for (const k of ['top_p', 'presence_penalty', 'frequency_penalty']) delete body[k];
     } else {
-        if (maxTokens) body.max_tokens = maxTokens;
+        if (maxTokens) body.max_tokens = thinksInMaxTokens(model) && req.thinkRoom ? maxTokens + req.thinkRoom : maxTokens;
         if (temperature != null) body.temperature = temperature;
     }
     if (serviceTier) body.service_tier = String(serviceTier);
@@ -173,7 +178,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 const msg = j.choices && j.choices[0] && j.choices[0].message;
                 const text = withoutThoughts(msg && typeof msg.content === 'string' ? msg.content : '').trim();
                 const finish = j.choices && j.choices[0] && j.choices[0].finish_reason;
-                if (!text && isReasoningModel(req.model) && !req.thinkRoom) {
+                if (!text && (isReasoningModel(req.model) || thinksInMaxTokens(req.model)) && !req.thinkRoom) {
                     // Nothing to show: say why once, then give the model room to finish its thinking and answer.
                     const reasoning = (j.usage && j.usage.completion_tokens_details && j.usage.completion_tokens_details.reasoning_tokens) || 0;
                     emptyLog(`[ai] ${req.model}: an empty answer (finish ${finish || '?'}, ${reasoning} reasoning of ${(j.usage && j.usage.completion_tokens) || 0} completion tokens); trying once with more room`);
@@ -264,7 +269,8 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         const u = j.usage || {};
         // A reasoning model that thought until the cap and said nothing: once more, with room to finish (as chat() does).
         const said = typeof msg.content === 'string' ? msg.content.trim() : '';
-        if (!said && !(Array.isArray(msg.tool_calls) && msg.tool_calls.length) && j.choices[0].finish_reason === 'length' && isReasoningModel(req.model) && !req.thinkRoom && body.max_completion_tokens) {
+        if (!said && !(Array.isArray(msg.tool_calls) && msg.tool_calls.length) && j.choices[0].finish_reason === 'length' && !req.thinkRoom
+            && ((isReasoningModel(req.model) && body.max_completion_tokens) || (thinksInMaxTokens(req.model) && body.max_tokens))) {
             const reasoning = (u.completion_tokens_details && u.completion_tokens_details.reasoning_tokens) || 0;
             emptyLog(`[ai] ${req.model}: an empty completion (finish length, ${reasoning} reasoning of ${u.completion_tokens || 0} completion tokens); trying once with more room`);
             return complete({ ...req, thinkRoom: REASONING_HEADROOM * 3, retryEffort: 'low' });

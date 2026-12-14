@@ -45,16 +45,25 @@ const DEEPSEEK_MODELS = [
         context_window: 1048576, max_output: 393216,
         supports: { json: true, tools: true, streaming: true, vision: true },
         cost: { in_per_mtok: 0.30, out_per_mtok: 1.20, cached_per_mtok: 0.006, source: 'https://api-docs.deepseek.com/quick_start/pricing', verified_at: '2026-11-06' },
-        metadata: { org: 'deepseek', model: 'deepseek-flash', family: 'DeepSeek', tier: 'fast', reasoning: true, reasoning_reserve_tokens: 1536, configured_by: 'DEEPSEEK_API_KEY', pricing_note: 'Peak rates (01:00-04:00 and 06:00-10:00 UTC, Mon-Fri); off-peak is half: $0.15 in, $0.003 cached, $0.60 out per 1M.' },
+        metadata: { org: 'deepseek', model: 'deepseek-flash', family: 'DeepSeek', tier: 'fast', reasoning: true, reasoning_reserve_tokens: 4096, configured_by: 'DEEPSEEK_API_KEY', pricing_note: 'Peak rates (01:00-04:00 and 06:00-10:00 UTC, Mon-Fri); off-peak is half: $0.15 in, $0.003 cached, $0.60 out per 1M.' },
     },
     {
         model_key: 'deepseek-v4-pro', display_name: 'DeepSeek V4 Pro', type: 'chat',
         context_window: 1048576, max_output: 393216,
         supports: { json: true, tools: true, streaming: true, vision: false },
         cost: { in_per_mtok: 1.32, out_per_mtok: 3.96, cached_per_mtok: 0.044, source: 'https://api-docs.deepseek.com/quick_start/pricing', verified_at: '2026-11-06' },
-        metadata: { org: 'deepseek', model: 'deepseek-v4-pro', family: 'DeepSeek', tier: 'strong', reasoning: true, reasoning_reserve_tokens: 1536, configured_by: 'DEEPSEEK_API_KEY', pricing_note: 'Peak rates (01:00-04:00 and 06:00-10:00 UTC, Mon-Fri); off-peak is half: $0.66 in, $0.022 cached, $1.98 out per 1M.' },
+        metadata: { org: 'deepseek', model: 'deepseek-v4-pro', family: 'DeepSeek', tier: 'strong', reasoning: true, reasoning_reserve_tokens: 4096, configured_by: 'DEEPSEEK_API_KEY', pricing_note: 'Peak rates (01:00-04:00 and 06:00-10:00 UTC, Mon-Fri); off-peak is half: $0.66 in, $0.022 cached, $1.98 out per 1M.' },
     },
 ];
+
+// The thinking room a model needs on top of a caller's cap: the seed raises a stored reserve to its own, never lowers one an
+// operator set (12-13: deepseek-flash's 1536 left The Rundown's segments all thinking and no answer; the stored row kept
+// its old value because a stored row's metadata wins).
+function reserveAtLeast(seed, prev) {
+    const a = Number(seed && seed.reasoning_reserve_tokens) || 0;
+    const b = Number(prev && prev.reasoning_reserve_tokens) || 0;
+    return a || b ? { reasoning_reserve_tokens: Math.max(a, b) } : {};
+}
 
 function deepseekProviderRecord(config, env) {
     const key = resolveSecret(config.deepseek.apiKeyRef, env);
@@ -221,7 +230,7 @@ async function seed({ registry, quotas, config, env = process.env, db }) {
             if (!prev || (!owned && prev.metadata && prev.metadata.configured_by === 'DEEPSEEK_API_KEY')) {
                 await registry.upsertModel({ provider_key: 'deepseek', ...m, status: prev ? prev.status : 'active',
                     display_name: prev?.metadata?.owner_display_name ? prev.display_name : m.display_name,
-                    metadata: { ...m.metadata, ...prev?.metadata },
+                    metadata: { ...m.metadata, ...prev?.metadata, ...reserveAtLeast(m.metadata, prev?.metadata) },
                 }, { actor: 'seed' });
             }
         }
