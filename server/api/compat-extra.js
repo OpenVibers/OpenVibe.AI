@@ -839,7 +839,11 @@ function compatExtra({ runs, auth, config, log }) {
         if (b.response_format && !['url', 'b64_json'].includes(b.response_format)) throw new AiError(400, 'input.invalid', 'Unknown image response format');
         const input = { prompt: b.prompt, ...(b.size ? { size: b.size } : {}), ...(b.n ? { n: b.n } : {}), max_cost_usd: b.max_cost_usd };
         input.compat_routing = require('../exchange/compat-routing').request(b);
-        const created = await runs.create({ workflow: 'ai.image', input, idempotency_key: req.get('idempotency-key') || undefined }, req.principal, { trace: req.ov?.traceId });
+        // An image task (12-13): `task` (or x_openvibe.task) names the job, so its model order, preference, size and budgets
+        // from Exchange's Images page apply (live.rundown.cover, blog.devblog.art, image.generate …).
+        const task = b.task || (b.x_openvibe && b.x_openvibe.task) || null;
+        if (task != null && (typeof task !== 'string' || !/^[a-z][a-z0-9_-]*\.[a-z0-9_.-]{1,100}$/.test(task))) throw new AiError(400, 'input.invalid', 'task names an AI task, e.g. image.generate');
+        const created = await runs.create({ workflow: 'ai.image', ...(task ? { task } : {}), input, idempotency_key: req.get('idempotency-key') || undefined }, req.principal, { trace: req.ov?.traceId });
         res.locals.inferenceAdmitted = true;
         if (!created.created) res.set('x-openvibe-replayed', '1');
         const run = await runs.wait(created, Math.max(config.runs.maxWaitMs, 120000));

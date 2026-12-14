@@ -326,6 +326,53 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (ctx.latencyClass === 'batch' || (req && req.latencyClass === 'batch')) return 'batch';
         return 'chat';
     };
+    /** One image model's price per picture (metadata.price_per_image_usd), 0 for the stub and local models, else null. */
+    async function imagePriceOf(providerKey, model) {
+        const provider = await registry.getProvider(providerKey).catch(() => null);
+        if (provider && (provider.kind === 'stub' || provider.key === 'stub' || provider.kind === 'local')) return 0;
+        const row = model ? await registry.getModel(providerKey, model).catch(() => null) : null;
+        const n = Number(row && row.metadata && row.metadata.price_per_image_usd);
+        return Number.isFinite(n) && n >= 0 ? n : null;
+    }
+    /**
+     * Images, adjustable (12-13, the owner: "budget … paid models over free preference for some … depends on the
+     * importance … not more than like $1 per day"). When OpenVibe's own money pays (ctx.imageNetworkPays), a priced model
+     * is skipped once a picture from it would pass the images-wide budget (kind_spend_caps) or the task's own day budget;
+     * free models still serve. A task's per-picture ceiling (max_cost_usd) skips dearer models. Then its preference
+     * orders what is left: 'free' cheapest first, 'quality' the dearest first (the best the ceiling allows), 'order' (or
+     * none) as the task or route listed them. A model with no price card is never counted and goes last when sorting.
+     */
+    async function imageSpendOrder(list, explain, ctx = {}) {
+        if (!list || !list.length) return list;
+        const policy = ctx.imagePolicy || null;
+        const priced = [];
+        for (const c of list) priced.push({ c, price: await imagePriceOf(c.provider, c.model) });
+        let budget = null;
+        if (ctx.imageNetworkPays && ownerSettings && typeof ownerSettings.imageBudget === 'function') {
+            budget = await ownerSettings.imageBudget({ task: policy ? policy.task : null, taskDailyUsd: policy ? policy.budget_usd_per_day : null }).catch(() => null);
+        }
+        const ceiling = policy && policy.max_usd_per_picture != null ? Number(policy.max_usd_per_picture) : null;
+        const kept = [];
+        for (const x of priced) {
+            const paid = x.price != null && x.price > 0;
+            const usd = (n) => `$${Number(n).toFixed(4)}`;
+            let reason = null;
+            if (paid && ceiling != null && x.price > ceiling) reason = `over_picture_ceiling (${usd(x.price)} > ${usd(ceiling)} a picture)`;
+            else if (paid && budget && budget.task && budget.task.left_usd != null && x.price > budget.task.left_usd) {
+                reason = `task_budget (${budget.task.name}: today ${usd(budget.task.today_usd)} of ${usd(budget.task.daily_usd)})`;
+            } else if (paid && budget && budget.left_usd != null && x.price > budget.left_usd) {
+                reason = `image_budget (today ${usd(budget.today_usd)} of ${budget.daily_usd == null ? '∞' : usd(budget.daily_usd)} a day${budget.monthly_usd == null ? '' : `, ${usd(budget.month_usd)} of ${usd(budget.monthly_usd)} this month`})`;
+            }
+            if (reason) explain.candidates.push({ provider: x.c.provider, model: x.c.model || null, eligible: false, excluded_reason: reason, cost: null, latency: null });
+            else kept.push(x);
+        }
+        const prefer = policy && policy.prefer;
+        const rank = (x) => (x.price == null ? Infinity : x.price);
+        if (prefer === 'free') kept.sort((a, b) => rank(a) - rank(b));
+        else if (prefer === 'quality') kept.sort((a, b) => (a.price == null) - (b.price == null) || (b.price || 0) - (a.price || 0));
+        if (policy || budget) explain.image = { prefer: prefer || 'order', ...(ceiling != null ? { max_usd_per_picture: ceiling } : {}), ...(budget ? { budget } : {}) };
+        return kept.map((x) => x.c);
+    }
     /** Apply the owner's routing row to an already-ranked order: denylist, ceiling, spend caps,
      * then cheapest / fastest / fixed ordering. Excluded offers keep their reason in explain. */
     async function applyOwner(list, explain, { operation, ctx = {}, req = null, economy = undefined }) {
@@ -2150,6 +2197,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // The floor (server/policy/floor.js) and the 18+ gate run before/after every attempt
         // regardless of this order; there is no switch that skips either.
         if (!exact) list = await applyOwner(list, explain, { operation, ctx, req, economy: ownerEconomy });
+        // Images (12-13): the images-wide day budget, an image task's own budget and its preference, on every path
+        // (an exact task pin too: applyOwner skips those).
+        if (operation === 'image') list = await imageSpendOrder(list, explain, ctx);
         // A caller retrying after an unusable answer can name the offers that gave it (ctx.avoidOffers, 'provider:model'):
         // they go last for this request, never out of it, so a run that has nothing else still runs (12-05: deep dives
         // asked the same model again and failed the same way).
@@ -2525,7 +2575,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     // measured count settles at that price; every other image run has no card and costs 0 rather
                     // than the image count being read as output tokens.
                     const ranOn = tiers.tierOfAnswer(result, askedTier);
-                    const imagePrice = ctx.imagePriceUsd == null ? null : Number(ctx.imagePriceUsd);
+                    // 12-13: every other image run cost $0 whatever the model charged, so no budget could count it. An
+                    // image attempt is priced from its model's own card (metadata.price_per_image_usd) when the caller set
+                    // none; a model with no card still costs 0, as before.
+                    const imagePrice = ctx.imagePriceUsd != null ? Number(ctx.imagePriceUsd)
+                        : operation === 'image' ? await imagePriceOf(c.provider, result.model || model) : null;
                     const priced = operation === 'image'
                         ? (Number.isFinite(imagePrice) && imagePrice >= 0
                             ? { cost: imagePrice * (Number(usage.output) || 0), standard: imagePrice * (Number(usage.output) || 0), saved: 0 }

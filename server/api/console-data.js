@@ -19,11 +19,13 @@ function creditProviderOf(value) {
     return key;
 }
 
-function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, env = process.env, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, creditGrants = null, sessionCookies = null, vault = null, settings = null, config = {}, log = console }) {
+function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, env = process.env, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, creditGrants = null, sessionCookies = null, vault = null, settings = null, config = {}, log = console, choices = null }) {
     const r = express.Router();
     const providerOrder = require('../providers/order').createProviderOrder({ registry });
     const supplyManager = supply || require('../platform/supply').createSupply({ db, registry, clock });
     const ownerConfig = require('../owner-config').createOwnerConfig({ db, registry, clock });
+    // Images, adjustable (12-13): the console's Images page and its writes (server/images/admin.js).
+    const images = require('../images/admin').createImagesAdmin({ db, registry, ownerConfig, choices, clock });
     const gpuPolicy = settings?.gpus ? require('../gpu/policy').createGpuPolicy({ db, settings, clock }) : null;
     // The public marketplace readings and the per-token cost they imply, added to both console sections. Data only:
     // Exchange renders it with its existing console classes.
@@ -154,6 +156,7 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         if (section === 'exchange') return { credits: await q.settleQueue(db, clock.now()), routing: await q.routingEvidence(db) };
         if (section === 'abuse') return { report: abuse ? await abuse.overview() : null };
         if (section === 'glossary') return { providers: await registry.listProviders(), models: await registry.listModels() };
+        if (section === 'images') return await images.overview();
         if (section === 'owner-inference') {
             const providers = await registry.listProviders();
             const caps = await ownerConfig.getCaps();
@@ -199,6 +202,9 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         return gpuPolicy.setKey(req.params.scope, req.body?.api_key, actor(req), req.ov?.traceId);
     }));
     r.post('/api/v1/admin/console/orders/:capability', json, write, wrap(req => providerOrder.save(req.params.capability, req.body, { actor: actor(req), trace: req.traceId })));
+    // Images (12-13): the images-wide budget (a day and a month of OpenVibe's own money) and one model's switch and price.
+    r.post('/api/v1/admin/console/images/budget', json, write, wrap(async (req) => ({ budget: await ownerConfig.setKindCap({ ...(req.body || {}), kind: 'image' }, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
+    r.post('/api/v1/admin/console/images/models', json, write, wrap(async (req) => ({ model: await images.setModel(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
     r.post('/api/v1/admin/console/owner-inference/spend-caps', json, write, wrap(async (req) => ({ cap: await ownerConfig.setCap(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
     r.post('/api/v1/admin/console/owner-inference/routing', json, write, wrap(async (req) => ({ routing: await ownerConfig.setRouting(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
     r.post('/api/v1/admin/console/owner-inference/economy', json, write, wrap(async (req) => ({ economy: await ownerConfig.setEconomy(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));

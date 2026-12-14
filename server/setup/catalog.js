@@ -179,7 +179,15 @@ const STEPS = Object.freeze([
                 ['stable-image-ultra', 'Stable Image Ultra', 0.08, { why: 'Stability\'s best' }],
             ].map(([model, name, usd, extra]) => offer('stability', model, `${name} on Stability (Comfy)`, picturePrice(usd), 'https://platform.stability.ai/pricing',
                 { checked: '2026-12-11', key_page: { url: 'https://platform.comfy.org/', how: 'Sign in to Comfy, create a workspace API key, and paste it here (Stability\'s API moved to Comfy on 2026-12-10).' }, ...(extra || {}) })),
-            offer('gemini', 'gemini-3.1-flash-image', 'Gemini 3.1 Flash Image (paid tier)', picturePrice(0.039), SOURCES.gemini),
+            // Gemini's image models on the paid tier (12-13, ai.google.dev/gemini-api/docs/pricing): 2.5 Flash Image is
+            // 1,290 output tokens at $30 a million (about $0.039 a 1K picture, retiring 2027-03-15); 3.1 Flash Image is
+            // $0.067 a 1K picture ($0.045 at 0.5K); 3 Pro Image is $0.134. Imagen 4 was shut down on 2026-08-17.
+            offer('gemini', 'gemini-2.5-flash-image', 'Gemini 2.5 Flash Image (Nano Banana, paid tier)', picturePrice(0.039), SOURCES.gemini,
+                { why: 'the cheapest Gemini picture', checked: '2026-12-13', note: 'About $0.039 a 1024×1024 picture (1,290 tokens at $30 a million). Google retires it on 2027-03-15.' }),
+            offer('gemini', 'gemini-3.1-flash-image', 'Gemini 3.1 Flash Image (Nano Banana 2, paid tier)', picturePrice(0.067), SOURCES.gemini,
+                { checked: '2026-12-13', note: '$0.067 a 1K picture, $0.045 at 0.5K, $0.101 at 2K.' }),
+            offer('gemini', 'gemini-3-pro-image', 'Gemini 3 Pro Image (Nano Banana Pro, paid tier)', picturePrice(0.134), SOURCES.gemini,
+                { why: 'Google\'s best pictures', checked: '2026-12-13', note: '$0.134 a 1K or 2K picture, $0.24 at 4K.' }),
             offer('xai', 'grok-2-image', 'xAI Grok Image', picturePrice(0.07), 'https://docs.x.ai/docs/models'),
             offer('fal', 'flux-schnell', 'FLUX.1 [schnell] on fal', picturePrice(0.003), SOURCES.fal,
                 { why: 'the cheapest picture we found', checked: READ,

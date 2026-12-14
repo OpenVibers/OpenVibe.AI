@@ -23,6 +23,9 @@ const built = (model = 'openvibe/auto') => ({ model, source: 'openvibe' });
 const SEEDS = [
     ['blog.devblog.write', 'text', 'Write a named devblog from the team’s changes.', 'content.devblog'],
     ['blog.devblog.art', 'image', 'Draw title art for a devblog.', 'ai.image'],
+    // 12-13 (images, adjustable): every image job is a task, so each has its own model order, preference and budget.
+    ['live.rundown.cover', 'image', 'Draw the cover of a stream’s Rundown episode (the home page and The Rundown).', 'ai.image'],
+    ['blog.post.cover', 'image', 'Draw a blog post’s cover.', 'ai.image'],
     // 12-13 (Blog plan §11b B4): a member's AI draft (from a topic or from what they fed the blog) on the model they choose.
     ['blog.draft_post', 'text', 'Write a blog post draft from notes, links and data.', 'blog.draft_post'],
     ['wiki.article.write', 'text', 'Write a sourced wiki article.', 'ai.generate'],
@@ -42,6 +45,24 @@ const SEEDS = [
 ];
 
 const MODEL_RE = /^[a-zA-Z0-9._:/@+\-]{1,200}$/;
+// An image task's preference (12-13): free = the cheapest first (free models before paid), quality = the dearest the
+// task's per-picture ceiling allows first, order = exactly the order the owner listed.
+const PREFER = ['free', 'quality', 'order'];
+const SIZE_RE = /^[0-9]{3,4}x[0-9]{3,4}$/;
+/**
+ * What each image task does until the owner changes it (12-13, the owner: "default values that make the most sense …
+ * not more than like $1 per day"). Together these stay inside the images-wide $1.00 a day: the pictures people see most
+ * (The Rundown's covers on the home page, a devblog's title art) may use a paid model, up to a few cents a picture and a
+ * share of the day; the rest are free first. A person's own pictures (image.generate) are theirs to pay for.
+ */
+const IMAGE_TASK_DEFAULTS = Object.freeze({
+    'live.rundown.cover': { prefer: 'quality', max_cost_usd: 0.04, budget_usd_per_day: 0.40, size: '1344x768' },
+    'blog.devblog.art': { prefer: 'quality', max_cost_usd: 0.04, budget_usd_per_day: 0.20, size: '1344x768' },
+    'blog.post.cover': { prefer: 'free', max_cost_usd: 0.02, budget_usd_per_day: 0.15, size: '1344x768' },
+    // image.picture keeps its own price rules (server/workflows/pictures.js: per-picture price, daily_cap): no built-in ceiling.
+    'image.picture': { prefer: 'free', max_cost_usd: null, budget_usd_per_day: null },
+    'image.generate': { prefer: 'free', max_cost_usd: null, budget_usd_per_day: null },
+});
 const MACHINE_RE = /^(any|dev_[0-9A-HJKMNP-TV-Z]{26})$/;
 const TASK_RE = /^[a-z][a-z0-9_-]*\.[a-z0-9_.-]{1,100}$/;
 const ENGINE_RE = /^[a-z][a-z0-9_-]{0,39}$/;
@@ -72,7 +93,7 @@ function choice(value) {
 function defaultValue(value) {
     const keys = value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value) : [];
     if (!value || typeof value !== 'object' || Array.isArray(value)
-        || keys.some((k) => !['signed_out', 'signed_in', 'fallbacks', 'image_model', 'search_engines', 'max_cost_usd', 'daily_cap', 'guest_find', 'effort', 'method', 'confidence', 'budget_usd_per_day'].includes(k))
+        || keys.some((k) => !['signed_out', 'signed_in', 'fallbacks', 'image_model', 'search_engines', 'max_cost_usd', 'daily_cap', 'guest_find', 'effort', 'method', 'confidence', 'budget_usd_per_day', 'prefer', 'size'].includes(k))
         || (value.fallbacks != null && !Array.isArray(value.fallbacks))) {
         throw new AiError(422, 'defaults.invalid', 'invalid task defaults');
     }
@@ -95,6 +116,9 @@ function defaultValue(value) {
         ...(value.method !== undefined ? { method: value.method } : {}),
         ...(value.confidence !== undefined ? { confidence: value.confidence } : {}),
         ...(value.budget_usd_per_day !== undefined ? { budget_usd_per_day: value.budget_usd_per_day } : {}),
+        // An image task's own controls (12-13): free first, the best first, or the listed order; and its picture size.
+        ...(value.prefer !== undefined ? { prefer: value.prefer } : {}),
+        ...(value.size !== undefined ? { size: value.size } : {}),
     };
     const all = [out.signed_out, out.signed_in, ...out.fallbacks, ...(out.image_model ? [out.image_model] : [])];
     if (all.some((c) => c.source !== 'openvibe')) throw new AiError(422, 'defaults.invalid', 'the owner’s defaults use OpenVibe supply');
@@ -111,6 +135,8 @@ function defaultValue(value) {
     if (out.daily_cap !== null && (!Number.isInteger(out.daily_cap) || out.daily_cap < 0 || out.daily_cap > 1000)) {
         throw new AiError(422, 'defaults.invalid', 'daily_cap must be a whole number of pictures from 0 to 1000, or null');
     }
+    if (out.prefer !== undefined && out.prefer !== null && !PREFER.includes(out.prefer)) throw new AiError(422, 'defaults.invalid', `prefer must be one of ${PREFER.join(', ')}`);
+    if (out.size !== undefined && out.size !== null && !SIZE_RE.test(String(out.size))) throw new AiError(422, 'defaults.invalid', 'size is WIDTHxHEIGHT, e.g. 1344x768');
     if (out.method !== undefined && !['off', 'vision'].includes(out.method)) throw new AiError(422, 'defaults.invalid', 'method must be off or vision');
     if (out.confidence !== undefined && (typeof out.confidence !== 'number' || !Number.isFinite(out.confidence) || out.confidence < 0 || out.confidence > 1)) {
         throw new AiError(422, 'defaults.invalid', 'confidence must be a number from 0 to 1');
@@ -120,6 +146,22 @@ function defaultValue(value) {
         throw new AiError(422, 'defaults.invalid', `budget_usd_per_day must be 0–${MAX_COST_USD} or null`);
     }
     return out;
+}
+
+/**
+ * An image task's policy: what the owner saved, else the built-in default for the task (IMAGE_TASK_DEFAULTS), else free
+ * first with no budget of its own. max_cost_usd is the most one picture may cost; budget_usd_per_day the task's day.
+ */
+function imagePolicyOf(name, owner) {
+    const built = IMAGE_TASK_DEFAULTS[name] || { prefer: 'free', max_cost_usd: null, budget_usd_per_day: null };
+    const has = (k) => owner && owner[k] !== undefined && owner[k] !== null;
+    return {
+        prefer: has('prefer') ? owner.prefer : built.prefer,
+        size: has('size') ? owner.size : (built.size || null),
+        max_cost_usd: has('max_cost_usd') ? owner.max_cost_usd : (built.max_cost_usd ?? null),
+        budget_usd_per_day: has('budget_usd_per_day') ? owner.budget_usd_per_day : (built.budget_usd_per_day ?? null),
+        policy_from: owner && (has('prefer') || has('max_cost_usd') || has('budget_usd_per_day') || has('size')) ? 'owner' : 'built-in',
+    };
 }
 
 function createChoices({ db, registry, preferences, credentials, machines, catalog, adultStatus, ratings = async () => [], clock = { now: () => Date.now() } }) {
@@ -276,6 +318,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
             method: owner && owner.method ? owner.method : 'off',
             confidence: owner && owner.confidence != null ? owner.confidence : 0.8,
             budget_usd_per_day: owner && owner.budget_usd_per_day != null ? owner.budget_usd_per_day : null,
+            ...(t.kind === 'image' ? imagePolicyOf(name, owner) : {}),
         };
     }
 
