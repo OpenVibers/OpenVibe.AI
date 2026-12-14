@@ -34,7 +34,11 @@ t.test('boot two offers: cheap, and a frontier model over the ceiling', async ()
 t.test('the free run takes the cheap model, though the heavy task would otherwise take the frontier one', async () => {
     const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'write the whole function' }], reasoning: true, maxTokens: 8000, timeoutMs: 3000 }, { routeKey: route.key, routeVersion: route.version, freeUse: true });
     assert.strictEqual(out.provider, 'cheap', 'the over-ceiling frontier offer was skipped');
-    assert.ok(out.explain.attempts.some((a) => a.provider === 'dear' && /over_price_ceiling/.test(a.error || '')));
+    // 12-13 (AI #874): an offer over the run's ceiling ranks after every offer within it, whatever its tier, so it is
+    // no longer tried first and skipped: it is never tried while a cheaper one answers.
+    const order = out.explain.ranked.map((e) => e.provider);
+    assert.ok(order.indexOf('cheap') !== -1 && (order.indexOf('dear') === -1 || order.indexOf('cheap') < order.indexOf('dear')), `cheap ranks ahead of dear: ${order}`);
+    assert.ok(!out.explain.attempts.some((a) => a.provider === 'dear' && a.status === 'ok'), 'the dear offer did not answer');
 });
 
 t.test('when every capable offer is too dear, a free run is refused with 402, never run', async () => {
