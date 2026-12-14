@@ -379,7 +379,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const ceiling = policy && policy.max_usd_per_picture != null ? Number(policy.max_usd_per_picture) : null;
         const kept = [];
         for (const x of priced) {
-            const paid = x.price != null && x.price > 0;
+            // A model on a provider whose plan credit has some left costs OpenVibe nothing (12-13): the budgets do not stop it.
+            const credit = typeof ownerSettings?.creditState === 'function' ? await ownerSettings.creditState(x.c.provider).catch(() => null) : null;
+            const paid = x.price != null && x.price > 0 && !(credit && credit.left_usd > 0);
             const usd = (n) => `$${Number(n).toFixed(4)}`;
             let reason = null;
             if (paid && ceiling != null && x.price > ceiling) reason = `over_picture_ceiling (${usd(x.price)} > ${usd(ceiling)} a picture)`;

@@ -150,9 +150,13 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
         const d = new Date(clock.now());
         const day = `${d.toISOString().slice(0, 10)}T00:00:00`;
         const month = `${d.toISOString().slice(0, 7)}-01T00:00:00`;
+        // A picture a plan credit paid for is not OpenVibe's money (12-13): providers whose credit has some left are left out.
+        const credited = [];
+        for (const r of await getCredits()) { const st = await creditState(r.provider_key).catch(() => null); if (st && st.left_usd > 0) credited.push(r.provider_key); }
+        const notCredited = credited.length ? ` AND q.provider_key NOT IN (${credited.map(() => '?').join(', ')})` : '';
         const sum = async (from) => db.prepare(`SELECT COALESCE(SUM(q.cost_usd), 0) AS c, COUNT(*) AS n FROM requests q JOIN runs r ON r.id = q.run_id
-            WHERE q.operation = 'image' AND q.status = 'ok' AND q.created_at >= ? AND COALESCE(r.options, '') NOT LIKE '%"person_pays":true%'${task ? ' AND r.task_key = ?' : ''}`)
-            .get(...(task ? [from, task] : [from]));
+            WHERE q.operation = 'image' AND q.status = 'ok' AND q.created_at >= ? AND COALESCE(r.options, '') NOT LIKE '%"person_pays":true%'${task ? ' AND r.task_key = ?' : ''}${notCredited}`)
+            .get(...(task ? [from, task] : [from]), ...credited);
         const [today, mon] = await Promise.all([sum(day), sum(month)]);
         return { today_usd: Number(today.c || 0), pictures_today: Number(today.n || 0), month_usd: Number(mon.c || 0), pictures_month: Number(mon.n || 0) };
     }
