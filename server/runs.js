@@ -1325,8 +1325,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // 11-17: when the free sources were skipped because none of them can do this run (it needs tools, say), the
             // person's allowance is not spent: say what is true, still a 402 so products offer the other ways.
             const freeIncapable = tried.some((t) => t && t.skipped === 'free_provider_not_allowed');
+            // 12-13 (Codex's Gemma 4 26B check): a model outside the free providers answered "the allowance is spent" with
+            // nothing spent, because that refusal arrives as billing.payer_required too. It is the free tier that cannot
+            // take it, whichever code says so.
             if (ctx.personPays === false && ctx.personSubject && !ctx.serviceBudgeted && freeIncapable && !payerSkipped
-                && code === 'provider.unavailable') {
+                && (code === 'provider.unavailable' || code === 'billing.payer_required')) {
                 code = 'ai.free_unavailable';
                 detail = 'No free model can take this run right now (the ones that can do what it needs are outside the free tier), and the calling service has no budget to cover it. Add a key for the person, use their own computer, or pick a model their Balance pays for.';
             } else if (ctx.personPays === false && ctx.personSubject && !ctx.serviceBudgeted
