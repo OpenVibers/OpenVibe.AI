@@ -1506,6 +1506,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * then fit and cost: a light job takes the cheapest capable model, a heavy one the catalogue's strength
      * tier first. The explain says what the task was and why every candidate is there.
      */
+    /** The price ceiling for a route pinned to a model that is no longer active, or null (see the run). */
+    async function deadPinCeiling(route) {
+        const pin = route && route.constraints && typeof route.constraints.authority === 'string' ? route.constraints.authority : '';
+        const at = pin.indexOf(':');
+        if (at < 1) return null;
+        const row = await registry.getModel(pin.slice(0, at), pin.slice(at + 1)).catch(() => null);
+        if (!row || row.status === 'active') return null;
+        const out = Number(row.cost && row.cost.out_per_mtok);
+        return Number.isFinite(out) && out >= 0 ? Math.max(2, out * 4) : null;
+    }
+
     async function rankCandidates({ list, explain, task, route = null, warmProvider = null, preferred = null, ceiling = null, tierFirst = null, keepOrder = false, policy = null }) {
         const byKey = new Map((explain.candidates || []).map((c) => [c.provider + ':' + (c.model || ''), c]));
         const authority = route && route.constraints ? (route.constraints.authority || null) : null;
@@ -1526,7 +1537,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const entry = {
                 provider: c.provider, model: d.model, price: over ? Infinity : d.priceIn,
                 tier: d.caps.tier || 'balanced', health: healthRank(seen && seen.excluded_reason),
-                latency: seen ? seen.latency : null, candidate: c, eligible: !(seen && seen.eligible === false),
+                latency: seen ? seen.latency : null, candidate: c, eligible: !(seen && seen.eligible === false), over,
             };
             // A pinned route keeps its own order (and its skipped candidates where the pin put them).
             if (keepOrder) { entries.push(entry); continue; }
@@ -2056,13 +2067,19 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // L36 Y3: with free_first on, the free tiers lead (the price decides); with it off, the strength tier
         // leads and the free tiers are the failover, not the first choice.
         const freeFirst = ctx.selfSubject ? prefs.free_first !== false : true;
+        // A pinned route whose model is gone (12-13: OpenAI shut down gpt-5-mini and gpt-5-nano; 14 routes still pinned
+        // them, and the fallback for background.creative took Claude Opus 5.5 at $20/Mtok out, 70 % of a day's $1 cap in
+        // 39 requests): the fallback may cost at most 4x the pinned model's output price, and at least $2/Mtok, unless
+        // the run already carries a ceiling. Dearer offers stay a last resort.
+        const pinCeiling = ceiling == null ? await deadPinCeiling(route) : null;
+        if (pinCeiling != null) explain.pin_gone = { authority: route.constraints.authority, ceiling_usd_per_mtok: pinCeiling };
         const ranked = exact
             // The exact id's own deployment order is already the only order there is: never re-rank in another model.
             ? { order: list, ranked: [], reasons: new Map(), keepOrder: true }
             : await rankCandidates({
                 list, explain, task, route, warmProvider,
                 preferred: preferredModelFor(prefs, operation, req, ctx),
-                ceiling,
+                ceiling: ceiling != null ? ceiling : pinCeiling,
                 tierFirst: task.weight === 'heavy' || !freeFirst,
                 policy,
                 // A pinned route keeps its own order: the pin is the admin's decision, not the router's.

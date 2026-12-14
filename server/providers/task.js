@@ -187,12 +187,15 @@ function rank(candidates, { task, warm = null, preferred = null, authority = nul
     const prepared = candidates.map((c, index) => {
         const price = Number(c.price) || 0;
         const isWarm = Boolean(warm && c.provider === warm);
-        return { ...c, index, price, warm: isWarm, effective: isWarm ? price * 0.9 : price, tierRank: tierRank(c.tier), authority: isAuthority(c) };
+        return { ...c, index, price, warm: isWarm, effective: isWarm ? price * 0.9 : price, tierRank: tierRank(c.tier), authority: isAuthority(c), over: c.over === true };
     });
     const cmp = (a, b) => {
         if (keepOrder) return a.index - b.index;   // a pinned route keeps its own order
         if (a.authority !== b.authority) return a.authority ? -1 : 1;
         if (preferred && (a.model === preferred) !== (b.model === preferred)) return a.model === preferred ? -1 : 1;
+        // Over the run's price ceiling: after every candidate within it, whatever its tier (12-13: a heavy job's
+        // strong-tier-first order put Claude Opus at $20/Mtok ahead of the ceiling). Still a last resort, never refused.
+        if (a.over !== b.over) return a.over ? 1 : -1;
         // A dynamic policy alias (AI Exchange D3) names what it optimises; the pool's eligibility and the
         // person's preferences still come first, and a tie keeps the existing tier/health/latency order.
         if (policy === 'cheapest' && a.effective !== b.effective) return a.effective - b.effective;
