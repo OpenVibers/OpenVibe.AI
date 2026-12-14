@@ -47,6 +47,13 @@ t.test('a monthly credit: cycle, spent, left and today\'s pace', async () => {
     assert.strictEqual(bad.status, 422, 'a day of the month is 1-31');
 });
 
+t.test('a credit\'s provider the route left out is offered first anyway (its default model, text work)', async () => {
+    const only = await h.registry.createRouteVersion('test.credits-only', { primary: { provider: 'shared', model: 'cheap-chat' }, fallbacks: [], timeout_ms: 3000 }, { actor: 'test' });
+    const out = await h.pool.execute(only, 'chat', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 20, timeoutMs: 3000 }, { routeKey: only.key, routeVersion: only.version });
+    assert.strictEqual(out.provider, 'pricey', `the credit's provider answered, though the route named only shared: ${out.provider}`);
+    assert.strictEqual(pricey.last.model, 'pricey-chat', 'asked with its default model');
+});
+
 t.test('the router puts the provider with credit first; past today\'s pace its own order stands', async () => {
     const run = () => h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 20, timeoutMs: 3000 }, { routeKey: route.key, routeVersion: route.version });
     let out = await run();

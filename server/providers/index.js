@@ -333,8 +333,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * over the days to the next grant) move ahead of the rest, in the order the router ranked them; past the pace, or once
      * the credit is gone, the router's own order stands. explain.credits says what each credit had and which went first.
      */
-    async function creditFirst(list, explain) {
-        if (!ownerSettings || typeof ownerSettings.creditState !== 'function' || !list || list.length < 2) return list;
+    const CREDIT_TEXT_OPS = new Set(['chat', 'generate', 'summarize', 'classify', 'extract', 'enrich', 'complete', 'messages']);
+    async function creditFirst(list, explain, { operation = null, ctx = {} } = {}) {
+        if (!ownerSettings || typeof ownerSettings.creditState !== 'function' || !list) return list;
         const states = new Map();
         const ahead = [];
         const rest = [];
@@ -343,13 +344,31 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const st = states.get(c.provider);
             (st && st.within_pace ? ahead : rest).push(c);
         }
+        // A credit's provider the route's own ranking left out (a price ceiling, a tier, an old pin: 12-13, every service's
+        // summaries went to DeepSeek with $300 of plan credit untouched) is offered anyway while today's pace lasts, with its
+        // default model, for text work. A person's own key, an app's run and the free allowance keep their own rules.
+        const injected = [];
+        if (CREDIT_TEXT_OPS.has(operation) && !ctx.freeUse && !ctx.freeOnly && !ctx.appRun && !ctx.credential && typeof ownerSettings.getCredits === 'function') {
+            for (const row of await ownerSettings.getCredits().catch(() => [])) {
+                if (states.has(row.provider_key)) continue;
+                const st = await ownerSettings.creditState(row.provider_key).catch(() => null);
+                states.set(row.provider_key, st);
+                if (!st || !st.within_pace) continue;
+                const p = await registry.getProvider(row.provider_key).catch(() => null);
+                if (!p || p.status !== 'active' || !p.default_model) continue;
+                if (!(await offeredCapabilities(p)).includes(operation)) continue;
+                const m = await registry.getModel(p.key, p.default_model).catch(() => null);
+                if (!m || m.status !== 'active') continue;
+                injected.push({ provider: p.key, model: p.default_model, credit: true });
+            }
+        }
         const known = [...states.entries()].filter(([, st]) => st);
         if (known.length) {
             explain.credits = known.map(([provider, st]) => ({ provider, left_usd: Number(st.left_usd.toFixed(4)), spent_today_usd: Number(st.spent_today_usd.toFixed(4)),
                 pace_today_usd: Number(st.pace_today_usd.toFixed(4)), next_grant: st.next_grant, preferred: Boolean(st.within_pace) }));
         }
-        if (!ahead.length || !rest.length) return list;
-        return [...ahead, ...rest];
+        if (!injected.length && (!ahead.length || !rest.length)) return list;
+        return [...ahead, ...injected, ...rest];
     }
     /** One image model's price per picture (metadata.price_per_image_usd), 0 for the stub and local models, else null. */
     async function imagePriceOf(providerKey, model) {
@@ -2229,7 +2248,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (operation === 'image') list = await imageSpendOrder(list, explain, ctx);
         // Plan credits (12-13): a provider whose monthly plan credit has some left today goes first (a task's exact pin and
         // a person's own key are never reordered).
-        if (!exact) list = await creditFirst(list, explain);
+        if (!exact) list = await creditFirst(list, explain, { operation, ctx });
         // A caller retrying after an unusable answer can name the offers that gave it (ctx.avoidOffers, 'provider:model'):
         // they go last for this request, never out of it, so a run that has nothing else still runs (12-05: deep dives
         // asked the same model again and failed the same way).
