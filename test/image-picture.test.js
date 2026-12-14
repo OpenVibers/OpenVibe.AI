@@ -205,7 +205,12 @@ t.test('a priced image run settles at the per-image price', async () => {
         assert.strictEqual(exec.usage.output, 2);
         assert.ok(Math.abs(exec.cost - 0.08) < 1e-9, `cost 0.08, got ${exec.cost}`);
         const plain = await h.pool.execute(route, 'image', { prompt: 'x', n: 1, timeoutMs: 5000 }, { workflowKey: 'ai.image', routeKey: route.key, routeVersion: route.version });
-        assert.strictEqual(plain.cost, 0, 'an unpriced image run keeps the old zero-cost behaviour');
+        // 12-13 (images, adjustable): a run that sets no price is priced from its model's own card, so budgets can count it
+        // (it cost $0 before whatever the model charged).
+        assert.ok(Math.abs(plain.cost - 0.04 * plain.usage.output) < 1e-9 && plain.cost > 0, `a plain image run costs its model's price a picture, got ${plain.cost} for ${plain.usage.output}`);
+        await h.registry.upsertModel({ provider_key: 'shared', model_key: 'gpt-image-1', type: 'image', metadata: {} });
+        const unpriced = await h.pool.execute(route, 'image', { prompt: 'x', n: 1, timeoutMs: 5000 }, { workflowKey: 'ai.image', routeKey: route.key, routeVersion: route.version });
+        assert.strictEqual(unpriced.cost, 0, 'a model with no price card still costs 0, as before');
     } finally { await h.stop(); await up.close(); }
 });
 

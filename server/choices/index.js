@@ -59,7 +59,8 @@ const IMAGE_TASK_DEFAULTS = Object.freeze({
     'live.rundown.cover': { prefer: 'quality', max_cost_usd: 0.04, budget_usd_per_day: 0.40, size: '1344x768' },
     'blog.devblog.art': { prefer: 'quality', max_cost_usd: 0.04, budget_usd_per_day: 0.20, size: '1344x768' },
     'blog.post.cover': { prefer: 'free', max_cost_usd: 0.02, budget_usd_per_day: 0.15, size: '1344x768' },
-    'image.picture': { prefer: 'free', max_cost_usd: 0.02, budget_usd_per_day: 0.15 },
+    // image.picture keeps its own price rules (server/workflows/pictures.js: per-picture price, daily_cap): no built-in ceiling.
+    'image.picture': { prefer: 'free', max_cost_usd: null, budget_usd_per_day: null },
     'image.generate': { prefer: 'free', max_cost_usd: null, budget_usd_per_day: null },
 });
 const MACHINE_RE = /^(any|dev_[0-9A-HJKMNP-TV-Z]{26})$/;
