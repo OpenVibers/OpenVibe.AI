@@ -219,7 +219,9 @@ t.test('a paid app request holds its project\'s Balance: the hold names the app 
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
-t.test('a service naming a person cannot hold their Balance: no payer, and 402 ai.allowance_spent when no free capacity', async () => {
+// 12-13: with no free capacity at all (the only offer is outside the free providers) nothing of the allowance was in play,
+// so the answer is ai.free_unavailable ("no free model can take this"), never "the allowance is spent" (Codex's Gemma check).
+t.test('a service naming a person cannot hold their Balance: no payer, and 402 ai.free_unavailable when no free capacity', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');
     const h = await bootWith(billing);
@@ -230,15 +232,15 @@ t.test('a service naming a person cannot hold their Balance: no payer, and 402 a
             on_behalf_of: { type: 'user', id: PERSON } } });
         assert.strictEqual(r.status, 201, r.text);
         assert.strictEqual(r.body.run.status, 'failed');
-        assert.strictEqual(r.body.run.error.code, 'ai.allowance_spent');
-        assert.match(r.body.run.error.detail, /free AI allowance/);
+        assert.strictEqual(r.body.run.error.code, 'ai.free_unavailable');
+        assert.match(r.body.run.error.detail, /No free model can take this run/);
         assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 0, 'never a hold of their Balance');
         assert.strictEqual(billing.settlements.size, 0);
         assert.strictEqual(up.calls, 0, 'the paid offer was not served to a run nobody pays for');
         // The OpenAI route answers the same code as a 402.
         const viaChat = await chat(h, { tok: service, body: { x_openvibe: { on_behalf_of: { type: 'user', id: PERSON } } } });
         assert.strictEqual(viaChat.status, 402, viaChat.text);
-        assert.strictEqual(viaChat.body.error.code, 'ai.allowance_spent');
+        assert.strictEqual(viaChat.body.error.code, 'ai.free_unavailable');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
@@ -290,7 +292,7 @@ t.test('a subject assertion is not accepted until H1 lands (openvibe-sdk #122)',
         const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: service,
             headers: { 'x-ov-subject-assertion': 'eyJhbGciOiJFUzI1NiJ9.e30.c2ln' },
             body: { workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'hello as me' }] }, on_behalf_of: { type: 'user', id: PERSON } } });
-        assert.strictEqual(r.body.run.error.code, 'ai.allowance_spent');
+        assert.strictEqual(r.body.run.error.code, 'ai.free_unavailable');
         assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 0);
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
@@ -738,13 +740,13 @@ t.test('a person lets one service spend their Vibes: its runs for them hold thei
         assert.deepStrictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds')[1].body.subject, { type: 'user', id: PERSON });
         // Without pay: 'person' (and no free capacity), the answer says they may pay.
         const asked = await run({});
-        assert.strictEqual(asked.body.run.error.code, 'ai.allowance_spent');
+        assert.strictEqual(asked.body.run.error.code, 'ai.free_unavailable');
         assert.match(asked.body.run.error.detail, /ask again with pay: 'person'/);
 
         // Another service they never said yes to: no hold.
         const other = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: token('codes', ALL), body: {
             workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'x' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person' } });
-        assert.strictEqual(other.body.run.error.code, 'ai.allowance_spent');
+        assert.strictEqual(other.body.run.error.code, 'ai.free_unavailable');
 
         // The cap is per task (the run token), not per call: a task that has spent it is refused (12-11).
         const jti = JSON.parse(Buffer.from(service.split('.')[1], 'base64url').toString()).jti;
@@ -756,7 +758,7 @@ t.test('a person lets one service spend their Vibes: its runs for them hold thei
         const no = await request(h.base, 'DELETE', '/api/v1/me/spend/live', { tok: me });
         assert.strictEqual(no.status, 200, no.text);
         const after = await run({ pay: 'person' });
-        assert.strictEqual(after.body.run.error.code, 'ai.allowance_spent');
+        assert.strictEqual(after.body.run.error.code, 'ai.free_unavailable');
         assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 2, 'the two holds of the yes, none after');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
