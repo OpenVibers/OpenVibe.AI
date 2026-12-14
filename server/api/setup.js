@@ -237,6 +237,25 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         }, { actor: 'setup' });
     }
 
+    /**
+     * Every model the setup catalog lists for a provider, in the models table with its price (12-13: Cloudflare was
+     * connected and made pictures, yet AI held 1 of its 12 catalog models, so Exchange said "No models yet"; the owner,
+     * 12-11: "implement all the image models we can, and interconnected with OpenVibe.exchange"). Runs after a test of
+     * that provider passed; a model already there is left as it is (its status, price and enrichment are kept).
+     */
+    async function seedProviderOffers(providerKey) {
+        const added = [];
+        for (const step of STEPS) {
+            if (!step.modelType || step.id === 'search') continue;
+            for (const offer of offersOf(step)) {
+                if (offer.provider !== providerKey || isDecisionModel(offer.model)) continue;
+                if (await registry.getModel(providerKey, offer.model)) continue;
+                try { await ensureModel(step, providerKey, offer.model); added.push(offer.model); } catch { /* one odd offer never stops the rest */ }
+            }
+        }
+        return added;
+    }
+
     async function stepView(step, { providers, models, routes, health, searchEngines }) {
         const route = routes.get(step.route) || null;
         const current = currentOf(route);
@@ -527,7 +546,9 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         const modelKey = step.id === 'search' ? null : String(b.model || step.recommended.model);
         // The Decisions API is tested directly; it never becomes a chat model row the router could pick.
         if (step.id !== 'search' && !isDecisionModel(modelKey)) await ensureModel(step, providerKey, modelKey);
-        return await runTest(step, { providerKey, modelKey, req });
+        const tested = await runTest(step, { providerKey, modelKey, req });
+        if (tested && tested.ok && step.id !== 'search') tested.models_added = await seedProviderOffers(providerKey);
+        return tested;
     }));
 
     r.post('/api/v1/setup/providers/:provider/test', write, wrap(async (req) => {
@@ -537,7 +558,9 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         const step = stepById(searchOnly ? 'search' : 'chat');
         const modelKey = searchOnly ? null : String(body(req).model || provider.default_model || step.recommended.model);
         if (!searchOnly) await ensureModel(step, provider.key, modelKey, { allowUnknown: true });
-        return await runTest(step, { providerKey: provider.key, modelKey });
+        const tested = await runTest(step, { providerKey: provider.key, modelKey });
+        if (tested && tested.ok && !searchOnly) tested.models_added = await seedProviderOffers(provider.key);
+        return tested;
     }));
 
     r.put('/api/v1/setup/routes/:step', write, wrap(async (req) => {
