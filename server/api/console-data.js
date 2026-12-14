@@ -157,6 +157,9 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         if (section === 'abuse') return { report: abuse ? await abuse.overview() : null };
         if (section === 'glossary') return { providers: await registry.listProviders(), models: await registry.listModels() };
         if (section === 'images') return await images.overview();
+        // Plan credits (12-13): each provider's monthly plan credit, what it spent this cycle and today, and today's pace.
+        if (section === 'credits') return { credits: await ownerConfig.creditStates(),
+            providers: (await registry.listProviders()).filter((p) => p.status === 'active').map((p) => ({ key: p.key, display_name: p.display_name || p.key })) };
         if (section === 'owner-inference') {
             const providers = await registry.listProviders();
             const caps = await ownerConfig.getCaps();
@@ -203,6 +206,8 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
     }));
     r.post('/api/v1/admin/console/orders/:capability', json, write, wrap(req => providerOrder.save(req.params.capability, req.body, { actor: actor(req), trace: req.traceId })));
     // Images (12-13): the images-wide budget (a day and a month of OpenVibe's own money) and one model's switch and price.
+    // A provider's monthly plan credit (12-13): amount, the day it arrives, where it comes from; status disabled to stop it.
+    r.post('/api/v1/admin/console/credits', json, write, wrap(async (req) => ({ credit: await ownerConfig.setCredit(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
     r.post('/api/v1/admin/console/images/budget', json, write, wrap(async (req) => ({ budget: await ownerConfig.setKindCap({ ...(req.body || {}), kind: 'image' }, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
     r.post('/api/v1/admin/console/images/models', json, write, wrap(async (req) => ({ model: await images.setModel(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
     r.post('/api/v1/admin/console/owner-inference/spend-caps', json, write, wrap(async (req) => ({ cap: await ownerConfig.setCap(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));

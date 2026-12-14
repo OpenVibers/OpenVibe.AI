@@ -326,6 +326,31 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (ctx.latencyClass === 'batch' || (req && req.latencyClass === 'batch')) return 'batch';
         return 'chat';
     };
+    /**
+     * Plan credits (12-13, the owner: "free API credits that are included with our Codex and Claude plans … preference those
+     * when we can, because those are free kind of anyway … make the most use of those … intelligently choose"). Offers from a
+     * provider whose monthly credit has some left and whose spend today is still under today's pace (what was left spread
+     * over the days to the next grant) move ahead of the rest, in the order the router ranked them; past the pace, or once
+     * the credit is gone, the router's own order stands. explain.credits says what each credit had and which went first.
+     */
+    async function creditFirst(list, explain) {
+        if (!ownerSettings || typeof ownerSettings.creditState !== 'function' || !list || list.length < 2) return list;
+        const states = new Map();
+        const ahead = [];
+        const rest = [];
+        for (const c of list) {
+            if (!states.has(c.provider)) states.set(c.provider, await ownerSettings.creditState(c.provider).catch(() => null));
+            const st = states.get(c.provider);
+            (st && st.within_pace ? ahead : rest).push(c);
+        }
+        const known = [...states.entries()].filter(([, st]) => st);
+        if (known.length) {
+            explain.credits = known.map(([provider, st]) => ({ provider, left_usd: Number(st.left_usd.toFixed(4)), spent_today_usd: Number(st.spent_today_usd.toFixed(4)),
+                pace_today_usd: Number(st.pace_today_usd.toFixed(4)), next_grant: st.next_grant, preferred: Boolean(st.within_pace) }));
+        }
+        if (!ahead.length || !rest.length) return list;
+        return [...ahead, ...rest];
+    }
     /** One image model's price per picture (metadata.price_per_image_usd), 0 for the stub and local models, else null. */
     async function imagePriceOf(providerKey, model) {
         const provider = await registry.getProvider(providerKey).catch(() => null);
@@ -2200,6 +2225,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // Images (12-13): the images-wide day budget, an image task's own budget and its preference, on every path
         // (an exact task pin too: applyOwner skips those).
         if (operation === 'image') list = await imageSpendOrder(list, explain, ctx);
+        // Plan credits (12-13): a provider whose monthly plan credit has some left today goes first (a task's exact pin and
+        // a person's own key are never reordered).
+        if (!exact) list = await creditFirst(list, explain);
         // A caller retrying after an unusable answer can name the offers that gave it (ctx.avoidOffers, 'provider:model'):
         // they go last for this request, never out of it, so a run that has nothing else still runs (12-05: deep dives
         // asked the same model again and failed the same way).
