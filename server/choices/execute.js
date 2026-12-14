@@ -72,12 +72,15 @@ async function executeChoice({ execute, registry, poolRates, maxAttempts = 1, ro
                     }
                     offers.push(...stubOffers);
                     // openvibe/auto means the network's own router decides; every other choice pins exactly its model.
-                    if (picked.model !== 'openvibe/auto') next.exact = { id: picked.model, offers };
+                    // An image task's auto (12-13) is every active image model: the router's image step orders them by the
+                    // task's preference and drops what its budgets and per-picture ceiling do not allow.
+                    if (picked.model !== 'openvibe/auto' || (isImage && plan.prefer)) next.exact = { id: picked.model, offers };
                 }
             }
 
-            if (plan.max_cost_usd != null && picked.source === 'openvibe') {
-                if (operation === 'image') throw new AiError(402, 'choice.cost_ceiling', 'a priced image offer needs a per-image upper bound before it can use this ceiling');
+            // An image task's max_cost_usd is the most one picture may cost (12-13): the router's image step applies it to
+            // each model's per-picture price, so it is not a token reservation here.
+            if (plan.max_cost_usd != null && picked.source === 'openvibe' && operation !== 'image') {
                 const remaining = plan.max_cost_usd - (ctx.choiceBudget.used || 0);
                 const inputTokens = Buffer.byteLength(JSON.stringify(req));
                 const outputTokens = Number(req.maxTokens || (req.openai && req.openai.max_tokens) || 4096);

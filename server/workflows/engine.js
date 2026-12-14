@@ -551,7 +551,9 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         const { route, selection } = await selectedRoute(await routeFor(step.route || 'default.image'), input, ctx);
         const prompt = String(input.prompt || '').trim();
         if (!prompt) throw new AiError(422, 'input.invalid', 'image needs a prompt');
-        const req = { prompt, size: input.size || (step.params && step.params.size) || (config.image && config.image.size) || null, n: Math.max(1, Math.min(Number(input.n) || 1, 4)), timeoutMs: route.timeout_ms || 120000 };
+        // The caller's size, else the image task's own (12-13: each task has its size on Exchange), else the step's.
+        const taskSize = ctx && ctx.taskChoice && ctx.taskChoice.task && ctx.taskChoice.task.kind === 'image' ? ctx.taskChoice.size || null : null;
+        const req = { prompt, size: input.size || taskSize || (step.params && step.params.size) || (config.image && config.image.size) || null, n: Math.max(1, Math.min(Number(input.n) || 1, 4)), timeoutMs: route.timeout_ms || 120000 };
         const exec = await pool.execute(route, 'image', req, { ...ctx, ...(input.compat_routing && !(ctx && ctx.requesterType === 'service') ? { freeOnly: true } : {}), ...selectionCtx(selection), routeKey: route.key, routeVersion: route.version, promptHash: sha256({ p: prompt }) });
         const images = (exec.result.images || []).filter(i => i && (i.b64 || i.url));
         if (!images.length) throw new AiError(502, 'output.invalid', 'no image was returned');

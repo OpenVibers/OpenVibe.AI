@@ -125,6 +125,54 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
         return { daily: row.daily_usd, monthly: row.monthly_usd, spent_today: s.today, spent_month: s.month, over: (row.daily_usd != null && s.today >= Number(row.daily_usd)) || (row.monthly_usd != null && s.month >= Number(row.monthly_usd)) };
     }
 
+    // ── Spend caps per kind of work (12-13: images) ─────────────
+    // What OpenVibe's own money may spend on one kind a day / a month (kind_spend_caps, migration 0104), beside the per-
+    // provider caps. Only the image kind is read by the router today: over it, OpenVibe's own pictures use free models
+    // only. A run a person pays for with their own Vibes (runs.options person_pays) is never counted.
+    async function getKindCaps() {
+        return await db.prepare('SELECT kind, daily_usd, monthly_usd, updated_by, updated_at FROM kind_spend_caps ORDER BY kind').all().catch(() => []);
+    }
+    async function setKindCap(input, { actor = 'system', trace = null } = {}) {
+        const k = kind((input || {}).kind);
+        const daily = usd(input.daily_usd);
+        const monthly = usd(input.monthly_usd);
+        if (!usdOk(daily) || !usdOk(monthly)) throw new AiError(422, 'ai.invalid', 'spend caps are dollar amounts between 0 and 1e9');
+        await db.prepare(`INSERT INTO kind_spend_caps (kind, daily_usd, monthly_usd, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(kind) DO UPDATE SET daily_usd = excluded.daily_usd, monthly_usd = excluded.monthly_usd, updated_by = excluded.updated_by, updated_at = excluded.updated_at`)
+            .run(k, daily, monthly, actor, now());
+        await registry.audit(actor, 'kind.spend_cap', 'kind', k, { trace, metadata: { daily_usd: daily, monthly_usd: monthly } });
+        return (await getKindCaps()).find((r) => r.kind === k) || null;
+    }
+    /** OpenVibe's own image spend since the start of this UTC day (and month): all tasks, or one task. */
+    async function imageSpend({ task = null } = {}) {
+        const d = new Date(clock.now());
+        const day = `${d.toISOString().slice(0, 10)}T00:00:00`;
+        const month = `${d.toISOString().slice(0, 7)}-01T00:00:00`;
+        const sum = async (from) => db.prepare(`SELECT COALESCE(SUM(q.cost_usd), 0) AS c, COUNT(*) AS n FROM requests q JOIN runs r ON r.id = q.run_id
+            WHERE q.operation = 'image' AND q.status = 'ok' AND q.created_at >= ? AND COALESCE(r.options, '') NOT LIKE '%"person_pays":true%'${task ? ' AND r.task_key = ?' : ''}`)
+            .get(...(task ? [from, task] : [from]));
+        const [today, mon] = await Promise.all([sum(day), sum(month)]);
+        return { today_usd: Number(today.c || 0), pictures_today: Number(today.n || 0), month_usd: Number(mon.c || 0), pictures_month: Number(mon.n || 0) };
+    }
+    /** The images-wide budget and, for a task with a day budget of its own, the task's: what is left of each. */
+    async function imageBudget({ task = null, taskDailyUsd = null } = {}) {
+        const cap = (await getKindCaps()).find((r) => r.kind === 'image') || null;
+        const all = await imageSpend();
+        const left = (limit, spent) => (limit == null ? null : Math.max(0, Number(limit) - spent));
+        const out = {
+            daily_usd: cap && cap.daily_usd != null ? Number(cap.daily_usd) : null,
+            monthly_usd: cap && cap.monthly_usd != null ? Number(cap.monthly_usd) : null,
+            ...all,
+        };
+        const leftAll = [left(out.daily_usd, all.today_usd), left(out.monthly_usd, all.month_usd)].filter((v) => v != null);
+        out.left_usd = leftAll.length ? Math.min(...leftAll) : null;
+        if (task && taskDailyUsd != null) {
+            const t = await imageSpend({ task });
+            out.task = { name: task, daily_usd: Number(taskDailyUsd), ...t, left_usd: left(taskDailyUsd, t.today_usd) };
+        }
+        return out;
+    }
+
     // ── Routing strategy ───────────────────────────────────────
     async function getRouting() {
         const rows = await db.prepare('SELECT * FROM owner_routing ORDER BY capability').all();
@@ -434,7 +482,7 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
         };
     }
 
-    return { KINDS, STRATEGIES, RULE_DEFAULTS, getCaps, setCap, capHit, spendFor, getRouting, setRouting, routingFor, getEconomy, economyFor, setEconomy,
+    return { KINDS, STRATEGIES, RULE_DEFAULTS, getCaps, setCap, capHit, spendFor, getKindCaps, setKindCap, imageSpend, imageBudget, getRouting, setRouting, routingFor, getEconomy, economyFor, setEconomy,
         getRules, setRules, controlFor, controls, providerState, setProvider, setEndpoint, compute, confirmedPrices, costs, savings };
 }
 

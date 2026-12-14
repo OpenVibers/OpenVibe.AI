@@ -52,6 +52,22 @@ let lastEmptyLog = 0;
 /** At most one line a minute about empty answers (they came by the thousand when it went wrong). */
 function emptyLog(line) { const now = Date.now(); if (now - lastEmptyLog > 60000) { lastEmptyLog = now; console.warn(line); } }
 const REASONING_HEADROOM = 4096;
+const GEMINI_HOST = /(^|\/\/)generativelanguage\.googleapis\.com/i;
+const GEMINI_IMAGE = /^(models\/)?gemini-[\w.-]*image/i;
+const GEMINI_ASPECTS = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9'];
+/** The aspect ratio Gemini takes nearest to a WIDTHxHEIGHT size, or null for none. */
+function geminiAspect(size) {
+    const m = /^(\d{2,5})x(\d{2,5})$/.exec(String(size || ''));
+    if (!m) return null;
+    const want = Number(m[1]) / Number(m[2]);
+    let best = null;
+    for (const a of GEMINI_ASPECTS) {
+        const [w, h] = a.split(':').map(Number);
+        const d = Math.abs(Math.log((w / h) / want));
+        if (!best || d < best.d) best = { a, d };
+    }
+    return best.a;
+}
 
 /** A strict answer brought back to the caller's loose schema: optional nulls out, limits applied (./strict-schema.js). */
 function fitted(text, schema) {
@@ -242,6 +258,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     async function images(req) {
         const model = req.model;
         if (!model) throw new ProviderError('image model is not configured', { code: 'provider.model' });
+        if (GEMINI_HOST.test(baseUrl) && GEMINI_IMAGE.test(model)) return await geminiImages(req, model);
         const body = { model, prompt: String(req.prompt || ''), n: Math.max(1, Math.min(Number(req.n) || 1, /^dall-e-3/i.test(model) ? 1 : 4)) };
         if (req.size) body.size = String(req.size);
         if (!/^gpt-image-1/i.test(model)) body.response_format = 'b64_json';
@@ -250,6 +267,35 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             .map(d => ({ b64: d.b64_json || null, url: d.url || null, revised_prompt: d.revised_prompt || null }));
         if (!list.length) throw new ProviderError('image response has no data', { code: 'provider.output' });
         return { images: list, model: j.model || model, usage: { input: 0, output: list.length, cached: 0 } };
+    }
+
+    /**
+     * Gemini's image models (12-13: gemini-2.5-flash-image, gemini-3.1-flash-image …) answer only on Gemini's own
+     * generateContent, never on its OpenAI-compatible images endpoint (Imagen, which did, was shut down on 2026-08-17).
+     * One call a picture; the size becomes the nearest aspect ratio Gemini takes. A refusal says it was blocked.
+     */
+    async function geminiImages(req, model) {
+        const root = baseUrl.replace(/\/openai$/i, '');
+        const name = String(model).replace(/^models\//, '');
+        const aspect = geminiAspect(req.size);
+        const body = { contents: [{ role: 'user', parts: [{ text: String(req.prompt || '') }] }],
+            generationConfig: { responseModalities: ['IMAGE'], ...(aspect ? { imageConfig: { aspectRatio: aspect } } : {}) } };
+        const n = Math.max(1, Math.min(Number(req.n) || 1, 4));
+        const out = [];
+        let why = null;
+        for (let i = 0; i < n; i += 1) {
+            const j = await postJson(`${root}/models/${encodeURIComponent(name)}:generateContent`,
+                { 'User-Agent': AGENT, ...(apiKey ? { 'x-goog-api-key': apiKey } : {}) }, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+            const cand = (j && Array.isArray(j.candidates) && j.candidates[0]) || null;
+            for (const part of (cand && cand.content && Array.isArray(cand.content.parts) ? cand.content.parts : [])) {
+                const d = part && (part.inlineData || part.inline_data);
+                if (d && d.data) out.push({ b64: d.data, url: null, revised_prompt: null });
+            }
+            const blocked = (j && j.promptFeedback && j.promptFeedback.blockReason) || (cand && /SAFETY|PROHIBITED|BLOCK/i.test(String(cand.finishReason || '')) ? cand.finishReason : null);
+            if (blocked) why = `the picture was blocked by Gemini's safety rules (${blocked})`;
+        }
+        if (!out.length) throw new ProviderError(why || 'image response has no picture', { code: why ? 'provider.refused' : 'provider.output' });
+        return { images: out, model: name, usage: { input: 0, output: out.length, cached: 0 } };
     }
 
     /**
@@ -357,4 +403,4 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     return effortPolicy.wrapAdapter(adapter, { ...record, base_url: baseUrl });
 }
 
-module.exports = { createOpenAiProvider, buildBody, buildCompleteBody, fitted, withoutThoughts, DEFAULT_BASE_URL };
+module.exports = { createOpenAiProvider, buildBody, buildCompleteBody, fitted, withoutThoughts, geminiAspect, DEFAULT_BASE_URL };

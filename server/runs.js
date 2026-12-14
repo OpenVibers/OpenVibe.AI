@@ -582,6 +582,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             attribution: body.attribution ? JSON.stringify(body.attribution) : null,
             source_service: requester.type === 'service' ? requester.id : null,
             target: body.target ? JSON.stringify(body.target) : null, target_key: ctx.targetKey,
+            // The task the run is for (12-13): an image task's day budget is summed from its own runs.
+            task_key: taskChoice && taskChoice.task ? taskChoice.task.name : null,
             input: null, input_hash: inputHash, idempotency_key: idem, trace_id: trace, request_id: requestId, retry_of: retryOf,
             latency_class: latencyClass,
             options: JSON.stringify({ effort_policy: effortPolicy, ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: Boolean(options.debug), input_retained: kept.full,
@@ -617,9 +619,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 const cacheExplain = { objective: 'cache', reasons: ["the answer was already in this scope's cache; no provider was called"], paid_by: 'cache', selected: null, candidates: [], attempts: [] };
                 await db.tx(async () => {
                     await db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, template_key, template_version, route_key, route_version, status, requester_type, requester_id, on_behalf_of, attribution,
-                        source_service, target, target_key, input, input_hash, output, model_key, cache_key, cached_from, retry_of, idempotency_key, trace_id, request_id, options, explain, latency_class, created_at, started_at, finished_at, citations_count)
+                        source_service, target, target_key, task_key, input, input_hash, output, model_key, cache_key, cached_from, retry_of, idempotency_key, trace_id, request_id, options, explain, latency_class, created_at, started_at, finished_at, citations_count)
                         VALUES (@id, @workflow_key, @workflow_version, @template_key, @template_version, @route_key, @route_version, 'cached', @requester_type, @requester_id, @on_behalf_of, @attribution,
-                        @source_service, @target, @target_key, @input, @input_hash, @output, @model_key, @cache_key, @cached_from, @retry_of, @idempotency_key, @trace_id, @request_id, @options, @explain, @latency_class, @created_at, @created_at, @created_at, 0)`)
+                        @source_service, @target, @target_key, @task_key, @input, @input_hash, @output, @model_key, @cache_key, @cached_from, @retry_of, @idempotency_key, @trace_id, @request_id, @options, @explain, @latency_class, @created_at, @created_at, @created_at, 0)`)
                         .run({ ...base, output: JSON.stringify(hit.output), model_key: hit.model_key, cache_key: cacheKey, cached_from: hit.run_id, explain: JSON.stringify(cacheExplain) });
                     const src = await citations(hit.run_id);
                     if (src.length) await addCitations(id, src.map(c => ({ ...c, provenance: { ...c.provenance, via_cache: hit.run_id } })), 'cache');
@@ -737,9 +739,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         try {
             await db.tx(async () => {
                 await db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, template_key, template_version, route_key, route_version, status, requester_type, requester_id, on_behalf_of, attribution,
-                    source_service, target, target_key, input, input_hash, cache_key, retry_of, idempotency_key, trace_id, request_id, options, latency_class, created_at)
+                    source_service, target, target_key, task_key, input, input_hash, cache_key, retry_of, idempotency_key, trace_id, request_id, options, latency_class, created_at)
                     VALUES (@id, @workflow_key, @workflow_version, @template_key, @template_version, @route_key, @route_version, 'queued', @requester_type, @requester_id, @on_behalf_of, @attribution,
-                    @source_service, @target, @target_key, @input, @input_hash, @cache_key, @retry_of, @idempotency_key, @trace_id, @request_id, @options, @latency_class, @created_at)`)
+                    @source_service, @target, @target_key, @task_key, @input, @input_hash, @cache_key, @retry_of, @idempotency_key, @trace_id, @request_id, @options, @latency_class, @created_at)`)
                     .run({ ...base, cache_key: cacheKey });
                 await events.runChanged(await getRow(id));
             });
@@ -1238,6 +1240,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 ...(ctx.exact ? { exact: ctx.exact } : {}),
                 // L37: the soft preference the caller made (provider, and a model if it named one).
                 taskChoice: opts.task_choice || null, choiceBudget: { used: 0 },
+                // Images (12-13): whether OpenVibe's own money pays for a picture (only then do the images-wide and task
+                // day budgets apply), and an image task's preference, per-picture ceiling and day budget.
+                imageNetworkPays: opts.person_pays !== true && !ctx.appRun && !credential && !opts.project_provider,
+                ...(opts.task_choice && opts.task_choice.task && opts.task_choice.task.kind === 'image' ? { imagePolicy: {
+                    task: opts.task_choice.task.name, prefer: opts.task_choice.prefer || null,
+                    max_usd_per_picture: opts.task_choice.max_cost_usd != null ? Number(opts.task_choice.max_cost_usd) : null,
+                    budget_usd_per_day: opts.task_choice.budget_usd_per_day != null ? Number(opts.task_choice.budget_usd_per_day) : null,
+                } } : {}),
                 prefer: opts.prefer || null,
                 // The routing preset's rules (server/exchange/constraints.js): the router filters the offers with
                 // them, and a hard max_price no offer fits refuses the run before any provider is called.

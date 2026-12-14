@@ -350,7 +350,7 @@ function createApp({ choices = null, spendConsents = null, searchFetch = null, c
     if (community) app.use('/api/v1', require('./api/community').communityRouter({ community, auth, log }));
     app.use(setupRouter({ config, db, registry, pool, runs, auth, settings, search, env, clock, log, fetchImpl, decisionModels, choices }));
     app.use(adminRouter({ config, db, registry, pool, quotas, cache, runs, auth, settings, ops, log }));
-    app.use(require('./api/console-data').consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth, clock, fetchImpl, env, gpus, gpuMarket, supply, abuse, priceBook, modelSync, creditGrants, sessionCookies, vault, settings, config, log }));
+    app.use(require('./api/console-data').consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth, clock, fetchImpl, env, gpus, gpuMarket, supply, abuse, priceBook, modelSync, creditGrants, sessionCookies, vault, settings, config, log, choices }));
     // The owner's search rate cards (plan §W.2 step 3): a new price is a draft until the owner activates it,
     // and activating it retires the card it replaces.
     app.use(require('./api/search-rate-cards').searchRateCardsRouter({ db, registry, auth, clock, log }));
