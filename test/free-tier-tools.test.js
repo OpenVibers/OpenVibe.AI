@@ -25,6 +25,10 @@ const read = (f) => fs.readFileSync(path.join(__dirname, '..', 'server', f), 'ut
 const runs = read('runs.js');
 assert.match(runs, /code = 'ai\.free_unavailable';[\s\S]{0,400}No free model can take this run/, 'the true reason when the free sources cannot do it');
 assert.match(runs, /freeIncapable && !payerSkipped/, 'a spent allowance still says spent');
+// 12-13 (Codex's Gemma 4 26B check): an offer outside the free providers comes back as billing.payer_required too; it
+// is "no free model can take it", never "the allowance is spent".
+assert.match(runs, /freeIncapable && !payerSkipped\s*&& \(code === 'provider\.unavailable' \|\| \(code === 'billing\.payer_required' && onlyFreeIncapable\)\)/, 'payer_required with only free-tier skips says unavailable');
+// (Behaviour: credits-run's no-free-capacity cases answer ai.free_unavailable; with a free candidate, ai.allowance_spent stays.)
 for (const f of ['api/openai.js', 'api/messages.js', 'api/speech.js', 'api/compat-extra.js']) {
     const src = read(f);
     const n = (src.match(/code === 'ai\.allowance_spent' \|\| code === 'ai\.free_unavailable'/g) || []).length;
