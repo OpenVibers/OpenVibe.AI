@@ -252,12 +252,31 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
      * (server/govern.js): once the accounting committed, it is settled with the run's tokens and its priced
      * cost (the free share left out), so a fully free run spends no ai-usd.
      */
+    // Plan credits (12-13): what a provider's monthly plan credit covers (owner-config creditState: some left this cycle)
+    // is not the owner's money, so it does not count toward the money limits (the global day cap, a service's or an
+    // attribution's dollars). usage_daily still records every cent, which is how the credit's own spend is kept.
+    let credits;
+    const creditsOf = () => {
+        if (credits === undefined) { try { credits = registry ? require('./owner-config').createOwnerConfig({ db, registry, clock }) : null; } catch { credits = null; } }
+        return credits;
+    };
+    async function notCredited(provider, cost, attempts) {
+        const c = creditsOf();
+        if (!c || typeof c.creditState !== 'function' || !(Number(cost) > 0)) return cost;
+        const has = async (p) => { const st = p ? await c.creditState(p).catch(() => null) : null; return Boolean(st && st.left_usd > 0); };
+        const tried = (attempts || []).filter((a) => a && a.provider_key && a.status !== 'skipped');
+        if (!tried.length) return (await has(provider)) ? 0 : cost;
+        let covered = 0;
+        for (const a of tried) if (await has(a.provider_key)) covered += Math.max(0, Number(a.cost_usd) || 0);
+        return Math.max(0, Number(cost) - covered);
+    }
     async function account(ctx, reserved, { provider, model, tokensIn = 0, tokensOut = 0, tokensCached = 0, cost = 0, attempts = null, writeUsage = true, runId = null, traceId = null, hold = null }) {
         const tokens = tokensIn + tokensOut;
         const day = iso(clock.now()).slice(0, 10);
         let freeUsd = 0;
+        const limitCost = await notCredited(provider, cost, attempts);
         await db.tx(async () => {
-            for (const r of reserved || []) await bump.run(r.scope_type, r.scope_id, r.window, r.ws, r.workflow_prefix, 0, tokens, cost);
+            for (const r of reserved || []) await bump.run(r.scope_type, r.scope_id, r.window, r.ws, r.workflow_prefix, 0, tokens, limitCost);
             if (writeUsage) await insDaily.run(day, `${ctx.requesterType}:${ctx.requesterId}`, ctx.attributionKey || '', ctx.workflowKey, provider || '', model || '', tokensIn, tokensOut, tokensCached, cost);
             // One reading per finished attempt per token kind, for Billing (server/usage-samples.js).
             if (writeUsage && runId) {

@@ -76,6 +76,8 @@ function capabilitySql(runAlias = 'r', requestAlias = null) {
     return `CASE WHEN ${uncensored} THEN 'uncensored' WHEN ${batch} THEN 'batch' WHEN ${embed} THEN 'embed' WHEN ${image} THEN 'image' WHEN ${transcribe} THEN 'transcribe' ELSE 'chat' END`;
 }
 
+const CREDIT_CACHES = new WeakMap();
+
 function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } = {}) {
     const now = () => new Date(clock.now()).toISOString();
 
@@ -170,6 +172,81 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
             const t = await imageSpend({ task });
             out.task = { name: task, daily_usd: Number(taskDailyUsd), ...t, left_usd: left(taskDailyUsd, t.today_usd) };
         }
+        return out;
+    }
+
+    // ── Plan credits (12-13) ────────────────────────────────────
+    // A provider whose account gets a monthly API credit with a plan (provider_credits, migration 0105). Its cycle starts on
+    // resets_day (UTC; the last day of a shorter month); its spend this cycle and today come from usage_daily. The pace is
+    // what was left at the start of today spread evenly over the days to the next grant, so the credit is used, not lost,
+    // and never spent in the first few days. Read through a 30-second cache: the router asks once per candidate.
+    // One cache per database for every owner-config in the process (the router's, the console's, the quotas'): a credit set
+    // on the console applies to the next placement, not 30 seconds later.
+    const creditCache = CREDIT_CACHES.get(db) || CREDIT_CACHES.set(db, new Map()).get(db);
+    async function getCredits() {
+        return await db.prepare('SELECT provider_key, monthly_usd, resets_day, label, source_url, status, updated_by, updated_at FROM provider_credits ORDER BY provider_key').all().catch(() => []);
+    }
+    async function setCredit(input, { actor = 'system', trace = null } = {}) {
+        const b = input || {};
+        const key = String(b.provider_key || b.provider || '').trim();
+        if (!key || !await registry.getProvider(key)) throw new AiError(404, 'ai.not_found', `no provider ${key || '(empty)'}`);
+        const monthly = Number(b.monthly_usd);
+        if (!Number.isFinite(monthly) || monthly < 0 || monthly > 100000) throw new AiError(422, 'ai.invalid', 'monthly_usd is a dollar amount from 0 to 100000');
+        const day = b.resets_day == null || b.resets_day === '' ? 1 : Number(b.resets_day);
+        if (!Number.isInteger(day) || day < 1 || day > 31) throw new AiError(422, 'ai.invalid', 'resets_day is the day of the month the credit arrives, 1-31');
+        const status = b.status === 'disabled' ? 'disabled' : 'active';
+        const label = b.label == null ? null : String(b.label).slice(0, 200);
+        const source = b.source_url == null || b.source_url === '' ? null : String(b.source_url).slice(0, 500);
+        if (source && !/^https:\/\//.test(source)) throw new AiError(422, 'ai.invalid', 'source_url is an https address');
+        await db.prepare(`INSERT INTO provider_credits (provider_key, monthly_usd, resets_day, label, source_url, status, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(provider_key) DO UPDATE SET monthly_usd = excluded.monthly_usd, resets_day = excluded.resets_day, label = excluded.label, source_url = excluded.source_url,
+            status = excluded.status, updated_by = excluded.updated_by, updated_at = excluded.updated_at`).run(key, monthly, day, label, source, status, actor, now());
+        creditCache.clear();
+        await registry.audit(actor, 'provider.credit', 'provider', key, { trace, metadata: { monthly_usd: monthly, resets_day: day, status } });
+        return await creditState(key, { fresh: true });
+    }
+    /** The cycle a credit is in now: { start, next } as Date at 00:00 UTC. */
+    function cycleOf(resetsDay, at) {
+        const y = at.getUTCFullYear(); const m = at.getUTCMonth();
+        const dayIn = (yy, mm) => Math.min(resetsDay, new Date(Date.UTC(yy, mm + 1, 0)).getUTCDate());
+        let start = new Date(Date.UTC(y, m, dayIn(y, m)));
+        if (start > at) start = new Date(Date.UTC(y, m - 1, dayIn(y, m - 1)));
+        const next = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, dayIn(start.getUTCFullYear(), start.getUTCMonth() + 1)));
+        return { start, next };
+    }
+    /** One provider's credit now, or null: amount, cycle, spent, left, today's pace and whether today is within it. */
+    async function creditState(providerKey, { fresh = false } = {}) {
+        const hit = creditCache.get(providerKey);
+        if (!fresh && hit && clock.now() - hit.at < 30000) return hit.value;
+        const row = await db.prepare('SELECT * FROM provider_credits WHERE provider_key = ?').get(providerKey).catch(() => null);
+        let value = null;
+        if (row && row.status === 'active') {
+            const at = new Date(clock.now());
+            const { start, next } = cycleOf(Number(row.resets_day) || 1, at);
+            const from = start.toISOString().slice(0, 10);
+            const today = at.toISOString().slice(0, 10);
+            const sum = async (where, ...args) => Number((await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS c FROM usage_daily WHERE provider_key = ? AND ${where}`).get(providerKey, ...args)).c || 0);
+            const spentCycle = await sum('day >= ?', from);
+            const spentToday = await sum('day = ?', today);
+            const monthly = Number(row.monthly_usd) || 0;
+            const left = Math.max(0, monthly - spentCycle);
+            const startOfToday = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate()));
+            const daysLeft = Math.max(1, Math.round((next - startOfToday) / 86400000));
+            const pace = Math.max(0, monthly - (spentCycle - spentToday)) / daysLeft;
+            value = {
+                provider: providerKey, label: row.label || null, source_url: row.source_url || null,
+                monthly_usd: monthly, resets_day: Number(row.resets_day) || 1,
+                cycle_start: start.toISOString(), next_grant: next.toISOString(), days_left: daysLeft,
+                spent_usd: spentCycle, left_usd: left, spent_today_usd: spentToday, pace_today_usd: pace,
+                within_pace: left > 0 && spentToday < pace,
+            };
+        }
+        creditCache.set(providerKey, { at: clock.now(), value });
+        return value;
+    }
+    async function creditStates() {
+        const out = [];
+        for (const r of await getCredits()) out.push((await creditState(r.provider_key, { fresh: true })) || { provider: r.provider_key, status: r.status, monthly_usd: Number(r.monthly_usd), label: r.label });
         return out;
     }
 
@@ -482,7 +559,7 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
         };
     }
 
-    return { KINDS, STRATEGIES, RULE_DEFAULTS, getCaps, setCap, capHit, spendFor, getKindCaps, setKindCap, imageSpend, imageBudget, getRouting, setRouting, routingFor, getEconomy, economyFor, setEconomy,
+    return { KINDS, STRATEGIES, RULE_DEFAULTS, getCaps, setCap, capHit, spendFor, getKindCaps, setKindCap, imageSpend, imageBudget, getCredits, setCredit, creditState, creditStates, getRouting, setRouting, routingFor, getEconomy, economyFor, setEconomy,
         getRules, setRules, controlFor, controls, providerState, setProvider, setEndpoint, compute, confirmedPrices, costs, savings };
 }
 
