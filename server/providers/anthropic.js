@@ -127,6 +127,9 @@ function createMessageAccumulator(model) {
     };
 }
 
+/** The room a second ask gets when Claude thought to the cap and said nothing. */
+const CLAUDE_THINK_ROOM = 4096;
+
 function createAnthropicProvider(record, { apiKey = '', fetchImpl = globalThis.fetch } = {}) {
     const baseUrl = String(record.base_url || DEFAULT_BASE_URL).replace(/\/+$/, '');
     const caps = new Set(record.capabilities && record.capabilities.length ? record.capabilities.filter(f => f !== 'embed' && f !== 'transcribe') : [...TEXT_OPS, 'json', 'vision']);
@@ -150,6 +153,12 @@ function createAnthropicProvider(record, { apiKey = '', fetchImpl = globalThis.f
         let text = content.filter(c => c.type === 'text').map(c => c.text).join('').trim();
         let jsonOut = null;
         const tool = content.find(c => c.type === 'tool_use');
+        // Claude thinks before it answers, out of max_tokens (12-13: The Rundown's topic pages, max_tokens 400, came back
+        // empty from Claude Opus 5.5 every time after ~4.4 s; its segments, 1400, answered). An answer cut off at the cap
+        // with nothing in it is asked once more with room to think; only the tokens used are billed.
+        if (!text && !tool && j.stop_reason === 'max_tokens' && !req.thinkRoom) {
+            return await chat({ ...req, maxTokens: Math.max(1, Number(req.maxTokens) || 1024) + CLAUDE_THINK_ROOM, thinkRoom: CLAUDE_THINK_ROOM });
+        }
         if (tool && tool.input) { jsonOut = tool.input; if (!text) text = JSON.stringify(tool.input); }
         if (!jsonOut && req.json && (!jsonMode || jsonMode === 'format') && isCurrentClaude(req.model)) { try { jsonOut = JSON.parse(text); } catch { /* the engine repairs it */ } }
         return { text, json: jsonOut, model: j.model || req.model, usage: usageParser.anthropicUsage(j.usage || {}) };
