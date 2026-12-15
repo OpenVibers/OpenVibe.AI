@@ -64,6 +64,16 @@ t.test('a namespace-limited token may only run workflows in its namespaces', asy
     assert.strictEqual(r.body.code, 'capability.namespace_denied');
 });
 
+t.test('publishing.review_cited: the Blog, the Wiki and News run their AI editor with their own namespace; no one else (12-15)', async () => {
+    const input = { site: 'OpenVibe.Blog', kind: 'digest', title: 'x', paragraphs: [{ text: 'Source 0 reports an example.', citations: [0] }], sources: [{ source_type: 'sources.item', title: 'a', content: 'An example.' }, { source_type: 'sources.item', title: 'b', content: 'Another.' }] };
+    const run = async (svc, ns) => await request(h.base, 'POST', '/api/v1/runs', { tok: token(svc, ['ai.run.create'], { ns }), body: { workflow: 'publishing.review_cited', input } });
+    for (const [svc, ns] of [['blog', ['blog.*']], ['wiki', ['wiki.*', 'content.*']], ['news', ['news.*']]]) {
+        assert.notStrictEqual((await run(svc, ns)).status, 403, `svc:${svc} -> publishing.review_cited`);
+    }
+    const r = await run('live', ['live.*']);
+    assert.deepStrictEqual([r.status, r.body.code], [403, 'capability.namespace_denied'], 'svc:live may not');
+});
+
 t.test('namespaces fail closed: a token without ns runs nothing (C-22/C-23 retired)', async () => {
     const run = async (tok, workflow, input) => await request(h.base, 'POST', '/api/v1/runs', { tok, body: { workflow, input } });
     const denied = (r, what) => { assert.strictEqual(r.status, 403, what); assert.strictEqual(r.body.code, 'capability.namespace_denied', what); };
