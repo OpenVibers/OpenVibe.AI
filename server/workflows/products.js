@@ -55,7 +55,7 @@ const templates = [
     // Any publication's AI editor (12-15, the owner: "anything not offered to search engines is offered"): the Wiki's
     // AI-written pages and the Blog's desk digests are indexed once an editor approves them, and nothing reviewed them.
     // news.review_brief's check for any cited text: approve or reject, never write.
-    productTemplate('publishing.review_cited', 'Review AI-written text against its sources', 'You are the AI editor of an OpenVibe publication ({{site}}, a {{kind}}). Check the AI-written text below against the numbered sources. A paragraph passes when every fact in it (names, numbers, dates, places, quotes, who said what) appears in or follows directly from the sources it cites, or from any of the sources when it cites none, contested claims are attributed to their source, and it adds no opinion of its own. `decision`: approved only when every paragraph passes; otherwise rejected. `problems`: each statement that fails, quoted in `text`, saying what is wrong and what the sources say instead, citing them. `note`: one or two plain sentences for the editor saying why. Do not judge the subject\'s importance or the sources\' politics, only whether the text says what its sources say. A source given by title only, with no text, supports nothing.', 'background.json',
+    productTemplate('publishing.review_cited', 'Review AI-written text against its sources', 'You are the AI editor of an OpenVibe publication ({{site}}, a {{kind}}). Check the AI-written text below against the numbered sources. A paragraph passes when every fact in it (names, numbers, dates, places, quotes, who said what) appears in or follows directly from the sources it cites, or from any of the sources when it cites none, contested claims are attributed to their source, and it adds no opinion of its own. `decision`: approved only when every paragraph passes; otherwise rejected. `problems`: each statement that fails, quoted in `text` (keep the quote short) and in at most two more sentences what is wrong and what the sources say instead, citing them. `note`: one or two plain sentences for the editor saying why. Do not judge the subject\'s importance or the sources\' politics, only whether the text says what its sources say. A source given by title only, with no text, supports nothing.', 'background.json',
         'Title: {{title}}\n\nParagraphs, each with the source numbers it cites:\n{{json paragraphs}}\n\n'),
     productTemplate('news.compare_perspectives', 'News: compare perspectives', 'Group the sources into distinct perspectives on the question, summarize each fairly in its own terms, and list where they agree and disagree. Do not pick a winner.', 'news.summarize',
         'Question or topic: {{topic}}\n\n'),
@@ -214,7 +214,9 @@ const workflows = [
         // Any publication's AI editor (the Wiki, the Blog's desks): approve or reject one cited text against its sources.
         key: 'publishing.review_cited', name: 'Review AI-written text against its sources', namespace: 'publishing',
         input_schema: OBJ({ site: STR(80), kind: STR(80), title: STR(300), paragraphs: ARR(OBJ({ text: STR(4000), citations: CITES }), 60), sources: SOURCES(1) }, ['site', 'kind', 'title', 'paragraphs', 'sources']),
-        output_schema: OBJ({ decision: { enum: ['approved', 'rejected'] }, problems: ARR(CLAIM, 20), note: STR(600), citations: CITES, gaps: GAPS }),
+        // A problem quotes the statement and says what the sources say instead: 600 characters was too few for one
+        // (12-15: output.invalid on /problems/1/text), and one long problem failed the whole review.
+        output_schema: OBJ({ decision: { enum: ['approved', 'rejected'] }, problems: ARR(OBJ({ text: STR(1500), citations: CITES }), 20), note: STR(600), citations: CITES, gaps: GAPS }),
         default_route: 'background.json',
         metadata: { internal: true },
     },
