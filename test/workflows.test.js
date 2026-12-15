@@ -271,6 +271,13 @@ t.test('direct operations are runs of ai.<op>', async () => {
     assert.deepStrictEqual(again.body.run.output, e.body.run.output, 'stub is deterministic');
 });
 
+t.test('publishing.review_cited: a problem may say what is wrong at some length (12-15: 600 characters failed a review)', async () => {
+    const w = require('../server/workflows/products').workflows.find((x) => x.key === 'publishing.review_cited');
+    const out = (len) => ({ decision: 'rejected', problems: [{ text: 'x'.repeat(len), citations: [0] }], note: 'One claim goes beyond its sources.', citations: [0], gaps: [] });
+    assert.ok(schemas.validate(w.output_schema, out(1200)).valid, 'a 1,200-character problem');
+    assert.ok(!schemas.validate(w.output_schema, out(1600)).valid, 'still bounded');
+});
+
 t.test('shutdown', async () => { await h.stop(); media.close(); });
 
 t.run();
