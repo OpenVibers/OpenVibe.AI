@@ -47,17 +47,18 @@ function runsRouter({ choices = null, runs, registry, auth, config, log = consol
      * The service that owns a product workflow may run that workflow even when its Network grant names a narrower
      * namespace: Exchange has held ai.run.create on `ai.complete` since 0.235.0, and design.deep_dive is the deep
      * dive its own /deep-dive page starts (the workflow's metadata.owner is exchange), as is research.deep_dive, the
-     * general deep dive its search starts. These allowances are by key and by service id, not a wildcard; every
-     * other workflow keeps the namespace rule.
+     * general deep dive its search starts. publishing.review_cited is the AI editor every publication runs over its own
+     * AI-written text (12-15): the Blog's desks, the Wiki's pages and News. These allowances are by key and by service
+     * id, not a wildcard; every other workflow keeps the namespace rule.
      */
-    const WORKFLOW_OWNERS = Object.freeze({ 'design.deep_dive': 'exchange', 'research.deep_dive': 'exchange' });
+    const WORKFLOW_OWNERS = Object.freeze({ 'design.deep_dive': ['exchange'], 'research.deep_dive': ['exchange'], 'publishing.review_cited': ['blog', 'wiki', 'news'] });
     function checkNamespace(req, workflowKey) {
         if (req.principal.kind === 'app') {
             if (!appMayRun(req.principal, workflowKey)) throw new AiError(403, 'capability.namespace_denied', `an app may only run its own app.${req.principal.projectKey}.* namespace, not ${workflowKey}`);
             return;
         }
-        const owner = WORKFLOW_OWNERS[workflowKey];
-        if (owner && req.principal.subject && req.principal.subject.type === 'service' && req.principal.subject.id === owner) return;
+        const owners = WORKFLOW_OWNERS[workflowKey];
+        if (owners && req.principal.subject && req.principal.subject.type === 'service' && owners.includes(req.principal.subject.id)) return;
         // content.devblog is the Blog writer's public workflow name; it uses the existing blog grant.
         const permissionKey = workflowKey === 'content.devblog' ? 'blog.devblog.write' : workflowKey;
         if (!namespaceAllowed(req.principal, permissionKey)) throw new AiError(403, 'capability.namespace_denied', `this token may not run ${workflowKey}`);
