@@ -52,6 +52,11 @@ const templates = [
     // so every one stayed out of search. This checks the brief against the reports it cites, never writes one.
     productTemplate('news.review_brief', 'News: review an AI brief', 'You are the AI editor of OpenVibe.News. Check the AI-written brief below against the numbered sources. A paragraph passes when every fact in it (names, numbers, dates, places, quotes, who said what) appears in or follows directly from the sources it cites, contested claims are attributed to their source, and it adds no opinion of its own. `decision`: approved only when every paragraph passes; otherwise rejected. `problems`: each statement that fails, quoted in `text`, saying what is wrong and what the sources say instead, citing them. `note`: one or two plain sentences for the editor saying why. Do not judge the subject\'s importance or the sources\' politics, only whether the brief says what its sources say.', 'background.json',
         '{{#topic}}Story: {{topic}}\n\n{{/topic}}Brief headline: {{headline}}\n\nBrief paragraphs, each with the source numbers it cites:\n{{json paragraphs}}\n\n'),
+    // Any publication's AI editor (12-15, the owner: "anything not offered to search engines is offered"): the Wiki's
+    // AI-written pages and the Blog's desk digests are indexed once an editor approves them, and nothing reviewed them.
+    // news.review_brief's check for any cited text: approve or reject, never write.
+    productTemplate('publishing.review_cited', 'Review AI-written text against its sources', 'You are the AI editor of an OpenVibe publication ({{site}}, a {{kind}}). Check the AI-written text below against the numbered sources. A paragraph passes when every fact in it (names, numbers, dates, places, quotes, who said what) appears in or follows directly from the sources it cites, or from any of the sources when it cites none, contested claims are attributed to their source, and it adds no opinion of its own. `decision`: approved only when every paragraph passes; otherwise rejected. `problems`: each statement that fails, quoted in `text`, saying what is wrong and what the sources say instead, citing them. `note`: one or two plain sentences for the editor saying why. Do not judge the subject\'s importance or the sources\' politics, only whether the text says what its sources say. A source given by title only, with no text, supports nothing.', 'background.json',
+        'Title: {{title}}\n\nParagraphs, each with the source numbers it cites:\n{{json paragraphs}}\n\n'),
     productTemplate('news.compare_perspectives', 'News: compare perspectives', 'Group the sources into distinct perspectives on the question, summarize each fairly in its own terms, and list where they agree and disagree. Do not pick a winner.', 'news.summarize',
         'Question or topic: {{topic}}\n\n'),
     productTemplate('reviews.summarize_entity', 'Reviews: summarize an entity', 'Summarize what the review signals say about the entity: themes, pros and cons, each cited, and how strong the coverage is. Never produce or imply a star rating or aggregate score.', 'reviews.summarize',
@@ -201,6 +206,14 @@ const workflows = [
         key: 'news.review_brief', name: 'Review an AI news brief', namespace: 'news',
         // topic: the story's label, as News sends with every run (12-09: refused as an extra property, so no review ran).
         input_schema: OBJ({ topic: STR(300), headline: STR(300), paragraphs: ARR(OBJ({ text: STR(4000), citations: CITES }), 30), sources: SOURCES(1) }, ['paragraphs', 'sources']),
+        output_schema: OBJ({ decision: { enum: ['approved', 'rejected'] }, problems: ARR(CLAIM, 20), note: STR(600), citations: CITES, gaps: GAPS }),
+        default_route: 'background.json',
+        metadata: { internal: true },
+    },
+    {
+        // Any publication's AI editor (the Wiki, the Blog's desks): approve or reject one cited text against its sources.
+        key: 'publishing.review_cited', name: 'Review AI-written text against its sources', namespace: 'publishing',
+        input_schema: OBJ({ site: STR(80), kind: STR(80), title: STR(300), paragraphs: ARR(OBJ({ text: STR(4000), citations: CITES }), 60), sources: SOURCES(1) }, ['site', 'kind', 'title', 'paragraphs', 'sources']),
         output_schema: OBJ({ decision: { enum: ['approved', 'rejected'] }, problems: ARR(CLAIM, 20), note: STR(600), citations: CITES, gaps: GAPS }),
         default_route: 'background.json',
         metadata: { internal: true },
