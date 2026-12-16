@@ -327,7 +327,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         const resolved = await resolve(name, { subject });
         if (resolved.task.kind === 'search') {
             return {
-                ...resolved, recommended: resolved.choice, adult: false,
+                ...resolved, picked: resolved.choice, recommended: resolved.choice, recommended_pick: resolved.choice, catalog_estimate: null, adult: false,
                 options: {
                     openvibe: ENGINES.map((engine) => ({ model: `search/${engine}`, source: 'openvibe', name: engine, maker: null, price_estimate_usd: engine === 'deepseek' ? null : 0, speed_ms: null, quality: null, adult: false })),
                     keys: [], machines: [],
@@ -378,13 +378,20 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         }
         const owner = (await defaults())[name];
         const recommended = owner ? (subject ? owner.signed_in : owner.signed_out) : resolved.task.default;
-        // A dynamic choice (openvibe/auto, openvibe/cheapest) shows the cheapest priced model it may use, so the chip
-        // names a real model before it runs; the run itself still goes through the router.
-        const priced = options.openvibe.filter((o) => o.price_estimate_usd != null && !o.adult).sort((a, b) => a.price_estimate_usd - b.price_estimate_usd);
-        const concrete = (c) => !c.model.startsWith('openvibe/') || !priced.length ? c : choice({ model: priced[0].model, source: 'openvibe' });
-        // picked: the choice as it was made (openvibe/auto stays Auto), so a chip can say Auto and name the model it runs on
-        // (UI note #1557: Chat's Vibe read back Claude Haiku 5.5 after Auto was saved).
-        return { ...resolved, choice: concrete(resolved.choice), picked: resolved.choice, recommended: concrete(recommended), options, adult };
+        // Keep the concrete catalogue previews for existing clients. They are not route predictions:
+        // Auto leaves the model to the router, and even Cheapest can fall back. Only run.answered names the result.
+        const lowest = options.openvibe.filter((o) => !o.adult && Number.isFinite(o.price_estimate_usd))
+            .sort((a, b) => a.price_estimate_usd - b.price_estimate_usd)[0];
+        const dynamic = (c) => c.source === 'openvibe' && (c.model === 'openvibe/auto' || c.model === 'openvibe/cheapest');
+        const preview = (c) => lowest && dynamic(c) ? choice(built(lowest.model)) : c;
+        return {
+            ...resolved, picked: resolved.choice, recommended_pick: recommended,
+            choice: preview(resolved.choice), recommended: preview(recommended),
+            catalog_estimate: lowest && dynamic(resolved.choice)
+                ? { basis: 'lowest_priced_standard_offer', model: lowest.model, price_estimate_usd: lowest.price_estimate_usd }
+                : null,
+            options, adult,
+        };
     }
 
     return { seed, tasks, task, register, defaults, putDefaults, save, resolve, get };

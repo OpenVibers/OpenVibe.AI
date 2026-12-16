@@ -36,6 +36,9 @@ t.test('a site session saves a choice only from a first-party origin, and search
 t.test('the seeded search tasks resolve to an engine and refuse a model',async()=>{
  const store=createChoices({db:h.db,registry:h.registry,clock:{now:()=>Date.now()},preferences:{get:async()=>null}});
  let r=await store.resolve('search.web');assert.equal(r.task.kind,'search');assert.equal(r.why,'builtin');assert.equal(r.choice.model,'search/wikipedia');
+ const view=await request(h.base,'GET','/api/v1/choices?task=search.web');
+ assert.equal(view.status,200,view.text);assert.deepEqual(view.body.picked,r.choice);
+ assert.deepEqual(view.body.recommended_pick,r.choice);assert.strictEqual(view.body.catalog_estimate,null);
  r=await store.resolve('wiki.article.images');assert.equal(r.choice.model,'search/commons');
  await assert.rejects(()=>store.save(subject,'search.web',c('anthropic/claude-opus-5-5')),e=>e.code==='choice.invalid');
  const value={signed_out:c('search/openverse'),signed_in:c('openverse/model'),fallbacks:[],image_model:null,search_engines:[],max_cost_usd:null};
@@ -115,9 +118,42 @@ t.test('the OpenVibe group lists only what managed routing can run (12-11: Free 
  const out=await store.get('chat.reply');
  assert.deepEqual(out.options.openvibe.map((o)=>o.model),['deepseek/deepseek-chat'],'the Gemma no managed offer can run is not offered');
  assert.equal(out.options.openvibe[0].price_estimate_usd,0.0006,'priced from the offers routing may use (not the UNVERIFIED one)');
- // UI note #1557: Auto shows the model it runs on as the chip, and says it was Auto (picked) so a page can say Auto.
- assert.equal(out.choice.model,'deepseek/deepseek-chat','the chip names a real model');
- assert.deepEqual(out.picked,{model:'openvibe/auto',source:'openvibe'},'and what was picked: Auto');
+ assert.equal(out.choice.model,'deepseek/deepseek-chat','legacy preview still names a catalogue model');
+ assert.deepEqual(out.picked,c('openvibe/auto'));
+ assert.deepEqual(out.recommended_pick,c('openvibe/auto'));
+ assert.deepEqual(out.catalog_estimate,{basis:'lowest_priced_standard_offer',model:'deepseek/deepseek-chat',price_estimate_usd:0.0006});
+});
+t.test('a saved mode, a catalogue price example and the model that answered are separate facts',async()=>{
+ const registry={
+  listProviders:async()=>[{key:'ds',kind:'openai',status:'active',provider_access:'AUTHORIZED_WHOLESALE',metadata:{}}],
+  listModels:async()=>['small','large'].map(model_key=>({model_key,provider_key:'ds',status:'active',type:'chat'})),
+ };
+ const catalog={models:async()=>({models:['large','small'].map((name,i)=>({
+  name,canonical:'ds/'+name,offers:[{provider:'ds',price:{in:1-i,out:1-i}}],
+ }))})};
+ const store=createChoices({db:h.db,registry,catalog});
+ const person='usr_01ARZ3NDEKTSV4RRFFQ69G5FAX';
+ const sheet=async pick=>{await store.save(person,'chat.reply',pick);return store.get('chat.reply',{subject:person});};
+ const auto=await sheet(c('openvibe/auto'));
+ assert.equal(auto.why,'saved');assert.deepEqual(auto.picked,c('openvibe/auto'));
+ assert.deepEqual(auto.choice,c('ds/small'));
+ assert.equal(auto.catalog_estimate.price_estimate_usd,0,'zero is a measured price');
+ const plan=await store.resolve('chat.reply',{subject:person});
+ const result=await executeChoice({registry,route:{},operation:'chat',req:{},ctx:{taskChoice:plan},execute:async(r,o,q,ctx)=>{
+  assert.equal(ctx.exact,undefined,'an unconstrained Auto run is not pinned to the example');
+  return {model:'large'};
+ }});
+ assert.deepEqual(result.explain.task_choice.requested,auto.picked);
+ assert.deepEqual(result.explain.task_choice.answered,c('large'));
+ const cheapest=await sheet(c('openvibe/cheapest'));
+ assert.deepEqual(cheapest.picked,c('openvibe/cheapest'));assert.equal(cheapest.catalog_estimate.model,'ds/small');
+ for(const pick of [c('ds/large'),{source:'machines',model:'openvibe/local',machine:'any'}]){
+  const pinned=await sheet(pick);
+  assert.deepEqual(pinned.choice,pick);assert.deepEqual(pinned.picked,pick);assert.strictEqual(pinned.catalog_estimate,null);
+ }
+ const empty=createChoices({db:h.db,registry,catalog:{models:async()=>({models:[]})}});
+ const unpriced=await empty.get('chat.reply');
+ assert.deepEqual(unpriced.choice,unpriced.picked);assert.strictEqual(unpriced.catalog_estimate,null);
 });
 t.test('the model sheet keeps its catalogue 30 s and reads Report behind a stale answer (11-18: 4.8 s at p95)',async()=>{
  let now=500000,builds=0,reads=0,slow=null;
