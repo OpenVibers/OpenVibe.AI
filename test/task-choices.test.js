@@ -115,6 +115,9 @@ t.test('the OpenVibe group lists only what managed routing can run (12-11: Free 
  const out=await store.get('chat.reply');
  assert.deepEqual(out.options.openvibe.map((o)=>o.model),['deepseek/deepseek-chat'],'the Gemma no managed offer can run is not offered');
  assert.equal(out.options.openvibe[0].price_estimate_usd,0.0006,'priced from the offers routing may use (not the UNVERIFIED one)');
+ // UI note #1557: Auto shows the model it runs on as the chip, and says it was Auto (picked) so a page can say Auto.
+ assert.equal(out.choice.model,'deepseek/deepseek-chat','the chip names a real model');
+ assert.deepEqual(out.picked,{model:'openvibe/auto',source:'openvibe'},'and what was picked: Auto');
 });
 t.test('the model sheet keeps its catalogue 30 s and reads Report behind a stale answer (11-18: 4.8 s at p95)',async()=>{
  let now=500000,builds=0,reads=0,slow=null;
