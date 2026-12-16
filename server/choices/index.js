@@ -382,7 +382,9 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         // names a real model before it runs; the run itself still goes through the router.
         const priced = options.openvibe.filter((o) => o.price_estimate_usd != null && !o.adult).sort((a, b) => a.price_estimate_usd - b.price_estimate_usd);
         const concrete = (c) => !c.model.startsWith('openvibe/') || !priced.length ? c : choice({ model: priced[0].model, source: 'openvibe' });
-        return { ...resolved, choice: concrete(resolved.choice), recommended: concrete(recommended), options, adult };
+        // picked: the choice as it was made (openvibe/auto stays Auto), so a chip can say Auto and name the model it runs on
+        // (UI note #1557: Chat's Vibe read back Claude Haiku 5.5 after Auto was saved).
+        return { ...resolved, choice: concrete(resolved.choice), picked: resolved.choice, recommended: concrete(recommended), options, adult };
     }
 
     return { seed, tasks, task, register, defaults, putDefaults, save, resolve, get };
