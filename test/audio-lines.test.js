@@ -11,13 +11,14 @@ const { audioLinesRouter } = require('../server/api/audio-lines');
 
 const OID = 'med_0123456789ABCDEFGHJKMNPQRS';
 
-function fakeDb() {
+function fakeDb({ failRun = false } = {}) {
     const rows = new Map();
     return {
         rows,
         prepare(sql) {
             return {
                 async run(objectId, lang, kind, payload) {
+                    if (failRun) throw new Error('store is down');
                     rows.set(`${objectId}|${lang}|${kind}`, { payload, updated_at: '2026-12-17T00:00:00Z' });
                     return { changes: 1 };
                 },
@@ -33,7 +34,7 @@ function fakeDb() {
     };
 }
 
-async function startWorld({ failWorkflow = null, withDb = false, principal = null, objectOwner = undefined, objectShape = undefined } = {}) {
+async function startWorld({ failWorkflow = null, failStore = false, withDb = false, principal = null, objectOwner = undefined, objectShape = undefined } = {}) {
     const created = [];
     let seq = 0;
     const runs = {
@@ -76,7 +77,7 @@ async function startWorld({ failWorkflow = null, withDb = false, principal = nul
             return { id: OID, app_id: 'ai', owner: { subject: objectOwner === undefined ? null : objectOwner } };
         },
     };
-    app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} }, mediaStore, ...(withDb ? { db: fakeDb() } : {}) }));
+    app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} }, mediaStore, ...(withDb ? { db: fakeDb({ failRun: failStore }) } : {}) }));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -319,5 +320,21 @@ async function startWorld({ failWorkflow = null, withDb = false, principal = nul
         await w.close();
     }
 
-    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back, media access binding, write authority');
+    // Failed track write (Review 6): registration answers a retryable 503, never a 200 for a
+    // track that did not persist — on the translate, source round-trip, and descriptions paths.
+    {
+        const w = await startWorld({ withDb: true, failStore: true });
+        let r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'es', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 503, `a failed caption store is a retryable 503, not 200 (${JSON.stringify(r.body)})`);
+        assert.ok(JSON.stringify(r.body).includes('track.store_failed'), 'the error names the failed store');
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'en', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 503, 'the source-language round trip also refuses a false 200');
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 503, 'descriptions likewise never claim an unstored track');
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' });
+        assert.strictEqual(r.body.found, false, 'nothing was persisted by the failed registrations');
+        await w.close();
+    }
+
+    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back, media access binding, write authority, failed-store 503');
 })().catch((e) => { console.error(e); process.exit(1); });

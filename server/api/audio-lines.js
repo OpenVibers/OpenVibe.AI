@@ -194,15 +194,19 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         return true;
     }
 
-    // The stored track per object + language + kind (0107_audio_tracks). A store failure never
-    // fails a route that already has its answer; the read answers found:false instead.
+    // The stored track per object + language + kind (0107_audio_tracks). Returns whether the
+    // track persisted (Review 6): a registration route must never answer 200 for a track that
+    // did not store — callers retry the whole registration (the upsert is idempotent). With no
+    // store configured the route is compute-only and promises no persistence, hence true.
     async function storeTrack(objectId, lang, kind, payload) {
-        if (!db) return;
+        if (!db) return true;
         try {
             await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at) VALUES (?, ?, ?, ?, ?::timestamptz) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at')
                 .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString());
-        } catch (e) { log.warn(`[ai] audio track store ${objectId}/${lang}/${kind}: ${e && e.message}`); }
+            return true;
+        } catch (e) { log.warn(`[ai] audio track store ${objectId}/${lang}/${kind}: ${e && e.message}`); return false; }
     }
+    const storeFailed = (res) => openaiError(res, 503, 'the track could not be stored; retry the registration', 'track.store_failed');
     // Every language with a stored track of this kind for the object (M31: Media probes this
     // to know which caption tracks exist before advertising any). source_lang rides along so
     // the source track can be marked default; null where the payload carries none.
@@ -261,7 +265,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             cues.push(...placed);
         }
         cues.sort((x, y) => x.start - y.start || x.end - y.end);
-        await storeTrack(objectId, lang, 'descriptions', { cues, scene: sceneMode });
+        if (!await storeTrack(objectId, lang, 'descriptions', { cues, scene: sceneMode })) return storeFailed(res);
         return res.status(200).json({ object_id: objectId, lang, cues, scene: sceneMode });
     });
 
@@ -297,7 +301,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             // storing them, so this path writes the track (translation = the text itself) and
             // the language joins the object's caption inventory like any translation.
             const out = segments.map((s) => ({ ...s, translation: s.text }));
-            await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out });
+            if (!await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out })) return storeFailed(res);
             return res.status(200).json({
                 object_id: objectId, lang, source_lang: sourceLang,
                 segments: out,
@@ -327,7 +331,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         } catch (e) {
             return fail(res, e);
         }
-        await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out });
+        if (!await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out })) return storeFailed(res);
         return res.status(200).json({ object_id: objectId, lang, source_lang: sourceLang, segments: out, runs: runIds });
     });
 
