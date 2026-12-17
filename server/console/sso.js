@@ -25,7 +25,7 @@ const { createSsoClient } = require('openvibe-sdk/sso');
 const PRINCIPAL_SUB = /^(svc|app|mod):/;
 
 /**
- * The person a verified token names: { subject, username, staff } or { error }. Service, app and
+ * The person a verified token names: { subject, username, display_name, staff } or { error }. Service, app and
  * module principals and FedCM assertions are not people; a person needs a usr_ subject. `staff` is
  * the staff part of the claims (the contracts staff map's claim names), kept on the session so the
  * console can ask staff.can() on every request.
@@ -40,9 +40,11 @@ function personFromClaims(claims) {
     if (claims[c.owner] === true) staffClaims[c.owner] = true;
     if (Array.isArray(claims[c.capabilities])) staffClaims[c.capabilities] = claims[c.capabilities].filter(x => typeof x === 'string').slice(0, 100);
     if (typeof claims[c.map] === 'string') staffClaims[c.map] = claims[c.map].slice(0, 20);
+    const label = typeof claims.display_name === 'string' ? claims.display_name.trim() : '';
     return {
         subject: claims.subject_id,
         username: typeof claims.username === 'string' ? claims.username.slice(0, 64) : null,
+        display_name: label && label.length <= 80 && !/[\u0000-\u001f\u007f]/.test(label) ? label : null,
         staff: staffClaims,
     };
 }

@@ -35,12 +35,12 @@ function createPersonSessions({ db, config, clock = { now: () => Date.now() } })
         return parts.join('; ');
     }
 
-    async function create(res, { subject, username }) {
+    async function create(res, { subject, username, display_name }) {
         const t = now();
         await db.prepare('DELETE FROM person_sessions WHERE expires_at < ?').run(iso(t - 24 * 3600 * 1000));
         const id = random(32);
-        await db.prepare(`INSERT INTO person_sessions (id_hash, subject, username, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?)`).run(sha256(id), subject, username || null, iso(t), iso(t + ttlMs));
+        await db.prepare(`INSERT INTO person_sessions (id_hash, subject, username, display_name, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?)`).run(sha256(id), subject, username || null, display_name || null, iso(t), iso(t + ttlMs));
         appendCookie(res, cookieHeader(id, ttlMs / 1000));
         return id;
     }
@@ -51,7 +51,7 @@ function createPersonSessions({ db, config, clock = { now: () => Date.now() } })
         if (!id || !/^[A-Za-z0-9_-]{43}$/.test(id)) return null;
         const row = await db.prepare('SELECT * FROM person_sessions WHERE id_hash = ?').get(sha256(id));
         if (!row || row.revoked_at || Date.parse(row.expires_at) <= now()) return null;
-        return { subject: row.subject, username: row.username, session: row };
+        return { subject: row.subject, username: row.username, display_name: row.display_name, session: row };
     }
 
     function clear(res) {

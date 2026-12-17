@@ -851,6 +851,7 @@ function glossary({ staff, csrf }) {
  * and CSS are reused; no script, no form and no external resource.
  */
 function runReceipt({ viewer, r, output, outputCut }) {
+    const label = viewer?.display_name || (viewer?.username ? `@${viewer.username}` : '');
     const open = r.status === 'queued' || r.status === 'running' || r.status === 'waiting';
     const provider = r.provenance && r.provenance.provider;
     const model = r.provenance && r.provenance.model;
@@ -858,7 +859,7 @@ function runReceipt({ viewer, r, output, outputCut }) {
     const cost = usage.cost_usd == null ? '—' : usd(usage.cost_usd);
     return layout({
         title: `Run ${r.id}`, site: 'your runs', body: html`<h1>Run <span class="mono">${r.id}</span> ${badge(r.status)}</h1>
-${viewer && viewer.username ? html`<p class="muted">Signed in as @${viewer.username}.</p>` : ''}
+${label ? html`<p class="muted">Signed in as ${label}.</p>` : ''}
 ${open ? html`<div class="banner" role="status"><strong>${r.status === 'queued' ? 'Waiting to start' : r.status === 'waiting' ? 'Waiting for you' : 'Running'}</strong> — reload this page for the latest.</div>` : ''}
 ${r.error ? html`<div class="banner error" role="alert"><strong>${r.error.code || 'The run failed'}</strong><br>${clip(r.error.detail, 1000)}</div>` : ''}
 <div class="cols"><div class="card"><dl>

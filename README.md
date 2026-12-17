@@ -525,6 +525,10 @@ for. It grants no capability and never opens `/console`. The page shows a run on
 `on_behalf_of` is that session's `usr_…` subject; any other run is a 404. `GET /api/v1/actions` for
 the Action Center is separate: a first-party service token with `ai.actions.read` names the person.
 
+The receipt shows the `display_name` from the verified sign-in token. Older sessions and
+tokens without a label fall back to `@username`. A new sign-in refreshes the label. Neither
+the label nor the handle grants access to a run.
+
 ### Provider keys added from the console (`vault:`)
 
 A provider the owner adds from the console keeps its key in the `ai.provider_keys` namespace of the configuration

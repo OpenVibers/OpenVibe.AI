@@ -27,15 +27,15 @@ let runIds = {};
 
 // ── A fake Network: the token endpoint redeems the code for a person's access token ──
 const codes = new Map();
-function authorize({ subject_id, username = 'someone', expired = false }) {
+function authorize({ subject_id, username = 'someone', display_name, expired = false }) {
     const code = crypto.randomBytes(16).toString('hex');
-    codes.set(code, { subject_id, username, expired });
+    codes.set(code, { subject_id, username, display_name, expired });
     return code;
 }
 function userToken(u) {
     const now = Math.floor(Date.now() / 1000);
     return serviceAuth.signServiceToken({
-        sub: 42, id: 42, ...(u.subject_id ? { subject_id: u.subject_id } : {}), username: u.username,
+        sub: 42, id: 42, ...(u.subject_id ? { subject_id: u.subject_id } : {}), username: u.username, display_name: u.display_name,
         iss: ISSUER, aud: ['openvibe.network'], iat: u.expired ? now - 7200 : now, exp: u.expired ? now - 3600 : now + 3600,
     }, privateKey);
 }
@@ -50,10 +50,11 @@ async function fakeFetch(url, opts = {}) {
         const c = codes.get(body.code);
         if (!c) return json(400, { error: 'invalid_grant' });
         codes.delete(body.code);
-        return json(200, { access_token: userToken(c), refresh_token: `rt_${crypto.randomBytes(6).toString('hex')}`, token_type: 'Bearer', expires_in: 3600 });
+        return json(200, { access_token: userToken(c), refresh_token: `rt_${crypto.randomBytes(6).toString('hex')}`, token_type: 'Bearer', expires_in: 3600,
+            user: { display_name: 'Unsigned label' } });
     }
     if (u === `${NETWORK}/oauth/revoke`) return json(200, { revoked: true });
-    return globalThis.fetch(url, opts);
+    throw new Error('unexpected request in the run receipt fixture');
 }
 
 const setCookies = (res) => (res.headers.getSetCookie ? res.headers.getSetCookie() : []);
@@ -61,12 +62,12 @@ async function get(p, cookie) {
     const res = await fetch(h.base + p, { redirect: 'manual', headers: cookie ? { Cookie: cookie } : {} });
     return { status: res.status, headers: res.headers, text: await res.text(), cookies: setCookies(res) };
 }
-async function signIn(subject, { username = 'ada', next = '/runs/run_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1', expired = false } = {}) {
+async function signIn(subject, { username = 'ada', display_name, next = '/runs/run_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1', expired = false } = {}) {
     const login = await get(`/auth/person/login?next=${encodeURIComponent(next)}`);
     assert.strictEqual(login.status, 302, login.text);
     const loc = new URL(login.headers.get('location'));
     const flow = login.cookies.find((c) => c.startsWith('ovai_flow='));
-    const code = authorize({ subject_id: subject, username, expired });
+    const code = authorize({ subject_id: subject, username, display_name, expired });
     const cb = await get(`/auth/callback?code=${code}&state=${encodeURIComponent(loc.searchParams.get('state'))}`, flow.split(';')[0]);
     const sess = cb.cookies.find((c) => c.startsWith('__Host-ovai_person=') && !c.startsWith('__Host-ovai_person=;'));
     return { login, loc, cb, setCookie: sess || null, cookie: sess ? sess.split(';')[0] : null };
@@ -117,7 +118,7 @@ t.test('sign-in: PKCE S256 as client ai, a host-only person cookie, and back to 
     const created = runIds.created = Date.now() - 3 * DAY;
     const id = runIds.ok = await addRun({ status: 'succeeded', created, started: created + DAY, finished: created + 2 * DAY,
         cost: 0.0012, provider: 'deepseek', model: 'deepseek-flash', output: { text: 'The answer is <script>alert(1)</script> & done.' } });
-    const r = await signIn(ada, { next: `/runs/${id}` });
+    const r = await signIn(ada, { display_name: 'AdA', next: `/runs/${id}` });
     assert.strictEqual(r.login.status, 302);
     assert.strictEqual(r.loc.origin + r.loc.pathname, 'https://openvibe.network/oauth/authorize');
     assert.strictEqual(r.loc.searchParams.get('client_id'), 'ai');
@@ -134,11 +135,15 @@ t.test('sign-in: PKCE S256 as client ai, a host-only person cookie, and back to 
     const row = await h.db.prepare('SELECT * FROM person_sessions WHERE subject = ?').get(ada);
     assert.notStrictEqual(row.id_hash, r.cookie.split('=')[1], 'only a hash of the session id is stored');
     runIds.adaCookie = r.cookie;
+    assert.strictEqual(row.username, 'ada', 'the canonical handle is unchanged');
+    assert.strictEqual(row.display_name, 'AdA');
 });
 
 t.test('the receipt shows only that person\'s run: status, workflow, model, cost, time, output; never the input', async () => {
     const r = await get(`/runs/${runIds.ok}`, runIds.adaCookie);
     assert.strictEqual(r.status, 200, r.text.slice(0, 400));
+    assert.ok(r.text.includes('Signed in as AdA.'));
+    assert.ok(!r.text.includes('Unsigned label') && !r.text.includes('Signed in as @ada.'));
     assert.match(r.headers.get('content-type'), /text\/html/);
     assert.ok(r.text.includes('succeeded') && r.text.includes('ai.generate') && r.text.includes('deepseek-flash'));
     assert.ok(r.text.includes('$0.001200'), 'the cost');
@@ -154,6 +159,24 @@ t.test('the receipt shows only that person\'s run: status, workflow, model, cost
     assert.strictEqual(r.headers.get('referrer-policy'), 'no-referrer');
     assert.match(r.headers.get('cache-control') || '', /no-store/);
     assert.strictEqual((r.text.match(/<h1[ >]/g) || []).length, 1, 'one h1');
+});
+
+t.test('the signed-in label is escaped, falls back for older tokens and never authorizes a run', async () => {
+    const path = `/runs/${runIds.ok}`;
+    const markup = await signIn(ada, { display_name: '<b>Ada & Bo</b>' });
+    const receipt = await get(path, markup.cookie);
+    assert.strictEqual(receipt.status, 200);
+    assert.ok(receipt.text.includes('Signed in as &lt;b&gt;Ada &amp; Bo&lt;/b&gt;.'));
+    assert.ok(!receipt.text.includes('<b>Ada & Bo</b>'));
+    for (const display_name of [undefined, '   ', { text: 'AdA' }, 'A\0da', 'x'.repeat(81)]) {
+        const legacy = await signIn(ada, { display_name });
+        const page = await get(path, legacy.cookie);
+        assert.strictEqual(page.status, 200);
+        assert.ok(page.text.includes('Signed in as @ada.') && !page.text.includes('Unsigned label'));
+    }
+    const other = await signIn(bo, { username: 'ada', display_name: 'AdA' });
+    assert.strictEqual(other.cb.status, 303);
+    assert.strictEqual((await get(path, other.cookie)).status, 404, 'same handle and label, different subject');
 });
 
 t.test('a failed or running run: the error or the live state, with no output yet', async () => {
