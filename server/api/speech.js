@@ -107,4 +107,4 @@ function speechRouter({ runs, auth, config, presets = null, receipts = null, db 
     return r;
 }
 
-module.exports = { speechRouter };
+module.exports = { speechRouter, openaiError, gatewaySafe };

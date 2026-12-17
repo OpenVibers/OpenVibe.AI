@@ -1,0 +1,375 @@
+'use strict';
+/**
+ * The audio-description and translation routes (speech-map steps 4–5, M26): one object's sounds,
+ * scenes and words, described or translated per language, through the same run/cap/receipt
+ * machinery as POST /v1/audio/speech.
+ *
+ *   POST /v1/audio/descriptions  { object_id, lang?, duration?, consent?, events?, scene_notes?, speech_spans? }
+ *     → { object_id, lang, cues: [{ start, end, kind: 'sound', sound } | { start, end, kind: 'scene', text }], scene }
+ *     Sound cues are grounded classifier tags shaped by server/providers/descriptions.js (no model,
+ *     no invention). Scene notes become description lines fitted into silences; with consent:true
+ *     a model rewrites them into description lines (workflow ai.describe, cached per object and
+ *     language); without it the notes pass through as written. Any note describing sex acts or
+ *     pornography removes every scene cue — the platform line, as on Live.
+ *
+ *   POST /v1/audio/translate     { object_id, lang, source_lang?, segments: [{ from, to, text, speaker? }] }
+ *     → { object_id, lang, source_lang, segments: [..., { translation }], runs }
+ *     Each chunk is a run of ai.translate (cached per object and language; unchanged chunks are
+ *     free on retry). Same-language is a passthrough with no runs.
+ *
+ *   POST /v1/audio/captions      { object_id, lang?, kind? }  -> the stored track for that object
+ *     and language (kind 'captions' = the translated caption track, 'descriptions' = the description
+ *     cues), or { found: false } when nothing has been built for it yet. Describing and translating
+ *     store their track as they answer (audio_tracks), so a track built once reads back for free.
+ *
+ * Auth and attribution exactly as /v1/audio/speech: an app's token (ai.app.run, its project pays)
+ * or a first-party service's (ai.run.create); a person runs only for themselves.
+ */
+const express = require('express');
+const { CAPS } = require('../auth');
+const { appAttribution } = require('../apps');
+const { soundCues, sceneCues, plainText } = require('../providers/descriptions');
+const { openaiError, gatewaySafe } = require('./speech');
+
+const OBJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$/;
+const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+const LANG_RE = /^[a-z]{2,3}(-[a-z0-9]{2,8})*$/;
+const MAX_EVENTS = 5000;
+const MAX_NOTES = 200;
+const MAX_SEGMENTS = 2000;
+const MAX_SEGMENT_CHARS = 2000;
+const MAX_TOTAL_CHARS = 200000;
+const CHUNK_SEGMENTS = 50;
+const CHUNK_CHARS = 12000;
+
+const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+const bad = (res, message) => openaiError(res, 400, message, 'input.invalid');
+function cleanLang(v, dflt) {
+    if (v == null || v === '') return dflt;
+    if (typeof v !== 'string' || v.length > 20) return null;
+    const l = v.toLowerCase();
+    return l === 'auto' || LANG_RE.test(l) ? l : null;
+}
+function cleanObjectId(v) {
+    return typeof v === 'string' && OBJECT_ID_RE.test(v) ? v : null;
+}
+
+function audioLinesRouter({ runs, auth, config, presets = null, receipts = null, db = null, mediaStore = null, log = console }) {
+    const r = express.Router();
+    const allow = auth.appOrCap(CAPS.appRun, CAPS.runCreate);
+
+    // One run, with /v1/audio/speech's attribution rules and error mapping. `chunk` (multi-chunk
+    // translate) suffixes the caller's idempotency key so distinct chunks never replay each other.
+    async function runOnce(req, res, workflow, input, opts = {}) {
+        const b = req.body && typeof req.body === 'object' ? req.body : {};
+        const baseKey = req.get('idempotency-key') || undefined;
+        const idempotency_key = baseKey && opts.chunk != null ? `${baseKey}#${opts.chunk}` : baseKey;
+        let body = { workflow, input, idempotency_key };
+        // A body on_behalf_of is forwarded only when it IS the verified attribution (below): a caller
+        // naming someone else in the body gains nothing — not attribution, not Media access (re-check).
+        if (b.on_behalf_of != null) {
+            const oboId = typeof b.on_behalf_of === 'string' ? b.on_behalf_of : (b.on_behalf_of && typeof b.on_behalf_of === 'object' ? b.on_behalf_of.id : null);
+            if (oboId && oboId === verifiedOwner(req)) body = { ...body, on_behalf_of: b.on_behalf_of };
+        }
+        const obo = b.x_openvibe && typeof b.x_openvibe === 'object' ? b.x_openvibe.on_behalf_of : undefined;
+        if (obo !== undefined) {
+            if (req.principal.kind === 'app') throw { status: 403, code: 'capability.denied', message: 'an app run is attributed to its project, never to a person' };
+            if (req.principal.kind === 'user' && (!obo || obo.id !== req.principal.subject.id)) throw { status: 403, code: 'capability.denied', message: 'a person runs for themselves, never for someone else' };
+            body = { ...body, on_behalf_of: obo };
+        }
+        if (req.principal.kind === 'app') body = { ...body, attribution: appAttribution(req.principal) };
+        let run;
+        try {
+            const created = await runs.create(body, req.principal, { trace: req.ov && req.ov.traceId, requestId: req.ov && req.ov.requestId, abuse: req.abuse });
+            res.locals.inferenceAdmitted = true;
+            if (created.created === false) res.setHeader('x-openvibe-replayed', '1');
+            run = await runs.explained(await runs.wait(created, Math.max(config.runs.maxWaitMs, 120000)));
+        } catch (err) {
+            const status = gatewaySafe((err && err.status) || 500);
+            if (status >= 500) log.warn(`[ai] ${workflow}: ${err && err.message}`);
+            throw { status, code: (err && err.code) || null, message: (err && (err.detail || err.message)) || 'run failed' };
+        }
+        if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);
+        if (run.status === 'failed' || run.status === 'cancelled') {
+            const code = (run.error && run.error.code) || 'run.failed';
+            const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) ? 429
+                : code === 'ai.model_not_found' ? 404
+                : code === 'ai.model_unavailable' ? 400 : 503;
+            throw { status, code, message: (run.error && run.error.detail) || code, runId: run.id };
+        }
+        if (!['succeeded', 'cached'].includes(run.status)) throw { status: 504, code: 'run.timeout', message: `the run is still going; GET /api/v1/runs/${run.id}`, runId: run.id };
+        return run;
+    }
+    const fail = (res, e) => {
+        if (e && e.runId) res.setHeader('X-OpenVibe-Run-Id', e.runId);
+        return openaiError(res, (e && e.status) || 500, e && e.message, e && e.code);
+    };
+
+    /**
+     * The person this call is verifiably for: a user principal's own subject, or the on_behalf_of
+     * claim Exchange/Network bound into the caller's token at verification (req.principal.onBehalfOf).
+     * The request BODY is never consulted (M28 re-check): a caller naming a victim in on_behalf_of
+     * must not gain that person's Media access, and read permission alone never authorizes a store.
+     */
+    function verifiedOwner(req) {
+        const p = (req && req.principal) || {};
+        if (p.kind === 'user' && p.subject && p.subject.type === 'user' && SUBJECT_RE.test(String(p.subject.id || ''))) return p.subject.id;
+        if (p.onBehalfOf && SUBJECT_RE.test(String(p.onBehalfOf))) return String(p.onBehalfOf);
+        return null;
+    }
+    function ownerSubject(req) { return verifiedOwner(req); }
+
+    /**
+     * Media decides who may read what (the video-analysis pattern): the signed-URL ask as the run's
+     * owner answers 404 for an object that owner may not read. Every track route checks it before
+     * computing, storing or reading, so a caller holding only the AI cap cannot read or overwrite
+     * tracks on objects it has no Media access to. Fails closed when Media is not wired.
+     */
+    async function ensureReadable(req, res, objectId) {
+        if (!mediaStore) {
+            log.warn('[ai] audio-lines: no mediaStore wired; refusing object access');
+            openaiError(res, 404, 'OpenVibe.Media does not have that object, or the requester may not read it', 'media.not_readable');
+            return false;
+        }
+        try {
+            await mediaStore.downloadUrl(objectId, { owner: ownerSubject(req) });
+            return true;
+        } catch (e) {
+            const status = (e && e.status) === 503 ? 503 : 404;
+            if (status === 503) log.warn(`[ai] audio-lines media check ${objectId}: ${e && e.message}`);
+            openaiError(res, status, status === 503 ? 'OpenVibe.Media is unavailable' : 'OpenVibe.Media does not have that object, or the requester may not read it', (e && e.code) || 'media.not_readable');
+            return false;
+        }
+    }
+
+    /**
+     * Storing a track overwrites a SHARED track every viewer reads, so read access is not enough
+     * (M28 re-check): the verified owner must OWN the object (Media's owner_subject). With no
+     * verified person, only a VERIFIED SERVICE with write authority may store, and only on a
+     * service-owned object (owner subject explicit null) whose owning app is that service's own
+     * app or inside its granted namespaces — absence of a person is never authority by itself
+     * (Review 4: subject:null alone authorized any caller). A reader of someone else's object is
+     * refused before anything is computed or stored.
+     */
+    function serviceWriteOk(req, obj) {
+        const p = (req && req.principal) || {};
+        if (p.kind !== 'service') return false;
+        const svcId = p.subject && p.subject.type === 'service' ? String(p.subject.id || '') : '';
+        const appId = String((obj && (obj.app_id || (obj.owner && obj.owner.app))) || '');
+        if (!appId) return false;
+        if (svcId && svcId === appId) return true;
+        const ns = Array.isArray(p.ns) ? p.ns.map(String) : [];
+        return ns.some((n) => n === appId || n.startsWith(`${appId}.`));
+    }
+    /** The object's OWN app service (Live for its VODs, M33): authoritative for the source
+     *  track its own pipeline produced, even on a user-owned object — the pipeline that made
+     *  the transcript is the source of truth for it. Translations are someone else's work and
+     *  keep the stricter rules below. Verified service identity only, never body claims. */
+    function owningAppService(req, obj) {
+        const pr = (req && req.principal) || {};
+        if (pr.kind !== 'service') return false;
+        const svcId = pr.subject && pr.subject.type === 'service' ? String(pr.subject.id || '') : '';
+        const appId = String((obj && (obj.app_id || (obj.owner && obj.owner.app))) || '');
+        return Boolean(svcId && appId && svcId === appId);
+    }
+
+    async function ensureWritable(req, res, objectId, opts = {}) {
+        if (!mediaStore || typeof mediaStore.object !== 'function') {
+            log.warn('[ai] audio-lines: no mediaStore/object wired; refusing track store');
+            openaiError(res, 404, 'OpenVibe.Media does not have that object, or the requester may not write to it', 'media.not_writable');
+            return false;
+        }
+        const owner = verifiedOwner(req);
+        let obj;
+        try {
+            obj = await mediaStore.object(objectId, { owner });
+        } catch (e) {
+            const status = (e && e.status) === 503 ? 503 : 404;
+            if (status === 503) log.warn(`[ai] audio-lines media check ${objectId}: ${e && e.message}`);
+            openaiError(res, status, status === 503 ? 'OpenVibe.Media is unavailable' : 'OpenVibe.Media does not have that object, or the requester may not write to it', (e && e.code) || 'media.not_writable');
+            return false;
+        }
+        // Explicit metadata only: a missing owner (or a missing subject key) is
+        // incomplete ownership data, never a licence to write. subject:null marks
+        // the service-owned case, writable only by a verified service with authority
+        // over that object's owning app (serviceWriteOk).
+        const meta = obj && obj.owner && typeof obj.owner === 'object' && 'subject' in obj.owner ? obj.owner : null;
+        if (!meta) {
+            openaiError(res, 403, 'Storing a track needs complete ownership metadata on that object; Media did not provide it, so the write is refused', 'media.not_writable');
+            return false;
+        }
+        const writeOk = owner ? meta.subject === owner
+            : (meta.subject === null && serviceWriteOk(req, obj))
+              || (opts.sourceTrack === true && owningAppService(req, obj));
+        if (!writeOk) {
+            openaiError(res, 403, 'Storing a track needs write authority on that object: you may read it, but it belongs to someone else', 'media.not_writable');
+            return false;
+        }
+        return true;
+    }
+
+    // The stored track per object + language + kind (0107_audio_tracks). Returns whether the
+    // track persisted (Review 6): a registration route must never answer 200 for a track that
+    // did not store — callers retry the whole registration (the upsert is idempotent). With no
+    // store configured the route is compute-only and promises no persistence, hence true.
+    async function storeTrack(objectId, lang, kind, payload) {
+        if (!db) return true;
+        try {
+            await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at) VALUES (?, ?, ?, ?, ?::timestamptz) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at')
+                .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString());
+            return true;
+        } catch (e) { log.warn(`[ai] audio track store ${objectId}/${lang}/${kind}: ${e && e.message}`); return false; }
+    }
+    const storeFailed = (res) => openaiError(res, 503, 'the track could not be stored; retry the registration', 'track.store_failed');
+    // Every language with a stored track of this kind for the object (M31: Media probes this
+    // to know which caption tracks exist before advertising any). source_lang rides along so
+    // the source track can be marked default; null where the payload carries none.
+    async function listTrackLangs(objectId, kind) {
+        if (!db) return [];
+        try {
+            const rows = await db.prepare("SELECT lang, (payload::jsonb)->>'source_lang' AS source_lang FROM audio_tracks WHERE object_id = ? AND kind = ? ORDER BY lang ASC").all(objectId, kind);
+            return (rows || []).map((r) => ({ lang: String(r.lang), source_lang: r.source_lang ? String(r.source_lang) : null }));
+        } catch (e) { log.warn(`[ai] audio track langs ${objectId}/${kind}: ${e && e.message}`); return []; }
+    }
+    async function readTrack(objectId, lang, kind) {
+        if (!db) return null;
+        try {
+            const row = await db.prepare('SELECT payload, updated_at FROM audio_tracks WHERE object_id = ? AND lang = ? AND kind = ?').get(objectId, lang, kind);
+            if (!row) return null;
+            return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at };
+        } catch (e) { log.warn(`[ai] audio track read ${objectId}/${lang}/${kind}: ${e && e.message}`); return null; }
+    }
+
+    r.post('/v1/audio/descriptions', allow, async (req, res) => {
+        const b = isObj(req.body) ? req.body : {};
+        const objectId = cleanObjectId(b.object_id);
+        if (!objectId) return bad(res, 'object_id must be a Media object id');
+        const lang = cleanLang(b.lang, 'en');
+        if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
+        if (!await ensureWritable(req, res, objectId)) return;
+        const duration = Number.isFinite(+b.duration) && +b.duration > 0 ? +b.duration : 0;
+        const events = b.events == null ? [] : b.events;
+        if (!Array.isArray(events) || events.length > MAX_EVENTS) return bad(res, `events must be an array of at most ${MAX_EVENTS} classifier events`);
+        const notes = b.scene_notes == null ? [] : b.scene_notes;
+        if (!Array.isArray(notes) || notes.length > MAX_NOTES) return bad(res, `scene_notes must be an array of at most ${MAX_NOTES} notes`);
+        const spans = b.speech_spans == null ? [] : b.speech_spans;
+        if (!Array.isArray(spans)) return bad(res, 'speech_spans must be an array of {start, end}');
+
+        const cues = soundCues(events, { spanSec: duration });
+        let sceneMode = 'none';
+        if (notes.length && duration > 0) {
+            let placed = sceneCues(notes, spans, duration);
+            if (placed.length) {
+                sceneMode = 'notes';
+                if (b.consent === true) {
+                    try {
+                        const run = await runOnce(req, res, 'ai.describe', { object_id: objectId, lang, texts: placed.map((c) => c.text) });
+                        const lines = run.output && run.output.lines;
+                        if (Array.isArray(lines) && lines.length === placed.length) {
+                            placed = placed.map((c, i) => {
+                                const t = plainText(lines[i]);
+                                return t ? { ...c, text: t } : c;
+                            });
+                            sceneMode = 'model';
+                            res.setHeader('X-OpenVibe-Run-Id', run.id);
+                        }
+                    } catch { /* the notes as written still describe; the failure is the caller's to retry if it matters */ }
+                }
+            }
+            cues.push(...placed);
+        }
+        cues.sort((x, y) => x.start - y.start || x.end - y.end);
+        if (!await storeTrack(objectId, lang, 'descriptions', { cues, scene: sceneMode })) return storeFailed(res);
+        return res.status(200).json({ object_id: objectId, lang, cues, scene: sceneMode });
+    });
+
+    r.post('/v1/audio/translate', allow, async (req, res) => {
+        const b = isObj(req.body) ? req.body : {};
+        const objectId = cleanObjectId(b.object_id);
+        if (!objectId) return bad(res, 'object_id must be a Media object id');
+        const lang = cleanLang(b.lang, null);
+        if (!lang || lang === 'auto') return bad(res, 'lang (the target language) is required, like "es" or "pt-BR"');
+        const sourceLang = b.source_lang == null ? 'auto' : cleanLang(b.source_lang, 'auto');
+        if (!sourceLang) return bad(res, 'source_lang must be a language or "auto"');
+        if (!await ensureReadable(req, res, objectId)) return;
+        const raw = b.segments;
+        if (!Array.isArray(raw) || !raw.length || raw.length > MAX_SEGMENTS) return bad(res, `segments must be 1..${MAX_SEGMENTS} caption segments`);
+        const segments = [];
+        let totalChars = 0;
+        for (const sgm of raw) {
+            if (!isObj(sgm)) continue;
+            const from = Number(sgm.from), to = Number(sgm.to), text = typeof sgm.text === 'string' ? sgm.text : '';
+            if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from || from < 0 || !text.trim() || text.length > MAX_SEGMENT_CHARS) continue;
+            totalChars += text.length;
+            segments.push({ from, to, text, ...(typeof sgm.speaker === 'string' && sgm.speaker ? { speaker: sgm.speaker.slice(0, 80) } : {}) });
+        }
+        if (!segments.length) return bad(res, 'no usable segments (each needs from < to and text)');
+        if (totalChars > MAX_TOTAL_CHARS) return bad(res, `segments total ${totalChars} characters; the limit is ${MAX_TOTAL_CHARS} per call`);
+
+        // Both paths store a track now (translated, or the source language itself below), so
+        // both need write authority before anything is computed or stored. The source-language
+        // registration may ride on the owning-app service's authority (M33); a translation may not.
+        const isSourceTrack = sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0];
+        if (!await ensureWritable(req, res, objectId, { sourceTrack: isSourceTrack })) return;
+
+        if (sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0]) {
+            // The source-language round trip (Review 5): registering the original captions IS
+            // storing them, so this path writes the track (translation = the text itself) and
+            // the language joins the object's caption inventory like any translation.
+            const out = segments.map((s) => ({ ...s, translation: s.text }));
+            if (!await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out })) return storeFailed(res);
+            return res.status(200).json({
+                object_id: objectId, lang, source_lang: sourceLang,
+                segments: out,
+                runs: [],
+            });
+        }
+        const out = segments.map((s) => ({ ...s }));
+        const runIds = [];
+        try {
+            let i = 0;
+            while (i < segments.length) {
+                const chunk = [];
+                let chars = 0;
+                while (i < segments.length && chunk.length < CHUNK_SEGMENTS && (chars + segments[i].text.length <= CHUNK_CHARS || !chunk.length)) {
+                    chunk.push(segments[i]);
+                    chars += segments[i].text.length;
+                    i++;
+                }
+                const run = await runOnce(req, res, 'ai.translate', { object_id: objectId, lang, source_lang: sourceLang, texts: chunk.map((s) => s.text) }, { chunk: runIds.length });
+                const translations = run.output && run.output.translations;
+                if (!Array.isArray(translations) || translations.length !== chunk.length) {
+                    return openaiError(res, 502, 'the translation did not come back one-for-one', 'run.failed');
+                }
+                runIds.push(run.id);
+                chunk.forEach((s, j) => { out[segments.indexOf(s)].translation = String(translations[j]); });
+            }
+        } catch (e) {
+            return fail(res, e);
+        }
+        if (!await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out })) return storeFailed(res);
+        return res.status(200).json({ object_id: objectId, lang, source_lang: sourceLang, segments: out, runs: runIds });
+    });
+
+    r.post('/v1/audio/captions', allow, async (req, res) => {
+        const b = isObj(req.body) ? req.body : {};
+        const objectId = cleanObjectId(b.object_id);
+        if (!objectId) return bad(res, 'object_id must be a Media object id');
+        const lang = cleanLang(b.lang, 'en');
+        if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
+        const kind = b.kind === 'descriptions' ? 'descriptions' : 'captions';
+        if (!await ensureReadable(req, res, objectId)) return;
+        const langs = await listTrackLangs(objectId, kind);
+        const found = await readTrack(objectId, lang, kind);
+        if (!found) return res.status(200).json({ object_id: objectId, lang, kind, found: false, segments: [], cues: [], langs });
+        const payload = found.payload || {};
+        return res.status(200).json({
+            object_id: objectId, lang, kind, found: true, updated_at: found.updated_at, langs,
+            ...(kind === 'descriptions' ? { cues: payload.cues || [], scene: payload.scene || 'none' } : { source_lang: payload.source_lang || 'auto', segments: payload.segments || [] }),
+        });
+    });
+
+    return r;
+}
+
+module.exports = { audioLinesRouter };

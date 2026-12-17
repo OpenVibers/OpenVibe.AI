@@ -413,9 +413,48 @@ const PREPARE = {
             },
         };
     },
+    // One object's caption segments in one target language (POST /v1/audio/translate): the JSON
+    // schema pins the reply to exactly one string per input line, in order.
+    'ai.translate-segments'(input) {
+        const texts = Array.isArray(input.texts) ? input.texts : [];
+        return {
+            vars: { texts, to: input.lang || 'en', to_name: langName(input.lang || 'en'), from_name: input.source_lang && input.source_lang !== 'auto' ? langName(input.source_lang) : '' },
+            jsonSchema: {
+                type: 'object', additionalProperties: false, required: ['translations'],
+                properties: { translations: { type: 'array', items: { type: 'string', maxLength: 4000 }, minItems: texts.length, maxItems: texts.length } },
+            },
+            params: { max_tokens: Math.max(200, Math.min(8000, Math.round(texts.join(' ').length * 2.2) + 200)) },
+        };
+    },
+    'ai.describe'(input) {
+        const texts = Array.isArray(input.texts) ? input.texts : [];
+        return {
+            vars: { texts, lang: input.lang || 'en', lang_name: langName(input.lang || 'en') },
+            jsonSchema: {
+                type: 'object', additionalProperties: false, required: ['lines'],
+                properties: { lines: { type: 'array', items: { type: 'string', maxLength: 200 }, minItems: texts.length, maxItems: texts.length } },
+            },
+        };
+    },
 };
 
 const POSTPROCESS = {
+    // The segment translation must come back one-for-one; anything else would misalign the cues,
+    // so the run fails and the caller retries whole (the service cache makes unchanged chunks free).
+    'ai.translate-segments'(r, input) {
+        const j = r.json || parseJsonLoose(r.text);
+        const list = j && Array.isArray(j.translations) ? j.translations : null;
+        const want = Array.isArray(input.texts) ? input.texts.length : 0;
+        if (!list || list.length !== want) return null;
+        return { translations: list.map((t) => String(t)) };
+    },
+    'ai.describe'(r, input) {
+        const j = r.json || parseJsonLoose(r.text);
+        const list = j && Array.isArray(j.lines) ? j.lines : null;
+        const want = Array.isArray(input.texts) ? input.texts.length : 0;
+        if (!list || list.length !== want) return null;
+        return { lines: list.map((t) => String(t).slice(0, 200)) };
+    },
     // The orientation answer is one of four numbers and a confidence; a model that says "90 degrees" or "high"
     // is read, one that answers anything else makes the run fail rather than turn a picture.
     'pics.orientation'(r) {

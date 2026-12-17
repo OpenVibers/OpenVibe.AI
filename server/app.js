@@ -340,6 +340,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     app.use(require('./api/messages').messagesRouter({ runs, auth, config, registry, presets, receipts, db, log }));
     // The Exchange speech endpoint (POST /v1/audio/speech): runs of ai.speak, metered per character.
     app.use(require('./api/speech').speechRouter({ runs, auth, config, presets, receipts, db, log }));
+    app.use(require('./api/audio-lines').audioLinesRouter({ runs, auth, config, presets, receipts, db, mediaStore, log }));
     app.use(require('./api/attribution-quotas').attributionQuotasRouter({ db, quotas, auth, clock, sendError: (res, err, ctx) => sendError(res, err, ctx, log) }));
     if (memory) app.use(require('./memory').memoryRouter({ memory, memoryImport, services: memoryServices, sharing: memorySharing, auth, config, clock, log, sendError: (res, err, ctx) => sendError(res, err, ctx, log) }));
     // Memory M5: the uniform share routes for kind memory-store (and /api/v1/share/people, /api/v1/shared-with-me).
