@@ -203,6 +203,16 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
                 .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString());
         } catch (e) { log.warn(`[ai] audio track store ${objectId}/${lang}/${kind}: ${e && e.message}`); }
     }
+    // Every language with a stored track of this kind for the object (M31: Media probes this
+    // to know which caption tracks exist before advertising any). source_lang rides along so
+    // the source track can be marked default; null where the payload carries none.
+    async function listTrackLangs(objectId, kind) {
+        if (!db) return [];
+        try {
+            const rows = await db.prepare("SELECT lang, (payload::jsonb)->>'source_lang' AS source_lang FROM audio_tracks WHERE object_id = ? AND kind = ? ORDER BY lang ASC").all(objectId, kind);
+            return (rows || []).map((r) => ({ lang: String(r.lang), source_lang: r.source_lang ? String(r.source_lang) : null }));
+        } catch (e) { log.warn(`[ai] audio track langs ${objectId}/${kind}: ${e && e.message}`); return []; }
+    }
     async function readTrack(objectId, lang, kind) {
         if (!db) return null;
         try {
@@ -322,11 +332,12 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
         const kind = b.kind === 'descriptions' ? 'descriptions' : 'captions';
         if (!await ensureReadable(req, res, objectId)) return;
+        const langs = await listTrackLangs(objectId, kind);
         const found = await readTrack(objectId, lang, kind);
-        if (!found) return res.status(200).json({ object_id: objectId, lang, kind, found: false, segments: [], cues: [] });
+        if (!found) return res.status(200).json({ object_id: objectId, lang, kind, found: false, segments: [], cues: [], langs });
         const payload = found.payload || {};
         return res.status(200).json({
-            object_id: objectId, lang, kind, found: true, updated_at: found.updated_at,
+            object_id: objectId, lang, kind, found: true, updated_at: found.updated_at, langs,
             ...(kind === 'descriptions' ? { cues: payload.cues || [], scene: payload.scene || 'none' } : { source_lang: payload.source_lang || 'auto', segments: payload.segments || [] }),
         });
     });

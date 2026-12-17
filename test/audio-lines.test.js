@@ -22,6 +22,12 @@ function fakeDb() {
                     return { changes: 1 };
                 },
                 async get(objectId, lang, kind) { return rows.get(`${objectId}|${lang}|${kind}`) || null; },
+                async all(objectId, kind) {
+                    return [...rows.entries()]
+                        .filter(([k]) => k.startsWith(`${objectId}|`) && k.endsWith(`|${kind}`))
+                        .map(([k, v]) => { const lang = k.split('|')[1]; const payload = typeof v.payload === 'string' ? JSON.parse(v.payload) : v.payload; return { lang, source_lang: (payload && payload.source_lang) || null }; })
+                        .sort((a, b) => a.lang.localeCompare(b.lang));
+                },
             };
         },
     };
@@ -200,6 +206,10 @@ async function startWorld({ failWorkflow = null, withDb = false, principal = nul
         assert.strictEqual(r.body.kind, 'captions');
         assert.strictEqual(r.body.segments[0].translation, 'ES:hello');
         assert.strictEqual(r.body.updated_at, '2026-12-17T00:00:00Z');
+        assert.deepStrictEqual(r.body.langs, [{ lang: 'es', source_lang: 'en' }], 'the read lists every stored caption language with its source (M31)');
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'fr' });
+        assert.strictEqual(r.body.found, false, 'an unstored language still answers found:false');
+        assert.deepStrictEqual(r.body.langs, [{ lang: 'es', source_lang: 'en' }], '...and still lists what exists, so callers can probe once');
 
         r = await w.call('/v1/audio/descriptions', { object_id: OID, lang: 'en', duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
         assert.strictEqual(r.status, 200, JSON.stringify(r.body));
