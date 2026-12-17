@@ -12,7 +12,7 @@
  * carrying an OpenVibe key, and its errors take Google's { error: { code, message, status } } shape.
  */
 const express = require('express');
-const { CAPS } = require('../auth');
+const { CAPS, namespaceAllowed } = require('../auth');
 const { appAttribution } = require('../apps');
 const { AiError, sendError } = require('../util');
 
@@ -815,6 +815,10 @@ function compatExtra({ runs, auth, config, log }) {
 
     r.post('/v1/embeddings', allow, wrap(async (req, res) => {
         const b = req.body || {};
+        // Vision's narrow private-CLIP grant never authorizes pooled or paid embeddings.
+        if (req.principal.sub === 'svc:vision' && !namespaceAllowed(req.principal, 'ai.embed')) {
+            throw new AiError(403, 'capability.namespace_denied', 'Vision may only use private local CLIP embeddings');
+        }
         if (b.encoding_format && b.encoding_format !== 'float') throw new AiError(400, 'input.invalid', 'Only float embeddings are supported');
         if (b.dimensions !== undefined) throw new AiError(400, 'input.invalid', 'Custom dimensions are not supported');
         const input = { input: b.input, max_cost_usd: b.max_cost_usd };
