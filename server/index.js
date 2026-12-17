@@ -373,6 +373,9 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         server.headersTimeout = 66000;
         server.requestTimeout = config.runs.maxWaitMs + 30000;
         log.log(`[ai] listening on http://${config.host}:${server.address().port} (${config.nodeEnv})`);
+        // Live speech stream (own default-off PR, Review 5): the Express route always registers
+        // (503 while disabled, so the API inventory stays honest); sockets serve only when enabled.
+        try { require('./api/audio-stream').attachAudioStream(server, { auth, config, log, app, enabled: !!config.audioStreamEnabled }); } catch (e) { log.warn(`[ai] audio stream attach failed, continuing without it: ${e && e.message}`); }
         benchSubscription = benchEvents.startSubscriptions({ port: server.address().port });
         if (config.events.subscribe && config.events.url && config.events.secrets.length && env.OV_OAUTH_CLIENT_SECRET) {
             accountSubscription = startSubscriptions({
