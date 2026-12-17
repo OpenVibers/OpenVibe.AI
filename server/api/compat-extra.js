@@ -12,9 +12,10 @@
  * carrying an OpenVibe key, and its errors take Google's { error: { code, message, status } } shape.
  */
 const express = require('express');
-const { CAPS } = require('../auth');
+const { CAPS, namespaceAllowed } = require('../auth');
 const { appAttribution } = require('../apps');
 const { AiError, sendError } = require('../util');
+const { isPrivateClipRequest } = require('./local-clip');
 
 function accounting(run) {
     return { cost: Number(run.usage.cost_usd || 0), latency: Math.max(0, Date.parse(run.finished_at) - Date.parse(run.started_at || run.created_at)) || 0,
@@ -815,6 +816,12 @@ function compatExtra({ runs, auth, config, log }) {
 
     r.post('/v1/embeddings', allow, wrap(async (req, res) => {
         const b = req.body || {};
+        // A body expanded downstream must not fall through into a persisted CLIP run.
+        if (isPrivateClipRequest(b)) throw new AiError(403, 'clip.private_model', 'Private CLIP requires the direct Vision service route');
+        // Vision's narrow private-CLIP grant never authorizes pooled or paid embeddings.
+        if (req.principal.sub === 'svc:vision' && !namespaceAllowed(req.principal, 'ai.embed')) {
+            throw new AiError(403, 'capability.namespace_denied', 'Vision may only use private local CLIP embeddings');
+        }
         if (b.encoding_format && b.encoding_format !== 'float') throw new AiError(400, 'input.invalid', 'Only float embeddings are supported');
         if (b.dimensions !== undefined) throw new AiError(400, 'input.invalid', 'Custom dimensions are not supported');
         const input = { input: b.input, max_cost_usd: b.max_cost_usd };
