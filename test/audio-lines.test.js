@@ -1,0 +1,158 @@
+'use strict';
+// The audio description + translation routes (M26 steps 4–5) over a fake runs service: grounded
+// sound cues with no model at all, scene notes through consent + the model, the explicit-note
+// line, same-language passthrough, per-object/language chunked translation runs, and the run
+// failure mapping. The pure shaping is asserted directly too.
+const assert = require('assert');
+const http = require('http');
+const express = require('express');
+const desc = require('../server/providers/descriptions');
+const { audioLinesRouter } = require('../server/api/audio-lines');
+
+const OID = 'med_0123456789ABCDEFGHJKMNPQRS';
+
+async function startWorld({ failWorkflow = null } = {}) {
+    const created = [];
+    let seq = 0;
+    const runs = {
+        async create(body) {
+            const id = `run_${++seq}`;
+            created.push({ id, body });
+            return { created: true, id };
+        },
+        async wait(c) {
+            const rec = created.find((x) => x.id === c.id);
+            if (failWorkflow && rec.body.workflow === failWorkflow) {
+                return { id: c.id, status: 'failed', error: { code: 'run.failed', detail: 'boom' }, usage: { attempts: 1, cost_usd: 0 } };
+            }
+            if (rec.body.workflow === 'ai.describe') {
+                return { id: c.id, status: 'succeeded', output: { lines: rec.body.input.texts.map((t) => `Described: ${t}`) }, usage: { attempts: 1, cost_usd: 0.001 } };
+            }
+            if (rec.body.workflow === 'ai.translate') {
+                return { id: c.id, status: 'succeeded', output: { translations: rec.body.input.texts.map((t) => `ES:${t}`) }, usage: { attempts: 1, cost_usd: 0.001 } };
+            }
+            throw new Error(`unexpected workflow ${rec.body.workflow}`);
+        },
+        async explained(run) { return { ...run, explained: true }; },
+    };
+    const auth = { appOrCap: () => (req, _res, next) => { req.principal = { kind: 'service', subject: { id: 'svc:media' } }; req.ov = {}; next(); } };
+    const app = express();
+    app.use(express.json({ limit: '4mb' }));
+    app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} } }));
+    const server = http.createServer(app);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const call = async (path, body) => {
+        const r = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        return { status: r.status, body: await r.json().catch(() => null), runId: r.headers.get('x-openvibe-run-id') };
+    };
+    return { created, call, close: () => new Promise((r) => server.close(r)) };
+}
+
+(async () => {
+    // Pure shaping: bursts merge, bars hold, rare-only rarities gate on rarity.
+    const burst = desc.soundCues([
+        { start_sec: 10, end_sec: 12, label: 'Laughter', confidence: 0.9 },
+        { start_sec: 13, end_sec: 15, label: 'Chuckle, chortle', confidence: 0.8 },
+        { start_sec: 20, end_sec: 21, label: 'Applause', confidence: 0.5 },
+        { start_sec: 30, end_sec: 35, label: 'Music', confidence: 0.9 },
+        { start_sec: 36, end_sec: 40, label: 'Music', confidence: 0.9 },
+    ], { spanSec: 3600 });
+    assert.strictEqual(burst.length, 2, `burst merges, low applause drops, music once (${JSON.stringify(burst)})`);
+    assert.strictEqual(burst[0].sound, 'laughter');
+    assert.ok(burst[0].end - burst[0].start <= 6, 'a burst cue is at most 6 s');
+    assert.strictEqual(burst[1].sound, 'music');
+    assert.strictEqual(desc.isExplicit('kids in swimsuits at the beach'), false, 'children without nudity words is fine');
+    assert.strictEqual(desc.isExplicit('a naked child waves'), true, 'a child with nudity is always blocked');
+    assert.strictEqual(desc.isExplicit('a naked statue in the square'), false, 'adult nudity is allowed');
+    const placed = desc.sceneCues(
+        [{ at: 10, text: 'The streamer picks up a guitar' }],
+        [{ start: 0, end: 8 }, { start: 22, end: 30 }],
+        60);
+    assert.strictEqual(placed.length, 1, 'the note is placed');
+    assert.ok(placed[0].start >= 8.35 && placed[0].end <= 22, `the cue sits in the silence (${placed[0].start}..${placed[0].end})`);
+
+    // Descriptions: sounds only, no runs made.
+    {
+        const w = await startWorld();
+        const r = await w.call('/v1/audio/descriptions', {
+            object_id: OID, duration: 3600,
+            events: [{ start_sec: 5, end_sec: 7, label: 'Laughter', confidence: 0.95 }],
+        });
+        assert.strictEqual(r.status, 200);
+        assert.deepStrictEqual(r.body.cues, [{ start: 5, end: 7, kind: 'sound', sound: 'laughter' }]);
+        assert.strictEqual(r.body.scene, 'none');
+        assert.strictEqual(w.created.length, 0, 'grounded sounds need no run');
+        await w.close();
+    }
+
+    // Scene notes: without consent they pass through; with consent the model rewrites (cached per object+lang input).
+    {
+        const w = await startWorld();
+        const body = { object_id: OID, duration: 60, scene_notes: [{ at: 10, text: 'a guitar appears' }], speech_spans: [{ start: 0, end: 8 }, { start: 22, end: 30 }] };
+        let r = await w.call('/v1/audio/descriptions', body);
+        assert.strictEqual(r.body.scene, 'notes');
+        assert.strictEqual(r.body.cues[0].text, 'a guitar appears');
+        assert.strictEqual(w.created.length, 0, 'no consent, no model run');
+        r = await w.call('/v1/audio/descriptions', { ...body, consent: true });
+        assert.strictEqual(r.body.scene, 'model');
+        assert.strictEqual(r.body.cues[0].text, 'Described: a guitar appears');
+        assert.strictEqual(w.created.length, 1);
+        assert.strictEqual(w.created[0].body.workflow, 'ai.describe');
+        assert.strictEqual(w.created[0].body.input.object_id, OID);
+        await w.close();
+    }
+
+    // The explicit line: a sex-act note removes every scene cue; sounds stay.
+    {
+        const w = await startWorld();
+        const r = await w.call('/v1/audio/descriptions', {
+            object_id: OID, duration: 60, consent: true,
+            events: [{ start_sec: 5, end_sec: 6, label: 'Applause', confidence: 0.9 }],
+            scene_notes: [{ at: 10, text: 'the streamer starts a guitar solo' }, { at: 40, text: 'a pornographic performance begins' }],
+            speech_spans: [],
+        });
+        assert.strictEqual(r.status, 200);
+        assert.ok(r.body.cues.every((c) => c.kind === 'sound'), 'no scene cues survive an explicit note');
+        assert.strictEqual(w.created.length, 0, 'and no model is asked to write around it');
+        await w.close();
+    }
+
+    // Validation.
+    {
+        const w = await startWorld();
+        assert.strictEqual((await w.call('/v1/audio/descriptions', { duration: 10 })).status, 400, 'object_id is required');
+        assert.strictEqual((await w.call('/v1/audio/descriptions', { object_id: OID, lang: 'auto' })).status, 400, 'lang auto is not a description language');
+        assert.strictEqual((await w.call('/v1/audio/translate', { object_id: OID, segments: [{ from: 0, to: 1, text: 'x' }] })).status, 400, 'a target lang is required');
+        assert.strictEqual((await w.call('/v1/audio/translate', { object_id: OID, lang: 'es', segments: [] })).status, 400, 'segments are required');
+        await w.close();
+    }
+
+    // Translate: passthrough same-language; chunked runs otherwise; speaker preserved.
+    {
+        const w = await startWorld();
+        let r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'en', source_lang: 'en', segments: [{ from: 0, to: 2, text: 'hello' }] });
+        assert.strictEqual(r.body.segments[0].translation, 'hello');
+        assert.strictEqual(w.created.length, 0, 'same language makes no runs');
+
+        const many = Array.from({ length: 120 }, (_, i) => ({ from: i * 2, to: i * 2 + 1, text: `line ${i}`, speaker: i % 2 ? 'Ana' : undefined }));
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'es', source_lang: 'en', segments: many });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.strictEqual(r.body.segments.length, 120);
+        assert.strictEqual(r.body.segments[51].translation, 'ES:line 51');
+        assert.strictEqual(r.body.segments[1].speaker, 'Ana');
+        assert.strictEqual(w.created.length, 3, `120 segments chunk into 3 runs of 50 (got ${w.created.length})`);
+        assert.ok(w.created.every((c) => c.body.workflow === 'ai.translate' && c.body.input.object_id === OID && c.body.input.lang === 'es'), 'every chunk is keyed by object and language');
+        await w.close();
+    }
+
+    // A failed run maps to its HTTP status (503 here), never a partial answer.
+    {
+        const w = await startWorld({ failWorkflow: 'ai.translate' });
+        const r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'de', segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 503, `a failed run is a 503 (${r.status})`);
+        await w.close();
+    }
+
+    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping');
+})().catch((e) => { console.error(e); process.exit(1); });
