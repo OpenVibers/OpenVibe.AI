@@ -11,18 +11,38 @@ const { audioLinesRouter } = require('../server/api/audio-lines');
 
 const OID = 'med_0123456789ABCDEFGHJKMNPQRS';
 
-function fakeDb({ failRun = false } = {}) {
+function fakeDb({ failRun = false, failReadOnce = false, interfere = null } = {}) {
     const rows = new Map();
+    let readFailed = false;
+    let interfered = false;
     return {
         rows,
         prepare(sql) {
             return {
-                async run(objectId, lang, kind, payload) {
+                async run(objectId, lang, kind, payload, updatedAt, expectedUpdatedAt, expectedPayload) {
                     if (failRun) throw new Error('store is down');
-                    rows.set(`${objectId}|${lang}|${kind}`, { payload, updated_at: '2026-12-17T00:00:00Z' });
+                    const key = `${objectId}|${lang}|${kind}`;
+                    // The CAS sounds merge (AI #920): lands only on the exact revision read;
+                    // `interfere` simulates an owner edit landing between that read and this write.
+                    if (expectedUpdatedAt !== undefined) {
+                        if (!interfered && interfere) { interfered = true; interfere(rows, key); }
+                        const cur = rows.get(key);
+                        const curPayload = cur ? (typeof cur.payload === 'string' ? JSON.parse(cur.payload) : cur.payload) : null;
+                        const expPayload = typeof expectedPayload === 'string' ? JSON.parse(expectedPayload) : expectedPayload;
+                        const match = expectedUpdatedAt === null
+                            ? !cur
+                            : Boolean(cur) && cur.updated_at === expectedUpdatedAt && JSON.stringify(curPayload) === JSON.stringify(expPayload);
+                        if (!match) return { changes: 0 };
+                        rows.set(key, { payload, updated_at: '2026-12-17T00:00:00Z' });
+                        return { changes: 1 };
+                    }
+                    rows.set(key, { payload, updated_at: '2026-12-17T00:00:00Z' });
                     return { changes: 1 };
                 },
-                async get(objectId, lang, kind) { return rows.get(`${objectId}|${lang}|${kind}`) || null; },
+                async get(objectId, lang, kind) {
+                    if (failReadOnce && !readFailed) { readFailed = true; throw new Error('read is down'); }
+                    return rows.get(`${objectId}|${lang}|${kind}`) || null;
+                },
                 async all(objectId, kind) {
                     return [...rows.entries()]
                         .filter(([k]) => k.startsWith(`${objectId}|`) && k.endsWith(`|${kind}`))
@@ -34,7 +54,7 @@ function fakeDb({ failRun = false } = {}) {
     };
 }
 
-async function startWorld({ failWorkflow = null, failStore = false, withDb = false, principal = null, objectOwner = undefined, objectShape = undefined } = {}) {
+async function startWorld({ failWorkflow = null, failStore = false, failReadOnce = false, interfere = null, withDb = false, principal = null, objectOwner = undefined, objectShape = undefined } = {}) {
     const created = [];
     let seq = 0;
     const runs = {
@@ -78,7 +98,7 @@ async function startWorld({ failWorkflow = null, failStore = false, withDb = fal
             return { id: OID, app_id: 'ai', owner: { subject: objectOwner === undefined ? null : objectOwner } };
         },
     };
-    app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} }, mediaStore, ...(withDb ? { db: fakeDb({ failRun: failStore }) } : {}) }));
+    app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} }, mediaStore, ...(withDb ? { db: fakeDb({ failRun: failStore, failReadOnce, interfere }) } : {}) }));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -374,6 +394,40 @@ async function startWorld({ failWorkflow = null, failStore = false, withDb = fal
         assert.ok(r.body.cues.some((c) => c.kind === 'sound' && c.sound === 'applause'), 'the refreshed sound cue landed');
         assert.ok(!r.body.cues.some((c) => c.text === 'Forged scene.'), 'the forged scene never stored');
         await w.close();
+    }
+
+    // AI #920 atomic round: the sounds merge refuses on a read error (never a blind
+    // overwrite), and an owner edit landing between the pipeline's read and write is
+    // re-read and re-merged — the newest scenes survive with the refreshed sounds.
+    {
+        const VICTIM = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+        const ownerP = { kind: 'user', subject: { type: 'user', id: VICTIM } };
+        const svcP = { kind: 'service', subject: { type: 'service', id: 'ai' } };
+        const w = await startWorld({ withDb: true, principal: ownerP, objectOwner: VICTIM, failReadOnce: true });
+        let r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, scene_notes: [{ start_sec: 2, end_sec: 4, text: 'A robot rolls in.' }], events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `the owner stores scenes (${JSON.stringify(r.body)})`);
+        w.setPrincipal(svcP);
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 20, end_sec: 22, label: 'Applause', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 503, `a read error refuses the sounds refresh (${JSON.stringify(r.body)})`);
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.strictEqual(r.body.found, true);
+        assert.ok(r.body.cues.some((c) => c.kind === 'scene' && c.text === 'A robot rolls in.'), 'the scenes survived the refused refresh');
+        assert.ok(!r.body.cues.some((c) => c.kind === 'sound' && c.sound === 'applause'), 'the refused refresh stored nothing');
+        await w.close();
+
+        const w2 = await startWorld({ withDb: true, principal: ownerP, objectOwner: VICTIM,
+            interfere: (rows, key) => rows.set(key, { payload: JSON.stringify({ cues: [{ kind: 'scene', start: 2, end: 4, text: 'Edited scene.' }, { kind: 'sound', start: 1, end: 3, sound: 'laughter' }], scene: 'notes' }), updated_at: '2026-12-17T01:00:00Z' }) });
+        r = await w2.call('/v1/audio/descriptions', { object_id: OID, duration: 60, scene_notes: [{ start_sec: 2, end_sec: 4, text: 'A robot rolls in.' }], events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `the owner stores v1 scenes (${JSON.stringify(r.body)})`);
+        w2.setPrincipal(svcP);
+        r = await w2.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 20, end_sec: 22, label: 'Applause', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `the sounds refresh lands after re-merging (${JSON.stringify(r.body)})`);
+        assert.ok(r.body.cues.some((c) => c.kind === 'scene' && c.text === 'Edited scene.'), 'the concurrent owner edit survived, not the stale read');
+        assert.ok(!r.body.cues.some((c) => c.text === 'A robot rolls in.'), 'the superseded v1 scene is gone with the owner edit that replaced it');
+        assert.ok(r.body.cues.some((c) => c.kind === 'sound' && c.sound === 'applause'), 'the refreshed sound cue landed');
+        r = await w2.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.ok(r.body.cues.some((c) => c.kind === 'scene' && c.text === 'Edited scene.'), 'the stored track carries the edited scenes');
+        await w2.close();
     }
 
     // Failed track write (Review 6): registration answers a retryable 503, never a 200 for a
