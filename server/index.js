@@ -369,6 +369,10 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
             const s = app.listen(...(socketActivated ? [{ fd: 3 }] : [config.port, config.host]), () => resolve(s));
             s.on('error', reject);
         });
+        // The live speech stream (M30 step 1): /v1/audio/stream WebSocket of timed caption cues,
+        // engines behind one interface (local lane today; browser/Link engines speak it client-side).
+        try { require('./api/audio-stream').attachAudioStream(server, { auth, config, log }); }
+        catch (err) { log.warn(`[ai] audio-stream not attached: ${err && err.message}`); }
         server.keepAliveTimeout = 65000;
         server.headersTimeout = 66000;
         server.requestTimeout = config.runs.maxWaitMs + 30000;
