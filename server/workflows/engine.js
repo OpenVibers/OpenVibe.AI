@@ -228,6 +228,11 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         const user = render(template.user_prompt, vars);
         const routeKey = step.route || template.default_route || wf.default_route || 'default.chat';
         const route = await routeFor(routeKey);
+        // Opt in after observing reuse beyond 5m; a 1h write costs more. Scope the option to these two workflows.
+        if (rules && route.options?.rundown_prompt_cache_ttl === '1h' &&
+            (step.template === 'live.rundown.segment' || step.template === 'live.rundown.topic')) {
+            systemBlocks[0].cacheTtl = '1h';
+        }
         const sources = Array.isArray(input.sources) ? input.sources : [];
         let jsonSchema = null;
         if (step.output === 'json') {

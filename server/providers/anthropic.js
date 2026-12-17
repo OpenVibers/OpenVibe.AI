@@ -39,7 +39,7 @@ function buildBody(req, jsonMode) {
     const sys = [...(system || [])];
     if (mode === 'prose') sys.push({ text: schemaInstruction(json) });
     if (sys.length) {
-        body.system = sys.map(x => (x.cache ? { type: 'text', text: x.text, cache_control: { type: 'ephemeral' } } : { type: 'text', text: x.text }));
+        body.system = sys.map(x => (x.cache ? { type: 'text', text: x.text, cache_control: { type: 'ephemeral', ...(x.cacheTtl === '1h' ? { ttl: '1h' } : {}) } } : { type: 'text', text: x.text }));
     }
     body.messages = messages.map((m, i) => {
         const last = i === messages.length - 1;

@@ -191,7 +191,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // BA3: a caller that asked for a faster class than the workflow allows is told so (the class asked
             // for and the class the run really ran in); nothing else about the run changes.
             latency_clamped: (parseJson(r.options, {}) || {}).latency_clamped || null,
-            usage: { tokens_in: r.tokens_in, tokens_out: r.tokens_out, cost_usd: r.cost_usd, attempts: r.attempts, usage_sample_ids: r.usage_sample_ids || (r.usage_sample_id ? [r.usage_sample_id] : null) },
+            usage: { tokens_in: r.tokens_in, tokens_out: r.tokens_out, ...(r.usage_tokens_cached != null ? { tokens_cached: Number(r.usage_tokens_cached) } : {}), cost_usd: r.cost_usd, attempts: r.attempts, usage_sample_ids: r.usage_sample_ids || (r.usage_sample_id ? [r.usage_sample_id] : null) },
             choice: (parseJson(r.options, {}) || {}).task_choice?.choice || null,
             answered: parseJson(r.explain, null)?.task_choice?.answered || null,
             explain: parseJson(r.explain, null),
@@ -204,7 +204,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         };
     }
     const getRow = async (id) => await db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
-    const get = async (id) => decode(await getRow(id));
+    const get = async (id) => decode(await db.prepare(`SELECT runs.*,
+        CASE WHEN runs.status = 'succeeded' AND runs.synthetic = 0 THEN
+            (SELECT COALESCE(SUM(tokens_cached), 0) FROM requests WHERE run_id = runs.id AND status = 'ok')
+        ELSE 0 END AS usage_tokens_cached FROM runs WHERE id = ?`).get(id));
 
     /** Every advisor use on a run, oldest first, in ai.advice@1 shape (the receipt and explain carry them). */
     async function advisorUsesOf(runId) {
