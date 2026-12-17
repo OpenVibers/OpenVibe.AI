@@ -272,7 +272,9 @@ async function startWorld({ failWorkflow = null, failStore = false, withDb = fal
         assert.strictEqual(r.body.found, false, 'the refused writes stored nothing');
         await w.close();
 
-        w = await startWorld({ withDb: true, objectOwner: VICTIM });
+        // A NON-owning service naming the owner in the body gains nothing (M34: the owning
+        // service ai would pass on pipeline authority alone, body or no body).
+        w = await startWorld({ withDb: true, principal: { kind: 'service', subject: { type: 'service', id: 'media' } }, objectOwner: VICTIM });
         r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, on_behalf_of: { id: VICTIM }, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
         assert.strictEqual(r.status, 403, 'a body on_behalf_of naming the owner confers no write authority');
         assert.ok(w.mediaCalls.object.length >= 1 && w.mediaCalls.object.every((c) => c.owner === null), `Media was asked as nobody, not the spoofed body (${JSON.stringify(w.mediaCalls.object)})`);
@@ -333,11 +335,18 @@ async function startWorld({ failWorkflow = null, failStore = false, withDb = fal
         r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'es', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hello' }] });
         assert.strictEqual(r.status, 403, 'the owning service still may not write a TRANSLATION onto a user-owned object');
         assert.strictEqual(w.created.length, 0, 'no translation run spent on the refused store');
+        // M34: the same pipeline authority covers the descriptions track (its own sound events).
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `the owning service registers descriptions on a user-owned object (${JSON.stringify(r.body)})`);
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.strictEqual(r.body.found, true, 'the descriptions track reads back');
         await w.close();
 
         w = await startWorld({ withDb: true, principal: { kind: 'service', subject: { type: 'service', id: 'media' } }, objectOwner: VICTIM });
         r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'en', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hello' }] });
         assert.strictEqual(r.status, 403, 'a non-owning service gets no source-track authority');
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 403, 'nor descriptions authority');
         await w.close();
     }
 

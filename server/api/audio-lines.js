@@ -161,10 +161,11 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         const ns = Array.isArray(p.ns) ? p.ns.map(String) : [];
         return ns.some((n) => n === appId || n.startsWith(`${appId}.`));
     }
-    /** The object's OWN app service (Live for its VODs, M33): authoritative for the source
-     *  track its own pipeline produced, even on a user-owned object — the pipeline that made
-     *  the transcript is the source of truth for it. Translations are someone else's work and
-     *  keep the stricter rules below. Verified service identity only, never body claims. */
+    /** The object's OWN app service (Live for its VODs, M33/M34): authoritative for the
+     *  pipeline tracks it produced (the source captions, the sound descriptions), even on a
+     *  user-owned object — the pipeline that made them is the source of truth for them.
+     *  Translations are someone else's work and keep the stricter rules below. Verified
+     *  service identity only, never body claims. */
     function owningAppService(req, obj) {
         const pr = (req && req.principal) || {};
         if (pr.kind !== 'service') return false;
@@ -200,7 +201,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         }
         const writeOk = owner ? meta.subject === owner
             : (meta.subject === null && serviceWriteOk(req, obj))
-              || (opts.sourceTrack === true && owningAppService(req, obj));
+              || (opts.pipelineTrack === true && owningAppService(req, obj));
         if (!writeOk) {
             openaiError(res, 403, 'Storing a track needs write authority on that object: you may read it, but it belongs to someone else', 'media.not_writable');
             return false;
@@ -246,7 +247,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (!objectId) return bad(res, 'object_id must be a Media object id');
         const lang = cleanLang(b.lang, 'en');
         if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
-        if (!await ensureWritable(req, res, objectId)) return;
+        if (!await ensureWritable(req, res, objectId, { pipelineTrack: true })) return;
         const duration = Number.isFinite(+b.duration) && +b.duration > 0 ? +b.duration : 0;
         const events = b.events == null ? [] : b.events;
         if (!Array.isArray(events) || events.length > MAX_EVENTS) return bad(res, `events must be an array of at most ${MAX_EVENTS} classifier events`);
@@ -310,7 +311,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         // both need write authority before anything is computed or stored. The source-language
         // registration may ride on the owning-app service's authority (M33); a translation may not.
         const isSourceTrack = sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0];
-        if (!await ensureWritable(req, res, objectId, { sourceTrack: isSourceTrack })) return;
+        if (!await ensureWritable(req, res, objectId, { pipelineTrack: isSourceTrack })) return;
 
         if (sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0]) {
             // The source-language round trip (Review 5): registering the original captions IS
