@@ -54,7 +54,7 @@ t.test('an export carries the person\'s sessions and credential hints, and a del
             await h.db.exec('INSERT INTO exchange_compat_presets(owner,name,definition) VALUES ($1,$2,$3)', [subject, 'writer-' + name, JSON.stringify({ name: 'writer-' + name, model: 'openvibe/auto', system: 'Prompt for ' + name })]);
             await h.db.exec('INSERT INTO exchange_key_requests(owner,idempotency_key,request_hash,max_cost_usd) VALUES ($1,$2,$3,1)', [subject, `request-${name}`, `hash-${name}`]);
             await h.db.exec("INSERT INTO console_sessions (id_hash, subject, username, staff, csrf, created_at, expires_at) VALUES ($1, $2, $3, '{}', 'c', '2026-10-01', '2027-10-01')", [`h_${name}`, subject, name]);
-            await h.db.exec("INSERT INTO person_sessions (id_hash, subject, username, created_at, expires_at) VALUES ($1, $2, $3, '2026-10-01', '2027-10-01')", [`p_${name}`, subject, name]);
+            await h.db.exec("INSERT INTO person_sessions (id_hash, subject, username, display_name, created_at, expires_at) VALUES ($1, $2, $3, $4, '2026-10-01', '2027-10-01')", [`p_${name}`, subject, name, name === 'ada' ? 'AdA' : 'Bo']);
             await h.db.exec("INSERT INTO subject_credentials (owner, subject, provider, key_enc, key_hint, models, created_at, updated_at) VALUES ('proj_1', $1, 'openai', 'v1:secret', $2, '{}', '2026-10-01', '2026-10-02')", [subject, `hint-${name}`]);
             await h.db.exec("INSERT INTO session_credentials (owner, subject, provider, label, secret_enc, created_at) VALUES ('self', $1, 'openai', 'browser', 'v1:cookie-secret', '2026-10-01')", [subject]);
             await h.db.exec("INSERT INTO free_allowance_usage (subject, provider, metric, period_start, period_end, free_used, updated_at) VALUES ($1, 'openai', 'input-tokens', 1, 2, 10, '2026-10-01')", [subject]);
@@ -80,6 +80,7 @@ t.test('an export carries the person\'s sessions and credential hints, and a del
         assert.ok(JSON.stringify(files['exchange-request-presets.json']).includes('Prompt for ada'));
         assert.strictEqual(files['console-sessions.json'].length, 1);
         assert.strictEqual(files['person-sessions.json'].length, 1);
+        assert.strictEqual(files['person-sessions.json'][0].display_name, 'AdA');
         assert.strictEqual(files['provider-credentials.json'].length, 1);
         assert.strictEqual(files['provider-credentials.json'][0].key_hint, 'hint-ada');
         assert.strictEqual(files['provider-session-credentials.json'].length, 1);
@@ -100,6 +101,7 @@ t.test('an export carries the person\'s sessions and credential hints, and a del
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM abuse_daily_usage WHERE subject = $1', [`user:${A}`])), 0, 'the daily counter goes');
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM abuse_devices WHERE subject = $1', [B])), 1, "nobody else's device row");
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM person_sessions WHERE subject = $1', [A])), 0);
+        assert.strictEqual(await h.db.value('SELECT display_name FROM person_sessions WHERE subject = $1', [B]), 'Bo');
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM subject_credentials WHERE subject = $1', [A])), 0);
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM session_credentials WHERE subject = $1', [A])), 0, 'the session cookie is erased');
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM free_allowance_usage WHERE subject = $1', [A])), 1, 'the allowance ledger stays');
