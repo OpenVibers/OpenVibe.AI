@@ -164,8 +164,15 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             openaiError(res, status, status === 503 ? 'OpenVibe.Media is unavailable' : 'OpenVibe.Media does not have that object, or the requester may not write to it', (e && e.code) || 'media.not_writable');
             return false;
         }
-        const owned = obj && obj.owner && obj.owner.subject;
-        const writeOk = owner ? owned === owner : !owned;
+        // Explicit metadata only: a missing owner (or a missing subject key) is
+        // incomplete ownership data, never a licence to write. subject:null is
+        // the explicit service-owned case and the only one a service caller may write.
+        const meta = obj && obj.owner && typeof obj.owner === 'object' && 'subject' in obj.owner ? obj.owner : null;
+        if (!meta) {
+            openaiError(res, 403, 'Storing a track needs complete ownership metadata on that object; Media did not provide it, so the write is refused', 'media.not_writable');
+            return false;
+        }
+        const writeOk = owner ? meta.subject === owner : meta.subject === null;
         if (!writeOk) {
             openaiError(res, 403, 'Storing a track needs write authority on that object: you may read it, but it belongs to someone else', 'media.not_writable');
             return false;

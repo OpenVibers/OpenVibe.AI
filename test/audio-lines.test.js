@@ -27,7 +27,7 @@ function fakeDb() {
     };
 }
 
-async function startWorld({ failWorkflow = null, withDb = false, principal = null, objectOwner = undefined } = {}) {
+async function startWorld({ failWorkflow = null, withDb = false, principal = null, objectOwner = undefined, objectShape = undefined } = {}) {
     const created = [];
     let seq = 0;
     const runs = {
@@ -66,6 +66,7 @@ async function startWorld({ failWorkflow = null, withDb = false, principal = nul
         async object(id, opts = {}) {
             mediaCalls.object.push({ id: String(id), owner: opts.owner || null });
             if (String(id) !== OID) throw Object.assign(new Error('not found'), { status: 404, code: 'media.not_found' });
+            if (objectShape !== undefined) return objectShape;
             return { id: OID, app_id: 'ai', owner: { subject: objectOwner === undefined ? null : objectOwner } };
         },
     };
@@ -264,6 +265,26 @@ async function startWorld({ failWorkflow = null, withDb = false, principal = nul
         r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, on_behalf_of: { id: VICTIM }, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
         assert.strictEqual(r.status, 200, `the verified owner stores (${JSON.stringify(r.body)})`);
         assert.ok(w.mediaCalls.object.every((c) => c.owner === VICTIM), 'the owner check ran as the verified owner');
+        await w.close();
+    }
+
+    // Incomplete ownership metadata (re-check 3): no owner key, or an owner with
+    // no subject key, is refused — only an explicit subject:null is service-owned.
+    for (const [name, shape] of [
+        ['no owner key', { id: OID, app_id: 'ai' }],
+        ['owner without subject', { id: OID, app_id: 'ai', owner: {} }],
+        ['owner null', { id: OID, app_id: 'ai', owner: null }],
+    ]) {
+        const w = await startWorld({ withDb: true, objectShape: shape });
+        const r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 403, `incomplete ownership (${name}) refuses the write (${JSON.stringify(r.body)})`);
+        assert.strictEqual(w.created.length, 0, 'no run spent');
+        await w.close();
+    }
+    {
+        const w = await startWorld({ withDb: true, objectShape: { id: OID, app_id: 'ai', owner: { subject: null } } });
+        const r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `explicit service-owned metadata still writes (${JSON.stringify(r.body)})`);
         await w.close();
     }
 
