@@ -58,10 +58,18 @@ function wavDurationMs(buf) {
     } catch { return null; }
 }
 
-function attachAudioStream(server, { auth, config = {}, log = console, transcribeSegment = null } = {}) {
+function attachAudioStream(server, { auth, config = {}, log = console, transcribeSegment = null, app = null } = {}) {
     if (!server || !auth || typeof auth.verify !== 'function') throw new TypeError('attachAudioStream: pass { server, auth }');
     const doTranscribe = transcribeSegment || defaultTranscribeSegment(config, log);
     const wss = new WebSocketServer({ noServer: true });
+    // The route inventory (test/openapi.test.js) reads the Express stack, and an upgrade-only
+    // mount is invisible to it: register the path as a real GET route too. Upgrade requests
+    // never reach Express (the 'upgrade' listener below owns them); a plain GET gets 426.
+    if (app && typeof app.get === 'function') {
+        app.get('/v1/audio/stream', (req, res) => {
+            res.status(426).json({ code: 'upgrade.required', message: 'Connect as a WebSocket (GET with Upgrade: websocket) to stream live captions.' });
+        });
+    }
     server.on('upgrade', async (req, socket, head) => {
         let url;
         try { url = new URL(req.url, 'http://localhost'); } catch { socket.destroy(); return; }

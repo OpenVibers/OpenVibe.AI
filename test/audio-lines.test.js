@@ -51,7 +51,7 @@ async function startWorld({ failWorkflow = null, withDb = false, principal = nul
         },
         async explained(run) { return { ...run, explained: true }; },
     };
-    const auth = { appOrCap: () => (req, _res, next) => { req.principal = principal || { kind: 'service', subject: { id: 'svc:media' } }; req.ov = {}; next(); } };
+    const auth = { appOrCap: () => (req, _res, next) => { req.principal = principal || { kind: 'service', subject: { type: 'service', id: 'ai' } }; req.ov = {}; next(); } };
     const app = express();
     app.use(express.json({ limit: '4mb' }));
     // Media decides readability (the router asks as the run's owner): this object reads, any other
@@ -284,7 +284,20 @@ async function startWorld({ failWorkflow = null, withDb = false, principal = nul
     {
         const w = await startWorld({ withDb: true, objectShape: { id: OID, app_id: 'ai', owner: { subject: null } } });
         const r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
-        assert.strictEqual(r.status, 200, `explicit service-owned metadata still writes (${JSON.stringify(r.body)})`);
+        assert.strictEqual(r.status, 200, `the owning service (svc ai on an ai object) still writes (${JSON.stringify(r.body)})`);
+        await w.close();
+    }
+    // Review 4: subject:null alone is NOT authority — a verified service must own the object's
+    // app (or hold its namespace); app tokens and other services are refused.
+    for (const [name, principal, want] of [
+        ['another service', { kind: 'service', subject: { type: 'service', id: 'media' } }, 403],
+        ['an app token with no person', { kind: 'app', subject: { type: 'project', id: 'proj-1' }, appId: 'media' }, 403],
+        ['a service holding the ai namespace', { kind: 'service', subject: { type: 'service', id: 'other' }, ns: ['ai'] }, 200],
+        ['a service holding only another namespace', { kind: 'service', subject: { type: 'service', id: 'other' }, ns: ['live'] }, 403],
+    ]) {
+        const w = await startWorld({ withDb: true, principal, objectShape: { id: OID, app_id: 'ai', owner: { subject: null } } });
+        const r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, want, `${name} on a service-owned ai object: ${want} (${JSON.stringify(r.body)})`);
         await w.close();
     }
 

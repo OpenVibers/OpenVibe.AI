@@ -4,6 +4,7 @@
 const assert = require('assert');
 const http = require('http');
 const WebSocket = require('ws');
+const express = require('express');
 const { attachAudioStream, _wavHeaderPcm16 } = require('../server/api/audio-stream');
 
 const auth = {
@@ -105,7 +106,18 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         const err = await box3.waitFor((f) => f.type === 'error');
         assert.strictEqual(err.code, 'audio.hello_first');
         ws3.close();
-        console.log('audio-stream: auth, hello/ready, pcm buffering + offsets, wav segments, flush, protocol errors');
+        // The Express-visible route (openapi inventory): a plain GET is told to upgrade, 426.
+    {
+        const app = express();
+        const srv = http.createServer(app);
+        attachAudioStream(srv, { auth, log: { warn: () => {} }, app, transcribeSegment: async () => ({ text: '', engine: 'whisper' }) });
+        await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+        const res = await fetch(`http://127.0.0.1:${srv.address().port}/v1/audio/stream`);
+        assert.strictEqual(res.status, 426, 'a plain GET answers 426 Upgrade Required');
+        await new Promise((r) => srv.close(r));
+    }
+
+    console.log('audio-stream: auth, hello/ready, pcm buffering + offsets, wav segments, flush, protocol errors');
     } finally {
         server.close();
     }

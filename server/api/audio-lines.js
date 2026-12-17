@@ -144,10 +144,23 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
 
     /**
      * Storing a track overwrites a SHARED track every viewer reads, so read access is not enough
-     * (M28 re-check): the verified owner must OWN the object (Media's owner_subject), or — acting
-     * with no verified person — the object must be service-owned (no owner subject). A reader of a
-     * public/private object someone else owns is refused before anything is computed or stored.
+     * (M28 re-check): the verified owner must OWN the object (Media's owner_subject). With no
+     * verified person, only a VERIFIED SERVICE with write authority may store, and only on a
+     * service-owned object (owner subject explicit null) whose owning app is that service's own
+     * app or inside its granted namespaces — absence of a person is never authority by itself
+     * (Review 4: subject:null alone authorized any caller). A reader of someone else's object is
+     * refused before anything is computed or stored.
      */
+    function serviceWriteOk(req, obj) {
+        const p = (req && req.principal) || {};
+        if (p.kind !== 'service') return false;
+        const svcId = p.subject && p.subject.type === 'service' ? String(p.subject.id || '') : '';
+        const appId = String((obj && (obj.app_id || (obj.owner && obj.owner.app))) || '');
+        if (!appId) return false;
+        if (svcId && svcId === appId) return true;
+        const ns = Array.isArray(p.ns) ? p.ns.map(String) : [];
+        return ns.some((n) => n === appId || n.startsWith(`${appId}.`));
+    }
     async function ensureWritable(req, res, objectId) {
         if (!mediaStore || typeof mediaStore.object !== 'function') {
             log.warn('[ai] audio-lines: no mediaStore/object wired; refusing track store');
@@ -165,14 +178,15 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             return false;
         }
         // Explicit metadata only: a missing owner (or a missing subject key) is
-        // incomplete ownership data, never a licence to write. subject:null is
-        // the explicit service-owned case and the only one a service caller may write.
+        // incomplete ownership data, never a licence to write. subject:null marks
+        // the service-owned case, writable only by a verified service with authority
+        // over that object's owning app (serviceWriteOk).
         const meta = obj && obj.owner && typeof obj.owner === 'object' && 'subject' in obj.owner ? obj.owner : null;
         if (!meta) {
             openaiError(res, 403, 'Storing a track needs complete ownership metadata on that object; Media did not provide it, so the write is refused', 'media.not_writable');
             return false;
         }
-        const writeOk = owner ? meta.subject === owner : meta.subject === null;
+        const writeOk = owner ? meta.subject === owner : (meta.subject === null && serviceWriteOk(req, obj));
         if (!writeOk) {
             openaiError(res, 403, 'Storing a track needs write authority on that object: you may read it, but it belongs to someone else', 'media.not_writable');
             return false;
