@@ -74,6 +74,7 @@ function itemsOf(body) {
 }
 
 const reserved = (model) => typeof model === 'string' && /^local\/clip-vit-b-32(?:[:@]|$)/i.test(model.trim());
+const isPrivateClipRequest = (body) => reserved(body?.model) || (Array.isArray(body?.models) && body.models.some(reserved));
 const configured = (config, machines) => {
     const c = config.localClip || {};
     if (!(machines?.enabled && c.model === MODEL && /^dev_[0-9A-HJKMNP-TV-Z]{26}$/.test(c.machine)
@@ -90,8 +91,7 @@ function mountLocalClip(app, { auth, config, registry, quotas, machines, log }) 
     const authenticate = auth.requireCap(CAPS.runCreate);
     let busy = false;
     app.post('/v1/embeddings', (req, res, next) => {
-        const b = req.body || {};
-        if (!(reserved(b.model) || (Array.isArray(b.models) && b.models.some(reserved)))) return next('route');
+        if (!isPrivateClipRequest(req.body)) return next('route');
         return authenticate(req, res, next);
     }, async (req, res) => {
         res.set('Cache-Control', 'no-store');
@@ -143,4 +143,4 @@ function mountLocalClip(app, { auth, config, registry, quotas, machines, log }) 
     });
 }
 
-module.exports = { mountLocalClip, LOCAL_MODEL };
+module.exports = { mountLocalClip, LOCAL_MODEL, isPrivateClipRequest };

@@ -87,6 +87,18 @@ test('private CLIP validates the caller and every item before the machine is tou
         assert.equal((await post({ model: 'shared/text-embedding-3-small', input: 'private words' })).status, 403);
         const generic = await request(h.base, 'POST', '/api/v1/runs', { tok: service(), body: { workflow: 'ai.embed', input: { input: ['private words'] } } });
         assert.equal(generic.status, 403);
+        const key = await require('../server/platform/keys').createKeys({ db: h.db }).create(OWNER, { name: 'fixture', monthly_cap_usd: 1, allowed_models: [] });
+        const presets = require('../server/exchange/compat-presets').createCompatPresets(h.db);
+        await presets.put(OWNER, { name: 'private-clip', model: MODEL });
+        await presets.put(OWNER, { name: 'mixed-clip', model: 'elsewhere', models: [MODEL] });
+        for (const name of ['private-clip', 'mixed-clip']) {
+            const denied = await post({ model: '@preset/' + name, input: [IMAGE] }, key.secret, { 'Idempotency-Key': 'fixture-' + name });
+            assert.equal(denied.status, 403, denied.text);
+            assert.equal(denied.body.code || denied.body.error?.code, 'clip.private_model');
+        }
+        for (const table of ['runs', 'exchange_key_usage', 'exchange_key_requests']) {
+            assert.equal(Number((await h.db.prepare('SELECT count(*) AS n FROM ' + table).get()).n), 0, table);
+        }
         const oversizedDimensions = Buffer.from(PNG, 'base64');
         oversizedDimensions.writeUInt32BE(50000, 16);
         oversizedDimensions.writeUInt32BE(50000, 20);
