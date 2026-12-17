@@ -27,7 +27,7 @@ function fakeDb() {
     };
 }
 
-async function startWorld({ failWorkflow = null, withDb = false } = {}) {
+async function startWorld({ failWorkflow = null, withDb = false, principal = null, objectOwner = undefined } = {}) {
     const created = [];
     let seq = 0;
     const runs = {
@@ -51,12 +51,24 @@ async function startWorld({ failWorkflow = null, withDb = false } = {}) {
         },
         async explained(run) { return { ...run, explained: true }; },
     };
-    const auth = { appOrCap: () => (req, _res, next) => { req.principal = { kind: 'service', subject: { id: 'svc:media' } }; req.ov = {}; next(); } };
+    const auth = { appOrCap: () => (req, _res, next) => { req.principal = principal || { kind: 'service', subject: { id: 'svc:media' } }; req.ov = {}; next(); } };
     const app = express();
     app.use(express.json({ limit: '4mb' }));
     // Media decides readability (the router asks as the run's owner): this object reads, any other
     // med_ id 404s — the review's access-binding checks ride on that line.
-    const mediaStore = { async downloadUrl(id) { if (String(id) === OID) return 'https://media.test/signed'; throw Object.assign(new Error('not readable'), { status: 404, code: 'media.not_readable' }); } };
+    const mediaCalls = { download: [], object: [] };
+    const mediaStore = {
+        async downloadUrl(id, opts = {}) {
+            mediaCalls.download.push({ id: String(id), owner: opts.owner || null });
+            if (String(id) === OID) return 'https://media.test/signed';
+            throw Object.assign(new Error('not readable'), { status: 404, code: 'media.not_readable' });
+        },
+        async object(id, opts = {}) {
+            mediaCalls.object.push({ id: String(id), owner: opts.owner || null });
+            if (String(id) !== OID) throw Object.assign(new Error('not found'), { status: 404, code: 'media.not_found' });
+            return { id: OID, app_id: 'ai', owner: { subject: objectOwner === undefined ? null : objectOwner } };
+        },
+    };
     app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} }, mediaStore, ...(withDb ? { db: fakeDb() } : {}) }));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -65,7 +77,7 @@ async function startWorld({ failWorkflow = null, withDb = false } = {}) {
         const r = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
         return { status: r.status, body: await r.json().catch(() => null), runId: r.headers.get('x-openvibe-run-id') };
     };
-    return { created, call, close: () => new Promise((r) => server.close(r)) };
+    return { created, call, mediaCalls, close: () => new Promise((r) => server.close(r)) };
 }
 
 (async () => {
@@ -223,5 +235,37 @@ async function startWorld({ failWorkflow = null, withDb = false } = {}) {
         await w.close();
     }
 
-    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back, media access binding');
+    // Write authority (M28 re-check): a reader cannot overwrite a shared track, and a body
+    // on_behalf_of naming the owner confers nothing — attribution is verified principal/claim only.
+    {
+        const VICTIM = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+        const READER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS';
+        let w = await startWorld({ withDb: true, principal: { kind: 'user', subject: { type: 'user', id: READER } }, objectOwner: VICTIM });
+        let r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 403, `reader overwrite refused (${JSON.stringify(r.body)})`);
+        assert.ok(JSON.stringify(r.body).includes('media.not_writable'), 'the refusal names the missing write authority');
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'es', segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 403, 'reader translate-store refused');
+        assert.strictEqual(w.created.length, 0, 'no run spent for a refused store');
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' });
+        assert.strictEqual(r.status, 200, 'the reader may still read tracks back');
+        assert.strictEqual(r.body.found, false, 'the refused writes stored nothing');
+        await w.close();
+
+        w = await startWorld({ withDb: true, objectOwner: VICTIM });
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, on_behalf_of: { id: VICTIM }, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 403, 'a body on_behalf_of naming the owner confers no write authority');
+        assert.ok(w.mediaCalls.object.length >= 1 && w.mediaCalls.object.every((c) => c.owner === null), `Media was asked as nobody, not the spoofed body (${JSON.stringify(w.mediaCalls.object)})`);
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es', on_behalf_of: { id: VICTIM } });
+        assert.ok(w.mediaCalls.download.every((c) => c.owner === null), 'reads likewise ignore the body attribution');
+        await w.close();
+
+        w = await startWorld({ withDb: true, principal: { kind: 'user', subject: { type: 'user', id: VICTIM } }, objectOwner: VICTIM });
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, on_behalf_of: { id: VICTIM }, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `the verified owner stores (${JSON.stringify(r.body)})`);
+        assert.ok(w.mediaCalls.object.every((c) => c.owner === VICTIM), 'the owner check ran as the verified owner');
+        await w.close();
+    }
+
+    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back, media access binding, write authority');
 })().catch((e) => { console.error(e); process.exit(1); });

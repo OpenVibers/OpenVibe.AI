@@ -32,6 +32,7 @@ const { soundCues, sceneCues, plainText } = require('../providers/descriptions')
 const { openaiError, gatewaySafe } = require('./speech');
 
 const OBJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$/;
+const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LANG_RE = /^[a-z]{2,3}(-[a-z0-9]{2,8})*$/;
 const MAX_EVENTS = 5000;
 const MAX_NOTES = 200;
@@ -64,7 +65,12 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         const baseKey = req.get('idempotency-key') || undefined;
         const idempotency_key = baseKey && opts.chunk != null ? `${baseKey}#${opts.chunk}` : baseKey;
         let body = { workflow, input, idempotency_key };
-        if (b.on_behalf_of != null) body = { ...body, on_behalf_of: b.on_behalf_of };
+        // A body on_behalf_of is forwarded only when it IS the verified attribution (below): a caller
+        // naming someone else in the body gains nothing — not attribution, not Media access (re-check).
+        if (b.on_behalf_of != null) {
+            const oboId = typeof b.on_behalf_of === 'string' ? b.on_behalf_of : (b.on_behalf_of && typeof b.on_behalf_of === 'object' ? b.on_behalf_of.id : null);
+            if (oboId && oboId === verifiedOwner(req)) body = { ...body, on_behalf_of: b.on_behalf_of };
+        }
         const obo = b.x_openvibe && typeof b.x_openvibe === 'object' ? b.x_openvibe.on_behalf_of : undefined;
         if (obo !== undefined) {
             if (req.principal.kind === 'app') throw { status: 403, code: 'capability.denied', message: 'an app run is attributed to its project, never to a person' };
@@ -99,15 +105,19 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         return openaiError(res, (e && e.status) || 500, e && e.message, e && e.code);
     };
 
-    // The person this call is for, as the run attribution sees it: an explicit on_behalf_of, else
-    // the caller's own subject, else null (a service acting without a person: Media decides public).
-    function ownerSubject(req) {
-        const b = req.body && typeof req.body === 'object' ? req.body : {};
-        const obo = b.on_behalf_of || (b.x_openvibe && typeof b.x_openvibe === 'object' ? b.x_openvibe.on_behalf_of : undefined);
-        const oboId = obo && typeof obo === 'object' ? obo.id : (typeof obo === 'string' ? obo : null);
-        if (oboId) return oboId;
-        return req.principal && req.principal.kind === 'user' && req.principal.subject ? req.principal.subject.id : null;
+    /**
+     * The person this call is verifiably for: a user principal's own subject, or the on_behalf_of
+     * claim Exchange/Network bound into the caller's token at verification (req.principal.onBehalfOf).
+     * The request BODY is never consulted (M28 re-check): a caller naming a victim in on_behalf_of
+     * must not gain that person's Media access, and read permission alone never authorizes a store.
+     */
+    function verifiedOwner(req) {
+        const p = (req && req.principal) || {};
+        if (p.kind === 'user' && p.subject && p.subject.type === 'user' && SUBJECT_RE.test(String(p.subject.id || ''))) return p.subject.id;
+        if (p.onBehalfOf && SUBJECT_RE.test(String(p.onBehalfOf))) return String(p.onBehalfOf);
+        return null;
     }
+    function ownerSubject(req) { return verifiedOwner(req); }
 
     /**
      * Media decides who may read what (the video-analysis pattern): the signed-URL ask as the run's
@@ -130,6 +140,37 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             openaiError(res, status, status === 503 ? 'OpenVibe.Media is unavailable' : 'OpenVibe.Media does not have that object, or the requester may not read it', (e && e.code) || 'media.not_readable');
             return false;
         }
+    }
+
+    /**
+     * Storing a track overwrites a SHARED track every viewer reads, so read access is not enough
+     * (M28 re-check): the verified owner must OWN the object (Media's owner_subject), or — acting
+     * with no verified person — the object must be service-owned (no owner subject). A reader of a
+     * public/private object someone else owns is refused before anything is computed or stored.
+     */
+    async function ensureWritable(req, res, objectId) {
+        if (!mediaStore || typeof mediaStore.object !== 'function') {
+            log.warn('[ai] audio-lines: no mediaStore/object wired; refusing track store');
+            openaiError(res, 404, 'OpenVibe.Media does not have that object, or the requester may not write to it', 'media.not_writable');
+            return false;
+        }
+        const owner = verifiedOwner(req);
+        let obj;
+        try {
+            obj = await mediaStore.object(objectId, { owner });
+        } catch (e) {
+            const status = (e && e.status) === 503 ? 503 : 404;
+            if (status === 503) log.warn(`[ai] audio-lines media check ${objectId}: ${e && e.message}`);
+            openaiError(res, status, status === 503 ? 'OpenVibe.Media is unavailable' : 'OpenVibe.Media does not have that object, or the requester may not write to it', (e && e.code) || 'media.not_writable');
+            return false;
+        }
+        const owned = obj && obj.owner && obj.owner.subject;
+        const writeOk = owner ? owned === owner : !owned;
+        if (!writeOk) {
+            openaiError(res, 403, 'Storing a track needs write authority on that object: you may read it, but it belongs to someone else', 'media.not_writable');
+            return false;
+        }
+        return true;
     }
 
     // The stored track per object + language + kind (0107_audio_tracks). A store failure never
@@ -156,7 +197,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (!objectId) return bad(res, 'object_id must be a Media object id');
         const lang = cleanLang(b.lang, 'en');
         if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
-        if (!await ensureReadable(req, res, objectId)) return;
+        if (!await ensureWritable(req, res, objectId)) return;
         const duration = Number.isFinite(+b.duration) && +b.duration > 0 ? +b.duration : 0;
         const events = b.events == null ? [] : b.events;
         if (!Array.isArray(events) || events.length > MAX_EVENTS) return bad(res, `events must be an array of at most ${MAX_EVENTS} classifier events`);
@@ -224,6 +265,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             });
         }
 
+        if (!await ensureWritable(req, res, objectId)) return;
         const out = segments.map((s) => ({ ...s }));
         const runIds = [];
         try {

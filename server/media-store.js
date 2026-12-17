@@ -112,6 +112,21 @@ function createMediaStore({ config, env = process.env, fetchImpl = globalThis.fe
         return body.url;
     }
 
+    /**
+     * The object as Media describes it (owner, visibility, app): GET /api/v2/:app/objects/:id under the
+     * same tenant + subject rules as the signed download. Answers who may WRITE on the object, which a
+     * caller must know before it stores anything keyed by the object (audio tracks, M28 re-check).
+     */
+    async function object(mediaId, { owner = null } = {}) {
+        if (!configured()) throw Object.assign(new Error('OpenVibe.Media is not configured'), { status: 503, code: 'media.unavailable' });
+        if (!/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(mediaId || ''))) throw Object.assign(new Error('not a Media object id'), { status: 422, code: 'media.invalid' });
+        const auth = await tokenClient().authHeaders();
+        const subject = owner && SUBJECT_RE.test(owner) ? { 'X-OV-Subject': owner } : {};
+        return call(`${baseUrl}/api/v2/${encodeURIComponent(app)}/objects/${encodeURIComponent(mediaId)}`, {
+            method: 'GET', headers: { ...auth, ...subject, Accept: 'application/json' },
+        });
+    }
+
     /** The object's bytes (maxBytes cap): the bytes are private, the signed URL is the only way in. */
     async function bytes(mediaId, { owner = null, maxBytes = 20 * 1024 * 1024, signal = null } = {}) {
         const url = await downloadUrl(mediaId, { owner });
@@ -122,7 +137,7 @@ function createMediaStore({ config, env = process.env, fetchImpl = globalThis.fe
         return { buffer: buf, mime: res.headers.get('content-type') || 'image/png' };
     }
 
-    return { configured, publicUrl, put, downloadUrl, bytes };
+    return { configured, publicUrl, put, downloadUrl, bytes, object };
 }
 
 module.exports = { createMediaStore };
