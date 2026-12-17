@@ -58,7 +58,8 @@ async function startWorld({ failWorkflow = null, failStore = false, withDb = fal
         },
         async explained(run) { return { ...run, explained: true }; },
     };
-    const auth = { appOrCap: () => (req, _res, next) => { req.principal = principal || { kind: 'service', subject: { type: 'service', id: 'ai' } }; req.ov = {}; next(); } };
+    let currentPrincipal = principal;
+    const auth = { appOrCap: () => (req, _res, next) => { req.principal = currentPrincipal || { kind: 'service', subject: { type: 'service', id: 'ai' } }; req.ov = {}; next(); } };
     const app = express();
     app.use(express.json({ limit: '4mb' }));
     // Media decides readability (the router asks as the run's owner): this object reads, any other
@@ -85,7 +86,7 @@ async function startWorld({ failWorkflow = null, failStore = false, withDb = fal
         const r = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
         return { status: r.status, body: await r.json().catch(() => null), runId: r.headers.get('x-openvibe-run-id') };
     };
-    return { created, call, mediaCalls, close: () => new Promise((r) => server.close(r)) };
+    return { created, call, mediaCalls, setPrincipal: (pr) => { currentPrincipal = pr; }, close: () => new Promise((r) => server.close(r)) };
 }
 
 (async () => {
@@ -347,6 +348,31 @@ async function startWorld({ failWorkflow = null, failStore = false, withDb = fal
         assert.strictEqual(r.status, 403, 'a non-owning service gets no source-track authority');
         r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
         assert.strictEqual(r.status, 403, 'nor descriptions authority');
+        await w.close();
+    }
+
+    // Pipeline exception narrowed to SOUND cues (Review 8): the owning service may not
+    // supply scene notes or consent, and a sounds refresh preserves the owner's scenes.
+    {
+        const VICTIM = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+        const ownerP = { kind: 'user', subject: { type: 'user', id: VICTIM } };
+        const svcP = { kind: 'service', subject: { type: 'service', id: 'ai' } };
+        const w = await startWorld({ withDb: true, principal: ownerP, objectOwner: VICTIM });
+        let r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, scene_notes: [{ start_sec: 2, end_sec: 4, text: 'A robot rolls in.' }], events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `the owner stores scenes + sounds (${JSON.stringify(r.body)})`);
+        assert.ok(r.body.cues.some((c) => c.kind === 'scene'), 'the scene cue stored');
+        w.setPrincipal(svcP);
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, scene_notes: [{ start_sec: 8, end_sec: 9, text: 'Forged scene.' }], events: [{ start_sec: 20, end_sec: 22, label: 'Applause', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 403, 'the pipeline service may not supply scene notes');
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, consent: true, events: [] });
+        assert.strictEqual(r.status, 403, 'nor model consent');
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 20, end_sec: 22, label: 'Applause', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `a sounds-only pipeline refresh lands (${JSON.stringify(r.body)})`);
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.strictEqual(r.body.found, true);
+        assert.ok(r.body.cues.some((c) => c.kind === 'scene' && c.text === 'A robot rolls in.'), 'the owner scene cue survived the refresh');
+        assert.ok(r.body.cues.some((c) => c.kind === 'sound' && c.sound === 'applause'), 'the refreshed sound cue landed');
+        assert.ok(!r.body.cues.some((c) => c.text === 'Forged scene.'), 'the forged scene never stored');
         await w.close();
     }
 

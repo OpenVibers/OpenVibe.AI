@@ -199,14 +199,14 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             openaiError(res, 403, 'Storing a track needs complete ownership metadata on that object; Media did not provide it, so the write is refused', 'media.not_writable');
             return false;
         }
-        const writeOk = owner ? meta.subject === owner
-            : (meta.subject === null && serviceWriteOk(req, obj))
-              || (opts.pipelineTrack === true && owningAppService(req, obj));
-        if (!writeOk) {
+        const grant = owner ? (meta.subject === owner ? 'owner' : false)
+            : (meta.subject === null && serviceWriteOk(req, obj)) ? 'service'
+            : (opts.pipelineTrack === true && owningAppService(req, obj)) ? 'pipeline' : false;
+        if (!grant) {
             openaiError(res, 403, 'Storing a track needs write authority on that object: you may read it, but it belongs to someone else', 'media.not_writable');
             return false;
         }
-        return true;
+        return grant;
     }
 
     // The stored track per object + language + kind (0107_audio_tracks). Returns whether the
@@ -247,12 +247,18 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (!objectId) return bad(res, 'object_id must be a Media object id');
         const lang = cleanLang(b.lang, 'en');
         if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
-        if (!await ensureWritable(req, res, objectId, { pipelineTrack: true })) return;
+        const grant = await ensureWritable(req, res, objectId, { pipelineTrack: true });
+        if (!grant) return;
         const duration = Number.isFinite(+b.duration) && +b.duration > 0 ? +b.duration : 0;
         const events = b.events == null ? [] : b.events;
         if (!Array.isArray(events) || events.length > MAX_EVENTS) return bad(res, `events must be an array of at most ${MAX_EVENTS} classifier events`);
         const notes = b.scene_notes == null ? [] : b.scene_notes;
         if (!Array.isArray(notes) || notes.length > MAX_NOTES) return bad(res, `scene_notes must be an array of at most ${MAX_NOTES} notes`);
+        // The owning-app pipeline exception covers SOUND cues only (Review 8): scene notes
+        // and model consent are the owner's to supply, never the service's.
+        if (grant === 'pipeline' && (notes.length || b.consent === true)) {
+            return openaiError(res, 403, 'Sound descriptions from the owning-app pipeline carry no scene notes or consent: scene description needs the owner', 'media.not_writable');
+        }
         const spans = b.speech_spans == null ? [] : b.speech_spans;
         if (!Array.isArray(spans)) return bad(res, 'speech_spans must be an array of {start, end}');
 
@@ -280,8 +286,21 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             cues.push(...placed);
         }
         cues.sort((x, y) => x.start - y.start || x.end - y.end);
-        if (!await storeTrack(objectId, lang, 'descriptions', { cues, scene: sceneMode })) return storeFailed(res);
-        return res.status(200).json({ object_id: objectId, lang, cues, scene: sceneMode });
+        let storedCues = cues;
+        let storedScene = sceneMode;
+        if (grant === 'pipeline') {
+            // A sounds refresh must never erase the owner's scene cues (Review 8).
+            const existing = await readTrack(objectId, lang, 'descriptions').catch(() => null);
+            const keptScenes = existing && existing.payload && Array.isArray(existing.payload.cues)
+                ? existing.payload.cues.filter((c) => c && c.kind === 'scene')
+                : [];
+            if (keptScenes.length) {
+                storedCues = [...cues, ...keptScenes].sort((x, y) => x.start - y.start || x.end - y.end);
+                storedScene = existing.payload.scene || 'notes';
+            }
+        }
+        if (!await storeTrack(objectId, lang, 'descriptions', { cues: storedCues, scene: storedScene })) return storeFailed(res);
+        return res.status(200).json({ object_id: objectId, lang, cues: storedCues, scene: storedScene });
     });
 
     r.post('/v1/audio/translate', allow, async (req, res) => {
