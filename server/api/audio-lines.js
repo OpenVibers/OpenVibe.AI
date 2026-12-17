@@ -161,10 +161,11 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         const ns = Array.isArray(p.ns) ? p.ns.map(String) : [];
         return ns.some((n) => n === appId || n.startsWith(`${appId}.`));
     }
-    /** The object's OWN app service (Live for its VODs, M33): authoritative for the source
-     *  track its own pipeline produced, even on a user-owned object — the pipeline that made
-     *  the transcript is the source of truth for it. Translations are someone else's work and
-     *  keep the stricter rules below. Verified service identity only, never body claims. */
+    /** The object's OWN app service (Live for its VODs, M33/M34): authoritative for the
+     *  pipeline tracks it produced (the source captions, the sound descriptions), even on a
+     *  user-owned object — the pipeline that made them is the source of truth for them.
+     *  Translations are someone else's work and keep the stricter rules below. Verified
+     *  service identity only, never body claims. */
     function owningAppService(req, obj) {
         const pr = (req && req.principal) || {};
         if (pr.kind !== 'service') return false;
@@ -198,14 +199,14 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             openaiError(res, 403, 'Storing a track needs complete ownership metadata on that object; Media did not provide it, so the write is refused', 'media.not_writable');
             return false;
         }
-        const writeOk = owner ? meta.subject === owner
-            : (meta.subject === null && serviceWriteOk(req, obj))
-              || (opts.sourceTrack === true && owningAppService(req, obj));
-        if (!writeOk) {
+        const grant = owner ? (meta.subject === owner ? 'owner' : false)
+            : (meta.subject === null && serviceWriteOk(req, obj)) ? 'service'
+            : (opts.pipelineTrack === true && owningAppService(req, obj)) ? 'pipeline' : false;
+        if (!grant) {
             openaiError(res, 403, 'Storing a track needs write authority on that object: you may read it, but it belongs to someone else', 'media.not_writable');
             return false;
         }
-        return true;
+        return grant;
     }
 
     // The stored track per object + language + kind (0107_audio_tracks). Returns whether the
@@ -221,6 +222,24 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         } catch (e) { log.warn(`[ai] audio track store ${objectId}/${lang}/${kind}: ${e && e.message}`); return false; }
     }
     const storeFailed = (res) => openaiError(res, 503, 'the track could not be stored; retry the registration', 'track.store_failed');
+    // Strict twin of readTrack for the pipeline sounds merge (AI #920): a DB error THROWS
+    // instead of reading as "no row", so a failed read refuses the write (503, retryable)
+    // rather than overwriting the owner's scenes blind. Null still means no row stored yet.
+    async function readTrackStrict(objectId, lang, kind) {
+        if (!db) return null;
+        const row = await db.prepare('SELECT payload, updated_at FROM audio_tracks WHERE object_id = ? AND lang = ? AND kind = ?').get(objectId, lang, kind);
+        if (!row) return null;
+        return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at };
+    }
+    // Compare-and-swap store for that merge: the upsert lands only when the row still holds
+    // the exact revision (updated_at + payload) the merge was computed from — an owner edit
+    // in between makes it a no-op (changes 0) and the caller re-reads and re-merges.
+    async function storeTrackCas(objectId, lang, kind, payload, expected) {
+        const r = await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at) VALUES (?, ?, ?, ?, ?::timestamptz) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at WHERE audio_tracks.updated_at = ? AND audio_tracks.payload = ?::jsonb')
+            .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString(),
+                expected ? String(expected.updated_at) : null, expected ? JSON.stringify(expected.payload) : null);
+        return (r && r.changes) || 0;
+    }
     // Every language with a stored track of this kind for the object (M31: Media probes this
     // to know which caption tracks exist before advertising any). source_lang rides along so
     // the source track can be marked default; null where the payload carries none.
@@ -246,12 +265,18 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (!objectId) return bad(res, 'object_id must be a Media object id');
         const lang = cleanLang(b.lang, 'en');
         if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
-        if (!await ensureWritable(req, res, objectId)) return;
+        const grant = await ensureWritable(req, res, objectId, { pipelineTrack: true });
+        if (!grant) return;
         const duration = Number.isFinite(+b.duration) && +b.duration > 0 ? +b.duration : 0;
         const events = b.events == null ? [] : b.events;
         if (!Array.isArray(events) || events.length > MAX_EVENTS) return bad(res, `events must be an array of at most ${MAX_EVENTS} classifier events`);
         const notes = b.scene_notes == null ? [] : b.scene_notes;
         if (!Array.isArray(notes) || notes.length > MAX_NOTES) return bad(res, `scene_notes must be an array of at most ${MAX_NOTES} notes`);
+        // The owning-app pipeline exception covers SOUND cues only (Review 8): scene notes
+        // and model consent are the owner's to supply, never the service's.
+        if (grant === 'pipeline' && (notes.length || b.consent === true)) {
+            return openaiError(res, 403, 'Sound descriptions from the owning-app pipeline carry no scene notes or consent: scene description needs the owner', 'media.not_writable');
+        }
         const spans = b.speech_spans == null ? [] : b.speech_spans;
         if (!Array.isArray(spans)) return bad(res, 'speech_spans must be an array of {start, end}');
 
@@ -279,8 +304,34 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             cues.push(...placed);
         }
         cues.sort((x, y) => x.start - y.start || x.end - y.end);
-        if (!await storeTrack(objectId, lang, 'descriptions', { cues, scene: sceneMode })) return storeFailed(res);
-        return res.status(200).json({ object_id: objectId, lang, cues, scene: sceneMode });
+        let storedCues = cues;
+        let storedScene = sceneMode;
+        if (grant === 'pipeline' && db) {
+            // A sounds refresh must never erase the owner's scene cues — atomically
+            // (AI #920): merge from a strict read, write back compare-and-swap on the
+            // revision read. A read error refuses the write (503, scenes untouched);
+            // an owner edit landing between read and write fails the CAS, so the loop
+            // re-reads and re-merges against the owner's newest scenes.
+            let merged = null;
+            for (let attempt = 0; attempt < 4 && !merged; attempt++) {
+                let existing;
+                try { existing = await readTrackStrict(objectId, lang, 'descriptions'); }
+                catch (e) { log.warn(`[ai] descriptions merge read ${objectId}/${lang}: ${e && e.message}`); return storeFailed(res); }
+                const keptScenes = existing && existing.payload && Array.isArray(existing.payload.cues)
+                    ? existing.payload.cues.filter((c) => c && c.kind === 'scene')
+                    : [];
+                const candCues = [...cues, ...keptScenes].sort((x, y) => x.start - y.start || x.end - y.end);
+                const candScene = existing && existing.payload && existing.payload.scene ? existing.payload.scene : sceneMode;
+                let n = 0;
+                try { n = await storeTrackCas(objectId, lang, 'descriptions', { cues: candCues, scene: candScene }, existing); }
+                catch (e) { log.warn(`[ai] descriptions merge store ${objectId}/${lang}: ${e && e.message}`); return storeFailed(res); }
+                if (n) merged = { cues: candCues, scene: candScene };
+            }
+            if (!merged) return storeFailed(res);
+            storedCues = merged.cues;
+            storedScene = merged.scene;
+        } else if (!await storeTrack(objectId, lang, 'descriptions', { cues: storedCues, scene: storedScene })) return storeFailed(res);
+        return res.status(200).json({ object_id: objectId, lang, cues: storedCues, scene: storedScene });
     });
 
     r.post('/v1/audio/translate', allow, async (req, res) => {
@@ -310,7 +361,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         // both need write authority before anything is computed or stored. The source-language
         // registration may ride on the owning-app service's authority (M33); a translation may not.
         const isSourceTrack = sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0];
-        if (!await ensureWritable(req, res, objectId, { sourceTrack: isSourceTrack })) return;
+        if (!await ensureWritable(req, res, objectId, { pipelineTrack: isSourceTrack })) return;
 
         if (sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0]) {
             // The source-language round trip (Review 5): registering the original captions IS
