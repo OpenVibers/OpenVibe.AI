@@ -210,6 +210,14 @@ async function startWorld({ failWorkflow = null, withDb = false, principal = nul
         r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'fr' });
         assert.strictEqual(r.body.found, false, 'an unstored language still answers found:false');
         assert.deepStrictEqual(r.body.langs, [{ lang: 'es', source_lang: 'en' }], '...and still lists what exists, so callers can probe once');
+        // Source-language round trip (Review 5): translating en->en stores the original track.
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'en', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 200, `the en->en round trip stores (${JSON.stringify(r.body)})`);
+        assert.deepStrictEqual(r.body.runs, [], 'no translation run is spent on the source language');
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en' });
+        assert.strictEqual(r.body.found, true, 'the original-language track reads back');
+        assert.strictEqual(r.body.segments[0].translation, 'hello');
+        assert.deepStrictEqual(r.body.langs.map((e) => e.lang), ['en', 'es'], 'the source language joins the inventory');
 
         r = await w.call('/v1/audio/descriptions', { object_id: OID, lang: 'en', duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
         assert.strictEqual(r.status, 200, JSON.stringify(r.body));

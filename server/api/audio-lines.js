@@ -288,15 +288,22 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (!segments.length) return bad(res, 'no usable segments (each needs from < to and text)');
         if (totalChars > MAX_TOTAL_CHARS) return bad(res, `segments total ${totalChars} characters; the limit is ${MAX_TOTAL_CHARS} per call`);
 
+        // Both paths store a track now (translated, or the source language itself below), so
+        // both need write authority before anything is computed or stored.
+        if (!await ensureWritable(req, res, objectId)) return;
+
         if (sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0]) {
+            // The source-language round trip (Review 5): registering the original captions IS
+            // storing them, so this path writes the track (translation = the text itself) and
+            // the language joins the object's caption inventory like any translation.
+            const out = segments.map((s) => ({ ...s, translation: s.text }));
+            await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out });
             return res.status(200).json({
                 object_id: objectId, lang, source_lang: sourceLang,
-                segments: segments.map((s) => ({ ...s, translation: s.text })),
+                segments: out,
                 runs: [],
             });
         }
-
-        if (!await ensureWritable(req, res, objectId)) return;
         const out = segments.map((s) => ({ ...s }));
         const runIds = [];
         try {
