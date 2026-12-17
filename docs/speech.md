@@ -1,0 +1,33 @@
+## Speech on OpenVibe.AI (M26, the shared speech system)
+
+One speech system for the whole network, keyed by Media object: every media type (Live VODs and
+clips, video and MediaHub uploads, attachments) goes through the same routes, voices, caps and
+caches. The speech map (M23) is the guide; steps 3-7 landed 12-17.
+
+### Routes
+
+| route | what | notes |
+|---|---|---|
+| `POST /v1/audio/speech` | text to speech (OpenAI shape) | Chat TTS lives here now: one route, the same voices and limits for every caller. Voice ids are the providers' own (`server/providers/speech.js`); a person's own cloud voice travels as an `on_behalf_of` SubjectRef, hanging off the caller's token, never a raw key. |
+| `POST /v1/audio/transcriptions` | speech to text (OpenAI shape) | through the `ai.transcribe` workflow (`live.stt` route); the audio is never kept. |
+| `POST /v1/audio/descriptions` | audio descriptions for one object | grounded sound cues from classifier events the caller supplies (YAMNet tags shaped by `server/providers/descriptions.js` — no model, no invention), plus scene lines fitted into silences. With `consent: true` a model rewrites the scene notes (`ai.describe`); without it they pass through as written. Any scene note describing sex acts or pornography removes every scene cue — the platform line, as on Live. |
+| `POST /v1/audio/translate` | caption translation per language | caller segments (`{from, to, text, speaker?}`) chunked into `ai.translate` runs; same-language is a passthrough with no runs. Cached per object and language; unchanged chunks are free on retry. |
+| `POST /v1/audio/captions` | read a stored track back | the last completed descriptions (`kind: 'descriptions'`) or translated captions (`kind: 'captions'`) for an object and language, stored by the two routes above (`audio_tracks`). Nothing stored answers `found: false` with empty tracks — never an invented one. |
+
+Language is pinned per stream or per object where the caller knows it (Live's transcribe lane
+pins the channel's language and falls back to whisper large-v3-turbo; new GPU models come later
+from MiniMax's X7 benchmark).
+
+### Auth, caps and consent
+
+Exactly as `/v1/audio/speech`: a first-party service token holding `ai.run.create`, or an app
+token holding `ai.app.run` (its project pays, attributed to the project). A person runs only for
+themselves. Descriptions' model rewrite and translation spend the caller's allowance through the
+usual run machinery — caps, receipts and metering apply unchanged.
+
+### SDK and agents
+
+`openvibe-sdk/speech` (`createSpeechClient`, also `client.speech` on the root client):
+`transcribe`, `tts`, `captions`, `describe`, `translate`, plus the five MCP tool descriptors and
+`mcpCall` dispatch by MCP name. OpenVibe.AI serves no `/mcp` endpoint yet, so `mcpCall` answers
+from the same direct routes today; the descriptors are ready for a server that mounts them.

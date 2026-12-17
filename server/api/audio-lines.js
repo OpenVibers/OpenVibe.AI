@@ -17,6 +17,11 @@
  *     Each chunk is a run of ai.translate (cached per object and language; unchanged chunks are
  *     free on retry). Same-language is a passthrough with no runs.
  *
+ *   POST /v1/audio/captions      { object_id, lang?, kind? }  -> the stored track for that object
+ *     and language (kind 'captions' = the translated caption track, 'descriptions' = the description
+ *     cues), or { found: false } when nothing has been built for it yet. Describing and translating
+ *     store their track as they answer (audio_tracks), so a track built once reads back for free.
+ *
  * Auth and attribution exactly as /v1/audio/speech: an app's token (ai.app.run, its project pays)
  * or a first-party service's (ai.run.create); a person runs only for themselves.
  */
@@ -91,6 +96,24 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         return openaiError(res, (e && e.status) || 500, e && e.message, e && e.code);
     };
 
+    // The stored track per object + language + kind (0107_audio_tracks). A store failure never
+    // fails a route that already has its answer; the read answers found:false instead.
+    async function storeTrack(objectId, lang, kind, payload) {
+        if (!db) return;
+        try {
+            await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at) VALUES (?, ?, ?, ?, ?::timestamptz) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at')
+                .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString());
+        } catch (e) { log.warn(`[ai] audio track store ${objectId}/${lang}/${kind}: ${e && e.message}`); }
+    }
+    async function readTrack(objectId, lang, kind) {
+        if (!db) return null;
+        try {
+            const row = await db.prepare('SELECT payload, updated_at FROM audio_tracks WHERE object_id = ? AND lang = ? AND kind = ?').get(objectId, lang, kind);
+            if (!row) return null;
+            return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at };
+        } catch (e) { log.warn(`[ai] audio track read ${objectId}/${lang}/${kind}: ${e && e.message}`); return null; }
+    }
+
     r.post('/v1/audio/descriptions', allow, async (req, res) => {
         const b = isObj(req.body) ? req.body : {};
         const objectId = cleanObjectId(b.object_id);
@@ -129,6 +152,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             cues.push(...placed);
         }
         cues.sort((x, y) => x.start - y.start || x.end - y.end);
+        await storeTrack(objectId, lang, 'descriptions', { cues, scene: sceneMode });
         return res.status(200).json({ object_id: objectId, lang, cues, scene: sceneMode });
     });
 
@@ -185,7 +209,24 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         } catch (e) {
             return fail(res, e);
         }
+        await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out });
         return res.status(200).json({ object_id: objectId, lang, source_lang: sourceLang, segments: out, runs: runIds });
+    });
+
+    r.post('/v1/audio/captions', allow, async (req, res) => {
+        const b = isObj(req.body) ? req.body : {};
+        const objectId = cleanObjectId(b.object_id);
+        if (!objectId) return bad(res, 'object_id must be a Media object id');
+        const lang = cleanLang(b.lang, 'en');
+        if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
+        const kind = b.kind === 'descriptions' ? 'descriptions' : 'captions';
+        const found = await readTrack(objectId, lang, kind);
+        if (!found) return res.status(200).json({ object_id: objectId, lang, kind, found: false, segments: [], cues: [] });
+        const payload = found.payload || {};
+        return res.status(200).json({
+            object_id: objectId, lang, kind, found: true, updated_at: found.updated_at,
+            ...(kind === 'descriptions' ? { cues: payload.cues || [], scene: payload.scene || 'none' } : { source_lang: payload.source_lang || 'auto', segments: payload.segments || [] }),
+        });
     });
 
     return r;

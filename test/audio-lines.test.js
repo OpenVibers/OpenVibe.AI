@@ -11,7 +11,23 @@ const { audioLinesRouter } = require('../server/api/audio-lines');
 
 const OID = 'med_0123456789ABCDEFGHJKMNPQRS';
 
-async function startWorld({ failWorkflow = null } = {}) {
+function fakeDb() {
+    const rows = new Map();
+    return {
+        rows,
+        prepare(sql) {
+            return {
+                async run(objectId, lang, kind, payload) {
+                    rows.set(`${objectId}|${lang}|${kind}`, { payload, updated_at: '2026-12-17T00:00:00Z' });
+                    return { changes: 1 };
+                },
+                async get(objectId, lang, kind) { return rows.get(`${objectId}|${lang}|${kind}`) || null; },
+            };
+        },
+    };
+}
+
+async function startWorld({ failWorkflow = null, withDb = false } = {}) {
     const created = [];
     let seq = 0;
     const runs = {
@@ -38,7 +54,7 @@ async function startWorld({ failWorkflow = null } = {}) {
     const auth = { appOrCap: () => (req, _res, next) => { req.principal = { kind: 'service', subject: { id: 'svc:media' } }; req.ov = {}; next(); } };
     const app = express();
     app.use(express.json({ limit: '4mb' }));
-    app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} } }));
+    app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} }, ...(withDb ? { db: fakeDb() } : {}) }));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -154,5 +170,31 @@ async function startWorld({ failWorkflow = null } = {}) {
         await w.close();
     }
 
-    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping');
+    // Captions read-back: a track stored by translate/describe reads back; nothing stored says so plainly.
+    {
+        const w = await startWorld({ withDb: true });
+        let r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' });
+        assert.strictEqual(r.body.found, false, 'no track yet answers found:false, never an invented one');
+        assert.deepStrictEqual(r.body.segments, []);
+
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'es', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' });
+        assert.strictEqual(r.body.found, true);
+        assert.strictEqual(r.body.kind, 'captions');
+        assert.strictEqual(r.body.segments[0].translation, 'ES:hello');
+        assert.strictEqual(r.body.updated_at, '2026-12-17T00:00:00Z');
+
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, lang: 'en', duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.strictEqual(r.body.found, true);
+        assert.ok(r.body.cues.length >= 1, 'the description cues read back');
+
+        r = await w.call('/v1/audio/captions', { object_id: 'bad id!', lang: 'es' });
+        assert.strictEqual(r.status, 400, 'a malformed object id is a 400');
+        await w.close();
+    }
+
+    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back');
 })().catch((e) => { console.error(e); process.exit(1); });
