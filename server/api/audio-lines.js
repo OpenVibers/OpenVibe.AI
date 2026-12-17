@@ -53,14 +53,17 @@ function cleanObjectId(v) {
     return typeof v === 'string' && OBJECT_ID_RE.test(v) ? v : null;
 }
 
-function audioLinesRouter({ runs, auth, config, presets = null, receipts = null, db = null, log = console }) {
+function audioLinesRouter({ runs, auth, config, presets = null, receipts = null, db = null, mediaStore = null, log = console }) {
     const r = express.Router();
     const allow = auth.appOrCap(CAPS.appRun, CAPS.runCreate);
 
-    // One run, with /v1/audio/speech's attribution rules and error mapping.
-    async function runOnce(req, res, workflow, input) {
+    // One run, with /v1/audio/speech's attribution rules and error mapping. `chunk` (multi-chunk
+    // translate) suffixes the caller's idempotency key so distinct chunks never replay each other.
+    async function runOnce(req, res, workflow, input, opts = {}) {
         const b = req.body && typeof req.body === 'object' ? req.body : {};
-        let body = { workflow, input, idempotency_key: req.get('idempotency-key') || undefined };
+        const baseKey = req.get('idempotency-key') || undefined;
+        const idempotency_key = baseKey && opts.chunk != null ? `${baseKey}#${opts.chunk}` : baseKey;
+        let body = { workflow, input, idempotency_key };
         if (b.on_behalf_of != null) body = { ...body, on_behalf_of: b.on_behalf_of };
         const obo = b.x_openvibe && typeof b.x_openvibe === 'object' ? b.x_openvibe.on_behalf_of : undefined;
         if (obo !== undefined) {
@@ -96,6 +99,39 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         return openaiError(res, (e && e.status) || 500, e && e.message, e && e.code);
     };
 
+    // The person this call is for, as the run attribution sees it: an explicit on_behalf_of, else
+    // the caller's own subject, else null (a service acting without a person: Media decides public).
+    function ownerSubject(req) {
+        const b = req.body && typeof req.body === 'object' ? req.body : {};
+        const obo = b.on_behalf_of || (b.x_openvibe && typeof b.x_openvibe === 'object' ? b.x_openvibe.on_behalf_of : undefined);
+        const oboId = obo && typeof obo === 'object' ? obo.id : (typeof obo === 'string' ? obo : null);
+        if (oboId) return oboId;
+        return req.principal && req.principal.kind === 'user' && req.principal.subject ? req.principal.subject.id : null;
+    }
+
+    /**
+     * Media decides who may read what (the video-analysis pattern): the signed-URL ask as the run's
+     * owner answers 404 for an object that owner may not read. Every track route checks it before
+     * computing, storing or reading, so a caller holding only the AI cap cannot read or overwrite
+     * tracks on objects it has no Media access to. Fails closed when Media is not wired.
+     */
+    async function ensureReadable(req, res, objectId) {
+        if (!mediaStore) {
+            log.warn('[ai] audio-lines: no mediaStore wired; refusing object access');
+            openaiError(res, 404, 'OpenVibe.Media does not have that object, or the requester may not read it', 'media.not_readable');
+            return false;
+        }
+        try {
+            await mediaStore.downloadUrl(objectId, { owner: ownerSubject(req) });
+            return true;
+        } catch (e) {
+            const status = (e && e.status) === 503 ? 503 : 404;
+            if (status === 503) log.warn(`[ai] audio-lines media check ${objectId}: ${e && e.message}`);
+            openaiError(res, status, status === 503 ? 'OpenVibe.Media is unavailable' : 'OpenVibe.Media does not have that object, or the requester may not read it', (e && e.code) || 'media.not_readable');
+            return false;
+        }
+    }
+
     // The stored track per object + language + kind (0107_audio_tracks). A store failure never
     // fails a route that already has its answer; the read answers found:false instead.
     async function storeTrack(objectId, lang, kind, payload) {
@@ -120,6 +156,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (!objectId) return bad(res, 'object_id must be a Media object id');
         const lang = cleanLang(b.lang, 'en');
         if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
+        if (!await ensureReadable(req, res, objectId)) return;
         const duration = Number.isFinite(+b.duration) && +b.duration > 0 ? +b.duration : 0;
         const events = b.events == null ? [] : b.events;
         if (!Array.isArray(events) || events.length > MAX_EVENTS) return bad(res, `events must be an array of at most ${MAX_EVENTS} classifier events`);
@@ -164,6 +201,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (!lang || lang === 'auto') return bad(res, 'lang (the target language) is required, like "es" or "pt-BR"');
         const sourceLang = b.source_lang == null ? 'auto' : cleanLang(b.source_lang, 'auto');
         if (!sourceLang) return bad(res, 'source_lang must be a language or "auto"');
+        if (!await ensureReadable(req, res, objectId)) return;
         const raw = b.segments;
         if (!Array.isArray(raw) || !raw.length || raw.length > MAX_SEGMENTS) return bad(res, `segments must be 1..${MAX_SEGMENTS} caption segments`);
         const segments = [];
@@ -198,7 +236,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
                     chars += segments[i].text.length;
                     i++;
                 }
-                const run = await runOnce(req, res, 'ai.translate', { object_id: objectId, lang, source_lang: sourceLang, texts: chunk.map((s) => s.text) });
+                const run = await runOnce(req, res, 'ai.translate', { object_id: objectId, lang, source_lang: sourceLang, texts: chunk.map((s) => s.text) }, { chunk: runIds.length });
                 const translations = run.output && run.output.translations;
                 if (!Array.isArray(translations) || translations.length !== chunk.length) {
                     return openaiError(res, 502, 'the translation did not come back one-for-one', 'run.failed');
@@ -220,6 +258,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         const lang = cleanLang(b.lang, 'en');
         if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
         const kind = b.kind === 'descriptions' ? 'descriptions' : 'captions';
+        if (!await ensureReadable(req, res, objectId)) return;
         const found = await readTrack(objectId, lang, kind);
         if (!found) return res.status(200).json({ object_id: objectId, lang, kind, found: false, segments: [], cues: [] });
         const payload = found.payload || {};

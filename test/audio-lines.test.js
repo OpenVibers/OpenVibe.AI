@@ -54,12 +54,15 @@ async function startWorld({ failWorkflow = null, withDb = false } = {}) {
     const auth = { appOrCap: () => (req, _res, next) => { req.principal = { kind: 'service', subject: { id: 'svc:media' } }; req.ov = {}; next(); } };
     const app = express();
     app.use(express.json({ limit: '4mb' }));
-    app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} }, ...(withDb ? { db: fakeDb() } : {}) }));
+    // Media decides readability (the router asks as the run's owner): this object reads, any other
+    // med_ id 404s — the review's access-binding checks ride on that line.
+    const mediaStore = { async downloadUrl(id) { if (String(id) === OID) return 'https://media.test/signed'; throw Object.assign(new Error('not readable'), { status: 404, code: 'media.not_readable' }); } };
+    app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} }, mediaStore, ...(withDb ? { db: fakeDb() } : {}) }));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
-    const call = async (path, body) => {
-        const r = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const call = async (path, body, headers = {}) => {
+        const r = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
         return { status: r.status, body: await r.json().catch(() => null), runId: r.headers.get('x-openvibe-run-id') };
     };
     return { created, call, close: () => new Promise((r) => server.close(r)) };
@@ -196,5 +199,29 @@ async function startWorld({ failWorkflow = null, withDb = false } = {}) {
         await w.close();
     }
 
-    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back');
+    // Access binding (batch 7): an object the caller may not read in Media answers 404 on every
+    // route — nothing computed, nothing stored, no track read back. And a multi-chunk translate
+    // under one idempotency-key header keys each chunk run distinctly (no replay across chunks).
+    {
+        const OTHER = 'med_01JAB2C3D4E5F6G7H8J9K0MNPR';
+        const w = await startWorld({ withDb: true });
+        let r = await w.call('/v1/audio/descriptions', { object_id: OTHER, duration: 60, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 404, `unreadable object: descriptions refused (${JSON.stringify(r.body)})`);
+        assert.strictEqual(w.created.length, 0, 'no run was spent on an unreadable object');
+        r = await w.call('/v1/audio/translate', { object_id: OTHER, lang: 'es', segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 404, 'unreadable object: translate refused');
+        r = await w.call('/v1/audio/captions', { object_id: OTHER, lang: 'es' });
+        assert.strictEqual(r.status, 404, 'unreadable object: captions read refused, not found:false');
+
+        const segs = Array.from({ length: 51 }, (_, i) => ({ from: i * 2, to: i * 2 + 1, text: `line ${i}` }));
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'es', segments: segs }, { 'idempotency-key': 'req-51' });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body).slice(0, 200));
+        assert.strictEqual(r.body.segments.length, 51);
+        assert.strictEqual(r.body.segments[50].translation, 'ES:line 50', 'the second chunk translated its own lines, not a replay of the first');
+        const keys = w.created.map((c) => c.body.idempotency_key);
+        assert.deepStrictEqual(keys.slice(-2), ['req-51#0', 'req-51#1'], `each chunk run carries its own key (${keys.join(',')})`);
+        await w.close();
+    }
+
+    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back, media access binding');
 })().catch((e) => { console.error(e); process.exit(1); });
