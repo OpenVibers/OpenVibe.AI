@@ -320,6 +320,27 @@ async function startWorld({ failWorkflow = null, failStore = false, withDb = fal
         await w.close();
     }
 
+    // Owning-app source authority (M33): the service that owns the object's app may register
+    // the SOURCE track its pipeline produced, even on a user-owned object — but never a
+    // translation, and never for another app's objects.
+    {
+        const VICTIM = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+        let w = await startWorld({ withDb: true, principal: { kind: 'service', subject: { type: 'service', id: 'ai' } }, objectOwner: VICTIM });
+        let r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'en', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 200, `the owning service (ai) registers the source track on a user-owned ai object (${JSON.stringify(r.body)})`);
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en' });
+        assert.strictEqual(r.body.found, true, 'the source track reads back');
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'es', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 403, 'the owning service still may not write a TRANSLATION onto a user-owned object');
+        assert.strictEqual(w.created.length, 0, 'no translation run spent on the refused store');
+        await w.close();
+
+        w = await startWorld({ withDb: true, principal: { kind: 'service', subject: { type: 'service', id: 'media' } }, objectOwner: VICTIM });
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'en', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 403, 'a non-owning service gets no source-track authority');
+        await w.close();
+    }
+
     // Failed track write (Review 6): registration answers a retryable 503, never a 200 for a
     // track that did not persist — on the translate, source round-trip, and descriptions paths.
     {
@@ -336,5 +357,5 @@ async function startWorld({ failWorkflow = null, failStore = false, withDb = fal
         await w.close();
     }
 
-    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back, media access binding, write authority, failed-store 503');
+    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back, media access binding, write authority, owning-app source authority, failed-store 503');
 })().catch((e) => { console.error(e); process.exit(1); });

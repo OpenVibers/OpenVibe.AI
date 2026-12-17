@@ -161,7 +161,19 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         const ns = Array.isArray(p.ns) ? p.ns.map(String) : [];
         return ns.some((n) => n === appId || n.startsWith(`${appId}.`));
     }
-    async function ensureWritable(req, res, objectId) {
+    /** The object's OWN app service (Live for its VODs, M33): authoritative for the source
+     *  track its own pipeline produced, even on a user-owned object — the pipeline that made
+     *  the transcript is the source of truth for it. Translations are someone else's work and
+     *  keep the stricter rules below. Verified service identity only, never body claims. */
+    function owningAppService(req, obj) {
+        const pr = (req && req.principal) || {};
+        if (pr.kind !== 'service') return false;
+        const svcId = pr.subject && pr.subject.type === 'service' ? String(pr.subject.id || '') : '';
+        const appId = String((obj && (obj.app_id || (obj.owner && obj.owner.app))) || '');
+        return Boolean(svcId && appId && svcId === appId);
+    }
+
+    async function ensureWritable(req, res, objectId, opts = {}) {
         if (!mediaStore || typeof mediaStore.object !== 'function') {
             log.warn('[ai] audio-lines: no mediaStore/object wired; refusing track store');
             openaiError(res, 404, 'OpenVibe.Media does not have that object, or the requester may not write to it', 'media.not_writable');
@@ -186,7 +198,9 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             openaiError(res, 403, 'Storing a track needs complete ownership metadata on that object; Media did not provide it, so the write is refused', 'media.not_writable');
             return false;
         }
-        const writeOk = owner ? meta.subject === owner : (meta.subject === null && serviceWriteOk(req, obj));
+        const writeOk = owner ? meta.subject === owner
+            : (meta.subject === null && serviceWriteOk(req, obj))
+              || (opts.sourceTrack === true && owningAppService(req, obj));
         if (!writeOk) {
             openaiError(res, 403, 'Storing a track needs write authority on that object: you may read it, but it belongs to someone else', 'media.not_writable');
             return false;
@@ -293,8 +307,10 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (totalChars > MAX_TOTAL_CHARS) return bad(res, `segments total ${totalChars} characters; the limit is ${MAX_TOTAL_CHARS} per call`);
 
         // Both paths store a track now (translated, or the source language itself below), so
-        // both need write authority before anything is computed or stored.
-        if (!await ensureWritable(req, res, objectId)) return;
+        // both need write authority before anything is computed or stored. The source-language
+        // registration may ride on the owning-app service's authority (M33); a translation may not.
+        const isSourceTrack = sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0];
+        if (!await ensureWritable(req, res, objectId, { sourceTrack: isSourceTrack })) return;
 
         if (sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0]) {
             // The source-language round trip (Review 5): registering the original captions IS
