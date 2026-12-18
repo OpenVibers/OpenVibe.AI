@@ -502,47 +502,53 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         } finally { process.env.PATH = savedPath; server10.close(); }
     }
 
-    // A quota refusal at admission leaves no normalized temp behind (11:17): the file's
-    // whole lifetime is enclosed, it does not wait for the socket to close.
+    // Admission fails after normalization. Inspect only this socket fixture's file while
+    // the socket is still open, and leave an unrelated normalized file alone.
     {
         const fsx = require('node:fs');
         const osx = require('node:os');
         const pathx = require('node:path');
-        const normLeftovers = () => {
-            const out = [];
-            for (const d of fsx.readdirSync(osx.tmpdir())) {
-                if (!d.startsWith('ov-audio-stream-')) continue;
-                for (const f of fsx.readdirSync(pathx.join(osx.tmpdir(), d))) if (f.endsWith('.norm.wav')) out.push(pathx.join(osx.tmpdir(), d, f));
-            }
-            return out;
-        };
-        const before = new Set(normLeftovers());
-        const quotaErr = new Error('quota exceeded for service stream: $1 per day');
-        quotaErr.code = 'quota.exceeded'; quotaErr.status = 429;
-        const fakeQuotas6 = {
-            reserve: async () => { throw quotaErr; },
-            account: async () => {},
-        };
-        const dgFactory6 = () => ({ transcribe: async () => ({ segments: [], model: 'nova-3', language: 'en' }) });
+        const unrelated = fsx.mkdtempSync(pathx.join(osx.tmpdir(), 'ov-audio-stream-unrelated-'));
+        const sentinel = pathx.join(unrelated, 'other.norm.wav');
+        const sentinelBytes = Buffer.from('unrelated fixture audio');
+        const quotaErr = Object.assign(new Error('quota exceeded for service stream: $1 per day'), { code: 'quota.exceeded', status: 429 });
+        let normalizedPath;
+        let ws11;
+        const transcribe = defaultTranscribeSegment({ deepgramApiKey: 'test-key' }, { warn: () => {} }, {
+            admitPaidSegment: async () => {
+                assert.ok(fsx.existsSync(normalizedPath), 'admission was reached with normalized audio');
+                fsx.writeFileSync(sentinel, sentinelBytes);
+                throw quotaErr;
+            },
+            deepgramFactory: () => assert.fail('a denied segment must not construct the provider'),
+        });
         const server11 = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
-        attachAudioStream(server11, { auth, log: { warn: () => {} }, enabled: true, config: { deepgramApiKey: 'test-key' }, quotas: fakeQuotas6, deepgramFactory: dgFactory6 });
-        await new Promise((r) => server11.listen(0, '127.0.0.1', r));
-        const url11 = `ws://127.0.0.1:${server11.address().port}/v1/audio/stream`;
+        attachAudioStream(server11, {
+            auth, log: { warn: () => {} }, enabled: true,
+            transcribeSegment: (args) => {
+                normalizedPath = `${args.filePath}.norm.wav`;
+                return transcribe(args);
+            },
+        });
         try {
-            const ws11 = new WebSocket(url11, { headers: { Authorization: 'Bearer good' } });
+            await new Promise((r) => server11.listen(0, '127.0.0.1', r));
+            const url11 = `ws://127.0.0.1:${server11.address().port}/v1/audio/stream`;
+            ws11 = new WebSocket(url11, { headers: { Authorization: 'Bearer good' } });
             const box11 = collect(ws11);
             await new Promise((r) => ws11.on('open', r));
             ws11.send(JSON.stringify({ type: 'hello', format: 'wav', engine: 'deepgram' }));
             await box11.waitFor((f) => f.type === 'ready');
             ws11.send(Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]));
             const err = await box11.waitFor((f) => f.type === 'error');
-            assert.ok(err, 'the segment fails on the quota refusal');
-            await new Promise((r) => setTimeout(r, 200));
-            const fresh = normLeftovers().filter((f) => !before.has(f));
-            for (const f of fresh) { try { fsx.unlinkSync(f); } catch { /* test hygiene */ } }
-            assert.deepStrictEqual(fresh, [], 'no normalized temp file survives a refusal at admission');
-            ws11.close();
-        } finally { server11.close(); }
+            assert.deepStrictEqual(err, { type: 'error', code: quotaErr.code, message: quotaErr.message });
+            assert.strictEqual(ws11.readyState, WebSocket.OPEN, 'the socket has not cleaned up its whole directory');
+            assert.ok(normalizedPath && !fsx.existsSync(normalizedPath), 'no normalized temp file survives a refusal at admission');
+            assert.deepStrictEqual(fsx.readFileSync(sentinel), sentinelBytes, 'unrelated normalized audio remains untouched');
+        } finally {
+            if (ws11) ws11.terminate();
+            server11.close();
+            fsx.rmSync(unrelated, { recursive: true, force: true });
+        }
     }
 
     // Duration validation happens before paid admission (10:40): a claimed span that
