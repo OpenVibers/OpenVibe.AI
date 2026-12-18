@@ -369,6 +369,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
             const s = app.listen(...(socketActivated ? [{ fd: 3 }] : [config.port, config.host]), () => resolve(s));
             s.on('error', reject);
         });
+        // Live speech /v1/audio/stream lives in its own default-off PR (#919), not here.
         server.keepAliveTimeout = 65000;
         server.headersTimeout = 66000;
         server.requestTimeout = config.runs.maxWaitMs + 30000;

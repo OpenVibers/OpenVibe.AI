@@ -200,6 +200,19 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
         return next();
     });
     if (benchEvents) app.use(benchEvents.router);
+    // D28 observation mode only. This must not change admission, legacy pacing or cash caps.
+    if (env.AI_BUDGET_OBSERVE === '1') {
+        let budgetAccounts = null;
+        try { budgetAccounts = require('./budget/accounts').createBudgetAccounts({ env, fetchImpl, clock }); }
+        catch { log.warn('[ai] invalid credit budget observation configuration'); }
+        app.get('/internal/budget/accounts', auth.requireCap(CAPS.configManage), async (req, res) => {
+            res.set('Cache-Control', 'private, no-store');
+            if (!budgetAccounts) return http.sendProblem(res, 503, 'ai.budget_config_unavailable', { ctx: req.ov });
+            try { return res.json({ accounts: await budgetAccounts.list() }); }
+            catch (err) { sendError(res, err, req.ov, log); }
+        });
+    }
+
 
     // D11 owner settings (openvibe-shared/config): Network's admin proxy, acting for the owner, reads and writes
     // ai.exchange, ai.provider_keys and ai.gpus (the GPU provisioner's marketplace keys and its monthly cap). Loopback only (the /internal guard above), guarded by ai.config.manage; the
@@ -340,6 +353,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     app.use(require('./api/messages').messagesRouter({ runs, auth, config, registry, presets, receipts, db, log }));
     // The Exchange speech endpoint (POST /v1/audio/speech): runs of ai.speak, metered per character.
     app.use(require('./api/speech').speechRouter({ runs, auth, config, presets, receipts, db, log }));
+    app.use(require('./api/audio-lines').audioLinesRouter({ runs, auth, config, presets, receipts, db, mediaStore, log }));
     app.use(require('./api/attribution-quotas').attributionQuotasRouter({ db, quotas, auth, clock, sendError: (res, err, ctx) => sendError(res, err, ctx, log) }));
     if (memory) app.use(require('./memory').memoryRouter({ memory, memoryImport, services: memoryServices, sharing: memorySharing, auth, config, clock, log, sendError: (res, err, ctx) => sendError(res, err, ctx, log) }));
     // Memory M5: the uniform share routes for kind memory-store (and /api/v1/share/people, /api/v1/shared-with-me).

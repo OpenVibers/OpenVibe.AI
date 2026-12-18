@@ -509,15 +509,39 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         return { output: { ...message, model: m.model || exec.model, ...(artifacts.length ? { artifacts } : {}) }, exec, route };
     }
 
+    /** The verified Media viewer, never the run's billing attribution. */
+    function mediaViewerOf(ctx) {
+        if (!ctx || typeof ctx !== 'object') return null;
+        if (Object.prototype.hasOwnProperty.call(ctx, 'mediaViewer')) return typeof ctx.mediaViewer === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(ctx.mediaViewer) ? ctx.mediaViewer : null;
+        return typeof ctx.onBehalfOf === 'string' ? ctx.onBehalfOf : (ctx.onBehalfOf && ctx.onBehalfOf.id) || null;
+    }
+
     async function transcribeStep(step, input, wf, run, ctx) {
         const route = await routeFor(step.route || 'live.stt');
+        // A stable Media object reference (media_id) is resolved here, at processing time, through Media's current
+        // access decision as the verified Media viewer (separate from billing attribution); the signed URL is never stored in the run input.
+        let source = input;
+        if (input.media_id != null) {
+            const mediaId = String(input.media_id);
+            if (!/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(mediaId)) throw new AiError(422, 'input.invalid', 'media_id must be a Media object id');
+            if (!mediaStore || typeof mediaStore.downloadUrl !== 'function') throw new AiError(503, 'media.unavailable', 'OpenVibe.Media is not configured on this service');
+            const owner = mediaViewerOf(ctx);
+            let signedUrl;
+            try { signedUrl = await mediaStore.downloadUrl(mediaId, { owner }); }
+            catch (err) {
+                const status = err && err.status === 404 ? 404 : (err && err.status === 403 ? 403 : 503);
+                const code = status === 404 ? 'media.not_readable' : (status === 403 ? 'media.forbidden' : 'media.unavailable');
+                throw new AiError(status, code, (err && err.message) || 'Media could not sign the object');
+            }
+            source = { ...input, media_url: signedUrl };
+        }
         // Read where it lies (the loopback reader), one window at a time: start_sec seeks with a range request, and
         // timestamps are offset by start_sec unless offset_sec says otherwise. AI_MEDIA_STREAM=0 downloads first.
         // Inline audio (a short spoken message) needs no fetch: it becomes a private temp file, deleted below.
         const inline = input.audio && input.audio.data_url ? inlineAudioFile(input.audio) : null;
         const streamed = !inline && (!config.mediaAnalysis || config.mediaAnalysis.stream !== false);
-        const handle = streamed ? await reader().register(fetcher.mediaUrlOf(input)) : null;
-        const file = inline || (handle ? handle.url : (await fetcher.loadMediaToFile(input, { signal: ctx.signal })).file);
+        const handle = streamed ? await reader().register(fetcher.mediaUrlOf(source)) : null;
+        const file = inline || (handle ? handle.url : (await fetcher.loadMediaToFile(source, { signal: ctx.signal })).file);
         try {
             const startSec = Number(input.start_sec) || 0;
             const offsetSec = input.offset_sec != null ? Number(input.offset_sec) : startSec;
@@ -802,7 +826,27 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         };
     }
 
-    return { execute, prepareBatch, narrowCitations, research: () => megasource() };
+    /**
+     * A cache/idempotency hit for a workflow whose input names a Media object must recheck the requester's current
+     * access before returning stored output (a source can be withdrawn after a previous run was cached).
+     */
+    async function authorizeCachedInput(wf, input, ctx) {
+        if (!wf || wf.key !== 'live.media.transcribe' || !input || input.media_id == null) return;
+        const mediaId = String(input.media_id);
+        if (!/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(mediaId)) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that object, or the requester may not read it');
+        if (!mediaStore || typeof mediaStore.access !== 'function') throw new AiError(503, 'media.unavailable', 'OpenVibe.Media is not configured on this service');
+        const owner = mediaViewerOf(ctx);
+        let allowed;
+        try { allowed = await mediaStore.access(mediaId, { owner }); }
+        catch (err) {
+            const status = err && err.status === 404 ? 404 : (err && err.status === 403 ? 403 : 503);
+            const code = status === 404 ? 'media.not_readable' : (status === 403 ? 'media.forbidden' : 'media.unavailable');
+            throw new AiError(status, code, (err && err.message) || 'Media could not check access');
+        }
+        if (!allowed) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that object, or the requester may not read it');
+    }
+
+    return { execute, prepareBatch, narrowCitations, research: () => megasource(), authorizeCachedInput };
 }
 
 module.exports = { createEngine, narrowCitations, collectCited, collectGaps, groundingOf };

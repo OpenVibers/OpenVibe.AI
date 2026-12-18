@@ -52,6 +52,22 @@ const templates = [
         user_prompt: 'Instructions: {{instructions}}\n\nRecord:\n{{json record}}',
         default_route: 'default.json', metadata: { json_name: 'enrichment' },
     },
+    {
+        // POST /v1/audio/translate (server/api/audio-lines.js): caption/transcript segments of one Media
+        // object, translated as a JSON array so count and order survive. Same rules as live.translate.
+        key: 'ai.translate-segments', name: 'Translate caption segments', input_schema: { type: 'object' }, output_schema: { type: 'object' },
+        system_prompt: 'You translate lines of live-stream speech and captions. Keep the tone, slang, jokes, profanity and emoji as they are; keep names, URLs, :emotes:, !commands and @mentions unchanged; never add explanations, notes, quotes or brackets. Output only JSON: {"translations": ["...", ...]} with exactly one string per input line, in order.',
+        user_prompt: 'Translate into {{to_name}} ({{to}}){{#from_name}} from {{from_name}}{{/from_name}}. Lines (JSON array of strings):\n{{json texts}}',
+        default_route: 'default.json', metadata: { json_name: 'translations' },
+    },
+    {
+        // POST /v1/audio/descriptions (server/api/audio-lines.js): scene notes rewritten as short
+        // audio-description lines. Only what the notes say; an empty line keeps the caller's note.
+        key: 'ai.describe', name: 'Write audio-description lines', input_schema: { type: 'object' }, output_schema: { type: 'object' },
+        system_prompt: 'You write audio-description lines for blind and low-vision listeners. Rewrite each note as one short present-tense line of at most 110 characters saying only what the note says: never invent people, actions, reasons or feelings, and never describe sexual acts or pornography (return an empty string for such a note). Keep names. Output only JSON: {"lines": ["...", ...]} with exactly one string per note, in order.',
+        user_prompt: 'Language: {{lang_name}} ({{lang}})\nNotes (JSON array of strings):\n{{json texts}}',
+        default_route: 'default.json', metadata: { json_name: 'descriptions' },
+    },
 ];
 
 const workflows = [
@@ -255,6 +271,33 @@ const workflows = [
                 start_url: 'https://openvibe.pics/',
             },
         },
+    },
+    {
+        // POST /v1/audio/translate: one object's segments in one target language, cached per object and
+        // language (the input carries object_id + lang + texts; identical repeats hit the service cache).
+        key: 'ai.translate', name: 'Translate caption segments (Exchange)', namespace: 'ai',
+        input_schema: OBJ({
+            object_id: STR(80),
+            lang: STR(12),
+            source_lang: STR(12),
+            texts: { type: 'array', minItems: 1, maxItems: 200, items: STR(2000) },
+        }, ['object_id', 'lang', 'texts']),
+        output_schema: OBJ({ translations: { type: 'array', minItems: 1, maxItems: 200, items: STR(4000) } }, ['translations']),
+        steps: [{ kind: 'llm', template: 'ai.translate-segments', operation: 'generate', output: 'json', prepare: 'ai.translate-segments', postprocess: 'ai.translate-segments', params: { temperature: 0.2 } }],
+        cache_mode: 'service', cache_ttl_sec: 30 * 24 * 3600,
+    },
+    {
+        // POST /v1/audio/descriptions (the scene half): notes rewritten as description lines, cached
+        // per object and language like ai.translate. The grounded sound cues need no model (the route).
+        key: 'ai.describe', name: 'Audio-description lines (Exchange)', namespace: 'ai',
+        input_schema: OBJ({
+            object_id: STR(80),
+            lang: STR(12),
+            texts: { type: 'array', minItems: 1, maxItems: 120, items: STR(500) },
+        }, ['object_id', 'lang', 'texts']),
+        output_schema: OBJ({ lines: { type: 'array', minItems: 1, maxItems: 120, items: STR(200) } }, ['lines']),
+        steps: [{ kind: 'llm', template: 'ai.describe', operation: 'generate', output: 'json', prepare: 'ai.describe', postprocess: 'ai.describe', params: { temperature: 0.3, max_tokens: 2000 } }],
+        cache_mode: 'service', cache_ttl_sec: 30 * 24 * 3600,
     },
 ];
 

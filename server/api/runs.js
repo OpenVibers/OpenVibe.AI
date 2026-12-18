@@ -32,6 +32,7 @@
 const express = require('express');
 const { AiError, sendError } = require('../util');
 const { CAPS, namespaceAllowed, appOrCap } = require('../auth');
+const { verifiedMediaViewer } = require('../runs');
 const { appMayRun, appAttribution, DIRECT_OPS } = require('../apps');
 
 function runsRouter({ choices = null, runs, registry, auth, config, log = console }) {
@@ -137,11 +138,13 @@ function runsRouter({ choices = null, runs, registry, auth, config, log = consol
 
     r.get('/api/v1/runs', read, async (req, res) => {
         const all = req.query.all === '1' && auth.principalHas(req, CAPS.usageRead);
-        res.json({ runs: await runs.list(req.principal, { status: req.query.status, workflow: req.query.workflow, target: req.query.target, limit: req.query.limit, before: req.query.before, all }) });
+        // Shared app reads are authorized for the CURRENT verified reader, never a stored original viewer.
+        const viewer = verifiedMediaViewer(req.principal) ?? null;
+        res.json({ runs: await runs.list(req.principal, { status: req.query.status, workflow: req.query.workflow, target: req.query.target, limit: req.query.limit, before: req.query.before, all, viewer }) });
     });
 
     async function owned(req) {
-        const run = await runs.get(req.params.id);
+        const run = await runs.get(req.params.id, { viewer: verifiedMediaViewer(req.principal) ?? null });
         if (!run) throw new AiError(404, 'run.not_found', 'no such run');
         const s = req.principal.subject;
         const mine = run.requester.type === s.type && run.requester.id === s.id;
