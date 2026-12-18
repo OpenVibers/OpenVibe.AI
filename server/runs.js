@@ -56,6 +56,34 @@ function batchDeadlineHours(value) {
 function entityKey(ref) { return ref ? `${ref.service}:${ref.type}:${ref.id}` : null; }
 function subjectKey(ref) { return ref ? `${ref.type}:${ref.id}` : null; }
 
+// The verified Media viewer of a transcribe run is deliberately separate from on_behalf_of, which stays the run's
+// billing attribution. Media access is checked/asked as this person throughout processing, replay and polling.
+const MEDIA_VIEWER_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+function normaliseMediaViewer(value) {
+    if (value == null) return null;
+    const v = String(value);
+    if (!MEDIA_VIEWER_RE.test(v)) throw new AiError(422, 'input.invalid', 'media viewer must be a user subject');
+    return v;
+}
+function verifiedMediaViewer(principal) {
+    if (!principal) return null;
+    if (principal.kind === 'user' && principal.subject && principal.subject.type === 'user' && MEDIA_VIEWER_RE.test(String(principal.subject.id || ''))) return String(principal.subject.id);
+    if (typeof principal.onBehalfOf === 'string' && MEDIA_VIEWER_RE.test(principal.onBehalfOf)) return principal.onBehalfOf;
+    return null;
+}
+function rowMediaViewer(row) {
+    if (!row) return null;
+    const opts = parseJson(row.options, {});
+    if (opts && Object.prototype.hasOwnProperty.call(opts, 'media_viewer')) {
+        return typeof opts.media_viewer === 'string' && MEDIA_VIEWER_RE.test(opts.media_viewer) ? opts.media_viewer : null;
+    }
+    // Runs created before the separate viewer binding stored the person in on_behalf_of.
+    const o = parseJson(row.on_behalf_of, null);
+    if (o && o.type === 'user' && MEDIA_VIEWER_RE.test(String(o.id || ''))) return String(o.id);
+    if (row.requester_type === 'user' && MEDIA_VIEWER_RE.test(String(row.requester_id || ''))) return String(row.requester_id);
+    return null;
+}
+
 /**
  * What a run record keeps of its input. Inline images are replaced by their hash and size (they
  * would bloat every row and are not needed after the call). A passthrough workflow's input IS the
@@ -171,15 +199,22 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return { ...run, output: null };
     }
     /** Recheck current Media access before a stored transcript run output is read back (poll/history). */
-    async function gateRun(run) {
+    async function gateRun(run, viewer) {
         if (!run) return null;
         if (run.workflow?.key !== 'live.media.transcribe' || !run.input || run.input.media_id == null || typeof engine.authorizeCachedInput !== 'function') return run;
-        const owner = run.on_behalf_of && run.on_behalf_of.type === 'user' && run.on_behalf_of.id ? String(run.on_behalf_of.id)
-            : (run.requester && run.requester.type === 'user' && run.requester.id ? String(run.requester.id) : null);
         try {
-            await engine.authorizeCachedInput({ key: run.workflow.key }, run.input, { onBehalfOf: owner });
+            await engine.authorizeCachedInput({ key: run.workflow.key }, run.input, { mediaViewer: viewer });
             return run;
         } catch { return { ...run, output: null }; }
+    }
+    /** Recheck the stored run's verified Media viewer; throws the access/unavailable outcome for a withheld output. */
+    async function assertTranscriptOutput(runId) {
+        const row = await getRow(runId);
+        if (!row || row.workflow_key !== 'live.media.transcribe') return true;
+        const input = parseJson(row.input, {});
+        if (!input || input.media_id == null || typeof engine.authorizeCachedInput !== 'function') return true;
+        await engine.authorizeCachedInput({ key: row.workflow_key }, input, { mediaViewer: rowMediaViewer(row) });
+        return true;
     }
     function decodeRow(r) {
         return {
@@ -220,7 +255,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         };
     }
     const getRow = async (id) => await db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
-    const get = async (id) => await gateRun(decode(await getRow(id)));
+    const get = async (id) => {
+        const row = await getRow(id);
+        return await gateRun(decode(row), rowMediaViewer(row));
+    };
 
     /** Every advisor use on a run, oldest first, in ai.advice@1 shape (the receipt and explain carry them). */
     async function advisorUsesOf(runId) {
@@ -289,7 +327,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return model && model.status === 'active' ? key : null;
     }
 
-    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null } = {}) {
+    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined } = {}) {
         if (!body || typeof body !== 'object') throw new AiError(400, 'input.invalid', 'JSON body required');
         const namedTask = choices && body.task ? await choices.task(String(body.task)) : null;
         if (body.task && !namedTask) throw new AiError(404, 'task.not_found', 'unknown task');
@@ -297,6 +335,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const wf = body.version ? await registry.getWorkflow(wfKey, Number(body.version)) : await registry.activeWorkflow(wfKey);
         if (!wf) throw new AiError(404, 'workflow.not_found', `no active workflow ${wfKey}${body.version ? ` v${body.version}` : ''}`);
         if (body.version && !['active', 'deprecated'].includes(wf.status)) throw new AiError(409, 'workflow.inactive', `${wfKey} v${wf.version} is ${wf.status}`);
+        const viewer = wf.key === 'live.media.transcribe'
+            ? (mediaViewer !== undefined ? normaliseMediaViewer(mediaViewer) : verifiedMediaViewer(principal))
+            : null;
         const pinned = routePinRequest(body.route, principal, wf, advisorInternal);
         if (pinned && body.credential != null) throw new AiError(422, 'input.invalid', 'a pinned route cannot be combined with a person\'s credential; the pin is the provider');
         // A run token names the person it acts for (Codes C3, `on_behalf_of` in the claims). The run records that
@@ -346,10 +387,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 if (prev.input_hash !== inputHash || prev.workflow_key !== wf.key || stableStringify(prevPin) !== stableStringify(pinned)) {
                     throw new AiError(409, 'idempotency.conflict', 'this idempotency_key was used with a different workflow, input or route');
                 }
+                if (prev.workflow_key === 'live.media.transcribe' && rowMediaViewer(prev) !== viewer) {
+                    throw new AiError(409, 'idempotency.conflict', 'this idempotency_key was used by another Media viewer');
+                }
                 if (typeof engine.authorizeCachedInput === 'function') {
                     const replayPerson = principal.kind === 'user' ? String(principal.subject && principal.subject.id || '')
                         : (body.on_behalf_of && body.on_behalf_of.type === 'user' && body.on_behalf_of.id ? String(body.on_behalf_of.id) : (principal.onBehalfOf || null));
-                    await engine.authorizeCachedInput(wf, input, { onBehalfOf: replayPerson || null });
+                    await engine.authorizeCachedInput(wf, input, { onBehalfOf: replayPerson || null, mediaViewer: viewer });
                 }
                 return { run: decode(prev), created: false, promise: inflight.get(prev.id) ? inflight.get(prev.id).promise : null };
             }
@@ -541,7 +585,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const ctx = {
             requesterType: requester.type, requesterId: requester.id,
             ...(principal.jti ? { runJti: principal.jti } : {}),
-            actorKey: subjectKey(body.on_behalf_of), targetKey: entityKey(body.target), attributionKey: entityKey(body.attribution), workflowKey: wf.key,
+            actorKey: wf.key === 'live.media.transcribe'
+                ? `${subjectKey(body.on_behalf_of) || '-'}|viewer:${viewer || '-'}`
+                : subjectKey(body.on_behalf_of),
+            ...(wf.key === 'live.media.transcribe' ? { mediaViewer: viewer } : {}),
+            targetKey: entityKey(body.target), attributionKey: entityKey(body.attribution), workflowKey: wf.key,
             ...(app ? { appRun: true, projectId: app.projectId, sandbox: app.sandbox, appId: principal.appId } : {}),
             // Who pays a Balance hold (D12): the app and its project, else the person a token acts for, else the service.
             onBehalfOf: runPerson || principal.onBehalfOf || null,
@@ -612,6 +660,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 ...(credentialSubject !== null ? { credential_subject: credentialSubject } : {}), ...(credentialProvider !== null ? { credential_provider: credentialProvider } : {}),
                 ...((selfKeys || taskChoice && runPerson) ? { self_subject: runPerson } : {}),
                 ...(runPerson ? { person_pays: personPays } : {}),
+                ...(wf.key === 'live.media.transcribe' ? { media_viewer: viewer } : {}),
                 ...(projectProvider ? { project_provider: projectProvider } : {}), ...(pinned ? { pinned_offer: pinned } : {}),
                 ...(communityOptIn ? { community: true } : {}), ...(prefer ? { prefer } : {}),
                 ...(contentPolicy !== 'standard' ? { policy: contentPolicy } : {}),
@@ -1150,6 +1199,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         await db.prepare("UPDATE runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'").run(iso(startedAt), id);
         const wf = await registry.getWorkflow(row.workflow_key, row.workflow_version);
         const opts = parseJson(row.options, {});
+        if (row.workflow_key === 'live.media.transcribe') ctx.mediaViewer = rowMediaViewer(row);
         let seq = 0;
         let attempts = 0;
         const logged = [];      // every attempt entry, for the provider rollup in quotas.account()
@@ -1279,6 +1329,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // the run is for: the pool asks Network whether that account confirmed it is 18+.
                 ...(ctx.contentPolicy ? { contentPolicy: ctx.contentPolicy } : {}),
                 ...(ctx.onBehalfOf ? { onBehalfOf: ctx.onBehalfOf } : {}),
+                ...(row.workflow_key === 'live.media.transcribe' ? { mediaViewer: ctx.mediaViewer ?? null } : {}),
                 ...(onCredentialFailed ? { onCredentialFailed } : {}),
                 ...(selfSubject ? { selfSubject, selfCredentials: selfCredentials || [], selfPreferences } : {}),
                 ...(credential ? { credential, role: input && typeof input.role === 'string' ? input.role : null } : {}),
@@ -1614,7 +1665,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (target) { where.push('target_key = ?'); args.push(target); }
         if (before) { where.push('id < ?'); args.push(before); }
         const rows = await db.prepare(`SELECT * FROM runs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...args, Math.min(200, Number(limit) || 50));
-        return await Promise.all(rows.map(async (r) => await gateRun(decode(r))));
+        return await Promise.all(rows.map(async (r) => await gateRun(decode(r), rowMediaViewer(r))));
     }
 
     // The columns a person's Action Center item and run receipt need. Input, its hash, the trace and the
@@ -1804,6 +1855,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             workflowKey: row.workflow_key,
             ...(isApp ? { appRun: true, projectId: principal.projectId, sandbox: principal.env === 'sandbox', appId: principal.appId } : {}),
             onBehalfOf: personSubject || principal.onBehalfOf || null,
+            ...(row.workflow_key === 'live.media.transcribe' ? { mediaViewer: rowMediaViewer(row) } : {}),
             personSubject,
             personPays: Boolean(opts.person_pays),
             serviceBudgeted,
@@ -1819,7 +1871,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     /** Queue depth for /metrics and /api/ready: runs waiting for a slot, and runs holding one. */
     function stats() { return { queued: queue.length, running: active, inflight: inflight.size, max_concurrent: config.runs.maxConcurrent, max_queued: config.runs.maxQueued }; }
 
-    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, deferred };
+    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, deferred, assertTranscriptOutput };
 }
 
 module.exports = { createRuns, entityKey, subjectKey };

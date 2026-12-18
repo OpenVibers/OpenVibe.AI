@@ -58,9 +58,9 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
     const created = [];
     let seq = 0;
     const runs = {
-        async create(body) {
+        async create(body, principal, opts = {}) {
             const id = `run_${++seq}`;
-            created.push({ id, body });
+            created.push({ id, body, opts });
             return { created: true, id };
         },
         async wait(c) {
@@ -204,7 +204,9 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         w = await startWorld({ principal: APP, accessAllowed: () => true });
         r = await w.call('/v1/audio/transcribe', { object_id: OID, lang: 'en' });
         assert.strictEqual(r.status, 200, JSON.stringify(r.body));
-        assert.deepStrictEqual(w.created[0].body.on_behalf_of, { type: 'user', id: VICTIM }, 'the app run records the verified person for processing-time access');
+        assert.strictEqual(w.created[0].body.on_behalf_of, undefined, 'the app run keeps billing attribution on its project, not the viewer');
+        assert.deepStrictEqual(w.created[0].body.attribution, { service: 'network', type: 'project', id: APP.projectId });
+        assert.strictEqual(w.created[0].opts.mediaViewer, VICTIM, 'the verified Media viewer is bound separately for processing-time access');
         assert.deepStrictEqual(w.created[0].body.input, { media_id: OID, language: 'en', words: false });
         await w.close();
     }

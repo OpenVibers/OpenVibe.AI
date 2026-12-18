@@ -10,7 +10,7 @@ const t = suite('transcribe-media-ref');
 const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
 const MED = 'med_0123456789ABCDEFGHJKMNPQRS';
 const tok = token('live', ALL, { extra: { on_behalf_of: PERSON } });
-let h; let media; let base; let allowed = true; let seq = 0; const calls = []; const accessCalls = []; let successRunId = null; let successText = '';
+let h; let media; let base; let allowed = true; let denyOnDownload = false; let seq = 0; const calls = []; const accessCalls = []; let successRunId = null; let successText = '';
 
 t.test('boot with internal Media origin and an access-checking object store stand-in', async () => {
     media = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes' }); res.end(Buffer.alloc(4096, 1)); });
@@ -27,6 +27,7 @@ t.test('boot with internal Media origin and an access-checking object store stan
         async downloadUrl(id, opts = {}) {
             calls.push({ id: String(id), owner: opts.owner || null, seq: ++seq });
             if (!allowed) throw Object.assign(new Error('not readable'), { status: 404, code: 'media.not_readable' });
+            if (denyOnDownload) { denyOnDownload = false; allowed = false; }
             return `${base}/media/${encodeURIComponent(id)}?exp=${seq}&sig=signature-${seq}`;
         },
     };
@@ -91,6 +92,45 @@ t.test('access withdrawn before processing, idempotent replay or a cache hit fai
     assert.ok(!history.text.includes(successText));
     const receipt = await h.runs.getReceipt(successRunId);
     assert.strictEqual(receipt.output, null, 'a person receipt omits the protected transcript');
+});
+
+t.test('billing attribution and the verified Media viewer are independent on every path', async () => {
+    allowed = true;
+    // A service token with no verified person billing a run for PERSON must not let the worker read Media as PERSON.
+    const plain = token('live', ALL);
+    const before = calls.length, beforeAccess = accessCalls.length;
+    const r = await request(h.base, 'POST', '/api/v1/runs?wait=20000', { tok: plain, body: { workflow: 'live.media.transcribe', input: { media_id: MED, language: 'en' }, on_behalf_of: { type: 'user', id: PERSON } } });
+    assert.strictEqual(r.body.run.status, 'succeeded', JSON.stringify(r.body.run.error || r.body));
+    const row = await h.db.prepare('SELECT on_behalf_of, options FROM runs WHERE id = ?').get(r.body.run.id);
+    assert.deepStrictEqual(JSON.parse(row.on_behalf_of), { type: 'user', id: PERSON }, 'billing attribution stays on the run');
+    assert.strictEqual(JSON.parse(row.options).media_viewer, null, 'the verified viewer is stored separately and is nobody for a service token without a claim');
+    assert.strictEqual(calls[before].owner, null, 'processing-time Media access uses the verified viewer, never the billing person');
+    assert.ok(accessCalls.slice(beforeAccess).every((c) => c.owner === null), 'polling and replay recheck Media access as the same verified viewer');
+
+    // An app token granted for a person keeps project attribution and billing (on_behalf_of null), with the verified
+    // person stored separately as the Media viewer for processing, replay and polling.
+    const projectId = 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+    const appTok = token('app', ['ai.app.run'], { sub: 'app:app_01JAB2C3D4E5F6G7H8J9K0MNPQ', actorType: 'app', ns: [projectId, 'app.p01jab2c3d4e5f6g7h8j9k0mnpq.*'], extra: { project_id: projectId, env: 'production', on_behalf_of: PERSON } });
+    const beforeApp = calls.length, beforeAppAccess = accessCalls.length;
+    const appRun = await request(h.base, 'POST', '/v1/audio/transcribe', { tok: appTok, headers: { 'idempotency-key': 'app-viewer-separation-1' }, body: { object_id: MED, lang: 'en' } });
+    assert.strictEqual(appRun.status, 200, `app request failed ${appRun.status}: ${appRun.text.slice(0, 300)}`);
+    assert.ok(appRun.body && appRun.body.run_id, JSON.stringify(appRun.body));
+    assert.strictEqual(appRun.body.object_id, MED);
+    const appRow = await h.db.prepare('SELECT on_behalf_of, attribution, options FROM runs WHERE id = ?').get(appRun.body.run_id);
+    assert.strictEqual(appRow.on_behalf_of, null, 'an app run is not attributed to the person');
+    assert.deepStrictEqual(JSON.parse(appRow.attribution), { service: 'network', type: 'project', id: projectId });
+    assert.strictEqual(JSON.parse(appRow.options).media_viewer, PERSON, 'the app token person is bound as the verified Media viewer');
+    assert.strictEqual(calls[beforeApp].owner, PERSON, 'processing resolved Media as the verified viewer');
+    assert.ok(accessCalls.slice(beforeAppAccess).every((c) => c.owner === PERSON), 'replay and polling use the same verified viewer');
+});
+
+t.test('a transcript withheld by the current Media check is an access error, never a 200 with empty captions', async () => {
+    allowed = true;
+    denyOnDownload = true;   // initial check passes; access is withdrawn while processing resolves the bytes
+    const r = await request(h.base, 'POST', '/v1/audio/transcribe', { tok, body: { object_id: MED, lang: 'en' }, headers: { 'idempotency-key': 'withdraw-during-processing-1' } });
+    assert.strictEqual(r.status, 404, `${r.status}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(r.body.error && r.body.error.code, 'media.not_readable', JSON.stringify(r.body));
+    assert.strictEqual(r.body.segments, undefined, 'no empty captions are served as success');
 });
 
 t.test('done', async () => { await h.stop(); media.close(); });

@@ -75,7 +75,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         let body = { workflow, input, idempotency_key };
         // A body on_behalf_of is forwarded only when it IS the verified attribution (below): a caller
         // naming someone else in the body gains nothing — not attribution, not Media access (re-check).
-        if (b.on_behalf_of != null) {
+        if (req.principal.kind !== 'app' && b.on_behalf_of != null) {
             const oboId = typeof b.on_behalf_of === 'string' ? b.on_behalf_of : (b.on_behalf_of && typeof b.on_behalf_of === 'object' ? b.on_behalf_of.id : null);
             if (oboId && oboId === verifiedOwner(req)) body = { ...body, on_behalf_of: b.on_behalf_of };
         }
@@ -86,13 +86,13 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             body = { ...body, on_behalf_of: obo };
         }
         if (req.principal.kind === 'app') body = { ...body, attribution: appAttribution(req.principal) };
-        // An app token granted for a person (authorization-code flow) still records that verified person on the run so
-        // processing-time Media access is resolved as them; the body never sets this.
-        const owner = verifiedOwner(req);
-        if (req.principal.kind === 'app' && owner && body.on_behalf_of == null) body = { ...body, on_behalf_of: { type: 'user', id: owner } };
+        // The verified Media viewer travels separately from billing attribution/on_behalf_of; an app token granted for a
+        // person (authorization-code flow) keeps its project attribution while Media access is asked as that person.
+        const viewer = workflow === 'live.media.transcribe' ? verifiedOwner(req) : undefined;
         let run;
         try {
-            const created = await runs.create(body, req.principal, { trace: req.ov && req.ov.traceId, requestId: req.ov && req.ov.requestId, abuse: req.abuse });
+            const created = await runs.create(body, req.principal, { trace: req.ov && req.ov.traceId, requestId: req.ov && req.ov.requestId, abuse: req.abuse,
+                ...(workflow === 'live.media.transcribe' ? { mediaViewer: viewer } : {}) });
             res.locals.inferenceAdmitted = true;
             if (created.created === false) res.setHeader('x-openvibe-replayed', '1');
             run = await runs.explained(await runs.wait(created, Math.max(config.runs.maxWaitMs, 120000)));
@@ -105,7 +105,8 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (run.status === 'failed' || run.status === 'cancelled') {
             const code = (run.error && run.error.code) || 'run.failed';
             const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) ? 429
-                : code === 'ai.model_not_found' ? 404
+                : code === 'ai.model_not_found' || code === 'media.not_readable' ? 404
+                : code === 'media.forbidden' ? 403
                 : code === 'ai.model_unavailable' ? 400 : 503;
             throw { status, code, message: (run.error && run.error.detail) || code, runId: run.id };
         }
@@ -302,9 +303,19 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         try {
             const run = await runOnce(req, res, 'live.media.transcribe', input);
             if (run.id) res.setHeader('X-OpenVibe-Run-Id', run.id);
-            const out = run.output && typeof run.output === 'object' ? run.output : {};
-            const segments = Array.isArray(out.segments) ? out.segments : [];
-            const text = typeof out.text === 'string' ? out.text : segments.map((s) => String((s && s.text) || '').trim()).filter(Boolean).join(' ');
+            const out = run.output && typeof run.output === 'object' && typeof run.output.text === 'string' && Array.isArray(run.output.segments) ? run.output : null;
+            if (!out) {
+                // A stored transcript whose current Media access check withheld/denied its output must not look like an
+                // empty successful transcript: preserve the access/unavailable outcome instead.
+                try {
+                    if (typeof runs.assertTranscriptOutput === 'function') await runs.assertTranscriptOutput(run.id);
+                } catch (e) {
+                    return fail(res, { status: (e && e.status) || 503, code: (e && e.code) || 'media.unavailable', message: (e && (e.detail || e.message)) || 'Media access check failed', runId: run.id });
+                }
+                return fail(res, { status: 503, code: 'transcript.unavailable', message: 'The transcript output is unavailable', runId: run.id });
+            }
+            const segments = out.segments;
+            const text = out.text || segments.map((s) => String((s && s.text) || '').trim()).filter(Boolean).join(' ');
             return res.status(200).json({
                 object_id: objectId,
                 lang,

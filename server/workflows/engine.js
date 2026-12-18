@@ -509,16 +509,23 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         return { output: { ...message, model: m.model || exec.model, ...(artifacts.length ? { artifacts } : {}) }, exec, route };
     }
 
+    /** The verified Media viewer, never the run's billing attribution. */
+    function mediaViewerOf(ctx) {
+        if (!ctx || typeof ctx !== 'object') return null;
+        if (Object.prototype.hasOwnProperty.call(ctx, 'mediaViewer')) return typeof ctx.mediaViewer === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(ctx.mediaViewer) ? ctx.mediaViewer : null;
+        return typeof ctx.onBehalfOf === 'string' ? ctx.onBehalfOf : (ctx.onBehalfOf && ctx.onBehalfOf.id) || null;
+    }
+
     async function transcribeStep(step, input, wf, run, ctx) {
         const route = await routeFor(step.route || 'live.stt');
         // A stable Media object reference (media_id) is resolved here, at processing time, through Media's current
-        // access decision as the person the run is for; the signed URL is never stored in the run input.
+        // access decision as the verified Media viewer (separate from billing attribution); the signed URL is never stored in the run input.
         let source = input;
         if (input.media_id != null) {
             const mediaId = String(input.media_id);
             if (!/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(mediaId)) throw new AiError(422, 'input.invalid', 'media_id must be a Media object id');
             if (!mediaStore || typeof mediaStore.downloadUrl !== 'function') throw new AiError(503, 'media.unavailable', 'OpenVibe.Media is not configured on this service');
-            const owner = typeof (ctx && ctx.onBehalfOf) === 'string' ? ctx.onBehalfOf : (ctx && ctx.onBehalfOf && ctx.onBehalfOf.id) || null;
+            const owner = mediaViewerOf(ctx);
             let signedUrl;
             try { signedUrl = await mediaStore.downloadUrl(mediaId, { owner }); }
             catch (err) {
@@ -828,7 +835,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         const mediaId = String(input.media_id);
         if (!/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(mediaId)) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that object, or the requester may not read it');
         if (!mediaStore || typeof mediaStore.access !== 'function') throw new AiError(503, 'media.unavailable', 'OpenVibe.Media is not configured on this service');
-        const owner = typeof (ctx && ctx.onBehalfOf) === 'string' ? ctx.onBehalfOf : (ctx && ctx.onBehalfOf && ctx.onBehalfOf.id) || null;
+        const owner = mediaViewerOf(ctx);
         let allowed;
         try { allowed = await mediaStore.access(mediaId, { owner }); }
         catch (err) {
