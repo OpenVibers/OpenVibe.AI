@@ -6,7 +6,12 @@
  * answering 503 while disabled. Cost/retention routing matches the run pipeline's lane: the
  * same ai.run.create cap guards the socket, segments transcribe on the local live lane
  * (concurrency-bounded there), temp WAVs are deleted per segment, and the paid Deepgram lane
- * additionally needs its own API key. Nothing is retained: cues are the only output.
+ * additionally needs its own API key AND budget admission (09:48): every Deepgram segment
+ * reserves quota before the provider call and settles after it, and the lane refuses to spend
+ * at all when no admission hook is wired. Queued audio bytes are capped per socket
+ * (audio.too_large + close past the cap); segment start times are reserved at enqueue from
+ * each segment's real duration, so back-to-back WAVs never overlap. Nothing is retained:
+ * cues are the only output.
  *
  * Engines behind it today: the local whisper/Parakeet lane (live lane, segment decode — the same
  * provider the batch routes use) and Deepgram when a key is configured. Browser/Link engines speak
@@ -56,7 +61,10 @@ function wavDurationMs(buf) {
         for (let off = 12; off + 8 <= buf.length;) {
             const id = buf.toString('ascii', off, off + 4);
             const size = buf.readUInt32LE(off + 4);
-            if (id === 'fmt ' && size >= 12) byteRate = buf.readUInt32LE(off + 8);
+            // fmt data layout: format(2) channels(2) sampleRate(4) byteRate(4) -- the byte
+            // rate sits 8 bytes into the chunk data, at off+16 (09:48; off+8 read the
+            // format+channels pair and made every duration nonsense).
+            if (id === 'fmt ' && size >= 12) byteRate = buf.readUInt32LE(off + 16);
             if (id === 'data') { dataBytes = size; break; }
             off += 8 + size + (size % 2);
         }
@@ -64,9 +72,26 @@ function wavDurationMs(buf) {
     } catch { return null; }
 }
 
-function attachAudioStream(server, { auth, config = {}, log = console, transcribeSegment = null, app = null, enabled = false } = {}) {
+function attachAudioStream(server, { auth, config = {}, log = console, transcribeSegment = null, app = null, enabled = false, quotas = null, admitPaidSegment = null, settlePaidSegment = null } = {}) {
     if (!server || !auth || typeof auth.verify !== 'function') throw new TypeError('attachAudioStream: pass { server, auth }');
-    const doTranscribe = transcribeSegment || defaultTranscribeSegment(config, log);
+    // Paid-lane admission (09:48): the segment transcriber's Deepgram path must reserve quota
+    // before it spends. Production passes `quotas` (the same reserve/account runs use); tests
+    // and custom wiring may pass admit/settle hooks directly. No hook at all = the paid lane
+    // refuses (defaultTranscribeSegment fails closed), never spends unbudgeted.
+    const admitPaid = admitPaidSegment || (quotas ? async ({ claims }) => {
+        const ctx = quotaCtxForClaims(claims);
+        const reserved = await quotas.reserve(ctx);
+        return { ctx, reserved };
+    } : null);
+    const settlePaid = settlePaidSegment || (quotas ? async ({ admission, result }) => {
+        if (!admission || !admission.ctx) return;
+        await quotas.account(admission.ctx, admission.reserved, {
+            provider: 'deepgram', model: (result && result.model) || '',
+            cost: Number((result && (result.cost_usd ?? result.cost)) || 0) || 0,
+            attempts: null, writeUsage: false, runId: null,
+        });
+    } : null);
+    const doTranscribe = transcribeSegment || defaultTranscribeSegment(config, log, { admitPaidSegment: admitPaid, settlePaidSegment: settlePaid });
     const wss = new WebSocketServer({ noServer: true });
     // The route inventory (test/openapi.test.js) reads the Express stack, and an upgrade-only
     // mount is invisible to it: register the path as a real GET route too. Upgrade requests
@@ -85,6 +110,7 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
         const bearer = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || ''));
         const token = (bearer && bearer[1]) || url.searchParams.get('access_token') || '';
         let decision = null;
+        let verifiedClaims = null;
         try {
             if (!token) decision = { status: 401, code: 'token.missing' };
             else {
@@ -92,7 +118,7 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
                 if (!r.ok) decision = { status: r.code === 'token.unavailable' ? 503 : 401, code: r.code };
                 else if (!(hasCap(r.claims, CAPS.runCreate) || (isAppClaims(r.claims) && hasCap(r.claims, CAPS.appRun)))) {
                     decision = { status: 403, code: 'capability.denied' };
-                }
+                } else verifiedClaims = r.claims;
             }
         } catch (err) {
             log.warn(`[ai] audio-stream auth: ${err && err.message}`);
@@ -103,37 +129,43 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
             socket.destroy();
             return;
         }
-        wss.handleUpgrade(req, socket, head, (ws) => serve(ws));
+        wss.handleUpgrade(req, socket, head, (ws) => serve(ws, verifiedClaims));
     });
 
-    async function serve(ws) {
+    async function serve(ws, claims = null) {
         const send = (obj) => { try { if (ws.readyState === 1) ws.send(JSON.stringify(obj)); } catch { /* closing */ } };
         const fail = (code, message) => { send({ type: 'error', code, message }); };
         let hello = null;
         let engine = null;
         let segIndex = 0;
-        let elapsedMs = 0;
+        let nextStartMs = 0;   // start reserved for the next segment at enqueue time (09:48)
         let pcmChunks = [];
         let pcmBytes = 0;
+        let queuedBytes = 0;   // audio bytes waiting in the chain (backpressure, 09:48)
+        let closed = false;
         let chain = Promise.resolve();
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-audio-stream-'));
-        const cleanup = () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* */ } };
+        const cleanup = () => { closed = true; try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* */ } };
         ws.on('close', cleanup);
         ws.on('error', cleanup);
 
-        async function transcribeWav(buf, segStartMs) {
+        async function transcribeWav(buf, segStartMs, durMsIn = null) {
             const filePath = path.join(dir, `seg-${segIndex}.wav`);
+            const durMs = durMsIn ?? wavDurationMs(buf) ?? hello.segmentMs;
             fs.writeFileSync(filePath, buf);
             try {
-                const r = await doTranscribe({ filePath, language: hello.language, engine: hello.engine });
-                const durMs = wavDurationMs(buf) ?? hello.segmentMs;
+                const r = await doTranscribe({ filePath, language: hello.language, engine: hello.engine, claims, seconds: durMs / 1000 });
                 for (const s of (r && Array.isArray(r.segments) ? r.segments : [])) {
                     const text = String((s && s.text) || '').trim();
                     if (!text) continue;
+                    // Clamp into this segment's reserved span: consecutive cues never overlap
+                    // into the next segment, whatever offsets the provider returned (09:48).
+                    const relFrom = Math.min(Math.max(0, Math.round((Number(s.start) || 0) * 1000)), durMs);
+                    const relTo = Math.min(Math.max(relFrom, Math.round((Number(s.end) || 0) * 1000)), durMs);
                     send({
                         type: 'cue',
-                        fromMs: segStartMs + Math.round((Number(s.start) || 0) * 1000),
-                        toMs: segStartMs + Math.round((Number(s.end) || 0) * 1000),
+                        fromMs: segStartMs + relFrom,
+                        toMs: segStartMs + relTo,
                         text, final: true, engine: r.engine || engine, language: r.language || hello.language || null,
                     });
                 }
@@ -142,19 +174,39 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
                 try { fs.unlinkSync(filePath); } catch { /* */ }
             }
         }
-        const enqueue = (job) => { chain = chain.then(job, job); };
+        // Bounded queue (09:48): audio bytes waiting behind the serial chain count against a
+        // cap; past it the socket is refused (audio.too_large + close) instead of buffering a
+        // flood in memory. Control jobs (0 bytes) always queue behind whatever is pending.
+        const enqueue = (job, bytes = 0) => {
+            if (closed) return false;
+            if (bytes > 0 && queuedBytes + bytes > MAX_BUFFER_BYTES) {
+                fail('audio.too_large', 'queued audio is full; slow down or flush');
+                closed = true;
+                try { ws.close(4400, 'audio.too_large'); } catch { /* closing */ }
+                return false;
+            }
+            queuedBytes += bytes;
+            const run = async () => { try { await job(); } finally { queuedBytes -= bytes; } };
+            chain = chain.then(run, run);
+            return true;
+        };
 
         ws.on('message', (data, isBinary) => {
             if (isBinary) {
                 if (!hello) { fail('audio.hello_first', 'send a hello JSON frame before audio'); return; }
                 const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
                 if (hello.format === 'wav') {
-                    const startMs = elapsedMs;
+                    // Reserve this segment's span NOW from its real duration: messages that
+                    // arrive while earlier segments are still transcribing must queue behind
+                    // them in time, never on top of them (09:48).
+                    const durMs = wavDurationMs(buf) ?? hello.segmentMs;
+                    const startMs = nextStartMs;
+                    nextStartMs += durMs;
+                    segIndex++;
                     enqueue(async () => {
-                        segIndex++;
-                        try { elapsedMs = startMs + (await transcribeWav(buf, startMs)); }
-                        catch (err) { fail((err && err.code) || 'audio.transcribe_failed', String((err && err.message) || err)); elapsedMs = startMs + hello.segmentMs; }
-                    });
+                        try { await transcribeWav(buf, startMs, durMs); }
+                        catch (err) { fail((err && err.code) || 'audio.transcribe_failed', String((err && err.message) || err)); }
+                    }, buf.length);
                 } else {
                     pcmChunks.push(buf);
                     pcmBytes += buf.length;
@@ -166,14 +218,14 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
                         const rest = all.subarray(segBytes);
                         pcmChunks = rest.length ? [Buffer.from(rest)] : [];
                         pcmBytes = rest.length;
-                        const startMs = elapsedMs;
-                        elapsedMs += hello.segmentMs;
+                        const startMs = nextStartMs;
+                        nextStartMs += hello.segmentMs;
                         segIndex++;
                         const wav = Buffer.concat([wavHeaderPcm16(hello.sampleRate, seg.length), seg]);
                         enqueue(async () => {
-                            try { await transcribeWav(wav, startMs); }
+                            try { await transcribeWav(wav, startMs, hello.segmentMs); }
                             catch (err) { fail((err && err.code) || 'audio.transcribe_failed', String((err && err.message) || err)); }
-                        });
+                        }, seg.length);
                     }
                 }
                 return;
@@ -200,14 +252,15 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
                 if (hello.format === 'pcm16' && pcmBytes > 0) {
                     const all = Buffer.concat(pcmChunks);
                     pcmChunks = []; pcmBytes = 0;
-                    const startMs = elapsedMs;
-                    elapsedMs += hello.segmentMs;
+                    const durMs = Math.round((all.length * 1000) / (hello.sampleRate * 2));
+                    const startMs = nextStartMs;
+                    nextStartMs += durMs;
                     segIndex++;
                     const wav = Buffer.concat([wavHeaderPcm16(hello.sampleRate, all.length), all]);
                     enqueue(async () => {
-                        try { await transcribeWav(wav, startMs); }
+                        try { await transcribeWav(wav, startMs, durMs); }
                         catch (err) { fail((err && err.code) || 'audio.transcribe_failed', String((err && err.message) || err)); }
-                    });
+                    }, all.length);
                 }
                 enqueue(async () => { send({ type: 'flushed' }); });
                 return;
@@ -228,16 +281,25 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
  * lane already runs), or Deepgram when asked and keyed. Engine 'auto' is whisper today — the ready
  * frame names what actually answered, never an aspiration.
  */
-function defaultTranscribeSegment(config, log) {
+function defaultTranscribeSegment(config, log, { admitPaidSegment = null, settlePaidSegment = null, deepgramFactory = null } = {}) {
     let whisper = null;
     let deepgram = null;
-    return async ({ filePath, language, engine }) => {
+    return async ({ filePath, language, engine, claims = null, seconds = 0 }) => {
         const want = engine === 'deepgram' ? 'deepgram' : 'whisper';
         if (want === 'deepgram') {
             const apiKey = config.deepgramApiKey || process.env.DEEPGRAM_API_KEY || '';
             if (!apiKey) { const e = new Error('no Deepgram key configured on this host'); e.code = 'audio.engine_unavailable'; throw e; }
-            if (!deepgram) deepgram = require('../providers/deepgram').createDeepgramProvider({ key: 'deepgram' }, { apiKey });
+            // Paid lane (09:48): reserve budget BEFORE the provider call; with no admission
+            // wired the lane refuses rather than spending unbudgeted. A denial (quota) throws
+            // before any Deepgram call is made.
+            if (!admitPaidSegment) { const e = new Error('the paid Deepgram lane needs budget admission, which is not wired on this deployment'); e.code = 'audio.budget_unavailable'; throw e; }
+            const admission = await admitPaidSegment({ claims, seconds });
+            if (!deepgram) deepgram = deepgramFactory ? deepgramFactory({ apiKey }) : require('../providers/deepgram').createDeepgramProvider({ key: 'deepgram' }, { apiKey });
             const r = await deepgram.transcribe({ filePath, language: language || undefined });
+            if (settlePaidSegment) {
+                try { await settlePaidSegment({ admission, result: r, seconds }); }
+                catch (err) { if (log && typeof log.warn === 'function') log.warn(`[ai] audio-stream quota accounting failed: ${err && err.message}`); }
+            }
             return { ...r, engine: 'deepgram' };
         }
         try {
@@ -253,4 +315,16 @@ function defaultTranscribeSegment(config, log) {
     };
 }
 
-module.exports = { attachAudioStream, defaultTranscribeSegment, wavDurationMs, _wavHeaderPcm16: wavHeaderPcm16 };
+/** The quota context a verified socket token reserves paid segments under (09:48): the
+ *  same requester/actor scopes runs reserve with, from claims alone. */
+function quotaCtxForClaims(claims) {
+    const c = claims || {};
+    const onBehalf = typeof c.on_behalf_of === 'string' && c.on_behalf_of ? c.on_behalf_of : null;
+    const m = /^(svc|app|mod):(.+)$/.exec(String(c.sub || ''));
+    if (m) return { requesterType: m[1] === 'svc' ? 'service' : m[1], requesterId: m[2], workflowKey: 'audio.stream', ...(onBehalf ? { actorKey: onBehalf } : {}) };
+    const personId = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(c.subject_id || '')) ? String(c.subject_id)
+        : /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(c.sub || '')) ? String(c.sub) : String(c.sub || 'unknown');
+    return { requesterType: 'user', requesterId: personId, workflowKey: 'audio.stream', actorKey: onBehalf || `user:${personId}` };
+}
+
+module.exports = { attachAudioStream, defaultTranscribeSegment, wavDurationMs, quotaCtxForClaims, _wavHeaderPcm16: wavHeaderPcm16 };

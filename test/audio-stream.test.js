@@ -5,7 +5,7 @@ const assert = require('assert');
 const http = require('http');
 const WebSocket = require('ws');
 const express = require('express');
-const { attachAudioStream, _wavHeaderPcm16 } = require('../server/api/audio-stream');
+const { attachAudioStream, defaultTranscribeSegment, wavDurationMs, quotaCtxForClaims, _wavHeaderPcm16 } = require('../server/api/audio-stream');
 
 const auth = {
     verify: async (token) => (token === 'good'
@@ -80,7 +80,7 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         await box.waitFor((f) => f.type === 'flushed');
         const cues = cuesOf(box.frames);
         assert.strictEqual(cues.length, 3, `one cue per segment, empties dropped (${JSON.stringify(cues)})`);
-        assert.deepStrictEqual(cues.map((c) => [c.fromMs, c.toMs]), [[200, 700], [1200, 1700], [2200, 2700]], 'segment offsets accumulate');
+        assert.deepStrictEqual(cues.map((c) => [c.fromMs, c.toMs]), [[200, 700], [1200, 1700], [2200, 2500]], 'segment offsets accumulate; the flushed 500 ms partial clips its cue at its end (09:48)');
         assert.ok(cues.every((c) => c.final === true && c.engine === 'whisper' && c.text === 'hello world'));
         ws.send(JSON.stringify({ type: 'bye' }));
         await new Promise((r) => ws.on('close', r));
@@ -126,6 +126,81 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         const body2 = await res2.json();
         assert.strictEqual(body2.code, 'speech_stream.disabled', 'the disabled answer names itself');
         await new Promise((r) => srv2.close(r));
+    }
+
+    // WAV duration reads the fmt byte-rate field (09:48): 32000 data bytes at 16 kHz PCM16 = 1 s.
+    assert.strictEqual(wavDurationMs(Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)])), 1000, 'the byte rate is read from its own header field');
+
+    // Quota context from socket claims (09:48): person and service scopes match runs.
+    assert.deepStrictEqual(quotaCtxForClaims({ sub: 'usr_00000000000000000000000001' }),
+        { requesterType: 'user', requesterId: 'usr_00000000000000000000000001', workflowKey: 'audio.stream', actorKey: 'user:usr_00000000000000000000000001' });
+    assert.deepStrictEqual(quotaCtxForClaims({ sub: 'svc:live' }),
+        { requesterType: 'service', requesterId: 'live', workflowKey: 'audio.stream' });
+
+    // Paid Deepgram never spends without budget admission (09:48).
+    {
+        let dgCalls = 0; let settled = null;
+        const factory = () => ({ transcribe: async () => { dgCalls++; return { segments: [], model: 'nova', usage: { input: 0, output: 0, cached: 0 } }; } });
+        const segArg = { filePath: '/x.wav', language: 'en', engine: 'deepgram', claims: { sub: 'usr_00000000000000000000000001' }, seconds: 10 };
+        const noHook = defaultTranscribeSegment({ deepgramApiKey: 'test-key' }, { warn: () => {} }, { deepgramFactory: factory });
+        await assert.rejects(() => noHook(segArg), (e) => e.code === 'audio.budget_unavailable', 'no admission hook: the paid lane refuses');
+        assert.strictEqual(dgCalls, 0, 'no Deepgram call without admission');
+        const denying = defaultTranscribeSegment({ deepgramApiKey: 'test-key' }, { warn: () => {} }, {
+            deepgramFactory: factory,
+            admitPaidSegment: async () => { const e = new Error('quota'); e.code = 'quota.exceeded'; throw e; },
+        });
+        await assert.rejects(() => denying(segArg), (e) => e.code === 'quota.exceeded', 'a denied admission stops the segment');
+        assert.strictEqual(dgCalls, 0, 'no Deepgram call when admission denies');
+        const admitting = defaultTranscribeSegment({ deepgramApiKey: 'test-key' }, { warn: () => {} }, {
+            deepgramFactory: factory,
+            admitPaidSegment: async ({ seconds }) => ({ seconds }),
+            settlePaidSegment: async (st) => { settled = st; },
+        });
+        await admitting(segArg);
+        assert.strictEqual(dgCalls, 1, 'an admitted segment calls the provider once');
+        assert.ok(settled && settled.result && settled.result.model === 'nova', 'the admitted segment settles its accounting');
+    }
+
+    // Back-to-back WAVs reserve their spans at enqueue: cues never overlap (09:48).
+    {
+        const slow = async () => { await new Promise((r) => setTimeout(r, 150)); return { segments: [{ start: 0, end: 0.5, text: 'seg' }], engine: 'whisper', language: 'en' }; };
+        const s2 = await startServer(slow);
+        try {
+            const wsx = new WebSocket(s2.url, { headers: { Authorization: 'Bearer good' } });
+            const boxx = collect(wsx);
+            await new Promise((r) => wsx.on('open', r));
+            wsx.send(JSON.stringify({ type: 'hello', format: 'wav' }));
+            await boxx.waitFor((f) => f.type === 'ready');
+            const w = Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]);   // 1 s each
+            wsx.send(w); wsx.send(w);
+            wsx.send(JSON.stringify({ type: 'flush' }));
+            await boxx.waitFor((f) => f.type === 'flushed');
+            const cs = cuesOf(boxx.frames);
+            assert.strictEqual(cs.length, 2, 'both WAV segments cue');
+            assert.ok(cs[1].fromMs >= cs[0].toMs, `consecutive WAV cues do not overlap (${JSON.stringify(cs.map((c) => [c.fromMs, c.toMs]))})`);
+            assert.strictEqual(cs[1].fromMs, 1000, 'the second WAV starts after the first WAV duration');
+            wsx.close();
+        } finally { s2.server.close(); }
+    }
+
+    // Queued audio bytes are capped: a flood behind a slow transcriber is refused (09:48).
+    {
+        const slow2 = async () => { await new Promise((r) => setTimeout(r, 250)); return { segments: [{ start: 0, end: 0.1, text: 'x' }], engine: 'whisper', language: 'en' }; };
+        const s3 = await startServer(slow2);
+        try {
+            const wsy = new WebSocket(s3.url, { headers: { Authorization: 'Bearer good' } });
+            const boxy = collect(wsy);
+            await new Promise((r) => wsy.on('open', r));
+            // The error frame arrives via the socket's own send path; collect() only parses
+            // text frames, and the refusal also closes the socket.
+            wsy.send(JSON.stringify({ type: 'hello', format: 'wav' }));
+            await boxy.waitFor((f) => f.type === 'ready');
+            const big = Buffer.concat([_wavHeaderPcm16(16000, 1024 * 1024), pcm(1024 * 1024)]);
+            for (let i = 0; i < 30; i++) wsy.send(big);
+            const errToo = await boxy.waitFor((f) => f.type === 'error' && f.code === 'audio.too_large', 8000);
+            assert.ok(errToo, 'a queued-bytes flood is refused with audio.too_large');
+            wsy.close();
+        } finally { s3.server.close(); }
     }
 
     console.log('audio-stream: auth, hello/ready, pcm buffering + offsets, wav segments, flush, protocol errors');
