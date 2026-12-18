@@ -107,12 +107,21 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(scope_type, scope_id, "window", window_start, workflow_prefix)
         DO UPDATE SET requests = usage_counters.requests + excluded.requests, tokens = usage_counters.tokens + excluded.tokens, cost_usd = usage_counters.cost_usd + excluded.cost_usd`);
+    // Atomic conditional cost bump (10:40): the estimate lands only if the cap still holds
+    // at write time. Under PG concurrency two transactions can both READ cost 0 and pass
+    // the check above, but only the first conditional bump fits under the cap -- the loser
+    // updates zero rows and its whole reservation rolls back.
+    const bumpCostCapped = db.prepare(`UPDATE usage_counters SET requests = usage_counters.requests + 1, cost_usd = usage_counters.cost_usd + ?
+        WHERE scope_type = ? AND scope_id = ? AND "window" = ? AND window_start = ? AND workflow_prefix = ?
+        AND usage_counters.cost_usd + ? <= ? RETURNING scope_type`);
     const bumpFiles = db.prepare(`INSERT INTO usage_counters (scope_type, scope_id, "window", window_start, workflow_prefix, files, file_bytes)
         VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(scope_type, scope_id, "window", window_start, workflow_prefix)
         DO UPDATE SET files = usage_counters.files + excluded.files, file_bytes = usage_counters.file_bytes + excluded.file_bytes`);
 
-    const reserveTx = async (ctx, costUsd = 0) => await db.tx(async () => {
+    const reserveTx = async (ctx, costUsd = 0) => {
+        try {
+            return await db.tx(async () => {
         const qs = await applicable(ctx);
         const t = nowSec();
         let worst = null;
@@ -142,9 +151,31 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
             if (q.workflow_prefix) keys.set(`${q.scope_type}|${cid}|${q.window}|${q.workflow_prefix}`, { scope_type: q.scope_type, scope_id: cid, window: q.window, workflow_prefix: q.workflow_prefix, ws: windowStart(q.window, t) });
         }
         const counted = [...keys.values()];
-        for (const k of counted) await bump.run(k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix, 1, 0, costUsd);
+        // Capped counters move their dollars through the conditional bump (10:40); the
+        // read-check above is only the fast path now. Zero rows updated = a concurrent
+        // reservation took the budget first: throw so the whole transaction rolls back.
+        const quotaByKey = new Map(qs.map(({ q, cid }) => [`${q.scope_type}|${cid}|${q.window}|${q.workflow_prefix || ''}`, { q, cid }]));
+        for (const k of counted) {
+            const hit = costUsd > 0 ? quotaByKey.get(`${k.scope_type}|${k.scope_id}|${k.window}|${k.workflow_prefix}`) : null;
+            if (hit && hit.q.max_cost_usd != null) {
+                await bump.run(k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix, 0, 0, 0);
+                const landed = await bumpCostCapped.get(costUsd, k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix, costUsd, hit.q.max_cost_usd);
+                if (!landed) {
+                    const denied = new Error('quota cost cap reached');
+                    denied.quotaDenied = { q: hit.q, cid: hit.cid, reason: `$${hit.q.max_cost_usd} per ${hit.q.window}`, retryAfter: k.ws + WINDOWS[hit.q.window] - t };
+                    throw denied;
+                }
+            } else {
+                await bump.run(k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix, 1, 0, costUsd);
+            }
+        }
         return { ok: true, quotas: counted };
-    });
+            });
+        } catch (err) {
+            if (err && err.quotaDenied) return { ok: false, ...err.quotaDenied };
+            throw err;
+        }
+    };
 
     /**
      * Check + count one request. Throws 429 quota.exceeded before any provider is touched.
@@ -278,7 +309,7 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         for (const a of tried) if (await has(a.provider_key)) covered += Math.max(0, Number(a.cost_usd) || 0);
         return Math.max(0, Number(cost) - covered);
     }
-    async function account(ctx, reserved, { provider, model, tokensIn = 0, tokensOut = 0, tokensCached = 0, cost = 0, attempts = null, writeUsage = true, runId = null, traceId = null, hold = null, reservedCostUsd = 0 }) {
+    async function account(ctx, reserved, { provider, model, tokensIn = 0, tokensOut = 0, tokensCached = 0, cost = 0, attempts = null, writeUsage = true, runId = null, traceId = null, hold = null, reservedCostUsd = 0, unbilled = false }) {
         const tokens = tokensIn + tokensOut;
         const day = iso(clock.now()).slice(0, 10);
         let freeUsd = 0;
@@ -316,7 +347,13 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
             }
             await recordStats(day, attempts);
         });
-        if (tiers && hold) await tiers.settle(hold, { tokens: (Number(tokensIn) || 0) + (Number(tokensOut) || 0), usd: Math.max(0, (Number(cost) || 0) - freeUsd) });
+        if (tiers && hold) {
+            // Confirmed unbilled (10:40): nothing reached a billable provider call, so the
+            // hold goes back (release) instead of committing a zero settle that keeps the
+            // budget counted until expiry. A billed zero (free allowance) still settles.
+            if (unbilled) await tiers.release(hold);
+            else await tiers.settle(hold, { tokens: (Number(tokensIn) || 0) + (Number(tokensOut) || 0), usd: Math.max(0, (Number(cost) || 0) - freeUsd) });
+        }
     }
 
     /**

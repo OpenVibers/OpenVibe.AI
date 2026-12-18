@@ -38,6 +38,35 @@ t.test('a plain reserve without an estimate keeps the old request-count semantic
     assert.ok(row && Math.abs(Number(row.cost_usd) - 0.25) < 1e-9 && Number(row.requests) >= 1, `no-estimate reserves account the full actual cost as before (got ${row && row.cost_usd}/${row && row.requests})`);
 });
 
+t.test('two concurrent dollar reservations against a $1 cap: exactly one lands (10:40)', async () => {
+    const quotas = createQuotas(h.db, { clock });
+    await quotas.upsert({ scope_type: 'service', scope_id: 'stream', window: 'day', max_cost_usd: 1 });
+    const ctxS = { requesterType: 'service', requesterId: 'stream', workflowKey: 'audio.stream' };
+    const settled = await Promise.allSettled([quotas.reserve(ctxS, { costUsd: 0.6 }), quotas.reserve(ctxS, { costUsd: 0.6 })]);
+    assert.strictEqual(settled.filter((r) => r.status === 'fulfilled').length, 1, 'exactly one concurrent reservation lands');
+    const denied = settled.filter((r) => r.status === 'rejected');
+    assert.strictEqual(denied.length, 1, 'the other is refused before dispatch');
+    assert.strictEqual(denied[0].reason.status, 429);
+    const row = await h.db.prepare("SELECT cost_usd FROM usage_counters WHERE scope_type = 'service' AND scope_id = 'stream' AND \"window\" = 'day'").get();
+    assert.ok(Math.abs(Number(row.cost_usd) - 0.6) < 1e-9, `the counter carries one reservation only (got ${row.cost_usd})`);
+});
+
+t.test('a confirmed-unbilled account releases the tier hold instead of settling it (10:40)', async () => {
+    const calls = [];
+    const tiers = {
+        settle: async () => { calls.push('settle'); },
+        release: async () => { calls.push('release'); },
+    };
+    const quotas = createQuotas(h.db, { clock, tiers });
+    const ctx3 = { requesterType: 'service', requesterId: 'chat', workflowKey: 'ai.complete' };
+    const r1 = await quotas.reserve(ctx3);
+    await quotas.account(ctx3, r1, { provider: 'mixed', model: '', cost: 0, attempts: [], hold: { ids: { 'ai-token': [], 'ai-usd': [] } }, unbilled: true });
+    assert.deepStrictEqual(calls, ['release'], 'unbilled releases the hold');
+    const r2 = await quotas.reserve(ctx3);
+    await quotas.account(ctx3, r2, { provider: 'mixed', model: '', cost: 0, attempts: [], hold: { ids: { 'ai-token': [], 'ai-usd': [] } } });
+    assert.deepStrictEqual(calls, ['release', 'settle'], 'a billed zero-cost account still settles');
+});
+
 t.test('close', async () => { await h.close(); });
 
 t.run();

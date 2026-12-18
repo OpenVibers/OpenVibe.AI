@@ -93,7 +93,7 @@ function wavDurationMs(buf) {
     return info ? info.ms : null;
 }
 
-function attachAudioStream(server, { auth, config = {}, log = console, transcribeSegment = null, app = null, enabled = false, quotas = null, admitPaidSegment = null, settlePaidSegment = null, deepgramFactory = null } = {}) {
+function attachAudioStream(server, { auth, config = {}, log = console, transcribeSegment = null, app = null, enabled = false, quotas = null, admitPaidSegment = null, settlePaidSegment = null, releasePaidSegment = null, deepgramFactory = null } = {}) {
     if (!server || !auth || typeof auth.verify !== 'function') throw new TypeError('attachAudioStream: pass { server, auth }');
     // Paid-lane admission (09:48): the segment transcriber's Deepgram path must reserve quota
     // before it spends. Production passes `quotas` (the same reserve/account runs use); tests
@@ -119,7 +119,16 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
             cost, attempts: null, reservedCostUsd: admission.costUsd || 0, runId: null,
         });
     } : null);
-    const doTranscribe = transcribeSegment || defaultTranscribeSegment(config, log, { admitPaidSegment: admitPaid, settlePaidSegment: settlePaid, deepgramFactory });
+    const releasePaid = releasePaidSegment || (quotas ? async (admission) => {
+        if (!admission || !admission.ctx || !admission.reserved) return;
+        // Confirmed-unbilled release (10:40): reconcile the estimate straight back out --
+        // delta = 0 - estimate -- and write no daily usage for a call that never billed.
+        await quotas.account(admission.ctx, admission.reserved, {
+            provider: 'deepgram', model: '', cost: 0,
+            reservedCostUsd: admission.costUsd || 0, writeUsage: false, runId: null,
+        });
+    } : null);
+    const doTranscribe = transcribeSegment || defaultTranscribeSegment(config, log, { admitPaidSegment: admitPaid, settlePaidSegment: settlePaid, releasePaidSegment: releasePaid, deepgramFactory });
     const wss = new WebSocketServer({ noServer: true });
     // The route inventory (test/openapi.test.js) reads the Express stack, and an upgrade-only
     // mount is invisible to it: register the path as a real GET route too. Upgrade requests
@@ -354,7 +363,47 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
  * lane already runs), or Deepgram when asked and keyed. Engine 'auto' is whisper today — the ready
  * frame names what actually answered, never an aspiration.
  */
-function defaultTranscribeSegment(config, log, { admitPaidSegment = null, settlePaidSegment = null, deepgramFactory = null } = {}) {
+/** Duration parse over a header slice + the file's true size (10:40): the data chunk is
+ * clamped to bytes actually present, so a header claiming more audio than the file holds
+ * prices only what is there. Null when unreadable or the data chunk starts past the slice. */
+function wavDurationFromParts(head, totalSize) {
+    try {
+        if (!Buffer.isBuffer(head) || head.length < 44 || head.toString('ascii', 0, 4) !== 'RIFF') return null;
+        let byteRate = 0; let channels = 0; let sampleRate = 0; let bits = 0; let dataBytes = 0; let sawData = false;
+        for (let off = 12; off + 8 <= head.length;) {
+            const id = head.toString('ascii', off, off + 4);
+            const size = head.readUInt32LE(off + 4);
+            if (id === 'fmt ' && size >= 16 && off + 24 <= head.length) {
+                channels = head.readUInt16LE(off + 10);
+                sampleRate = head.readUInt32LE(off + 12);
+                byteRate = head.readUInt32LE(off + 16);
+                bits = head.readUInt16LE(off + 22);
+            }
+            if (id === 'data') { sawData = true; dataBytes = Math.max(0, Math.min(size, totalSize - (off + 8))); break; }
+            off += 8 + size + (size % 2);
+        }
+        if (!sawData) return null;
+        const rate = byteRate > 0 ? byteRate : (sampleRate > 0 && channels > 0 && bits > 0 ? sampleRate * channels * (bits / 8) : 0);
+        return { dataBytes, ms: rate > 0 && dataBytes > 0 ? Math.round((dataBytes / rate) * 1000) : null };
+    } catch { return null; }
+}
+
+/** The audio's own duration in seconds, measured from the file (10:40) -- the only duration
+ *  the paid lane prices from, validated before admission rather than trusted from a caller. */
+function derivedSecondsFromFile(filePath) {
+    let fd = null;
+    try {
+        fd = fs.openSync(filePath, 'r');
+        const size = fs.fstatSync(fd).size;
+        const head = Buffer.alloc(Math.min(size, 8192));
+        if (head.length) fs.readSync(fd, head, 0, head.length, 0);
+        const info = wavDurationFromParts(head, size);
+        return info && info.ms != null ? info.ms / 1000 : null;
+    } catch { return null; }
+    finally { if (fd !== null) { try { fs.closeSync(fd); } catch { /* closing */ } } }
+}
+
+function defaultTranscribeSegment(config, log, { admitPaidSegment = null, settlePaidSegment = null, releasePaidSegment = null, deepgramFactory = null } = {}) {
     let whisper = null;
     let deepgram = null;
     return async ({ filePath, language, engine, claims = null, seconds = 0 }) => {
@@ -366,17 +415,37 @@ function defaultTranscribeSegment(config, log, { admitPaidSegment = null, settle
             // wired the lane refuses rather than spending unbudgeted. A denial (quota) throws
             // before any Deepgram call is made.
             if (!admitPaidSegment) { const e = new Error('the paid Deepgram lane needs budget admission, which is not wired on this deployment'); e.code = 'audio.budget_unavailable'; throw e; }
-            // No derived duration, no price, no dispatch (10:13): the estimate that reserves
-            // the budget comes from the audio itself, never from a client-reported span.
-            if (!(Number(seconds) > 0)) { const e = new Error('cannot price a segment whose duration cannot be derived from its audio'); e.code = 'audio.bad_segment'; throw e; }
-            const admission = await admitPaidSegment({ claims, seconds });
-            if (!deepgram) deepgram = deepgramFactory ? deepgramFactory({ apiKey }) : require('../providers/deepgram').createDeepgramProvider({ key: 'deepgram' }, { apiKey });
-            const r = await deepgram.transcribe({ filePath, language: language || undefined });
-            if (settlePaidSegment) {
-                try { await settlePaidSegment({ admission, result: r, seconds }); }
-                catch (err) { if (log && typeof log.warn === 'function') log.warn(`[ai] audio-stream quota accounting failed: ${err && err.message}`); }
+            // Validate the duration against the audio itself BEFORE admission (10:40):
+            // price from the measured bytes, never a caller-claimed span, and refuse when
+            // the claim and the measurement disagree beyond rounding.
+            const measuredSeconds = derivedSecondsFromFile(filePath);
+            if (!(measuredSeconds > 0)) { const e = new Error('cannot price a segment whose duration cannot be derived from its audio'); e.code = 'audio.bad_segment'; throw e; }
+            if (Number(seconds) > 0 && Math.abs(measuredSeconds - Number(seconds)) > Math.max(1, measuredSeconds * 0.25)) {
+                const e = new Error('claimed segment duration does not match the audio itself');
+                e.code = 'audio.bad_segment';
+                throw e;
             }
-            return { ...r, engine: 'deepgram' };
+            const admission = await admitPaidSegment({ claims, seconds: measuredSeconds });
+            if (!deepgram) deepgram = deepgramFactory ? deepgramFactory({ apiKey }) : require('../providers/deepgram').createDeepgramProvider({ key: 'deepgram' }, { apiKey });
+            try {
+                const r = await deepgram.transcribe({ filePath, language: language || undefined });
+                // Reconcile against the provider's own usage when it reports one (10:40);
+                // our measured seconds are the estimate the reservation was priced on.
+                const billedSeconds = Number(r && r.durationSeconds) > 0 ? Number(r.durationSeconds) : measuredSeconds;
+                if (settlePaidSegment) {
+                    try { await settlePaidSegment({ admission, result: r, seconds: billedSeconds }); }
+                    catch (err) { if (log && typeof log.warn === 'function') log.warn(`[ai] audio-stream quota accounting failed: ${err && err.message}`); }
+                }
+                return { ...r, engine: 'deepgram' };
+            } catch (err) {
+                // Confirmed unbilled (10:40): no result came back, so no provider charge
+                // stands -- give the reservation back instead of settling it.
+                if (releasePaidSegment) {
+                    try { await releasePaidSegment(admission); }
+                    catch (relErr) { if (log && typeof log.warn === 'function') log.warn(`[ai] audio-stream reservation release failed: ${relErr && relErr.message}`); }
+                }
+                throw err;
+            }
         }
         try {
             if (!whisper) whisper = require('../providers/whisper').createWhisperProvider({ key: 'whisper' }, { config });

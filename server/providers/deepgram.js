@@ -58,7 +58,8 @@ function createDeepgramProvider(record, { apiKey = '', fetchImpl = globalThis.fe
         const segments = (Array.isArray(alternative.words) ? alternative.words : [])
             .map((w) => ({ start: Number(w.start) || 0, end: Number(w.end) || 0, text: String(w.punctuated_word || w.word || '').trim() }))
             .filter((s) => s.text);
-        return { text: alternative.transcript.trim(), segments, model, usage: { input: 0, output: 0, cached: 0 } };
+        const providerDuration = j.metadata && Number(j.metadata.duration) > 0 ? Number(j.metadata.duration) : null;
+        return { text: alternative.transcript.trim(), segments, model, usage: { input: 0, output: 0, cached: 0 }, ...(providerDuration ? { durationSeconds: providerDuration } : {}) };
     }
 
     return { key: record.key, kind: 'deepgram', synthetic: false, transcribe, supports: (f) => f === 'transcribe' };

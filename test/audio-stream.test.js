@@ -141,7 +141,15 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
     {
         let dgCalls = 0; let settled = null;
         const factory = () => ({ transcribe: async () => { dgCalls++; return { segments: [], model: 'nova', usage: { input: 0, output: 0, cached: 0 } }; } });
-        const segArg = { filePath: '/x.wav', language: 'en', engine: 'deepgram', claims: { sub: 'usr_00000000000000000000000001' }, seconds: 10 };
+        // The paid lane validates duration against the audio file itself (10:40), so the
+        // fixture is a real measured 10 s WAV, not a fictional path.
+        const fsSeg = require('node:fs');
+        const osSeg = require('node:os');
+        const pathSeg = require('node:path');
+        const segDir = fsSeg.mkdtempSync(pathSeg.join(osSeg.tmpdir(), 'ov-audio-seg-'));
+        const segFile = pathSeg.join(segDir, 'seg.wav');
+        fsSeg.writeFileSync(segFile, Buffer.concat([_wavHeaderPcm16(16000, 320000), pcm(320000)]));
+        const segArg = { filePath: segFile, language: 'en', engine: 'deepgram', claims: { sub: 'usr_00000000000000000000000001' }, seconds: 10 };
         const noHook = defaultTranscribeSegment({ deepgramApiKey: 'test-key' }, { warn: () => {} }, { deepgramFactory: factory });
         await assert.rejects(() => noHook(segArg), (e) => e.code === 'audio.budget_unavailable', 'no admission hook: the paid lane refuses');
         assert.strictEqual(dgCalls, 0, 'no Deepgram call without admission');
@@ -159,6 +167,7 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         await admitting(segArg);
         assert.strictEqual(dgCalls, 1, 'an admitted segment calls the provider once');
         assert.ok(settled && settled.result && settled.result.model === 'nova', 'the admitted segment settles its accounting');
+        fsSeg.rmSync(segDir, { recursive: true, force: true });
     }
 
     // Back-to-back WAVs reserve their spans at enqueue: cues never overlap (09:48).
@@ -369,6 +378,88 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             assert.deepStrictEqual(kinds, ['cue', 'flushed', 'cue', 'flushed'], `each flush completes after its own segment (got ${JSON.stringify(kinds)})`);
             wsf.close();
         } finally { s9.server.close(); }
+    }
+
+    // Settle prices the provider's own duration when it reports one (10:40): the
+    // reservation was priced on the measured 1 s, the bill lands at the provider's 2 s.
+    {
+        let settledOpts = null; let reserveOpts = null;
+        const fakeQuotas2 = {
+            reserve: async (ctx, opts) => { reserveOpts = opts; return []; },
+            account: async (ctx, reserved, opts) => { settledOpts = opts; },
+        };
+        const dgFactory2 = () => ({ transcribe: async () => ({ segments: [{ start: 0, end: 2, text: 'paid2' }], model: 'nova-3', language: 'en', durationSeconds: 2 }) });
+        const server7 = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+        attachAudioStream(server7, { auth, log: { warn: () => {} }, enabled: true, config: { deepgramApiKey: 'test-key' }, quotas: fakeQuotas2, deepgramFactory: dgFactory2 });
+        await new Promise((r) => server7.listen(0, '127.0.0.1', r));
+        const url7 = `ws://127.0.0.1:${server7.address().port}/v1/audio/stream`;
+        try {
+            const ws7 = new WebSocket(url7, { headers: { Authorization: 'Bearer good' } });
+            const box7 = collect(ws7);
+            await new Promise((r) => ws7.on('open', r));
+            ws7.send(JSON.stringify({ type: 'hello', format: 'wav', engine: 'deepgram' }));
+            await box7.waitFor((f) => f.type === 'ready');
+            ws7.send(Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]));   // measured 1.0 s
+            const cue = await box7.waitFor((f) => f.type === 'cue');
+            assert.ok(cue, 'the paid segment cues');
+            assert.ok(Math.abs(reserveOpts.costUsd - deepgramUsdPerMinute() / 60) < 1e-12, 'reservation priced on the measured 1 s');
+            assert.ok(Math.abs(settledOpts.cost - (2 * deepgramUsdPerMinute()) / 60) < 1e-12, `settle prices the provider-reported 2 s (got ${settledOpts.cost})`);
+            assert.ok(Math.abs(settledOpts.reservedCostUsd - deepgramUsdPerMinute() / 60) < 1e-12, 'reconciled against the 1 s estimate');
+            ws7.close();
+        } finally { server7.close(); }
+    }
+
+    // A provider failure after admission releases the reservation unbilled (10:40).
+    {
+        const accountCalls = [];
+        const fakeQuotas3 = {
+            reserve: async () => [],
+            account: async (ctx, reserved, opts) => { accountCalls.push(opts); },
+        };
+        const dgFactory3 = () => ({ transcribe: async () => { const e = new Error('deepgram down'); e.code = 'provider.http'; e.status = 503; throw e; } });
+        const server8 = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+        attachAudioStream(server8, { auth, log: { warn: () => {} }, enabled: true, config: { deepgramApiKey: 'test-key' }, quotas: fakeQuotas3, deepgramFactory: dgFactory3 });
+        await new Promise((r) => server8.listen(0, '127.0.0.1', r));
+        const url8 = `ws://127.0.0.1:${server8.address().port}/v1/audio/stream`;
+        try {
+            const ws8 = new WebSocket(url8, { headers: { Authorization: 'Bearer good' } });
+            const box8 = collect(ws8);
+            await new Promise((r) => ws8.on('open', r));
+            ws8.send(JSON.stringify({ type: 'hello', format: 'wav', engine: 'deepgram' }));
+            await box8.waitFor((f) => f.type === 'ready');
+            ws8.send(Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]));
+            const err = await box8.waitFor((f) => f.type === 'error');
+            assert.ok(err, 'the segment fails');
+            assert.strictEqual(accountCalls.length, 1, 'the reservation is reconciled exactly once');
+            assert.strictEqual(accountCalls[0].cost, 0, 'no cost settles for an unbilled failure');
+            assert.strictEqual(accountCalls[0].writeUsage, false, 'no daily usage for an unbilled failure');
+            assert.ok(Math.abs(accountCalls[0].reservedCostUsd - deepgramUsdPerMinute() / 60) < 1e-12, 'the full estimate comes back out');
+            ws8.close();
+        } finally { server8.close(); }
+    }
+
+    // Duration validation happens before paid admission (10:40): a claimed span that
+    // disagrees with the audio itself never reaches the ledger.
+    {
+        const fs = require('node:fs');
+        const os = require('node:os');
+        const pathMod = require('node:path');
+        const tmpDir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'ov-audio-stream-'));
+        const filePath = pathMod.join(tmpDir, 'seg.wav');
+        fs.writeFileSync(filePath, Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]));   // measured 1.0 s
+        let admitted = 0;
+        const transcribeSeg = defaultTranscribeSegment({ deepgramApiKey: 'k' }, { warn: () => {} }, {
+            admitPaidSegment: async () => { admitted++; return {}; },
+            settlePaidSegment: async () => {},
+            deepgramFactory: () => ({ transcribe: async () => ({ segments: [], model: 'nova-3' }) }),
+        });
+        await assert.rejects(() => transcribeSeg({ filePath, language: 'en', engine: 'deepgram', claims: { sub: 'user:1' }, seconds: 30 }),
+            (e) => e.code === 'audio.bad_segment', 'a 30 s claim on 1 s of audio is refused');
+        assert.strictEqual(admitted, 0, 'no admission happens before validation passes');
+        const okResult = await transcribeSeg({ filePath, language: 'en', engine: 'deepgram', claims: { sub: 'user:1' }, seconds: 1 });
+        assert.strictEqual(admitted, 1, 'a consistent claim admits');
+        assert.strictEqual(okResult.engine, 'deepgram');
+        fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 
     console.log('audio-stream: auth, hello/ready, pcm buffering + offsets, wav segments, flush, protocol errors');
