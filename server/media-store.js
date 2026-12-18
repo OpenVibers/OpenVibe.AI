@@ -96,18 +96,19 @@ function createMediaStore({ config, env = process.env, fetchImpl = globalThis.fe
 
     /**
      * Current Media access decision for one object as this requester (the run's person when known, else nobody).
-     * Media's own access check answers whether that viewer may read the object under its current sharing policy;
-     * the AI service token alone is only the caller identity, never proof of the person's access.
+     * Media's own access check answers whether that viewer may read the object under its current sharing policy and
+     * returns the object's authorized source namespace/app; the AI service token alone is only the caller identity
+     * (explicitly delegated via X-OV-Viewer-Subject), never proof of the person's access.
      */
-    async function access(mediaId, { owner = null } = {}) {
+    async function accessDecision(mediaId, { owner = null } = {}) {
         if (!configured()) throw Object.assign(new Error('OpenVibe.Media is not configured'), { status: 503, code: 'media.unavailable' });
         if (!/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(mediaId || ''))) throw Object.assign(new Error('not a Media object id'), { status: 422, code: 'media.invalid' });
         const auth = await tokenClient().authHeaders();
-        const subject = owner && SUBJECT_RE.test(owner) ? { 'X-OV-Subject': owner } : {};
+        const viewer = owner && SUBJECT_RE.test(owner) ? { 'X-OV-Viewer-Subject': owner } : {};
         let res;
         try {
             res = await fetchImpl(`${baseUrl}/api/v1/transcripts/access`, {
-                method: 'POST', headers: { ...auth, ...subject, 'Content-Type': 'application/json', Accept: 'application/json' },
+                method: 'POST', headers: { ...auth, ...viewer, 'Content-Type': 'application/json', Accept: 'application/json' },
                 body: JSON.stringify({ objects: [{ object_id: String(mediaId) }] }), signal: AbortSignal.timeout(30000),
             });
         } catch (err) {
@@ -121,7 +122,11 @@ function createMediaStore({ config, env = process.env, fetchImpl = globalThis.fe
             throw Object.assign(new Error(`Media access check answered ${res.status}`), { status: 503, code: 'media.unavailable' });
         }
         const row = body && Array.isArray(body.results) ? body.results[0] : null;
-        return Boolean(row && row.allowed === true && row.object_id === String(mediaId));
+        if (!row || row.allowed !== true || row.object_id !== String(mediaId)) return null;
+        return row;
+    }
+    async function access(mediaId, { owner = null } = {}) {
+        return Boolean(await accessDecision(mediaId, { owner }));
     }
 
     /**
@@ -134,12 +139,15 @@ function createMediaStore({ config, env = process.env, fetchImpl = globalThis.fe
     async function downloadUrl(mediaId, { owner = null, ttl = 300 } = {}) {
         if (!configured()) throw Object.assign(new Error('OpenVibe.Media is not configured'), { status: 503, code: 'media.unavailable' });
         if (!/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(mediaId || ''))) throw Object.assign(new Error('not a Media object id'), { status: 422, code: 'media.invalid' });
-        if (!await access(mediaId, { owner })) {
+        const decision = await accessDecision(mediaId, { owner });
+        if (!decision) {
             throw Object.assign(new Error('OpenVibe.Media does not have that object, or the requester may not read it'), { status: 404, code: 'media.not_readable' });
         }
+        // The object lives in its own tenant/namespace (e.g. a Live VOD in 'live'), authorized by the decision above.
+        const sourceApp = /^[a-z][a-z0-9-]{1,31}$/.test(String(decision.app_id || '')) ? String(decision.app_id) : app;
         const auth = await tokenClient().authHeaders();
         const subject = owner && SUBJECT_RE.test(owner) ? { 'X-OV-Subject': owner } : {};
-        const body = await call(`${baseUrl}/api/v2/${encodeURIComponent(app)}/objects/${encodeURIComponent(mediaId)}/download?format=json&ttl=${Math.max(30, Math.min(3600, Number(ttl) || 300))}`, {
+        const body = await call(`${baseUrl}/api/v2/${encodeURIComponent(sourceApp)}/objects/${encodeURIComponent(mediaId)}/download?format=json&ttl=${Math.max(30, Math.min(3600, Number(ttl) || 300))}`, {
             method: 'GET', headers: { ...auth, ...subject, Accept: 'application/json' },
         });
         if (!body.url) throw Object.assign(new Error('Media did not sign the object'), { status: 503, code: 'media.unavailable' });
@@ -154,9 +162,12 @@ function createMediaStore({ config, env = process.env, fetchImpl = globalThis.fe
     async function object(mediaId, { owner = null } = {}) {
         if (!configured()) throw Object.assign(new Error('OpenVibe.Media is not configured'), { status: 503, code: 'media.unavailable' });
         if (!/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(mediaId || ''))) throw Object.assign(new Error('not a Media object id'), { status: 422, code: 'media.invalid' });
+        const decision = await accessDecision(mediaId, { owner });
+        if (!decision) throw Object.assign(new Error('OpenVibe.Media does not have that object, or the requester may not read it'), { status: 404, code: 'media.not_readable' });
+        const sourceApp = /^[a-z][a-z0-9-]{1,31}$/.test(String(decision.app_id || '')) ? String(decision.app_id) : app;
         const auth = await tokenClient().authHeaders();
         const subject = owner && SUBJECT_RE.test(owner) ? { 'X-OV-Subject': owner } : {};
-        return call(`${baseUrl}/api/v2/${encodeURIComponent(app)}/objects/${encodeURIComponent(mediaId)}`, {
+        return call(`${baseUrl}/api/v2/${encodeURIComponent(sourceApp)}/objects/${encodeURIComponent(mediaId)}`, {
             method: 'GET', headers: { ...auth, ...subject, Accept: 'application/json' },
         });
     }

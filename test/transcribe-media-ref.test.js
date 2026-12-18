@@ -10,7 +10,7 @@ const t = suite('transcribe-media-ref');
 const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
 const MED = 'med_0123456789ABCDEFGHJKMNPQRS';
 const tok = token('live', ALL, { extra: { on_behalf_of: PERSON } });
-let h; let media; let base; let allowed = true; let seq = 0; const calls = [];
+let h; let media; let base; let allowed = true; let seq = 0; const calls = []; const accessCalls = [];
 
 t.test('boot with internal Media origin and an access-checking object store stand-in', async () => {
     media = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes' }); res.end(Buffer.alloc(4096, 1)); });
@@ -20,6 +20,10 @@ t.test('boot with internal Media origin and an access-checking object store stan
         configured: () => true,
         publicUrl: () => base,
         async put() { throw new Error('not used'); },
+        async access(id, opts = {}) {
+            accessCalls.push({ id: String(id), owner: opts.owner || null });
+            return allowed;
+        },
         async downloadUrl(id, opts = {}) {
             calls.push({ id: String(id), owner: opts.owner || null, seq: ++seq });
             if (!allowed) throw Object.assign(new Error('not readable'), { status: 404, code: 'media.not_readable' });
@@ -48,7 +52,7 @@ t.test('a stable media_id is resolved at processing time, stores no signed URL a
     assert.strictEqual(calls.length, 1, 'a replay does not touch Media again');
 });
 
-t.test('access withdrawn before processing fails the run without transcribing', async () => {
+t.test('access withdrawn before processing, idempotent replay or a cache hit fails without returning output', async () => {
     allowed = false;
     const r = await request(h.base, 'POST', '/api/v1/runs?wait=20000', { tok, body: { workflow: 'live.media.transcribe', input: { media_id: MED, language: 'en' } } });
     const run = r.body.run || {};
@@ -56,6 +60,21 @@ t.test('access withdrawn before processing fails the run without transcribing', 
     assert.strictEqual(run.error && run.error.code, 'media.not_readable', JSON.stringify(run.error));
     assert.strictEqual(calls.length, 2);
     assert.strictEqual(calls[1].owner, PERSON, 'processing-time access was asked as the run person again');
+
+    // An idempotent replay of the earlier succeeded run must recheck current access too.
+    const replayBody = { workflow: 'live.media.transcribe', input: { media_id: MED, language: 'en', start_sec: 0, seconds: 30 }, idempotency_key: 'idem-media-ref-1' };
+    const replayDenied = await request(h.base, 'POST', '/api/v1/runs?wait=20000', { tok, body: replayBody });
+    assert.strictEqual(replayDenied.body.code, 'media.not_readable', `denied idempotent replay: ${replayDenied.text.slice(0, 200)}`);
+    assert.ok(accessCalls.length >= 1 && accessCalls.every((c) => c.owner === PERSON), 'revalidation asks Media access as the run person');
+
+    // A cached answer for the same input is not returned before current access is checked either.
+    const origGet = h.cache.get;
+    h.cache.get = async () => ({ output: { text: 'stale cached transcript', segments: [] }, run_id: 'run_previous', model_key: 'stub-1' });
+    try {
+        const cachedDenied = await request(h.base, 'POST', '/api/v1/runs?wait=20000', { tok, body: { workflow: 'live.media.transcribe', input: { media_id: MED, language: 'en' } } });
+        assert.strictEqual(cachedDenied.body.code, 'media.not_readable', `cached result withheld: ${cachedDenied.text.slice(0, 200)}`);
+        assert.ok(!cachedDenied.text.includes('stale cached transcript'));
+    } finally { h.cache.get = origGet; }
 });
 
 t.test('done', async () => { await h.stop(); media.close(); });

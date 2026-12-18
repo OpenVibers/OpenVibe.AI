@@ -170,7 +170,11 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, lang: 'auto!' })).status, 400, 'malformed lang refused');
         assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, words: 'yes' })).status, 400, 'words must be boolean');
         assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, start_sec: -1 })).status, 400);
+        const beforeBadSeconds = w.created.length;
         assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, seconds: 36001 })).status, 400);
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, seconds: 0.4 })).status, 400, 'a subsecond limit is refused, never rounded to no limit');
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, seconds: 0 })).status, 400, 'zero is not a duration bound');
+        assert.strictEqual(w.created.length, beforeBadSeconds, 'invalid bounds create no run');
         assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: 'med_01JAB2C3D4E5F6G7H8J9K0MNPR' })).status, 404, 'an unreadable object is refused before any run');
         // The same idempotency key gets the same stable object input on every request, even though a fresh signed URL
         // would differ each time; no short-lived signature is stored in the run input.

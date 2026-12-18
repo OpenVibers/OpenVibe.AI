@@ -287,8 +287,9 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (b.start_sec != null && !(Number.isFinite(Number(b.start_sec)) && Number(b.start_sec) >= 0 && Number(b.start_sec) <= 36000)) {
             return bad(res, 'start_sec must be a number from 0 to 36000');
         }
-        if (b.seconds != null && !(Number.isFinite(Number(b.seconds)) && Number(b.seconds) >= 0 && Number(b.seconds) <= 36000)) {
-            return bad(res, 'seconds must be a number from 0 to 36000');
+        if (b.seconds != null) {
+            const secs = Number(b.seconds);
+            if (!Number.isInteger(secs) || secs < 1 || secs > 36000) return bad(res, 'seconds must be a whole number from 1 to 36000');
         }
         if (b.low_power !== undefined && typeof b.low_power !== 'boolean') return bad(res, 'low_power must be true or false');
         if (!await ensureReadable(req, res, objectId)) return;
@@ -296,7 +297,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         // input carries no short-lived signature and the same idempotency key stays identical across re-signing.
         const input = { media_id: objectId, language: lang, words: b.words === true };
         if (b.start_sec != null) input.start_sec = Number(b.start_sec);
-        if (b.seconds != null) input.seconds = Math.round(Number(b.seconds));
+        if (b.seconds != null) input.seconds = Number(b.seconds);
         if (b.low_power === true) input.low_power = true;
         try {
             const run = await runOnce(req, res, 'live.media.transcribe', input);

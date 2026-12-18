@@ -330,6 +330,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 if (prev.input_hash !== inputHash || prev.workflow_key !== wf.key || stableStringify(prevPin) !== stableStringify(pinned)) {
                     throw new AiError(409, 'idempotency.conflict', 'this idempotency_key was used with a different workflow, input or route');
                 }
+                if (typeof engine.authorizeCachedInput === 'function') {
+                    const replayPerson = principal.kind === 'user' ? String(principal.subject && principal.subject.id || '')
+                        : (body.on_behalf_of && body.on_behalf_of.type === 'user' && body.on_behalf_of.id ? String(body.on_behalf_of.id) : (principal.onBehalfOf || null));
+                    await engine.authorizeCachedInput(wf, input, { onBehalfOf: replayPerson || null });
+                }
                 return { run: decode(prev), created: false, promise: inflight.get(prev.id) ? inflight.get(prev.id).promise : null };
             }
         }
@@ -616,6 +621,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const home = stored && wf.key === 'ai.embed' && !input.compat_routing ? await embeddingHome() : null;
             const hit = home && stored.model_key !== home ? null : stored;   // a miss: the new answer takes its place
             if (hit) {
+                if (typeof engine.authorizeCachedInput === 'function') await engine.authorizeCachedInput(wf, input, ctx);
                 const cacheExplain = { objective: 'cache', reasons: ["the answer was already in this scope's cache; no provider was called"], paid_by: 'cache', selected: null, candidates: [], attempts: [] };
                 await db.tx(async () => {
                     await db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, template_key, template_version, route_key, route_version, status, requester_type, requester_id, on_behalf_of, attribution,

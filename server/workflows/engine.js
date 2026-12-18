@@ -819,7 +819,27 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         };
     }
 
-    return { execute, prepareBatch, narrowCitations, research: () => megasource() };
+    /**
+     * A cache/idempotency hit for a workflow whose input names a Media object must recheck the requester's current
+     * access before returning stored output (a source can be withdrawn after a previous run was cached).
+     */
+    async function authorizeCachedInput(wf, input, ctx) {
+        if (!wf || wf.key !== 'live.media.transcribe' || !input || input.media_id == null) return;
+        const mediaId = String(input.media_id);
+        if (!/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(mediaId)) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that object, or the requester may not read it');
+        if (!mediaStore || typeof mediaStore.access !== 'function') throw new AiError(503, 'media.unavailable', 'OpenVibe.Media is not configured on this service');
+        const owner = typeof (ctx && ctx.onBehalfOf) === 'string' ? ctx.onBehalfOf : (ctx && ctx.onBehalfOf && ctx.onBehalfOf.id) || null;
+        let allowed;
+        try { allowed = await mediaStore.access(mediaId, { owner }); }
+        catch (err) {
+            const status = err && err.status === 404 ? 404 : (err && err.status === 403 ? 403 : 503);
+            const code = status === 404 ? 'media.not_readable' : (status === 403 ? 'media.forbidden' : 'media.unavailable');
+            throw new AiError(status, code, (err && err.message) || 'Media could not check access');
+        }
+        if (!allowed) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that object, or the requester may not read it');
+    }
+
+    return { execute, prepareBatch, narrowCitations, research: () => megasource(), authorizeCachedInput };
 }
 
 module.exports = { createEngine, narrowCitations, collectCited, collectGaps, groundingOf };
