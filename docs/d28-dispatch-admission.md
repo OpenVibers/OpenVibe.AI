@@ -18,3 +18,20 @@ Local contract test (no database/provider access, production settings, or spend)
 ```sh
 node --test test/d28-dispatch-budget.test.js
 ```
+
+## Optional shadow lineage (no dispatch)
+
+The default is off. `AI_D28_SHADOW_LINEAGE=1` only opts in to local metadata for
+new, verified, nondelegated `svc:live` runs of the matching active one-step
+`live.rundown.topic` generate workflow. It does not change provider selection,
+limits, charges, API output, or retry behavior. The shadow table holds only a run
+ID and a server-generated operation UUID. An explicit retry can inherit it only
+from a stored parent in the same service and workflow version. A missing link
+means unknown, including legacy parents and workflow versions that changed; a
+new request without an idempotency key still gets its own run.
+
+The optional insert uses a bounded savepoint inside the run's transaction. A
+missing or locked shadow table does not prevent the existing run. Run pruning
+deletes that run's link without deleting the inherited identity on a surviving
+retry. This is not a durable payment fence after every run has been pruned. No
+shadow state authorizes a provider call or mutates a credit or cash ledger.

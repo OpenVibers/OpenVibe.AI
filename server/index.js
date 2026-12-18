@@ -207,7 +207,9 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     const batchRef = {};
     // "You start it, your Vibes pay" (12-11): who let which service spend their Vibes on AI (server/spend-consents.js).
     const spendConsents = require('./spend-consents').createSpendConsents({ db, clock });
-    const runs = createRuns({ choices, db, registry, engine, cache, quotas, config, clock, log, userModules, credentials, preferences, tiers, projectSecrets, pool, runBudgets, credits: creditsRef, community, presets, receipts, abuse, webhooks, batch: batchRef, spendConsents, ownerConfig, caps: taskKindCaps,
+    const shadowLineage = env.AI_D28_SHADOW_LINEAGE === '1'
+        ? require('./budget/shadow-lineage').createShadowLineage({ db }) : null;
+    const runs = createRuns({ choices, db, registry, engine, shadowLineage, cache, quotas, config, clock, log, userModules, credentials, preferences, tiers, projectSecrets, pool, runBudgets, credits: creditsRef, community, presets, receipts, abuse, webhooks, batch: batchRef, spendConsents, ownerConfig, caps: taskKindCaps,
         // BA2: a run that waits for a provider's batch answer is not interrupted by a restart: it stays
         // queued until the batcher finishes it (the provider is still working on it).
         batchWaiting: async (runId) => {
