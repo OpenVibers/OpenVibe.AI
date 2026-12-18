@@ -388,6 +388,8 @@ function load(env = process.env) {
         // Let routes fall back to the deterministic stub when every real provider fails.
         // Off in production: synthetic output must never stand in for a real answer there.
         stubFallback: bool(env.AI_STUB_FALLBACK, !isProduction),
+        // Live speech streaming (Review 5): default off; AI_AUDIO_STREAM=1 enables /v1/audio/stream.
+        audioStreamEnabled: bool(env.AI_AUDIO_STREAM, false),
 
         pricing: {
             table: pricing,

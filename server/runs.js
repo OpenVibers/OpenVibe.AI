@@ -1480,6 +1480,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // Account the spent tokens/cost as before, but always roll up the finished attempts (the failed
             // ones included) into provider_stats_daily/placement_state: a run that answered nothing still
             // tells the router a provider was unhealthy.
+            // Ambiguous failures settle (10:56): attempts reached providers, so a zero spend
+            // is not proof of no charge -- the hold settles at spent and stays reconcilable.
+            // Confirmed non-dispatch never reaches here (all-skipped accounts nothing and
+            // the finally above releases the hold).
             if (reserved && logged.some((e) => e.status !== 'skipped')) await quotas.account(ctx, reserved, { provider: 'mixed', model: '', tokensIn: spent.ti, tokensOut: spent.tout, cost: spent.c, attempts: logged, writeUsage: Boolean(spent.ti || spent.tout), runId: id, traceId: row.trace_id, hold });
             // A run that broke still spent (a refused turn, a half-written answer): it goes on the budget too.
             if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: Number(spent.ti) + Number(spent.tout), cost: Number(spent.c) });
