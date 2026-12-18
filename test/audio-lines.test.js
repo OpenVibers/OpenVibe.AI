@@ -54,13 +54,13 @@ function fakeDb({ failRun = false, failReadOnce = false, interfere = null } = {}
     };
 }
 
-async function startWorld({ failWorkflow = null, failStore = false, failReadOnce = false, interfere = null, withDb = false, principal = null, objectOwner = undefined, objectShape = undefined } = {}) {
+async function startWorld({ failWorkflow = null, failStore = false, failReadOnce = false, interfere = null, withDb = false, principal = null, objectOwner = undefined, objectShape = undefined, accessAllowed = null } = {}) {
     const created = [];
     let seq = 0;
     const runs = {
-        async create(body) {
+        async create(body, principal, opts = {}) {
             const id = `run_${++seq}`;
-            created.push({ id, body });
+            created.push({ id, body, opts });
             return { created: true, id };
         },
         async wait(c) {
@@ -74,6 +74,13 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
             if (rec.body.workflow === 'ai.translate') {
                 return { id: c.id, status: 'succeeded', output: { translations: rec.body.input.texts.map((t) => `ES:${t}`) }, usage: { attempts: 1, cost_usd: 0.001 } };
             }
+            if (rec.body.workflow === 'live.media.transcribe') {
+                return { id: c.id, status: 'succeeded', output: {
+                    text: 'hello world',
+                    language: rec.body.input.language === 'auto' ? 'en' : rec.body.input.language,
+                    segments: [{ start: 0, end: 1, text: 'hello', ...(rec.body.input.words ? { words: [{ start: 0, end: 0.5, text: 'hello' }] } : {}) }, { start: 1, end: 2, text: 'world' }],
+                }, usage: { attempts: 1, cost_usd: 0.002 } };
+            }
             throw new Error(`unexpected workflow ${rec.body.workflow}`);
         },
         async explained(run) { return { ...run, explained: true }; },
@@ -84,8 +91,14 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
     app.use(express.json({ limit: '4mb' }));
     // Media decides readability (the router asks as the run's owner): this object reads, any other
     // med_ id 404s — the review's access-binding checks ride on that line.
-    const mediaCalls = { download: [], object: [] };
+    const mediaCalls = { access: [], download: [], object: [] };
     const mediaStore = {
+        async access(id, opts = {}) {
+            mediaCalls.access.push({ id: String(id), owner: opts.owner || null });
+            if (String(id) !== OID) return false;
+            if (typeof accessAllowed === 'function') return Boolean(await accessAllowed(String(id), opts.owner || null));
+            return accessAllowed !== false;
+        },
         async downloadUrl(id, opts = {}) {
             mediaCalls.download.push({ id: String(id), owner: opts.owner || null });
             if (String(id) === OID) return 'https://media.test/signed';
@@ -131,6 +144,72 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         60);
     assert.strictEqual(placed.length, 1, 'the note is placed');
     assert.ok(placed[0].start >= 8.35 && placed[0].end <= 22, `the cue sits in the silence (${placed[0].start}..${placed[0].end})`);
+
+    // Transcribe: one Media object through its authorized signed bytes URL and live.media.transcribe.
+    {
+        const w = await startWorld();
+        let r = await w.call('/v1/audio/transcribe', { object_id: OID, lang: 'auto', words: true, start_sec: 1, seconds: 30 });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.strictEqual(r.body.object_id, OID);
+        assert.strictEqual(r.body.lang, 'auto');
+        assert.strictEqual(r.body.language, 'en');
+        assert.strictEqual(r.body.text, 'hello world');
+        assert.deepStrictEqual(r.body.segments[0].words, [{ start: 0, end: 0.5, text: 'hello' }]);
+        assert.ok(r.body.run_id);
+        assert.strictEqual(w.created.length, 1);
+        assert.strictEqual(w.created[0].body.workflow, 'live.media.transcribe');
+        assert.deepStrictEqual(w.created[0].body.input, { media_id: OID, language: 'auto', words: true, start_sec: 1, seconds: 30 });
+        assert.ok(!('media_url' in w.created[0].body.input), 'the stored run input carries the stable object id, never a signed URL');
+        assert.deepStrictEqual(w.mediaCalls.access, [{ id: OID, owner: null }], 'Media access was asked as the requester before any run');
+        assert.strictEqual(w.mediaCalls.download.length, 0, 'the route does not sign a URL before the run');
+        r = await w.call('/v1/audio/transcribe', { object_id: OID, language: 'pt-BR' });
+        assert.strictEqual(r.status, 200);
+        assert.strictEqual(w.created[1].body.input.language, 'pt-br');
+        assert.strictEqual(w.created[1].body.input.words, false);
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { lang: 'en' })).status, 400, 'object_id is required');
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, lang: 'auto!' })).status, 400, 'malformed lang refused');
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, words: 'yes' })).status, 400, 'words must be boolean');
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, start_sec: -1 })).status, 400);
+        const beforeBadSeconds = w.created.length;
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, seconds: 36001 })).status, 400);
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, seconds: 0.4 })).status, 400, 'a subsecond limit is refused, never rounded to no limit');
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, seconds: 0 })).status, 400, 'zero is not a duration bound');
+        assert.strictEqual(w.created.length, beforeBadSeconds, 'invalid bounds create no run');
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: 'med_01JAB2C3D4E5F6G7H8J9K0MNPR' })).status, 404, 'an unreadable object is refused before any run');
+        // The same idempotency key gets the same stable object input on every request, even though a fresh signed URL
+        // would differ each time; no short-lived signature is stored in the run input.
+        let r1 = await w.call('/v1/audio/transcribe', { object_id: OID, lang: 'en' }, { 'idempotency-key': 'same-key-123' });
+        let r2 = await w.call('/v1/audio/transcribe', { object_id: OID, lang: 'en' }, { 'idempotency-key': 'same-key-123' });
+        assert.strictEqual(r1.status, 200); assert.strictEqual(r2.status, 200);
+        assert.deepStrictEqual(w.created.at(-2).body.input, w.created.at(-1).body.input, 'the same object request keeps an identical input across calls');
+        assert.deepStrictEqual(w.created.at(-1).body.input, { media_id: OID, language: 'en', words: false });
+        await w.close();
+        const failed = await startWorld({ failWorkflow: 'live.media.transcribe' });
+        assert.strictEqual((await failed.call('/v1/audio/transcribe', { object_id: OID })).status, 503, 'a failed transcription run maps to 503');
+        await failed.close();
+    }
+
+    // App-granted AI call: Media access is asked as the requester (the verified person on the app token), never as
+    // the AI service, and a refused object stops before any transcription run starts.
+    {
+        const VICTIM = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+        const APP = { kind: 'app', sub: 'app:app_01JAB2C3D4E5F6G7H8J9K0MNPQ', subject: { type: 'project', id: 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ' }, appId: 'app_01JAB2C3D4E5F6G7H8J9K0MNPQ', projectId: 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', env: 'production', onBehalfOf: VICTIM };
+        let w = await startWorld({ principal: APP, accessAllowed: () => false });
+        let r = await w.call('/v1/audio/transcribe', { object_id: OID, lang: 'en' });
+        assert.strictEqual(r.status, 404, `an unreadable object is refused (${JSON.stringify(r.body)})`);
+        assert.strictEqual(w.created.length, 0, 'no transcription run starts when Media refuses the requester');
+        assert.deepStrictEqual(w.mediaCalls.access, [{ id: OID, owner: VICTIM }], 'Media access check ran as the requester person, not the AI service');
+        assert.strictEqual(w.mediaCalls.download.length, 0, 'no AI-service download URL was signed');
+        await w.close();
+        w = await startWorld({ principal: APP, accessAllowed: () => true });
+        r = await w.call('/v1/audio/transcribe', { object_id: OID, lang: 'en' });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.strictEqual(w.created[0].body.on_behalf_of, undefined, 'the app run keeps billing attribution on its project, not the viewer');
+        assert.deepStrictEqual(w.created[0].body.attribution, { service: 'network', type: 'project', id: APP.projectId });
+        assert.strictEqual(w.created[0].opts.mediaViewer, VICTIM, 'the verified Media viewer is bound separately for processing-time access');
+        assert.deepStrictEqual(w.created[0].body.input, { media_id: OID, language: 'en', words: false });
+        await w.close();
+    }
 
     // Descriptions: sounds only, no runs made.
     {
@@ -300,7 +379,7 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         assert.strictEqual(r.status, 403, 'a body on_behalf_of naming the owner confers no write authority');
         assert.ok(w.mediaCalls.object.length >= 1 && w.mediaCalls.object.every((c) => c.owner === null), `Media was asked as nobody, not the spoofed body (${JSON.stringify(w.mediaCalls.object)})`);
         r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es', on_behalf_of: { id: VICTIM } });
-        assert.ok(w.mediaCalls.download.every((c) => c.owner === null), 'reads likewise ignore the body attribution');
+        assert.ok(w.mediaCalls.access.every((c) => c.owner === null), 'reads likewise ignore the body attribution');
         await w.close();
 
         w = await startWorld({ withDb: true, principal: { kind: 'user', subject: { type: 'user', id: VICTIM } }, objectOwner: VICTIM });
