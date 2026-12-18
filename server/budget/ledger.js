@@ -11,16 +11,27 @@ const bail = (message) => { throw new TypeError(message); };
 // As yet not connected to the dispatcher. Amounts are integer microdollars;
 // reserve callers must supply a priced upper bound, not a predicted mean.
 function createCreditLedger({ db, clock = Date }) {
+    if (typeof db?.inTransaction !== 'function' || typeof db.tx !== 'function') {
+        bail('credit ledger requires the transaction-aware SDK root db handle');
+    }
     const lock = db.prepare('SELECT id FROM budget_admission_guard WHERE id = 1 FOR UPDATE');
     const get = db.prepare('SELECT * FROM budget_credit_attempts WHERE attempt_id = ?');
     const getBalance = db.prepare('SELECT * FROM budget_credit_balances WHERE account_id = ? AND grant_id = ?');
     const grantList = db.prepare('SELECT * FROM budget_credit_balances WHERE account_id = ? AND expiry_ms > ? AND expiry_ms >= ? ORDER BY expiry_ms, grant_id');
-    const serial = (fn) => db.tx(async () => {
-        if (!(await lock.get())) throw new Error('budget ledger is not initialized');
-        const now = clock.now();
-        if (!isAmount(now)) throw new Error('invalid budget ledger clock');
-        return fn(now);
-    });
+    async function serial(fn) {
+        // The SDK silently makes nested root-db transactions savepoints. Never
+        // acknowledge an admission or settlement an outer caller can roll back.
+        if (db.inTransaction() !== false) throw new Error('credit ledger requires an outermost transaction');
+        return db.tx(async () => {
+            // Statements are prepared on this root handle, so ambient binding
+            // must actually be active on it inside the guarded transaction.
+            if (db.inTransaction() !== true) throw new Error('credit ledger requires SDK ambient mode');
+            if (!(await lock.get())) throw new Error('budget ledger is not initialized');
+            const now = clock.now();
+            if (!isAmount(now)) throw new Error('invalid budget ledger clock');
+            return fn(now);
+        });
+    }
 
     async function observe({ account, grant, observedAt, expiresAt, remaining, includedBefore = 0 }) {
         if (![account, grant].every(isKey) || ![observedAt, expiresAt, remaining, includedBefore].every(isAmount)

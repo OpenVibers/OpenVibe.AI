@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { suite } = require('./helpers');
 const { testDb } = require('./db');
+const { createDb } = require('openvibe-sdk/db');
 const { createCreditLedger } = require('../server/budget/ledger');
 
 const t = suite('d28 ledger');
@@ -111,6 +112,56 @@ t.test('a current-day balance refresh does not restart the used pace; unused cre
         now = expiresAt;
         assert.equal((await reserve('new-period-no-attestation', 1)).reason, 'insufficient');
     } finally { await fixture.close(); }
+});
+
+t.test('only an outermost SDK transaction can acknowledge a credit ledger mutation', async () => {
+    const fixture = await testDb();
+    try {
+        const { db } = fixture;
+        const now = Date.parse('2026-12-18T00:00:00Z');
+        const ledger = createCreditLedger({ db, clock: { now: () => now } });
+        const observe = (grant) => ledger.observe({ account: 'demo', grant, observedAt: now,
+            expiresAt: now + day, remaining: 500 });
+        const reserve = (attempt) => ledger.reserve({ account: 'demo', attempt, estimate: 50, minExpiresAt: now + 1000 });
+        const read = (attempt) => db.prepare('SELECT state FROM budget_credit_attempts WHERE attempt_id = ?').get(attempt);
+        assert.equal(db.inTransaction(), false);
+        assert.equal(await observe('baseline'), true);
+        const ordinary = await reserve('ordinary');
+        assert.equal(ordinary.ok, true);
+        assert.equal((await read('ordinary')).state, 'held', 'ordinary authorization is present after commit');
+
+        await assert.rejects(db.tx(async (scoped) => {
+            assert.equal(db.inTransaction(), true);
+            assert.equal(scoped.inTransaction, undefined);
+            assert.throws(() => createCreditLedger({ db: scoped }), /SDK root db handle/);
+            await assert.rejects(observe('not-written'), /outermost transaction/);
+            await assert.rejects(reserve('not-authorized'), /outermost transaction/);
+            await assert.rejects(ledger.settle('ordinary', 45), /outermost transaction/);
+            await assert.rejects(ledger.releaseNoCharge('ordinary'), /outermost transaction/);
+            assert.equal(await read('not-authorized') == null, true, 'the nested operation cannot even write a savepoint hold');
+            assert.equal((await read('ordinary')).state, 'held');
+            throw new Error('force outer rollback');
+        }), /force outer rollback/);
+        assert.equal(db.inTransaction(), false);
+        assert.equal(await read('not-authorized') == null, true);
+        assert.equal(await db.prepare('SELECT 1 FROM budget_credit_balances WHERE grant_id = ?').get('not-written') == null, true);
+        assert.deepEqual(await ledger.settle('ordinary', 45), { ok: true, exceededEstimate: false });
+        assert.equal((await read('ordinary')).state, 'settled');
+        assert.equal((await reserve('ordinary-release')).ok, true);
+        assert.equal((await ledger.releaseNoCharge('ordinary-release')).ok, true);
+        assert.equal((await read('ordinary-release')).state, 'released');
+    } finally { await fixture.close(); }
+
+    // On this real SDK handle, inTransaction() stays false even in tx. Detect
+    // that before reading the advisory row; prepared root statements would not
+    // be attached to the transaction connection with ambient mode disabled.
+    const db = createDb({ pglite: true, ambient: false });
+    try {
+        const ledger = createCreditLedger({ db });
+        assert.equal(db.inTransaction(), false);
+        await assert.rejects(ledger.reserve({ account: 'demo', attempt: 'no-ambient', estimate: 50,
+            minExpiresAt: Date.now() + 1000 }), /requires SDK ambient mode/);
+    } finally { await db.close(); }
 });
 
 t.run();

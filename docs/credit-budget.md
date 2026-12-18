@@ -40,6 +40,9 @@ credit carries to a new grant. The v1 dispatch contract additionally requires ab
 `minExpiresAt` (UTC epoch milliseconds) at reserve: the transaction selects only grants
 with at least that lifetime and replies with the exact attempt, account, priced estimate,
 grant identity and expiry. A caller must still recheck the lifetime before opening the wire.
+Only call this ledger on the ambient-enabled SDK root database handle, outside any
+existing transaction. SDK savepoints are not durable commits; nested mutation calls
+must fail instead of returning a reservation, release or settlement receipt.
 Cancellation is best effort and cannot prove the database did not commit after a lost reply.
 Until verified observation ingestion and route-key-to-billing-org binding are wired and
 tested, the ledger is not an authority for real traffic.
