@@ -22,6 +22,14 @@
  *     cues), or { found: false } when nothing has been built for it yet. Describing and translating
  *     store their track as they answer (audio_tracks), so a track built once reads back for free.
  *
+ *   POST /v1/audio/transcribe    { object_id, lang?='auto', words?, start_sec?, seconds? }
+ *     -> { object_id, lang, language, text, segments (with optional word timings), run_id }
+ *     Transcribes one Media object's audio through live.media.transcribe (the same physical bytes
+ *     and cache as the OpenAI-shaped /v1/audio/transcriptions). Media confirms the requester (the
+ *     verified person on whose behalf the call runs, else nobody) may read the object before any run
+ *     and again at processing time; the run stores only the stable media_id, never a signed URL. The
+ *     transcript is never stored as a shared track.
+ *
  * Auth and attribution exactly as /v1/audio/speech: an app's token (ai.app.run, its project pays)
  * or a first-party service's (ai.run.create); a person runs only for themselves.
  */
@@ -67,7 +75,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         let body = { workflow, input, idempotency_key };
         // A body on_behalf_of is forwarded only when it IS the verified attribution (below): a caller
         // naming someone else in the body gains nothing — not attribution, not Media access (re-check).
-        if (b.on_behalf_of != null) {
+        if (req.principal.kind !== 'app' && b.on_behalf_of != null) {
             const oboId = typeof b.on_behalf_of === 'string' ? b.on_behalf_of : (b.on_behalf_of && typeof b.on_behalf_of === 'object' ? b.on_behalf_of.id : null);
             if (oboId && oboId === verifiedOwner(req)) body = { ...body, on_behalf_of: b.on_behalf_of };
         }
@@ -78,9 +86,13 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             body = { ...body, on_behalf_of: obo };
         }
         if (req.principal.kind === 'app') body = { ...body, attribution: appAttribution(req.principal) };
+        // The verified Media viewer travels separately from billing attribution/on_behalf_of; an app token granted for a
+        // person (authorization-code flow) keeps its project attribution while Media access is asked as that person.
+        const viewer = workflow === 'live.media.transcribe' ? verifiedOwner(req) : undefined;
         let run;
         try {
-            const created = await runs.create(body, req.principal, { trace: req.ov && req.ov.traceId, requestId: req.ov && req.ov.requestId, abuse: req.abuse });
+            const created = await runs.create(body, req.principal, { trace: req.ov && req.ov.traceId, requestId: req.ov && req.ov.requestId, abuse: req.abuse,
+                ...(workflow === 'live.media.transcribe' ? { mediaViewer: viewer } : {}) });
             res.locals.inferenceAdmitted = true;
             if (created.created === false) res.setHeader('x-openvibe-replayed', '1');
             run = await runs.explained(await runs.wait(created, Math.max(config.runs.maxWaitMs, 120000)));
@@ -93,7 +105,8 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (run.status === 'failed' || run.status === 'cancelled') {
             const code = (run.error && run.error.code) || 'run.failed';
             const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) ? 429
-                : code === 'ai.model_not_found' ? 404
+                : code === 'ai.model_not_found' || code === 'media.not_readable' ? 404
+                : code === 'media.forbidden' ? 403
                 : code === 'ai.model_unavailable' ? 400 : 503;
             throw { status, code, message: (run.error && run.error.detail) || code, runId: run.id };
         }
@@ -126,13 +139,19 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
      * tracks on objects it has no Media access to. Fails closed when Media is not wired.
      */
     async function ensureReadable(req, res, objectId) {
-        if (!mediaStore) {
-            log.warn('[ai] audio-lines: no mediaStore wired; refusing object access');
+        if (!mediaStore || typeof mediaStore.access !== 'function') {
+            log.warn('[ai] audio-lines: no mediaStore access check wired; refusing object access');
             openaiError(res, 404, 'OpenVibe.Media does not have that object, or the requester may not read it', 'media.not_readable');
             return false;
         }
         try {
-            await mediaStore.downloadUrl(objectId, { owner: ownerSubject(req) });
+            // Ask Media's own access check as this requester (the verified person when there is one, else nobody):
+            // the AI service's app-level grant is not proof of a person's access.
+            const allowed = await mediaStore.access(objectId, { owner: ownerSubject(req) });
+            if (!allowed) {
+                openaiError(res, 404, 'OpenVibe.Media does not have that object, or the requester may not read it', 'media.not_readable');
+                return false;
+            }
             return true;
         } catch (e) {
             const status = (e && e.status) === 503 ? 503 : 404;
@@ -258,6 +277,56 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at };
         } catch (e) { log.warn(`[ai] audio track read ${objectId}/${lang}/${kind}: ${e && e.message}`); return null; }
     }
+
+    r.post('/v1/audio/transcribe', allow, async (req, res) => {
+        const b = isObj(req.body) ? req.body : {};
+        const objectId = cleanObjectId(b.object_id);
+        if (!objectId) return bad(res, 'object_id must be a Media object id');
+        const lang = cleanLang(b.lang ?? b.language, 'auto');
+        if (!lang) return bad(res, 'lang must be a language like "en" or "pt-BR", or "auto"');
+        if (b.words !== undefined && typeof b.words !== 'boolean') return bad(res, 'words must be true or false');
+        if (b.start_sec != null && !(Number.isFinite(Number(b.start_sec)) && Number(b.start_sec) >= 0 && Number(b.start_sec) <= 36000)) {
+            return bad(res, 'start_sec must be a number from 0 to 36000');
+        }
+        if (b.seconds != null) {
+            const secs = Number(b.seconds);
+            if (!Number.isInteger(secs) || secs < 1 || secs > 36000) return bad(res, 'seconds must be a whole number from 1 to 36000');
+        }
+        if (b.low_power !== undefined && typeof b.low_power !== 'boolean') return bad(res, 'low_power must be true or false');
+        if (!await ensureReadable(req, res, objectId)) return;
+        // Stable object reference: processing resolves current Media access and the signed URL, so the stored run
+        // input carries no short-lived signature and the same idempotency key stays identical across re-signing.
+        const input = { media_id: objectId, language: lang, words: b.words === true };
+        if (b.start_sec != null) input.start_sec = Number(b.start_sec);
+        if (b.seconds != null) input.seconds = Number(b.seconds);
+        if (b.low_power === true) input.low_power = true;
+        try {
+            const run = await runOnce(req, res, 'live.media.transcribe', input);
+            if (run.id) res.setHeader('X-OpenVibe-Run-Id', run.id);
+            const out = run.output && typeof run.output === 'object' && typeof run.output.text === 'string' && Array.isArray(run.output.segments) ? run.output : null;
+            if (!out) {
+                // A stored transcript whose current Media access check withheld/denied its output must not look like an
+                // empty successful transcript: preserve the access/unavailable outcome instead.
+                try {
+                    if (typeof runs.assertTranscriptOutput === 'function') await runs.assertTranscriptOutput(run.id);
+                } catch (e) {
+                    return fail(res, { status: (e && e.status) || 503, code: (e && e.code) || 'media.unavailable', message: (e && (e.detail || e.message)) || 'Media access check failed', runId: run.id });
+                }
+                return fail(res, { status: 503, code: 'transcript.unavailable', message: 'The transcript output is unavailable', runId: run.id });
+            }
+            const segments = out.segments;
+            const text = out.text || segments.map((s) => String((s && s.text) || '').trim()).filter(Boolean).join(' ');
+            return res.status(200).json({
+                object_id: objectId,
+                lang,
+                language: typeof out.language === 'string' && out.language ? out.language : lang,
+                text,
+                segments,
+                ...(out.floor ? { floor: out.floor } : {}),
+                run_id: run.id || null,
+            });
+        } catch (e) { return fail(res, e); }
+    });
 
     r.post('/v1/audio/descriptions', allow, async (req, res) => {
         const b = isObj(req.body) ? req.body : {};
