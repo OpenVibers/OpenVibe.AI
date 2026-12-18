@@ -7,10 +7,13 @@
  * same ai.run.create cap guards the socket, segments transcribe on the local live lane
  * (concurrency-bounded there), temp WAVs are deleted per segment, and the paid Deepgram lane
  * additionally needs its own API key AND budget admission (09:48): every Deepgram segment
- * reserves quota before the provider call and settles after it, and the lane refuses to spend
- * at all when no admission hook is wired. Queued audio bytes are capped per socket
- * (audio.too_large + close past the cap); segment start times are reserved at enqueue from
- * each segment's real duration, so back-to-back WAVs never overlap. Nothing is retained:
+ * reserves its estimated dollars atomically in the quota ledger before the provider call and
+ * reconciles the actual derived-duration cost after it (10:13), and the lane refuses to spend
+ * at all when no admission hook is wired. Queued audio is capped per socket by bytes AND by
+ * segment-job count (audio.too_large + close past either cap), empty segments are refused,
+ * queued work is cancelled on close, and each flush keeps its own boundary; segment start
+ * times are reserved at enqueue from each segment's real duration, so back-to-back WAVs never
+ * overlap. Nothing is retained:
  * cues are the only output.
  *
  * Engines behind it today: the local whisper/Parakeet lane (live lane, segment decode — the same
@@ -40,6 +43,7 @@ const { WebSocketServer } = require('ws');
 const { CAPS, hasCap, isAppClaims } = require('../auth');
 
 const MAX_BUFFER_BYTES = 25 * 1024 * 1024;
+const MAX_QUEUED_JOBS = 32;   // pending segment jobs per socket (10:13): tiny segments are bounded by count, not only bytes
 const DEFAULT_SEGMENT_MS = 10000;
 
 function wavHeaderPcm16(sampleRate, dataBytes) {
@@ -52,24 +56,41 @@ function wavHeaderPcm16(sampleRate, dataBytes) {
     return buf;
 }
 
-/** Duration of a WAV buffer's audio in ms (data chunk / byte rate), or null when unreadable. */
-function wavDurationMs(buf) {
+/** What a WAV buffer actually carries: clamped data-chunk bytes and the duration derived
+ * from its own fmt fields (byte rate, else sampleRate x channels x bits/8), or null when
+ * the buffer is not a readable WAV at all (10:13: paid seconds are derived from the audio,
+ * never taken from the client's say-so). */
+function wavAudioInfo(buf) {
     try {
         if (!Buffer.isBuffer(buf) || buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF') return null;
         let byteRate = 0;
         let dataBytes = 0;
+        let channels = 0;
+        let sampleRate = 0;
+        let bits = 0;
         for (let off = 12; off + 8 <= buf.length;) {
             const id = buf.toString('ascii', off, off + 4);
             const size = buf.readUInt32LE(off + 4);
-            // fmt data layout: format(2) channels(2) sampleRate(4) byteRate(4) -- the byte
-            // rate sits 8 bytes into the chunk data, at off+16 (09:48; off+8 read the
-            // format+channels pair and made every duration nonsense).
-            if (id === 'fmt ' && size >= 12) byteRate = buf.readUInt32LE(off + 16);
-            if (id === 'data') { dataBytes = size; break; }
+            // fmt data layout: format(2)@+8 channels(2)@+10 sampleRate(4)@+12 byteRate(4)@+16
+            // blockAlign(2)@+20 bitsPerSample(2)@+22 (offsets from the chunk header at off).
+            if (id === 'fmt ' && size >= 16 && off + 24 <= buf.length) {
+                channels = buf.readUInt16LE(off + 10);
+                sampleRate = buf.readUInt32LE(off + 12);
+                byteRate = buf.readUInt32LE(off + 16);
+                bits = buf.readUInt16LE(off + 22);
+            }
+            if (id === 'data') { dataBytes = Math.min(size, buf.length - (off + 8)); break; }
             off += 8 + size + (size % 2);
         }
-        return byteRate > 0 && dataBytes > 0 ? Math.round((dataBytes / byteRate) * 1000) : null;
+        const rate = byteRate > 0 ? byteRate : (sampleRate > 0 && channels > 0 && bits > 0 ? sampleRate * channels * (bits / 8) : 0);
+        return { dataBytes, ms: rate > 0 && dataBytes > 0 ? Math.round((dataBytes / rate) * 1000) : null };
     } catch { return null; }
+}
+
+/** Duration of a WAV buffer's audio in ms (data chunk / byte rate), or null when unreadable. */
+function wavDurationMs(buf) {
+    const info = wavAudioInfo(buf);
+    return info ? info.ms : null;
 }
 
 function attachAudioStream(server, { auth, config = {}, log = console, transcribeSegment = null, app = null, enabled = false, quotas = null, admitPaidSegment = null, settlePaidSegment = null, deepgramFactory = null } = {}) {
@@ -78,10 +99,14 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
     // before it spends. Production passes `quotas` (the same reserve/account runs use); tests
     // and custom wiring may pass admit/settle hooks directly. No hook at all = the paid lane
     // refuses (defaultTranscribeSegment fails closed), never spends unbudgeted.
-    const admitPaid = admitPaidSegment || (quotas ? async ({ claims }) => {
+    const admitPaid = admitPaidSegment || (quotas ? async ({ claims, seconds }) => {
         const ctx = quotaCtxForClaims(claims);
-        const reserved = await quotas.reserve(ctx);
-        return { ctx, reserved };
+        // Reserve the segment's dollars BEFORE dispatch (10:13): the estimate rides the
+        // same ledger transaction as the request count, so concurrent segments cannot all
+        // pass one remaining-budget check against the same unspent dollars.
+        const costUsd = (Math.max(0, Number(seconds) || 0) / 60) * deepgramUsdPerMinute();
+        const reserved = await quotas.reserve(ctx, { costUsd });
+        return { ctx, reserved, costUsd };
     } : null);
     const settlePaid = settlePaidSegment || (quotas ? async ({ admission, result, seconds }) => {
         if (!admission || !admission.ctx) return;
@@ -91,7 +116,7 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
         const cost = (Math.max(0, Number(seconds) || 0) / 60) * deepgramUsdPerMinute();
         await quotas.account(admission.ctx, admission.reserved, {
             provider: 'deepgram', model: (result && result.model) || '',
-            cost, attempts: null, writeUsage: false, runId: null,
+            cost, attempts: null, reservedCostUsd: admission.costUsd || 0, runId: null,
         });
     } : null);
     const doTranscribe = transcribeSegment || defaultTranscribeSegment(config, log, { admitPaidSegment: admitPaid, settlePaidSegment: settlePaid, deepgramFactory });
@@ -155,9 +180,16 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
         async function transcribeWav(buf, segStartMs, durMsIn = null) {
             const filePath = path.join(dir, `seg-${segIndex}.wav`);
             const durMs = durMsIn ?? wavDurationMs(buf) ?? hello.segmentMs;
+            // Empty audio carries no speech and no billable seconds (10:13): refuse it
+            // before any provider is touched. Paid seconds are DERIVED from the audio
+            // itself (wavAudioInfo); an underivable duration prices nothing and the paid
+            // lane refuses below rather than trusting the client's segmentMs say-so.
+            const info = wavAudioInfo(buf);
+            if (info && info.dataBytes === 0) { const e = new Error('empty audio segment'); e.code = 'audio.empty'; throw e; }
+            const derivedSeconds = info && info.ms != null ? info.ms / 1000 : null;
             fs.writeFileSync(filePath, buf);
             try {
-                const r = await doTranscribe({ filePath, language: hello.language, engine: hello.engine, claims, seconds: durMs / 1000 });
+                const r = await doTranscribe({ filePath, language: hello.language, engine: hello.engine, claims, seconds: derivedSeconds });
                 for (const s of (r && Array.isArray(r.segments) ? r.segments : [])) {
                     const text = String((s && s.text) || '').trim();
                     if (!text) continue;
@@ -177,13 +209,13 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
                 try { fs.unlinkSync(filePath); } catch { /* */ }
             }
         }
+        let flushQueued = false;
         // Bounded queue (09:48): audio bytes waiting behind the serial chain count against a
         // cap; past it the socket is refused (audio.too_large + close) instead of buffering a
         // flood in memory. Control jobs (0 bytes) always queue behind whatever is pending.
         // Control work is bounded too (09:57): flushed sends coalesce into one pending frame
         // and bye is terminal-once, so a flush/bye flood behind a slow segment cannot grow the
         // chain without limit; the pending-control cap is the backstop for any control job.
-        let flushQueued = false;
         let byeQueued = false;
         let pendingControl = 0;
         const enqueueControl = (job) => {
@@ -195,10 +227,11 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
                 return false;
             }
             pendingControl++;
-            const run = async () => { try { await job(); } finally { pendingControl--; } };
+            const run = async () => { try { if (!closed) await job(); } finally { pendingControl--; } };
             chain = chain.then(run, run);
             return true;
         };
+        let pendingJobs = 0;
         const enqueue = (job, bytes = 0) => {
             if (closed) return false;
             if (bytes > 0 && queuedBytes + bytes > MAX_BUFFER_BYTES) {
@@ -207,8 +240,19 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
                 try { ws.close(4400, 'audio.too_large'); } catch { /* closing */ }
                 return false;
             }
+            if (pendingJobs >= MAX_QUEUED_JOBS) {
+                fail('audio.too_large', 'too many queued segments; slow down');
+                closed = true;
+                try { ws.close(4400, 'audio.too_large'); } catch { /* closing */ }
+                return false;
+            }
+            // An audio segment behind a pending flushed ack ends that flush's boundary
+            // (10:13): the next flush gets its own ack after its own audio, never the
+            // coalesced one from before the intervening segment.
+            flushQueued = false;
             queuedBytes += bytes;
-            const run = async () => { try { await job(); } finally { queuedBytes -= bytes; } };
+            pendingJobs++;
+            const run = async () => { try { if (!closed) await job(); } finally { queuedBytes -= bytes; pendingJobs--; } };
             chain = chain.then(run, run);
             return true;
         };
@@ -217,6 +261,7 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
             if (isBinary) {
                 if (!hello) { fail('audio.hello_first', 'send a hello JSON frame before audio'); return; }
                 const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+                if (!buf.length) { fail('audio.empty', 'empty audio frame'); return; }
                 if (hello.format === 'wav') {
                     // Reserve this segment's span NOW from its real duration: messages that
                     // arrive while earlier segments are still transcribing must queue behind
@@ -321,6 +366,9 @@ function defaultTranscribeSegment(config, log, { admitPaidSegment = null, settle
             // wired the lane refuses rather than spending unbudgeted. A denial (quota) throws
             // before any Deepgram call is made.
             if (!admitPaidSegment) { const e = new Error('the paid Deepgram lane needs budget admission, which is not wired on this deployment'); e.code = 'audio.budget_unavailable'; throw e; }
+            // No derived duration, no price, no dispatch (10:13): the estimate that reserves
+            // the budget comes from the audio itself, never from a client-reported span.
+            if (!(Number(seconds) > 0)) { const e = new Error('cannot price a segment whose duration cannot be derived from its audio'); e.code = 'audio.bad_segment'; throw e; }
             const admission = await admitPaidSegment({ claims, seconds });
             if (!deepgram) deepgram = deepgramFactory ? deepgramFactory({ apiKey }) : require('../providers/deepgram').createDeepgramProvider({ key: 'deepgram' }, { apiKey });
             const r = await deepgram.transcribe({ filePath, language: language || undefined });
@@ -368,4 +416,4 @@ function quotaCtxForClaims(claims) {
     return { requesterType: 'user', requesterId: personId, workflowKey: 'audio.stream', actorKey: onBehalf || `user:${personId}` };
 }
 
-module.exports = { attachAudioStream, defaultTranscribeSegment, wavDurationMs, quotaCtxForClaims, deepgramUsdPerMinute, _wavHeaderPcm16: wavHeaderPcm16 };
+module.exports = { attachAudioStream, defaultTranscribeSegment, wavDurationMs, wavAudioInfo, quotaCtxForClaims, deepgramUsdPerMinute, _wavHeaderPcm16: wavHeaderPcm16 };

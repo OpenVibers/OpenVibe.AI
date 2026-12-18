@@ -204,13 +204,14 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
     }
 
     // Deepgram settles ACTUAL duration-based cost, not $0 (09:57): 1 s at the catalog minute price.
+    // The estimate is reserved BEFORE dispatch and reconciled after (10:13).
     {
-        let settledOpts = null; let reservedCtx = null;
+        let settledOpts = null; let reservedCtx = null; let reserveOpts = null; const order = [];
         const fakeQuotas = {
-            reserve: async (ctx) => { reservedCtx = ctx; return { ok: true }; },
-            account: async (ctx, reserved, opts) => { settledOpts = opts; },
+            reserve: async (ctx, opts) => { reservedCtx = ctx; reserveOpts = opts; order.push('reserve'); return []; },
+            account: async (ctx, reserved, opts) => { settledOpts = opts; order.push('account'); },
         };
-        const dgFactory = () => ({ transcribe: async () => ({ segments: [{ start: 0, end: 0.5, text: 'paid' }], model: 'nova-3', language: 'en' }) });
+        const dgFactory = () => ({ transcribe: async () => { order.push('deepgram'); return { segments: [{ start: 0, end: 0.5, text: 'paid' }], model: 'nova-3', language: 'en' }; } });
         const server4 = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
         attachAudioStream(server4, { auth, log: { warn: () => {} }, enabled: true, config: { deepgramApiKey: 'test-key' }, quotas: fakeQuotas, deepgramFactory: dgFactory });
         await new Promise((r) => server4.listen(0, '127.0.0.1', r));
@@ -225,6 +226,10 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             await boxd.waitFor((f) => f.type === 'cue');
             assert.ok(settledOpts, 'the paid segment settles its quota account');
             assert.ok(Math.abs(settledOpts.cost - deepgramUsdPerMinute() / 60) < 1e-12, `settled cost is duration-priced at the catalog minute rate (got ${settledOpts.cost})`);
+            assert.ok(reserveOpts && Math.abs(reserveOpts.costUsd - deepgramUsdPerMinute() / 60) < 1e-12, `the reservation carries the derived 1s estimate (got ${reserveOpts && reserveOpts.costUsd})`);
+            assert.deepStrictEqual(order, ['reserve', 'deepgram', 'account'], 'dollars reserved before dispatch, reconciled after');
+            assert.ok(Math.abs(settledOpts.reservedCostUsd - deepgramUsdPerMinute() / 60) < 1e-12, 'settle reconciles against the reserved estimate');
+            assert.notStrictEqual(settledOpts.writeUsage, false, 'settle writes daily spend (no writeUsage:false)');
             assert.strictEqual(reservedCtx.workflowKey, 'audio.stream', 'the reservation rides the stream workflow key');
             wsd.close();
         } finally { server4.close(); }
@@ -250,6 +255,120 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             assert.ok(!boxz.frames.some((f) => f.type === 'error'), 'coalescing bounds control work without refusing the socket');
             try { wsz.close(); } catch { /* */ }
         } finally { s5.server.close(); }
+    }
+
+    // Empty audio is refused before any provider work (10:13): zero-length frames and
+    // header-only WAVs never reach a transcriber.
+    {
+        let stubCalls = 0;
+        const counting = async () => { stubCalls++; return { segments: [], engine: 'whisper', language: 'en' }; };
+        const s6 = await startServer(counting);
+        try {
+            const wse = new WebSocket(s6.url, { headers: { Authorization: 'Bearer good' } });
+            const boxe = collect(wse);
+            await new Promise((r) => wse.on('open', r));
+            wse.send(JSON.stringify({ type: 'hello', format: 'wav' }));
+            await boxe.waitFor((f) => f.type === 'ready');
+            const emptyErrs = () => boxe.frames.filter((f) => f.type === 'error' && f.code === 'audio.empty').length;
+            wse.send(Buffer.alloc(0));
+            await boxe.waitFor((f) => f.type === 'error' && f.code === 'audio.empty');
+            wse.send(Buffer.concat([_wavHeaderPcm16(16000, 0)]));   // header only: zero audio bytes
+            await new Promise((resolve, reject) => {
+                const t0 = Date.now();
+                const iv = setInterval(() => {
+                    if (emptyErrs() >= 2) { clearInterval(iv); resolve(); }
+                    else if (Date.now() - t0 > 4000) { clearInterval(iv); reject(new Error('second empty refusal never arrived')); }
+                }, 20);
+            });
+            assert.strictEqual(emptyErrs(), 2, 'both empty forms refused as audio.empty');
+            assert.strictEqual(stubCalls, 0, 'no transcribe work for empty audio');
+            wse.close();
+        } finally { s6.server.close(); }
+    }
+
+    // An underivable duration never reaches the paid lane (10:13): no reservation, no spend.
+    {
+        let dgCalls = 0; let reserveCalls = 0;
+        const fakeQ = { reserve: async () => { reserveCalls++; return []; }, account: async () => {} };
+        const dgF = () => ({ transcribe: async () => { dgCalls++; return { segments: [], model: 'nova-3', language: 'en' }; } });
+        const server6 = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+        attachAudioStream(server6, { auth, log: { warn: () => {} }, enabled: true, config: { deepgramApiKey: 'test-key' }, quotas: fakeQ, deepgramFactory: dgF });
+        await new Promise((r) => server6.listen(0, '127.0.0.1', r));
+        const url6 = `ws://127.0.0.1:${server6.address().port}/v1/audio/stream`;
+        try {
+            const wsg = new WebSocket(url6, { headers: { Authorization: 'Bearer good' } });
+            const boxg = collect(wsg);
+            await new Promise((r) => wsg.on('open', r));
+            wsg.send(JSON.stringify({ type: 'hello', format: 'wav', engine: 'deepgram' }));
+            await boxg.waitFor((f) => f.type === 'ready');
+            wsg.send(Buffer.from('definitely not a wav file........'));
+            const err = await boxg.waitFor((f) => f.type === 'error' && f.code === 'audio.bad_segment');
+            assert.ok(err, 'an underivable duration refuses the paid segment');
+            assert.strictEqual(dgCalls, 0, 'no provider spend on an unpriceable segment');
+            assert.strictEqual(reserveCalls, 0, 'no reservation for an unpriceable segment');
+            wsg.close();
+        } finally { server6.close(); }
+    }
+
+    // Segment-job count is bounded, not only bytes (10:13): a flood of tiny segments is refused.
+    {
+        const slow4 = async () => { await new Promise((r) => setTimeout(r, 250)); return { segments: [{ start: 0, end: 0.1, text: 'x' }], engine: 'whisper', language: 'en' }; };
+        const s7 = await startServer(slow4);
+        try {
+            const wsj = new WebSocket(s7.url, { headers: { Authorization: 'Bearer good' } });
+            const boxj = collect(wsj);
+            await new Promise((r) => wsj.on('open', r));
+            wsj.send(JSON.stringify({ type: 'hello', format: 'wav' }));
+            await boxj.waitFor((f) => f.type === 'ready');
+            const tiny = Buffer.concat([_wavHeaderPcm16(16000, 32), pcm(32)]);
+            for (let i = 0; i < 40; i++) wsj.send(tiny);
+            const err = await boxj.waitFor((f) => f.type === 'error' && f.code === 'audio.too_large', 8000);
+            assert.ok(err, 'a tiny-segment flood hits the job-count bound');
+            wsj.close();
+        } finally { s7.server.close(); }
+    }
+
+    // Queued segments never run after the socket closes (10:13).
+    {
+        let calls = 0;
+        const slow5 = async () => { calls++; await new Promise((r) => setTimeout(r, 250)); return { segments: [{ start: 0, end: 0.1, text: 'x' }], engine: 'whisper', language: 'en' }; };
+        const s8 = await startServer(slow5);
+        try {
+            const wsc = new WebSocket(s8.url, { headers: { Authorization: 'Bearer good' } });
+            const boxc = collect(wsc);
+            await new Promise((r) => wsc.on('open', r));
+            wsc.send(JSON.stringify({ type: 'hello', format: 'wav' }));
+            await boxc.waitFor((f) => f.type === 'ready');
+            const oneSeg = Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]);
+            wsc.send(oneSeg);
+            await new Promise((r) => setTimeout(r, 60));   // first segment in flight
+            wsc.send(oneSeg); wsc.send(oneSeg);            // two more queued behind it
+            wsc.close();
+            await new Promise((r) => setTimeout(r, 800));
+            assert.strictEqual(calls, 1, 'queued segments are cancelled on close, only the in-flight one ran');
+        } finally { s8.server.close(); }
+    }
+
+    // Each flush keeps its own boundary (10:13): audio between two flushes puts the second
+    // ack after its own segment, never coalesced into the first flush's ack.
+    {
+        const segStub = async () => { await new Promise((r) => setTimeout(r, 40)); return { segments: [{ start: 0, end: 0.1, text: 'seg' }], engine: 'whisper', language: 'en' }; };
+        const s9 = await startServer(segStub);
+        try {
+            const wsf = new WebSocket(s9.url, { headers: { Authorization: 'Bearer good' } });
+            const boxf = collect(wsf);
+            await new Promise((r) => wsf.on('open', r));
+            wsf.send(JSON.stringify({ type: 'hello', format: 'pcm16', sampleRate: 16000, segmentMs: 1000 }));
+            await boxf.waitFor((f) => f.type === 'ready');
+            wsf.send(pcm(16000));                          // half of segment A
+            wsf.send(JSON.stringify({ type: 'flush' }));   // remainder A + ack A queued
+            wsf.send(pcm(16000));                          // half of segment B (intervening audio)
+            wsf.send(JSON.stringify({ type: 'flush' }));   // remainder B + ack B must not coalesce into ack A
+            await boxf.waitFor((f) => boxf.frames.filter((x) => x.type === 'flushed').length >= 2, 8000);
+            const kinds = boxf.frames.filter((f) => f.type === 'cue' || f.type === 'flushed').map((f) => f.type);
+            assert.deepStrictEqual(kinds, ['cue', 'flushed', 'cue', 'flushed'], `each flush completes after its own segment (got ${JSON.stringify(kinds)})`);
+            wsf.close();
+        } finally { s9.server.close(); }
     }
 
     console.log('audio-stream: auth, hello/ready, pcm buffering + offsets, wav segments, flush, protocol errors');
