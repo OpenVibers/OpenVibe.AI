@@ -67,6 +67,18 @@ t.test('a confirmed-unbilled account releases the tier hold instead of settling 
     assert.deepStrictEqual(calls, ['release', 'settle'], 'a billed zero-cost account still settles');
 });
 
+t.test('overlapping exact and wildcard caps apply the strictest (10:56)', async () => {
+    const quotas = createQuotas(h.db, { clock });
+    await quotas.upsert({ scope_type: 'service', scope_id: 'strict1', window: 'day', max_cost_usd: 1 });
+    await quotas.upsert({ scope_type: 'service', scope_id: '*', window: 'day', max_cost_usd: 0.5 });
+    const ctxS = { requesterType: 'service', requesterId: 'strict1', workflowKey: 'audio.stream' };
+    await quotas.reserve(ctxS, { costUsd: 0.4 });
+    await assert.rejects(() => quotas.reserve(ctxS, { costUsd: 0.4 }),
+        (e) => e.code === 'quota.exceeded' && /\$0\.5 per day/.test(e.message), 'the second 0.4 is refused against the strictest $0.5 wildcard cap, not the exact $1');
+    const row = await h.db.prepare("SELECT cost_usd FROM usage_counters WHERE scope_type = 'service' AND scope_id = 'strict1' AND \"window\" = 'day'").get();
+    assert.ok(Number(row.cost_usd) <= 0.5, `the counter never exceeds the strictest cap (got ${row.cost_usd})`);
+});
+
 t.test('close', async () => { await h.close(); });
 
 t.run();

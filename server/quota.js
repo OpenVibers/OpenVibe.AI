@@ -154,7 +154,15 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         // Capped counters move their dollars through the conditional bump (10:40); the
         // read-check above is only the fast path now. Zero rows updated = a concurrent
         // reservation took the budget first: throw so the whole transaction rolls back.
-        const quotaByKey = new Map(qs.map(({ q, cid }) => [`${q.scope_type}|${cid}|${q.window}|${q.workflow_prefix || ''}`, { q, cid }]));
+        // Strictest cap wins (10:56): an exact quota and a wildcard quota for the same
+        // counter both apply -- keep the SMALLER max_cost_usd, never last-row-wins over
+        // unordered query results.
+        const quotaByKey = new Map();
+        for (const { q, cid } of qs) {
+            const key = `${q.scope_type}|${cid}|${q.window}|${q.workflow_prefix || ''}`;
+            const prev = quotaByKey.get(key);
+            if (!prev || (q.max_cost_usd != null && (prev.q.max_cost_usd == null || q.max_cost_usd < prev.q.max_cost_usd))) quotaByKey.set(key, { q, cid });
+        }
         for (const k of counted) {
             const hit = costUsd > 0 ? quotaByKey.get(`${k.scope_type}|${k.scope_id}|${k.window}|${k.workflow_prefix}`) : null;
             if (hit && hit.q.max_cost_usd != null) {

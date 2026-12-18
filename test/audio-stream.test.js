@@ -380,15 +380,16 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         } finally { s9.server.close(); }
     }
 
-    // Settle prices the provider's own duration when it reports one (10:40): the
-    // reservation was priced on the measured 1 s, the bill lands at the provider's 2 s.
+    // The paid lane sends a NORMALIZED file and prices exactly what it sends (10:56):
+    // header == bytes after ffmpeg, so the reservation on measured seconds cannot be
+    // billed differently from what was reserved.
     {
-        let settledOpts = null; let reserveOpts = null;
+        let settledOpts = null; let reserveOpts = null; let sentPath = null; let sentMeasuredMs = null;
         const fakeQuotas2 = {
             reserve: async (ctx, opts) => { reserveOpts = opts; return []; },
             account: async (ctx, reserved, opts) => { settledOpts = opts; },
         };
-        const dgFactory2 = () => ({ transcribe: async () => ({ segments: [{ start: 0, end: 2, text: 'paid2' }], model: 'nova-3', language: 'en', durationSeconds: 2 }) });
+        const dgFactory2 = () => ({ transcribe: async ({ filePath }) => { sentPath = filePath; sentMeasuredMs = wavDurationMs(require('node:fs').readFileSync(filePath)); return { segments: [{ start: 0, end: 1, text: 'paid2' }], model: 'nova-3', language: 'en' }; } });
         const server7 = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
         attachAudioStream(server7, { auth, log: { warn: () => {} }, enabled: true, config: { deepgramApiKey: 'test-key' }, quotas: fakeQuotas2, deepgramFactory: dgFactory2 });
         await new Promise((r) => server7.listen(0, '127.0.0.1', r));
@@ -402,14 +403,17 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             ws7.send(Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]));   // measured 1.0 s
             const cue = await box7.waitFor((f) => f.type === 'cue');
             assert.ok(cue, 'the paid segment cues');
-            assert.ok(Math.abs(reserveOpts.costUsd - deepgramUsdPerMinute() / 60) < 1e-12, 'reservation priced on the measured 1 s');
-            assert.ok(Math.abs(settledOpts.cost - (2 * deepgramUsdPerMinute()) / 60) < 1e-12, `settle prices the provider-reported 2 s (got ${settledOpts.cost})`);
+            assert.ok(sentPath && sentPath.endsWith('.norm.wav'), 'the provider receives the normalized file');
+            assert.strictEqual(sentMeasuredMs, 1000, 'the sent file measures exactly the reserved 1 s');
+            assert.ok(Math.abs(reserveOpts.costUsd - deepgramUsdPerMinute() / 60) < 1e-12, 'reservation priced on the normalized measured 1 s');
+            assert.ok(Math.abs(settledOpts.cost - deepgramUsdPerMinute() / 60) < 1e-12, 'settle prices the measured duration');
             assert.ok(Math.abs(settledOpts.reservedCostUsd - deepgramUsdPerMinute() / 60) < 1e-12, 'reconciled against the 1 s estimate');
             ws7.close();
         } finally { server7.close(); }
     }
 
-    // A provider failure after admission releases the reservation unbilled (10:40).
+    // An ambiguous provider failure KEEPS the reservation held (10:56): a 503 after
+    // submission is not proof of no charge, so nothing is given back.
     {
         const accountCalls = [];
         const fakeQuotas3 = {
@@ -430,12 +434,39 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             ws8.send(Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]));
             const err = await box8.waitFor((f) => f.type === 'error');
             assert.ok(err, 'the segment fails');
-            assert.strictEqual(accountCalls.length, 1, 'the reservation is reconciled exactly once');
-            assert.strictEqual(accountCalls[0].cost, 0, 'no cost settles for an unbilled failure');
-            assert.strictEqual(accountCalls[0].writeUsage, false, 'no daily usage for an unbilled failure');
-            assert.ok(Math.abs(accountCalls[0].reservedCostUsd - deepgramUsdPerMinute() / 60) < 1e-12, 'the full estimate comes back out');
+            assert.strictEqual(accountCalls.length, 0, 'an ambiguous failure keeps the hold for reconciliation (no release, no settle)');
             ws8.close();
         } finally { server8.close(); }
+    }
+
+    // Confirmed non-dispatch releases the reservation in full (10:56): provider.input
+    // proves the provider was never called.
+    {
+        const accountCalls = [];
+        const fakeQuotas4 = {
+            reserve: async () => [],
+            account: async (ctx, reserved, opts) => { accountCalls.push(opts); },
+        };
+        const dgFactory4 = () => ({ transcribe: async () => { const e = new Error('unreadable audio'); e.code = 'provider.input'; throw e; } });
+        const server9 = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+        attachAudioStream(server9, { auth, log: { warn: () => {} }, enabled: true, config: { deepgramApiKey: 'test-key' }, quotas: fakeQuotas4, deepgramFactory: dgFactory4 });
+        await new Promise((r) => server9.listen(0, '127.0.0.1', r));
+        const url9 = `ws://127.0.0.1:${server9.address().port}/v1/audio/stream`;
+        try {
+            const ws9 = new WebSocket(url9, { headers: { Authorization: 'Bearer good' } });
+            const box9 = collect(ws9);
+            await new Promise((r) => ws9.on('open', r));
+            ws9.send(JSON.stringify({ type: 'hello', format: 'wav', engine: 'deepgram' }));
+            await box9.waitFor((f) => f.type === 'ready');
+            ws9.send(Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]));
+            const err = await box9.waitFor((f) => f.type === 'error');
+            assert.ok(err, 'the segment fails');
+            assert.strictEqual(accountCalls.length, 1, 'the confirmed-unbilled reservation is reconciled once');
+            assert.strictEqual(accountCalls[0].cost, 0, 'no cost settles for a confirmed non-dispatch');
+            assert.strictEqual(accountCalls[0].writeUsage, false, 'no daily usage for a confirmed non-dispatch');
+            assert.ok(Math.abs(accountCalls[0].reservedCostUsd - deepgramUsdPerMinute() / 60) < 1e-12, 'the full estimate comes back out');
+            ws9.close();
+        } finally { server9.close(); }
     }
 
     // Duration validation happens before paid admission (10:40): a claimed span that

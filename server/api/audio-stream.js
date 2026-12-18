@@ -37,6 +37,7 @@
  * Cues are segment-final: interim refinement needs a streaming-model provider, not segment decode.
  */
 const fs = require('node:fs');
+const { execFile } = require('node:child_process');
 const os = require('node:os');
 const path = require('node:path');
 const { WebSocketServer } = require('ws');
@@ -403,6 +404,20 @@ function derivedSecondsFromFile(filePath) {
     finally { if (fd !== null) { try { fs.closeSync(fd); } catch { /* closing */ } } }
 }
 
+/** Normalize a segment to canonical 16 kHz mono PCM16 WAV (10:56): after this the header
+ * IS the bytes, so the measured duration prices exactly the file that is sent -- no
+ * header claim can bill differently from what was reserved. Null when ffmpeg is absent
+ * or fails; the caller then reserves a conservative bound instead. */
+function normalizeWav(filePath) {
+    return new Promise((resolve) => {
+        const out = `${filePath}.norm.wav`;
+        execFile('ffmpeg', ['-y', '-i', filePath, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', out], { timeout: 30000 }, (err) => {
+            if (err) { try { fs.unlinkSync(out); } catch { /* nothing to clean */ } return resolve(null); }
+            resolve(out);
+        });
+    });
+}
+
 function defaultTranscribeSegment(config, log, { admitPaidSegment = null, settlePaidSegment = null, releasePaidSegment = null, deepgramFactory = null } = {}) {
     let whisper = null;
     let deepgram = null;
@@ -425,26 +440,37 @@ function defaultTranscribeSegment(config, log, { admitPaidSegment = null, settle
                 e.code = 'audio.bad_segment';
                 throw e;
             }
-            const admission = await admitPaidSegment({ claims, seconds: measuredSeconds });
+            const normalizedPath = await normalizeWav(filePath);
+            const sendPath = normalizedPath || filePath;
+            const measuredSend = normalizedPath ? derivedSecondsFromFile(normalizedPath) : null;
+            // Reserve the measured duration of the file actually sent (10:56) -- exact
+            // after normalization; without ffmpeg, a conservative upper bound instead.
+            const reserveSeconds = measuredSend > 0 ? measuredSend : measuredSeconds * 1.25 + 1;
+            const admission = await admitPaidSegment({ claims, seconds: reserveSeconds });
             if (!deepgram) deepgram = deepgramFactory ? deepgramFactory({ apiKey }) : require('../providers/deepgram').createDeepgramProvider({ key: 'deepgram' }, { apiKey });
             try {
-                const r = await deepgram.transcribe({ filePath, language: language || undefined });
+                const r = await deepgram.transcribe({ filePath: sendPath, language: language || undefined });
                 // Reconcile against the provider's own usage when it reports one (10:40);
-                // our measured seconds are the estimate the reservation was priced on.
-                const billedSeconds = Number(r && r.durationSeconds) > 0 ? Number(r.durationSeconds) : measuredSeconds;
+                // the reservation was priced on the normalized measured seconds.
+                const billedSeconds = Number(r && r.durationSeconds) > 0 ? Number(r.durationSeconds) : (measuredSend > 0 ? measuredSend : measuredSeconds);
                 if (settlePaidSegment) {
                     try { await settlePaidSegment({ admission, result: r, seconds: billedSeconds }); }
                     catch (err) { if (log && typeof log.warn === 'function') log.warn(`[ai] audio-stream quota accounting failed: ${err && err.message}`); }
                 }
                 return { ...r, engine: 'deepgram' };
             } catch (err) {
-                // Confirmed unbilled (10:40): no result came back, so no provider charge
-                // stands -- give the reservation back instead of settling it.
-                if (releasePaidSegment) {
+                // Release ONLY on confirmed non-dispatch (10:56): provider.input (never
+                // sent) and provider.auth (rejected pre-billing). Errors, timeouts and
+                // missing usage after submission are ambiguous -- the reservation stays
+                // held for reconciliation instead of being given back.
+                const confirmedUnbilled = err && (err.code === 'provider.input' || err.code === 'provider.auth');
+                if (confirmedUnbilled && releasePaidSegment) {
                     try { await releasePaidSegment(admission); }
                     catch (relErr) { if (log && typeof log.warn === 'function') log.warn(`[ai] audio-stream reservation release failed: ${relErr && relErr.message}`); }
                 }
                 throw err;
+            } finally {
+                if (normalizedPath) { try { fs.unlinkSync(normalizedPath); } catch { /* already gone */ } }
             }
         }
         try {
