@@ -165,6 +165,22 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         run.receipt = run.status === 'succeeded' ? require('./receipt-why').receiptOf(run) : null;
         return run;
     }
+    /** A person's receipt projection never carries a protected transcript output. */
+    function stripProtectedOutput(run) {
+        if (!run || run.workflow?.key !== 'live.media.transcribe') return run;
+        return { ...run, output: null };
+    }
+    /** Recheck current Media access before a stored transcript run output is read back (poll/history). */
+    async function gateRun(run) {
+        if (!run) return null;
+        if (run.workflow?.key !== 'live.media.transcribe' || !run.input || run.input.media_id == null || typeof engine.authorizeCachedInput !== 'function') return run;
+        const owner = run.on_behalf_of && run.on_behalf_of.type === 'user' && run.on_behalf_of.id ? String(run.on_behalf_of.id)
+            : (run.requester && run.requester.type === 'user' && run.requester.id ? String(run.requester.id) : null);
+        try {
+            await engine.authorizeCachedInput({ key: run.workflow.key }, run.input, { onBehalfOf: owner });
+            return run;
+        } catch { return { ...run, output: null }; }
+    }
     function decodeRow(r) {
         return {
             id: r.id, status: r.status,
@@ -204,7 +220,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         };
     }
     const getRow = async (id) => await db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
-    const get = async (id) => decode(await getRow(id));
+    const get = async (id) => await gateRun(decode(await getRow(id)));
 
     /** Every advisor use on a run, oldest first, in ai.advice@1 shape (the receipt and explain carry them). */
     async function advisorUsesOf(runId) {
@@ -1597,7 +1613,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (workflow) { where.push('workflow_key = ?'); args.push(workflow); }
         if (target) { where.push('target_key = ?'); args.push(target); }
         if (before) { where.push('id < ?'); args.push(before); }
-        return (await db.prepare(`SELECT * FROM runs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...args, Math.min(200, Number(limit) || 50))).map(decode);
+        const rows = await db.prepare(`SELECT * FROM runs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...args, Math.min(200, Number(limit) || 50));
+        return await Promise.all(rows.map(async (r) => await gateRun(decode(r))));
     }
 
     // The columns a person's Action Center item and run receipt need. Input, its hash, the trace and the
@@ -1621,12 +1638,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
         const rows = await db.prepare(`SELECT ${PERSON_COLUMNS} FROM runs WHERE ${where.join(' AND ')}
             ORDER BY COALESCE(finished_at, started_at, created_at) DESC LIMIT ?`).all(...args, Math.min(50, Number(limit) || 50));
-        return rows.map(decode);
+        return rows.map((r) => stripProtectedOutput(decode(r)));
     }
 
     /** One run for its person's receipt page, without its input. The caller checks on_behalf_of. */
     async function getReceipt(id) {
-        return decode(await db.prepare(`SELECT ${PERSON_COLUMNS} FROM runs WHERE id = ?`).get(id));
+        return stripProtectedOutput(decode(await db.prepare(`SELECT ${PERSON_COLUMNS} FROM runs WHERE id = ?`).get(id)));
     }
 
     /** The run with its Billing readings in explain.usage_readings (server/usage-samples.js readingsFor); unchanged when it has none. */

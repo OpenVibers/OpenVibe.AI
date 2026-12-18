@@ -10,7 +10,7 @@ const t = suite('transcribe-media-ref');
 const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
 const MED = 'med_0123456789ABCDEFGHJKMNPQRS';
 const tok = token('live', ALL, { extra: { on_behalf_of: PERSON } });
-let h; let media; let base; let allowed = true; let seq = 0; const calls = []; const accessCalls = [];
+let h; let media; let base; let allowed = true; let seq = 0; const calls = []; const accessCalls = []; let successRunId = null; let successText = '';
 
 t.test('boot with internal Media origin and an access-checking object store stand-in', async () => {
     media = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes' }); res.end(Buffer.alloc(4096, 1)); });
@@ -37,6 +37,8 @@ t.test('a stable media_id is resolved at processing time, stores no signed URL a
     const body = { workflow: 'live.media.transcribe', input: { media_id: MED, language: 'en', start_sec: 0, seconds: 30 }, idempotency_key: 'idem-media-ref-1' };
     const r = await request(h.base, 'POST', '/api/v1/runs?wait=20000', { tok, body });
     assert.strictEqual(r.body.run.status, 'succeeded', JSON.stringify(r.body.run.error || r.body));
+    successRunId = r.body.run.id;
+    successText = r.body.run.output.text;
     const row = await h.db.prepare('SELECT input, on_behalf_of FROM runs WHERE id = ?').get(r.body.run.id);
     assert.ok(row.input.includes(`"media_id":"${MED}"`), 'the run keeps the stable object reference');
     assert.ok(!row.input.includes('media_url') && !row.input.includes(base) && !row.input.includes('sig='), 'no signed URL is stored in the input');
@@ -75,6 +77,20 @@ t.test('access withdrawn before processing, idempotent replay or a cache hit fai
         assert.strictEqual(cachedDenied.body.code, 'media.not_readable', `cached result withheld: ${cachedDenied.text.slice(0, 200)}`);
         assert.ok(!cachedDenied.text.includes('stale cached transcript'));
     } finally { h.cache.get = origGet; }
+
+    // The ordinary run poll, run history list and person receipt also withhold stored transcript output.
+    const poll = await request(h.base, 'GET', `/api/v1/runs/${successRunId}`, { tok });
+    assert.strictEqual(poll.status, 200, poll.text.slice(0, 200));
+    assert.strictEqual(poll.body.run.output, null, 'the poll withholds the transcript after access withdrawal');
+    assert.ok(!poll.text.includes(successText));
+    const history = await request(h.base, 'GET', '/api/v1/runs?workflow=live.media.transcribe', { tok });
+    assert.strictEqual(history.status, 200, history.text.slice(0, 200));
+    const listed = (history.body.runs || []).find((x) => x.id === successRunId);
+    assert.ok(listed, 'the run is still listed');
+    assert.strictEqual(listed.output, null, 'the history list withholds the transcript after access withdrawal');
+    assert.ok(!history.text.includes(successText));
+    const receipt = await h.runs.getReceipt(successRunId);
+    assert.strictEqual(receipt.output, null, 'a person receipt omits the protected transcript');
 });
 
 t.test('done', async () => { await h.stop(); media.close(); });
