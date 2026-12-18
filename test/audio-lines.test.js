@@ -19,12 +19,13 @@ function fakeDb({ failRun = false, failReadOnce = false, interfere = null } = {}
         rows,
         prepare(sql) {
             return {
-                async run(objectId, lang, kind, payload, updatedAt, expectedUpdatedAt, expectedPayload) {
+                async run(objectId, lang, kind, payload, updatedAt, ...rest) {
                     if (failRun) throw new Error('store is down');
                     const key = `${objectId}|${lang}|${kind}`;
                     // The CAS sounds merge (AI #920): lands only on the exact revision read;
                     // `interfere` simulates an owner edit landing between that read and this write.
-                    if (expectedUpdatedAt !== undefined) {
+                    const expectedUpdatedAt = rest[0]; const expectedPayload = rest[1];
+                    if (rest.length === 2) {
                         if (!interfered && interfere) { interfered = true; interfere(rows, key); }
                         const cur = rows.get(key);
                         const curPayload = cur ? (typeof cur.payload === 'string' ? JSON.parse(cur.payload) : cur.payload) : null;
@@ -33,10 +34,10 @@ function fakeDb({ failRun = false, failReadOnce = false, interfere = null } = {}
                             ? !cur
                             : Boolean(cur) && cur.updated_at === expectedUpdatedAt && JSON.stringify(curPayload) === JSON.stringify(expPayload);
                         if (!match) return { changes: 0 };
-                        rows.set(key, { payload, updated_at: '2026-12-17T00:00:00Z' });
+                        rows.set(key, { payload, updated_at: '2026-12-17T00:00:00Z', source_revision: cur ? (cur.source_revision || null) : null });
                         return { changes: 1 };
                     }
-                    rows.set(key, { payload, updated_at: '2026-12-17T00:00:00Z' });
+                    rows.set(key, { payload, updated_at: '2026-12-17T00:00:00Z', source_revision: rest[0] || null });
                     return { changes: 1 };
                 },
                 async get(objectId, lang, kind) {
@@ -307,6 +308,7 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         assert.strictEqual(r.body.kind, 'captions');
         assert.strictEqual(r.body.segments[0].translation, 'ES:hello');
         assert.strictEqual(r.body.updated_at, '2026-12-17T00:00:00Z');
+        assert.strictEqual(r.body.source_revision, null, 'a track stored without a stamp reads back unstamped, never a match');
         assert.deepStrictEqual(r.body.langs, [{ lang: 'es', source_lang: 'en' }], 'the read lists every stored caption language with its source (M31)');
         r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'fr' });
         assert.strictEqual(r.body.found, false, 'an unstored language still answers found:false');
@@ -328,6 +330,28 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
 
         r = await w.call('/v1/audio/captions', { object_id: 'bad id!', lang: 'es' });
         assert.strictEqual(r.status, 400, 'a malformed object id is a 400');
+        await w.close();
+    }
+
+    // The generation stamp (#692 contract): stored on translate/describe, read back on
+    // captions, cleared by an unstamped regeneration, refused when malformed.
+    {
+        const w = await startWorld({ withDb: true });
+        const STAMP = 'a'.repeat(64);
+        let r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'fr', source_lang: 'en', source_revision: 'not-a-stamp', segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 400, 'a malformed source_revision refuses instead of storing an unprovable stamp');
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'fr', source_lang: 'en', source_revision: STAMP, segments: [{ from: 0, to: 1, text: 'hello' }] });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'fr' });
+        assert.strictEqual(r.body.source_revision, STAMP, 'the generation stamp rides back out on the read');
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, lang: 'en', duration: 60, source_revision: STAMP, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.strictEqual(r.body.source_revision, STAMP, 'descriptions carry the stamp too');
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'fr', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hello again' }] });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'fr' });
+        assert.strictEqual(r.body.source_revision, null, 'regenerating without a stamp clears the old proof with the old bytes');
         await w.close();
     }
 
