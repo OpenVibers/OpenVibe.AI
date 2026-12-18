@@ -19,3 +19,21 @@ The Live quote should be cached for scheduling only; AI remains the authority fo
 ## Observation-only endpoint
 
 When explicitly enabled, `AI_BUDGET_OBSERVE=1` mounts the owner-only, loopback-protected `GET /internal/budget/accounts`. This does not affect routing or cash caps. `AI_BUDGET_ACCOUNTS` is an array of `provider`, `account_id`, optional `admin_key_ref` (a vault or environment reference, never a key value), and optional `manual` snapshots. Leave it unset for a fail-closed empty inventory. This is an owner receipt, not the later Live workflow admission endpoint.
+
+### Durable credit admission (not wired to dispatch)
+
+Migration 0108 is expand-only. Reservations use integer microdollars and serialize on a
+database row. A stable account ID belongs to exactly one provider billing organization.
+Use a different grant ID for every billing period. A duplicate attempt never authorizes
+another dispatch. If a provider timed out, keep the hold until reliable charge evidence
+arrives; only an authoritative no-charge result releases it. Record the entire bill
+even if it exceeds the estimate, alert on the mismatch, and do not retry it as unpaid.
+
+The optional `includedBefore` cutoff is exclusive and is not the billing page timestamp.
+Enter it only after verifying the balance includes every settled debit before that
+instant for that grant. An observation without such proof must keep the prior confirmed
+cutoff (or zero for the first reading). All unresolved holds count regardless of age.
+An expiry or explicit zero-balance observation prevents future admissions; no remaining
+credit carries to a new grant. The provider-call timeout also needs to fit the available
+grant's lifetime before dispatch is enabled. Until ingestion and route-key-to-billing-org
+binding are wired and tested, the ledger is not an authority for real traffic.
