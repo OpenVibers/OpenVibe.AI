@@ -5,6 +5,8 @@ const assert = require('assert');
 const http = require('http');
 const WebSocket = require('ws');
 const express = require('express');
+const { spawnSync } = require('node:child_process');
+const HAS_FFMPEG = spawnSync('ffmpeg', ['-version']).status === 0;
 const { attachAudioStream, defaultTranscribeSegment, wavDurationMs, quotaCtxForClaims, deepgramUsdPerMinute, _wavHeaderPcm16 } = require('../server/api/audio-stream');
 
 const auth = {
@@ -85,6 +87,9 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         ws.send(JSON.stringify({ type: 'bye' }));
         await new Promise((r) => ws.on('close', r));
 
+        if (!HAS_FFMPEG) {
+            console.log('audio-stream wav deepgram segment: skipped (no ffmpeg)');
+        } else {
         // WAV mode: one message is one segment, duration from the WAV header.
         const ws2 = new WebSocket(url, { headers: { Authorization: 'Bearer good' } });
         const box2 = collect(ws2);
@@ -97,6 +102,7 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         const cue2 = await box2.waitFor((f) => f.type === 'cue');
         assert.deepStrictEqual([cue2.fromMs, cue2.toMs, cue2.engine], [200, 700, 'deepgram']);
         ws2.close();
+        }
 
         // Audio before hello is an error frame, not a crash.
         const ws3 = new WebSocket(url, { headers: { Authorization: 'Bearer good' } });
@@ -153,6 +159,9 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         const noHook = defaultTranscribeSegment({ deepgramApiKey: 'test-key' }, { warn: () => {} }, { deepgramFactory: factory });
         await assert.rejects(() => noHook(segArg), (e) => e.code === 'audio.budget_unavailable', 'no admission hook: the paid lane refuses');
         assert.strictEqual(dgCalls, 0, 'no Deepgram call without admission');
+        if (!HAS_FFMPEG) {
+            console.log('audio-stream paid admission settle: skipped (no ffmpeg)');
+        } else {
         const denying = defaultTranscribeSegment({ deepgramApiKey: 'test-key' }, { warn: () => {} }, {
             deepgramFactory: factory,
             admitPaidSegment: async () => { const e = new Error('quota'); e.code = 'quota.exceeded'; throw e; },
@@ -167,6 +176,7 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         await admitting(segArg);
         assert.strictEqual(dgCalls, 1, 'an admitted segment calls the provider once');
         assert.ok(settled && settled.result && settled.result.model === 'nova', 'the admitted segment settles its accounting');
+        }
         fsSeg.rmSync(segDir, { recursive: true, force: true });
     }
 
@@ -212,6 +222,9 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         } finally { s3.server.close(); }
     }
 
+    if (!HAS_FFMPEG) {
+        console.log('audio-stream deepgram settle pricing: skipped (no ffmpeg)');
+    } else {
     // Deepgram settles ACTUAL duration-based cost, not $0 (09:57): 1 s at the catalog minute price.
     // The estimate is reserved BEFORE dispatch and reconciled after (10:13).
     {
@@ -242,6 +255,7 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             assert.strictEqual(reservedCtx.workflowKey, 'audio.stream', 'the reservation rides the stream workflow key');
             wsd.close();
         } finally { server4.close(); }
+    }
     }
 
     // Pending control work is bounded by coalescing (09:57): a flush/bye flood behind a slow
@@ -380,6 +394,9 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         } finally { s9.server.close(); }
     }
 
+    if (!HAS_FFMPEG) {
+        console.log('audio-stream normalized send pricing: skipped (no ffmpeg)');
+    } else {
     // The paid lane sends a NORMALIZED file and prices exactly what it sends (10:56):
     // header == bytes after ffmpeg, so the reservation on measured seconds cannot be
     // billed differently from what was reserved.
@@ -411,7 +428,11 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             ws7.close();
         } finally { server7.close(); }
     }
+    }
 
+    if (!HAS_FFMPEG) {
+        console.log('audio-stream ambiguous hold: skipped (no ffmpeg)');
+    } else {
     // An ambiguous provider failure KEEPS the reservation held (10:56): a 503 after
     // submission is not proof of no charge, so nothing is given back.
     {
@@ -438,7 +459,11 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             ws8.close();
         } finally { server8.close(); }
     }
+    }
 
+    if (!HAS_FFMPEG) {
+        console.log('audio-stream confirmed release: skipped (no ffmpeg)');
+    } else {
     // Confirmed non-dispatch releases the reservation in full (10:56): provider.input
     // proves the provider was never called.
     {
@@ -467,6 +492,7 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             assert.ok(Math.abs(accountCalls[0].reservedCostUsd - deepgramUsdPerMinute() / 60) < 1e-12, 'the full estimate comes back out');
             ws9.close();
         } finally { server9.close(); }
+    }
     }
 
     // No measured normalized audio -> no paid dispatch (11:17): with ffmpeg unreachable the
@@ -502,6 +528,9 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         } finally { process.env.PATH = savedPath; server10.close(); }
     }
 
+    if (!HAS_FFMPEG) {
+        console.log('audio-stream quota-refusal temp lifetime: skipped (no ffmpeg)');
+    } else {
     // A quota refusal at admission leaves no normalized temp behind (11:17): the file's
     // whole lifetime is enclosed, it does not wait for the socket to close.
     {
@@ -544,6 +573,7 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             ws11.close();
         } finally { server11.close(); }
     }
+    }
 
     // Duration validation happens before paid admission (10:40): a claimed span that
     // disagrees with the audio itself never reaches the ledger.
@@ -563,9 +593,13 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         await assert.rejects(() => transcribeSeg({ filePath, language: 'en', engine: 'deepgram', claims: { sub: 'user:1' }, seconds: 30 }),
             (e) => e.code === 'audio.bad_segment', 'a 30 s claim on 1 s of audio is refused');
         assert.strictEqual(admitted, 0, 'no admission happens before validation passes');
-        const okResult = await transcribeSeg({ filePath, language: 'en', engine: 'deepgram', claims: { sub: 'user:1' }, seconds: 1 });
-        assert.strictEqual(admitted, 1, 'a consistent claim admits');
-        assert.strictEqual(okResult.engine, 'deepgram');
+        if (!HAS_FFMPEG) {
+            console.log('audio-stream duration-validation dispatch: skipped (no ffmpeg)');
+        } else {
+            const okResult = await transcribeSeg({ filePath, language: 'en', engine: 'deepgram', claims: { sub: 'user:1' }, seconds: 1 });
+            assert.strictEqual(admitted, 1, 'a consistent claim admits');
+            assert.strictEqual(okResult.engine, 'deepgram');
+        }
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 
