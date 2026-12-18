@@ -10,7 +10,7 @@ const t = suite('transcribe-media-ref');
 const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
 const MED = 'med_0123456789ABCDEFGHJKMNPQRS';
 const tok = token('live', ALL, { extra: { on_behalf_of: PERSON } });
-let h; let media; let base; let allowed = true; let denyOnDownload = false; let seq = 0; const calls = []; const accessCalls = []; let successRunId = null; let successText = '';
+let h; let media; let base; let allowed = true; let denyOnDownload = false; let accessUnavailable = false; let seq = 0; const calls = []; const accessCalls = []; const deniedViewers = new Set(); let successRunId = null; let successText = '';
 
 t.test('boot with internal Media origin and an access-checking object store stand-in', async () => {
     media = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes' }); res.end(Buffer.alloc(4096, 1)); });
@@ -22,7 +22,8 @@ t.test('boot with internal Media origin and an access-checking object store stan
         async put() { throw new Error('not used'); },
         async access(id, opts = {}) {
             accessCalls.push({ id: String(id), owner: opts.owner || null });
-            return allowed;
+            if (accessUnavailable) throw Object.assign(new Error('Media access unavailable'), { status: 503, code: 'media.unavailable' });
+            return allowed && !deniedViewers.has(opts.owner || null);
         },
         async downloadUrl(id, opts = {}) {
             calls.push({ id: String(id), owner: opts.owner || null, seq: ++seq });
@@ -122,6 +123,36 @@ t.test('billing attribution and the verified Media viewer are independent on eve
     assert.strictEqual(JSON.parse(appRow.options).media_viewer, PERSON, 'the app token person is bound as the verified Media viewer');
     assert.strictEqual(calls[beforeApp].owner, PERSON, 'processing resolved Media as the verified viewer');
     assert.ok(accessCalls.slice(beforeAppAccess).every((c) => c.owner === PERSON), 'replay and polling use the same verified viewer');
+
+    // A same-app reader (same project requester, a different verified person) is gated as THAT current reader on both
+    // the single-run poll and the run list, never reauthorized as the stored original viewer.
+    const OTHER = require('openvibe-contracts').ids.newId('user');
+    const appTokB = token('app', ['ai.app.run'], { sub: 'app:app_01JAB2C3D4E5F6G7H8J9K0MNPQ', actorType: 'app', ns: [projectId, 'app.p01jab2c3d4e5f6g7h8j9k0mnpq.*'], extra: { project_id: projectId, env: 'production', on_behalf_of: OTHER } });
+    deniedViewers.add(OTHER);
+    const beforeReader = accessCalls.length;
+    const pollB = await request(h.base, 'GET', `/api/v1/runs/${appRun.body.run_id}`, { tok: appTokB });
+    assert.strictEqual(pollB.status, 200, pollB.text.slice(0, 200));
+    assert.strictEqual(pollB.body.run.output, null, 'the current reader without Media access gets no transcript');
+    assert.ok(!pollB.text.includes(appRun.body.text), 'and the transcript text is not in the response');
+    assert.ok(accessCalls.slice(beforeReader).some((c) => c.owner === OTHER), 'the poll rechecked Media access as the current reader');
+    const listBefore = accessCalls.length;
+    const listTokB = token('live', ALL, { extra: { on_behalf_of: OTHER } });
+    const listB = await request(h.base, 'GET', '/api/v1/runs?workflow=live.media.transcribe', { tok: listTokB });
+    assert.strictEqual(listB.status, 200, listB.text.slice(0, 200));
+    const listedB = (listB.body.runs || []).find((x) => x.id === successRunId);
+    assert.ok(listedB, 'the run is still listed for the service requester');
+    assert.strictEqual(listedB.output, null, 'the shared run history gates output as the current reader too');
+    assert.ok(accessCalls.slice(listBefore).some((c) => c.owner === OTHER), 'the list rechecked Media access as the current reader');
+    deniedViewers.delete(OTHER);
+
+    // Authority/availability failure while checking access is an error, distinct from object denial (output null).
+    accessUnavailable = true;
+    const down = await request(h.base, 'GET', `/api/v1/runs/${appRun.body.run_id}`, { tok: appTokB });
+    assert.strictEqual(down.status, 503, `Media access outage stays a 503: ${down.status} ${down.text.slice(0, 120)}`);
+    assert.strictEqual(down.body.code, 'media.unavailable');
+    accessUnavailable = false;
+    const stranger = await request(h.base, 'GET', `/api/v1/runs/${appRun.body.run_id}`, { tok: token('live', ['ai.run.read']) });
+    assert.strictEqual(stranger.status, 404, 'a caller without authority over the app project cannot read the run');
 });
 
 t.test('a transcript withheld by the current Media check is an access error, never a 200 with empty captions', async () => {

@@ -198,14 +198,21 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (!run || run.workflow?.key !== 'live.media.transcribe') return run;
         return { ...run, output: null };
     }
-    /** Recheck current Media access before a stored transcript run output is read back (poll/history). */
+    /**
+     * Recheck current Media access before a stored transcript run output is read back (poll/history). A denied object
+     * omits the stored transcript (output: null); an authority/Media-availability failure stays an error so it is
+     * never mistaken for object denial or silence.
+     */
     async function gateRun(run, viewer) {
         if (!run) return null;
         if (run.workflow?.key !== 'live.media.transcribe' || !run.input || run.input.media_id == null || typeof engine.authorizeCachedInput !== 'function') return run;
         try {
             await engine.authorizeCachedInput({ key: run.workflow.key }, run.input, { mediaViewer: viewer });
             return run;
-        } catch { return { ...run, output: null }; }
+        } catch (err) {
+            if (err && err.code !== 'media.not_readable') throw err;
+            return { ...run, output: null };
+        }
     }
     /** Recheck the stored run's verified Media viewer; throws the access/unavailable outcome for a withheld output. */
     async function assertTranscriptOutput(runId) {
@@ -255,9 +262,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         };
     }
     const getRow = async (id) => await db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
-    const get = async (id) => {
+    const get = async (id, { viewer = undefined } = {}) => {
         const row = await getRow(id);
-        return await gateRun(decode(row), rowMediaViewer(row));
+        return await gateRun(decode(row), viewer !== undefined ? viewer : rowMediaViewer(row));
     };
 
     /** Every advisor use on a run, oldest first, in ai.advice@1 shape (the receipt and explain carry them). */
@@ -1656,7 +1663,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         };
     }
 
-    async function list(principal, { status, workflow, target, limit = 50, before, all = false } = {}) {
+    async function list(principal, { status, workflow, target, limit = 50, before, all = false, viewer = undefined } = {}) {
         const where = [];
         const args = [];
         if (!all) { where.push('requester_type = ? AND requester_id = ?'); args.push(principal.subject.type, principal.subject.id); }
@@ -1665,7 +1672,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (target) { where.push('target_key = ?'); args.push(target); }
         if (before) { where.push('id < ?'); args.push(before); }
         const rows = await db.prepare(`SELECT * FROM runs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...args, Math.min(200, Number(limit) || 50));
-        return await Promise.all(rows.map(async (r) => await gateRun(decode(r), rowMediaViewer(r))));
+        return await Promise.all(rows.map(async (r) => await gateRun(decode(r), viewer !== undefined ? viewer : rowMediaViewer(r))));
     }
 
     // The columns a person's Action Center item and run receipt need. Input, its hash, the trace and the
@@ -1874,4 +1881,4 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, deferred, assertTranscriptOutput };
 }
 
-module.exports = { createRuns, entityKey, subjectKey };
+module.exports = { createRuns, entityKey, subjectKey, verifiedMediaViewer };

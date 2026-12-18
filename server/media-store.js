@@ -95,10 +95,11 @@ function createMediaStore({ config, env = process.env, fetchImpl = globalThis.fe
     }
 
     /**
-     * Current Media access decision for one object as this requester (the run's person when known, else nobody).
-     * Media's own access check answers whether that viewer may read the object under its current sharing policy and
-     * returns the object's authorized source namespace/app; the AI service token alone is only the caller identity
-     * (explicitly delegated via X-OV-Viewer-Subject), never proof of the person's access.
+     * Current Media object-access decision for one object as this requester (the run's person when known, else nobody).
+     * The generic verified object-access contract (POST /api/v1/objects/access) answers whether that viewer may read
+     * the object under its current sharing policy and returns the object's authorized source namespace/app; the AI
+     * service token alone is only the caller identity (explicitly delegated via X-OV-Viewer-Subject), never proof of
+     * the person's access. Generic media reads (screenshots, frames, deep dives, transcription) share this contract.
      */
     async function accessDecision(mediaId, { owner = null } = {}) {
         if (!configured()) throw Object.assign(new Error('OpenVibe.Media is not configured'), { status: 503, code: 'media.unavailable' });
@@ -107,7 +108,7 @@ function createMediaStore({ config, env = process.env, fetchImpl = globalThis.fe
         const viewer = owner && SUBJECT_RE.test(owner) ? { 'X-OV-Viewer-Subject': owner } : {};
         let res;
         try {
-            res = await fetchImpl(`${baseUrl}/api/v1/transcripts/access`, {
+            res = await fetchImpl(`${baseUrl}/api/v1/objects/access`, {
                 method: 'POST', headers: { ...auth, ...viewer, 'Content-Type': 'application/json', Accept: 'application/json' },
                 body: JSON.stringify({ objects: [{ object_id: String(mediaId) }] }), signal: AbortSignal.timeout(30000),
             });
