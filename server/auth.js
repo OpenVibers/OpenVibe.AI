@@ -73,6 +73,12 @@ function hasCap(claims, id) {
 }
 
 function allows(claims, id) {
+    // Media's dedicated caption-read grant lives in the media.captions namespace and is accepted only by the
+    // Media captions read contract (audio-lines captions route verifies the exact claims itself); it must never
+    // satisfy an ordinary capability reader such as the seller dashboard or run readers.
+    if (claims && Array.isArray(claims.ns) && claims.ns.includes('media.captions')) {
+        return { allowed: false, code: 'capability.denied', reason: 'the media.captions grant is accepted only by the Media captions read contract' };
+    }
     if (!hasCap(claims, id)) return { allowed: false, code: 'capability.denied', reason: `${id} not granted` };
     if (!capabilities.get(id)) return { allowed: false, code: 'capability.denied', reason: `${id} is not a capability this release knows` };
     const c = capabilities.check(claims, id);

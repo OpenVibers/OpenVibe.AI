@@ -16,6 +16,7 @@
  * Every create, cancel and retry writes an audit row. Output is attributable to workflow + version
  * + template version + route version + provider/model + run id — never to a person.
  */
+const { shadowWorkflowMatches } = require('./budget/shadow-lineage');
 const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
 const { parseCostUsd } = require('./credits');
@@ -156,7 +157,7 @@ function routePinRequest(value, principal, wf, internal = false) {
     return { provider, model };
 }
 
-function createRuns({ choices = null, spendConsents = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null }) {
+function createRuns({ choices = null, spendConsents = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null, shadowLineage = null }) {
     // The owner's economy switches (server/owner-config.js). An unconfigured kind keeps its old
     // behaviour (ECONOMY_DEFAULTS), so this only ever turns a way of paying less off.
     const economyConfig = ownerConfig || (() => { try { return require('./owner-config').createOwnerConfig({ db, registry, clock }); } catch { return null; } })();
@@ -334,7 +335,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return model && model.status === 'active' ? key : null;
     }
 
-    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined } = {}) {
+    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false } = {}) {
         if (!body || typeof body !== 'object') throw new AiError(400, 'input.invalid', 'JSON body required');
         const namedTask = choices && body.task ? await choices.task(String(body.task)) : null;
         if (body.task && !namedTask) throw new AiError(404, 'task.not_found', 'unknown task');
@@ -821,6 +822,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     VALUES (@id, @workflow_key, @workflow_version, @template_key, @template_version, @route_key, @route_version, 'queued', @requester_type, @requester_id, @on_behalf_of, @attribution,
                     @source_service, @target, @target_key, @task_key, @input, @input_hash, @cache_key, @retry_of, @idempotency_key, @trace_id, @request_id, @options, @latency_class, @created_at)`)
                     .run({ ...base, cache_key: cacheKey });
+                if (shadowLineage && shadowIngress === true && base.on_behalf_of === null && !ctx.byok
+                    && !selfKeys && !communityOptIn && !autoBatch && !principal.deferBatch && !onDelta
+                    && shadowWorkflowMatches(wf)) {
+                    await shadowLineage.record(id, retryOf);
+                }
                 await events.runChanged(await getRow(id));
             });
         } catch (err) { if (hold) await tiers.release(hold); throw err; }
@@ -1474,6 +1480,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // Account the spent tokens/cost as before, but always roll up the finished attempts (the failed
             // ones included) into provider_stats_daily/placement_state: a run that answered nothing still
             // tells the router a provider was unhealthy.
+            // Ambiguous failures settle (10:56): attempts reached providers, so a zero spend
+            // is not proof of no charge -- the hold settles at spent and stays reconcilable.
+            // Confirmed non-dispatch never reaches here (all-skipped accounts nothing and
+            // the finally above releases the hold).
             if (reserved && logged.some((e) => e.status !== 'skipped')) await quotas.account(ctx, reserved, { provider: 'mixed', model: '', tokensIn: spent.ti, tokensOut: spent.tout, cost: spent.c, attempts: logged, writeUsage: Boolean(spent.ti || spent.tout), runId: id, traceId: row.trace_id, hold });
             // A run that broke still spent (a refused turn, a half-written answer): it goes on the budget too.
             if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: Number(spent.ti) + Number(spent.tout), cost: Number(spent.c) });
@@ -1518,7 +1528,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return await get(id);
     }
 
-    async function retry(id, principal, { trace = null, requestId = null, principalHas } = {}) {
+    async function retry(id, principal, { trace = null, requestId = null, principalHas, shadowIngress = false } = {}) {
         const row = await getRow(id);
         if (!row) throw new AiError(404, 'run.not_found', 'no such run');
         assertOwner(row, principal, 'ai.workflow.manage', principalHas);
@@ -1531,7 +1541,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             route: opts.pinned_offer || undefined,
             ...(opts.task_choice ? { task: opts.task_choice.task.name, choice: opts.task_choice.choice } : {}),
             options: { ...opts, cache: false },
-        }, principal, { trace, requestId, retryOf: id });
+        }, principal, { trace, requestId, retryOf: id, shadowIngress });
     }
 
     /**

@@ -207,7 +207,9 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     const batchRef = {};
     // "You start it, your Vibes pay" (12-11): who let which service spend their Vibes on AI (server/spend-consents.js).
     const spendConsents = require('./spend-consents').createSpendConsents({ db, clock });
-    const runs = createRuns({ choices, db, registry, engine, cache, quotas, config, clock, log, userModules, credentials, preferences, tiers, projectSecrets, pool, runBudgets, credits: creditsRef, community, presets, receipts, abuse, webhooks, batch: batchRef, spendConsents, ownerConfig, caps: taskKindCaps,
+    const shadowLineage = env.AI_D28_SHADOW_LINEAGE === '1'
+        ? require('./budget/shadow-lineage').createShadowLineage({ db }) : null;
+    const runs = createRuns({ choices, db, registry, engine, shadowLineage, cache, quotas, config, clock, log, userModules, credentials, preferences, tiers, projectSecrets, pool, runBudgets, credits: creditsRef, community, presets, receipts, abuse, webhooks, batch: batchRef, spendConsents, ownerConfig, caps: taskKindCaps,
         // BA2: a run that waits for a provider's batch answer is not interrupted by a restart: it stays
         // queued until the batcher finishes it (the provider is still working on it).
         batchWaiting: async (runId) => {
@@ -374,6 +376,9 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         server.headersTimeout = 66000;
         server.requestTimeout = config.runs.maxWaitMs + 30000;
         log.log(`[ai] listening on http://${config.host}:${server.address().port} (${config.nodeEnv})`);
+        // Live speech stream (own default-off PR, Review 5): the Express route always registers
+        // (503 while disabled, so the API inventory stays honest); sockets serve only when enabled.
+        try { require('./api/audio-stream').attachAudioStream(server, { auth, config, log, app, enabled: !!config.audioStreamEnabled, quotas }); } catch (e) { log.warn(`[ai] audio stream attach failed, continuing without it: ${e && e.message}`); }
         benchSubscription = benchEvents.startSubscriptions({ port: server.address().port });
         if (config.events.subscribe && config.events.url && config.events.secrets.length && env.OV_OAUTH_CLIENT_SECRET) {
             accountSubscription = startSubscriptions({
