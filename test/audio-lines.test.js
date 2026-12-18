@@ -525,57 +525,10 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         await w.close();
     }
 
-    // Narrow internal read contract for OpenVibe.Media's transcript translations hop: only svc:media holding the
-    // dedicated read grant (ai.captions.read, namespace media.captions), the exact translated-captions kind and the
-    // exact object it authorised may skip the Media access callback; the verified viewer rides along (validated).
-    // Missing/mismatched proof, another service, another capability/namespace or stored audio descriptions never bypass.
-    {
-        const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
-        const dedicated = { subject: { type: 'service', id: 'media' }, cap: ['ai.captions.read'], ns: ['media.captions'] };
-        const generic = { kind: 'service', subject: { type: 'service', id: 'media' }, cap: ['ai.run.create'], ns: ['pics.orientation'] };
-        const w = await startWorld({ withDb: true, principal: dedicated });
-        let r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' });
-        assert.strictEqual(r.status, 403, `the dedicated Media grant without proof gets no track (${r.status} ${JSON.stringify(r.body)})`);
-        assert.strictEqual(w.mediaCalls.access.length, 0, 'missing proof does not fall back to a returned track');
-        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, { 'X-OV-Media-Authorized-Object': OID, 'X-OV-Viewer-Subject': OWNER });
-        assert.strictEqual(r.status, 200, `media-authorised captions read answers (${JSON.stringify(r.body)})`);
-        assert.strictEqual(w.mediaCalls.access.length, 0, 'the exact media-authorised captions read skips the generic Media callback');
-        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, { 'X-OV-Media-Authorized-Object': 'med_01JAB2C3D4E5F6G7H8J9K0MNPR' });
-        assert.strictEqual(r.status, 403, 'media may only bypass for the exact object it authorised');
-        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, { 'X-OV-Media-Authorized-Object': OID, 'X-OV-Viewer-Subject': 'not-a-subject' });
-        assert.strictEqual(r.status, 400, 'a malformed viewer is refused');
-        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, {
-            'X-OV-Media-Authorized-Object': OID, 'X-OV-Viewer-Subject': 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS',
-        });
-        assert.strictEqual(r.status, 200, 'the verified viewer rides with the contract');
-        // Stored audio descriptions never use the bypass: even with the header they take the ordinary Media check.
-        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es', kind: 'descriptions' }, { 'X-OV-Media-Authorized-Object': OID });
-        assert.strictEqual(r.status, 200, `descriptions still answer through the ordinary check (${JSON.stringify(r.body)})`);
-        assert.strictEqual(w.mediaCalls.access.length, 1, 'descriptions never skip the Media access callback');
-        // The generic Media token (used for orientation/other AI work) never bypasses, even with the header.
-        w.setPrincipal(generic);
-        let before = w.mediaCalls.access.length;
-        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, { 'X-OV-Media-Authorized-Object': OID });
-        assert.strictEqual(r.status, 200, 'the generic Media token still reads through the ordinary check');
-        assert.strictEqual(w.mediaCalls.access.length, before + 1, 'the generic Media token never gets the dedicated contract bypass');
-        // The dedicated capability without the dedicated namespace does not bypass either.
-        w.setPrincipal({ subject: { type: 'service', id: 'media' }, cap: ['ai.captions.read'], ns: ['pics.orientation'] });
-        before = w.mediaCalls.access.length;
-        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, { 'X-OV-Media-Authorized-Object': OID });
-        assert.strictEqual(r.status, 200, 'the wrong namespace still reads through the ordinary check');
-        assert.strictEqual(w.mediaCalls.access.length, before + 1, 'the dedicated namespace is required for the bypass');
-        // Another service never gets the contract bypass.
-        w.setPrincipal({ subject: { type: 'service', id: 'other' }, cap: ['ai.captions.read'], ns: ['media.captions'] });
-        before = w.mediaCalls.access.length;
-        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, { 'X-OV-Media-Authorized-Object': OID });
-        assert.strictEqual(r.status, 200, 'another service still reads through the ordinary check');
-        assert.strictEqual(w.mediaCalls.access.length, before + 1, 'another service never gets the media contract bypass');
-        await w.close();
-    }
-
-    // Signed real-auth grant (Review 11:51): the real createAuth principal has no `kind` field. A signed
-    // svc:media token carrying ONLY ai.captions.read + ns media.captions uses the narrow contract, while that
-    // capability is refused on the old ai.run.read path and unrelated ai.run.read tokens are refused here.
+    // Signed real-auth grant (Reviews 11:51 + 12:01): the real createAuth principal has no `kind` field. Only the
+    // exact verified svc:media token (single ai.run.read capability, single media.captions namespace) sets the
+    // route-private marker; it cannot reach descriptions or unrelated ai.run.read routes, and an ordinary
+    // multi-capability token never gets the bypass.
     {
         const crypto = require('node:crypto');
         const { serviceAuth } = require('openvibe-contracts');
@@ -587,7 +540,7 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         const sign = (over) => {
             const now = Math.floor(Date.now() / 1000);
             return serviceAuth.signServiceToken({ iss: issuer, sub: 'svc:media', actor_type: 'service', aud: ['openvibe.ai'],
-                cap: ['ai.captions.read'], ns: ['media.captions'], iat: now, exp: now + 300, jti: 'tok_signed_' + crypto.randomBytes(6).toString('hex'), ...over }, keys.privateKey);
+                cap: ['ai.run.read'], ns: ['media.captions'], iat: now, exp: now + 300, jti: 'tok_signed_' + crypto.randomBytes(6).toString('hex'), ...over }, keys.privateKey);
         };
         let accessCalls = 0;
         const mediaStore = { access: async () => { accessCalls++; return true; }, object: async () => { throw new Error('not writable'); } };
@@ -607,20 +560,42 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
             const dedicated = sign();
             let r = await call(dedicated, { 'X-OV-Media-Authorized-Object': OID, 'X-OV-Viewer-Subject': 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR' });
             assert.strictEqual(r.status, 200, `signed Media caption grant works with the real principal (${JSON.stringify(r.body)})`);
-            assert.strictEqual(accessCalls, 0, 'the signed dedicated grant skipped the Media callback');
+            assert.strictEqual(accessCalls, 0, 'the exact signed dedicated grant skipped the Media callback');
+            // The dedicated token cannot reach descriptions through ordinary Media authorization.
+            r = await call(dedicated, { 'X-OV-Media-Authorized-Object': OID }, { object_id: OID, lang: 'es', kind: 'descriptions' });
+            assert.strictEqual(r.status, 403, `dedicated caption grant cannot read descriptions (${r.status} ${JSON.stringify(r.body)})`);
+            assert.strictEqual(accessCalls, 0, 'descriptions are rejected before any Media callback');
+            // Missing or mismatched proof gets no track.
+            r = await call(dedicated);
+            assert.strictEqual(r.status, 403, 'the dedicated grant without proof gets no track');
+            r = await call(dedicated, { 'X-OV-Media-Authorized-Object': 'med_01JAB2C3D4E5F6G7H8J9K0MNPR' });
+            assert.strictEqual(r.status, 403, 'media may only bypass for the exact object it authorised');
+            r = await call(dedicated, { 'X-OV-Media-Authorized-Object': OID, 'X-OV-Viewer-Subject': 'not-a-subject' });
+            assert.strictEqual(r.status, 400, 'a malformed viewer is refused');
+            assert.strictEqual(accessCalls, 0);
+            // The caption namespace cannot satisfy any ordinary ai.run.read route.
             const unrelated = await fetch(`${base}/unrelated`, { headers: { authorization: `Bearer ${dedicated}` } });
             assert.strictEqual(unrelated.status, 403, 'the caption grant cannot read an unrelated ai.run.read route');
             const otherRead = sign({ sub: 'svc:live', cap: ['ai.run.read'], ns: ['live'] });
             r = await call(otherRead, { 'X-OV-Media-Authorized-Object': OID });
             assert.strictEqual(r.status, 403, 'an unrelated ai.run.read token is refused on the old captions path');
             assert.strictEqual(accessCalls, 0, 'an unrelated ai.run.read token never reaches access');
-            r = await call(dedicated);
-            assert.strictEqual(r.status, 403, 'the dedicated grant without proof gets no track');
+            // An ordinary multi-capability token with the caption capability and namespace never gets the bypass
+            // (ordinary readers refuse the caption namespace too).
+            const multi = sign({ cap: ['ai.run.create', 'ai.run.read'], ns: ['pics.orientation', 'media.captions'] });
+            r = await call(multi, { 'X-OV-Media-Authorized-Object': OID });
+            assert.strictEqual(r.status, 403, 'a multi-capability token carrying media.captions never bypasses');
             assert.strictEqual(accessCalls, 0);
+            // An ordinary multi-capability token without the caption namespace keeps the old callback path only.
+            const ordinaryMulti = sign({ cap: ['ai.run.create', 'ai.run.read'], ns: ['pics.orientation'] });
+            r = await call(ordinaryMulti, { 'X-OV-Media-Authorized-Object': OID });
+            assert.strictEqual(r.status, 200, `the ordinary multi-capability path still works (${JSON.stringify(r.body)})`);
+            assert.strictEqual(accessCalls, 1, 'ordinary multi-capability tokens use the generic Media access callback, never the bypass');
+            // The old run-create path (Media's orientation token) still works through the callback.
             const orientation = sign({ cap: ['ai.run.create'], ns: ['pics.orientation'] });
             r = await call(orientation, { 'X-OV-Media-Authorized-Object': OID });
             assert.strictEqual(r.status, 200, `the old run-create path still works (${JSON.stringify(r.body)})`);
-            assert.strictEqual(accessCalls, 1, 'the old path still uses the generic Media access callback');
+            assert.strictEqual(accessCalls, 2, 'the old path still uses the generic Media access callback');
         } finally {
             await new Promise((ok) => server.close(ok));
         }
