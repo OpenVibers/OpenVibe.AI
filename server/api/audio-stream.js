@@ -407,7 +407,7 @@ function derivedSecondsFromFile(filePath) {
 /** Normalize a segment to canonical 16 kHz mono PCM16 WAV (10:56): after this the header
  * IS the bytes, so the measured duration prices exactly the file that is sent -- no
  * header claim can bill differently from what was reserved. Null when ffmpeg is absent
- * or fails; the caller then reserves a conservative bound instead. */
+ * or fails; the caller then refuses paid dispatch (the header alone cannot bound the bill). */
 function normalizeWav(filePath) {
     return new Promise((resolve) => {
         const out = `${filePath}.norm.wav`;
@@ -441,18 +441,27 @@ function defaultTranscribeSegment(config, log, { admitPaidSegment = null, settle
                 throw e;
             }
             const normalizedPath = await normalizeWav(filePath);
-            const sendPath = normalizedPath || filePath;
             const measuredSend = normalizedPath ? derivedSecondsFromFile(normalizedPath) : null;
-            // Reserve the measured duration of the file actually sent (10:56) -- exact
-            // after normalization; without ffmpeg, a conservative upper bound instead.
-            const reserveSeconds = measuredSend > 0 ? measuredSend : measuredSeconds * 1.25 + 1;
-            const admission = await admitPaidSegment({ claims, seconds: reserveSeconds });
-            if (!deepgram) deepgram = deepgramFactory ? deepgramFactory({ apiKey }) : require('../providers/deepgram').createDeepgramProvider({ key: 'deepgram' }, { apiKey });
+            // Paid dispatch requires measured normalized audio (11:17): without a normalized
+            // file whose own bytes measure, the only duration left is the caller's header --
+            // which does not bound billable audio -- so the segment is refused, never sent.
+            if (!normalizedPath || !(measuredSend > 0)) {
+                if (normalizedPath) { try { fs.unlinkSync(normalizedPath); } catch { /* nothing to clean */ } }
+                const e = new Error('cannot price the normalized audio this segment would send; paid dispatch refused');
+                e.code = 'audio.bad_segment';
+                throw e;
+            }
+            // The normalized temp file's whole lifetime is enclosed (11:17): admission below
+            // can refuse (quota) before the transcribe block, and the file must not outlive
+            // either path -- it used to wait for the socket to close.
+            let admission = null;
             try {
-                const r = await deepgram.transcribe({ filePath: sendPath, language: language || undefined });
+                admission = await admitPaidSegment({ claims, seconds: measuredSend });
+                if (!deepgram) deepgram = deepgramFactory ? deepgramFactory({ apiKey }) : require('../providers/deepgram').createDeepgramProvider({ key: 'deepgram' }, { apiKey });
+                const r = await deepgram.transcribe({ filePath: normalizedPath, language: language || undefined });
                 // Reconcile against the provider's own usage when it reports one (10:40);
                 // the reservation was priced on the normalized measured seconds.
-                const billedSeconds = Number(r && r.durationSeconds) > 0 ? Number(r.durationSeconds) : (measuredSend > 0 ? measuredSend : measuredSeconds);
+                const billedSeconds = Number(r && r.durationSeconds) > 0 ? Number(r.durationSeconds) : measuredSend;
                 if (settlePaidSegment) {
                     try { await settlePaidSegment({ admission, result: r, seconds: billedSeconds }); }
                     catch (err) { if (log && typeof log.warn === 'function') log.warn(`[ai] audio-stream quota accounting failed: ${err && err.message}`); }
@@ -470,7 +479,7 @@ function defaultTranscribeSegment(config, log, { admitPaidSegment = null, settle
                 }
                 throw err;
             } finally {
-                if (normalizedPath) { try { fs.unlinkSync(normalizedPath); } catch { /* already gone */ } }
+                try { fs.unlinkSync(normalizedPath); } catch { /* already gone */ }
             }
         }
         try {

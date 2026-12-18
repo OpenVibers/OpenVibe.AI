@@ -469,6 +469,82 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
         } finally { server9.close(); }
     }
 
+    // No measured normalized audio -> no paid dispatch (11:17): with ffmpeg unreachable the
+    // segment is refused before admission, and the provider is never called.
+    {
+        let reserveCalls = 0; let transcribeCalls = 0;
+        const fakeQuotas5 = {
+            reserve: async () => { reserveCalls++; return []; },
+            account: async () => {},
+        };
+        const dgFactory5 = () => ({ transcribe: async () => { transcribeCalls++; return { segments: [], model: 'nova-3', language: 'en' }; } });
+        const server10 = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+        attachAudioStream(server10, { auth, log: { warn: () => {} }, enabled: true, config: { deepgramApiKey: 'test-key' }, quotas: fakeQuotas5, deepgramFactory: dgFactory5 });
+        await new Promise((r) => server10.listen(0, '127.0.0.1', r));
+        const url10 = `ws://127.0.0.1:${server10.address().port}/v1/audio/stream`;
+        const savedPath = process.env.PATH;
+        try {
+            const ws10 = new WebSocket(url10, { headers: { Authorization: 'Bearer good' } });
+            const box10 = collect(ws10);
+            await new Promise((r) => ws10.on('open', r));
+            ws10.send(JSON.stringify({ type: 'hello', format: 'wav', engine: 'deepgram' }));
+            await box10.waitFor((f) => f.type === 'ready');
+            process.env.PATH = '';
+            try {
+                ws10.send(Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]));
+                const err = await box10.waitFor((f) => f.type === 'error');
+                assert.ok(err, 'the segment fails');
+                assert.strictEqual(err.code, 'audio.bad_segment', `unmeasurable normalization refuses the paid lane (got ${err.code}: ${err.message})`);
+            } finally { process.env.PATH = savedPath; }
+            assert.strictEqual(transcribeCalls, 0, 'the provider is never called without measured normalized audio');
+            assert.strictEqual(reserveCalls, 0, 'no reservation is taken for a refused segment');
+            ws10.close();
+        } finally { process.env.PATH = savedPath; server10.close(); }
+    }
+
+    // A quota refusal at admission leaves no normalized temp behind (11:17): the file's
+    // whole lifetime is enclosed, it does not wait for the socket to close.
+    {
+        const fsx = require('node:fs');
+        const osx = require('node:os');
+        const pathx = require('node:path');
+        const normLeftovers = () => {
+            const out = [];
+            for (const d of fsx.readdirSync(osx.tmpdir())) {
+                if (!d.startsWith('ov-audio-stream-')) continue;
+                for (const f of fsx.readdirSync(pathx.join(osx.tmpdir(), d))) if (f.endsWith('.norm.wav')) out.push(pathx.join(osx.tmpdir(), d, f));
+            }
+            return out;
+        };
+        const before = new Set(normLeftovers());
+        const quotaErr = new Error('quota exceeded for service stream: $1 per day');
+        quotaErr.code = 'quota.exceeded'; quotaErr.status = 429;
+        const fakeQuotas6 = {
+            reserve: async () => { throw quotaErr; },
+            account: async () => {},
+        };
+        const dgFactory6 = () => ({ transcribe: async () => ({ segments: [], model: 'nova-3', language: 'en' }) });
+        const server11 = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+        attachAudioStream(server11, { auth, log: { warn: () => {} }, enabled: true, config: { deepgramApiKey: 'test-key' }, quotas: fakeQuotas6, deepgramFactory: dgFactory6 });
+        await new Promise((r) => server11.listen(0, '127.0.0.1', r));
+        const url11 = `ws://127.0.0.1:${server11.address().port}/v1/audio/stream`;
+        try {
+            const ws11 = new WebSocket(url11, { headers: { Authorization: 'Bearer good' } });
+            const box11 = collect(ws11);
+            await new Promise((r) => ws11.on('open', r));
+            ws11.send(JSON.stringify({ type: 'hello', format: 'wav', engine: 'deepgram' }));
+            await box11.waitFor((f) => f.type === 'ready');
+            ws11.send(Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]));
+            const err = await box11.waitFor((f) => f.type === 'error');
+            assert.ok(err, 'the segment fails on the quota refusal');
+            await new Promise((r) => setTimeout(r, 200));
+            const fresh = normLeftovers().filter((f) => !before.has(f));
+            for (const f of fresh) { try { fsx.unlinkSync(f); } catch { /* test hygiene */ } }
+            assert.deepStrictEqual(fresh, [], 'no normalized temp file survives a refusal at admission');
+            ws11.close();
+        } finally { server11.close(); }
+    }
+
     // Duration validation happens before paid admission (10:40): a claimed span that
     // disagrees with the audio itself never reaches the ledger.
     {
