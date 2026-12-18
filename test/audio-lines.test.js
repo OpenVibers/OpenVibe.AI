@@ -24,17 +24,17 @@ function fakeDb({ failRun = false, failReadOnce = false, interfere = null } = {}
                     const key = `${objectId}|${lang}|${kind}`;
                     // The CAS sounds merge (AI #920): lands only on the exact revision read;
                     // `interfere` simulates an owner edit landing between that read and this write.
-                    const expectedUpdatedAt = rest[0]; const expectedPayload = rest[1];
-                    if (rest.length === 2) {
+                    const expectedUpdatedAt = rest[1]; const expectedPayload = rest[2]; const expectedStamp = rest[3] || null;
+                    if (rest.length === 4) {
                         if (!interfered && interfere) { interfered = true; interfere(rows, key); }
                         const cur = rows.get(key);
                         const curPayload = cur ? (typeof cur.payload === 'string' ? JSON.parse(cur.payload) : cur.payload) : null;
                         const expPayload = typeof expectedPayload === 'string' ? JSON.parse(expectedPayload) : expectedPayload;
                         const match = expectedUpdatedAt === null
                             ? !cur
-                            : Boolean(cur) && cur.updated_at === expectedUpdatedAt && JSON.stringify(curPayload) === JSON.stringify(expPayload);
+                            : Boolean(cur) && cur.updated_at === expectedUpdatedAt && JSON.stringify(curPayload) === JSON.stringify(expPayload) && ((cur.source_revision || null) === expectedStamp);
                         if (!match) return { changes: 0 };
-                        rows.set(key, { payload, updated_at: '2026-12-17T00:00:00Z', source_revision: cur ? (cur.source_revision || null) : null });
+                        rows.set(key, { payload, updated_at: '2026-12-17T00:00:00Z', source_revision: rest[0] || null });
                         return { changes: 1 };
                     }
                     rows.set(key, { payload, updated_at: '2026-12-17T00:00:00Z', source_revision: rest[0] || null });
@@ -531,6 +531,41 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         r = await w2.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
         assert.ok(r.body.cues.some((c) => c.kind === 'scene' && c.text === 'Edited scene.'), 'the stored track carries the edited scenes');
         await w2.close();
+    }
+
+    // The stamp binds the sounds-merge CAS too (#931): a pipeline first insert carries
+    // the incoming revision; a same-revision refresh keeps it over preserved scenes; an
+    // unstamped or differently-stamped refresh mixes unverified bytes and clears it.
+    {
+        const VICTIM = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+        const ownerP = { kind: 'user', subject: { type: 'user', id: VICTIM } };
+        const svcP = { kind: 'service', subject: { type: 'service', id: 'ai' } };
+        const STAMP = 'c'.repeat(64);
+        const OTHER = 'd'.repeat(64);
+        const w = await startWorld({ withDb: true, principal: svcP, objectOwner: VICTIM });
+        let r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, source_revision: STAMP, events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `a Live-service first insert lands (${JSON.stringify(r.body)})`);
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.strictEqual(r.body.source_revision, STAMP, 'the CAS first insert carries the incoming stamp, not a dropped null');
+        w.setPrincipal(ownerP);
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, source_revision: STAMP, scene_notes: [{ start_sec: 2, end_sec: 4, text: 'A robot rolls in.' }], events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `the owner stores scenes under the same stamp (${JSON.stringify(r.body)})`);
+        w.setPrincipal(svcP);
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, source_revision: STAMP, events: [{ start_sec: 20, end_sec: 22, label: 'Applause', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `a same-revision sounds refresh lands (${JSON.stringify(r.body)})`);
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.strictEqual(r.body.source_revision, STAMP, 'same-revision refresh keeps the proof over preserved scenes');
+        assert.ok(r.body.cues.some((c) => c.kind === 'scene'), 'owner scenes preserved under the kept stamp');
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 30, end_sec: 32, label: 'Cheering', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `an unstamped sounds refresh lands (${JSON.stringify(r.body)})`);
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.strictEqual(r.body.source_revision, null, 'an unstamped refresh clears the stamp: mixed bytes carry no old proof');
+        assert.ok(r.body.cues.some((c) => c.kind === 'scene'), 'owner scenes still preserved after the unstamped refresh');
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, source_revision: OTHER, events: [{ start_sec: 40, end_sec: 42, label: 'Gasping', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `a differently-stamped refresh lands (${JSON.stringify(r.body)})`);
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.strictEqual(r.body.source_revision, null, 'a different incoming revision cannot claim the mixed track either');
+        await w.close();
     }
 
     // Failed track write (Review 6): registration answers a retryable 503, never a 200 for a

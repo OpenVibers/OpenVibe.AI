@@ -265,10 +265,18 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
     // Compare-and-swap store for that merge: the upsert lands only when the row still holds
     // the exact revision (updated_at + payload) the merge was computed from — an owner edit
     // in between makes it a no-op (changes 0) and the caller re-reads and re-merges.
-    async function storeTrackCas(objectId, lang, kind, payload, expected) {
-        const r = await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at) VALUES (?, ?, ?, ?, ?::timestamptz) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at WHERE audio_tracks.updated_at = ? AND audio_tracks.payload = ?::jsonb')
-            .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString(),
-                expected ? String(expected.updated_at) : null, expected ? JSON.stringify(expected.payload) : null);
+    async function storeTrackCas(objectId, lang, kind, payload, expected, sourceRevision = null) {
+        // The stamp is part of the compare-and-swap (FIX #931): a refresh whose generation
+        // revision differs from the stored track's -- or that arrives unstamped -- must
+        // neither land on a row it did not read nor keep the old proof over mixed bytes.
+        // Same revision on both sides is the only update that keeps a stamp; a first
+        // insert carries the incoming one.
+        const existingStamp = expected ? (expected.source_revision || null) : null;
+        const stamp = !expected ? (sourceRevision || null)
+            : (sourceRevision && existingStamp === sourceRevision ? existingStamp : null);
+        const r = await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at, source_revision) VALUES (?, ?, ?, ?, ?::timestamptz, ?) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at, source_revision = EXCLUDED.source_revision WHERE audio_tracks.updated_at = ? AND audio_tracks.payload = ?::jsonb AND audio_tracks.source_revision IS NOT DISTINCT FROM ?')
+            .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString(), stamp,
+                expected ? String(expected.updated_at) : null, expected ? JSON.stringify(expected.payload) : null, existingStamp);
         return (r && r.changes) || 0;
     }
     // Every language with a stored track of this kind for the object (M31: Media probes this
@@ -406,7 +414,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
                 const candCues = [...cues, ...keptScenes].sort((x, y) => x.start - y.start || x.end - y.end);
                 const candScene = existing && existing.payload && existing.payload.scene ? existing.payload.scene : sceneMode;
                 let n = 0;
-                try { n = await storeTrackCas(objectId, lang, 'descriptions', { cues: candCues, scene: candScene }, existing); }
+                try { n = await storeTrackCas(objectId, lang, 'descriptions', { cues: candCues, scene: candScene }, existing, srcRev.value); }
                 catch (e) { log.warn(`[ai] descriptions merge store ${objectId}/${lang}: ${e && e.message}`); return storeFailed(res); }
                 if (n) merged = { cues: candCues, scene: candScene };
             }
