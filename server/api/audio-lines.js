@@ -41,6 +41,9 @@ const { openaiError, gatewaySafe } = require('./speech');
 
 const OBJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$/;
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+// Dedicated Media read grant for stored translated caption tracks (Network grants it to svc:media only).
+const MEDIA_CAPTIONS_CAP = 'ai.captions.read';
+const MEDIA_CAPTIONS_NS = 'media.captions';
 const VIEWER_RE = /^(?:usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LANG_RE = /^[a-z]{2,3}(-[a-z0-9]{2,8})*$/;
 const MAX_EVENTS = 5000;
@@ -66,9 +69,28 @@ function cleanObjectId(v) {
 function audioLinesRouter({ runs, auth, config, presets = null, receipts = null, db = null, mediaStore = null, log = console }) {
     const r = express.Router();
     const allow = auth.appOrCap(CAPS.appRun, CAPS.runCreate);
-    // Stored caption tracks also accept Media's dedicated read grant (ai.run.read, namespace media.captions) for the
-    // narrow pre-authorised translation read contract; other routes keep the ordinary run-create guard.
-    const allowCaptions = auth.appOrCap(CAPS.appRun, CAPS.runCreate, CAPS.runRead);
+    // Stored caption tracks keep the ordinary app/run-create path and additionally accept ONLY Media's dedicated
+    // caption-read grant (svc:media, ai.captions.read, namespace media.captions) for the narrow pre-authorised
+    // translation read contract. Other ai.run.read holders never gain this route, nor Media's grant other routes.
+    const ordinaryCaptions = auth.appOrCap(CAPS.appRun, CAPS.runCreate);
+    const allowCaptions = async (req, res, next) => {
+        const header = String((req && req.headers && req.headers.authorization) || '');
+        const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+        if (token && typeof auth.verify === 'function') {
+            try {
+                const checked = await auth.verify(token);
+                const c = checked && checked.ok ? checked.claims : null;
+                if (c && c.actor_type === 'service' && c.sub === 'svc:media'
+                    && Array.isArray(c.cap) && c.cap.length === 1 && c.cap[0] === MEDIA_CAPTIONS_CAP
+                    && Array.isArray(c.ns) && c.ns.includes(MEDIA_CAPTIONS_NS)) {
+                    req.principal = { sub: c.sub, subject: { type: 'service', id: 'media' }, onBehalfOf: typeof c.on_behalf_of === 'string' ? c.on_behalf_of : null,
+                        cap: c.cap, ns: c.ns, jti: c.jti, claims: c };
+                    return next();
+                }
+            } catch { /* fall through to the ordinary path */ }
+        }
+        return ordinaryCaptions(req, res, next);
+    };
 
     // One run, with /v1/audio/speech's attribution rules and error mapping. `chunk` (multi-chunk
     // translate) suffixes the caller's idempotency key so distinct chunks never replay each other.
@@ -139,19 +161,21 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
     /**
      * The narrow internal read contract for OpenVibe.Media's transcript translations hop. Media has already
      * authorised the requested object (canonical policy, current sharing, clip/recording source plan and
-     * post-read revalidation) and calls with its dedicated Media grant (svc:media, ai.run.read, namespace
-     * media.captions), the exact translated-captions kind, and the exact object id plus verified viewer it
-     * authorised. Only stored translated captions under that dedicated grant bypass the generic Media callback,
-     * which AI's own Media token (scoped ai/blog/wiki) cannot pass for Live recordings. Descriptions never use
-     * this bypass; a missing/mismatched proof, wrong service or malformed viewer gets no track.
+     * post-read revalidation) and calls with its dedicated Media caption-read grant (svc:media, capability
+     * ai.captions.read, namespace media.captions), the exact translated-captions kind, and the exact object id
+     * plus verified viewer it authorised. Only stored translated captions under that exact grant bypass the
+     * generic Media callback, which AI's own Media token (scoped ai/blog/wiki) cannot pass for Live recordings.
+     * Descriptions never use this bypass; a missing/mismatched proof, wrong service/grant or malformed viewer
+     * gets no track. Real auth principals have no `kind` field; identity is the verified service subject.
      */
     function mediaAuthorizedRead(req, objectId, kind) {
         if (kind !== 'captions') return { internal: false };
         const p = (req && req.principal) || {};
-        const svcId = p.kind === 'service' && p.subject && p.subject.type === 'service' ? String(p.subject.id || '') : '';
+        const subject = p.subject || null;
+        const svcId = subject && subject.type === 'service' ? String(subject.id || '') : '';
         const cap = Array.isArray(p.cap) ? p.cap : [];
         const ns = Array.isArray(p.ns) ? p.ns : [];
-        if (svcId !== 'media' || !cap.includes(CAPS.runRead) || !ns.includes('media.captions')) return { internal: false };
+        if (svcId !== 'media' || !cap.includes(MEDIA_CAPTIONS_CAP) || !ns.includes(MEDIA_CAPTIONS_NS)) return { internal: false };
         const bound = req.get ? String(req.get('X-OV-Media-Authorized-Object') || '') : '';
         if (!bound || bound !== String(objectId || '')) return { error: [403, 'OpenVibe.Media may read only the exact object it authorised', 'media.not_readable'] };
         const rawViewer = req.get ? String(req.get('X-OV-Viewer-Subject') || '').trim() : '';

@@ -526,12 +526,12 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
     }
 
     // Narrow internal read contract for OpenVibe.Media's transcript translations hop: only svc:media holding the
-    // dedicated read grant (ai.run.read, namespace media.captions), the exact translated-captions kind and the
+    // dedicated read grant (ai.captions.read, namespace media.captions), the exact translated-captions kind and the
     // exact object it authorised may skip the Media access callback; the verified viewer rides along (validated).
     // Missing/mismatched proof, another service, another capability/namespace or stored audio descriptions never bypass.
     {
         const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
-        const dedicated = { kind: 'service', subject: { type: 'service', id: 'media' }, cap: ['ai.run.read'], ns: ['media.captions'] };
+        const dedicated = { subject: { type: 'service', id: 'media' }, cap: ['ai.captions.read'], ns: ['media.captions'] };
         const generic = { kind: 'service', subject: { type: 'service', id: 'media' }, cap: ['ai.run.create'], ns: ['pics.orientation'] };
         const w = await startWorld({ withDb: true, principal: dedicated });
         let r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' });
@@ -559,18 +559,71 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         assert.strictEqual(r.status, 200, 'the generic Media token still reads through the ordinary check');
         assert.strictEqual(w.mediaCalls.access.length, before + 1, 'the generic Media token never gets the dedicated contract bypass');
         // The dedicated capability without the dedicated namespace does not bypass either.
-        w.setPrincipal({ kind: 'service', subject: { type: 'service', id: 'media' }, cap: ['ai.run.read'], ns: ['pics.orientation'] });
+        w.setPrincipal({ subject: { type: 'service', id: 'media' }, cap: ['ai.captions.read'], ns: ['pics.orientation'] });
         before = w.mediaCalls.access.length;
         r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, { 'X-OV-Media-Authorized-Object': OID });
         assert.strictEqual(r.status, 200, 'the wrong namespace still reads through the ordinary check');
         assert.strictEqual(w.mediaCalls.access.length, before + 1, 'the dedicated namespace is required for the bypass');
         // Another service never gets the contract bypass.
-        w.setPrincipal({ kind: 'service', subject: { type: 'service', id: 'other' }, cap: ['ai.run.read'], ns: ['media.captions'] });
+        w.setPrincipal({ subject: { type: 'service', id: 'other' }, cap: ['ai.captions.read'], ns: ['media.captions'] });
         before = w.mediaCalls.access.length;
         r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, { 'X-OV-Media-Authorized-Object': OID });
         assert.strictEqual(r.status, 200, 'another service still reads through the ordinary check');
         assert.strictEqual(w.mediaCalls.access.length, before + 1, 'another service never gets the media contract bypass');
         await w.close();
+    }
+
+    // Signed real-auth grant (Review 11:51): the real createAuth principal has no `kind` field. A signed
+    // svc:media token carrying ONLY ai.captions.read + ns media.captions uses the narrow contract, while that
+    // capability is refused on the old ai.run.read path and unrelated ai.run.read tokens are refused here.
+    {
+        const crypto = require('node:crypto');
+        const { serviceAuth } = require('openvibe-contracts');
+        const { createAuth, CAPS } = require('../server/auth');
+        const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048,
+            publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+        const issuer = 'https://network.ai-captions.test';
+        const realAuth = createAuth({ config: { issuer, audience: 'openvibe.ai', networkPublicKey: keys.publicKey }, log: { warn() {}, error() {} } });
+        const sign = (over) => {
+            const now = Math.floor(Date.now() / 1000);
+            return serviceAuth.signServiceToken({ iss: issuer, sub: 'svc:media', actor_type: 'service', aud: ['openvibe.ai'],
+                cap: ['ai.captions.read'], ns: ['media.captions'], iat: now, exp: now + 300, jti: 'tok_signed_' + crypto.randomBytes(6).toString('hex'), ...over }, keys.privateKey);
+        };
+        let accessCalls = 0;
+        const mediaStore = { access: async () => { accessCalls++; return true; }, object: async () => { throw new Error('not writable'); } };
+        const realApp = express();
+        realApp.use(express.json());
+        realApp.get('/unrelated', realAuth.requireCap(CAPS.runRead), (_req, res) => res.json({ ok: true }));
+        realApp.use(audioLinesRouter({ runs: {}, auth: realAuth, config: { runs: { maxWaitMs: 100 } }, db: fakeDb(), mediaStore, log: { warn() {} } }));
+        const server = http.createServer(realApp);
+        await new Promise((r) => server.listen(0, '127.0.0.1', r));
+        const base = `http://127.0.0.1:${server.address().port}`;
+        const call = async (token, headers = {}, body = { object_id: OID, lang: 'es' }) => {
+            const r = await fetch(`${base}/v1/audio/captions`, { method: 'POST',
+                headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, ...headers }, body: JSON.stringify(body) });
+            return { status: r.status, body: await r.json().catch(() => null) };
+        };
+        try {
+            const dedicated = sign();
+            let r = await call(dedicated, { 'X-OV-Media-Authorized-Object': OID, 'X-OV-Viewer-Subject': 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR' });
+            assert.strictEqual(r.status, 200, `signed Media caption grant works with the real principal (${JSON.stringify(r.body)})`);
+            assert.strictEqual(accessCalls, 0, 'the signed dedicated grant skipped the Media callback');
+            const unrelated = await fetch(`${base}/unrelated`, { headers: { authorization: `Bearer ${dedicated}` } });
+            assert.strictEqual(unrelated.status, 403, 'the caption grant cannot read an unrelated ai.run.read route');
+            const otherRead = sign({ sub: 'svc:live', cap: ['ai.run.read'], ns: ['live'] });
+            r = await call(otherRead, { 'X-OV-Media-Authorized-Object': OID });
+            assert.strictEqual(r.status, 403, 'an unrelated ai.run.read token is refused on the old captions path');
+            assert.strictEqual(accessCalls, 0, 'an unrelated ai.run.read token never reaches access');
+            r = await call(dedicated);
+            assert.strictEqual(r.status, 403, 'the dedicated grant without proof gets no track');
+            assert.strictEqual(accessCalls, 0);
+            const orientation = sign({ cap: ['ai.run.create'], ns: ['pics.orientation'] });
+            r = await call(orientation, { 'X-OV-Media-Authorized-Object': OID });
+            assert.strictEqual(r.status, 200, `the old run-create path still works (${JSON.stringify(r.body)})`);
+            assert.strictEqual(accessCalls, 1, 'the old path still uses the generic Media access callback');
+        } finally {
+            await new Promise((ok) => server.close(ok));
+        }
     }
 
     console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back, media access binding, write authority, owning-app source authority, failed-store 503');
