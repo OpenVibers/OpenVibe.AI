@@ -25,8 +25,10 @@
  *   POST /v1/audio/transcribe    { object_id, lang?='auto', words?, start_sec?, seconds? }
  *     -> { object_id, lang, language, text, segments (with optional word timings), run_id }
  *     Transcribes one Media object's audio through live.media.transcribe (the same physical bytes
- *     and cache as the OpenAI-shaped /v1/audio/transcriptions); the caller must be able to read the
- *     object in Media and the transcript is never stored as a shared track.
+ *     and cache as the OpenAI-shaped /v1/audio/transcriptions). Media confirms the requester (the
+ *     verified person on whose behalf the call runs, else nobody) may read the object before any run
+ *     and again at processing time; the run stores only the stable media_id, never a signed URL. The
+ *     transcript is never stored as a shared track.
  *
  * Auth and attribution exactly as /v1/audio/speech: an app's token (ai.app.run, its project pays)
  * or a first-party service's (ai.run.create); a person runs only for themselves.
@@ -84,6 +86,10 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             body = { ...body, on_behalf_of: obo };
         }
         if (req.principal.kind === 'app') body = { ...body, attribution: appAttribution(req.principal) };
+        // An app token granted for a person (authorization-code flow) still records that verified person on the run so
+        // processing-time Media access is resolved as them; the body never sets this.
+        const owner = verifiedOwner(req);
+        if (req.principal.kind === 'app' && owner && body.on_behalf_of == null) body = { ...body, on_behalf_of: { type: 'user', id: owner } };
         let run;
         try {
             const created = await runs.create(body, req.principal, { trace: req.ov && req.ov.traceId, requestId: req.ov && req.ov.requestId, abuse: req.abuse });
@@ -132,14 +138,20 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
      * tracks on objects it has no Media access to. Fails closed when Media is not wired.
      */
     async function ensureReadable(req, res, objectId) {
-        if (!mediaStore) {
-            log.warn('[ai] audio-lines: no mediaStore wired; refusing object access');
+        if (!mediaStore || typeof mediaStore.access !== 'function') {
+            log.warn('[ai] audio-lines: no mediaStore access check wired; refusing object access');
             openaiError(res, 404, 'OpenVibe.Media does not have that object, or the requester may not read it', 'media.not_readable');
             return false;
         }
         try {
-            const url = await mediaStore.downloadUrl(objectId, { owner: ownerSubject(req) });
-            return typeof url === 'string' && url ? url : true;
+            // Ask Media's own access check as this requester (the verified person when there is one, else nobody):
+            // the AI service's app-level grant is not proof of a person's access.
+            const allowed = await mediaStore.access(objectId, { owner: ownerSubject(req) });
+            if (!allowed) {
+                openaiError(res, 404, 'OpenVibe.Media does not have that object, or the requester may not read it', 'media.not_readable');
+                return false;
+            }
+            return true;
         } catch (e) {
             const status = (e && e.status) === 503 ? 503 : 404;
             if (status === 503) log.warn(`[ai] audio-lines media check ${objectId}: ${e && e.message}`);
@@ -279,10 +291,10 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             return bad(res, 'seconds must be a number from 0 to 36000');
         }
         if (b.low_power !== undefined && typeof b.low_power !== 'boolean') return bad(res, 'low_power must be true or false');
-        const readable = await ensureReadable(req, res, objectId);
-        if (!readable) return;
-        if (typeof readable !== 'string') return openaiError(res, 503, 'OpenVibe.Media did not sign the object for reading', 'media.unavailable');
-        const input = { media_url: readable, language: lang, words: b.words === true };
+        if (!await ensureReadable(req, res, objectId)) return;
+        // Stable object reference: processing resolves current Media access and the signed URL, so the stored run
+        // input carries no short-lived signature and the same idempotency key stays identical across re-signing.
+        const input = { media_id: objectId, language: lang, words: b.words === true };
         if (b.start_sec != null) input.start_sec = Number(b.start_sec);
         if (b.seconds != null) input.seconds = Math.round(Number(b.seconds));
         if (b.low_power === true) input.low_power = true;
