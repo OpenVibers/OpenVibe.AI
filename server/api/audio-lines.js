@@ -41,6 +41,7 @@ const { openaiError, gatewaySafe } = require('./speech');
 
 const OBJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$/;
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+const VIEWER_RE = /^(?:usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LANG_RE = /^[a-z]{2,3}(-[a-z0-9]{2,8})*$/;
 const MAX_EVENTS = 5000;
 const MAX_NOTES = 200;
@@ -131,6 +132,27 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         return null;
     }
     function ownerSubject(req) { return verifiedOwner(req); }
+
+    /**
+     * The narrow internal read contract for OpenVibe.Media's transcript translations hop. Media has already
+     * authorised the requested object (canonical policy, current sharing, clip/recording source plan and
+     * post-read revalidation) and calls with its own service token for AI (svc:media, ai.run.create) plus the
+     * exact object id and verified viewer it authorised. Only that exact service and object id bypass the
+     * Generic Media access callback, which Media's own Media token (scoped ai/blog/wiki) cannot pass for Live
+     * recordings. A mismatch, wrong service or malformed viewer keeps the ordinary check/refuses.
+     */
+    function mediaAuthorizedRead(req, objectId) {
+        const p = (req && req.principal) || {};
+        const svcId = p.kind === 'service' && p.subject && p.subject.type === 'service' ? String(p.subject.id || '') : '';
+        const cap = Array.isArray(p.cap) ? p.cap : [];
+        if (svcId !== 'media' || !cap.includes(CAPS.runCreate)) return { internal: false };
+        const bound = req.get ? String(req.get('X-OV-Media-Authorized-Object') || '') : '';
+        if (!bound) return { internal: false };
+        if (bound !== String(objectId || '')) return { error: [403, 'OpenVibe.Media may read only the exact object it authorised', 'media.not_readable'] };
+        const rawViewer = req.get ? String(req.get('X-OV-Viewer-Subject') || '').trim() : '';
+        if (rawViewer && !VIEWER_RE.test(rawViewer)) return { error: [400, 'X-OV-Viewer-Subject must be a person subject', 'input.invalid'] };
+        return { internal: true, viewer: rawViewer || null };
+    }
 
     /**
      * Media decides who may read what (the video-analysis pattern): the signed-URL ask as the run's
@@ -478,7 +500,9 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         const lang = cleanLang(b.lang, 'en');
         if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
         const kind = b.kind === 'descriptions' ? 'descriptions' : 'captions';
-        if (!await ensureReadable(req, res, objectId)) return;
+        const mediaRead = mediaAuthorizedRead(req, objectId);
+        if (mediaRead.error) return openaiError(res, mediaRead.error[0], mediaRead.error[1], mediaRead.error[2]);
+        if (!mediaRead.internal && !await ensureReadable(req, res, objectId)) return;
         const langs = await listTrackLangs(objectId, kind);
         const found = await readTrack(objectId, lang, kind);
         if (!found) return res.status(200).json({ object_id: objectId, lang, kind, found: false, segments: [], cues: [], langs });

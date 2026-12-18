@@ -525,5 +525,42 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         await w.close();
     }
 
+    // Narrow internal read contract for OpenVibe.Media's transcript translations hop: only svc:media holding
+    // ai.run.create and naming the EXACT object it authorised may skip the Media access callback; the verified
+    // viewer rides along (validated), and any other service/mismatch/malformed viewer cannot use the bypass.
+    {
+        const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+        const mediaSvc = { kind: 'service', subject: { type: 'service', id: 'media' }, cap: ['ai.run.create'], ns: ['pics.orientation'] };
+        const w = await startWorld({ withDb: true, principal: mediaSvc });
+        let r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' });
+        assert.strictEqual(r.status, 200, `media read without the contract is still checked (${JSON.stringify(r.body)})`);
+        assert.strictEqual(w.mediaCalls.access.length, 1, 'normal callbacks still ask Media when the contract is not used');
+        let before = w.mediaCalls.access.length;
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, {
+            'X-OV-Media-Authorized-Object': OID, 'X-OV-Viewer-Subject': OWNER,
+        });
+        assert.strictEqual(r.status, 200, `media-authorised read answers (${JSON.stringify(r.body)})`);
+        assert.strictEqual(w.mediaCalls.access.length, before, 'the exact media-authorised object skips the generic Media callback');
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, {
+            'X-OV-Media-Authorized-Object': 'med_01JAB2C3D4E5F6G7H8J9K0MNPR',
+        });
+        assert.strictEqual(r.status, 403, 'media may only bypass for the exact object it authorised');
+        assert.strictEqual(w.mediaCalls.access.length, before, 'a mismatched contract asks nothing and refuses');
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, {
+            'X-OV-Media-Authorized-Object': OID, 'X-OV-Viewer-Subject': 'not-a-subject',
+        });
+        assert.strictEqual(r.status, 400, 'a malformed viewer is refused');
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, {
+            'X-OV-Media-Authorized-Object': OID, 'X-OV-Viewer-Subject': 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS',
+        });
+        assert.strictEqual(r.status, 200, 'the verified viewer rides with the contract');
+        w.setPrincipal({ kind: 'service', subject: { type: 'service', id: 'other' }, cap: ['ai.run.create'], ns: ['pics.orientation'] });
+        before = w.mediaCalls.access.length;
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' }, { 'X-OV-Media-Authorized-Object': OID });
+        assert.strictEqual(r.status, 200, 'another service still reads through the ordinary check');
+        assert.strictEqual(w.mediaCalls.access.length, before + 1, 'another service never gets the media contract bypass');
+        await w.close();
+    }
+
     console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back, media access binding, write authority, owning-app source authority, failed-store 503');
 })().catch((e) => { console.error(e); process.exit(1); });
