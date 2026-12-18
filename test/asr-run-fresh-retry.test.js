@@ -75,6 +75,7 @@ const dead = (id) => ({ id, state: 'failed', error: { code: 'run.job.worker_fail
     const asrAlways = createAsrRun({ config: { asrRun: ASR }, fetchImpl: always.fetchImpl, tokens, now: () => (clock += 10), sleep: async () => {}, log: { warn() {} } });
     const a = await asrAlways.decode(wav, { timeoutMs: 30000 });
     assert.strictEqual(a.ok, false);
+    assert.strictEqual(a.busy, true, 'busy all the time comes back marked busy, for the caller to decode here');
     assert.strictEqual(asrAlways.configured(), true, 'no cooldown for a busy node');
     console.log('asr-run fresh retry: a piece the node failed once runs again under a new name');
 })().catch((e) => { console.error(e); process.exit(1); });

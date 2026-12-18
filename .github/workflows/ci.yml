@@ -22,4 +22,4 @@ jobs:
       test: 'eval "$(node_modules/openvibe-sdk/scripts/test-services.sh up)" && npm run test:pg'
   # Secret scan (gitleaks) and dependency audit, shared by every OpenVibers repo (Track Q).
   security:
-    uses: OpenVibers/OpenVibe.Shared/.github/workflows/security.yml@44bd0490abf91b942cc4ddf02099cb3afb3bf356
+    uses: OpenVibers/OpenVibe.Shared/.github/workflows/security.yml@7c966dc32fe1177520c6f495839c481c11ca3c8d

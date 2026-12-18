@@ -9,7 +9,10 @@
  *
  * A miss is asked once more; a second miss answers { ok: false } and that piece decodes here, unless
  * AI_ASR_LOCAL_FALLBACK=off (then the transcription fails as unavailable and is tried again later); after a failure the
- * next five minutes stay off the node, so an outage costs one piece's wait, not every piece's.
+ * next five minutes stay off the node, so an outage costs one piece's wait, not every piece's. A piece the node
+ * stays too busy for is different (12-17, from production: 13,167 runs failed 'the node stayed busy' in 30 days
+ * while the local lane sat idle): busy answers { ok: false, busy: true } and the caller decodes that one piece
+ * here even with fallback off — capacity is not a failure, and a 10 s piece is ~2.5 s of local CPU.
  *
  *   createAsrRun({ config, env, fetchImpl, tokens, now, sleep, log }) → { configured(), decode(wavPath, { timeoutMs, signal }) }
  *   decode → { ok: true, stderr, ms, job } | { ok: false, error }
@@ -128,7 +131,7 @@ function createAsrRun({ config = {}, env = process.env, fetchImpl = globalThis.f
             await sleep(BUSY_MS * n);
             r = await once(`ai-asr:${hash}:${t0.toString(36)}:b${n}`);
         }
-        if (r.busy) return { ok: false, error: 'the node stayed busy' };
+        if (r.busy) return { ok: false, busy: true, error: 'the node stayed busy' };
         if (!r.ok && !r.final && !(signal && signal.aborted) && now() + RETRY_MS < deadline) { await sleep(RETRY_MS); r = await once(`ai-asr:${hash}:${t0.toString(36)}`); }
         if (r.ok) { lastNote = ''; return r; }
         if (r.error === 'cancelled') return { ok: false, error: 'cancelled' };

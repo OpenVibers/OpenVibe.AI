@@ -47,6 +47,62 @@ t.test('the pool builds kind responses with the key from its secret reference', 
     assert.strictEqual(s.calls[0].headers.Authorization, `Bearer ${KEY}`);
 });
 
+t.test('an adapter snapshot is reused only while its resolved credential is current', async () => {
+    const vault = require('../server/vault');
+    const key = 'rotating-resp';
+    const record = { key, kind: 'responses', auth_mode: 'bearer', base_url: 'https://unused.invalid/v1',
+        secret_ref: 'env:ROTATING', capabilities: [], updated_at: 1 };
+    const env = { ROTATING: 'fixture-fallback-one' };
+    const first = 'fixture-vault-first';
+    const second = 'fixture-vault-second';
+    const labels = new Map([[first, 'first'], [second, 'second'], [env.ROTATING, 'fallback-one'],
+        ['fixture-fallback-two', 'fallback-two']]);
+    const seen = [];
+    let started;
+    const opened = new Promise((resolve) => { started = resolve; });
+    let finish;
+    const holdFirst = new Promise((resolve) => { finish = resolve; });
+    const fetchImpl = async (_url, init) => {
+        const auth = new Headers(init.headers).get('authorization');
+        seen.push(auth ? labels.get(auth.slice(7)) || 'unexpected' : 'no-credential');
+        if (seen.length === 1) { started(); await holdFirst; }
+        return { ok: true, status: 200, text: async () => JSON.stringify(ok) };
+    };
+    const noop = { get: async () => undefined, run: async () => ({}), all: async () => [] };
+    const pool = createProviderPool({ db: { prepare: () => noop }, registry: { getProvider: async () => record },
+        config: { breaker: { failureThreshold: 3, cooldownMs: 1000 } }, fetchImpl, env });
+    let inFlight;
+    try {
+        vault.refresh({ [key + '.key']: first });
+        const old = (await pool.adapter(key)).adapter;
+        assert.ok(old === (await pool.adapter(key)).adapter, 'an unchanged credential reuses the adapter');
+        inFlight = old.chat(req());
+        await Promise.race([opened, inFlight]);
+        assert.deepStrictEqual(seen, ['first'], 'the fixture must actually open one request before rotation');
+
+        // The vault cache can activate a credential before the provider row revision is updated.
+        vault.refresh({ [key + '.key']: second });
+        const rotated = (await pool.adapter(key)).adapter;
+        assert.ok(rotated !== old, 'same provider metadata must not keep the previous auth closure');
+        await rotated.chat(req());
+        finish();
+        await inFlight;
+        assert.deepStrictEqual(seen, ['first', 'second'], 'the old in-flight request is neither retried nor rekeyed');
+
+        vault.refresh({});
+        await (await pool.adapter(key)).adapter.chat(req());
+        env.ROTATING = 'fixture-fallback-two';
+        await (await pool.adapter(key)).adapter.chat(req());
+        delete env.ROTATING;
+        await (await pool.adapter(key)).adapter.chat(req());
+        assert.deepStrictEqual(seen, ['first', 'second', 'fallback-one', 'fallback-two', 'no-credential']);
+    } finally {
+        finish();
+        await inFlight;
+        vault.refresh({});
+    }
+});
+
 t.test('POST /responses with input and instructions; output_text and usage are parsed', async () => {
     const s = stubFetch(() => ok);
     const a = createResponsesProvider({ key: 'r', capabilities: [] }, { apiKey: KEY, fetchImpl: s.fetchImpl });

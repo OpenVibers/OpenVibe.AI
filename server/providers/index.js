@@ -285,7 +285,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     const rateGate = require('./rate-gate').createRateGate({ now: () => clock.now() });
     // A person's own machine as their model (credential provider node, server/machines.js).
     const machines = machineModels || require('../machines').createMachineModels({ config, env, fetchImpl });
-    const cache = new Map();          // key -> { stamp, adapter }
+    const cache = new Map();          // key -> { stamp, adapter, usesCredential }
     const stats = {};                 // key -> { calls, failures, ... } (in memory; tests + /api/ready)
     // One local generation at a time (AI_LOCAL_LLM_CONCURRENCY, default 1): the host's model shares its CPU
     // with live streams, so a paid outage must not turn into a local-model stampede.
@@ -523,8 +523,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
 
     function statFor(key) { return stats[key] || (stats[key] = { calls: 0, ok: 0, failures: 0, skipped: 0 }); }
 
-    function build(p) {
-        const apiKey = providerSecret(p, env);
+    function build(p, apiKey) {
         switch (p.kind) {
             case 'stub': return createStubProvider(p, { stats: statFor(p.key) });
             case 'openai': {
@@ -567,11 +566,15 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // the provider record keeps its own origin, and the owner's URL is what the adapter calls.
         const control = ownerSettings && ownerSettings.controlFor ? await ownerSettings.controlFor(key).catch(() => null) : null;
         const record = control && control.base_url ? { ...p, base_url: control.base_url } : p;
-        const stamp = `${p.updated_at}|${p.secret_ref}|${providerSecret(p, env) ? 1 : 0}|${control ? control.updated_at : ''}`;
-        const hit = await cache.get(key);
-        if (hit && hit.stamp === stamp) return { record, adapter: hit.adapter };
-        const a = build(record);
-        cache.set(key, { stamp, adapter: a });
+        // The vault can activate a new key before a row revision changes. Read once and
+        // synchronously bind the adapter to that same value. Equality stays in a private
+        // closure: never put the credential or a derived identifier on the adapter/record.
+        const apiKey = providerSecret(p, env);
+        const stamp = `${p.updated_at}|${p.secret_ref}|${control ? control.updated_at : ''}`;
+        const hit = cache.get(key);
+        if (hit && hit.stamp === stamp && hit.usesCredential(apiKey)) return { record, adapter: hit.adapter };
+        const a = build(record, apiKey);
+        cache.set(key, { stamp, adapter: a, usesCredential: (value) => value === apiKey });
         return { record, adapter: a };
     }
 
