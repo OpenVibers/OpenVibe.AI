@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { performance } = require('node:perf_hooks');
 const { dispatchManagedCredit, CREDIT_DISPATCH_CONTRACT_VERSION } = require('../server/budget/dispatch-admission');
 
 const initialNow = Date.UTC(2026, 11, 17);
@@ -269,4 +270,66 @@ test('timed-out settle and release responses are unresolved, not refunds or anot
         await new Promise((resolve) => setImmediate(resolve));
         assert.deepEqual(f.calls.map(([name]) => name), ['reserve', action]);
     }
+});
+
+test('the monotonic deadline may expire before the queued ledger call can start', async (t) => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const f = fixture();
+    const run = f.run({ ledgerTimeoutMs: 100 });
+    now = 100; // the callback is still queued; the wall-clock timer has not executed
+    assert.deepEqual(next(await run), ['unresolved', 'reservation-unconfirmed', 'stop']);
+    assert.deepEqual(f.calls, [], 'do not start a queued reservation after its cutoff');
+    assert.deepEqual(f.sent, []);
+});
+
+test('a ledger result arriving at cutoff cannot admit a wire or another credit lane even if timers are delayed', async (t) => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    for (const insufficient of [false, true]) {
+        now = 0;
+        let reserveSignal;
+        const f = fixture({ hooks: { reserve: async (lease, req, signal) => {
+            reserveSignal = signal;
+            now = 100;
+            return insufficient ? { ok: false, reason: 'insufficient', account: req.account, attempt: req.attempt, estimate: req.estimate } : lease;
+        } } });
+        assert.deepEqual(next(await f.run({ ledgerTimeoutMs: 100 })), ['unresolved', 'reservation-unconfirmed', 'stop']);
+        assert.equal(reserveSignal.aborted, true);
+        assert.deepEqual(f.calls.map(([name]) => name), ['reserve']);
+        assert.deepEqual(f.sent, []);
+    }
+});
+
+test('a late transport result is ambiguous even when its promise beats an overdue timer', async (t) => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    for (const result of [{ kind: 'confirmed-no-charge' }, { kind: 'charged', actualMicros: 8 }]) {
+        now = 0;
+        const nextProvider = fixture();
+        const f = fixture({ invoke: async () => {
+            now = 100; // exactly at deadline; promise reactions run before wall-clock timers
+            return result;
+        } });
+        const outcome = await f.run({ timeoutMs: 100 });
+        if (outcome.next === 'another-credit-only') await nextProvider.run();
+        assert.deepEqual(next(outcome), ['unresolved', 'provider-timeout', 'stop']);
+        assert.equal(f.sent[0].aborted, true);
+        assert.deepEqual(f.calls.map(([name]) => name), ['reserve'], 'late charge or no-charge does not settle or release the hold');
+        assert.deepEqual(nextProvider.calls, [], 'the outer policy cannot try a follow-on provider');
+    }
+});
+
+test('lease verification cannot start the wire if time expires during the synchronous last check', async (t) => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    let clockReads = 0;
+    const f = fixture();
+    const outcome = await f.run({ timeoutMs: 100, clock: { now: () => {
+        if (++clockReads === 3) now = 100;
+        return initialNow;
+    } } });
+    assert.deepEqual(next(outcome), ['released', 'prepare-timeout', 'stop']);
+    assert.deepEqual(f.calls.map(([name]) => name), ['reserve', 'release']);
+    assert.deepEqual(f.sent, [], 'the lease was checked but its local time window already ended');
 });

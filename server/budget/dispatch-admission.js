@@ -29,6 +29,7 @@ function matchingReceipt(receipt, { attempt, account, estimate, minExpiresAt }) 
 async function ledgerWithin(operation, timeoutMs) {
     const controller = new AbortController();
     const expiresAt = performance.now() + timeoutMs;
+    const beforeDeadline = () => performance.now() < expiresAt;
     let timer;
     const deadline = new Promise((resolve) => {
         timer = setTimeout(() => {
@@ -37,12 +38,14 @@ async function ledgerWithin(operation, timeoutMs) {
         }, timeoutMs);
     });
     try {
-        const run = Promise.resolve().then(() => operation(controller.signal)).then((value) => {
-            if (performance.now() < expiresAt) return value;
-            controller.abort();
-            return LEDGER_UNKNOWN;
-        }, () => LEDGER_UNKNOWN);
-        return await Promise.race([deadline, run]);
+        const run = Promise.resolve()
+            .then(() => beforeDeadline() && !controller.signal.aborted ? operation(controller.signal) : LEDGER_UNKNOWN)
+            .catch(() => LEDGER_UNKNOWN);
+        const received = await Promise.race([deadline, run]);
+        // Promise reactions can run before an overdue timer; check the clock at acceptance too.
+        if (received !== LEDGER_UNKNOWN && beforeDeadline() && !controller.signal.aborted) return received;
+        controller.abort();
+        return LEDGER_UNKNOWN;
     } finally { clearTimeout(timer); }
 }
 
@@ -75,10 +78,12 @@ async function prepareAndDispatch({ prepare, openWire, selected, callerSignal, t
         const leaseError = checkLease(remainingMs);
         if (leaseError) return notDispatched(leaseError);
         if (sealed || provider.signal.aborted || callerSignal?.aborted) return notDispatched('caller-aborted');
+        const wireRemainingMs = deadline - performance.now();
+        if (!(wireRemainingMs > 0)) return notDispatched('prepare-timeout');
         opened = true;
         // There is no await between lease/identity verification and calling the transport primitive.
         // openWire starts the actual transport synchronously, then returns the normalized charge asynchronously.
-        try { return await openWire({ ...selected, request, signal: provider.signal, timeoutMs: remainingMs }); }
+        try { return await openWire({ ...selected, request, signal: provider.signal, timeoutMs: Math.ceil(wireRemainingMs) }); }
         catch { return uncertain('provider-error'); }
     }
 
@@ -88,12 +93,22 @@ async function prepareAndDispatch({ prepare, openWire, selected, callerSignal, t
     try {
         const run = Promise.resolve().then(async () => {
             if (callerSignal?.aborted) return notDispatched('caller-aborted');
+            if (!(performance.now() < deadline)) return notDispatched('prepare-timeout');
             let prepared;
             try { prepared = await prepare({ ...selected, signal: provider.signal }); }
             catch { return notDispatched('prepare-error'); }
             return openWireOnce(prepared);
         }).catch(() => opened ? uncertain('provider-error') : notDispatched('prepare-error'));
-        return await Promise.race([abandoned, run]);
+        const received = await Promise.race([abandoned, run]);
+        // The wire promise can beat an overdue timer. Once the wire opened, a late
+        // reply (even a purported no-charge or exact charge) is not permission to
+        // release the hold or progress the route. Reconciliation owns it.
+        if (callerSignal?.aborted || !(performance.now() < deadline)) {
+            const reason = callerSignal?.aborted ? 'caller-aborted' : (opened ? 'provider-timeout' : 'prepare-timeout');
+            giveUp(reason);
+            return opened ? uncertain(reason) : notDispatched(reason);
+        }
+        return received;
     } finally {
         sealed = true;
         clearTimeout(timer);
