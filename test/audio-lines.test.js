@@ -74,6 +74,13 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
             if (rec.body.workflow === 'ai.translate') {
                 return { id: c.id, status: 'succeeded', output: { translations: rec.body.input.texts.map((t) => `ES:${t}`) }, usage: { attempts: 1, cost_usd: 0.001 } };
             }
+            if (rec.body.workflow === 'live.media.transcribe') {
+                return { id: c.id, status: 'succeeded', output: {
+                    text: 'hello world',
+                    language: rec.body.input.language === 'auto' ? 'en' : rec.body.input.language,
+                    segments: [{ start: 0, end: 1, text: 'hello', ...(rec.body.input.words ? { words: [{ start: 0, end: 0.5, text: 'hello' }] } : {}) }, { start: 1, end: 2, text: 'world' }],
+                }, usage: { attempts: 1, cost_usd: 0.002 } };
+            }
             throw new Error(`unexpected workflow ${rec.body.workflow}`);
         },
         async explained(run) { return { ...run, explained: true }; },
@@ -131,6 +138,37 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         60);
     assert.strictEqual(placed.length, 1, 'the note is placed');
     assert.ok(placed[0].start >= 8.35 && placed[0].end <= 22, `the cue sits in the silence (${placed[0].start}..${placed[0].end})`);
+
+    // Transcribe: one Media object through its authorized signed bytes URL and live.media.transcribe.
+    {
+        const w = await startWorld();
+        let r = await w.call('/v1/audio/transcribe', { object_id: OID, lang: 'auto', words: true, start_sec: 1, seconds: 30 });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.strictEqual(r.body.object_id, OID);
+        assert.strictEqual(r.body.lang, 'auto');
+        assert.strictEqual(r.body.language, 'en');
+        assert.strictEqual(r.body.text, 'hello world');
+        assert.deepStrictEqual(r.body.segments[0].words, [{ start: 0, end: 0.5, text: 'hello' }]);
+        assert.ok(r.body.run_id);
+        assert.strictEqual(w.created.length, 1);
+        assert.strictEqual(w.created[0].body.workflow, 'live.media.transcribe');
+        assert.deepStrictEqual(w.created[0].body.input, { media_url: 'https://media.test/signed', language: 'auto', words: true, start_sec: 1, seconds: 30 });
+        assert.deepStrictEqual(w.mediaCalls.download, [{ id: OID, owner: null }]);
+        r = await w.call('/v1/audio/transcribe', { object_id: OID, language: 'pt-BR' });
+        assert.strictEqual(r.status, 200);
+        assert.strictEqual(w.created[1].body.input.language, 'pt-br');
+        assert.strictEqual(w.created[1].body.input.words, false);
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { lang: 'en' })).status, 400, 'object_id is required');
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, lang: 'auto!' })).status, 400, 'malformed lang refused');
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, words: 'yes' })).status, 400, 'words must be boolean');
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, start_sec: -1 })).status, 400);
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: OID, seconds: 36001 })).status, 400);
+        assert.strictEqual((await w.call('/v1/audio/transcribe', { object_id: 'med_01JAB2C3D4E5F6G7H8J9K0MNPR' })).status, 404, 'an unreadable object is refused before any run');
+        await w.close();
+        const failed = await startWorld({ failWorkflow: 'live.media.transcribe' });
+        assert.strictEqual((await failed.call('/v1/audio/transcribe', { object_id: OID })).status, 503, 'a failed transcription run maps to 503');
+        await failed.close();
+    }
 
     // Descriptions: sounds only, no runs made.
     {

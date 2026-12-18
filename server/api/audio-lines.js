@@ -22,6 +22,12 @@
  *     cues), or { found: false } when nothing has been built for it yet. Describing and translating
  *     store their track as they answer (audio_tracks), so a track built once reads back for free.
  *
+ *   POST /v1/audio/transcribe    { object_id, lang?='auto', words?, start_sec?, seconds? }
+ *     -> { object_id, lang, language, text, segments (with optional word timings), run_id }
+ *     Transcribes one Media object's audio through live.media.transcribe (the same physical bytes
+ *     and cache as the OpenAI-shaped /v1/audio/transcriptions); the caller must be able to read the
+ *     object in Media and the transcript is never stored as a shared track.
+ *
  * Auth and attribution exactly as /v1/audio/speech: an app's token (ai.app.run, its project pays)
  * or a first-party service's (ai.run.create); a person runs only for themselves.
  */
@@ -132,8 +138,8 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             return false;
         }
         try {
-            await mediaStore.downloadUrl(objectId, { owner: ownerSubject(req) });
-            return true;
+            const url = await mediaStore.downloadUrl(objectId, { owner: ownerSubject(req) });
+            return typeof url === 'string' && url ? url : true;
         } catch (e) {
             const status = (e && e.status) === 503 ? 503 : 404;
             if (status === 503) log.warn(`[ai] audio-lines media check ${objectId}: ${e && e.message}`);
@@ -258,6 +264,45 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at };
         } catch (e) { log.warn(`[ai] audio track read ${objectId}/${lang}/${kind}: ${e && e.message}`); return null; }
     }
+
+    r.post('/v1/audio/transcribe', allow, async (req, res) => {
+        const b = isObj(req.body) ? req.body : {};
+        const objectId = cleanObjectId(b.object_id);
+        if (!objectId) return bad(res, 'object_id must be a Media object id');
+        const lang = cleanLang(b.lang ?? b.language, 'auto');
+        if (!lang) return bad(res, 'lang must be a language like "en" or "pt-BR", or "auto"');
+        if (b.words !== undefined && typeof b.words !== 'boolean') return bad(res, 'words must be true or false');
+        if (b.start_sec != null && !(Number.isFinite(Number(b.start_sec)) && Number(b.start_sec) >= 0 && Number(b.start_sec) <= 36000)) {
+            return bad(res, 'start_sec must be a number from 0 to 36000');
+        }
+        if (b.seconds != null && !(Number.isFinite(Number(b.seconds)) && Number(b.seconds) >= 0 && Number(b.seconds) <= 36000)) {
+            return bad(res, 'seconds must be a number from 0 to 36000');
+        }
+        if (b.low_power !== undefined && typeof b.low_power !== 'boolean') return bad(res, 'low_power must be true or false');
+        const readable = await ensureReadable(req, res, objectId);
+        if (!readable) return;
+        if (typeof readable !== 'string') return openaiError(res, 503, 'OpenVibe.Media did not sign the object for reading', 'media.unavailable');
+        const input = { media_url: readable, language: lang, words: b.words === true };
+        if (b.start_sec != null) input.start_sec = Number(b.start_sec);
+        if (b.seconds != null) input.seconds = Math.round(Number(b.seconds));
+        if (b.low_power === true) input.low_power = true;
+        try {
+            const run = await runOnce(req, res, 'live.media.transcribe', input);
+            if (run.id) res.setHeader('X-OpenVibe-Run-Id', run.id);
+            const out = run.output && typeof run.output === 'object' ? run.output : {};
+            const segments = Array.isArray(out.segments) ? out.segments : [];
+            const text = typeof out.text === 'string' ? out.text : segments.map((s) => String((s && s.text) || '').trim()).filter(Boolean).join(' ');
+            return res.status(200).json({
+                object_id: objectId,
+                lang,
+                language: typeof out.language === 'string' && out.language ? out.language : lang,
+                text,
+                segments,
+                ...(out.floor ? { floor: out.floor } : {}),
+                run_id: run.id || null,
+            });
+        } catch (e) { return fail(res, e); }
+    });
 
     r.post('/v1/audio/descriptions', allow, async (req, res) => {
         const b = isObj(req.body) ? req.body : {};
