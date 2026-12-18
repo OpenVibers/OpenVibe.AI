@@ -568,6 +568,26 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         await w.close();
     }
 
+    // An ownerless track fully replaced by a fresh refresh takes the incoming stamp
+    // (no old scenes retained); an unstamped full replacement clears it.
+    {
+        const VICTIM = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+        const svcP = { kind: 'service', subject: { type: 'service', id: 'ai' } };
+        const w = await startWorld({ withDb: true, principal: svcP, objectOwner: VICTIM });
+        let r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, source_revision: 'c'.repeat(64), events: [{ start_sec: 1, end_sec: 3, label: 'Laughter', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `first insert lands (${JSON.stringify(r.body)})`);
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, source_revision: 'd'.repeat(64), events: [{ start_sec: 20, end_sec: 22, label: 'Applause', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `a fresh ownerless refresh lands (${JSON.stringify(r.body)})`);
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.strictEqual(r.body.source_revision, 'd'.repeat(64), 'full replacement takes the incoming stamp, not a dropped null');
+        assert.ok(r.body.cues.some((c) => c.sound === 'applause') && !r.body.cues.some((c) => c.sound === 'laughter'), 'the old cues were fully replaced');
+        r = await w.call('/v1/audio/descriptions', { object_id: OID, duration: 60, events: [{ start_sec: 30, end_sec: 32, label: 'Cheering', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `an unstamped full replacement lands (${JSON.stringify(r.body)})`);
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'en', kind: 'descriptions' });
+        assert.strictEqual(r.body.source_revision, null, 'an unstamped full replacement clears the stamp with the bytes');
+        await w.close();
+    }
+
     // Failed track write (Review 6): registration answers a retryable 503, never a 200 for a
     // track that did not persist — on the translate, source round-trip, and descriptions paths.
     {
