@@ -33,7 +33,13 @@ The optional `includedBefore` cutoff is exclusive and is not the billing page ti
 Enter it only after verifying the balance includes every settled debit before that
 instant for that grant. An observation without such proof must keep the prior confirmed
 cutoff (or zero for the first reading). All unresolved holds count regardless of age.
+Reflected settlements still count toward the UTC-day pace; a refreshed balance
+must not start the same day's allowance over.
 An expiry or explicit zero-balance observation prevents future admissions; no remaining
-credit carries to a new grant. The provider-call timeout also needs to fit the available
-grant's lifetime before dispatch is enabled. Until ingestion and route-key-to-billing-org
-binding are wired and tested, the ledger is not an authority for real traffic.
+credit carries to a new grant. The v1 dispatch contract additionally requires absolute
+`minExpiresAt` (UTC epoch milliseconds) at reserve: the transaction selects only grants
+with at least that lifetime and replies with the exact attempt, account, priced estimate,
+grant identity and expiry. A caller must still recheck the lifetime before opening the wire.
+Cancellation is best effort and cannot prove the database did not commit after a lost reply.
+Until verified observation ingestion and route-key-to-billing-org binding are wired and
+tested, the ledger is not an authority for real traffic.
