@@ -41,6 +41,10 @@ const { openaiError, gatewaySafe } = require('./speech');
 
 const OBJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$/;
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+// Dedicated Media caption-read namespace (Network grants ai.run.read to svc:media only for this namespace; ordinary
+// AI readers refuse it, and only the route-private marker set by the exact verified grant accepts it here).
+const MEDIA_CAPTIONS_NS = 'media.captions';
+const VIEWER_RE = /^(?:usr|gst)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const LANG_RE = /^[a-z]{2,3}(-[a-z0-9]{2,8})*$/;
 const MAX_EVENTS = 5000;
 const MAX_NOTES = 200;
@@ -65,6 +69,30 @@ function cleanObjectId(v) {
 function audioLinesRouter({ runs, auth, config, presets = null, receipts = null, db = null, mediaStore = null, log = console }) {
     const r = express.Router();
     const allow = auth.appOrCap(CAPS.appRun, CAPS.runCreate);
+    // Stored caption tracks keep the ordinary app/run-create path and additionally accept ONLY Media's exact
+    // dedicated caption-read grant (svc:media, single ai.run.read capability, single media.captions namespace) for
+    // the narrow pre-authorised translation read contract. The marker is route-private and set only here; other
+    // ai.run.read holders never gain this route, and ordinary multi-capability tokens never get the bypass.
+    const ordinaryCaptions = auth.appOrCap(CAPS.appRun, CAPS.runCreate);
+    const allowCaptions = async (req, res, next) => {
+        const header = String((req && req.headers && req.headers.authorization) || '');
+        const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+        if (token && typeof auth.verify === 'function') {
+            try {
+                const checked = await auth.verify(token);
+                const c = checked && checked.ok ? checked.claims : null;
+                if (c && c.actor_type === 'service' && c.sub === 'svc:media'
+                    && Array.isArray(c.cap) && c.cap.length === 1 && c.cap[0] === CAPS.runRead
+                    && Array.isArray(c.ns) && c.ns.length === 1 && c.ns[0] === MEDIA_CAPTIONS_NS) {
+                    req.mediaCaptionsGrant = true;
+                    req.principal = { sub: c.sub, subject: { type: 'service', id: 'media' }, onBehalfOf: typeof c.on_behalf_of === 'string' ? c.on_behalf_of : null,
+                        cap: c.cap, ns: c.ns, jti: c.jti, claims: c };
+                    return next();
+                }
+            } catch { /* fall through to the ordinary path */ }
+        }
+        return ordinaryCaptions(req, res, next);
+    };
 
     // One run, with /v1/audio/speech's attribution rules and error mapping. `chunk` (multi-chunk
     // translate) suffixes the caller's idempotency key so distinct chunks never replay each other.
@@ -131,6 +159,29 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         return null;
     }
     function ownerSubject(req) { return verifiedOwner(req); }
+
+    /**
+     * The narrow internal read contract for OpenVibe.Media's transcript translations hop. Media has already
+     * authorised the requested object (canonical policy, current sharing, clip/recording source plan and
+     * post-read revalidation) and calls with its exact verified dedicated grant (svc:media, single ai.run.read
+     * capability, single media.captions namespace), the exact translated-captions kind, and the exact object id
+     * plus verified viewer it authorised. Only the route-private marker set by allowCaptions can activate this
+     * bypass; an ordinary multi-capability token never can. Non-caption requests carrying the dedicated marker are
+     * rejected outright; descriptions never use the bypass; missing/mismatched proof or malformed viewer gets no track.
+     */
+    function mediaAuthorizedRead(req, objectId) {
+        const marker = Boolean(req && req.mediaCaptionsGrant === true);
+        if (!marker) return { internal: false };
+        const p = (req && req.principal) || {};
+        const subject = p.subject || null;
+        const svcId = subject && subject.type === 'service' ? String(subject.id || '') : '';
+        if (svcId !== 'media') return { error: [403, 'The Media caption-read grant belongs to OpenVibe.Media only', 'media.not_readable'] };
+        const bound = req.get ? String(req.get('X-OV-Media-Authorized-Object') || '') : '';
+        if (!bound || bound !== String(objectId || '')) return { error: [403, 'OpenVibe.Media may read only the exact object it authorised', 'media.not_readable'] };
+        const rawViewer = req.get ? String(req.get('X-OV-Viewer-Subject') || '').trim() : '';
+        if (rawViewer && !VIEWER_RE.test(rawViewer)) return { error: [400, 'X-OV-Viewer-Subject must be a person subject', 'input.invalid'] };
+        return { internal: true, viewer: rawViewer || null };
+    }
 
     /**
      * Media decides who may read what (the video-analysis pattern): the signed-URL ask as the run's
@@ -471,14 +522,19 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         return res.status(200).json({ object_id: objectId, lang, source_lang: sourceLang, segments: out, runs: runIds });
     });
 
-    r.post('/v1/audio/captions', allow, async (req, res) => {
+    r.post('/v1/audio/captions', allowCaptions, async (req, res) => {
         const b = isObj(req.body) ? req.body : {};
         const objectId = cleanObjectId(b.object_id);
         if (!objectId) return bad(res, 'object_id must be a Media object id');
         const lang = cleanLang(b.lang, 'en');
         if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
         const kind = b.kind === 'descriptions' ? 'descriptions' : 'captions';
-        if (!await ensureReadable(req, res, objectId)) return;
+        if (req.mediaCaptionsGrant === true && kind !== 'captions') {
+            return openaiError(res, 403, 'The Media caption-read grant reads stored translated captions only', 'media.not_readable');
+        }
+        const mediaRead = mediaAuthorizedRead(req, objectId);
+        if (mediaRead.error) return openaiError(res, mediaRead.error[0], mediaRead.error[1], mediaRead.error[2]);
+        if (mediaRead.internal !== true && !await ensureReadable(req, res, objectId)) return;
         const langs = await listTrackLangs(objectId, kind);
         const found = await readTrack(objectId, lang, kind);
         if (!found) return res.status(200).json({ object_id: objectId, lang, kind, found: false, segments: [], cues: [], langs });
