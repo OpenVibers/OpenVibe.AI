@@ -20,7 +20,7 @@ const tokens = { getToken: async () => 'tok-run', invalidate() {} };
 const quiet = { warn() {} };
 
 /** A fake Run: each submitted piece gets a job; its answer names the piece by the order it was submitted. */
-function fakeRun({ failPiece = -1, failWhen = null } = {}) {
+function fakeRun({ failPiece = -1, failWhen = null, busyAll = false } = {}) {
     const calls = [];
     const jobs = new Map();
     let n = 0;
@@ -36,6 +36,7 @@ function fakeRun({ failPiece = -1, failWhen = null } = {}) {
         const m = /\/api\/v1\/jobs\/(job_\d+)$/.exec(url);
         if (m && jobs.has(m[1])) {
             const j = jobs.get(m[1]);
+            if (busyAll) return { status: 200, json: async () => ({ id: m[1], state: 'failed', error: { code: 'run.job.worker_failed', detail: 'bot:not_ready' } }) };
             if (j.n === failPiece || (failWhen && failWhen(j.n))) return { status: 200, json: async () => ({ id: m[1], state: 'failed', error: { code: 'run.job.exit_nonzero' } }) };
             const stderr = `tok t0=  10 t1=  40 word_start=true "▁Node${j.n}."`;
             return { status: 200, json: async () => ({ id: m[1], state: 'succeeded', result: { code: 0, stderr, ms: 900 } }) };
@@ -116,6 +117,16 @@ if (spawnSync('ffmpeg', ['-version']).status !== 0) {
         assert.ok(texts.includes('Here.'), `the failed piece is decoded here: ${texts.join(' | ')}`);
         assert.ok(texts.includes('Node0.'), 'the pieces already on the node keep their answers');
         assert.ok(lines().length >= 1, 'parakeet ran here for the failed piece');
+
+        // A node that stays busy (fallback off): the pieces decode here instead of failing the transcription
+        // (12-17: 13,167 production runs died on exactly this while the local lane sat idle).
+        const busyRun = fakeRun({ busyAll: true });
+        const wbusy = createWhisperProvider({ key: 'whisper' }, { asrRun: createAsrRun({ config: { asrRun: ASR }, fetchImpl: busyRun.fetchImpl, tokens, sleep: async () => {}, log: quiet }),
+            config: { asrRun: { ...ASR, localFallback: false }, whisper: { bin: whisperBin, model, threads: 2, beam: 1, maxConcurrent: 1, vad: false, parakeetModel: pk } } });
+        fs.writeFileSync(log, '');
+        const rbusy = await wbusy.transcribe({ filePath: media, language: 'en' });
+        assert.ok(rbusy.segments.length >= 1 && rbusy.segments.every((x) => x.text === 'Here.'), `busy node: every piece decoded here (${rbusy.segments.map((x) => x.text).join(' | ')})`);
+        assert.ok(lines().length >= 1, 'parakeet ran here for the busy pieces');
 
         // While cooling down, the next VOD is decoded here in 30 s pieces, without asking Run.
         fs.writeFileSync(log, '');
