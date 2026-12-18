@@ -66,6 +66,9 @@ function cleanObjectId(v) {
 function audioLinesRouter({ runs, auth, config, presets = null, receipts = null, db = null, mediaStore = null, log = console }) {
     const r = express.Router();
     const allow = auth.appOrCap(CAPS.appRun, CAPS.runCreate);
+    // Stored caption tracks also accept Media's dedicated read grant (ai.run.read, namespace media.captions) for the
+    // narrow pre-authorised translation read contract; other routes keep the ordinary run-create guard.
+    const allowCaptions = auth.appOrCap(CAPS.appRun, CAPS.runCreate, CAPS.runRead);
 
     // One run, with /v1/audio/speech's attribution rules and error mapping. `chunk` (multi-chunk
     // translate) suffixes the caller's idempotency key so distinct chunks never replay each other.
@@ -136,19 +139,21 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
     /**
      * The narrow internal read contract for OpenVibe.Media's transcript translations hop. Media has already
      * authorised the requested object (canonical policy, current sharing, clip/recording source plan and
-     * post-read revalidation) and calls with its own service token for AI (svc:media, ai.run.create) plus the
-     * exact object id and verified viewer it authorised. Only that exact service and object id bypass the
-     * Generic Media access callback, which Media's own Media token (scoped ai/blog/wiki) cannot pass for Live
-     * recordings. A mismatch, wrong service or malformed viewer keeps the ordinary check/refuses.
+     * post-read revalidation) and calls with its dedicated Media grant (svc:media, ai.run.read, namespace
+     * media.captions), the exact translated-captions kind, and the exact object id plus verified viewer it
+     * authorised. Only stored translated captions under that dedicated grant bypass the generic Media callback,
+     * which AI's own Media token (scoped ai/blog/wiki) cannot pass for Live recordings. Descriptions never use
+     * this bypass; a missing/mismatched proof, wrong service or malformed viewer gets no track.
      */
-    function mediaAuthorizedRead(req, objectId) {
+    function mediaAuthorizedRead(req, objectId, kind) {
+        if (kind !== 'captions') return { internal: false };
         const p = (req && req.principal) || {};
         const svcId = p.kind === 'service' && p.subject && p.subject.type === 'service' ? String(p.subject.id || '') : '';
         const cap = Array.isArray(p.cap) ? p.cap : [];
-        if (svcId !== 'media' || !cap.includes(CAPS.runCreate)) return { internal: false };
+        const ns = Array.isArray(p.ns) ? p.ns : [];
+        if (svcId !== 'media' || !cap.includes(CAPS.runRead) || !ns.includes('media.captions')) return { internal: false };
         const bound = req.get ? String(req.get('X-OV-Media-Authorized-Object') || '') : '';
-        if (!bound) return { internal: false };
-        if (bound !== String(objectId || '')) return { error: [403, 'OpenVibe.Media may read only the exact object it authorised', 'media.not_readable'] };
+        if (!bound || bound !== String(objectId || '')) return { error: [403, 'OpenVibe.Media may read only the exact object it authorised', 'media.not_readable'] };
         const rawViewer = req.get ? String(req.get('X-OV-Viewer-Subject') || '').trim() : '';
         if (rawViewer && !VIEWER_RE.test(rawViewer)) return { error: [400, 'X-OV-Viewer-Subject must be a person subject', 'input.invalid'] };
         return { internal: true, viewer: rawViewer || null };
@@ -493,14 +498,14 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         return res.status(200).json({ object_id: objectId, lang, source_lang: sourceLang, segments: out, runs: runIds });
     });
 
-    r.post('/v1/audio/captions', allow, async (req, res) => {
+    r.post('/v1/audio/captions', allowCaptions, async (req, res) => {
         const b = isObj(req.body) ? req.body : {};
         const objectId = cleanObjectId(b.object_id);
         if (!objectId) return bad(res, 'object_id must be a Media object id');
         const lang = cleanLang(b.lang, 'en');
         if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
         const kind = b.kind === 'descriptions' ? 'descriptions' : 'captions';
-        const mediaRead = mediaAuthorizedRead(req, objectId);
+        const mediaRead = mediaAuthorizedRead(req, objectId, kind);
         if (mediaRead.error) return openaiError(res, mediaRead.error[0], mediaRead.error[1], mediaRead.error[2]);
         if (!mediaRead.internal && !await ensureReadable(req, res, objectId)) return;
         const langs = await listTrackLangs(objectId, kind);
