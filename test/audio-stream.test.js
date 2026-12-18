@@ -5,7 +5,7 @@ const assert = require('assert');
 const http = require('http');
 const WebSocket = require('ws');
 const express = require('express');
-const { attachAudioStream, defaultTranscribeSegment, wavDurationMs, quotaCtxForClaims, _wavHeaderPcm16 } = require('../server/api/audio-stream');
+const { attachAudioStream, defaultTranscribeSegment, wavDurationMs, quotaCtxForClaims, deepgramUsdPerMinute, _wavHeaderPcm16 } = require('../server/api/audio-stream');
 
 const auth = {
     verify: async (token) => (token === 'good'
@@ -201,6 +201,55 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             assert.ok(errToo, 'a queued-bytes flood is refused with audio.too_large');
             wsy.close();
         } finally { s3.server.close(); }
+    }
+
+    // Deepgram settles ACTUAL duration-based cost, not $0 (09:57): 1 s at the catalog minute price.
+    {
+        let settledOpts = null; let reservedCtx = null;
+        const fakeQuotas = {
+            reserve: async (ctx) => { reservedCtx = ctx; return { ok: true }; },
+            account: async (ctx, reserved, opts) => { settledOpts = opts; },
+        };
+        const dgFactory = () => ({ transcribe: async () => ({ segments: [{ start: 0, end: 0.5, text: 'paid' }], model: 'nova-3', language: 'en' }) });
+        const server4 = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+        attachAudioStream(server4, { auth, log: { warn: () => {} }, enabled: true, config: { deepgramApiKey: 'test-key' }, quotas: fakeQuotas, deepgramFactory: dgFactory });
+        await new Promise((r) => server4.listen(0, '127.0.0.1', r));
+        const url4 = `ws://127.0.0.1:${server4.address().port}/v1/audio/stream`;
+        try {
+            const wsd = new WebSocket(url4, { headers: { Authorization: 'Bearer good' } });
+            const boxd = collect(wsd);
+            await new Promise((r) => wsd.on('open', r));
+            wsd.send(JSON.stringify({ type: 'hello', format: 'wav', engine: 'deepgram' }));
+            await boxd.waitFor((f) => f.type === 'ready');
+            wsd.send(Buffer.concat([_wavHeaderPcm16(16000, 32000), pcm(32000)]));   // exactly 1 s
+            await boxd.waitFor((f) => f.type === 'cue');
+            assert.ok(settledOpts, 'the paid segment settles its quota account');
+            assert.ok(Math.abs(settledOpts.cost - deepgramUsdPerMinute() / 60) < 1e-12, `settled cost is duration-priced at the catalog minute rate (got ${settledOpts.cost})`);
+            assert.strictEqual(reservedCtx.workflowKey, 'audio.stream', 'the reservation rides the stream workflow key');
+            wsd.close();
+        } finally { server4.close(); }
+    }
+
+    // Pending control work is bounded by coalescing (09:57): a flush/bye flood behind a slow
+    // segment collapses to one flushed send and one close, never an unbounded chain.
+    {
+        const slow3 = async () => { await new Promise((r) => setTimeout(r, 300)); return { segments: [{ start: 0, end: 0.1, text: 'x' }], engine: 'whisper', language: 'en' }; };
+        const s5 = await startServer(slow3);
+        try {
+            const wsz = new WebSocket(s5.url, { headers: { Authorization: 'Bearer good' } });
+            const boxz = collect(wsz);
+            await new Promise((r) => wsz.on('open', r));
+            wsz.send(JSON.stringify({ type: 'hello', format: 'pcm16', sampleRate: 16000, segmentMs: 1000 }));
+            await boxz.waitFor((f) => f.type === 'ready');
+            wsz.send(pcm(32000));
+            for (let i = 0; i < 10; i++) wsz.send(JSON.stringify({ type: 'flush' }));
+            for (let i = 0; i < 5; i++) wsz.send(JSON.stringify({ type: 'bye' }));
+            await boxz.waitFor((f) => f.type === 'flushed', 8000);
+            await new Promise((r) => { if (wsz.readyState === 3) r(); else { wsz.on('close', r); setTimeout(r, 4000); } });
+            assert.strictEqual(boxz.frames.filter((f) => f.type === 'flushed').length, 1, 'a flush flood coalesces to one pending flushed send');
+            assert.ok(!boxz.frames.some((f) => f.type === 'error'), 'coalescing bounds control work without refusing the socket');
+            try { wsz.close(); } catch { /* */ }
+        } finally { s5.server.close(); }
     }
 
     console.log('audio-stream: auth, hello/ready, pcm buffering + offsets, wav segments, flush, protocol errors');

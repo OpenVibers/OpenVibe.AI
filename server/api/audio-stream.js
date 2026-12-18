@@ -72,7 +72,7 @@ function wavDurationMs(buf) {
     } catch { return null; }
 }
 
-function attachAudioStream(server, { auth, config = {}, log = console, transcribeSegment = null, app = null, enabled = false, quotas = null, admitPaidSegment = null, settlePaidSegment = null } = {}) {
+function attachAudioStream(server, { auth, config = {}, log = console, transcribeSegment = null, app = null, enabled = false, quotas = null, admitPaidSegment = null, settlePaidSegment = null, deepgramFactory = null } = {}) {
     if (!server || !auth || typeof auth.verify !== 'function') throw new TypeError('attachAudioStream: pass { server, auth }');
     // Paid-lane admission (09:48): the segment transcriber's Deepgram path must reserve quota
     // before it spends. Production passes `quotas` (the same reserve/account runs use); tests
@@ -83,15 +83,18 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
         const reserved = await quotas.reserve(ctx);
         return { ctx, reserved };
     } : null);
-    const settlePaid = settlePaidSegment || (quotas ? async ({ admission, result }) => {
+    const settlePaid = settlePaidSegment || (quotas ? async ({ admission, result, seconds }) => {
         if (!admission || !admission.ctx) return;
+        // Deepgram reports no cost field (09:57): settle the ACTUAL duration-based cost --
+        // segment seconds at the catalog's per-minute Nova-3 price, through the same quota
+        // ledger runs account into -- never a $0 placeholder the caps cannot see.
+        const cost = (Math.max(0, Number(seconds) || 0) / 60) * deepgramUsdPerMinute();
         await quotas.account(admission.ctx, admission.reserved, {
             provider: 'deepgram', model: (result && result.model) || '',
-            cost: Number((result && (result.cost_usd ?? result.cost)) || 0) || 0,
-            attempts: null, writeUsage: false, runId: null,
+            cost, attempts: null, writeUsage: false, runId: null,
         });
     } : null);
-    const doTranscribe = transcribeSegment || defaultTranscribeSegment(config, log, { admitPaidSegment: admitPaid, settlePaidSegment: settlePaid });
+    const doTranscribe = transcribeSegment || defaultTranscribeSegment(config, log, { admitPaidSegment: admitPaid, settlePaidSegment: settlePaid, deepgramFactory });
     const wss = new WebSocketServer({ noServer: true });
     // The route inventory (test/openapi.test.js) reads the Express stack, and an upgrade-only
     // mount is invisible to it: register the path as a real GET route too. Upgrade requests
@@ -177,6 +180,25 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
         // Bounded queue (09:48): audio bytes waiting behind the serial chain count against a
         // cap; past it the socket is refused (audio.too_large + close) instead of buffering a
         // flood in memory. Control jobs (0 bytes) always queue behind whatever is pending.
+        // Control work is bounded too (09:57): flushed sends coalesce into one pending frame
+        // and bye is terminal-once, so a flush/bye flood behind a slow segment cannot grow the
+        // chain without limit; the pending-control cap is the backstop for any control job.
+        let flushQueued = false;
+        let byeQueued = false;
+        let pendingControl = 0;
+        const enqueueControl = (job) => {
+            if (closed) return false;
+            if (pendingControl >= 4) {
+                fail('audio.too_large', 'too many pending control messages; slow down');
+                closed = true;
+                try { ws.close(4400, 'audio.too_large'); } catch { /* closing */ }
+                return false;
+            }
+            pendingControl++;
+            const run = async () => { try { await job(); } finally { pendingControl--; } };
+            chain = chain.then(run, run);
+            return true;
+        };
         const enqueue = (job, bytes = 0) => {
             if (closed) return false;
             if (bytes > 0 && queuedBytes + bytes > MAX_BUFFER_BYTES) {
@@ -262,11 +284,17 @@ function attachAudioStream(server, { auth, config = {}, log = console, transcrib
                         catch (err) { fail((err && err.code) || 'audio.transcribe_failed', String((err && err.message) || err)); }
                     }, all.length);
                 }
-                enqueue(async () => { send({ type: 'flushed' }); });
+                if (!flushQueued) {
+                    flushQueued = true;
+                    enqueueControl(async () => { flushQueued = false; send({ type: 'flushed' }); });
+                }
                 return;
             }
             if (msg.type === 'bye') {
-                enqueue(async () => { try { ws.close(1000, 'bye'); } catch { /* */ } });
+                if (!byeQueued) {
+                    byeQueued = true;
+                    enqueueControl(async () => { try { ws.close(1000, 'bye'); } catch { /* */ } });
+                }
                 return;
             }
             fail('audio.bad_frame', `unknown control frame type: ${String(msg.type || '')}`);
@@ -315,6 +343,19 @@ function defaultTranscribeSegment(config, log, { admitPaidSegment = null, settle
     };
 }
 
+/** Deepgram's per-minute price from the setup catalog (the same rate card batch runs price
+ *  from); the Nova-3 monolingual minute price is the fallback when the catalog is unavailable. */
+function deepgramUsdPerMinute() {
+    try {
+        const catalog = require('../setup/catalog');
+        const step = catalog.BY_ID && catalog.BY_ID.stt;
+        const offer = step ? (catalog.offersOf(step) || []).find((o) => o && o.provider === 'deepgram') : null;
+        const usd = offer && offer.price && Number(offer.price.per_minute_usd);
+        if (usd > 0) return usd;
+    } catch { /* catalog unavailable: the published fallback below */ }
+    return 0.0077;
+}
+
 /** The quota context a verified socket token reserves paid segments under (09:48): the
  *  same requester/actor scopes runs reserve with, from claims alone. */
 function quotaCtxForClaims(claims) {
@@ -327,4 +368,4 @@ function quotaCtxForClaims(claims) {
     return { requesterType: 'user', requesterId: personId, workflowKey: 'audio.stream', actorKey: onBehalf || `user:${personId}` };
 }
 
-module.exports = { attachAudioStream, defaultTranscribeSegment, wavDurationMs, quotaCtxForClaims, _wavHeaderPcm16: wavHeaderPcm16 };
+module.exports = { attachAudioStream, defaultTranscribeSegment, wavDurationMs, quotaCtxForClaims, deepgramUsdPerMinute, _wavHeaderPcm16: wavHeaderPcm16 };
