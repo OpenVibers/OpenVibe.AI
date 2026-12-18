@@ -62,6 +62,16 @@ function cleanLang(v, dflt) {
     const l = v.toLowerCase();
     return l === 'auto' || LANG_RE.test(l) ? l : null;
 }
+const SOURCE_REVISION_RE = /^[0-9a-f]{64}$/;
+// The Live source revision a track was generated from (MediaHub #692 contract): the caller
+// captures it from the same Live detail snapshot its segments came from and passes it here;
+// the stored value rides back out on the captions read so the serving hop can prove the
+// track still belongs to the current source. Absent = unstamped (legacy tracks); present
+// but malformed is the caller's bug and refuses.
+function cleanSourceRevision(v) {
+    if (v == null || v === '') return { ok: true, value: null };
+    return typeof v === 'string' && SOURCE_REVISION_RE.test(v) ? { ok: true, value: v } : { ok: false };
+}
 function cleanObjectId(v) {
     return typeof v === 'string' && OBJECT_ID_RE.test(v) ? v : null;
 }
@@ -283,11 +293,13 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
     // track persisted (Review 6): a registration route must never answer 200 for a track that
     // did not store — callers retry the whole registration (the upsert is idempotent). With no
     // store configured the route is compute-only and promises no persistence, hence true.
-    async function storeTrack(objectId, lang, kind, payload) {
+    async function storeTrack(objectId, lang, kind, payload, sourceRevision = null) {
         if (!db) return true;
         try {
-            await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at) VALUES (?, ?, ?, ?, ?::timestamptz) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at')
-                .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString());
+            // A regeneration without a stamp clears the old one with the payload: new bytes
+            // whose source is unstated must never inherit the previous track's proof.
+            await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at, source_revision) VALUES (?, ?, ?, ?, ?::timestamptz, ?) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at, source_revision = EXCLUDED.source_revision')
+                .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString(), sourceRevision);
             return true;
         } catch (e) { log.warn(`[ai] audio track store ${objectId}/${lang}/${kind}: ${e && e.message}`); return false; }
     }
@@ -297,17 +309,26 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
     // rather than overwriting the owner's scenes blind. Null still means no row stored yet.
     async function readTrackStrict(objectId, lang, kind) {
         if (!db) return null;
-        const row = await db.prepare('SELECT payload, updated_at FROM audio_tracks WHERE object_id = ? AND lang = ? AND kind = ?').get(objectId, lang, kind);
+        const row = await db.prepare('SELECT payload, updated_at, source_revision FROM audio_tracks WHERE object_id = ? AND lang = ? AND kind = ?').get(objectId, lang, kind);
         if (!row) return null;
-        return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at };
+        return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at, source_revision: row.source_revision || null };
     }
     // Compare-and-swap store for that merge: the upsert lands only when the row still holds
     // the exact revision (updated_at + payload) the merge was computed from — an owner edit
     // in between makes it a no-op (changes 0) and the caller re-reads and re-merges.
-    async function storeTrackCas(objectId, lang, kind, payload, expected) {
-        const r = await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at) VALUES (?, ?, ?, ?, ?::timestamptz) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at WHERE audio_tracks.updated_at = ? AND audio_tracks.payload = ?::jsonb')
-            .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString(),
-                expected ? String(expected.updated_at) : null, expected ? JSON.stringify(expected.payload) : null);
+    async function storeTrackCas(objectId, lang, kind, payload, expected, sourceRevision = null, retainScenes = false) {
+        // The stamp is part of the compare-and-swap (FIX #931): a refresh whose generation
+        // revision differs from the stored track's -- or that arrives unstamped -- must
+        // neither land on a row it did not read nor keep the old proof over mixed bytes.
+        // When no old scenes are retained the payload is wholly the incoming generation,
+        // so its stamp carries; when owner scenes survive the merge, only an exact
+        // revision match on both sides keeps a proof over the mixed bytes.
+        const existingStamp = expected ? (expected.source_revision || null) : null;
+        const stamp = !expected || !retainScenes ? (sourceRevision || null)
+            : (sourceRevision && existingStamp === sourceRevision ? existingStamp : null);
+        const r = await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at, source_revision) VALUES (?, ?, ?, ?, ?::timestamptz, ?) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at, source_revision = EXCLUDED.source_revision WHERE audio_tracks.updated_at = ? AND audio_tracks.payload = ?::jsonb AND audio_tracks.source_revision IS NOT DISTINCT FROM ?')
+            .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString(), stamp,
+                expected ? String(expected.updated_at) : null, expected ? JSON.stringify(expected.payload) : null, existingStamp);
         return (r && r.changes) || 0;
     }
     // Every language with a stored track of this kind for the object (M31: Media probes this
@@ -323,9 +344,9 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
     async function readTrack(objectId, lang, kind) {
         if (!db) return null;
         try {
-            const row = await db.prepare('SELECT payload, updated_at FROM audio_tracks WHERE object_id = ? AND lang = ? AND kind = ?').get(objectId, lang, kind);
+            const row = await db.prepare('SELECT payload, updated_at, source_revision FROM audio_tracks WHERE object_id = ? AND lang = ? AND kind = ?').get(objectId, lang, kind);
             if (!row) return null;
-            return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at };
+            return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at, source_revision: row.source_revision || null };
         } catch (e) { log.warn(`[ai] audio track read ${objectId}/${lang}/${kind}: ${e && e.message}`); return null; }
     }
 
@@ -385,6 +406,8 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (!objectId) return bad(res, 'object_id must be a Media object id');
         const lang = cleanLang(b.lang, 'en');
         if (!lang || lang === 'auto') return bad(res, 'lang must be a language like "en" or "pt-BR"');
+        const srcRev = cleanSourceRevision(b.source_revision);
+        if (!srcRev.ok) return bad(res, 'source_revision must be the sha256 hex Live detail carries, or omitted');
         const grant = await ensureWritable(req, res, objectId, { pipelineTrack: true });
         if (!grant) return;
         const duration = Number.isFinite(+b.duration) && +b.duration > 0 ? +b.duration : 0;
@@ -443,14 +466,14 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
                 const candCues = [...cues, ...keptScenes].sort((x, y) => x.start - y.start || x.end - y.end);
                 const candScene = existing && existing.payload && existing.payload.scene ? existing.payload.scene : sceneMode;
                 let n = 0;
-                try { n = await storeTrackCas(objectId, lang, 'descriptions', { cues: candCues, scene: candScene }, existing); }
+                try { n = await storeTrackCas(objectId, lang, 'descriptions', { cues: candCues, scene: candScene }, existing, srcRev.value, keptScenes.length > 0); }
                 catch (e) { log.warn(`[ai] descriptions merge store ${objectId}/${lang}: ${e && e.message}`); return storeFailed(res); }
                 if (n) merged = { cues: candCues, scene: candScene };
             }
             if (!merged) return storeFailed(res);
             storedCues = merged.cues;
             storedScene = merged.scene;
-        } else if (!await storeTrack(objectId, lang, 'descriptions', { cues: storedCues, scene: storedScene })) return storeFailed(res);
+        } else if (!await storeTrack(objectId, lang, 'descriptions', { cues: storedCues, scene: storedScene }, srcRev.value)) return storeFailed(res);
         return res.status(200).json({ object_id: objectId, lang, cues: storedCues, scene: storedScene });
     });
 
@@ -462,6 +485,8 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (!lang || lang === 'auto') return bad(res, 'lang (the target language) is required, like "es" or "pt-BR"');
         const sourceLang = b.source_lang == null ? 'auto' : cleanLang(b.source_lang, 'auto');
         if (!sourceLang) return bad(res, 'source_lang must be a language or "auto"');
+        const srcRev = cleanSourceRevision(b.source_revision);
+        if (!srcRev.ok) return bad(res, 'source_revision must be the sha256 hex Live detail carries, or omitted');
         if (!await ensureReadable(req, res, objectId)) return;
         const raw = b.segments;
         if (!Array.isArray(raw) || !raw.length || raw.length > MAX_SEGMENTS) return bad(res, `segments must be 1..${MAX_SEGMENTS} caption segments`);
@@ -488,7 +513,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             // storing them, so this path writes the track (translation = the text itself) and
             // the language joins the object's caption inventory like any translation.
             const out = segments.map((s) => ({ ...s, translation: s.text }));
-            if (!await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out })) return storeFailed(res);
+            if (!await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out }, srcRev.value)) return storeFailed(res);
             return res.status(200).json({
                 object_id: objectId, lang, source_lang: sourceLang,
                 segments: out,
@@ -518,7 +543,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         } catch (e) {
             return fail(res, e);
         }
-        if (!await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out })) return storeFailed(res);
+        if (!await storeTrack(objectId, lang, 'captions', { source_lang: sourceLang, segments: out }, srcRev.value)) return storeFailed(res);
         return res.status(200).json({ object_id: objectId, lang, source_lang: sourceLang, segments: out, runs: runIds });
     });
 
@@ -540,7 +565,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         if (!found) return res.status(200).json({ object_id: objectId, lang, kind, found: false, segments: [], cues: [], langs });
         const payload = found.payload || {};
         return res.status(200).json({
-            object_id: objectId, lang, kind, found: true, updated_at: found.updated_at, langs,
+            object_id: objectId, lang, kind, found: true, updated_at: found.updated_at, source_revision: found.source_revision || null, langs,
             ...(kind === 'descriptions' ? { cues: payload.cues || [], scene: payload.scene || 'none' } : { source_lang: payload.source_lang || 'auto', segments: payload.segments || [] }),
         });
     });
