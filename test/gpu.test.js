@@ -39,10 +39,33 @@ async function crashedRow(h, id, at) {
 
 const t = suite('gpu');
 
+// One booted service for the file; each test gets a fresh marketplace fixture, clock, instances and GPU settings.
+let sharedH = null;
+let sharedStop = null;
+let currentFetch = null;
+let now = T0;
+const { GPU_ORIGINS } = require('../server/settings');
+async function gpuHarness(fetchImpl) {
+    currentFetch = fetchImpl;
+    now = T0;
+    if (!sharedH) {
+        sharedH = await boot({ clock: { now: () => now }, fetchImpl: (url, opts) => currentFetch(url, opts) });
+        sharedStop = sharedH.stop.bind(sharedH);
+    }
+    for (const table of ['gpu_instances', 'exchange_supply_settings', 'gpu_spend', 'gpu_requests', 'provider_circuits', 'provider_health']) {
+        await sharedH.db.prepare(`DELETE FROM ${table}`).run();
+    }
+    await sharedH.db.prepare("DELETE FROM models WHERE provider_key LIKE 'gpu.%'").run();
+    await sharedH.db.prepare("DELETE FROM providers WHERE key LIKE 'gpu.%'").run();
+    const store = sharedH.settings.gpus.store;
+    await store.apply(Object.fromEntries(Object.entries(GPU_ORIGINS).map(([n, o]) => [`${n}.origin`, o])), { merge: false, actor: OWNER, reason: 'test reset' });
+    await store.deleteSecret('vast.key', { actor: OWNER, reason: 'test reset' }).catch(() => {});
+    return { ...sharedH, stop: async () => {} };
+}
+
 t.test('the provisioner is off without a key and without a cap', async () => {
     const api = createGpuFetch();
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         let res = await h.gpus.launch('deepseek-r1-32b');
         assert.strictEqual(res.ok, false);
@@ -62,8 +85,7 @@ t.test('the provisioner is off without a key and without a cap', async () => {
 
 t.test('the cheapest offer that fits is rented, registered as an offer and health-checked', async () => {
     const api = createGpuFetch();
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h, { cap: '50000000000' });   // $50
         const res = await h.gpus.launch('deepseek-r1-32b');
@@ -95,8 +117,7 @@ t.test('the cheapest offer that fits is rented, registered as an offer and healt
 
 t.test('the approved supply ceiling bounds what the provisioner may rent', async () => {
     const api = createGpuFetch();
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     const savePlan = (hourlyCeiling) => h.db.prepare(`INSERT INTO exchange_supply_settings (model, settings, updated_at, actor)
         VALUES ('deepseek-r1-32b', ?, ?, 'test') ON CONFLICT(model) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at`)
         .run(JSON.stringify({ model: 'deepseek-r1-32b', runtime: 'vllm', input_per_million: 1, output_per_million: 2,
@@ -119,8 +140,7 @@ t.test('the approved supply ceiling bounds what the provisioner may rent', async
 
 t.test('the monthly cap is never passed: the launch is refused and says why', async () => {
     const api = createGpuFetch();
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h, { cap: '1000000' });   // $0.001: less than an hour of a 0.1348/h GPU
         const res = await h.gpus.launch('deepseek-r1-32b');
@@ -136,8 +156,7 @@ t.test('the monthly cap is never passed: the launch is refused and says why', as
 
 t.test('an idle instance scales to zero and the money is settled', async () => {
     const api = createGpuFetch();
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h, { cap: '50000000000', idle: 1 });
         await h.gpus.launch('deepseek-r1-32b');
@@ -158,8 +177,7 @@ t.test('an idle instance scales to zero and the money is settled', async () => {
 
 t.test('an instance that dies is replaced and the router gets the new endpoint', async () => {
     const api = createGpuFetch();
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h, { cap: '50000000000' });
         await h.gpus.launch('deepseek-r1-32b');
@@ -191,8 +209,7 @@ t.test('an instance that dies is replaced and the router gets the new endpoint',
 
 t.test('an instance the marketplace accepted before the row knew its id is recovered, not thrown away', async () => {
     const api = createGpuFetch();
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h, { cap: '50000000000' });
         // the crash: the marketplace accepted the instance, the row never learned its id
@@ -212,8 +229,7 @@ t.test('an instance the marketplace accepted before the row knew its id is recov
 
 t.test('an instance with our label and no row of ours is found and given back', async () => {
     const api = createGpuFetch();
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h, { cap: '50000000000' });
         const label = 'openvibe-111111111111';
@@ -231,8 +247,7 @@ t.test('an instance with our label and no row of ours is found and given back', 
 
 t.test('a destroy that keeps failing is tried again every pass and the operator is alerted', async () => {
     const api = createGpuFetch();
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h, { cap: '50000000000' });
         api.destroyFails = true;
@@ -258,8 +273,7 @@ t.test('a destroy that keeps failing is tried again every pass and the operator 
 
 t.test('an unknown rental retains its reservation until reconciled', async () => {
     const api = createGpuFetch();
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h, { cap: '50000000000' });
         // the crash before the marketplace answered: the row holds a reservation for an instance
@@ -279,7 +293,7 @@ t.test('an unknown rental retains its reservation until reconciled', async () =>
 
 t.test('unbounded extras block rentals and the allowance counts against the cap', async () => {
     const api = createGpuFetch();
-    const h = await boot({ clock: { now: () => T0 }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h, { cap: '1000000000', maxRuntime: 60 });
         await h.settings.gpus.store.apply({ costs_bounded: false }, { merge: true, actor: OWNER });
@@ -299,8 +313,7 @@ t.test('unbounded extras block rentals and the allowance counts against the cap'
 
 t.test('accepted deletion retains the reservation until the instance is confirmed gone', async () => {
     const api = createGpuFetch();
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h);
         const rented = await h.gpus.launch('deepseek-r1-32b');
@@ -322,7 +335,7 @@ t.test('accepted deletion retains the reservation until the instance is confirme
 
 t.test('quotes and dry runs work without a cap and never create an instance', async () => {
     const api = createGpuFetch();
-    const h = await boot({ clock: { now: () => T0 }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         const q = await h.gpus.preview('deepseek-r1-32b');
         assert.strictEqual(q.selected.id, '111');
@@ -339,7 +352,7 @@ t.test('quotes and dry runs work without a cap and never create an instance', as
 
 t.test('disabling the cap continues cleanup of paid instances', async () => {
     const api = createGpuFetch();
-    const h = await boot({ clock: { now: () => T0 }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h);
         await h.gpus.launch('deepseek-r1-32b');
@@ -351,7 +364,7 @@ t.test('disabling the cap continues cleanup of paid instances', async () => {
 
 t.test('concurrent models cannot over-reserve the same monthly cap', async () => {
     const api = createGpuFetch();
-    const h = await boot({ clock: { now: () => T0 }, fetchImpl: api.fetchImpl });
+    const h = await gpuHarness(api.fetchImpl);
     try {
         await settings(h, { cap: '150000000', maxRuntime: 60 });
         const results = await Promise.all([h.gpus.launch('deepseek-r1-32b'), h.gpus.launch('deepseek-r1-32b-abliterated')]);
@@ -368,7 +381,7 @@ t.test('a lost create response retains its reservation and is recovered by label
         if (String(url).includes('/asks/')) throw new Error('response lost');
         return response;
     };
-    const h = await boot({ clock: { now: () => T0 }, fetchImpl });
+    const h = await gpuHarness(fetchImpl);
     try {
         await settings(h);
         const pending = await h.gpus.launch('deepseek-r1-32b');
@@ -381,5 +394,10 @@ t.test('a lost create response retains its reservation and is recovered by label
     } finally { await h.stop(); }
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 if (require.main === module) t.run();
 module.exports = { suite: t };
