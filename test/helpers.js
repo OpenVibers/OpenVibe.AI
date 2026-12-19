@@ -48,20 +48,35 @@ const restartable = new Map();
 const ident = (name) => `"${String(name).replace(/"/g, '""')}"`;
 
 async function schemaSignature(db) {
-    const tables = await db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").all();
-    const cols = await db.prepare("SELECT table_name, column_name, data_type, udt_name, is_nullable, column_default FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, ordinal_position").all();
-    const idx = await db.prepare("SELECT tablename, indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY tablename, indexname").all();
-    return JSON.stringify([tables, cols, idx]);
+    // One round trip, hashed server-side: the signature only has to match itself within this process.
+    const row = await db.prepare(`SELECT md5(coalesce(string_agg(x, E'\\n' ORDER BY x), '')) AS sig FROM (
+        SELECT 'T:' || tablename AS x FROM pg_tables WHERE schemaname = 'public'
+        UNION ALL SELECT 'C:' || table_name || ':' || column_name || ':' || data_type || ':' || udt_name || ':' || is_nullable || ':' || coalesce(column_default, '') FROM information_schema.columns WHERE table_schema = 'public'
+        UNION ALL SELECT 'I:' || tablename || ':' || indexname || ':' || indexdef FROM pg_indexes WHERE schemaname = 'public'
+    ) s`).get();
+    return row && row.sig;
+}
+
+/** Tables holding at least one row, in one UNION ALL round trip (the seeded baseline is small; the per-table loop cost ~60x more under load). */
+async function nonemptyTables(db, tables) {
+    if (!tables.length) return [];
+    const sql = tables.map((t) => `SELECT '${String(t).replace(/'/g, "''")}' AS t, count(*)::int AS n FROM public.${ident(t)}`).join(' UNION ALL ');
+    try {
+        return (await db.prepare(sql).all()).filter((r) => Number(r.n) > 0).map((r) => r.t);
+    } catch {
+        const out = [];
+        for (const table of tables) {
+            const n = Number((await db.prepare(`SELECT count(*)::int AS n FROM public.${ident(table)}`).get()).n);
+            if (n) out.push(table);
+        }
+        return out;
+    }
 }
 
 /** Copy the seeded baseline rows out of public into a private schema once per process, so a later boot resets cheaply. */
 async function prepareBaseline(db) {
     const tables = (await db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").all()).map((r) => r.tablename);
-    const nonempty = [];
-    for (const table of tables) {
-        const n = Number((await db.prepare(`SELECT count(*)::int AS n FROM public.${ident(table)}`).get()).n);
-        if (n) nonempty.push(table);
-    }
+    const nonempty = await nonemptyTables(db, tables);
     const seqs = (await db.prepare('SELECT sequencename, last_value FROM pg_sequences').all()).filter((s) => s.last_value != null);
     await db.prepare('CREATE SCHEMA IF NOT EXISTS _ov_baseline').run();
     if (nonempty.length) await db.exec(nonempty.map((t) => `CREATE TABLE _ov_baseline.${ident(t)} AS TABLE public.${ident(t)}`).join(';\n'));
@@ -72,9 +87,12 @@ async function prepareBaseline(db) {
 async function restoreBaseline(db, backup) {
     if (await schemaSignature(db) !== backup.schema) throw Object.assign(new Error('shared baseline schema changed'), { code: 'OV_BASELINE_SCHEMA' });
     const tables = (await db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").all()).map((r) => r.tablename);
+    // Truncate only what can hold non-baseline rows (baseline rows, or rows now): an empty-at-baseline
+    // table that is empty now needs no reset, and CASCADE still reaches FK dependents of the rest.
+    const truncate = [...new Set([...backup.nonempty, ...(await nonemptyTables(db, tables))])];
     const statement = [
         "SET session_replication_role = 'replica'",
-        `TRUNCATE TABLE ${tables.map((t) => `public.${ident(t)}`).join(', ')} RESTART IDENTITY CASCADE`,
+        ...(truncate.length ? [`TRUNCATE TABLE ${truncate.map((t) => `public.${ident(t)}`).join(', ')} RESTART IDENTITY CASCADE`] : []),
         ...backup.nonempty.map((t) => `INSERT INTO public.${ident(t)} OVERRIDING SYSTEM VALUE SELECT * FROM _ov_baseline.${ident(t)}`),
         ...backup.seqs.map((s) => `SELECT setval('${String(s.sequencename).replace(/'/g, "''")}', ${Number(s.last_value)}, true)`),
         "SET session_replication_role = 'origin'",
