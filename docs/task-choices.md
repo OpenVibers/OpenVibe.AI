@@ -2,7 +2,11 @@
 
 `GET /api/v1/tasks` lists registered tasks. A service with `ai.workflow.manage` registers its own namespace with `POST /api/v1/tasks`: `{name, kind, sentence, default: {model, source}, workflow?}`. The task may use its own workflow or a general AI workflow.
 
-`GET /api/v1/choices?task=design.icon` returns the resolved choice, its reason, the owner's recommendation, and options grouped under `openvibe`, `keys`, and `machines`. Personal options require the person's token. Measurements come from Exchange's catalogue and Report; missing prices, speed or quality remain null. Price estimates for text assume 1,000 input and 1,000 output tokens. Adult models require Network's existing adult confirmation and the run still enforces the content floor.
+`GET /api/v1/choices?task=design.icon` returns the following fields and options grouped under `openvibe`, `keys`, and `machines`. Personal options require the person's token. Measurements come from Exchange's catalogue and Report; missing prices, speed or quality remain null. Price estimates for text assume 1,000 input and 1,000 output tokens. Adult models require Network's existing adult confirmation and the run still enforces the content floor.
+
+- Display and save `picked` (fallback for older servers: `choice`); `why` identifies the resolution step. An Auto selection stays `openvibe/auto`, including when saved. Use `recommended_pick` for the owner or built-in recommendation.
+- For Auto or Cheapest, `catalog_estimate` gives a price example from the lowest priced standard managed offer, or null if none is priced. It is null for fixed choices and search. Legacy `choice` and `recommended` can substitute an example model for a dynamic setting. Do not save this example as a selection or promise it will run.
+- On a task run, `run.choice` is the requested setting and `run.answered` records what answered. For example, Auto can show a low-cost catalogue example before the router chooses a different model.
 
 `PUT /api/v1/me/choices/:task` accepts `{model, source, machine?}`. Source is `openvibe`, `keys`, or `machines`; only machines name a `dev_…` machine or `any`. A service token cannot save choices for a person. A saved choice is the person's across every first-party site: a site session token may write it from that site's own origin (the origins come from the service manifests in Contracts, never a hard-coded list), and Exchange proxies the person's session for the rest. No provider secrets leave AI.
 
