@@ -116,6 +116,26 @@ async function sharedBaseline() {
     sharedState = await sharedInit;
     return sharedState;
 }
+// The pinned SDK's test-db wrapper catches native close failures before disposing fixture
+// resources (including PostgreSQL's schema and lease). Observe the strict result while
+// letting that wrapper finish cleanup, with just one actual native close per handle.
+async function closeOwnedTestDatabase(testdb) {
+    const db = testdb.db;
+    if (!db || typeof db.close !== 'function') return await testdb.close();
+    const nativeClose = db.close;
+    let closing;
+    const closeOnce = () => closing || (closing = Promise.resolve().then(() => nativeClose.call(db)));
+    const errors = [];
+    db.close = closeOnce;
+    try {
+        try { await closeOnce(); } catch (err) { errors.push(err); }
+        try { await testdb.close(); } catch (err) { if (!errors.includes(err)) errors.push(err); }
+    } finally {
+        db.close = nativeClose;
+    }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'test database close failed');
+}
+
 // Close the shared PGlite baseline once per suite and let callers await its rejection. A normal
 // event-loop exit also awaits it (beforeExit) instead of starting an unawaited close at 'exit'.
 let sharedClose = null;
@@ -129,14 +149,7 @@ async function closeSharedDatabase() {
         if (!state) return;
         state.busy = false;
         state.lease = null;
-        const errors = [];
-        // The pinned SDK test-db wrapper catches db.close()'s native error; close the native handle
-        // first so a real failure surfaces, then call the wrapper to release the lease/drop the schema.
-        if (state.testdb && state.testdb.db && typeof state.testdb.db.close === 'function') {
-            try { await state.testdb.db.close(); } catch (err) { errors.push(err); }
-        }
-        try { await state.testdb.close(); } catch (err) { errors.push(err); }
-        if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'shared database close failed');
+        await closeOwnedTestDatabase(state.testdb);
     })();
     // Keep the rejection on the cached promise for every awaiting caller; do not create an
     // unhandled rejection before the first caller attaches.
@@ -263,7 +276,7 @@ async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFe
             if (shared) {
                 if (sharedRef && sharedRef.lease === sharedLease) { sharedRef.busy = false; sharedRef.lease = null; }
             } else if (!reuse) {
-                try { await testdb.close(); } catch (err) { errors.push(err); }
+                try { await closeOwnedTestDatabase(testdb); } catch (err) { errors.push(err); }
             }
             if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'service stop failed');
         },
@@ -396,4 +409,4 @@ function bodyOf(raw, contentType = '') {
     return out;
 }
 
-module.exports = { bodyOf, token, boot, request, seamServer, suite, tmpDir, silent, publicKey, privateKey, ISSUER, ALL, fixedClock, closeSharedDatabase };
+module.exports = { bodyOf, token, boot, request, seamServer, suite, tmpDir, silent, publicKey, privateKey, ISSUER, ALL, fixedClock, closeSharedDatabase, closeOwnedTestDatabase };
