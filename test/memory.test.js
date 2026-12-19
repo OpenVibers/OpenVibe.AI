@@ -69,6 +69,28 @@ async function startNetworkStub() {
     return { url: `http://127.0.0.1:${server.address().port}`, calls, close: () => new Promise((r) => server.close(r)) };
 }
 
+// One booted service for the keyed tests; each test gets empty memory tables, a clean stub and log buffer.
+let mainH = null;
+let networkStub = null;
+let logLines = [];
+const sharedLog = { log: (...a) => logLines.push(a.join(' ')), warn: (...a) => logLines.push(a.join(' ')), error: (...a) => logLines.push(a.join(' ')) };
+async function getMain() {
+    if (!mainH) {
+        networkStub = await startNetworkStub();
+        mainH = await boot({
+            env: { AI_MEMORY_KEY: KEY, AI_MEMORY_JOBS: 'true', AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: networkStub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' },
+            log: sharedLog,
+        });
+        mainH.stop = async () => {};
+    }
+    for (const table of ['memory_items', 'memory_reads', 'memory_profiles', 'memory_imports', 'account_data_events']) {
+        await mainH.db.prepare(`DELETE FROM ${table}`).run();
+    }
+    networkStub.calls.length = 0;
+    logLines.length = 0;
+    return mainH;
+}
+
 t.test('without AI_MEMORY_KEY every route answers 503 memory.unavailable', async () => {
     const h = await boot();
     try {
@@ -80,7 +102,7 @@ t.test('without AI_MEMORY_KEY every route answers 503 memory.unavailable', async
 });
 
 t.test('sealing is a round trip and the AAD binds owner, id and scope', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getMain();
     try {
         const aad = h.memory.aadFor(`user:${A}`, 'mem_01JZ0000000000000000000M01', 'project:demo');
         const sealed = h.memory.seal('the note', aad);
@@ -93,7 +115,7 @@ t.test('sealing is a round trip and the AAD binds owner, id and scope', async ()
 });
 
 t.test('a batch stores sealed text, dedupes by MAC and redacts a secret again on the server', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getMain();
     try {
         const who = userToken(A);
         const first = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [
@@ -123,7 +145,7 @@ t.test('a batch stores sealed text, dedupes by MAC and redacts a secret again on
 });
 
 t.test('one person cannot read, change or delete another person\'s item, and every query is owner-scoped', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getMain();
     try {
         const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [item('A private note')] } });
         const id = made.body.items[0].id;
@@ -152,7 +174,7 @@ t.test('one person cannot read, change or delete another person\'s item, and eve
 });
 
 t.test('an agent sees active items only, at most 8, in its granted scopes, and the read is audited with ids only', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getMain();
     try {
         const items = [];
         for (let i = 0; i < 10; i++) items.push(item(`active note ${i}`, { scope: 'user' }));
@@ -188,7 +210,7 @@ t.test('an agent sees active items only, at most 8, in its granted scopes, and t
 });
 
 t.test('a service may only search, read a granted profile and suggest: every other memory route is person-only', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getMain();
     try {
         const who = userToken(A);
         const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [item("the person's active note")] } });
@@ -249,7 +271,7 @@ t.test('a service may only search, read a granted profile and suggest: every oth
 });
 
 t.test('the read log belongs to the person: who read, for what, how many notes, and never the ids or the text', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getMain();
     try {
         // Two people, one agent read for each: the log is the person's, never a shared one.
         for (const who of [A, B]) {
@@ -287,7 +309,7 @@ t.test('the read log belongs to the person: who read, for what, how many notes, 
 });
 
 t.test('a person token still writes active items, and still reads, changes and deletes them', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getMain();
     try {
         const who = userToken(A);
         const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [
@@ -306,7 +328,7 @@ t.test('a person token still writes active items, and still reads, changes and d
 });
 
 t.test('delete removes the row and the profile built from it', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getMain();
     try {
         const who = userToken(A);
         const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [item('a note to remove')] } });
@@ -328,7 +350,7 @@ t.test('delete removes the row and the profile built from it', async () => {
 });
 
 t.test('a scope change re-seals the text, and deleting one source leaves the others', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getMain();
     try {
         const who = userToken(A);
         const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [
@@ -351,7 +373,7 @@ t.test('a scope change re-seals the text, and deleting one source leaves the oth
 });
 
 t.test('an agent profile is scoped to its grant and audited with the ids it was built from', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getMain();
     try {
         const who = userToken(A);
         const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [
@@ -386,7 +408,7 @@ t.test('an agent profile is scoped to its grant and audited with the ids it was 
 });
 
 t.test('the profile is cached, rebuilt only when items_hash moves and at most once an hour, and is stored as written', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getMain();
     try {
         let now = Date.parse('2026-10-30T09:00:00.000Z');
         let calls = 0;
@@ -417,8 +439,8 @@ t.test('the profile is cached, rebuilt only when items_hash moves and at most on
 });
 
 t.test('account data: the table guard passes, the export is decrypted, and a deletion erases the person\'s memory', async () => {
-    const stub = await startNetworkStub();
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY, AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: stub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' } });
+    const h = await getMain();
+    const stub = networkStub;
     try {
         const missing = await uncovered(h.db, { tables: TABLES, exempt: { ...EXEMPT, account_data_events: 'the ledger of requests itself: which export and deletion AI applied' } });
         assert.deepStrictEqual(missing, []);
@@ -443,13 +465,12 @@ t.test('account data: the table guard passes, the export is decrypted, and a del
         assert.deepStrictEqual([d.status, d.json.outcome], [200, 'erased']);
         assert.equal(Number(await h.db.value('SELECT count(*)::int FROM memory_items WHERE owner = $1', [`user:${A}`])), 0);
         assert.equal(Number(await h.db.value('SELECT count(*)::int FROM memory_items WHERE owner = $1', [`user:${B}`])), 1);
-    } finally { await h.stop(); await stub.close(); }
+    } finally { await h.stop(); }
 });
 
 t.test('no item text reaches the logger during a full flow', async () => {
-    const lines = [];
-    const log = { log: (...a) => lines.push(a.join(' ')), warn: (...a) => lines.push(a.join(' ')), error: (...a) => lines.push(a.join(' ')) };
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY, AI_MEMORY_JOBS: '1' }, log });
+    const h = await getMain();
+    const lines = logLines;
     try {
         const who = userToken(A);
         const marker = 'a-very-distinctive-note-that-must-not-be-logged';
