@@ -178,6 +178,22 @@ async function untouched(read, prev) {
     return canonical(now == null ? null : now) === canonical(prev == null ? null : prev);
 }
 
+/** Write a provider only if it is still the row the decision was read from (one locked transaction with the real registry). */
+async function writeProviderIfMatch(registry, input, expected, opts) {
+    if (typeof registry.upsertProviderIfMatch === 'function') return (await registry.upsertProviderIfMatch(input, expected, opts)) !== null;
+    if (!(await untouched(() => registry.getProvider(input.key), expected))) return false;
+    await registry.upsertProvider(input, opts);
+    return true;
+}
+
+/** Write a model only if it is still the row the decision was read from (one locked transaction with the real registry). */
+async function writeModelIfMatch(registry, input, expected, opts) {
+    if (typeof registry.upsertModelIfMatch === 'function') return (await registry.upsertModelIfMatch(input, expected, opts)) !== null;
+    if (!(await untouched(() => registry.getModel(input.provider_key, input.model_key), expected))) return false;
+    await registry.upsertModel(input, opts);
+    return true;
+}
+
 /**
  * Seed the catalogued providers and their models. A provider the owner has edited (its origin is not 'catalog')
  * keeps everything the owner set: only its key slot and its catalogue metadata are refreshed. A model the owner has
@@ -192,10 +208,7 @@ async function seedPoolProviders({ registry, actor = 'system', env = process.env
     for (const p of pool.PROVIDERS) {
         const prev = bulkProviders ? (bulkProviders.get(p.key) || null) : await registry.getProvider(p.key);
         if (!prev) {
-            if (await untouched(() => registry.getProvider(p.key), null)) {
-                await registry.upsertProvider(recordOf(p), { actor, origin: 'catalog' });
-                out.providers.push(p.key);
-            }
+            if (await writeProviderIfMatch(registry, recordOf(p), null, { actor, origin: 'catalog' })) out.providers.push(p.key);
         } else if (prev.origin === 'catalog') {
             const defaults = recordOf(p);
             const configured = prev.auth_mode === 'none' || Boolean(providerSecret(prev, env));
@@ -228,7 +241,7 @@ async function seedPoolProviders({ registry, actor = 'system', env = process.env
                 provider_access: prev.provider_access || p.provider_access,
                 metadata,
             };
-            if (!sameProvider(prev, input) && await untouched(() => registry.getProvider(p.key), prev)) await registry.upsertProvider(input, { actor, origin: 'catalog' });
+            if (!sameProvider(prev, input)) await writeProviderIfMatch(registry, input, prev, { actor, origin: 'catalog' });
         } else {
             out.skipped.push(p.key);
             const protocol = recordOf(p).metadata;
@@ -241,15 +254,12 @@ async function seedPoolProviders({ registry, actor = 'system', env = process.env
                 additions.models_endpoint = protocol.models_endpoint;
             const engines = [...new Set([...(prev.metadata.search_adapters || []), ...(protocol.search_adapters || [])])];
             if (engines.length !== (prev.metadata.search_adapters || []).length) additions.search_adapters = engines;
-            if (Object.keys(additions).length && await untouched(() => registry.getProvider(p.key), prev)) await registry.upsertProvider({ key: p.key, metadata: { ...prev.metadata, ...additions } }, { actor, origin: prev.origin });
+            if (Object.keys(additions).length) await writeProviderIfMatch(registry, { key: p.key, metadata: { ...prev.metadata, ...additions } }, prev, { actor, origin: prev.origin });
         }
         for (const m of p.models) {
             const row = bulkModels ? (bulkModels.get(`${p.key}/${m.model_key}`) || null) : await registry.getModel(p.key, m.model_key);
             if (!row) {
-                if (await untouched(() => registry.getModel(p.key, m.model_key), null)) {
-                    await registry.upsertModel(modelOf(p, m), { actor });
-                    out.models.push(`${p.key}/${m.model_key}`);
-                }
+                if (await writeModelIfMatch(registry, modelOf(p, m), null, { actor })) out.models.push(`${p.key}/${m.model_key}`);
                 continue;
             }
             if (row.status !== 'active') {
@@ -260,7 +270,7 @@ async function seedPoolProviders({ registry, actor = 'system', env = process.env
                 const facts = {};
                 if (m.routing && JSON.stringify((row.metadata && row.metadata.routing) || null) !== JSON.stringify(m.routing)) facts.routing = m.routing;
                 if (m.service_tier && !(row.metadata && row.metadata.service_tier)) facts.service_tier = m.service_tier;
-                if (Object.keys(facts).length && await untouched(() => registry.getModel(p.key, m.model_key), row)) await registry.upsertModel({ ...row, metadata: { ...(row.metadata || {}), ...facts } }, { actor });
+                if (Object.keys(facts).length) await writeModelIfMatch(registry, { ...row, metadata: { ...(row.metadata || {}), ...facts } }, row, { actor });
                 continue;
             }
             if (row.metadata && row.metadata.price_book) continue;    // the price book owns this price: it refreshes it
@@ -275,7 +285,7 @@ async function seedPoolProviders({ registry, actor = 'system', env = process.env
                 metadata: { ...row.metadata, ...next.metadata,
                     ...(row.metadata?.owner_content_tier ? { uncensored: row.metadata.uncensored, min_age: row.metadata.min_age } : {}) },
             };
-            if (!sameModel(row, input) && await untouched(() => registry.getModel(p.key, m.model_key), row)) await registry.upsertModel(input, { actor });
+            if (!sameModel(row, input)) await writeModelIfMatch(registry, input, row, { actor });
         }
     }
     return out;
@@ -330,4 +340,4 @@ async function applyCatalogPrices({ registry, provider, actor = 'system' }) {
     return out;
 }
 
-module.exports = { seedPoolProviders, applyCatalogPrices, recordOf, modelOf, cataloguePrice, sameModel, untouched };
+module.exports = { seedPoolProviders, applyCatalogPrices, recordOf, modelOf, cataloguePrice, sameModel, untouched, writeModelIfMatch };

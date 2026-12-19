@@ -338,4 +338,22 @@ t.test('a concurrent owner edit after the bulk seed read is never overwritten (p
     assert.strictEqual(models.get(`${source.key}/${m0.model_key}`).cost.in_per_mtok, 999);
 });
 
+t.test('guarded provider/model writes are atomic against a newer owner row', async () => {
+    const h = await boot({ env: { AI_STUB_FALLBACK: 'false' } });
+    try {
+        const qwen = await h.registry.getProvider('qwen');
+        await h.registry.upsertProvider({ key: 'qwen', base_url: 'https://owner.example/v1', status: 'active' }, { actor: 'owner', origin: 'admin' });
+        const skippedProvider = await h.registry.upsertProviderIfMatch(seed.recordOf(pool.byKey.get('qwen')), qwen, { actor: 'seed', origin: 'catalog' });
+        assert.strictEqual(skippedProvider, null, 'stale provider expectation is not written');
+        assert.strictEqual((await h.registry.getProvider('qwen')).base_url, 'https://owner.example/v1');
+        assert.strictEqual((await h.registry.getProvider('qwen')).status, 'active');
+        const model = (await h.registry.listModels({ provider: 'qwen' }))[0];
+        assert.ok(model, 'a seeded qwen model');
+        await h.registry.upsertModel({ provider_key: model.provider_key, model_key: model.model_key, cost: { ...model.cost, in_per_mtok: 1234 } }, { actor: 'owner' });
+        const skippedModel = await h.registry.upsertModelIfMatch(seed.modelOf(pool.byKey.get('qwen'), pool.byKey.get('qwen').models.find((m) => m.model_key === model.model_key)), model, { actor: 'seed' });
+        assert.strictEqual(skippedModel, null, 'stale model expectation is not written');
+        assert.strictEqual((await h.registry.getModel(model.provider_key, model.model_key)).cost.in_per_mtok, 1234);
+    } finally { await h.stop(); }
+});
+
 t.run();

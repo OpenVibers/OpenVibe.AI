@@ -86,13 +86,20 @@ async function restoreBaseline(db, backup) {
 // boot resets to it (a few ms) instead of loading a 40 MB PGlite snapshot and re-inserting the seed again.
 let sharedState = null;
 let sharedInit = null;
-async function dropShared() {
+async function dropShared(expected = null) {
+    if (expected && sharedState !== expected) {
+        expected.busy = false;
+        expected.lease = null;
+        try { await expected.testdb.close(); } catch { /* already closed */ }
+        return;
+    }
     const pending = sharedInit;
     sharedInit = null;
     const state = sharedState || (pending ? await pending.catch(() => null) : null);
     sharedState = null;
     if (state) {
         state.busy = false;
+        state.lease = null;
         try { await state.testdb.close(); } catch { /* already closed */ }
     }
 }
@@ -120,12 +127,16 @@ function releaseSharedAtExit() {
 }
 
 /** The shared DB handle's close (and its db.close) releases the shared lease and drops the instance for a fresh one. */
-function sharedTestdbView(testdb) {
+function sharedTestdbView(testdb, state, lease) {
+    const closeMine = async () => {
+        if (sharedState === state && state.lease === lease) await dropShared(state);
+        else if (sharedState !== state) await state.testdb.close().catch(() => {});
+    };
     const view = { ...testdb };
-    view.close = async () => { await dropShared(); };
+    view.close = closeMine;
     view.db = new Proxy(testdb.db, {
         get(target, prop) {
-            if (prop === 'close') return async () => { await dropShared(); };
+            if (prop === 'close') return closeMine;
             const value = target[prop];
             return typeof value === 'function' ? value.bind(target) : value;
         },
@@ -146,6 +157,7 @@ async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFe
     let testdb = null;
     let shared = false;
     let sharedRef = null;
+    let sharedLease = null;
     if (reuse) {
         testdb = restartable.get(dir) || await require('./db').seededTestDb();
         restartable.set(dir, testdb);
@@ -154,6 +166,8 @@ async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFe
         if (!state.busy) {
             shared = true;
             sharedRef = state;
+            sharedLease = {};
+            state.lease = sharedLease;
             state.busy = true;
             releaseSharedAtExit();
             testdb = state.testdb;
@@ -161,16 +175,32 @@ async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFe
                 await restoreBaseline(testdb.db, state.backup);
             } catch (restoreErr) {
                 // Schema changes (DDL), a closed handle or a failed restore leave no half-reset state to reuse.
+                const failed = state;
                 shared = false;
                 sharedRef = null;
-                await dropShared();
+                sharedLease = null;
+                failed.lease = null;
+                await dropShared(failed);
                 state = await sharedBaseline();
-                state.busy = true;
-                shared = true;
-                sharedRef = state;
-                testdb = state.testdb;
-                try { await restoreBaseline(testdb.db, state.backup); }
-                catch (err2) { state.busy = false; shared = false; sharedRef = null; throw err2; }
+                if (state.busy) {
+                    testdb = await require('./db').seededTestDb();
+                } else {
+                    shared = true;
+                    sharedRef = state;
+                    sharedLease = {};
+                    state.lease = sharedLease;
+                    state.busy = true;
+                    testdb = state.testdb;
+                    try { await restoreBaseline(testdb.db, state.backup); }
+                    catch (err2) {
+                        state.busy = false;
+                        state.lease = null;
+                        shared = false;
+                        sharedRef = null;
+                        sharedLease = null;
+                        throw err2;
+                    }
+                }
             }
         } else {
             testdb = await require('./db').seededTestDb();
@@ -187,19 +217,20 @@ async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFe
     try {
         h = await start({ searchFetch, config, db: testdb.db, env: fullEnv, log: log || silent, clock, fetchImpl, credentialFetch, research: researcher, search, capture, deepDive, deepDiveFetch, deepDiveReader, machineModels, variantEvidence, community, communityEndpoints: endpointStore, webhooks: webhookStore, memoryTransport, memoryLookup, ownerNotify, mediaStore, spawnImpl, videoAnalysis, valkey });
     } catch (err) {
-        if (shared) { if (sharedRef) sharedRef.busy = false; }
-        else if (testdb && !reuse) await testdb.close().catch(() => {});
+        if (shared) {
+            if (sharedRef && sharedRef.lease === sharedLease) { sharedRef.busy = false; sharedRef.lease = null; }
+        } else if (testdb && !reuse) await testdb.close().catch(() => {});
         throw err;
     }
     const base = `http://127.0.0.1:${h.server.address().port}`;
     let stopped = false;
     return {
-        ...h, base, dir, env: fullEnv, testdb: shared ? sharedTestdbView(testdb) : testdb,
+        ...h, base, dir, env: fullEnv, testdb: shared ? sharedTestdbView(testdb, sharedRef, sharedLease) : testdb,
         stop: async () => {
             if (stopped) return;
             stopped = true;
             try { await h.close(); } catch (err) { if (!shared) throw err; }
-            if (shared) { if (sharedRef) sharedRef.busy = false; }
+            if (shared) { if (sharedRef && sharedRef.lease === sharedLease) { sharedRef.busy = false; sharedRef.lease = null; } }
             else if (!reuse) await testdb.close();
         },
     };

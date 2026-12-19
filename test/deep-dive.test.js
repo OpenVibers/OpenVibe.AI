@@ -227,13 +227,15 @@ async function waitForRun(h, id, tok, tries = 200) {
         const h2 = h;
         {
         const exchange = token('exchange', ['ai.run.create'], { sub: 'svc:exchange', ns: ['ai.complete'] });
+        // Baseline BEFORE launching this run: earlier dives' captures are in the same list, and the first capture of
+        // this run may start before the state poll below returns.
+        const beforeCapture = slow.calls.length;
         const r = await request(h2.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'onboarding for a crypto wallet', depth: 'quick', on_behalf_of: { type: 'user', id: USER }, options: { sites: 2, viewports: [390], themes: ['light'], writeups: 0, images: { enabled: false } } } });
         assert.strictEqual(r.status, 202);
         const id = r.body.deep_dive.id;
         const capturing = await waitFor(h2, id, exchange, ['running'], 40);
         assert.ok(capturing);
-        // Wait until THIS run's first capture is under way (earlier dives' captures are in the same list), then cancel.
-        const beforeCapture = slow.calls.length;
+        // Wait until THIS run's first capture is under way, then cancel.
         for (let i = 0; i < 200 && slow.calls.length <= beforeCapture; i++) await new Promise((r2) => setTimeout(r2, 25));
         assert.ok(slow.calls.length > beforeCapture, 'a capture started');
         const c = await request(h2.base, 'POST', `/api/v1/runs/${id}/cancel`, { tok: exchange, body: {} });
