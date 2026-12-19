@@ -448,13 +448,27 @@ t.test('a token without ai.batches.create is refused even when it carries every 
 });
 
 async function teardown() {
-    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+    const errors = [];
+    if (sharedStop) {
+        const stop = sharedStop;
+        sharedStop = null;
+        try { await stop(); } catch (err) { errors.push(err); }
+    }
     if (stubServer) {
         const server = stubServer;
         stubServer = null;
-        await new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); });
+        try { await new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }); } catch (err) { errors.push(err); }
     }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'teardown failed');
 }
 const realExit = process.exit.bind(process);
-process.exit = (code) => { teardown().finally(() => realExit(code)); };
+process.exit = (code) => {
+    teardown().then(
+        () => realExit(code),
+        (err) => {
+            console.error(`teardown failed: ${err && err.stack ? err.stack : err}`);
+            realExit(code || 1);
+        },
+    );
+};
 t.run();

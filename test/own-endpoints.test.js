@@ -382,15 +382,27 @@ t.test('a person whose GPU margin is locked lower pays that one (Billing\'s pric
 });
 
 async function teardown() {
+    const errors = [];
     for (const get of [() => plainStop, () => billingStop]) {
         const stop = get();
-        if (stop) await stop().catch(() => {});
+        if (stop) { try { await stop(); } catch (err) { errors.push(err); } }
     }
     plainStop = null;
     billingStop = null;
-    if (billingServer) await new Promise((r) => { billingServer.closeAllConnections?.(); billingServer.close(() => r()); });
+    if (billingServer) {
+        try { await new Promise((r) => { billingServer.closeAllConnections?.(); billingServer.close(() => r()); }); } catch (err) { errors.push(err); }
+    }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'teardown failed');
 }
 const realExit = process.exit.bind(process);
-process.exit = (code) => { teardown().finally(() => realExit(code)); };
+process.exit = (code) => {
+    teardown().then(
+        () => realExit(code),
+        (err) => {
+            console.error(`teardown failed: ${err && err.stack ? err.stack : err}`);
+            realExit(code || 1);
+        },
+    );
+};
 if (require.main === module) t.run();
 module.exports = { suite: t };

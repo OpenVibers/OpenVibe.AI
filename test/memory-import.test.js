@@ -266,8 +266,22 @@ t.test('a file that is not a zip is a 422, never a 500, and an unsupported zip s
 });
 
 async function teardown() {
-    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+    const errors = [];
+    if (sharedStop) {
+        const stop = sharedStop;
+        sharedStop = null;
+        try { await stop(); } catch (err) { errors.push(err); }
+    }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'teardown failed');
 }
 const realExit = process.exit.bind(process);
-process.exit = (code) => { teardown().finally(() => realExit(code)); };
+process.exit = (code) => {
+    teardown().then(
+        () => realExit(code),
+        (err) => {
+            console.error(`teardown failed: ${err && err.stack ? err.stack : err}`);
+            realExit(code || 1);
+        },
+    );
+};
 t.run();
