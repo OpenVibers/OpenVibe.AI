@@ -1181,7 +1181,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     }
 
     /** Settle the request's Balance hold once; a failure is logged, never allowed to fail an answer already made. */
-    async function settleCredits(credit, { usage, costUsd, explain, logged = [], startedAt, endedAt }) {
+    async function settleCredits(credit, { usage, costUsd, explain, logged = [], startedAt, endedAt, requestId = null }) {
         if (!credit || !credit.holdId) return null;
         try {
             const attempts = await billingAttempts({ explain, logged, startedAt, endedAt });
@@ -1198,7 +1198,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     if (Number(priced) > 0 && Number.isFinite(Number(own))) supplyCostUsd = Number(costUsd) * (Number(own) / Number(priced));
                 } catch { supplyCostUsd = costUsd; }
             }
-            return await credit.settle({ usage, supplyCostUsd, attempts });
+            const settled = await credit.settle({ usage, supplyCostUsd, attempts });
+            // The requester is charged: the community earnings this run recorded become spendable (item 119).
+            if (settled && requestId && community && typeof community.markSpendable === 'function') {
+                try { await community.markSpendable({ runId: requestId, chargeId: credit.holdId }); } catch { /* bookkeeping only; the settle already landed */ }
+            }
+            return settled;
         } catch (err) {
             log.warn(`[credits] settle ${credit.holdId} failed; queued for retry (a 409/422 needs review): ${err && err.message}`);
             return null;
@@ -1377,7 +1382,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (!done.changes) return;       // cancelled while finishing
             // One settle for the request, with the four token counts, the answering card, the supply cost and
             // every attempt. A failure never turns the answer into an error: Billing expires an unsettled hold.
-            if (credit) await settleCredits(credit, { usage: r.usage, costUsd: r.cost, explain: r.explain, logged, startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()) });
+            if (credit) await settleCredits(credit, { usage: r.usage, costUsd: r.cost, explain: r.explain, logged, startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()), requestId: id });
             // A self-key run has no reservation and no tier hold; if it fell back to the network, its usage is still
             // recorded (the fallback is named in explain). A run that used the person's own key spends nothing here.
             const usedOwnKey = String(r.provider || '').startsWith('byo:self:');
@@ -1463,7 +1468,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                             usage: { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: 0 },
                             costUsd: Number(spent.c) || 0,
                             explain: err instanceof AiError && err.extra && err.extra.explain ? err.extra.explain : null, logged,
-                            startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),
+                            startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()), requestId: id,
                         });
                     } else {
                         await credit.release();

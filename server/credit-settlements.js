@@ -13,7 +13,7 @@ const QUIET_MS = 5000;
 const MAX_MS = 5 * 60 * 1000;
 const BATCH = 20;
 
-function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = console, registry = null, send, retryMs = QUIET_MS, maxRetryMs = MAX_MS, batch = BATCH }) {
+function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = console, registry = null, send, onSettled = null, retryMs = QUIET_MS, maxRetryMs = MAX_MS, batch = BATCH }) {
     const iso = (ms) => new Date(ms).toISOString();
     const base = Math.max(1000, Number(retryMs) || QUIET_MS);
     const ceiling = Math.max(base, Number(maxRetryMs) || MAX_MS);
@@ -92,6 +92,7 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
                 try {
                     await send({ ...row, body: parse(row.settle_body, {}) });
                     await sent(row.id, now);
+                    if (onSettled) { try { await onSettled({ holdId: row.hold_id, requestId: row.request_id }); } catch { /* bookkeeping only */ } }
                     out.sent++;
                 } catch (err) {
                     const status = err && err.status;

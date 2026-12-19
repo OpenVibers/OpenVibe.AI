@@ -42,10 +42,12 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // AI Exchange F: Billing Credits for paid managed inference (AI_CREDITS, off). The manager is created when the
     // flag is on, including when an owner turns it on live (D11 onExchange below); runs use the facade.
     let credits = null;
+    const communityRef = { current: null };
     function ensureCredits() {
         const testers = config.credits && Array.isArray(config.credits.testers) ? config.credits.testers : [];
         if (credits || !(config.credits && (config.credits.enabled || testers.length))) return credits;
-        credits = require('./credits').createCredits({ config, db, registry, env, fetchImpl, clock, log, networkUrl: config.networkInternalUrl });
+        credits = require('./credits').createCredits({ config, db, registry, env, fetchImpl, clock, log, networkUrl: config.networkInternalUrl,
+            settledHook: (info) => communityRef.current && communityRef.current.markSpendable({ clientRequestId: info.requestId, chargeId: info.holdId }) });
         if (credits && !(config.modelCatalog && config.modelCatalog.enabled)) {
             log.warn('[credits] AI_CREDITS is on but AI_MODEL_CATALOG is off: no offer declares managed access, so no request is charged');
         }
@@ -83,6 +85,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // deliveries of usage/earnings/offer.down, and the retry worker. A row per delivery; the worker is off in tests.
     const webhooks = givenWebhooks || require('./exchange/webhooks').createWebhooks({ db, config, clock, log });
     const community = givenCommunity || require('./community').createCommunity({ db, config, env, machines, endpoints, clock, fetchImpl, log });
+    communityRef.current = community;
     // Plan E5: the free tier's allowance by trust, device and network signals, proof of work and anomaly throttling.
     const abuse = givenAbuse || require('./abuse').createAbuse({ db, config, env, clock, fetchImpl, log, registry, community });
     // BENCH-11: Bench's ratings as routing evidence, and the opted-in tie rule inside placement.

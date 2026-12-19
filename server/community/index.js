@@ -664,6 +664,26 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         return (await kudosBenefits(subject)).queue_priority;
     }
 
+    /** A settled Billing charge makes the community earnings it paid for spendable (item 119). Earnings are
+     *  recorded when the machine answers, before the requester's hold settles, so they start pending; the run's
+     *  settle (or its queued retry landing) calls this with the hold that paid. Only verified third-party
+     *  earnings flip — free, self-served and capped rows never become spendable, and a second call is a no-op. */
+    async function markSpendable({ runId = null, clientRequestId = null, chargeId = null } = {}) {
+        if (!chargeId) return 0;
+        let runIds = [];
+        if (runId) runIds = [String(runId)];
+        else if (clientRequestId) {
+            const rows = await db.prepare('SELECT id FROM runs WHERE request_id = ?').all(String(clientRequestId)).catch(() => []);
+            runIds = (rows || []).map((r) => r.id);
+        }
+        if (!runIds.length) return 0;
+        const set = runIds.map(() => '?').join(', ');
+        const out = await db.prepare(`UPDATE community_usage SET earning_status = 'spendable', charge_id = ?
+            WHERE earning_status = 'pending' AND verified AND NOT self_served AND request_id IN (${set})`)
+            .run(String(chargeId), ...runIds);
+        return out && out.changes != null ? out.changes : 0;
+    }
+
     /** The /sell dashboard: this owner's offers, what they served, what they earned (credits, never cash). */
     async function sell(owner) {
         if (!USR.test(String(owner))) throw new AiError(422, 'input.invalid', 'owner must be a usr_ subject');
@@ -770,7 +790,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         }));
     }
 
-    return { enabled, offers, choose, execute, verify, sell, publicOffers, kudosBenefits, kudosBonus, queuePriority, _test: { normalize, withinHours, refreshReputation, fingerprintMatches, similar, messagesOf, freeTier } };
+    return { enabled, offers, choose, execute, verify, sell, markSpendable, publicOffers, kudosBenefits, kudosBonus, queuePriority, _test: { normalize, withinHours, refreshReputation, fingerprintMatches, similar, messagesOf, freeTier } };
 }
 
 module.exports = { createCommunity, CANARY_PROMPTS, withinHours, fingerprintMatches, similar, messagesOf };
