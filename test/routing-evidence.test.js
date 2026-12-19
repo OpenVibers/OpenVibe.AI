@@ -20,7 +20,8 @@ const { testDb: openTestDb } = require('./db');
 let sharedDb = null;
 async function testDb() {
     if (!sharedDb) sharedDb = await openTestDb();
-    await sharedDb.db.exec('TRUNCATE TABLE provider_metrics, routing_incumbents RESTART IDENTITY CASCADE');
+    await sharedDb.db.prepare('DELETE FROM provider_metrics').run();
+    await sharedDb.db.prepare('DELETE FROM routing_incumbents').run();
     return { ...sharedDb, close: async () => {} };
 }
 const { createProviderMetrics, ewma } = require('../server/providers/metrics');

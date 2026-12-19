@@ -431,14 +431,32 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
             workflow: ['workflows', createWorkflowVersion, decodeWorkflow, workflowContent],
         }[kind];
         const map = await seedMap(table, decode);
-        const latest = map.get(key) || null;
-        if (!latest) { const made = await create(key, def, { actor: 'seed' }); map.set(key, made); return made; }
-        if (latest.created_by !== 'seed') return latest;
-        const merged = { ...latest, ...def };
-        if (content(merged) === content(latest) && (def.status || 'active') === latest.status) return latest;
-        const made = await create(key, def, { actor: 'seed' });
-        map.set(key, made);
-        return made;
+        let latest = map.get(key) || null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+            if (!latest) {
+                const fresh = decode(await latestAny(table, key));
+                if (fresh) { latest = fresh; map.set(key, fresh); }
+                else {
+                    const made = await create(key, def, { actor: 'seed' });
+                    map.set(key, made);
+                    return made;
+                }
+            }
+            if (latest.created_by !== 'seed') return latest;
+            const merged = { ...latest, ...def };
+            if (content(merged) === content(latest) && (def.status || 'active') === latest.status) return latest;
+            // Never append a seed version over one an admin published after the cache was read.
+            const fresh = decode(await latestAny(table, key));
+            if (!fresh || fresh.version !== latest.version || fresh.created_by !== latest.created_by || fresh.status !== latest.status || content(fresh) !== content(latest)) {
+                latest = fresh;
+                if (fresh) map.set(key, fresh); else map.delete(key);
+                continue;
+            }
+            const made = await create(key, def, { actor: 'seed' });
+            map.set(key, made);
+            return made;
+        }
+        return decode(await latestAny(table, key));
     }
 
     return {

@@ -232,10 +232,10 @@ async function waitForRun(h, id, tok, tries = 200) {
         const id = r.body.deep_dive.id;
         const capturing = await waitFor(h2, id, exchange, ['running'], 40);
         assert.ok(capturing);
-        // Wait until the first capture is under way, then cancel.
-        // Up to 15 s (was 4): on the PostgreSQL run the first capture starts later (main went red on it, 11-17).
-        for (let i = 0; i < 200 && !slow.calls.length; i++) await new Promise((r2) => setTimeout(r2, 25));
-        assert.ok(slow.calls.length >= 1, 'a capture started');
+        // Wait until THIS run's first capture is under way (earlier dives' captures are in the same list), then cancel.
+        const beforeCapture = slow.calls.length;
+        for (let i = 0; i < 200 && slow.calls.length <= beforeCapture; i++) await new Promise((r2) => setTimeout(r2, 25));
+        assert.ok(slow.calls.length > beforeCapture, 'a capture started');
         const c = await request(h2.base, 'POST', `/api/v1/runs/${id}/cancel`, { tok: exchange, body: {} });
         assert.ok([200, 409].includes(c.status));
         const ended = await waitFor(h2, id, exchange, ['cancelled', 'failed', 'succeeded']);

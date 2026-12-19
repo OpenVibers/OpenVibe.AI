@@ -262,7 +262,7 @@ async function seed({ registry, quotas, config, env = process.env, db }) {
                     ...(v.voice && /Journey/i.test(v.voice) ? { pricing_note: 'Journey has no row on the current pricing page; priced at the Neural2 SKU until Google publishes one.' } : {}),
                     ...(v.provider === 'gemini-tts' ? { style: v.style, pricing_note: 'Free on the Gemini free tier; the paid price is estimated from Gemini 2.5 Flash TTS ($10 per million audio tokens, about $16 per million characters).' } : {}) },
             };
-            if (!prev || !poolSeed.sameModel(prev, input)) await registry.upsertModel(input, { actor: 'seed' });
+            if ((!prev || !poolSeed.sameModel(prev, input)) && await poolSeed.untouched(() => registry.getModel(v.provider, id), prev)) await registry.upsertModel(input, { actor: 'seed' });
         }
     } catch (err) { console.warn(`[seed] speech voices were not seeded: ${String((err && err.message) || err).slice(0, 160)}`); }
     if (!await registry.getModel('whisper', 'whisper.cpp')) await registry.upsertModel({ provider_key: 'whisper', model_key: 'whisper.cpp', type: 'stt', supports: { json: false } }, { actor: 'seed' });

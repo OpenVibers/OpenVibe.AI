@@ -35,7 +35,32 @@ async function seedBaseline(db) {
     try { await h.close(); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
+/** The seed inputs: every server file the default boot's seed can read, so a code change can never reuse obsolete rows. */
+let seedKeyCache = null;
+function seedInputsHash() {
+    if (seedKeyCache) return seedKeyCache;
+    const hash = crypto.createHash('sha256');
+    const root = path.join(__dirname, '..');
+    const walk = (dir) => {
+        for (const name of fs.readdirSync(dir).sort()) {
+            const full = path.join(dir, name);
+            const st = fs.statSync(full);
+            if (st.isDirectory()) walk(full);
+            else if (st.isFile() && /\.(js|json)$/.test(name)) {
+                hash.update(path.relative(root, full));
+                hash.update('\0');
+                hash.update(fs.readFileSync(full));
+                hash.update('\0');
+            }
+        }
+    };
+    walk(path.join(root, 'server'));
+    hash.update(fs.readFileSync(path.join(root, 'package.json')));
+    seedKeyCache = hash.digest('hex');
+    return seedKeyCache;
+}
+
 const seededTestDb = ({ store = process.env.AI_TEST_STORE || 'pglite', max = 4 } = {}) =>
-    createTestDb({ migrations: MIGRATIONS, seed: seedBaseline, seedKey: 'ai-test-baseline-v1', store, service: 'ai', max });
+    createTestDb({ migrations: MIGRATIONS, seed: seedBaseline, seedKey: `ai-test-baseline:${seedInputsHash()}`, store, service: 'ai', max });
 
 module.exports = { testDb, seededTestDb, pgAvailable, BASELINE_ENV };
