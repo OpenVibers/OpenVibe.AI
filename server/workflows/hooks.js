@@ -121,10 +121,17 @@ function chatLines(messages, withWhere) {
     return out.length > 9000 ? out.slice(out.length - 9000) : out;
 }
 
+function viewerPlanLimit(value) {
+    return Number.isFinite(value) ? Math.max(0, Math.min(8, Math.round(value))) : 3;
+}
+
+const quietViewerPlan = (notes = '') => ({ skip: true, notes, lines: [], threads_close: [] });
+
 const PREPARE = {
     // AI viewers (viewers/*.js). Live builds the stream context; the rules and the asks live here.
     'live.viewers.plan'(input) {
-        const n = input.max_lines || 3;
+        const n = viewerPlanLimit(input.max_lines);
+        if (n === 0) return { output: quietViewerPlan() };
         return { vars: { stable: input.stable, volatile: input.volatile, max_lines: n }, params: { max_tokens: 70 * n + 120 } };
     },
     'live.viewers.reply'(input) {
@@ -470,14 +477,23 @@ const POSTPROCESS = {
         if (!Number.isFinite(conf)) return null;
         return { rotation, confidence: Math.max(0, Math.min(1, conf)), gaps: [] };
     },
-    'live.viewers.plan'(r) {
-        const p = r.json || parseJsonLoose(r.text) || { skip: true, lines: [] };
-        const str = (v) => (v == null ? null : String(v));
-        const lines = (Array.isArray(p.lines) ? p.lines : []).filter((l) => l && typeof l === 'object' && typeof l.text === 'string' && l.bot).slice(0, 12).map((l) => ({
-            bot: String(l.bot).slice(0, 80), target: ['viewer', 'bot', 'streamer', 'ambient'].includes(l.target) ? l.target : 'ambient', reply_to: str(l.reply_to), thread: str(l.thread), topic: str(l.topic),
-            delay_ms: Math.max(0, Math.min(45000, Math.round(Number(l.delay_ms) || 0))), text: l.text.slice(0, 500), reason: String(l.reason || '').slice(0, 120),
+    'live.viewers.plan'(r, input) {
+        const p = r.json || parseJsonLoose(r.text) || {};
+        const max = viewerPlanLimit(input && input.max_lines);
+        if (!Array.isArray(p.lines) || p.lines.length > max) return quietViewerPlan('invalid plan length');
+        const notes = String(p.notes || '').slice(0, 200);
+        if (p.skip !== false || p.lines.length === 0) return quietViewerPlan(notes);
+        const str = (v, n) => (typeof v === 'string' ? v.trim().slice(0, n) || null : null);
+        const lines = p.lines.filter((l) => l && typeof l === 'object' && str(l.bot, 80) && str(l.text, 500)
+            && ['bot', 'streamer', 'ambient'].includes(l.target)).map((l) => ({
+            bot: str(l.bot, 80), target: l.target,
+            reply_to: l.target === 'bot' ? str(l.reply_to, 80) : null,
+            thread: l.target === 'bot' && l.thread === 'new' ? 'new' : null, topic: str(l.topic, 80),
+            delay_ms: Math.max(0, Math.min(45000, Math.round(Number(l.delay_ms) || 0))), text: str(l.text, 500),
+            reason: String(l.reason || '').slice(0, 120),
         }));
-        return { skip: !!p.skip && !lines.length, notes: String(p.notes || '').slice(0, 200), lines, threads_close: Array.isArray(p.threads_close) ? p.threads_close.map(String).slice(0, 20) : [] };
+        if (!lines.length) return quietViewerPlan(notes);
+        return { skip: false, notes, lines, threads_close: [] };
     },
     'live.viewers.reply'(r) {
         const t = String(r.text || '').trim();
