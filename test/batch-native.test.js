@@ -13,7 +13,7 @@ const http = require('http');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { boot, request, token, suite, ALL, closeSharedDatabase } = require('./helpers');
+const { boot, request, token, suite, ALL, closeSharedDatabase, trimProviders, resetTables } = require('./helpers');
 const { createOpenAiCompatibleAdapter } = require('../server/batch/providers/openai-compatible');
 
 const t = suite('batch-native');
@@ -112,11 +112,10 @@ let sharedStop = null;
 async function getShared(stub) {
     if (!sharedH) {
         sharedH = await boot({ env: { AI_BATCH_NATIVE_MAX_ITEMS: '2', AI_BATCH_NATIVE_MAX_AGE_MS: '60000' } });
+        await trimProviders(sharedH, ['shared', 'local', 'stub']);
         sharedStop = sharedH.stop.bind(sharedH);
     }
-    for (const table of ['batch_items', 'batch_queue', 'provider_batches', 'batches', 'runs', 'requests', 'usage_daily']) {
-        await sharedH.db.prepare(`DELETE FROM ${table}`).run();
-    }
+    await resetTables(sharedH, ['batch_items', 'batch_queue', 'provider_batches', 'batches', 'runs', 'requests', 'usage_daily']);
     await sharedH.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, provider_access: 'OWN_DEPLOYMENT' }, { actor: 'test' });
     await sharedH.registry.upsertModel({ provider_key: 'shared', model_key: MODEL, type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
     return { ...sharedH, stop: async () => {} };
@@ -126,6 +125,7 @@ async function getShared(stub) {
 async function bootWith(stub, env = {}, dir = undefined) {
     if (dir === undefined && Object.keys(env).length === 0) return await getShared(stub);
     const h = await boot({ dir, env: { AI_BATCH_NATIVE_MAX_ITEMS: '2', AI_BATCH_NATIVE_MAX_AGE_MS: '60000', ...env } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     await h.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, provider_access: 'OWN_DEPLOYMENT' }, { actor: 'test' });
     await h.registry.upsertModel({ provider_key: 'shared', model_key: MODEL, type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
     return h;

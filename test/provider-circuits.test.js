@@ -7,7 +7,7 @@
 // open it. The state survives a restart, a key change resets it, the catalogue says up/degraded/down
 // with a plain reason and since when, and the owner hears about a balance/auth circuit once.
 const assert = require('assert');
-const { boot, request, token, suite, seamServer, ALL, tmpDir } = require('./helpers');
+const { boot, request, token, suite, seamServer, ALL, tmpDir, trimProviders } = require('./helpers');
 const { ProviderError } = require('../server/providers/common');
 const { classifyFailure } = require('../server/providers/failure');
 const { createCatalog } = require('../server/exchange/catalog');
@@ -56,6 +56,7 @@ t.test('balance opens only that offer: the next model answers, the owner hears o
     let h = await boot({ clock, ownerNotify: async (n) => { heard.push(n); return true; }, env: {
         AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '5', AI_BREAKER_EXHAUSTED_COOLDOWN_MS: '900000',
     } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         await provider(h, { key: 'seam', base_url: seam.url });
         await model(h, 'seam', 'model-a');
@@ -133,6 +134,7 @@ t.test('a run of transient failures opens for 30 s, doubles on a failed probe, a
         AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '3',
         AI_BREAKER_BACKOFF_MS: '30000', AI_BREAKER_MAX_BACKOFF_MS: '60000',
     } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         await provider(h, { key: 'seam', base_url: seam.url });
         await model(h, 'seam', 'm');
@@ -169,6 +171,7 @@ t.test('rate limits and malformed requests never open a circuit; the class is lo
         return fx ? { status: fx.status, body: fx.body } : { text: 'ok', model: body.model, usage: { input: 1, output: 1 } };
     });
     const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '5' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         await provider(h, { key: 'seam', base_url: seam.url });
         for (const name of ['deepseek_balance', 'anthropic_credit', 'openai_auth', 'anthropic_auth', 'openrouter_rate', 'gemini_quota', 'deepseek_transient', 'context_too_long', 'bad_image']) {
@@ -193,6 +196,7 @@ t.test('rate limits and malformed requests never open a circuit; the class is lo
 
 t.test('the catalogue measures degraded from the last hour, never below 10 requests', async () => {
     const h = await boot({ env: { AI_STUB_FALLBACK: 'false' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         await provider(h, { key: 'seam', base_url: 'http://127.0.0.1:1/x' });
         await model(h, 'seam', 'm');
@@ -218,6 +222,7 @@ t.test('a restart keeps the circuit; a new provider key clears it', async () => 
     const dir = tmpDir();
     const env = { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', TEST_KEY_A: 'key-aaa', TEST_KEY_B: 'key-bbb' };
     let h = await boot({ dir, env });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         await provider(h, { key: 'keyed', base_url: seam.url, auth_mode: 'bearer', secret_ref: 'env:TEST_KEY_A' });
         await model(h, 'keyed', 'm');

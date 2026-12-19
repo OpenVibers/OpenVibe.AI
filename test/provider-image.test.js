@@ -4,7 +4,7 @@
 // images; one platform.usage-sample@1 reading per attempt, resource output-images:<model>, unit image).
 const assert = require('assert');
 const contracts = require('openvibe-contracts');
-const { boot, request, token, suite, seamServer, ALL } = require('./helpers');
+const { boot, request, token, suite, seamServer, ALL, trimProviders } = require('./helpers');
 const { STUB_PNG } = require('../server/providers/stub');
 
 const t = suite('provider-image');
@@ -24,6 +24,7 @@ const requestsOf = async (h, id) => (await request(h.base, 'GET', `/api/v1/runs/
 t.test('(a) the Images API answers: output.images, a request log with operation image and usage.output = 1, one per-image reading', async () => {
     const up = await imagesServer((body) => ({ created: 1, data: [{ b64_json: PNG }] }));
     const h = await boot({ env: { ...ENV, AI_BASE_URL: `${up.url}/v1` } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         const shared = await h.registry.getProvider('shared');
         assert.ok(shared.capabilities.includes('image'), 'shared advertises image with AI_IMAGE_MODEL');
@@ -79,6 +80,7 @@ t.test('(b) the first image provider answers 500: the pool falls back, with expl
     const dead = await imagesServer(() => ({ status: 500, body: { error: { message: 'upstream down' } } }));
     const ok = await imagesServer((body) => ({ data: [{ b64_json: PNG }, { b64_json: PNG }].slice(0, body.n) }));
     const h = await boot({ env: { ...ENV, AI_BASE_URL: `${dead.url}/v1` } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         await h.registry.upsertProvider({ key: 'img2', kind: 'openai', status: 'active', auth_mode: 'none', base_url: `${ok.url}/v1`, default_model: null, capabilities: ['image'], timeout_ms: 3000, metadata: { paid: true } });
         await h.registry.upsertModel({ provider_key: 'img2', model_key: 'gpt-image-1', type: 'image' });
@@ -100,6 +102,7 @@ t.test('(b2) the route timeout outlasts AI_PROVIDER_TIMEOUT_MS, and a timed-out 
     let delay = 1500;
     const up = await imagesServer(async () => { await new Promise(r => setTimeout(r, delay)); return { data: [{ b64_json: PNG }] }; });
     const h = await boot({ env: { ...ENV, AI_BASE_URL: `${up.url}/v1`, AI_PROVIDER_TIMEOUT_MS: '1000', AI_PROVIDER_RETRIES: '1' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         assert.strictEqual((await h.registry.getProvider('shared')).timeout_ms, 1000);
         const route = await h.registry.resolveRoute('default.image');
@@ -116,6 +119,7 @@ t.test('(b2) the route timeout outlasts AI_PROVIDER_TIMEOUT_MS, and a timed-out 
 
 t.test('(c) no image provider answers: 503 provider.unavailable, never synthetic', async () => {
     const h = await boot({ env: { ...ENV, AI_BASE_URL: 'http://127.0.0.1:1/v1' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         const run = await image(h, { prompt: 'a lighthouse' });
         assert.strictEqual(run.status, 'failed');
@@ -132,6 +136,7 @@ t.test('(c) no image provider answers: 503 provider.unavailable, never synthetic
 
 t.test('(d) AI_STUB_FALLBACK: the stub answers a deterministic 1x1 PNG, marked synthetic', async () => {
     const h = await boot({ env: { ...ENV, AI_STUB_FALLBACK: 'true', AI_BASE_URL: 'http://127.0.0.1:1/v1' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         const run = await image(h, { prompt: 'a lighthouse', n: 2 });
         assert.strictEqual(run.status, 'succeeded', JSON.stringify(run.error));
@@ -148,6 +153,7 @@ t.test('(d) AI_STUB_FALLBACK: the stub answers a deterministic 1x1 PNG, marked s
 
 t.test('(e) AI_IMAGE_MODEL unset: no default.image route, no image capability, and POST /api/v1/image is not configured', async () => {
     const h = await boot({ env: { AI_STUB_FALLBACK: 'true', AI_PROVIDER: 'openai' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         assert.ok(!await h.registry.getRoute('default.image'), 'no default.image route');
         assert.ok(!(await h.registry.getProvider('shared')).capabilities.includes('image'));
