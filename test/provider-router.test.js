@@ -411,7 +411,6 @@ t.test('a route whose named model no enabled provider serves falls back to the p
     assert.ok(!ids.includes('workhost:gone-m'), 'never the retired name on another provider');
     // Still served somewhere: the pin holds (the 11-15 rule stays).
     await h.registry.upsertModel({ provider_key: 'retiredhost', model_key: 'gone-m', type: 'chat', status: 'active' });
-    await new Promise((res) => setTimeout(res, 5));
     await ok.close();
 });
 

@@ -31,140 +31,158 @@ const sandbox = appToken('sandbox');
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-/** A local fake Billing: the four hold routes, OAuth and the usage relay. D12 makes no Network call. */
+/** One local fake Billing server for the file; each fakeBilling() call resets its state and keeps the same URL. */
+const part = (tokens, rate) => {
+    const n = BigInt(tokens || 0) * BigInt(rate || 0);
+    return n === 0n ? 0n : (n % 1000000n === 0n ? n / 1000000n : n / 1000000n + 1n);
+};
+const chargeOf = (usage, retail) => {
+    const perM = retail.nano_usd_per_m || {};
+    return part(usage.input_tokens, perM.input) + part(usage.cached_read_tokens, perM.cached_read)
+        + part(usage.cache_write_tokens, perM.cache_write) + part(usage.output_tokens, perM.output) + BigInt(retail.per_request_nano_usd || 0);
+};
+let billingServer = null;
+let billingState = null;
+let billingUrl = null;
 async function fakeBilling() {
-    const state = { balance: 10_000_000_000n, held: 0n, short: false, failSettle: 0, refuseExtend: false,
-        holds: new Map(), settlements: new Map(), releases: [], calls: [], oauthScopes: [], oauthAudiences: [], seq: 0 };
-    const available = () => state.balance - state.held;
-    const part = (tokens, rate) => {
-        const n = BigInt(tokens || 0) * BigInt(rate || 0);
-        return n === 0n ? 0n : (n % 1000000n === 0n ? n / 1000000n : n / 1000000n + 1n);
-    };
-    const chargeOf = (usage, retail) => {
-        const perM = retail.nano_usd_per_m || {};
-        return part(usage.input_tokens, perM.input) + part(usage.cached_read_tokens, perM.cached_read)
-            + part(usage.cache_write_tokens, perM.cache_write) + part(usage.output_tokens, perM.output) + BigInt(retail.per_request_nano_usd || 0);
-    };
-    const server = http.createServer((req, res) => {
-        let raw = '';
-        req.on('data', (c) => { raw += c; });
-        req.on('end', () => {
-            const path = new URL(req.url, 'http://x').pathname;
-            const body = (() => { try { return raw ? JSON.parse(raw) : {}; } catch { return {}; } })();
-            state.calls.push({ path, body });
-            const send = (status, out) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); };
-            if (path === '/oauth/token') {
-                const params = new URLSearchParams(raw);
-                state.oauthAudiences.push(String(params.get('audience') || ''));
-                state.oauthScopes.push(String(params.get('scope') || ''));
-                return send(200, { access_token: 'test-token', token_type: 'Bearer', expires_in: 300, scope: String(params.get('scope') || '') });
-            }
-            if (path === '/api/v1/usage') return send(201, { ok: true });
-            if (path === '/internal/credits/holds') {
-                const key = body.idempotency_key;
-                const prev = state.holds.get(key);
-                if (prev) {
-                    if (prev.fingerprint !== body.request_fingerprint) return send(409, { code: 'billing.hold_key_reused', detail: 'different fingerprint' });
-                    return send(201, { hold_id: prev.hold_id, held_nano_usd: prev.held_nano_usd, available_nano_usd: String(available() < 0n ? 0n : available()), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
+    billingState = { balance: 10_000_000_000n, held: 0n, short: false, failSettle: 0, refuseExtend: false,
+        holds: new Map(), settlements: new Map(), releases: [], calls: [], oauthScopes: [], oauthAudiences: [], seq: 0, lockedMargin: null, membership: null };
+    if (!billingServer) {
+        billingServer = http.createServer((req, res) => {
+            const state = billingState;
+            const available = () => state.balance - state.held;
+            let raw = '';
+            req.on('data', (c) => { raw += c; });
+            req.on('end', () => {
+                const path = new URL(req.url, 'http://x').pathname;
+                const body = (() => { try { return raw ? JSON.parse(raw) : {}; } catch { return {}; } })();
+                state.calls.push({ path, body });
+                const send = (status, out) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); };
+                if (path === '/oauth/token') {
+                    const params = new URLSearchParams(raw);
+                    state.oauthAudiences.push(String(params.get('audience') || ''));
+                    state.oauthScopes.push(String(params.get('scope') || ''));
+                    return send(200, { access_token: 'test-token', token_type: 'Bearer', expires_in: 300, scope: String(params.get('scope') || '') });
                 }
-                const amount = BigInt(String(body.max_nano_usd));
-                if (state.short || available() < amount) return send(402, { code: 'billing.insufficient_funds', detail: `need ${amount}, have ${state.short ? 0 : available()}` });
-                const hold = { hold_id: `hld_${String(++state.seq).padStart(26, '0')}`, held_nano_usd: String(amount), fingerprint: body.request_fingerprint, status: 'active' };
-                state.holds.set(key, hold);
-                state.held += amount;
-                return send(201, { hold_id: hold.hold_id, held_nano_usd: hold.held_nano_usd, available_nano_usd: String(available()), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
-            }
-            let m = /^\/internal\/credits\/holds\/([^/]+)\/extend$/.exec(path);
-            if (m) {
-                const hold = [...state.holds.values()].find((h) => h.hold_id === decodeURIComponent(m[1]));
-                const add = BigInt(String(body.add_nano_usd));
-                if (!hold || state.refuseExtend || state.short || available() < add) return send(402, { code: 'billing.insufficient_funds', detail: 'cannot extend' });
-                hold.held_nano_usd = String(BigInt(hold.held_nano_usd) + add);
-                hold.status = 'extended';
-                state.held += add;
-                return send(200, { hold_id: hold.hold_id, held_nano_usd: hold.held_nano_usd, available_nano_usd: String(available()), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
-            }
-            m = /^\/internal\/credits\/holds\/([^/]+)\/settle$/.exec(path);
-            if (m) {
-                if (state.failSettle > 0) { state.failSettle--; return send(500, { code: 'billing.internal', detail: 'settle is down' }); }
-                const prev = state.settlements.get(body.idempotency_key);
-                if (prev) return send(201, prev);
-                const hold = [...state.holds.values()].find((h) => h.hold_id === decodeURIComponent(m[1]));
-                if (!hold) return send(404, { code: 'billing.hold_not_found' });
-                const charge = body.byok ? 0n : chargeOf(body.usage, body.retail);
-                const held = BigInt(hold.held_nano_usd);
-                const out = { charge_nano_usd: String(charge), released_nano_usd: String(charge >= held ? 0n : held - charge), journal_id: `txn_${state.settlements.size + 1}`, shortfall_nano_usd: '0' };
-                state.settlements.set(body.idempotency_key, out);
-                hold.status = 'settled';
-                state.held -= held;
-                state.balance -= charge;
-                return send(201, out);
-            }
-            m = /^\/internal\/credits\/holds\/([^/]+)\/release$/.exec(path);
-            if (m) {
-                const id = decodeURIComponent(m[1]);
-                const hold = [...state.holds.values()].find((h) => h.hold_id === id);
-                if (hold && hold.status !== 'settled') {
-                    state.releases.push({ hold_id: id, released_nano_usd: hold.held_nano_usd });
-                    state.held -= BigInt(hold.held_nano_usd);
-                    hold.status = 'released';
+                if (path === '/api/v1/usage') return send(201, { ok: true });
+                if (path === '/internal/credits/holds') {
+                    const key = body.idempotency_key;
+                    const prev = state.holds.get(key);
+                    if (prev) {
+                        if (prev.fingerprint !== body.request_fingerprint) return send(409, { code: 'billing.hold_key_reused', detail: 'different fingerprint' });
+                        return send(201, { hold_id: prev.hold_id, held_nano_usd: prev.held_nano_usd, available_nano_usd: String(available() < 0n ? 0n : available()), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
+                    }
+                    const amount = BigInt(String(body.max_nano_usd));
+                    if (state.short || available() < amount) return send(402, { code: 'billing.insufficient_funds', detail: `need ${amount}, have ${state.short ? 0 : available()}` });
+                    const hold = { hold_id: `hld_${String(++state.seq).padStart(26, '0')}`, held_nano_usd: String(amount), fingerprint: body.request_fingerprint, status: 'active' };
+                    state.holds.set(key, hold);
+                    state.held += amount;
+                    return send(201, { hold_id: hold.hold_id, held_nano_usd: hold.held_nano_usd, available_nano_usd: String(available()), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
                 }
-                return send(200, state.releases[state.releases.length - 1] || { hold_id: id, released_nano_usd: '0' });
-            }
-            // Billing's price book (12-08): the public list, and one person's prices (the lower of today's and their lock day's).
-            if (path === '/api/v1/prices') return send(200, { rule: 'x', current: [{ item: 'ai.credits', kind: 'margin_percent', unit: null, value: '3' }] });
-            m = /^\/internal\/credits\/prices\/([^/]+)$/.exec(path);
-            if (m) {
-                const value = state.lockedMargin == null ? '3' : String(state.lockedMargin);
-                return send(200, { subject: decodeURIComponent(m[1]), locked_at: '2026-12-08T00:00:00.000Z', membership: state.membership || null, prices: [{ item: 'ai.credits', kind: 'margin_percent', unit: null, value, effective_from: '2026-12-08T00:00:00.000Z', today: '3', locked: value !== '3' }] });
-            }
-            return send(404, { code: 'not_found', detail: path });
+                let m = /^\/internal\/credits\/holds\/([^/]+)\/extend$/.exec(path);
+                if (m) {
+                    const hold = [...state.holds.values()].find((h) => h.hold_id === decodeURIComponent(m[1]));
+                    const add = BigInt(String(body.add_nano_usd));
+                    if (!hold || state.refuseExtend || state.short || available() < add) return send(402, { code: 'billing.insufficient_funds', detail: 'cannot extend' });
+                    hold.held_nano_usd = String(BigInt(hold.held_nano_usd) + add);
+                    hold.status = 'extended';
+                    state.held += add;
+                    return send(200, { hold_id: hold.hold_id, held_nano_usd: hold.held_nano_usd, available_nano_usd: String(available()), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
+                }
+                m = /^\/internal\/credits\/holds\/([^/]+)\/settle$/.exec(path);
+                if (m) {
+                    if (state.failSettle > 0) { state.failSettle--; return send(500, { code: 'billing.internal', detail: 'settle is down' }); }
+                    const prev = state.settlements.get(body.idempotency_key);
+                    if (prev) return send(201, prev);
+                    const hold = [...state.holds.values()].find((h) => h.hold_id === decodeURIComponent(m[1]));
+                    if (!hold) return send(404, { code: 'billing.hold_not_found' });
+                    const charge = body.byok ? 0n : chargeOf(body.usage, body.retail);
+                    const held = BigInt(hold.held_nano_usd);
+                    const out = { charge_nano_usd: String(charge), released_nano_usd: String(charge >= held ? 0n : held - charge), journal_id: `txn_${state.settlements.size + 1}`, shortfall_nano_usd: '0' };
+                    state.settlements.set(body.idempotency_key, out);
+                    hold.status = 'settled';
+                    state.held -= held;
+                    state.balance -= charge;
+                    return send(201, out);
+                }
+                m = /^\/internal\/credits\/holds\/([^/]+)\/release$/.exec(path);
+                if (m) {
+                    const id = decodeURIComponent(m[1]);
+                    const hold = [...state.holds.values()].find((h) => h.hold_id === id);
+                    if (hold && hold.status !== 'settled') {
+                        state.releases.push({ hold_id: id, released_nano_usd: hold.held_nano_usd });
+                        state.held -= BigInt(hold.held_nano_usd);
+                        hold.status = 'released';
+                    }
+                    return send(200, state.releases[state.releases.length - 1] || { hold_id: id, released_nano_usd: '0' });
+                }
+                if (path === '/api/v1/prices') return send(200, { rule: 'x', current: [{ item: 'ai.credits', kind: 'margin_percent', unit: null, value: '3' }] });
+                m = /^\/internal\/credits\/prices\/([^/]+)$/.exec(path);
+                if (m) {
+                    const value = state.lockedMargin == null ? '3' : String(state.lockedMargin);
+                    return send(200, { subject: decodeURIComponent(m[1]), locked_at: '2026-12-08T00:00:00.000Z', membership: state.membership || null, prices: [{ item: 'ai.credits', kind: 'margin_percent', unit: null, value, effective_from: '2026-12-08T00:00:00.000Z', today: '3', locked: value !== '3' }] });
+                }
+                return send(404, { code: 'not_found', detail: path });
+            });
         });
-    });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    state.url = `http://127.0.0.1:${server.address().port}`;
-    state.close = () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); });
-    return state;
+        await new Promise((r) => billingServer.listen(0, '127.0.0.1', r));
+        billingUrl = `http://127.0.0.1:${billingServer.address().port}`;
+    }
+    billingState.url = billingUrl;
+    billingState.close = async () => {};
+    return billingState;
 }
 
-/** A local OpenAI-format upstream whose answer each test scripts; it honours max_tokens for its usage. */
+/** One local OpenAI-format upstream server for the file; each upstream() call gets a fresh path/state. */
+let upstreamServer = null;
+let upstreamUrl = null;
+let upstreamRoutes = new Map();
+let upstreamSeq = 0;
 async function upstream(kind = 'ok') {
+    const id = ++upstreamSeq;
     const state = { kind, calls: 0, bodies: [] };
-    const server = http.createServer((req, res) => {
-        let raw = '';
-        req.on('data', (c) => { raw += c; });
-        req.on('end', () => {
-            let body = {};
-            try { body = JSON.parse(raw || '{}'); } catch { body = {}; }
-            state.calls++;
-            state.bodies.push(body);
-            const completion = Math.min(12, Number(body.max_tokens || body.max_completion_tokens) || 12);
-            if (state.kind === 'fail') {
-                res.writeHead(500, { 'Content-Type': 'application/json' });
-                return res.end(JSON.stringify({ error: { message: 'upstream is down' } }));
-            }
-            if (body.stream) {
-                res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-                const chunk = (o) => res.write(`data: ${JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion.chunk', model: 'gpt-up', ...o })}\n\n`);
-                chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: 'from ' }, finish_reason: null }] });
-                chunk({ choices: [{ index: 0, delta: { content: 'the upstream' }, finish_reason: null }] });
-                if (state.kind === 'slow') {
-                    state.timer = setInterval(() => chunk({ choices: [{ index: 0, delta: { content: ' more' }, finish_reason: null }] }), 25);
-                    req.on('close', () => clearInterval(state.timer));
-                    return;
+    upstreamRoutes.set(id, state);
+    if (!upstreamServer) {
+        upstreamServer = http.createServer((req, res) => {
+            const prefix = /^\/u(\d+)\//.exec(req.url || '');
+            const state = prefix ? upstreamRoutes.get(Number(prefix[1])) : null;
+            if (!state) { res.writeHead(404); return res.end(); }
+            let raw = '';
+            req.on('data', (c) => { raw += c; });
+            req.on('end', () => {
+                let body = {};
+                try { body = JSON.parse(raw || '{}'); } catch { body = {}; }
+                state.calls++;
+                state.bodies.push(body);
+                const completion = Math.min(12, Number(body.max_tokens || body.max_completion_tokens) || 12);
+                if (state.kind === 'fail') {
+                    res.writeHead(500, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ error: { message: 'upstream is down' } }));
                 }
-                chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
-                chunk({ choices: [], usage: { prompt_tokens: 60, completion_tokens: completion, total_tokens: 60 + completion } });
-                res.write('data: [DONE]\n\n');
-                return res.end();
-            }
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion', created: 1, model: 'gpt-up', choices: [{ index: 0, message: { role: 'assistant', content: 'an answer from upstream' }, finish_reason: 'stop' }], usage: { prompt_tokens: 60, completion_tokens: completion, total_tokens: 60 + completion } }));
+                if (body.stream) {
+                    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                    const chunk = (o) => res.write(`data: ${JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion.chunk', model: 'gpt-up', ...o })}\n\n`);
+                    chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: 'from ' }, finish_reason: null }] });
+                    chunk({ choices: [{ index: 0, delta: { content: 'the upstream' }, finish_reason: null }] });
+                    if (state.kind === 'slow') {
+                        state.timer = setInterval(() => chunk({ choices: [{ index: 0, delta: { content: ' more' }, finish_reason: null }] }), 25);
+                        req.on('close', () => clearInterval(state.timer));
+                        return;
+                    }
+                    chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+                    chunk({ choices: [], usage: { prompt_tokens: 60, completion_tokens: completion, total_tokens: 60 + completion } });
+                    res.write('data: [DONE]\n\n');
+                    return res.end();
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion', created: 1, model: 'gpt-up', choices: [{ index: 0, message: { role: 'assistant', content: 'an answer from upstream' }, finish_reason: 'stop' }], usage: { prompt_tokens: 60, completion_tokens: completion, total_tokens: 60 + completion } }));
+            });
         });
-    });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    state.url = `http://127.0.0.1:${server.address().port}/v1`;
-    state.close = () => new Promise((r) => { server.closeAllConnections?.(); clearInterval(state.timer); server.close(() => r()); });
+        await new Promise((r) => upstreamServer.listen(0, '127.0.0.1', r));
+        upstreamUrl = `http://127.0.0.1:${upstreamServer.address().port}`;
+    }
+    state.url = `${upstreamUrl}/u${id}/v1`;
+    state.close = async () => { clearInterval(state.timer); upstreamRoutes.delete(id); };
     return state;
 }
 
@@ -182,14 +200,34 @@ async function seed(h, up, { cost = { in_per_mtok: 1, out_per_mtok: 2 }, rateVer
     assert.ok(route.status < 300, route.text);
 }
 
-async function bootWith(billing, env = {}) {
-    return boot({ env: {
+function brokeredEnv(billing, env = {}) {
+    return {
         AI_CREDITS: '1', AI_MODEL_CATALOG: '1', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0',
         AI_GOVERN_TIERS: '1', AI_GOVERN_POLICY_JSON: JSON.stringify({ 'ai-token': { free: {} }, 'ai-usd': { free: {} } }),
         OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url, OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai',
         USAGE_SAMPLES: 'off',
         ...env,
-    } });
+    };
+}
+// One booted credits-on service for the same-env tests; tables the tests write are emptied before each test.
+let sharedH = null;
+let sharedStop = null;
+async function resetShared(h) {
+    for (const table of ['runs', 'requests', 'usage_daily', 'usage_sample_outbox', 'event_outbox', 'credit_settle_queue', 'spend_consents', 'spend_task_spend', 'run_budgets', 'cache_entries', 'provider_health', 'provider_circuits', 'provider_stats_daily', 'placement_state', 'usage_counters']) {
+        await h.db.prepare(`DELETE FROM ${table}`).run();
+    }
+}
+async function bootWith(billing, env = {}) {
+    if (Object.keys(env).length > 0) return freshBootWith(billing, env);
+    if (!sharedH) {
+        sharedH = await boot({ env: brokeredEnv(billing) });
+        sharedStop = sharedH.stop.bind(sharedH);
+    }
+    await resetShared(sharedH);
+    return { ...sharedH, stop: async () => {} };
+}
+async function freshBootWith(billing, env = {}) {
+    return boot({ env: brokeredEnv(billing, env) });
 }
 
 const chat = (h, { tok = producer, body = {}, headers = {} } = {}) => request(h.base, 'POST', '/v1/chat/completions', {
@@ -598,7 +636,7 @@ async function personRun(h) {
 t.test('the charge carries the provider\'s margin, and the supply cost is the provider\'s own price (12-08)', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');
-    const h = await bootWith(billing);
+    const h = await freshBootWith(billing);
     try {
         await seed(h, up);
         const set = await request(h.base, 'PATCH', '/api/v1/providers/up', { tok: service, body: { markup_percent: 3 } });
@@ -620,7 +658,7 @@ t.test('a person whose price is locked lower is charged their locked margin (Bil
     const billing = await fakeBilling();
     billing.lockedMargin = 1;
     const up = await upstream('ok');
-    const h = await bootWith(billing);
+    const h = await freshBootWith(billing);
     try {
         await seed(h, up);
         const set = await request(h.base, 'PATCH', '/api/v1/providers/up', { tok: service, body: { markup_percent: 3 } });
@@ -637,7 +675,7 @@ t.test('a Pro member runs an open model on OpenVibe\'s own machines at cost (pla
     const billing = await fakeBilling();
     billing.membership = 'pro';
     const up = await upstream('ok');
-    const h = await bootWith(billing);
+    const h = await freshBootWith(billing);
     try {
         await seed(h, up);   // the offer's provider_access is OWN_DEPLOYMENT
         const set = await request(h.base, 'PATCH', '/api/v1/providers/up', { tok: service, body: { markup_percent: 3 } });
@@ -653,7 +691,7 @@ t.test('a Plus member pays the usual margin on the same offer', async () => {
     const billing = await fakeBilling();
     billing.membership = 'plus';
     const up = await upstream('ok');
-    const h = await bootWith(billing);
+    const h = await freshBootWith(billing);
     try {
         await seed(h, up);
         await request(h.base, 'PATCH', '/api/v1/providers/up', { tok: service, body: { markup_percent: 3 } });
@@ -826,4 +864,11 @@ t.test('with Credits off for them a yes never charges', async () => {
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+    if (billingServer) await new Promise((r) => { billingServer.closeAllConnections?.(); billingServer.close(() => r()); });
+    if (upstreamServer) await new Promise((r) => { upstreamServer.closeAllConnections?.(); upstreamServer.close(() => r()); });
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();
