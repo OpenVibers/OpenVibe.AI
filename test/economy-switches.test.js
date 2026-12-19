@@ -14,7 +14,7 @@ const { bodyOf } = require('./helpers');
  */
 const assert = require('assert');
 const http = require('http');
-const { boot, request, token, suite, seamServer, ALL } = require('./helpers');
+const { boot, request, token, suite, seamServer, ALL, trimProviders, resetTables } = require('./helpers');
 const { createOwnerConfig } = require('../server/owner-config');
 
 const t = suite('economy-switches');
@@ -37,13 +37,22 @@ async function anthropicSeam() {
     });
 }
 
-/** A boot with one Anthropic provider and a priced model; the route is default.chat. */
-async function bootAnthropic(seam, { env = {}, fetchImpl } = {}) {
-    const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_FREE_PROVIDERS: 'seam', AI_FREE_MAX_OUTPUT_PRICE_USD_PER_MTOK: '100', ...env }, fetchImpl });
-    await h.registry.upsertProvider({ key: 'seam', kind: 'anthropic', status: 'active', base_url: seam.url, auth_mode: 'none', secret_ref: null, default_model: 'claude-sonnet-5-5', capabilities: ['chat', 'generate', 'complete'], timeout_ms: 5000 }, { actor: 'test' });
-    await h.registry.upsertModel({ provider_key: 'seam', model_key: 'claude-sonnet-5-5', type: 'chat', status: 'active', cost: { in_per_mtok: 10, cached_per_mtok: 1, cache_write_per_mtok: 12.5, out_per_mtok: 20, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
-    await request(h.base, 'POST', '/api/v1/routes/default.chat/versions', { tok: token('live', ALL), body: { primary: { provider: 'seam', model: 'claude-sonnet-5-5' }, fallbacks: [] } });
-    return h;
+/** A boot with one Anthropic provider and a priced model; the route is default.chat.
+ * One booted service for the file's Anthropic tests: the tables the runs write (and the economy
+ * rows) are emptied per test, and the seam provider is repointed at this test's seam. */
+let sharedH = null;
+let sharedStop = null;
+async function bootAnthropic(seam) {
+    if (!sharedH) {
+        sharedH = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_FREE_PROVIDERS: 'seam', AI_FREE_MAX_OUTPUT_PRICE_USD_PER_MTOK: '100' } });
+        await trimProviders(sharedH, ['shared', 'local', 'stub']);
+        sharedStop = sharedH.stop.bind(sharedH);
+    }
+    await resetTables(sharedH, ['runs', 'requests', 'citations', 'cache_entries', 'usage_daily', 'usage_counters', 'event_outbox', 'usage_sample_outbox', 'audit_log', 'provider_health', 'provider_circuits', 'owner_economy', 'placement_state', 'route_decisions']);
+    await sharedH.registry.upsertProvider({ key: 'seam', kind: 'anthropic', status: 'active', base_url: seam.url, auth_mode: 'none', secret_ref: null, default_model: 'claude-sonnet-5-5', capabilities: ['chat', 'generate', 'complete'], timeout_ms: 5000 }, { actor: 'test' });
+    await sharedH.registry.upsertModel({ provider_key: 'seam', model_key: 'claude-sonnet-5-5', type: 'chat', status: 'active', cost: { in_per_mtok: 10, cached_per_mtok: 1, cache_write_per_mtok: 12.5, out_per_mtok: 20, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
+    await request(sharedH.base, 'POST', '/api/v1/routes/default.chat/versions', { tok: token('live', ALL), body: { primary: { provider: 'seam', model: 'claude-sonnet-5-5' }, fallbacks: [] } });
+    return { ...sharedH, stop: async () => {} };
 }
 
 const generate = (h, tok, body) => request(h.base, 'POST', '/api/v1/runs?wait=10000', { tok, body: { workflow: 'ai.generate', input: { prompt: 'the same question', system: 'You answer plainly.' }, ...body } });
@@ -113,6 +122,7 @@ t.test('the answer cache never serves the uncensored kind', async () => {
         return globalThis.fetch(url, opts);
     };
     const h = await boot({ env: { OV_OAUTH_CLIENT_SECRET: 'test-secret', AI_STUB_FALLBACK: 'false', AI_FREE_PROVIDERS: 'adult', AI_FREE_MAX_OUTPUT_PRICE_USD_PER_MTOK: '100' }, fetchImpl });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         await h.registry.upsertProvider({ key: 'adult', kind: 'openai', status: 'active', base_url: seam.url, auth_mode: 'none', secret_ref: null, default_model: 'uncensored-1', capabilities: ['chat', 'generate'], metadata: { uncensored: true } }, { actor: 'test' });
         await h.registry.upsertModel({ provider_key: 'adult', model_key: 'uncensored-1', type: 'chat', status: 'active', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' }, metadata: { uncensored: true } }, { actor: 'test' });
@@ -174,6 +184,7 @@ function batchStub() {
 t.test('batches: on queues a deferrable run, off answers it now and says why; a call not marked deferrable never waits', async () => {
     const stub = await batchStub();
     const h = await boot({ env: { AI_BATCH_NATIVE_MAX_ITEMS: '2', AI_BATCH_NATIVE_MAX_AGE_MS: '60000', AI_STUB_FALLBACK: 'false', AI_FREE_PROVIDERS: 'shared' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         await h.registry.upsertProvider({ key: 'shared', status: 'active', base_url: `${stub.url}/v1`, auth_mode: 'none', secret_ref: null, provider_access: 'OWN_DEPLOYMENT', capabilities: ['chat', 'generate'] }, { actor: 'test' });
         await h.registry.upsertModel({ provider_key: 'shared', model_key: 'gpt-4o-mini', type: 'chat', status: 'active', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
@@ -254,4 +265,9 @@ t.test('Anthropic and Gemini batches turn on only for a configured provider', as
     assert.equal(gb.requests[0].request.contents[0].parts[0].text, 'hi');
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();

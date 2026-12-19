@@ -4,7 +4,7 @@
 // stopping the spend, and a caller that may not read someone else's run. Search, research, capture and the Design
 // registers are fakes; no test reaches the internet and no outside site is read.
 const assert = require('assert');
-const { boot, request, token } = require('./helpers');
+const { boot, request, token, trimProviders } = require('./helpers');
 
 const ALPHA = '01JAB2C3D4E5F6G7H8J9K0MNPQ';
 const USER = `usr_${ALPHA}`;
@@ -110,6 +110,7 @@ async function waitForRun(h, id, tok, tries = 200) {
     let captureDelayMs = 0;
     const capture = fakeCapture({ delayMs: () => captureDelayMs });
     const h = await boot({ env: env(), research: f.research, search: f.search, capture, deepDiveFetch: f.sourceFetch });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         let r = await request(h.base, 'GET', '/api/v1/deep-dives/depths');
         assert.strictEqual(r.status, 200);

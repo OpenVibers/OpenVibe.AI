@@ -21,7 +21,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { boot, request, suite, seamServer, silent, token, ALL } = require('./helpers');
+const { boot, request, suite, seamServer, silent, token, ALL, trimProviders } = require('./helpers');
 const { testDb } = require('./db');
 const latency = require('../server/latency');
 const tiers = require('../server/providers/tiers');
@@ -114,6 +114,7 @@ async function flexHarness() {
     const up = await seamServer((body) => echoes(body));
     const local = await seamServer(() => answer('from the host'));
     const h = await boot({ env: { ...ENV, AI_BASE_URL: `${up.url}/v1`, AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_CREATIVE_MODEL: 'gpt-5-mini', AI_FLEX_MIN_BUDGET_MS: '300' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     await withFlex(h);
     flexState = {
         h, up, local,
@@ -322,6 +323,7 @@ t.test('the old single-window rows are still read', async () => {
 
 t.test('the price book job writes the blocks it read from the listing', async () => {
     const h = await boot({ env: { DEEPSEEK_API_KEY: 'test-deepseek-key' } });
+    await trimProviders(h, ['shared', 'local', 'stub', 'deepseek']);
     try {
         const off = createOffPeak({ db: h.db });
         const source = SOURCES.find((s) => s.key === 'deepseek');
