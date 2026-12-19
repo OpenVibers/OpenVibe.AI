@@ -107,164 +107,161 @@ async function withFlex(h) {
     await h.registry.upsertProvider({ key: 'shared', metadata: { ...(shared.metadata || {}), tier_rates: { flex: 0.5, batch: 0.5 } } });
 }
 
+/** One booted service and its two upstream seams for the Flex/local tests; each test swaps the handlers. */
+let flexState = null;
+async function flexHarness() {
+    if (flexState) return flexState;
+    const up = await seamServer((body) => echoes(body));
+    const local = await seamServer(() => answer('from the host'));
+    const h = await boot({ env: { ...ENV, AI_BASE_URL: `${up.url}/v1`, AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_CREATIVE_MODEL: 'gpt-5-mini', AI_FLEX_MIN_BUDGET_MS: '300' } });
+    await withFlex(h);
+    flexState = {
+        h, up, local,
+        upHandler(fn) { up.handler = fn; up.calls = 0; up.last = null; },
+        localHandler(fn) { local.handler = fn; local.calls = 0; local.last = null; },
+    };
+    return flexState;
+}
+
 t.test('a background run asks for the Flex tier and is priced at the Flex price', async () => {
-    const up = await seamServer((body) => { up.last = body; return echoes(body); });
-    const h = await boot({ env: { ...ENV, AI_BASE_URL: `${up.url}/v1` } });
-    try {
-        await withFlex(h);
-        const route = await h.registry.resolveRoute('background.legacy');
-        assert.strictEqual(route.constraints.latency_class, 'background');
-        const req = { messages: [{ role: 'user', content: 'take your time' }], maxTokens: 50 };
-        const out = await h.pool.execute(route, 'chat', req, { routeKey: route.key, latencyClass: 'background' });
-        assert.strictEqual(up.last.service_tier, 'flex', 'the tier travels with the request');
-        assert.strictEqual(out.serviceTier, 'flex', 'the run is priced on the tier the answer names');
-        // The same call on the standard tier, for the price to compare with.
-        const plain = await h.pool.execute(await h.registry.resolveRoute('default.chat'), 'chat', req, { routeKey: 'default.chat' });
-        assert.strictEqual(plain.serviceTier, 'standard');
-        assert.ok(Math.abs(out.cost - plain.cost / 2) < 1e-12, `the flex run costs half the standard one (${out.cost} vs ${plain.cost})`);
-        assert.ok(Math.abs(out.savedUsd - plain.cost / 2) < 1e-12, 'the wait earned the difference');
-        assert.strictEqual(out.explain.service_tier, 'flex');
-    } finally { await h.stop(); await up.close(); }
+    const { h, up, upHandler } = await flexHarness();
+    upHandler((body) => echoes(body));
+    const route = await h.registry.resolveRoute('background.legacy');
+    assert.strictEqual(route.constraints.latency_class, 'background');
+    const req = { messages: [{ role: 'user', content: 'take your time' }], maxTokens: 50 };
+    const out = await h.pool.execute(route, 'chat', req, { routeKey: route.key, latencyClass: 'background' });
+    assert.strictEqual(up.last.service_tier, 'flex', 'the tier travels with the request');
+    assert.strictEqual(out.serviceTier, 'flex', 'the run is priced on the tier the answer names');
+    // The same call on the standard tier, for the price to compare with.
+    const plain = await h.pool.execute(await h.registry.resolveRoute('default.chat'), 'chat', req, { routeKey: 'default.chat' });
+    assert.strictEqual(plain.serviceTier, 'standard');
+    assert.ok(Math.abs(out.cost - plain.cost / 2) < 1e-12, `the flex run costs half the standard one (${out.cost} vs ${plain.cost})`);
+    assert.ok(Math.abs(out.savedUsd - plain.cost / 2) < 1e-12, 'the wait earned the difference');
+    assert.strictEqual(out.explain.service_tier, 'flex');
 });
 
 t.test('a Flex tier with no capacity: the same run goes again on the standard tier, billed once', async () => {
+    const { h, upHandler } = await flexHarness();
     const seen = [];
-    const up = await seamServer((body) => {
+    upHandler((body) => {
         seen.push(body.service_tier || null);
         if (body.service_tier === 'flex') return { status: 429, body: { error: { code: 'resource_unavailable', message: 'resource_unavailable: the flex tier has no capacity' } } };
         return echoes(body);
     });
-    const h = await boot({ env: { ...ENV, AI_BASE_URL: `${up.url}/v1` } });
-    try {
-        await withFlex(h);
-        const route = await h.registry.resolveRoute('background.legacy');
-        const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'take your time' }], maxTokens: 50 }, { routeKey: route.key, latencyClass: 'background' });
-        assert.deepStrictEqual(seen, ['flex', null], 'the tier was asked for once, then the standard tier');
-        assert.strictEqual(out.serviceTier, 'standard', 'the run ran on the standard tier');
-        const plain = await h.pool.execute(await h.registry.resolveRoute('default.chat'), 'chat', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 50 }, { routeKey: 'default.chat' });
-        assert.strictEqual(out.cost, plain.cost, 'the run is billed once, at the standard price');
-        assert.strictEqual(out.savedUsd, 0, 'a refused tier earns nothing');
-        assert.ok(out.explain.attempts.some((a) => a.status === 'failed' && /flex/.test(String(a.error))), 'the refusal is counted');
-    } finally { await h.stop(); await up.close(); }
+    const route = await h.registry.resolveRoute('background.legacy');
+    const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'take your time' }], maxTokens: 50 }, { routeKey: route.key, latencyClass: 'background' });
+    assert.deepStrictEqual(seen, ['flex', null], 'the tier was asked for once, then the standard tier');
+    assert.strictEqual(out.serviceTier, 'standard', 'the run ran on the standard tier');
+    const plain = await h.pool.execute(await h.registry.resolveRoute('default.chat'), 'chat', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 50 }, { routeKey: 'default.chat' });
+    assert.strictEqual(out.cost, plain.cost, 'the run is billed once, at the standard price');
+    assert.strictEqual(out.savedUsd, 0, 'a refused tier earns nothing');
+    assert.ok(out.explain.attempts.some((a) => a.status === 'failed' && /flex/.test(String(a.error))), 'the refusal is counted');
 });
 
 t.test('a model that does not serve the tier falls back to the standard tier', async () => {
+    const { h, upHandler } = await flexHarness();
     const seen = [];
-    const up = await seamServer((body) => {
+    upHandler((body) => {
         seen.push(body.service_tier || null);
         if (body.service_tier === 'flex') return { status: 400, body: { error: { message: 'The model gpt-4o-mini does not support service_tier flex' } } };
         return echoes(body);
     });
-    const h = await boot({ env: { ...ENV, AI_BASE_URL: `${up.url}/v1` } });
-    try {
-        await withFlex(h);
-        const route = await h.registry.resolveRoute('background.legacy');
-        const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'take your time' }], maxTokens: 50 }, { routeKey: route.key, latencyClass: 'background' });
-        assert.deepStrictEqual(seen, ['flex', null]);
-        assert.strictEqual(out.serviceTier, 'standard');
-        assert.ok(out.result.text, 'the run answered');
-    } finally { await h.stop(); await up.close(); }
+    const route = await h.registry.resolveRoute('background.legacy');
+    const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'take your time' }], maxTokens: 50 }, { routeKey: route.key, latencyClass: 'background' });
+    assert.deepStrictEqual(seen, ['flex', null]);
+    assert.strictEqual(out.serviceTier, 'standard');
+    assert.ok(out.result.text, 'the run answered');
 });
 
 t.test('the host\'s own idle model answers first only on a route that opts in, and a route that names a model keeps it', async () => {
-    const local = await seamServer(() => answer('from the host'));
-    const network = await seamServer(() => answer('from the network'));
-    const h = await boot({ env: { ...ENV, AI_BASE_URL: `${network.url}/v1`, AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_CREATIVE_MODEL: 'gpt-5-mini' } });
-    try {
-        const plain = await h.registry.resolveRoute('background.legacy');
-        // No route opts in today (Opus, 11-07): the text is what people read, so the network's choice answers.
-        const kept = await h.pool.execute(plain, 'chat', { messages: [{ role: 'user', content: 'when you have time' }], maxTokens: 50 }, { routeKey: plain.key, latencyClass: 'background' });
-        assert.strictEqual(kept.provider, 'shared', 'without allow_local the small local model never answers first');
-        const route = { ...plain, constraints: { ...plain.constraints, allow_local: true } };
-        const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'when you have time' }], maxTokens: 50 }, { routeKey: route.key, latencyClass: 'background' });
-        assert.strictEqual(out.provider, 'local', 'a route that opts in: the host\'s own idle model answers first');
-        assert.strictEqual(out.serviceTier, 'local', 'the tier is local: capacity the network already pays for');
-        assert.strictEqual(out.cost, 0, 'capacity the network already pays for costs nothing');
-        // An interactive run keeps the network's choice: the authority serves it.
-        const inter = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'now' }], maxTokens: 50 }, { routeKey: route.key });
-        assert.strictEqual(inter.provider, 'shared', 'an interactive run is not moved to the local model');
-        // A route that names its model keeps it: a small local model never writes The Rundown.
-        const creative = await h.registry.resolveRoute('background.creative');
-        assert.strictEqual(creative.constraints.model, 'gpt-5-mini');
-        const wrote = await h.pool.execute(creative, 'chat', { messages: [{ role: 'user', content: 'write it' }], maxTokens: 50 }, { routeKey: creative.key, latencyClass: 'background' });
-        assert.strictEqual(wrote.provider, 'shared', 'the route names its model, so the network serves it');
-    } finally { await h.stop(); await local.close(); await network.close(); }
+    const { h, upHandler, localHandler } = await flexHarness();
+    upHandler(() => answer('from the network'));
+    localHandler(() => answer('from the host'));
+    const plain = await h.registry.resolveRoute('background.legacy');
+    // No route opts in today (Opus, 11-07): the text is what people read, so the network's choice answers.
+    const kept = await h.pool.execute(plain, 'chat', { messages: [{ role: 'user', content: 'when you have time' }], maxTokens: 50 }, { routeKey: plain.key, latencyClass: 'background' });
+    assert.strictEqual(kept.provider, 'shared', 'without allow_local the small local model never answers first');
+    const route = { ...plain, constraints: { ...plain.constraints, allow_local: true } };
+    const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'when you have time' }], maxTokens: 50 }, { routeKey: route.key, latencyClass: 'background' });
+    assert.strictEqual(out.provider, 'local', 'a route that opts in: the host\'s own idle model answers first');
+    assert.strictEqual(out.serviceTier, 'local', 'the tier is local: capacity the network already pays for');
+    assert.strictEqual(out.cost, 0, 'capacity the network already pays for costs nothing');
+    // An interactive run keeps the network's choice: the authority serves it.
+    const inter = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'now' }], maxTokens: 50 }, { routeKey: route.key });
+    assert.strictEqual(inter.provider, 'shared', 'an interactive run is not moved to the local model');
+    // A route that names its model keeps it: a small local model never writes The Rundown.
+    const creative = await h.registry.resolveRoute('background.creative');
+    assert.strictEqual(creative.constraints.model, 'gpt-5-mini');
+    const wrote = await h.pool.execute(creative, 'chat', { messages: [{ role: 'user', content: 'write it' }], maxTokens: 50 }, { routeKey: creative.key, latencyClass: 'background' });
+    assert.strictEqual(wrote.provider, 'shared', 'the route names its model, so the network serves it');
 });
 
 t.test('an interactive run asks for no tier at all', async () => {
-    const up = await seamServer((body) => { up.last = body; return echoes(body); });
-    const h = await boot({ env: { ...ENV, AI_BASE_URL: `${up.url}/v1` } });
-    try {
-        await withFlex(h);
-        const route = await h.registry.resolveRoute('default.chat');
-        const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'now please' }], maxTokens: 50 }, { routeKey: route.key });
-        assert.strictEqual(up.last.service_tier, undefined, 'an interactive run never asks for a tier');
-        assert.strictEqual(out.serviceTier, 'standard');
-        assert.strictEqual(out.savedUsd, 0);
-    } finally { await h.stop(); await up.close(); }
+    const { h, upHandler } = await flexHarness();
+    upHandler((body) => echoes(body));
+    const route = await h.registry.resolveRoute('default.chat');
+    const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'now please' }], maxTokens: 50 }, { routeKey: route.key });
+    assert.strictEqual(flexState.up.last.service_tier, undefined, 'an interactive run never asks for a tier');
+    assert.strictEqual(out.serviceTier, 'standard');
+    assert.strictEqual(out.savedUsd, 0);
 });
 
 t.test('a caller that waits gets its answer inside the wait: a Flex tier slower than the wait gives way to standard', async () => {
+    const { h, upHandler } = await flexHarness();
     const seen = [];
-    const up = await seamServer(async (body) => {
+    upHandler(async (body) => {
         seen.push(body.service_tier || null);
         if (body.service_tier === 'flex') await new Promise((r) => setTimeout(r, 13000));   // slower than the Flex budget
         return body.messages ? { choices: [{ message: { role: 'assistant', content: '{"title":"Konami","code":["up","down","left","right","a"],"clues":["one","two","three"]}' }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 100 } } : {};
     });
-    const h = await boot({ env: { ...ENV, AI_BASE_URL: `${up.url}/v1` } });
-    try {
-        await withFlex(h);
-        const all = token('all', ALL);
-        const started = Date.now();
-        // The caller waits 30 s: the Flex attempt may use 10 s (the wait minus the 25 s a standard retry needs, at least 10 s).
-        const run = await request(h.base, 'POST', '/api/v1/runs?wait=30000', { tok: all, body: { workflow: 'live.easter_egg', input: {}, options: { cache: false } } });
-        const took = Date.now() - started;
-        assert.strictEqual(run.status, 201, `answered inside the wait (${run.status}, ${took} ms): ${run.text}`);
-        assert.strictEqual(run.body.run.service_tier, 'standard', 'the standard tier answered');
-        assert.deepStrictEqual(seen.slice(0, 2), ['flex', null], 'Flex first, then the same run on standard');
-        assert.ok(took < 25000, `well inside the caller's wait (${took} ms)`);
-    } finally { await h.stop(); await up.close(); }
+    const all = token('all', ALL);
+    const started = Date.now();
+    // With the Flex floor set to 300 ms by this file's test seam, the caller's 25.3 s wait leaves Flex 300 ms;
+    // the standard retry answers at once.
+    const run = await request(h.base, 'POST', '/api/v1/runs?wait=25300', { tok: all, body: { workflow: 'live.easter_egg', input: {}, options: { cache: false } } });
+    const took = Date.now() - started;
+    assert.strictEqual(run.status, 201, `answered inside the wait (${run.status}, ${took} ms): ${run.text}`);
+    assert.strictEqual(run.body.run.service_tier, 'standard', 'the standard tier answered');
+    assert.deepStrictEqual(seen.slice(0, 2), ['flex', null], 'Flex first, then the same run on standard');
+    assert.ok(took < 25000, `well inside the caller's wait (${took} ms)`);
 });
 
 // ── The class of a run, from the caller's side ─────────────────────────────────
 
 t.test('a caller cannot make a background workflow interactive (it still runs, in its own class), and the run records its class and tier', async () => {
-    const up = await seamServer((body) => {
-        up.last = body;
+    const { h, upHandler } = await flexHarness();
+    upHandler((body) => {
+        flexState.up.last = body;
         return { choices: [{ message: { role: 'assistant', content: '{"title":"Konami","code":["up","down","left","right","a"],"clues":["where the sun rises","where the sky is","where the water falls","the other way","the letter that starts goose"],"effect":"confetti","reward":"well done"}' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: 1000 }, service_tier: 'flex' };
     });
-    const h = await boot({ env: { ...ENV, AI_BASE_URL: `${up.url}/v1` } });
-    try {
-        await withFlex(h);
-        const all = token('all', ALL);
-        // A caller may not make the work faster than the workflow's own class: the run still happens, in the
-        // background, and says it was asked for more (never an error and nothing done).
-        const fast = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: all, body: { workflow: 'live.easter_egg', input: {}, options: { latency: 'interactive', cache: false } } });
-        assert.strictEqual(fast.status, 201, `the run happens (${fast.text})`);
-        assert.strictEqual(fast.body.run.latency_class, 'background', 'a background workflow stays in the background');
-        // BA3: the run says that it was asked for more than it can give: the class asked for and the class used.
-        assert.deepStrictEqual(fast.body.run.latency_clamped, { asked: 'interactive', used: 'background' }, 'the run says it was clamped');
-        // A slower class is allowed. This route has no priced model, so no provider's batch price can be
-        // checked: the run stays on the ordinary path, in the background class, and says it was clamped.
-        const slower = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: all, body: { workflow: 'live.easter_egg', input: {}, options: { latency: 'batch', cache: false } } });
-        assert.strictEqual(slower.status, 201, `a slower class is answered (${slower.text})`);
-        assert.strictEqual(slower.body.run.latency_class, 'background', 'no batch provider on the route: the background class');
-        assert.deepStrictEqual(slower.body.run.latency_clamped, { asked: 'batch', used: 'background' }, 'and the run says so');
-        // The plain run is background, on the Flex tier, and says so.
-        const run = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: all, body: { workflow: 'live.easter_egg', input: {}, options: { cache: false } } });
-        assert.strictEqual(run.status, 201, run.text);
-        assert.strictEqual(run.body.run.latency_class, 'background');
-        assert.strictEqual(run.body.run.service_tier, 'flex', 'the tier the run really ran on is on the run');
-        const read = await request(h.base, 'GET', `/api/v1/runs/${run.body.run.id}`, { tok: all });
-        assert.strictEqual(read.body.run.service_tier, 'flex', 'the wire shape carries the tier');
-        assert.strictEqual(read.body.run.latency_class, 'background');
-        assert.strictEqual(read.body.run.latency_clamped, null, 'the wire shape carries the clamp');
-        // The gauges say the same: the tier the run ran on, and what waiting earned.
-        const metrics = await (await fetch(`${h.base}/metrics`)).text();
-        assert.ok(/ai_runs_by_tier\{tier="flex",provider="shared"\} \d+\n/.test(metrics), `the tier is on the metrics:\n${metrics}`);
-        const saved = Number((/ai_saved_usd ([0-9.e-]+)/.exec(metrics) || [])[1]);
-        assert.ok(saved > 0, `the waiting earned something (${saved})`);
-    } finally { await h.stop(); await up.close(); }
+    const all = token('all', ALL);
+    // A caller may not make the work faster than the workflow's own class: the run still happens, in the
+    // background, and says it was asked for more (never an error and nothing done).
+    const fast = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: all, body: { workflow: 'live.easter_egg', input: {}, options: { latency: 'interactive', cache: false } } });
+    assert.strictEqual(fast.status, 201, `the run happens (${fast.text})`);
+    assert.strictEqual(fast.body.run.latency_class, 'background', 'a background workflow stays in the background');
+    // BA3: the run says that it was asked for more than it can give: the class asked for and the class used.
+    assert.deepStrictEqual(fast.body.run.latency_clamped, { asked: 'interactive', used: 'background' }, 'the run says it was clamped');
+    // A slower class is allowed. This route has no priced model, so no provider's batch price can be
+    // checked: the run stays on the ordinary path, in the background class, and says it was clamped.
+    const slower = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: all, body: { workflow: 'live.easter_egg', input: {}, options: { latency: 'batch', cache: false } } });
+    assert.strictEqual(slower.status, 201, `a slower class is answered (${slower.text})`);
+    assert.strictEqual(slower.body.run.latency_class, 'background', 'no batch provider on the route: the background class');
+    assert.deepStrictEqual(slower.body.run.latency_clamped, { asked: 'batch', used: 'background' }, 'and the run says so');
+    // The plain run is background, on the Flex tier, and says so.
+    const run = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: all, body: { workflow: 'live.easter_egg', input: {}, options: { cache: false } } });
+    assert.strictEqual(run.status, 201, run.text);
+    assert.strictEqual(run.body.run.latency_class, 'background');
+    assert.strictEqual(run.body.run.service_tier, 'flex', 'the tier the run really ran on is on the run');
+    const read = await request(h.base, 'GET', `/api/v1/runs/${run.body.run.id}`, { tok: all });
+    assert.strictEqual(read.body.run.service_tier, 'flex', 'the wire shape carries the tier');
+    assert.strictEqual(read.body.run.latency_class, 'background');
+    assert.strictEqual(read.body.run.latency_clamped, null, 'the wire shape carries the clamp');
+    // The gauges say the same: the tier the run ran on, and what waiting earned.
+    const metrics = await (await fetch(`${h.base}/metrics`)).text();
+    assert.ok(/ai_runs_by_tier\{tier="flex",provider="shared"\} \d+\n/.test(metrics), `the tier is on the metrics:\n${metrics}`);
+    const saved = Number((/ai_saved_usd ([0-9.e-]+)/.exec(metrics) || [])[1]);
+    assert.ok(saved > 0, `the waiting earned something (${saved})`);
 });
 
 // ── The off-peak windows ───────────────────────────────────────────────────────

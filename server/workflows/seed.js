@@ -241,15 +241,17 @@ async function seed({ registry, quotas, config, env = process.env, db }) {
     // price `in_per_mtok` as dollars per million characters for these models; `unit` in the metadata says so.
     try {
         const { VOICES, googleTierOf } = require('../providers/speech');
+        const voiceRows = typeof registry.listModels === 'function'
+            ? new Map((await registry.listModels()).map((r) => [`${r.provider_key}/${r.model_key}`, r])) : null;
         for (const [id, v] of Object.entries(VOICES)) {
-            const prev = await registry.getModel(v.provider, id);
+            const prev = voiceRows ? (voiceRows.get(`${v.provider}/${id}`) || null) : await registry.getModel(v.provider, id);
             if (prev && !(prev.metadata && prev.metadata.configured_by === 'AI_SPEECH_SEED')) continue;
             const source = v.provider === 'google-tts' ? 'https://cloud.google.com/text-to-speech/pricing'
                 : v.provider === 'elevenlabs' ? 'https://elevenlabs.io/pricing/api'
                 : v.provider === 'gemini-tts' ? 'https://ai.google.dev/gemini-api/docs/pricing' : 'https://aws.amazon.com/polly/pricing/';
             // The day that voice's own price was read (the Google and Polly voices on 2026-11-10, ElevenLabs on 2026-11-13).
             const checked = v.provider === 'elevenlabs' ? '2026-11-13' : v.provider === 'gemini-tts' ? '2026-12-05' : '2026-11-10';
-            await registry.upsertModel({ provider_key: v.provider, model_key: id,
+            const input = { provider_key: v.provider, model_key: id,
                 display_name: v.voiceId ? `${v.voiceId} (${v.engine})` : (v.label || v.voice || v.voiceName || v.id),
                 type: 'speech', status: 'active', context_window: null, max_output: null,
                 cost: { in_per_mtok: v.price_per_million_chars_usd, out_per_mtok: 0, cached_per_mtok: null,
@@ -259,7 +261,8 @@ async function seed({ registry, quotas, config, env = process.env, db }) {
                     cloud_voice: v.voice || v.voiceId || null, cloud_engine: v.engine || googleTierOf(v.voice),
                     ...(v.voice && /Journey/i.test(v.voice) ? { pricing_note: 'Journey has no row on the current pricing page; priced at the Neural2 SKU until Google publishes one.' } : {}),
                     ...(v.provider === 'gemini-tts' ? { style: v.style, pricing_note: 'Free on the Gemini free tier; the paid price is estimated from Gemini 2.5 Flash TTS ($10 per million audio tokens, about $16 per million characters).' } : {}) },
-            }, { actor: 'seed' });
+            };
+            if (!prev || !poolSeed.sameModel(prev, input)) await poolSeed.writeModelIfMatch(registry, input, prev, { actor: 'seed' });
         }
     } catch (err) { console.warn(`[seed] speech voices were not seeded: ${String((err && err.message) || err).slice(0, 160)}`); }
     if (!await registry.getModel('whisper', 'whisper.cpp')) await registry.upsertModel({ provider_key: 'whisper', model_key: 'whisper.cpp', type: 'stt', supports: { json: false } }, { actor: 'seed' });

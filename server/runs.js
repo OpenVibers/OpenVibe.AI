@@ -626,7 +626,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             latencyClass,
             // BA1: a caller that waits (?wait=) gets its answer inside the wait: a Flex attempt may use the wait
             // minus the 25 s a standard retry needs (at least 10 s); a caller that polls gives the tier all its room.
-            ...(latencyClass === 'background' && Number(callerWaitMs) > 0 ? { flexBudgetMs: Math.max(10000, Number(callerWaitMs) - 25000) } : {}),
+            ...(latencyClass === 'background' && Number(callerWaitMs) > 0 ? { flexBudgetMs: Math.max(config.runs.flexMinBudgetMs ?? 10000, Number(callerWaitMs) - 25000) } : {}),
             // POST /v1/chat/completions with stream: true: the upstream's deltas, as they arrive (kept in memory only).
             ...(typeof onDelta === 'function' ? { onDelta } : {}),
             // The offer the router picked, before the first token: the SSE disclosure's first comment (D3).

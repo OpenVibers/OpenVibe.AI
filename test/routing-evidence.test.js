@@ -13,7 +13,17 @@
  */
 const assert = require('assert');
 const { suite, boot, request, token, seamServer, ALL } = require('./helpers');
-const { testDb } = require('./db');
+const { testDb: openTestDb } = require('./db');
+
+// One migrated database for the routing-evidence file: each test gets its two tables emptied and a closed handle
+// that leaves the shared database open (loading the PGlite snapshot once, not once per test).
+let sharedDb = null;
+async function testDb() {
+    if (!sharedDb) sharedDb = await openTestDb();
+    await sharedDb.db.prepare('DELETE FROM provider_metrics').run();
+    await sharedDb.db.prepare('DELETE FROM routing_incumbents').run();
+    return { ...sharedDb, close: async () => {} };
+}
 const { createProviderMetrics, ewma } = require('../server/providers/metrics');
 const { createRoutingEvidence, priceAfterCacheNano, blendedInputRateNano, combineEvidence } = require('../server/providers/evidence');
 const { createVariantEvidence } = require('../server/providers/bench-variant');

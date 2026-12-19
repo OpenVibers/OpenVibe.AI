@@ -432,6 +432,8 @@ function load(env = process.env) {
         // ── Runs ──
         runs: {
             maxWaitMs: int(env.AI_MAX_WAIT_MS, 60000),
+            // The shortest Flex allowance a waiting caller gets (a test seam; production is 10 s).
+            flexMinBudgetMs: Math.max(0, int(env.AI_FLEX_MIN_BUDGET_MS, 10000)),
             maxConcurrent: Math.max(1, int(env.AI_MAX_CONCURRENT_RUNS, 4)),
             // Runs waiting for a slot: past either cap a new run is refused 429 queue.full + Retry-After.
             maxQueued: Math.max(1, int(env.AI_MAX_QUEUED_RUNS, 200)),

@@ -22,6 +22,16 @@ const FEATURES = ['chat', 'complete', 'messages', 'generate', 'summarize', 'clas
 const LIFECYCLE = ['draft', 'active', 'deprecated', 'archived'];
 const KEY_RE = /^[a-z][a-z0-9_-]*(\.[a-z0-9_-]+)*$/;
 const flag = (v) => v === true || v === 1 || /^(1|true|yes|on)$/i.test(String(v == null ? '' : v));
+/** Stable JSON for comparing decoded rows (object key order is not meaningful). */
+function stable(value) {
+    if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
+    if (value && typeof value === 'object') return `{${Object.keys(value).filter((k) => value[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${stable(value[k])}`).join(',')}}`;
+    return JSON.stringify(value === undefined ? null : value);
+}
+async function lockTable(db, table) {
+    if (!/^[a-z_]+$/.test(table)) throw new Error('bad table');
+    await db.prepare(`LOCK TABLE ${table} IN SHARE ROW EXCLUSIVE MODE`).run();
+}
 
 function createRegistry(db, { clock = { now: () => Date.now() }, env = process.env } = {}) {
     const now = () => iso(clock.now());
@@ -193,6 +203,19 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
     async function latestActive(table, key) {
         return await db.prepare(`SELECT * FROM ${table} WHERE key = ? AND status = 'active' ORDER BY version DESC LIMIT 1`).get(key);
     }
+    // Seed passes compare every code-defined route/template/workflow with its latest row: load each table's latest
+    // rows once for the process (updated by this registry's own writes) instead of one SELECT per key per boot.
+    const seedLatest = { routes: null, templates: null, workflows: null };
+    async function seedMap(table, decode) {
+        if (!seedLatest[table]) {
+            const rows = await db.prepare(`SELECT r.* FROM ${table} r JOIN (SELECT key, MAX(version) v FROM ${table} GROUP BY key) m ON m.key = r.key AND m.v = r.version`).all();
+            seedLatest[table] = { decode, map: new Map(rows.map((r) => [r.key, decode(r)])) };
+        }
+        return seedLatest[table].map;
+    }
+    function rememberSeed(table, row) {
+        if (row && seedLatest[table] && seedLatest[table].decode) seedLatest[table].map.set(row.key, row);
+    }
 
     // Routes
     function decodeRoute(r) {
@@ -208,7 +231,7 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         };
     }
     const routeContent = (r) => sha256({ p: r.primary, f: r.fallbacks, o: r.options, m: r.max_output_tokens, rf: r.response_format, t: r.timeout_ms, a: r.alias_of, s: r.status, c: r.capability || null, x: r.constraints || {}, pi: r.pinned || [], b: Boolean(r.learn_from_bench), bk: r.bench_kind || null, bc: r.bench_category || null });
-    async function createRouteVersion(key, input, { actor = 'system', trace = null } = {}) {
+    async function createRouteVersionUnlocked(key, input, { actor = 'system', trace = null } = {}) {
         if (!KEY_RE.test(key || '')) throw new AiError(422, 'ai.invalid', 'route key must be lowercase dotted');
         const prev = decodeRoute(await latestAny('routes', key));
         const r = {
@@ -238,7 +261,7 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
             for (const c of [r.primary, ...(r.fallbacks || [])]) {
                 if (!c || !await getProvider(c.provider)) throw new AiError(422, 'ai.invalid', `route references unknown provider ${c && c.provider}`);
             }
-        } else if (r.alias_of && !await latestAny('routes', r.alias_of)) throw new AiError(422, 'ai.invalid', `alias target ${r.alias_of} does not exist`);
+        } else if (r.alias_of && !(seedLatest.routes && seedLatest.routes.map.get(r.alias_of)) && !await latestAny('routes', r.alias_of)) throw new AiError(422, 'ai.invalid', `alias target ${r.alias_of} does not exist`);
         for (const c of r.pinned || []) {
             if (!c || !await getProvider(c.provider)) throw new AiError(422, 'ai.invalid', `pinned candidate references unknown provider ${c && c.provider}`);
         }
@@ -258,7 +281,9 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
                 r.capability || null, JSON.stringify(r.constraints || {}), JSON.stringify(r.pinned || []),
                 r.learn_from_bench ? 1 : 0, r.bench_kind, r.bench_category, actor, now());
         await audit(actor, 'route.version', 'route', key, { trace, metadata: { version, previous: prev ? prev.version : null, status: r.status, alias_of: r.alias_of, capability: r.capability || null } });
-        return await getRoute(key, version);
+        const created = await getRoute(key, version);
+        rememberSeed('routes', created);
+        return created;
     }
     async function getRoute(key, version) {
         return decodeRoute(version ? await db.prepare('SELECT * FROM routes WHERE key = ? AND version = ?').get(key, version) : await latestAny('routes', key));
@@ -293,7 +318,7 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         };
     }
     const templateContent = (t) => sha256({ n: t.name, d: t.description, i: t.input_schema, o: t.output_schema, s: t.system_prompt, u: t.user_prompt, r: t.default_route, v: t.visibility, m: t.metadata });
-    async function createTemplateVersion(key, input, { actor = 'system', trace = null } = {}) {
+    async function createTemplateVersionUnlocked(key, input, { actor = 'system', trace = null } = {}) {
         if (!KEY_RE.test(key || '')) throw new AiError(422, 'ai.invalid', 'template key must be lowercase dotted');
         const prev = decodeTemplate(await latestAny('templates', key));
         const t = {
@@ -319,7 +344,9 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
             .run(key, version, t.name, t.description, JSON.stringify(t.input_schema), JSON.stringify(t.output_schema), t.system_prompt, t.user_prompt,
                 t.default_route, t.owner, t.visibility, t.status, JSON.stringify(t.metadata), actor, now());
         await audit(actor, 'template.version', 'template', key, { trace, metadata: { version, previous: prev ? prev.version : null, status: t.status, content_hash: templateContent(t) } });
-        return await getTemplate(key, version);
+        const created = await getTemplate(key, version);
+        rememberSeed('templates', created);
+        return created;
     }
     async function getTemplate(key, version) {
         return decodeTemplate(version ? await db.prepare('SELECT * FROM templates WHERE key = ? AND version = ?').get(key, version) : await latestAny('templates', key));
@@ -342,7 +369,7 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         };
     }
     const workflowContent = (w) => sha256({ n: w.name, d: w.description, ns: w.namespace, i: w.input_schema, o: w.output_schema, s: w.steps, r: w.default_route, c: w.cache_mode, ttl: w.cache_ttl_sec, m: w.metadata });
-    async function createWorkflowVersion(key, input, { actor = 'system', trace = null } = {}) {
+    async function createWorkflowVersionUnlocked(key, input, { actor = 'system', trace = null } = {}) {
         if (!KEY_RE.test(key || '') || key.split('.').length < 2) throw new AiError(422, 'ai.invalid', 'workflow key must be <namespace>.<name>');
         const prev = decodeWorkflow(await latestAny('workflows', key));
         const w = {
@@ -363,7 +390,7 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         if (!Array.isArray(w.steps) || !w.steps.length) throw new AiError(422, 'ai.invalid', 'workflow needs at least one step');
         for (const s of w.steps) {
             if (!s || !['llm', 'passthrough', 'complete', 'messages', 'transcribe', 'embed', 'image', 'speak', 'picture', 'media_analysis', 'research', 'devblog', 'deep_dive', 'video_analyze'].includes(s.kind)) throw new AiError(422, 'ai.invalid', 'step kind must be llm, passthrough, complete, messages, transcribe, embed, image, speak, picture, media_analysis, research, deep_dive or video_analyze');
-            if ((s.kind === 'llm' || (s.kind === 'media_analysis' && s.template)) && !(s.template && await latestAny('templates', s.template))) throw new AiError(422, 'ai.invalid', `step references unknown template ${s.template}`);
+            if ((s.kind === 'llm' || (s.kind === 'media_analysis' && s.template)) && !(s.template && ((seedLatest.templates && seedLatest.templates.map.get(s.template)) || await latestAny('templates', s.template)))) throw new AiError(422, 'ai.invalid', `step references unknown template ${s.template}`);
         }
         if (!['none', 'private', 'service'].includes(w.cache_mode)) throw new AiError(422, 'ai.invalid', 'cache_mode must be none, private or service');
         if (!LIFECYCLE.includes(w.status)) throw new AiError(422, 'ai.invalid', `workflow status must be one of ${LIFECYCLE.join(', ')}`);
@@ -373,7 +400,9 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
             .run(key, version, w.name, w.description, w.namespace, JSON.stringify(w.input_schema), JSON.stringify(w.output_schema), JSON.stringify(w.steps),
                 w.default_route, w.cache_mode, w.cache_ttl_sec, w.status, JSON.stringify(w.metadata), actor, now());
         await audit(actor, 'workflow.version', 'workflow', key, { trace, metadata: { version, previous: prev ? prev.version : null, status: w.status, content_hash: workflowContent(w) } });
-        return await getWorkflow(key, version);
+        const created = await getWorkflow(key, version);
+        rememberSeed('workflows', created);
+        return created;
     }
     async function getWorkflow(key, version) {
         return decodeWorkflow(version ? await db.prepare('SELECT * FROM workflows WHERE key = ? AND version = ?').get(key, version) : await latestAny('workflows', key));
@@ -386,6 +415,36 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         return rows.map(decodeWorkflow);
     }
 
+    // Admin writes take the same table lock as a seed write, so an edit and a seed version can never interleave.
+    async function createRouteVersion(key, input, opts = {}) {
+        return await db.tx(async () => { await lockTable(db, 'routes'); return await createRouteVersionUnlocked(key, input, opts); });
+    }
+    async function createTemplateVersion(key, input, opts = {}) {
+        return await db.tx(async () => { await lockTable(db, 'templates'); return await createTemplateVersionUnlocked(key, input, opts); });
+    }
+    async function createWorkflowVersion(key, input, opts = {}) {
+        return await db.tx(async () => { await lockTable(db, 'workflows'); return await createWorkflowVersionUnlocked(key, input, opts); });
+    }
+
+    // Guarded provider/model writes: the compare and the upsert are one transaction holding the table lock, so a
+    // concurrent owner edit committed before the lock is seen and preserved (never overwritten from a stale read).
+    async function upsertProviderIfMatch(input, expected, opts = {}) {
+        return await db.tx(async () => {
+            await lockTable(db, 'providers');
+            const cur = decodeProvider(await db.prepare('SELECT * FROM providers WHERE key = ?').get(input.key));
+            if (stable(cur) !== stable(expected)) return null;
+            return await upsertProvider(input, opts);
+        });
+    }
+    async function upsertModelIfMatch(input, expected, opts = {}) {
+        return await db.tx(async () => {
+            await lockTable(db, 'models');
+            const cur = decodeModel(await db.prepare('SELECT * FROM models WHERE provider_key = ? AND model_key = ?').get(input.provider_key, input.model_key));
+            if (stable(cur) !== stable(expected)) return null;
+            return await upsertModel(input, opts);
+        });
+    }
+
     /** Lifecycle change on one version of a template/workflow/route (status only; audited). */
     async function setStatus(kind, key, version, status, { actor = 'system', trace = null } = {}) {
         const table = { template: 'templates', workflow: 'workflows', route: 'routes' }[kind];
@@ -396,6 +455,8 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         if (!row) throw new AiError(404, 'ai.not_found', `no ${kind} ${key} v${version}`);
         await db.prepare(`UPDATE ${table} SET status = ? WHERE key = ? AND version = ?`).run(status, key, version);
         await audit(actor, `${kind}.status`, kind, key, { trace, metadata: { version, from: row.status, to: status } });
+        const cached = seedLatest[table] && seedLatest[table].map.get(key);
+        if (cached && cached.version === version) seedLatest[table].map.set(key, { ...cached, status });
         return { key, version, status };
     }
 
@@ -409,12 +470,29 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
             template: ['templates', createTemplateVersion, decodeTemplate, templateContent],
             workflow: ['workflows', createWorkflowVersion, decodeWorkflow, workflowContent],
         }[kind];
-        const latest = decode(await latestAny(table, key));
-        if (!latest) return create(key, def, { actor: 'seed' });
-        if (latest.created_by !== 'seed') return latest;
-        const merged = { ...latest, ...def };
-        if (content(merged) === content(latest) && (def.status || 'active') === latest.status) return latest;
-        return create(key, def, { actor: 'seed' });
+        const map = await seedMap(table, decode);
+        const cached = map.get(key) || null;
+        if (cached && cached.created_by === 'seed') {
+            const merged = { ...cached, ...def };
+            if (content(merged) === content(cached) && (def.status || 'active') === cached.status) return cached;
+        }
+        // Only a write needs the lock: re-check the database's latest row under the same table lock as admin writes.
+        return await db.tx(async () => {
+            await lockTable(db, table);
+            let latest = decode(await latestAny(table, key));
+            if (!latest) {
+                const made = await create(key, def, { actor: 'seed' });
+                map.set(key, made);
+                return made;
+            }
+            map.set(key, latest);
+            if (latest.created_by !== 'seed') return latest;
+            const merged = { ...latest, ...def };
+            if (content(merged) === content(latest) && (def.status || 'active') === latest.status) return latest;
+            const made = await create(key, def, { actor: 'seed' });
+            map.set(key, made);
+            return made;
+        });
     }
 
     return {
@@ -424,6 +502,7 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         createRouteVersion, getRoute, resolveRoute, listRoutes,
         createTemplateVersion, getTemplate, activeTemplate, listTemplates,
         createWorkflowVersion, getWorkflow, activeWorkflow, listWorkflows,
+        upsertProviderIfMatch, upsertModelIfMatch,
         setStatus, seedVersioned,
     };
 }

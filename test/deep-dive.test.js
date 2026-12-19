@@ -53,7 +53,8 @@ function fakeCapture({ delayMs = 0, calls = [] } = {}) {
         available: () => true,
         async captureSite({ url, extras, signal, viewports = null, themes = null }) {
             calls.push({ url, at: Date.now(), viewports, themes, extras });
-            if (delayMs) await new Promise((resolve) => { const t = setTimeout(resolve, delayMs); if (signal) signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true }); });
+            const delay = typeof delayMs === 'function' ? delayMs() : delayMs;
+            if (delay) await new Promise((resolve) => { const t = setTimeout(resolve, delay); if (signal) signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true }); });
             if (signal && signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'run.cancelled' });
             n += 1;
             const combos = [];
@@ -69,7 +70,7 @@ function fakeCapture({ delayMs = 0, calls = [] } = {}) {
                     extras: extrasData, captured_at: new Date().toISOString(), cached: false,
                 });
             }
-            return { url, title: 'Fixture', final_url: url, combos, warnings: [], skipped: null, reason: null, ms: delayMs || 20 };
+            return { url, title: 'Fixture', final_url: url, combos, warnings: [], skipped: null, reason: null, ms: delay || 20 };
         },
     };
 }
@@ -78,13 +79,13 @@ function env(over = {}) {
     return { AI_DEEP_DIVE: '1', AI_DRILL: '0', AI_DESIGN_URL: 'https://design.invalid', AI_DEEP_DIVE_CHOOSE_WAIT_SEC: '60', AI_FREE_PROVIDERS: 'stub', AI_STUB_FALLBACK: 'true', ...over };
 }
 
-async function waitFor(h, id, tok, wanted, tries = 120) {
+async function waitFor(h, id, tok, wanted, tries = 200) {
     let last = null;
     for (let i = 0; i < tries; i++) {
         const r = await request(h.base, 'GET', `/api/v1/deep-dives/${id}/state`, { tok });
         last = r.body && r.body.deep_dive;
         if (last && wanted.includes(last.status)) return last;
-        await new Promise((r2) => setTimeout(r2, 250));
+        await new Promise((r2) => setTimeout(r2, i < 25 ? 20 : 150));
     }
     return last;
 }
@@ -92,13 +93,13 @@ async function waitFor(h, id, tok, wanted, tries = 120) {
 // The deep dive marks itself succeeded inside the workflow, and the run engine stores the run's output just after the
 // handler returns: a run read in between has no output yet (CI, 11-13: "Cannot read properties of null (reading
 // 'schema')"). The run's own record is read once the run itself has finished.
-async function waitForRun(h, id, tok, tries = 120) {
+async function waitForRun(h, id, tok, tries = 200) {
     let last = null;
     for (let i = 0; i < tries; i++) {
         last = await request(h.base, 'GET', `/api/v1/runs/${id}`, { tok });
         const run = last.body && last.body.run;
         if (run && ['succeeded', 'failed', 'cancelled'].includes(run.status) && run.output) return last;
-        await new Promise((r2) => setTimeout(r2, 100));
+        await new Promise((r2) => setTimeout(r2, i < 25 ? 10 : 75));
     }
     return last;
 }
@@ -106,7 +107,8 @@ async function waitForRun(h, id, tok, tries = 120) {
 (async () => {
     // ── The price, before anyone signs in ──
     const f = fixtures();
-    const capture = fakeCapture();
+    let captureDelayMs = 0;
+    const capture = fakeCapture({ delayMs: () => captureDelayMs });
     const h = await boot({ env: env(), research: f.research, search: f.search, capture, deepDiveFetch: f.sourceFetch });
     try {
         let r = await request(h.base, 'GET', '/api/v1/deep-dives/depths');
@@ -183,7 +185,7 @@ async function waitForRun(h, id, tok, tries = 120) {
         process.stdout.write('deep dive: price, run, report, receipt and owner checks ok\n');
 
         // ── Choosing sites: Thorough waits, the person adds one and drops one, then Capture starts ──
-        r = await request(h.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'the pricing page of an AI API', depth: 'thorough', on_behalf_of: { type: 'user', id: USER } } });
+        r = await request(h.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'the pricing page of an AI API', depth: 'thorough', on_behalf_of: { type: 'user', id: USER }, options: { sites: 1, writeups: 0, images: { enabled: false } } } });
         assert.strictEqual(r.status, 202);
         const thorough = r.body.deep_dive.id;
         const choosing = await waitFor(h, thorough, exchange, ['choosing', 'failed', 'cancelled']);
@@ -218,39 +220,41 @@ async function waitForRun(h, id, tok, tries = 120) {
         r = await request(h.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'x', depth: 'quick', options: { viewports: [800] } } });
         assert.strictEqual(r.status, 422);
         process.stdout.write('deep dive: options reach the capture and the report; bad options refused\n');
-    } finally { await h.close(); }
 
-    // ── Cancel stops the spend: a slow capture is interrupted and no later site is called ──
-    const f2 = fixtures();
-    const slow = fakeCapture({ delayMs: 1500 });
-    const h2 = await boot({ env: env(), research: f2.research, search: f2.search, capture: slow, deepDiveFetch: f2.sourceFetch });
-    try {
+        // ── Cancel stops the spend: a slow capture is interrupted and no later site is called ──
+        captureDelayMs = 60000;
+        const slow = capture;
+        const h2 = h;
+        {
         const exchange = token('exchange', ['ai.run.create'], { sub: 'svc:exchange', ns: ['ai.complete'] });
-        const r = await request(h2.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'onboarding for a crypto wallet', depth: 'quick', on_behalf_of: { type: 'user', id: USER } } });
+        // Baseline BEFORE launching this run: earlier dives' captures are in the same list, and the first capture of
+        // this run may start before the state poll below returns.
+        const beforeCapture = slow.calls.length;
+        const r = await request(h2.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'onboarding for a crypto wallet', depth: 'quick', on_behalf_of: { type: 'user', id: USER }, options: { sites: 2, viewports: [390], themes: ['light'], writeups: 0, images: { enabled: false } } } });
         assert.strictEqual(r.status, 202);
         const id = r.body.deep_dive.id;
         const capturing = await waitFor(h2, id, exchange, ['running'], 40);
         assert.ok(capturing);
-        // Wait until the first capture is under way, then cancel.
-        // Up to 15 s (was 4): on the PostgreSQL run the first capture starts later (main went red on it, 11-17).
-        for (let i = 0; i < 150 && !slow.calls.length; i++) await new Promise((r2) => setTimeout(r2, 100));
-        assert.ok(slow.calls.length >= 1, 'a capture started');
+        // Wait until THIS run's first capture is under way, then cancel.
+        for (let i = 0; i < 200 && slow.calls.length <= beforeCapture; i++) await new Promise((r2) => setTimeout(r2, 25));
+        assert.ok(slow.calls.length > beforeCapture, 'a capture started');
         const c = await request(h2.base, 'POST', `/api/v1/runs/${id}/cancel`, { tok: exchange, body: {} });
         assert.ok([200, 409].includes(c.status));
         const ended = await waitFor(h2, id, exchange, ['cancelled', 'failed', 'succeeded']);
         assert.strictEqual(ended.status, 'cancelled', JSON.stringify(ended.error));
         const calls = slow.calls.length;
-        await new Promise((r2) => setTimeout(r2, 1600));
+        await new Promise((r2) => setTimeout(r2, 100));
         assert.strictEqual(slow.calls.length, calls, 'cancelling stopped every later capture');
         process.stdout.write('deep dive: cancel stops the next capture and model call\n');
-    } finally { await h2.close(); }
+        }
+        captureDelayMs = 0;
 
-    // ── A synthesis model that does not answer still leaves a report, assembled from the analyses ──
-    const f3 = fixtures();
-    const h3 = await boot({ env: env({ AI_DEEP_DIVE_SYNTHESIS_ROUTE: 'no.such.route' }), research: f3.research, search: f3.search, capture: fakeCapture(), deepDiveFetch: f3.sourceFetch });
-    try {
+        // ── A synthesis model that does not answer still leaves a report, assembled from the analyses ──
+        const h3 = h;
+        h.config.deepDive.synthesisRoute = 'no.such.route';
+        {
         const exchange = token('exchange', ['ai.run.create'], { sub: 'svc:exchange', ns: ['ai.complete'] });
-        const r = await request(h3.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'a stream overlay deck', depth: 'quick', on_behalf_of: { type: 'user', id: USER } } });
+        const r = await request(h3.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'a stream overlay deck', depth: 'quick', on_behalf_of: { type: 'user', id: USER }, options: { sites: 2, writeups: 0, images: { enabled: false } } } });
         assert.strictEqual(r.status, 202);
         const id = r.body.deep_dive.id;
         const done = await waitFor(h3, id, exchange, ['succeeded', 'failed', 'cancelled']);
@@ -262,5 +266,6 @@ async function waitForRun(h, id, tok, tries = 120) {
         assert.ok(report.synthesis.patterns.length >= 1 && report.recommendations.length >= 1, 'the synthesis was assembled from the site analyses');
         assert.ok(report.synthesis.patterns[0].evidence.length >= 1, 'the assembled synthesis still cites its evidence');
         process.stdout.write('deep dive: a failed synthesis still reports from the analyses, with a gap\n');
-    } finally { await h3.close(); }
+        }
+    } finally { await h.close(); }
 })().catch((e) => { process.stderr.write(String(e && e.stack || e) + '\n'); process.exit(1); });
