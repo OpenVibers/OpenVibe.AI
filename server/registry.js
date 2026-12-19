@@ -12,6 +12,7 @@
 const { sha256, parseJson, iso, AiError, secretRefValid, providerSecret } = require('./util');
 const schemas = require('./schemas');
 const { provenance } = require('./providers/rate-cards');
+const { memo: readMemo } = require('./read-memo');
 
 const PROVIDER_KINDS = ['stub', 'openai', 'responses', 'anthropic', 'http', 'whisper', 'google-tts', 'gemini-tts', 'polly',
     'elevenlabs', 'fal', 'bfl', 'recraft', 'ideogram', 'cloudflare', 'replicate', 'stability', 'deepgram', 'voyage', 'machine-embed'];
@@ -66,8 +67,25 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
             metadata: parseJson(r.metadata, {}), origin: r.origin, created_at: r.created_at, updated_at: r.updated_at,
         };
     }
-    async function getProvider(key) { return decodeProvider(await db.prepare('SELECT * FROM providers WHERE key = ?').get(key)); }
-    async function listProviders() { return (await db.prepare('SELECT * FROM providers ORDER BY priority, key').all()).map(decodeProvider); }
+    // Within one candidates() planning pass the same provider/model rows are read for every
+    // candidate, several times over (server/read-memo.js): serve those re-reads from the pass's
+    // memo, as clones so a caller mutating its row cannot poison the next candidate's. Upserts
+    // below delete their entry, and dispatch-time reads outside a planning pass are never memoized.
+    const cloneRow = (r) => (r == null ? r : structuredClone(r));
+    async function getProvider(key) {
+        const m = readMemo(); const k = `provider:${key}`;
+        if (m && m.has(k)) return cloneRow(m.get(k));
+        const row = decodeProvider(await db.prepare('SELECT * FROM providers WHERE key = ?').get(key));
+        if (m) m.set(k, cloneRow(row));
+        return row;
+    }
+    async function listProviders() {
+        const m = readMemo();
+        if (m && m.has('providers:list')) return m.get('providers:list').map(cloneRow);
+        const rows = (await db.prepare('SELECT * FROM providers ORDER BY priority, key').all()).map(decodeProvider);
+        if (m) { m.set('providers:list', rows.map(cloneRow)); for (const r of rows) m.set(`provider:${r.key}`, cloneRow(r)); }
+        return rows;
+    }
 
     /** Public view: the secret reference name and whether it resolves — never the value. */
     function publicProvider(p, health) {
@@ -127,6 +145,7 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
               timeout_ms = excluded.timeout_ms, priority = excluded.priority, billing_profile = excluded.billing_profile, pool_key = excluded.pool_key,
               provider_access = excluded.provider_access, metadata = excluded.metadata, origin = excluded.origin, updated_at = excluded.updated_at`)
             .run({ ...p, capabilities: JSON.stringify(p.capabilities), metadata: JSON.stringify(p.metadata), origin, t });
+        { const m = readMemo(); if (m) { m.delete(`provider:${p.key}`); m.delete('providers:list'); } }
         await audit(actor, prev ? 'provider.update' : 'provider.create', 'provider', p.key, { trace, metadata: { kind: p.kind, status: p.status, base_url: p.base_url, secret_ref: p.secret_ref, origin,
             provider_access: p.provider_access, priority: p.priority, markup_percent: Number(p.metadata && p.metadata.markup_percent) || 0, uncensored: Boolean(p.metadata && p.metadata.uncensored) } });
         return await getProvider(p.key);
@@ -148,10 +167,20 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
             metadata: parseJson(r.metadata, {}), created_at: r.created_at, updated_at: r.updated_at,
         };
     }
-    async function getModel(providerKey, modelKey) { return decodeModel(await db.prepare('SELECT * FROM models WHERE provider_key = ? AND model_key = ?').get(providerKey, modelKey)); }
+    async function getModel(providerKey, modelKey) {
+        const m = readMemo(); const k = `model:${providerKey}\0${modelKey}`;
+        if (m && m.has(k)) return cloneRow(m.get(k));
+        const row = decodeModel(await db.prepare('SELECT * FROM models WHERE provider_key = ? AND model_key = ?').get(providerKey, modelKey));
+        if (m) m.set(k, cloneRow(row));
+        return row;
+    }
     async function listModels({ provider } = {}) {
+        const m = readMemo(); const lk = `models:${provider || '*'}`;
+        if (m && m.has(lk)) return m.get(lk).map(cloneRow);
         const rows = provider ? await db.prepare('SELECT * FROM models WHERE provider_key = ? ORDER BY model_key').all(provider) : await db.prepare('SELECT * FROM models ORDER BY provider_key, model_key').all();
-        return rows.map(decodeModel);
+        const decoded = rows.map(decodeModel);
+        if (m) { m.set(lk, decoded.map(cloneRow)); for (const r of decoded) m.set(`model:${r.provider_key}\0${r.model_key}`, cloneRow(r)); }
+        return decoded;
     }
     async function upsertModel(input, { actor = 'system', trace = null } = {}) {
         if (!await getProvider(input.provider_key)) throw new AiError(404, 'ai.not_found', `no provider ${input.provider_key}`);
@@ -187,6 +216,7 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
                 terms.free_allowance ?? 0, terms.reset_period || 'month', terms.effective_from || null, terms.source || null, terms.verified_at || null,
                 sup.json === false ? 0 : 1, sup.tools ? 1 : 0, sup.streaming ? 1 : 0, sup.vision ? 1 : 0,
                 JSON.stringify(input.metadata || (prev && prev.metadata) || {}), t, t);
+        { const m = readMemo(); if (m) { m.delete(`model:${input.provider_key}\0${input.model_key}`); m.delete(`models:${input.provider_key}`); m.delete('models:*'); } }
         await audit(actor, prev ? 'model.update' : 'model.create', 'model', `${input.provider_key}/${input.model_key}`, { trace, metadata: { status, type,
             owner_override_reason: input.metadata && input.metadata.owner_override && input.metadata.owner_override.reason || null } });
         return await getModel(input.provider_key, input.model_key);

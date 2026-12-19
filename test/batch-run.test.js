@@ -15,7 +15,7 @@ const http = require('http');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { boot, request, token, suite, ALL } = require('./helpers');
+const { boot, request, token, suite, ALL, trimProviders, resetTables } = require('./helpers');
 
 const t = suite('batch-run');
 const MODEL = 'gpt-4o-mini';
@@ -92,9 +92,38 @@ function stubProvider() {
 /** A booted service whose shared provider is the stub, with a price card for the model. */
 async function bootWith(stub, { env = {}, dir = undefined, priced = true } = {}) {
     const h = await boot({ dir, env: { AI_BATCH_NATIVE_MAX_ITEMS: '2', AI_BATCH_NATIVE_MAX_AGE_MS: '60000', ...env } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     await h.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT' }, { actor: 'test' });
     if (priced) await h.registry.upsertModel({ provider_key: 'shared', model_key: MODEL, type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
     return h;
+}
+
+// One booted service for the same-env tests: the queue tables are emptied between tests, so no
+// run or batch leaks into the next. The stub server is also shared (its state reset per test):
+// the batcher builds its provider adapter once with the stub's URL and keeps it, so a fresh stub
+// per test would leave the shared boot submitting to the first test's closed server.
+let theStub = null;
+async function sharedStub() {
+    if (!theStub) {
+        theStub = await stubProvider();
+        const realClose = theStub.close;
+        theStub.close = async () => {};
+        theStub.realClose = realClose;
+    }
+    theStub.state.files.clear(); theStub.state.batches.clear(); theStub.state.calls.length = 0; theStub.state.seq = 0;
+    return theStub;
+}
+let sharedH = null;
+let sharedStop = null;
+async function bootShared(stub) {
+    if (!sharedH) {
+        sharedH = await bootWith(stub);
+        sharedStop = sharedH.stop.bind(sharedH);
+    }
+    await resetTables(sharedH, ['batch_queue', 'batches', 'batch_items', 'runs', 'requests', 'citations', 'cache_entries', 'usage_daily', 'usage_counters', 'event_outbox', 'usage_sample_outbox', 'provider_health', 'provider_circuits', 'audit_log']);
+    await sharedH.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT' }, { actor: 'test' });
+    await sharedH.registry.upsertModel({ provider_key: 'shared', model_key: MODEL, type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
+    return { ...sharedH, stop: async () => {} };
 }
 
 /** A small fake Billing: the hold and the settle, and what they were told. */
@@ -140,8 +169,8 @@ const tok = () => token('all', ALL, { sub: 'svc:test' });
 const body = (extra = {}) => ({ workflow: 'ai.generate', input: { prompt: 'take your time' }, options: { latency: 'batch', cache: false }, ...extra });
 
 t.test('a batch-class run is queued, answered by the provider\'s batch, and charged the batch price', async () => {
-    const stub = await stubProvider();
-    const h = await bootWith(stub);
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
     try {
         const started = Date.now();
         // A batch run never holds the caller: with a 20 s wait it answers well before it (a loaded machine is slow, not 20 s).
@@ -182,8 +211,8 @@ t.test('a batch-class run is queued, answered by the provider\'s batch, and char
 });
 
 t.test('an ai.complete run is answered by the provider\'s batch with its choices intact', async () => {
-    const stub = await stubProvider();
-    const h = await bootWith(stub);
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
     try {
         const res = await request(h.base, 'POST', '/api/v1/runs?wait=5000', {
             tok: tok(),
@@ -232,8 +261,8 @@ t.test('a restart while the run waits leaves it queued, and the batch answer sti
 });
 
 t.test('past deadline_hours the run re-routes to the background class once, and says it was clamped', async () => {
-    const stub = await stubProvider();
-    const h = await bootWith(stub);
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
     try {
         const res = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: tok(), body: body({ options: { latency: 'batch', deadline_hours: 1, cache: false } }) });
         assert.strictEqual(res.status, 202, res.text);
@@ -307,8 +336,8 @@ t.test('the ordinary payer is charged the batch price, and the Balance is checke
 });
 
 t.test('deadline_hours is 1 to 72', async () => {
-    const stub = await stubProvider();
-    const h = await bootWith(stub);
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
     try {
         for (const hours of [0, 73, 'soon']) {
             const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body({ options: { latency: 'batch', deadline_hours: hours } }) });
@@ -318,4 +347,10 @@ t.test('deadline_hours is 1 to 72', async () => {
     } finally { await h.stop(); await stub.close(); }
 });
 
+// Strict cleanup: the shared boot and stub are stopped as a test, so a teardown failure fails
+// the file (the suite runner's own exit path then closes the shared database, also strictly).
+t.test('shutdown', async () => {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop(); }
+    if (theStub && theStub.realClose) await theStub.realClose();
+});
 t.run();

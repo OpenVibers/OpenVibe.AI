@@ -22,7 +22,7 @@
  */
 const assert = require('assert');
 const http = require('http');
-const { boot, request, token, suite, tmpDir, ALL } = require('./helpers');
+const { boot, request, token, suite, tmpDir, ALL, trimProviders, resetTables } = require('./helpers');
 const { createRefusalJob } = require('../server/refusal/job');
 const { rateOf } = require('../server/refusal/rate');
 const { batchCapacity } = require('../server/batch/capacity');
@@ -34,10 +34,15 @@ const ULID = '01JAB2C3D4E5F6G7H8J9K0MNPQ';
 const PRJ = `prj_${ULID}`;
 const producer = token('app', ['ai.app.run'], { sub: `app:app_${ULID}`, actorType: 'app', ns: [PRJ, `app.${PRJ}.*`], extra: { project_id: PRJ, env: 'production' } });
 
-/** A local fake Billing: the hold routes, OAuth and the usage relay (the same one the credits tests use). */
+/** A local fake Billing: the hold routes, OAuth and the usage relay (the same one the credits tests use).
+ * One server for the file (a shared boot's credits manager is built with its URL once); each
+ * fakeBilling() call resets its state and keeps the same URL. */
+let billingServer = null;
+let billingState = null;
 async function fakeBilling() {
-    const state = { balance: 10_000_000_000n, held: 0n, holds: new Map(), settlements: new Map(), calls: [], seq: 0 };
-    const available = () => state.balance - state.held;
+    billingState = { balance: 10_000_000_000n, held: 0n, holds: new Map(), settlements: new Map(), calls: [], seq: 0 };
+    const state = billingState;
+    const available = () => billingState.balance - billingState.held;
     const part = (tokens, rate) => {
         const n = BigInt(tokens || 0) * BigInt(rate || 0);
         return n === 0n ? 0n : (n % 1000000n === 0n ? n / 1000000n : n / 1000000n + 1n);
@@ -49,10 +54,11 @@ async function fakeBilling() {
             + BigInt(retail.per_request_nano_usd || 0);
     };
     state.chargeOf = chargeOf;
-    const server = http.createServer((req, res) => {
+    if (!billingServer) { billingServer = http.createServer((req, res) => {
         let raw = '';
         req.on('data', (c) => { raw += c; });
         req.on('end', () => {
+            const state = billingState;
             const path = new URL(req.url, 'http://x').pathname;
             const body = (() => { try { return raw ? JSON.parse(raw) : {}; } catch { return {}; } })();
             state.calls.push({ path, body });
@@ -97,10 +103,11 @@ async function fakeBilling() {
             return send(404, { code: 'not_found', detail: path });
         });
     });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    state.url = `http://127.0.0.1:${server.address().port}`;
-    state.close = () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); });
-    return state;
+    await new Promise((r) => billingServer.listen(0, '127.0.0.1', r));
+    }
+    billingState.url = `http://127.0.0.1:${billingServer.address().port}`;
+    billingState.close = async () => {};
+    return billingState;
 }
 
 /** A local OpenAI-format upstream. It fails its first call when the test asks it to. */
@@ -148,12 +155,34 @@ async function seed(h, up, { primary = 'own', fallbacks = [], providers = ['own'
 }
 
 async function bootWith(billing, clock) {
-    return boot({ clock, env: {
+    const h = await boot({ clock, env: {
         AI_CREDITS: '1', AI_MODEL_CATALOG: '1', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0',
         AI_GOVERN_TIERS: '1', AI_GOVERN_POLICY_JSON: JSON.stringify({ 'ai-token': { free: {} }, 'ai-usd': { free: {} } }),
         OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
         OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai', USAGE_SAMPLES: 'off',
     } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
+    return h;
+}
+
+// One booted service for the billing batch tests: a mutable clock stands in for each test's own,
+// the batch tables are emptied and the providers seed() made are removed between tests.
+let nowMs = Date.now();
+const sharedClock = { now: () => nowMs };
+let sharedH = null;
+let sharedStop = null;
+async function bootShared(billing) {
+    if (!sharedH) {
+        sharedH = await bootWith(billing, sharedClock);
+        sharedStop = sharedH.stop.bind(sharedH);
+    }
+    nowMs = Date.now();
+    sharedH.batches.settings.lossBudgetUsdPerDay = 0;
+    await resetTables(sharedH, ['batch_queue', 'batches', 'batch_items', 'runs', 'requests', 'citations', 'cache_entries', 'usage_daily', 'usage_counters', 'event_outbox', 'usage_sample_outbox', 'credit_settle_queue', 'provider_health', 'provider_circuits', 'audit_log']);
+    await sharedH.db.prepare("DELETE FROM models WHERE provider_key IN ('own', 'paid')").run();
+    await sharedH.db.prepare("DELETE FROM providers WHERE key IN ('own', 'paid')").run();
+    await sharedH.db.prepare("DELETE FROM routes WHERE created_by <> 'seed'").run();
+    return { ...sharedH, stop: async () => {} };
 }
 
 /** Submit a batch and return its id. */
@@ -176,6 +205,7 @@ t.test('the refusal job is due-based: a restart does not measure the offers agai
     let now = Date.now();
     const clock = { now: () => now };
     const h1 = await boot({ dir, clock });
+    await trimProviders(h1, ['shared', 'local', 'stub']);
     try {
         const job = createRefusalJob({ db: h1.db, registry: h1.registry, pool: h1.pool, clock, config: { refusal: { enabled: true } } });
         assert.strictEqual(await job.due(), true, 'the job has never run: it is due at once');
@@ -199,6 +229,7 @@ t.test('the rate is the refusals over the attempts, with the day, and unknown st
     assert.strictEqual(rateOf(3, 4), 0.75, 'three of four probes refused');
     assert.strictEqual(rateOf(0, 4), 0, 'a model that refused nothing has a rate of zero');
     const h = await boot();
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
             key: 'up', kind: 'openai', base_url: 'http://127.0.0.1:9/v1', auth_mode: 'none', default_model: 'gpt-up',
@@ -239,9 +270,7 @@ t.test('a community offer above half the retail price is not eligible', async ()
 t.test('a batch item on an ordinary paid route never runs: it expires uncharged', async () => {
     const billing = await fakeBilling();
     const up = await upstream();
-    let now = Date.now();
-    const clock = { now: () => now };
-    const h = await bootWith(billing, clock);
+    const h = await bootShared(billing);
     try {
         await seed(h, up, { primary: 'paid', providers: ['paid'] });
         const id = await submit(h, { hours: 1 });
@@ -250,7 +279,7 @@ t.test('a batch item on an ordinary paid route never runs: it expires uncharged'
         assert.strictEqual(item.status, 'waiting', 'no low-cost capacity: the item waits');
         assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'nothing was charged');
         // The deadline passes with no eligible capacity: the item expires, and it is never charged.
-        now += 2 * 3600 * 1000;
+        nowMs += 2 * 3600 * 1000;
         await h.batches.runOnce();
         item = await itemOf(h, id);
         assert.strictEqual(item.status, 'expired', 'the item expired');
@@ -263,7 +292,7 @@ t.test('a batch item on an ordinary paid route never runs: it expires uncharged'
 t.test('a batch item on OpenVibe\'s own route runs and is charged half', async () => {
     const billing = await fakeBilling();
     const up = await upstream();
-    const h = await bootWith(billing);
+    const h = await bootShared(billing);
     try {
         await seed(h, up, { primary: 'own' });
         const id = await submit(h);
@@ -295,14 +324,12 @@ t.test('a batch item on OpenVibe\'s own route runs and is charged half', async (
 t.test('with a loss budget the item runs on regular capacity, and the absorbed amount is recorded and capped', async () => {
     const billing = await fakeBilling();
     const up = await upstream();
-    let now = Date.now();
-    const clock = { now: () => now };
-    const h = await bootWith(billing, clock);
+    const h = await bootShared(billing);
     try {
         await seed(h, up, { primary: 'paid', providers: ['paid'] });
         h.batches.settings.lossBudgetUsdPerDay = 1;
         const id = await submit(h, { hours: 1 });
-        now += 2 * 3600 * 1000;
+        nowMs += 2 * 3600 * 1000;
         await h.batches.runOnce();
         const item = await itemOf(h, id);
         assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
@@ -313,7 +340,7 @@ t.test('with a loss budget the item runs on regular capacity, and the absorbed a
         // The budget is per UTC day: with a budget too small to cover the difference, the item expires.
         h.batches.settings.lossBudgetUsdPerDay = 0.000000001;
         const second = await submit(h, { hours: 1 });
-        now += 2 * 3600 * 1000;
+        nowMs += 2 * 3600 * 1000;
         await h.batches.runOnce();
         const expired = await itemOf(h, second);
         assert.strictEqual(expired.status, 'expired', 'the budget is capped, so the item expires instead');
@@ -324,7 +351,7 @@ t.test('with a loss budget the item runs on regular capacity, and the absorbed a
 t.test('the settle check refuses a route whose cost exceeds the charge', async () => {
     const billing = await fakeBilling();
     const up = await upstream({ failFirst: true });
-    const h = await bootWith(billing);
+    const h = await bootShared(billing);
     try {
         // The route's own offer fails, and the router falls over to the paid one: the answer came from a
         // route that costs more than the customer paid, so the settle is refused.
@@ -350,4 +377,10 @@ t.test('a batch over the cap is refused, and nothing is stored', async () => {
     } finally { await h.stop(); }
 });
 
+// Strict cleanup: the shared boot and stub are stopped as a test, so a teardown failure fails
+// the file (the suite runner's own exit path then closes the shared database, also strictly).
+t.test('shutdown', async () => {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop(); }
+    if (billingServer) await new Promise((r) => { billingServer.closeAllConnections?.(); billingServer.close(() => r()); });
+});
 t.run();

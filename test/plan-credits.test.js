@@ -8,7 +8,7 @@
 //   - what a credit covers is not counted toward the money limits (the global day cap); usage_daily still records it;
 //   - the console's credits section and its write.
 const assert = require('assert');
-const { boot, seamServer, request, suite, token, ALL } = require('./helpers');
+const { boot, seamServer, request, suite, token, ALL, trimProviders } = require('./helpers');
 
 const t = suite('plan-credits');
 const ops = token('network', ALL);
@@ -16,6 +16,9 @@ let h;
 let cheap;
 let pricey;
 let route;
+// The service clock is mutable so the 30-second credit-read cache can expire by advancing it,
+// not by waiting it out (the pace test below).
+let nowMs = Date.now();
 const answer = (text) => ({ id: 'c', object: 'chat.completion', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
 const today = () => new Date().toISOString().slice(0, 10);
 const spend = async (provider, usd) => h.db.prepare(`INSERT INTO usage_daily (day, requester, attribution, workflow_key, provider_key, model_key, requests, tokens_in, tokens_out, tokens_cached, cost_usd)
@@ -24,7 +27,8 @@ const spend = async (provider, usd) => h.db.prepare(`INSERT INTO usage_daily (da
 t.test('boot with a cheap and a pricey chat provider, the cheap one first', async () => {
     cheap = await seamServer(() => answer('cheap'));
     pricey = await seamServer(() => answer('pricey'));
-    h = await boot({ env: { AI_MODEL: 'cheap-chat', AI_BASE_URL: `${cheap.url}/v1`, AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    h = await boot({ clock: { now: () => nowMs }, env: { AI_MODEL: 'cheap-chat', AI_BASE_URL: `${cheap.url}/v1`, AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     await h.registry.upsertProvider({ key: 'pricey', display_name: 'Pricey', kind: 'openai', status: 'active', base_url: `${pricey.url}/v1`, auth_mode: 'none', capabilities: ['chat'], default_model: 'pricey-chat' });
     await h.registry.upsertModel({ provider_key: 'shared', model_key: 'cheap-chat', type: 'chat', status: 'active', cost: { in_per_mtok: 0.1, out_per_mtok: 0.1 } });
     await h.registry.upsertModel({ provider_key: 'pricey', model_key: 'pricey-chat', type: 'chat', status: 'active', cost: { in_per_mtok: 5, out_per_mtok: 25 } });
@@ -60,7 +64,7 @@ t.test('the router puts the provider with credit first; past today\'s pace its o
     assert.strictEqual(out.provider, 'pricey', 'the credit\'s provider answers first');
     assert.ok(out.explain && out.explain.credits && out.explain.credits.some((c) => c.provider === 'pricey' && c.preferred), JSON.stringify(out.explain && out.explain.credits));
     await spend('pricey', 2);   // past today's pace (30 spread over a month is about $1 a day)
-    await new Promise((r) => setTimeout(r, 31000));   // the credit read is cached for 30 seconds
+    nowMs += 31000;   // past the 30-second credit-read cache (owner-config creditState), without waiting it out
     out = await run();
     assert.strictEqual(out.provider, 'shared', 'past today\'s pace the router\'s own order');
 });
