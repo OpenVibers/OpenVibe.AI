@@ -181,10 +181,23 @@ t.test('clip confirmation renders as Live rendered it', () => {
     assert.deepStrictEqual(POSTPROCESS['live.clips.confirm']({ text: '{"clip": "yes", "title": " A  B "}' }), { clip: false, title: 'A B', desc: '' });
 });
 
-t.test('the AI viewers render as Live rendered them', () => {
+t.test('the AI viewers plan natural, short, grounded moments and allow a genuinely quiet pass', () => {
     const tp = (k) => live.templates.find((x) => x.key === k);
     const plan = tp('live.viewers.plan');
-    assert.match(render(plan.system_prompt, PREPARE['live.viewers.plan']({ stable: 'STABLE', volatile: 'V' }).vars), /^You are the DIRECTOR of a cast of AI viewers[\s\S]*return skip=true with an empty lines array\.\n\nSTABLE$/);
+    const rules = render(plan.system_prompt, PREPARE['live.viewers.plan']({ stable: 'STABLE', volatile: 'V' }).vars);
+    assert.match(rules, /^You are the DIRECTOR of a cast of AI viewers[\s\S]*\nSTABLE$/);
+    assert.match(rules, /Zero lines is normal/);
+    assert.match(rules, /1–6 words/);
+    assert.match(rules, /No screen description/);
+    assert.match(rules, /Praise is rare and specific/);
+    assert.match(rules, /aggregate message length, emote and question rates/);
+    assert.match(rules, /banned topic/);
+    assert.deepStrictEqual([plan.output_schema.properties.lines.minItems, plan.output_schema.properties.lines.maxItems], [0, 8]);
+    const workflow = live.workflows.find((x) => x.key === 'live.viewers.plan');
+    assert.deepStrictEqual(workflow.output_schema, plan.output_schema, 'template and registered workflow enforce the same output');
+    assert.deepStrictEqual(workflow.input_schema.properties.max_lines, { type: 'integer', minimum: 0, maximum: 8 });
+    assert.deepStrictEqual(PREPARE['live.viewers.plan']({ max_lines: 0 }), { output: { skip: true, notes: '', lines: [], threads_close: [] } });
+    assert.strictEqual(PREPARE['live.viewers.plan']({ max_lines: 25 }).vars.max_lines, 8);
     assert.strictEqual(render(plan.user_prompt, PREPARE['live.viewers.plan']({ stable: 'S', volatile: 'VOL', max_lines: 4 }).vars), 'VOL\n\nPlan the next pass now (at most 4 lines). Return JSON only.');
     assert.strictEqual(PREPARE['live.viewers.plan']({ stable: 'S', volatile: 'V', max_lines: 4 }).params.max_tokens, 400);
     assert.strictEqual(render(tp('live.viewers.reply').user_prompt, PREPARE['live.viewers.reply']({ stable: 'S', situation: 'SIT', bot: 'goosebot', streamer_line: 'hi chat', max_words: 12 }).vars), 'SIT\n\nThe streamer just said: "hi chat"\n\nWrite ONE chat line as goosebot answering the streamer directly and specifically (max 12 words, plain text, in character). Return only the line.');
@@ -193,8 +206,22 @@ t.test('the AI viewers render as Live rendered them', () => {
     assert.strictEqual(fold.params.max_tokens, 320);
     const clone = render(tp('live.viewers.clone').user_prompt, PREPARE['live.viewers.clone']({ name: 'bob', samples: ['W', 'LETS GO'] }).vars);
     assert.strictEqual(clone, 'You are profiling a chat viewer named "bob" so an AI can role-play as them.\n\nSample messages they\'ve sent:\n- W\n- LETS GO\n\nWrite a tight 2-3 sentence character brief capturing their vibe, interests, and how they type (tone, casing, slang, length). Second person ("You are ..."). No preamble.');
-    const p = POSTPROCESS['live.viewers.plan']({ json: { skip: true, notes: 'n', lines: [{ bot: 'goosebot', target: 'weird', text: 'honk', delay_ms: 99999 }, { text: 'no bot' }], threads_close: [3] } });
-    assert.deepStrictEqual([p.skip, p.lines.length, p.lines[0].target, p.lines[0].delay_ms, p.threads_close], [false, 1, 'ambient', 45000, ['3']]);
+    const post = (json, max_lines) => POSTPROCESS['live.viewers.plan']({ json }, { max_lines });
+    const line = { bot: 'goosebot', target: 'ambient', text: 'honk', delay_ms: 99999 };
+    const p = post({ skip: false, notes: 'n', lines: [
+        { ...line, reply_to: 'hidden-viewer', thread: '3' }, { ...line, target: 'viewer' }, { ...line, target: 'weird' }, { text: 'no bot' },
+    ], threads_close: [3] }, 4);
+    assert.deepStrictEqual([p.skip, p.lines.length, p.lines[0].target, p.lines[0].delay_ms, p.threads_close], [false, 1, 'ambient', 45000, []]);
+    assert.deepStrictEqual([p.lines[0].reply_to, p.lines[0].thread], [null, null]);
+    const exchange = post({ skip: false, lines: [{ ...line, target: 'bot', reply_to: 'byte', thread: 'new' }] }, 1);
+    assert.deepStrictEqual([exchange.lines[0].reply_to, exchange.lines[0].thread], ['byte', 'new']);
+    assert.strictEqual(post({ skip: 'true', lines: [line] }, 1).skip, true);
+    assert.deepStrictEqual(post({ skip: true, lines: [line], threads_close: ['3'] }, 8), { skip: true, notes: '', lines: [], threads_close: [] });
+    assert.deepStrictEqual(post({ skip: false, lines: [] }, 0), { skip: true, notes: '', lines: [], threads_close: [] });
+    assert.strictEqual(post({ skip: false, lines: Array(8).fill(line) }, 8).lines.length, 8);
+    assert.strictEqual(post({ skip: false, lines: Array(9).fill(line) }, 12).skip, true);
+    assert.strictEqual(post({ skip: false, lines: [line, line] }, 1).skip, true);
+    assert.strictEqual(post({ skip: false, lines: [line] }, 0).skip, true);
 });
 
 t.test("AI text may describe people: no looks ban in the public prose prompts", () => {

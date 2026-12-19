@@ -86,7 +86,15 @@ const EXAMPLES = {
 };
 for (const k of new Set(Object.values(KIND_TO_WORKFLOW).concat('live.complete'))) EXAMPLES[k] = PASS;
 // Moved from passthrough to a versioned template (WS-O task 2): structured input.
-EXAMPLES['live.viewers.plan'] = { stable: 'Stream: Rust night by ann. Roster: goosebot (a goose who loves croutons), bytebot (a pedantic compiler).', volatile: 'Transcript [1:34] it compiles!\nChat: bob: LETS GO', max_lines: 2, temperature: 0.9 };
+EXAMPLES['live.viewers.plan'] = {
+    stable: JSON.stringify({ bots: [{ bot: 'goosebot', persona: 'loves croutons' }, { bot: 'bytebot', persona: 'pedantic compiler' }] }),
+    volatile: JSON.stringify({
+        moment: { source: 'speech', kind: 'exclamation', salience: 0.85 },
+        transcript_last_minute: [{ age_sec: 3, text: 'it compiles!' }],
+        human_chat_style: { median_words: 3, emote_rate: 0.2, question_rate: 0.1 },
+    }),
+    max_lines: 2, temperature: 0.9,
+};
 EXAMPLES['live.viewers.reply'] = { stable: 'Stream: Rust night by ann. Roster: goosebot.', situation: 'ann is celebrating a build.', bot: 'goosebot', streamer_line: 'goosebot what do you think', max_words: 18 };
 EXAMPLES['live.viewers.fold'] = { channel_memory: 'croutons', personas: [{ username: 'goosebot', memory: '', lines: ['honk', 'croutons are soup confetti', 'compile faster'] }] };
 EXAMPLES['live.viewers.clone'] = { name: 'bob', overview: 'Hypes every build.', memory: '', samples: ['LETS GO', 'W'] };
@@ -258,6 +266,24 @@ t.test('translation of non-text short-circuits without a provider call', async (
     assert.strictEqual(r.body.run.status, 'succeeded');
     assert.strictEqual(r.body.run.output.reason, 'not_translatable');
     assert.strictEqual(r.body.run.provenance.provider, null);
+    assert.strictEqual(h.pool.stats.stub.calls, before);
+});
+
+t.test('zero viewer lines is quiet without a provider, and nine is outside the contract', async () => {
+    const workflow = 'live.viewers.plan';
+    const run = (max_lines) => request(h.base, 'POST', '/api/v1/runs?wait=5000', {
+        tok, body: { workflow, input: { ...EXAMPLES[workflow], max_lines } },
+    });
+    const before = h.pool.stats.stub.calls;
+    const quiet = await run(0);
+    assert.strictEqual(quiet.status, 201, quiet.text);
+    assert.strictEqual(quiet.body.run.status, 'succeeded', quiet.text);
+    assert.deepStrictEqual(quiet.body.run.output, { skip: true, notes: '', lines: [], threads_close: [] });
+    assert.strictEqual(quiet.body.run.provenance.provider, null);
+    assert.strictEqual(Number(quiet.body.run.usage.cost_usd), 0);
+    const over = await run(9);
+    assert.strictEqual(over.status, 422, over.text);
+    assert.strictEqual(over.body.code, 'input.invalid');
     assert.strictEqual(h.pool.stats.stub.calls, before);
 });
 
