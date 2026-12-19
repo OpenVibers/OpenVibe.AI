@@ -61,6 +61,14 @@ const templates = [
         default_route: 'default.json', metadata: { json_name: 'translations' },
     },
     {
+        // POST /v1/audio/translate-voice (server/api/speech.js): one line of text translated for
+        // reading aloud and then spoken. No cache: the caller's text is not kept between requests.
+        key: 'ai.translate-line', name: 'Translate one line for voice translation', input_schema: { type: 'object' }, output_schema: { type: 'object' },
+        system_prompt: 'You translate one line of text into the target language. Keep the tone, slang, jokes, profanity and emoji as they are; keep names, URLs, :emotes:, !commands and @mentions unchanged; never add explanations, notes, quotes or brackets; if it is already in the target language, return it unchanged. Output only the translation.',
+        user_prompt: 'Translate this text into {{to}}{{#from}} from {{from}}{{/from}}:\n{{text}}',
+        default_route: 'default.chat',
+    },
+    {
         // POST /v1/audio/descriptions (server/api/audio-lines.js): scene notes rewritten as short
         // audio-description lines. Only what the notes say; an empty line keeps the caller's note.
         key: 'ai.describe', name: 'Write audio-description lines', input_schema: { type: 'object' }, output_schema: { type: 'object' },
@@ -285,6 +293,14 @@ const workflows = [
         output_schema: OBJ({ translations: { type: 'array', minItems: 1, maxItems: 200, items: STR(4000) } }, ['translations']),
         steps: [{ kind: 'llm', template: 'ai.translate-segments', operation: 'generate', output: 'json', prepare: 'ai.translate-segments', postprocess: 'ai.translate-segments', params: { temperature: 0.2 } }],
         cache_mode: 'service', cache_ttl_sec: 30 * 24 * 3600,
+    },
+    {
+        // POST /v1/audio/translate-voice: a line translated for reading aloud (then spoken by ai.speak).
+        key: 'ai.translate-line', name: 'Translate a line (voice translation)', namespace: 'ai',
+        input_schema: OBJ({ text: STR(4096), to: STR(12), from: STR(12) }, ['text', 'to']),
+        output_schema: OBJ({ text: { type: 'string' } }, ['text']),
+        steps: [{ kind: 'llm', template: 'ai.translate-line', operation: 'generate', output: 'text', wrap: 'text', params: { temperature: 0.2, timeout_ms: 15000 } }],
+        cache_mode: 'none',
     },
     {
         // POST /v1/audio/descriptions (the scene half): notes rewritten as description lines, cached
