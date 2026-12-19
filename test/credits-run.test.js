@@ -213,9 +213,12 @@ function brokeredEnv(billing, env = {}) {
 let sharedH = null;
 let sharedStop = null;
 async function resetShared(h) {
-    for (const table of ['runs', 'requests', 'usage_daily', 'usage_sample_outbox', 'event_outbox', 'credit_settle_queue', 'spend_consents', 'spend_task_spend', 'run_budgets', 'cache_entries', 'provider_health', 'provider_circuits', 'provider_stats_daily', 'placement_state', 'usage_counters']) {
+    for (const table of ['runs', 'requests', 'usage_daily', 'usage_sample_outbox', 'event_outbox', 'credit_settle_queue', 'spend_consents', 'spend_task_spend', 'run_budgets', 'cache_entries', 'provider_health', 'provider_circuits', 'provider_failure_counts', 'provider_stats_daily', 'placement_state', 'route_decisions', 'usage_counters', 'audit_log']) {
         await h.db.prepare(`DELETE FROM ${table}`).run();
     }
+    await h.db.prepare("DELETE FROM models WHERE provider_key IN (SELECT key FROM providers WHERE origin = 'admin')").run();
+    await h.db.prepare("DELETE FROM providers WHERE origin = 'admin'").run();
+    await h.db.prepare("DELETE FROM routes WHERE created_by <> 'seed'").run();
 }
 async function bootWith(billing, env = {}) {
     if (Object.keys(env).length > 0) return freshBootWith(billing, env);
@@ -430,14 +433,18 @@ t.test('an abort mid-stream settles the partial usage, never a release', async (
     const billing = await fakeBilling();
     const up = await upstream('slow');
     const h = await bootWith(billing);
+    const controller = new AbortController();
+    let res = null;
+    let reader = null;
+    let runId = null;
     try {
         await seed(h, up);
-        const res = await fetch(`${h.base}/v1/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${producer}`, 'Content-Type': 'application/json' }, body: JSON.stringify({
+        res = await fetch(`${h.base}/v1/chat/completions`, { method: 'POST', signal: controller.signal, headers: { Authorization: `Bearer ${producer}`, 'Content-Type': 'application/json' }, body: JSON.stringify({
             stream: true, messages: [{ role: 'user', content: 'stream please' }] }) });
         assert.strictEqual(res.status, 200);
-        const runId = res.headers.get('x-openvibe-run-id');
+        runId = res.headers.get('x-openvibe-run-id');
         assert.match(String(runId), /^run_/);
-        const reader = res.body.getReader();
+        reader = res.body.getReader();
         const { value } = await reader.read();
         assert.ok(value && value.length > 0, 'a first chunk arrived');
         // The cancel route takes first-party service tokens (ai.workflow.manage), not app tokens.
@@ -462,7 +469,19 @@ t.test('an abort mid-stream settles the partial usage, never a release', async (
         const settleCall = billing.calls.filter((c) => c.path.endsWith('/settle'))[0];
         assert.ok(settleCall.body.usage.output_tokens > 0, `partial output was settled (${JSON.stringify(settleCall.body.usage)})`);
         assert.ok(BigInt([...billing.settlements.values()][0].charge_nano_usd) > 0n);
-    } finally { await h.stop(); await up.close(); await billing.close(); }
+    } finally {
+        // Even after a failed assertion, close the response and let every in-flight run unwind before the next
+        // shared test resets Billing and the database.
+        controller.abort();
+        if (reader) await reader.cancel().catch(() => {});
+        await up.close();
+        for (const inflight of [...h.runs.inflight.values()]) {
+            inflight.controller.abort();
+            if (typeof inflight.release === 'function') inflight.release();
+        }
+        await Promise.allSettled([...h.runs.inflight.values()].map((inflight) => inflight.promise));
+        await billing.close();
+    }
 });
 
 t.test('one settle per request, even when the request is retried with the same request id', async () => {
