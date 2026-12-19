@@ -253,6 +253,30 @@ t.test('two providers on one capability: the cheaper is chosen; a circuit-open o
     await ok.close(); await flaky.close();
 });
 
+t.test('a provider disabled during an earlier attempt is not dispatched to by the fallback', async () => {
+    // Dispatch-time reads stay fresh (the planning pass may snapshot the pool): the fallback
+    // re-reads the provider row, so a disable landing while the primary fails keeps the
+    // fallback from ever being called.
+    const pricey = await seamServer(() => ({ text: 'pricey answer', model: 'm-pricey', usage: { input: 3, output: 2 } }));
+    const flaky = await seamServer(async () => {
+        await h.registry.upsertProvider({ key: 'pricey', status: 'disabled' }, { actor: 'test' });
+        return { status: 500, body: { error: 'boom' } };
+    });
+    try {
+        for (const [key, url, model] of [['flaky', flaky.url, 'm-flaky'], ['pricey', pricey.url, 'm-pricey']]) {
+            assert.strictEqual((await request(h.base, 'POST', '/api/v1/providers', { tok, body: { key, kind: 'http', auth_mode: 'none', base_url: url, default_model: model, capabilities: ['chat'] } })).status, 201, key);
+            assert.strictEqual((await request(h.base, 'POST', '/api/v1/models', { tok, body: { provider_key: key, model_key: model, type: 'chat', cost: { in_per_mtok: 9, out_per_mtok: 9, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } } })).status, 201, key);
+        }
+        assert.strictEqual((await request(h.base, 'POST', '/api/v1/routes/test.dispatch-fresh/versions', { tok, body: { primary: { provider: 'flaky', model: 'm-flaky' }, fallbacks: [{ provider: 'pricey', model: 'm-pricey' }] } })).status, 201);
+        const route = await h.registry.resolveRoute('test.dispatch-fresh');
+        let err = null;
+        try { await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'hi' }], timeoutMs: 3000 }, { routeKey: route.key, routeVersion: route.version }); } catch (e) { err = e; }
+        assert.ok(err, 'nothing eligible answers once the fallback is disabled');
+        assert.strictEqual(pricey.calls, 0, 'the disabled fallback was never dispatched to');
+        assert.strictEqual(flaky.calls, 1);
+    } finally { await flaky.close(); await pricey.close(); }
+});
+
 t.test('an invalid offer fails closed before reaching the planner', async () => {
     const r = await h.registry.resolveRoute('test.pool-cheap');
     const originalListProviders = h.registry.listProviders;

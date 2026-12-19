@@ -377,10 +377,10 @@ t.test('a batch over the cap is refused, and nothing is stored', async () => {
     } finally { await h.stop(); }
 });
 
-async function teardown() {
-    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+// Strict cleanup: the shared boot and stub are stopped as a test, so a teardown failure fails
+// the file (the suite runner's own exit path then closes the shared database, also strictly).
+t.test('shutdown', async () => {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop(); }
     if (billingServer) await new Promise((r) => { billingServer.closeAllConnections?.(); billingServer.close(() => r()); });
-}
-const realExit = process.exit.bind(process);
-process.exit = (code) => { teardown().finally(() => realExit(code)); };
+});
 t.run();
