@@ -29,10 +29,10 @@ const LOUD_LU = 6;             // "loud": the momentary level this far above the
 const LIMIT = { changes: 300, scenes: 300, black: 200, frozen: 200, silence: 500, peaks: 50, minutes: 600, highlights: 10, segments: 5000, text: 200000 };
 const r2 = (n) => Math.round(n * 100) / 100;
 /** SHA-256 of a downloaded media file, streamed (never held whole in memory). */
-function sha256File(file) {
+function sha256File(file, signal) {
     return new Promise((resolve, reject) => {
         const h = crypto.createHash('sha256');
-        const s = fs.createReadStream(file);
+        const s = fs.createReadStream(file, signal ? { signal } : {});
         s.on('data', (c) => h.update(c));
         s.on('end', () => resolve(h.digest('hex')));
         s.on('error', reject);
@@ -435,18 +435,21 @@ function createMediaAnalysis({ registry, pool, fetcher, quotas, config = {}, spa
         const expectHash = typeof input.media_sha256 === 'string' && /^[0-9a-f]{64}$/.test(input.media_sha256) ? input.media_sha256 : null;
         const streamed = ma.stream !== false && !expectHash;
         let file; let handle = null; let mediaSha256 = null;
-        if (streamed) {
-            handle = await reader().register(fetcher.mediaUrlOf(input));
-            file = handle.url;
-        } else {
-            const dir = work();
-            ({ file } = await fetcher.loadMediaToFile(input, { signal: ctx.signal, maxBytes: roomFor(dir), timeoutMs: ma.fetchTimeoutMs, dir }));
-            if (expectHash) {
-                mediaSha256 = await sha256File(file);
-                if (mediaSha256 !== expectHash) throw new AiError(422, 'media.hash_mismatch', `the media bytes changed before analysis (expected sha256 ${expectHash}, got ${mediaSha256})`);
-            }
-        }
+        // Ingest lives INSIDE the cleanup try: a hash-read failure or a mismatch
+        // throw must release the handle / unlink the download like any other exit.
         try {
+            if (streamed) {
+                handle = await reader().register(fetcher.mediaUrlOf(input));
+                file = handle.url;
+            } else {
+                const dir = work();
+                ({ file } = await fetcher.loadMediaToFile(input, { signal: ctx.signal, maxBytes: roomFor(dir), timeoutMs: ma.fetchTimeoutMs, dir }));
+                if (expectHash) {
+                    mediaSha256 = await sha256File(file, ctx.signal);
+                    if (mediaSha256 !== expectHash) throw new AiError(422, 'media.hash_mismatch', `the media bytes changed before analysis (expected sha256 ${expectHash}, got ${mediaSha256})`);
+                }
+            }
+            if (ctx.signal && ctx.signal.aborted) throw new AiError(499, 'run.cancelled', 'cancelled');
             const info = await probe(file, ctx.signal);
             if (!info.video && !info.audio) throw new AiError(422, 'media.unreadable', 'the file has no audio or video stream');
             const seconds = input.seconds ? Math.min(input.seconds, info.duration || input.seconds) : 0;
@@ -512,4 +515,4 @@ function createMediaAnalysis({ registry, pool, fetcher, quotas, config = {}, spa
     return { step };
 }
 
-module.exports = { createMediaAnalysis, createSignalParser, parseSignals, scenesOf, highlightsOf, speechRatio, extractive, sentences, clock, framesAt, frameAnswer, tagsOf };
+module.exports = { createMediaAnalysis, createSignalParser, parseSignals, scenesOf, highlightsOf, speechRatio, extractive, sentences, clock, framesAt, frameAnswer, tagsOf, sha256File };

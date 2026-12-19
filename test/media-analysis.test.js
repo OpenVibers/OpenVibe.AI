@@ -73,6 +73,18 @@ t.test('the parser reads every filter\'s lines; loud means well above the typica
     assert.ok(ja.some((x) => x.reasons.includes('speech')), 'speech is measured in time, so a language without spaces counts');
 });
 
+t.test('sha256File hashes the file and respects cancellation', async () => {
+    const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'ov-ai-sha-'));
+    try {
+        const p = path.join(dir, 'bytes.bin');
+        fs.writeFileSync(p, 'abc');
+        assert.strictEqual(await ma.sha256File(p), require('crypto').createHash('sha256').update('abc').digest('hex'));
+        const ctl = new AbortController();
+        ctl.abort();
+        await assert.rejects(ma.sha256File(p, ctl.signal), 'an aborted hash read rejects instead of completing');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 t.test('whisper reports the language it detected, not "auto"', async () => {
     if (!HAS_FFMPEG) return console.log('media-analysis whisper language: skipped (no ffmpeg/ffprobe)');
     const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'ov-ai-whisper-'));
@@ -136,6 +148,7 @@ t.test('a real run: signals, scenes, highlights with evidence, and the local mod
         const rBad = await run(h, { media_sha256: '0'.repeat(64) });
         assert.strictEqual(rBad.body.run.status, 'failed', 'mismatched bytes refuse the run');
         assert.strictEqual(rBad.body.run.error && rBad.body.run.error.code, 'media.hash_mismatch');
+        assert.deepStrictEqual(fs.readdirSync(work).filter((f) => f.startsWith('openvibe-ai-media-')), [], 'hash mismatch cleans up the downloaded file');
     } finally { await h.stop(); await local.close(); }
 });
 
