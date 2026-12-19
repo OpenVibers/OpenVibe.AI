@@ -11,6 +11,15 @@ const { createCommunity } = require('../server/community');
 const { buildReceipt } = require('../server/exchange/receipts');
 
 const t = suite('community-endpoints');
+let sharedH = null;
+async function getH() {
+    if (!sharedH) {
+        sharedH = await boot({ env: { AI_COMMUNITY: 'false' } });
+        sharedH.stop = async () => {};
+    }
+    for (const table of ['community_endpoint_offers', 'community_offers', 'community_usage', 'community_kudos_ledger']) await sharedH.db.prepare(`DELETE FROM ${table}`).run();
+    return sharedH;
+}
 const OWNER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
 const OTHER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B2';
 const silent = { log() {}, warn() {}, error() {} };
@@ -73,7 +82,7 @@ t.test('the URL guard is https, a public host name, 443/8443 — never an addres
 });
 
 t.test('the registration checks models, hours, time zone, price, concurrency and audience', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const store = storeFor(h.db);
         const bad = [
@@ -95,7 +104,7 @@ t.test('the registration checks models, hours, time zone, price, concurrency and
 });
 
 t.test('a name that answers a private address is refused by the connection lookup', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const lookup = (host, options, cb) => cb(null, [{ address: '10.1.2.3', family: 4 }]);
         const store = storeFor(h.db, { lookup });
@@ -106,7 +115,7 @@ t.test('a name that answers a private address is refused by the connection looku
 });
 
 t.test('a redirect is judged again: to a private address it is refused', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         for (const location of ['https://127.0.0.1/v1/chat/completions', 'https://[::1]/v1/chat/completions', 'https://169.254.169.254/v1/chat/completions']) {
             const transport = async () => ({ status: 307, headers: { location }, body: '' });
@@ -125,7 +134,7 @@ t.test('a redirect is judged again: to a private address it is refused', async (
 });
 
 t.test('a dispatch carries no buyer identity and no caller field beyond the request itself', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const fake = fakeEndpoint();
         const store = storeFor(h.db, { transport: fake.transport });
@@ -143,7 +152,7 @@ t.test('a dispatch carries no buyer identity and no caller field beyond the requ
 });
 
 t.test('a registered endpoint joins the router: canaries first, free tier until verified, then a labelled answer', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const fake = fakeEndpoint();
         const store = storeFor(h.db, { transport: fake.transport });
@@ -175,7 +184,7 @@ t.test('a registered endpoint joins the router: canaries first, free tier until 
 });
 
 t.test('a wrong canary answer or a fingerprint mismatch fails verification and stops traffic', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         for (const fake of [fakeEndpoint({ canary: false }), fakeEndpoint({ model: 'some-other-model' })]) {
             const store = storeFor(h.db, { transport: fake.transport });
@@ -193,7 +202,7 @@ t.test('a wrong canary answer or a fingerprint mismatch fails verification and s
 });
 
 t.test('a request on the seller\'s own account is self-served and earns 0', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const fake = fakeEndpoint();
         const store = storeFor(h.db, { transport: fake.transport });
@@ -229,7 +238,7 @@ t.test('a request that opts in reaches the endpoint through the OpenAI route and
 });
 
 t.test('about 1% of endpoint answers are re-run on a trusted peer and compared', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const calls = [];
         const transport = async ({ url, body }) => {
@@ -259,7 +268,7 @@ t.test('about 1% of endpoint answers are re-run on a trusted peer and compared',
 });
 
 t.test('the seller\'s concurrency is respected: over it the router falls back', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         let release;
         const gate = new Promise((r) => { release = r; });

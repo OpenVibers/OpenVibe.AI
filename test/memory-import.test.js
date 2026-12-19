@@ -7,6 +7,21 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const { boot, request, suite, privateKey, ISSUER } = require('./helpers');
+
+// One booted service for the file's same-key tests; the clock is mutable for the expiry tests.
+let nowMs = Date.now();
+let sharedH = null;
+async function getH() {
+    if (!sharedH) {
+        sharedH = await boot({ env: { AI_MEMORY_KEY: KEY, AI_MEMORY_JOBS: 'true' }, clock: { now: () => nowMs } });
+        sharedH.stop = async () => {};
+    }
+    for (const table of ['memory_imports', 'memory_items', 'memory_reads', 'memory_profiles']) {
+        await sharedH.db.prepare(`DELETE FROM ${table}`).run();
+    }
+    nowMs = Date.now();
+    return sharedH;
+}
 const { makeZip } = require('./fixtures/zip');
 
 const t = suite('memory-import');
@@ -83,7 +98,7 @@ const geminiExport = () => makeZip({
 });
 
 t.test('the walkthroughs are person-only and carry the three providers and the prompt', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getH();
     try {
         const r = await request(h.base, 'GET', '/api/v1/memory/import/providers', { tok: userToken(A) });
         assert.equal(r.status, 200);
@@ -96,7 +111,7 @@ t.test('the walkthroughs are person-only and carry the three providers and the p
 });
 
 t.test('the multipart form Codes forwards is parsed here: a zip with its provider, and a pasted answer', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getH();
     try {
         const who = userToken(A);
         const zip = multipartBody({ provider: 'chatgpt' }, { name: 'export.zip', data: chatgptExport() });
@@ -114,7 +129,7 @@ t.test('the multipart form Codes forwards is parsed here: a zip with its provide
 });
 
 t.test('a ChatGPT zip previews redacted candidates, stores no note, and seals the draft', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getH();
     try {
         const who = userToken(A);
         const before = await h.db.prepare('SELECT COUNT(*) AS n FROM memory_items WHERE owner = ?').get(`user:${A}`);
@@ -140,7 +155,7 @@ t.test('a ChatGPT zip previews redacted candidates, stores no note, and seals th
 });
 
 t.test('the commit keeps only the ticked cells, and the left-out ones are not stored', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getH();
     try {
         const who = userToken(A);
         const zip = makeZip({
@@ -168,7 +183,7 @@ t.test('the commit keeps only the ticked cells, and the left-out ones are not st
 });
 
 t.test('Claude saved memories come first, and a Gemini Takeout activity file is found on its own', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getH();
     try {
         const who = userToken(A);
         const claude = await upload(h.base, '/api/v1/memory/import/preview', who, claudeExport());
@@ -188,7 +203,7 @@ t.test('Claude saved memories come first, and a Gemini Takeout activity file is 
 });
 
 t.test('a pasted extraction answer is parsed by its bullets and labels', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getH();
     try {
         const who = userToken(A);
         const out = await request(h.base, 'POST', '/api/v1/memory/import/preview', {
@@ -205,8 +220,7 @@ t.test('a pasted extraction answer is parsed by its bullets and labels', async (
 });
 
 t.test('a service token cannot preview or commit, another person cannot open the draft, and expiry is a 410', async () => {
-    let now = Date.now();
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY }, clock: { now: () => now } });
+    const h = await getH();
     try {
         const who = userToken(A, 5 * 3600);
         const service = require('./helpers').token('codes', ['ai.memory.write']);
@@ -216,19 +230,18 @@ t.test('a service token cannot preview or commit, another person cannot open the
         const id = preview.body.import.id;
         const other = await request(h.base, 'POST', `/api/v1/memory/import/${id}/commit`, { tok: userToken(B), body: { keep: ['k1'] } });
         assert.deepStrictEqual([other.status, other.body.code], [404, 'import.not_found']);
-        now += 3 * 60 * 60 * 1000;
+        nowMs += 3 * 60 * 60 * 1000;
         const late = await request(h.base, 'POST', `/api/v1/memory/import/${id}/commit`, { tok: who, body: { keep: ['k1'] } });
         assert.deepStrictEqual([late.status, late.body.code], [410, 'import.expired']);
     } finally { await h.stop(); }
 });
 
 t.test('the maintenance loop sweeps a draft that expired while its person was away', async () => {
-    let now = Date.now();
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY, AI_MEMORY_JOBS: 'true' }, clock: { now: () => now } });
+    const h = await getH();
     try {
         const preview = await upload(h.base, '/api/v1/memory/import/preview', userToken(A), chatgptExport());
         assert.equal(preview.status, 200);
-        now += 3 * 60 * 60 * 1000;
+        nowMs += 3 * 60 * 60 * 1000;
         const run = await h.memoryJobs.runOnce();
         assert.equal(run.drafts, 1, 'the sweep counted the draft');
         const rows = await h.db.prepare('SELECT COUNT(*) AS n FROM memory_imports WHERE owner = ?').get(`user:${A}`);
@@ -237,7 +250,7 @@ t.test('the maintenance loop sweeps a draft that expired while its person was aw
 });
 
 t.test('a file that is not a zip is a 422, never a 500, and an unsupported zip says what is missing', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
+    const h = await getH();
     try {
         const who = userToken(A);
         const bad = await upload(h.base, '/api/v1/memory/import/preview', who, Buffer.from('not a zip at all'));
