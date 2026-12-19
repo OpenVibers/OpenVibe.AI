@@ -43,6 +43,7 @@ const workflows = [
             type: 'object', additionalProperties: false, required: [],
             properties: {
                 media: MEDIA_REF, media_url: STR(2048),
+                media_sha256: { type: 'string', pattern: '^[0-9a-f]{64}$', description: 'expected sha256 of the bytes at media_url: when given, the file is downloaded and hashed at ingest and a mismatch refuses the run; the output names the hash actually ingested' },
                 language: { type: 'string', pattern: '^(auto|[a-z]{2})$' },
                 seconds: { type: 'integer', minimum: 0, maximum: 36000, description: 'analyse at most this many seconds from the start (0: all)' },
                 allow_paid: { type: 'boolean', description: 'a paid provider may write the overview when no local model can and a budget allows it' },
@@ -54,6 +55,7 @@ const workflows = [
             required: ['duration_seconds', 'analyzed_seconds', 'streams', 'signals', 'scenes', 'transcript', 'speech_ratio', 'highlights', 'overview', 'gaps'],
             properties: {
                 duration_seconds: NUM, analyzed_seconds: NUM,
+                media_sha256: { type: ['string', 'null'], description: 'sha256 of the bytes actually ingested (only when media_sha256 was supplied)' },
                 streams: { type: 'object', additionalProperties: false, required: ['video', 'audio'], properties: { video: { type: 'boolean' }, audio: { type: 'boolean' } } },
                 signals: {
                     type: 'object', additionalProperties: false, required: ['scene_changes', 'black', 'frozen', 'silence', 'loudness'],

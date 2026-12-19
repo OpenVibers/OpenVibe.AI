@@ -126,6 +126,16 @@ t.test('a real run: signals, scenes, highlights with evidence, and the local mod
         // Streamed through the loopback reader (the default): nothing was written to disk.
         const work = path.join(h.dir, 'media-tmp');
         assert.deepStrictEqual(fs.existsSync(work) ? fs.readdirSync(work).filter((f) => f.startsWith('openvibe-ai-media-')) : [], [], 'nothing downloaded');
+        // Ingest identity (#692): an expected hash forces a download, verifies the
+        // bytes before analysis, and reports the hash actually ingested; wrong
+        // bytes refuse the run instead of analysing a different version.
+        const expectHash = require('crypto').createHash('sha256').update(FIXTURE).digest('hex');
+        const rHash = await run(h, { media_sha256: expectHash });
+        assert.strictEqual(rHash.body.run.status, 'succeeded', JSON.stringify(rHash.body.run.error));
+        assert.strictEqual(rHash.body.run.output.media_sha256, expectHash, 'the ingested bytes are hashed at ingest');
+        const rBad = await run(h, { media_sha256: '0'.repeat(64) });
+        assert.strictEqual(rBad.body.run.status, 'failed', 'mismatched bytes refuse the run');
+        assert.strictEqual(rBad.body.run.error && rBad.body.run.error.code, 'media.hash_mismatch');
     } finally { await h.stop(); await local.close(); }
 });
 

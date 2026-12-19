@@ -17,6 +17,7 @@
  *
  * One analysis runs at a time on this host; the others wait their turn.
  */
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -27,6 +28,16 @@ const WINDOW = 30;             // highlight window, seconds
 const LOUD_LU = 6;             // "loud": the momentary level this far above the programme's typical (median) level
 const LIMIT = { changes: 300, scenes: 300, black: 200, frozen: 200, silence: 500, peaks: 50, minutes: 600, highlights: 10, segments: 5000, text: 200000 };
 const r2 = (n) => Math.round(n * 100) / 100;
+/** SHA-256 of a downloaded media file, streamed (never held whole in memory). */
+function sha256File(file) {
+    return new Promise((resolve, reject) => {
+        const h = crypto.createHash('sha256');
+        const s = fs.createReadStream(file);
+        s.on('data', (c) => h.update(c));
+        s.on('end', () => resolve(h.digest('hex')));
+        s.on('error', reject);
+    });
+}
 const clock = (s) => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60; return (h ? `${h}:${String(m).padStart(2, '0')}` : String(m)) + `:${String(x).padStart(2, '0')}`; };
 
 /** A line-by-line parser of the filters' log (a long VOD logs tens of MB, so it is never buffered whole). */
@@ -415,14 +426,25 @@ function createMediaAnalysis({ registry, pool, fetcher, quotas, config = {}, spa
 
     async function analyse(stepDef, input, wf, runRow, ctx) {
         const gaps = [];
-        const streamed = ma.stream !== false;
-        let file; let handle = null;
+        // Ingest identity (#692): a caller that captured the exact bytes' content
+        // hash gets them verified HERE, at ingest -- the file is downloaded
+        // (never streamed pass-by-pass, where each pass could re-fetch different
+        // bytes) and hashed before anything reads it, so a re-cut between the
+        // caller's capture and this run fails the run instead of producing a
+        // transcript of a different version.
+        const expectHash = typeof input.media_sha256 === 'string' && /^[0-9a-f]{64}$/.test(input.media_sha256) ? input.media_sha256 : null;
+        const streamed = ma.stream !== false && !expectHash;
+        let file; let handle = null; let mediaSha256 = null;
         if (streamed) {
             handle = await reader().register(fetcher.mediaUrlOf(input));
             file = handle.url;
         } else {
             const dir = work();
             ({ file } = await fetcher.loadMediaToFile(input, { signal: ctx.signal, maxBytes: roomFor(dir), timeoutMs: ma.fetchTimeoutMs, dir }));
+            if (expectHash) {
+                mediaSha256 = await sha256File(file);
+                if (mediaSha256 !== expectHash) throw new AiError(422, 'media.hash_mismatch', `the media bytes changed before analysis (expected sha256 ${expectHash}, got ${mediaSha256})`);
+            }
         }
         try {
             const info = await probe(file, ctx.signal);
@@ -475,7 +497,7 @@ function createMediaAnalysis({ registry, pool, fetcher, quotas, config = {}, spa
             const seen = sight ? sight.seen : [];
             const ov = await overview({ step: stepDef, input, wf, run: runRow, ctx, facts, highlights, transcript, gaps, seen });
             const output = {
-                duration_seconds: r2(info.duration), analyzed_seconds: duration, streams,
+                duration_seconds: r2(info.duration), analyzed_seconds: duration, streams, media_sha256: mediaSha256,
                 signals, scenes, transcript, speech_ratio: ratio, highlights, overview: ov.overview, gaps: gaps.slice(0, 20),
             };
             if (sight) { output.seen = seen; output.tags = tagsOf(seen); }
