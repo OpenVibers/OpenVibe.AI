@@ -6,7 +6,7 @@
  */
 const assert = require('assert');
 const crypto = require('crypto');
-const { boot, request, suite, privateKey, ISSUER } = require('./helpers');
+const { boot, request, suite, privateKey, ISSUER, closeSharedDatabase } = require('./helpers');
 
 // One booted service for the file's same-key tests; the clock is mutable for the expiry tests.
 let nowMs = Date.now();
@@ -266,8 +266,26 @@ t.test('a file that is not a zip is a 422, never a 500, and an unsupported zip s
 });
 
 async function teardown() {
-    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+    const errors = [];
+    if (sharedStop) {
+        const stop = sharedStop;
+        sharedStop = null;
+        try { await stop(); } catch (err) { errors.push(err); }
+    }
+    try { await closeSharedDatabase(); } catch (err) { errors.push(err); }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'teardown failed');
 }
 const realExit = process.exit.bind(process);
-process.exit = (code) => { teardown().finally(() => realExit(code)); };
+process.exit = (code) => {
+    teardown().then(
+        () => realExit(code),
+        (err) => {
+            const flatten = (e) => (e && Array.isArray(e.errors) && e.errors.length ? e.errors.flatMap(flatten) : [e]);
+            const causes = flatten(err);
+            console.error(`teardown failed${causes.length > 1 ? ` (${causes.length} cleanup errors)` : ''}:`);
+            for (const cause of causes) console.error(cause && cause.stack ? cause.stack : String(cause));
+            realExit(code || 1);
+        },
+    );
+};
 t.run();

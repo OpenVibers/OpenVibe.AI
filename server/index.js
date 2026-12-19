@@ -391,45 +391,57 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         log.log(`[ai] shared provider: ${shared.kind} ${shared.status}, credentials ${registry.publicProvider(shared).credentials}; stub fallback ${config.stubFallback ? 'on' : 'off'}`);
     }
 
-    async function close() {
-        clearInterval(housekeeping);
-        if (gpuReconciler) clearInterval(gpuReconciler);
-        balance.stop();
-        if (creditTimer) clearInterval(creditTimer);
-        if (benchSubscription) benchSubscription.stop();
-        if (accountSubscription) accountSubscription.stop();
-        userModules.stop();
-        memoryJobs.stop();
-        if (memorySharing) memorySharing.stop();
-        priceBook.stop();
-        await modelSync.stop();
-        await modelDiscovery.stop();
-        await measuredMetrics.stop();
-        await observations.stop();
-        gpuMarket.stop();
-        refusal.stop();
-        willingness.stop();
-        abliterationTax.stop();
-        batches.stop();
-        batcher.stop();
-        webhooks.stop();
-        if (app.locals.searchMonitors) app.locals.searchMonitors.stop();
-        if (app.locals.searchBatches) app.locals.searchBatches.stop();
-        if (app.locals.searchLists) app.locals.searchLists.stop();
-        if (app.locals.searchResearch) app.locals.searchResearch.stop();
-        if (credits) credits.stopSettlements();
-        if (jwks) jwks.stop();
-        if (server) {
-            server.closeAllConnections?.();
-            await new Promise(resolve => server.close(() => resolve()));
+    /**
+     * Close the service. When gracefulStop owns the HTTP drain (`http: false`), this only finishes the
+     * non-HTTP cleanup; otherwise it closes the listening server too. Every step is attempted even if an
+     * earlier one fails, and all failures are surfaced at the end.
+     */
+    async function close({ http = true } = {}) {
+        const errors = [];
+        const attempt = async (fn) => { try { await fn(); } catch (err) { errors.push(err); } };
+        await attempt(() => clearInterval(housekeeping));
+        await attempt(() => { if (gpuReconciler) clearInterval(gpuReconciler); });
+        await attempt(() => balance.stop());
+        await attempt(() => { if (creditTimer) clearInterval(creditTimer); });
+        await attempt(() => { if (benchSubscription) benchSubscription.stop(); });
+        await attempt(() => { if (accountSubscription) accountSubscription.stop(); });
+        await attempt(() => userModules.stop());
+        await attempt(() => memoryJobs.stop());
+        await attempt(() => { if (memorySharing) memorySharing.stop(); });
+        await attempt(() => priceBook.stop());
+        await attempt(() => modelSync.stop());
+        await attempt(() => modelDiscovery.stop());
+        await attempt(() => measuredMetrics.stop());
+        await attempt(() => observations.stop());
+        await attempt(() => gpuMarket.stop());
+        await attempt(() => refusal.stop());
+        await attempt(() => willingness.stop());
+        await attempt(() => abliterationTax.stop());
+        await attempt(() => batches.stop());
+        await attempt(() => batcher.stop());
+        await attempt(() => webhooks.stop());
+        await attempt(() => { if (app.locals.searchMonitors) app.locals.searchMonitors.stop(); });
+        await attempt(() => { if (app.locals.searchBatches) app.locals.searchBatches.stop(); });
+        await attempt(() => { if (app.locals.searchLists) app.locals.searchLists.stop(); });
+        await attempt(() => { if (app.locals.searchResearch) app.locals.searchResearch.stop(); });
+        await attempt(() => { if (credits) credits.stopSettlements(); });
+        await attempt(() => { if (jwks) jwks.stop(); });
+        if (http && server) {
+            await attempt(() => new Promise((resolve, reject) => {
+                server.closeAllConnections?.();
+                server.close((err) => (err ? reject(err) : resolve()));
+            }));
         }
-        await runs.drain();
-        await require('./events').stop();   // after the runs: their last ai.run.* rows are queued first
-        await require('./usage-samples').stop();   // the readings the runs queued get one last send; unsent rows wait for the next start
-        const w = await pool.adapter('whisper');
-        if (w && w.adapter.killActive) w.adapter.killActive();
-        await tiers.close();
-        if (!givenDb) await db.close();
+        await attempt(() => runs.drain());
+        await attempt(() => require('./events').stop());   // after the runs: their last ai.run.* rows are queued first
+        await attempt(() => require('./usage-samples').stop());   // the readings the runs queued get one last send; unsent rows wait for the next start
+        await attempt(async () => {
+            const w = await pool.adapter('whisper');
+            if (w && w.adapter.killActive) w.adapter.killActive();
+        });
+        await attempt(() => tiers.close());
+        if (!givenDb) await attempt(() => db.close());
+        if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'ai service close failed');
     }
 
     return { spendConsents, config, db, registry, pool, quotas, tiers, cache, fetcher, engine, runs, keys, keyLoaded, auth, app, server, choices, bench, benchEvents, memory, memoryJobs, memoryServices, memorySharing, priceBook, modelSync, modelDiscovery, refusal, willingness, abliterationTax, batches, batcher, credits: creditsRef, settings, vault, community, endpoints, webhooks, gpus, gpuMarket, supply, abuse, ownEndpoints, close };
@@ -445,7 +457,9 @@ if (require.main === module) {
         // class each minute, stored in this service's telemetry_samples table; rows older than 14 days go daily.
         telemetry.init({ service: 'ai', sink: createPgTelemetrySink({ db: handles.db, log: console }), skipPrefixes: ['/shared'], intervalMs: 60_000 });
         const telemetryRetention = startTelemetryRetention({ db: handles.db, log: console, olderThanDays: 14 });
-        gracefulStop({ name: 'ai', server: handles.server, handles, drainMs: 8000, deadlineMs: 10000, stop: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); }] });
+        // gracefulStop owns the HTTP drain (server); close only the non-HTTP handles afterwards so
+        // the listening socket is never closed twice (which rejects with ERR_SERVER_NOT_RUNNING).
+        gracefulStop({ name: 'ai', server: handles.server, handles: [{ close: () => handles.close({ http: false }) }], drainMs: 8000, deadlineMs: 10000, stop: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); }] });
     }).catch((err) => {
         console.error(`[ai] failed to start: ${err.stack || err}`);
         process.exit(1);

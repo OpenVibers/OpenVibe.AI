@@ -116,13 +116,55 @@ async function sharedBaseline() {
     sharedState = await sharedInit;
     return sharedState;
 }
-// A process exit while the shared PGlite database is still open must not keep the test process alive.
+// The pinned SDK's test-db wrapper catches native close failures before disposing fixture
+// resources (including PostgreSQL's schema and lease). Observe the strict result while
+// letting that wrapper finish cleanup, with just one actual native close per handle.
+async function closeOwnedTestDatabase(testdb) {
+    const db = testdb.db;
+    if (!db || typeof db.close !== 'function') return await testdb.close();
+    const nativeClose = db.close;
+    let closing;
+    const closeOnce = () => closing || (closing = Promise.resolve().then(() => nativeClose.call(db)));
+    const errors = [];
+    db.close = closeOnce;
+    try {
+        try { await closeOnce(); } catch (err) { errors.push(err); }
+        try { await testdb.close(); } catch (err) { if (!errors.includes(err)) errors.push(err); }
+    } finally {
+        db.close = nativeClose;
+    }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'test database close failed');
+}
+
+// Close the shared PGlite baseline once per suite and let callers await its rejection. A normal
+// event-loop exit also awaits it (beforeExit) instead of starting an unawaited close at 'exit'.
+let sharedClose = null;
+async function closeSharedDatabase() {
+    if (sharedClose) return await sharedClose;
+    sharedClose = (async () => {
+        const pending = sharedInit;
+        sharedInit = null;
+        const state = sharedState || (pending ? await pending.catch(() => null) : null);
+        sharedState = null;
+        if (!state) return;
+        state.busy = false;
+        state.lease = null;
+        await closeOwnedTestDatabase(state.testdb);
+    })();
+    // Keep the rejection on the cached promise for every awaiting caller; do not create an
+    // unhandled rejection before the first caller attaches.
+    sharedClose.catch(() => {});
+    return await sharedClose;
+}
 function releaseSharedAtExit() {
     if (process._ovAiBaselineHooked) return;
     process._ovAiBaselineHooked = true;
-    process.once('exit', () => {
-        const state = sharedState;
-        if (state && state.testdb && typeof state.testdb.close === 'function') state.testdb.close().catch(() => {});
+    process.once('beforeExit', async () => {
+        try { await closeSharedDatabase(); }
+        catch (err) {
+            console.error(`shared database close failed: ${err && err.stack ? err.stack : err}`);
+            process.exitCode = 1;
+        }
     });
 }
 
@@ -229,9 +271,14 @@ async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFe
         stop: async () => {
             if (stopped) return;
             stopped = true;
-            try { await h.close(); } catch (err) { if (!shared) throw err; }
-            if (shared) { if (sharedRef && sharedRef.lease === sharedLease) { sharedRef.busy = false; sharedRef.lease = null; } }
-            else if (!reuse) await testdb.close();
+            const errors = [];
+            try { await h.close(); } catch (err) { errors.push(err); }
+            if (shared) {
+                if (sharedRef && sharedRef.lease === sharedLease) { sharedRef.busy = false; sharedRef.lease = null; }
+            } else if (!reuse) {
+                try { await closeOwnedTestDatabase(testdb); } catch (err) { errors.push(err); }
+            }
+            if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'service stop failed');
         },
     };
 }
@@ -278,7 +325,10 @@ async function seamServer(handler) {
     s.server.keepAliveTimeout = 65000;
     await new Promise((r) => s.server.listen(0, '127.0.0.1', r));
     s.url = `http://127.0.0.1:${s.server.address().port}`;
-    s.close = () => new Promise((r) => { s.server.closeAllConnections?.(); s.server.close(() => r()); });
+    s.close = () => new Promise((resolve, reject) => {
+        s.server.closeAllConnections?.();
+        s.server.close((err) => (err ? reject(err) : resolve()));
+    });
     return s;
 }
 
@@ -299,6 +349,8 @@ function fixedClock(startIso = '2026-11-13T10:00:30.000Z') {
     };
 }
 
+const nativeProcessExit = process.exit;
+
 /** Sequential async test runner with a summary line; exits non-zero on any failure. */
 function suite(name) {
     const tests = [];
@@ -316,8 +368,19 @@ function suite(name) {
                 }
             }
             console.log(`${name}: ${tests.length - failed}/${tests.length} passed`);
+            const code = failed ? 1 : 0;
+            // Files with their own async teardown hook patch process.exit and close the shared DB
+            // there; plain suites await the pooled close here before exiting.
+            if (process.exit === nativeProcessExit) {
+                try { await closeSharedDatabase(); }
+                catch (err) {
+                    console.error(`shared database close failed: ${err && err.stack ? err.stack : err}`);
+                    process.exit(1);
+                    return;
+                }
+            }
             // Exit explicitly: a failed test may leave a server or timer open behind it.
-            process.exit(failed ? 1 : 0);
+            process.exit(code);
         },
     };
 }
@@ -346,4 +409,4 @@ function bodyOf(raw, contentType = '') {
     return out;
 }
 
-module.exports = { bodyOf, token, boot, request, seamServer, suite, tmpDir, silent, publicKey, privateKey, ISSUER, ALL, fixedClock };
+module.exports = { bodyOf, token, boot, request, seamServer, suite, tmpDir, silent, publicKey, privateKey, ISSUER, ALL, fixedClock, closeSharedDatabase, closeOwnedTestDatabase };

@@ -3,7 +3,7 @@
 // machine; a new machine serves the free tier only; canaries and the model fingerprint verify it before traffic; a
 // failed canary stops it; verified tokens are recorded in credits (never cash); /sell reads them back.
 const assert = require('assert');
-const { boot, suite } = require('./helpers');
+const { boot, suite, closeSharedDatabase } = require('./helpers');
 const { createCommunity, withinHours, fingerprintMatches, similar } = require('../server/community');
 
 const OWNER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
@@ -246,8 +246,26 @@ t.test('followers and groups are enforced, everyone is open', async () => {
 });
 
 async function teardown() {
-    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+    const errors = [];
+    if (sharedStop) {
+        const stop = sharedStop;
+        sharedStop = null;
+        try { await stop(); } catch (err) { errors.push(err); }
+    }
+    try { await closeSharedDatabase(); } catch (err) { errors.push(err); }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'teardown failed');
 }
 const realExit = process.exit.bind(process);
-process.exit = (code) => { teardown().finally(() => realExit(code)); };
+process.exit = (code) => {
+    teardown().then(
+        () => realExit(code),
+        (err) => {
+            const flatten = (e) => (e && Array.isArray(e.errors) && e.errors.length ? e.errors.flatMap(flatten) : [e]);
+            const causes = flatten(err);
+            console.error(`teardown failed${causes.length > 1 ? ` (${causes.length} cleanup errors)` : ''}:`);
+            for (const cause of causes) console.error(cause && cause.stack ? cause.stack : String(cause));
+            realExit(code || 1);
+        },
+    );
+};
 t.run();

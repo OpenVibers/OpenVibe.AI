@@ -13,7 +13,7 @@ const http = require('http');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { boot, request, token, suite, ALL } = require('./helpers');
+const { boot, request, token, suite, ALL, closeSharedDatabase } = require('./helpers');
 const { createOpenAiCompatibleAdapter } = require('../server/batch/providers/openai-compatible');
 
 const t = suite('batch-native');
@@ -448,13 +448,36 @@ t.test('a token without ai.batches.create is refused even when it carries every 
 });
 
 async function teardown() {
-    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+    const errors = [];
+    if (sharedStop) {
+        const stop = sharedStop;
+        sharedStop = null;
+        try { await stop(); } catch (err) { errors.push(err); }
+    }
     if (stubServer) {
         const server = stubServer;
         stubServer = null;
-        await new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); });
+        try {
+            await new Promise((resolve, reject) => {
+                server.closeAllConnections?.();
+                server.close((err) => (err ? reject(err) : resolve()));
+            });
+        } catch (err) { errors.push(err); }
     }
+    try { await closeSharedDatabase(); } catch (err) { errors.push(err); }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'teardown failed');
 }
 const realExit = process.exit.bind(process);
-process.exit = (code) => { teardown().finally(() => realExit(code)); };
+process.exit = (code) => {
+    teardown().then(
+        () => realExit(code),
+        (err) => {
+            const flatten = (e) => (e && Array.isArray(e.errors) && e.errors.length ? e.errors.flatMap(flatten) : [e]);
+            const causes = flatten(err);
+            console.error(`teardown failed${causes.length > 1 ? ` (${causes.length} cleanup errors)` : ''}:`);
+            for (const cause of causes) console.error(cause && cause.stack ? cause.stack : String(cause));
+            realExit(code || 1);
+        },
+    );
+};
 t.run();

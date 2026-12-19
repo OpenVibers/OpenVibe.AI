@@ -5,7 +5,7 @@
 // a response cap; and never the buyer's identity in a header. Then the same trust as a machine running Link: the canaries, the
 // model fingerprint, the free tier only until verified, and self-dealing earns 0.
 const assert = require('assert');
-const { boot, request, token, suite, ALL } = require('./helpers');
+const { boot, request, token, suite, ALL, closeSharedDatabase } = require('./helpers');
 const { createEndpointOffers, judgeBaseUrl } = require('../server/community/endpoints');
 const { createCommunity } = require('../server/community');
 const { buildReceipt } = require('../server/exchange/receipts');
@@ -288,8 +288,26 @@ t.test('the seller\'s concurrency is respected: over it the router falls back', 
 });
 
 async function teardown() {
-    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+    const errors = [];
+    if (sharedStop) {
+        const stop = sharedStop;
+        sharedStop = null;
+        try { await stop(); } catch (err) { errors.push(err); }
+    }
+    try { await closeSharedDatabase(); } catch (err) { errors.push(err); }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'teardown failed');
 }
 const realExit = process.exit.bind(process);
-process.exit = (code) => { teardown().finally(() => realExit(code)); };
+process.exit = (code) => {
+    teardown().then(
+        () => realExit(code),
+        (err) => {
+            const flatten = (e) => (e && Array.isArray(e.errors) && e.errors.length ? e.errors.flatMap(flatten) : [e]);
+            const causes = flatten(err);
+            console.error(`teardown failed${causes.length > 1 ? ` (${causes.length} cleanup errors)` : ''}:`);
+            for (const cause of causes) console.error(cause && cause.stack ? cause.stack : String(cause));
+            realExit(code || 1);
+        },
+    );
+};
 t.run();
