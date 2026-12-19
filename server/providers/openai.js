@@ -87,13 +87,29 @@ function providerRouting(routing) {
     return Object.keys(out).length ? out : null;
 }
 
+// OpenRouter's Claude Chat Completions accepts explicit cache marks on text parts.
+// Do not pass vendor-specific fields to arbitrary OpenAI-compatible endpoints.
+function rundownRouterCache(baseUrl, model, cacheKey) {
+    if (!/^live\.rundown\.(segment|topic):/.test(String(cacheKey || ''))) return false;
+    if (!/^(?:~?anthropic\/)?claude-/i.test(String(model || ''))) return false;
+    try { return new URL(baseUrl).origin === 'https://openrouter.ai'; } catch { return false; }
+}
+
 function buildBody(req, jsonMode) {
     const { model, system, messages, image, json, maxTokens, temperature, cacheKey, baseUrl, serviceTier, routing } = req;
     const msgs = [];
     // Stepped down from json_schema: the schema travels in the instructions instead.
     const hint = json && jsonMode !== 'schema' && jsonMode !== 'strict' ? schemaInstruction(json) : '';
     const sysText = [...(system || []).map(x => x.text), hint].filter(Boolean).join('\n\n');
-    if (sysText) msgs.push({ role: 'system', content: sysText });
+    const blocks = system || [];
+    if (sysText && blocks[0]?.cache && rundownRouterCache(baseUrl, model, cacheKey)) {
+        // Match the original joined text exactly. Only the first stable piece gets the mark;
+        // personal preferences, format fallback hints and transcript/takes remain after it.
+        const suffix = [...blocks.slice(1).map(x => x.text), hint].filter(Boolean).join('\n\n');
+        const content = [{ type: 'text', text: blocks[0].text, cache_control: { type: 'ephemeral' } }];
+        if (suffix) content.push({ type: 'text', text: `\n\n${suffix}` });
+        msgs.push({ role: 'system', content });
+    } else if (sysText) msgs.push({ role: 'system', content: sysText });
     messages.forEach((m, i) => {
         const last = i === messages.length - 1;
         if (last && image && m.role === 'user') {
@@ -201,7 +217,16 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                     if (finish === 'length' || reasoning > 0) return chat({ ...req, thinkRoom: REASONING_HEADROOM * 3, retryEffort: 'low' });
                 }
                 if (refused && jsonMode !== 'strict' && jsonMode !== 'schema' && req.model && noSchema.size < 500) noSchema.set(req.model, jsonMode);
-                return { text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, model: j.model || req.model, serviceTier: j.service_tier || null, usage: usageParser.openAiCompatibleUsage(j.usage || {}) };
+                const usage = usageParser.openAiCompatibleUsage(j.usage || {});
+                if (body.messages[0]?.role === 'system' && body.messages[0].content?.[0]?.cache_control) {
+                    // OpenRouter's total prompt includes both reads and writes. The explicit marker uses the 5m default.
+                    const written = Number(j.usage?.prompt_tokens_details?.cache_write_tokens);
+                    if (Number.isSafeInteger(written) && written > 0 && written <= usage.input - usage.cached) {
+                        usage.cache_write = written;
+                        usage.cache_write_ttl = '5m';
+                    }
+                }
+                return { text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, model: j.model || req.model, serviceTier: j.service_tier || null, usage };
             } catch (e) {
                 // Gateways without structured-output support: schema -> json_object -> prose.
                 if (e instanceof ProviderError && e.status === 400 && jsonMode && /response_format|json_schema|schema|strict/i.test(e.message)) {
