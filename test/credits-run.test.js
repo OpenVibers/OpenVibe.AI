@@ -213,11 +213,17 @@ function brokeredEnv(billing, env = {}) {
 let sharedH = null;
 let sharedStop = null;
 async function resetShared(h) {
-    for (const table of ['runs', 'requests', 'usage_daily', 'usage_sample_outbox', 'event_outbox', 'credit_settle_queue', 'spend_consents', 'spend_task_spend', 'run_budgets', 'cache_entries', 'provider_health', 'provider_circuits', 'provider_failure_counts', 'provider_stats_daily', 'placement_state', 'route_decisions', 'usage_counters', 'audit_log']) {
-        await h.db.prepare(`DELETE FROM ${table}`).run();
-    }
+    const tables = [
+        'runs', 'requests', 'citations', 'ai_receipts', 'run_advisor_uses', 'usage_daily', 'usage_sample_outbox',
+        'event_outbox', 'credit_settle_queue', 'spend_consents', 'spend_task_spend', 'run_budgets',
+        'budget_credit_attempts', 'budget_credit_balances', 'budget_shadow_run_lineage', 'free_allowance_usage',
+        'cache_entries', 'provider_health', 'provider_circuits', 'provider_failure_counts', 'provider_metrics',
+        'provider_stats_daily', 'placement_state', 'route_decisions', 'usage_counters', 'audit_log',
+    ];
+    for (const table of tables) await h.db.prepare(`DELETE FROM ${table}`).run();
     await h.db.prepare("DELETE FROM models WHERE provider_key IN (SELECT key FROM providers WHERE origin = 'admin')").run();
     await h.db.prepare("DELETE FROM providers WHERE origin = 'admin'").run();
+    await h.db.prepare("DELETE FROM models WHERE NOT EXISTS (SELECT 1 FROM providers WHERE providers.key = models.provider_key)").run();
     await h.db.prepare("DELETE FROM routes WHERE created_by <> 'seed'").run();
 }
 async function bootWith(billing, env = {}) {
@@ -475,11 +481,12 @@ t.test('an abort mid-stream settles the partial usage, never a release', async (
         controller.abort();
         if (reader) await reader.cancel().catch(() => {});
         await up.close();
-        for (const inflight of [...h.runs.inflight.values()]) {
-            inflight.controller.abort();
-            if (typeof inflight.release === 'function') inflight.release();
+        const inflight = [...h.runs.inflight.values()];
+        for (const entry of inflight) {
+            entry.controller.abort();
+            if (typeof entry.release === 'function') entry.release();
         }
-        await Promise.allSettled([...h.runs.inflight.values()].map((inflight) => inflight.promise));
+        await Promise.allSettled(inflight.map((entry) => entry.promise));
         await billing.close();
     }
 });
