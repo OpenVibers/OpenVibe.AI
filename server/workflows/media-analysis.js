@@ -314,14 +314,17 @@ function createMediaAnalysis({ registry, pool, fetcher, quotas, config = {}, spa
         return quotas && quotas.paidBudget ? await quotas.paidBudget('media.paid', 'media.') : null;
     }
 
-    /** Refuse before downloading when the temp disk could not hold the file (a full disk stops every service). */
+    const noSpace = () => new AiError(503, 'media.no_space', 'not enough free disk to analyse media right now');
+
+    /** Bound the download without confusing disk headroom with the configured media size limit. */
     function roomFor(dir) {
         let free = Infinity;
         try { const st = fs.statfsSync(dir); free = st.bavail * st.bsize; } catch { /* no statfs: trust the byte cap */ }
         const reserve = ma.reserveBytes == null ? 3 * 1024 ** 3 : ma.reserveBytes;
         const room = free - reserve;
-        if (room < 64 * 1024 ** 2) throw new AiError(503, 'media.no_space', 'not enough free disk to analyse media right now');
-        return Math.min(ma.maxBytes || 4 * 1024 ** 3, room);
+        if (room < 64 * 1024 ** 2) throw noSpace();
+        const configuredMax = ma.maxBytes || 4 * 1024 ** 3;
+        return { maxBytes: Math.min(configuredMax, room), configuredMax };
     }
 
     /** One frame at `t` seconds as a JPEG at most 640 px wide (null when it cannot be read). */
@@ -443,7 +446,15 @@ function createMediaAnalysis({ registry, pool, fetcher, quotas, config = {}, spa
                 file = handle.url;
             } else {
                 const dir = work();
-                ({ file } = await fetcher.loadMediaToFile(input, { signal: ctx.signal, maxBytes: roomFor(dir), timeoutMs: ma.fetchTimeoutMs, dir }));
+                const { maxBytes, configuredMax } = roomFor(dir);
+                try {
+                    ({ file } = await fetcher.loadMediaToFile(input, { signal: ctx.signal, maxBytes, timeoutMs: ma.fetchTimeoutMs, dir }));
+                } catch (err) {
+                    // Preserve a true size refusal if the origin's headers or bytes already prove it.
+                    if (maxBytes < configuredMax && err?.code === 'source.too_large'
+                        && Number.isFinite(err.observedBytes) && err.observedBytes <= configuredMax) throw noSpace();
+                    throw err;
+                }
                 if (expectHash) {
                     mediaSha256 = await sha256File(file, ctx.signal);
                     if (mediaSha256 !== expectHash) throw new AiError(422, 'media.hash_mismatch', `the media bytes changed before analysis (expected sha256 ${expectHash}, got ${mediaSha256})`);
