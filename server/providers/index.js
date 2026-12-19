@@ -26,6 +26,7 @@
  * human sentence and Retry-After. The host's local model is a last offer for short text only, one request at
  * a time, labelled local on the receipt.
  */
+const { runWithMemo } = require('../read-memo');
 const placement = require('openvibe-sdk/placement');
 const contracts = require('openvibe-contracts');
 const { AiError, providerSecret, sha256 } = require('../util');
@@ -1504,7 +1505,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return serves.length ? [...p.capabilities, ...serves] : p.capabilities;
     }
 
-    async function candidates(route, features, operation, ctx = {}) {
+    async function candidatesPlanned(route, features, operation, ctx = {}) {
         let { order, explain, placement: result = null, ...rest } = route.capability && operation
             ? await poolCandidates(route, features, operation, ctx)
             : await pinnedCandidates(route, features, ctx);
@@ -1649,6 +1650,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const reasons = new Map(ranked.order.map((e) => [e.provider + ':' + (e.model || ''), reasonFor(e, task)]));
         return { order, ranked: view, reasons, keepOrder };
     }
+
+    // The planning pass reads the same provider/model/control/cap rows for every candidate,
+    // several times over: memoize those reads for this one candidates() call (server/read-memo.js).
+    // Dispatch-time reads in execute() (adapter(), skipReason(), the traitRow/pricing reads) run
+    // outside the memo and stay fresh, so a provider disabled, retired or repriced during an
+    // earlier attempt is never dispatched to by a later fallback.
+    const candidates = (...args) => runWithMemo(() => candidatesPlanned(...args));
 
     async function skipReason(p, a, features, model = undefined, { readOnly = false } = {}) {
         if (!p || !a) return 'unknown_provider';
@@ -2761,13 +2769,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    // execute/candidates (and a credential call) run inside one read memo (server/read-memo.js):
-    // their candidate loops re-read the same provider/model/control rows many times per call.
-    const { runWithMemo } = require('../read-memo');
-    const memoExecute = (...args) => runWithMemo(() => execute(...args));
-    const memoCandidates = (...args) => runWithMemo(() => candidates(...args));
-    const memoCredential = (...args) => runWithMemo(() => executeWithCredential(...args));
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute: memoExecute, executeWithCredential: memoCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates: memoCandidates, machines, routingEvidence };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

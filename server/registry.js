@@ -67,9 +67,10 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
             metadata: parseJson(r.metadata, {}), origin: r.origin, created_at: r.created_at, updated_at: r.updated_at,
         };
     }
-    // Within one pool execution the same provider/model rows are read for every candidate, several
-    // times over (server/read-memo.js): serve those re-reads from the execution's memo, as clones so a
-    // caller mutating its row cannot poison the next candidate's. Upserts below delete their entry.
+    // Within one candidates() planning pass the same provider/model rows are read for every
+    // candidate, several times over (server/read-memo.js): serve those re-reads from the pass's
+    // memo, as clones so a caller mutating its row cannot poison the next candidate's. Upserts
+    // below delete their entry, and dispatch-time reads outside a planning pass are never memoized.
     const cloneRow = (r) => (r == null ? r : structuredClone(r));
     async function getProvider(key) {
         const m = readMemo(); const k = `provider:${key}`;

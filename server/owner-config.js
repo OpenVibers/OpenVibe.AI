@@ -124,7 +124,7 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
     /** The cap that would skip this provider now, or null. */
     async function capHit(providerKey) {
         // The cap row itself (not the spend under it, which capHit still reads fresh) is one of the
-        // per-candidate reads of an execution: memoize it there (server/read-memo.js); setCap clears it.
+        // per-candidate reads of a planning pass: memoize it there (server/read-memo.js); setCap clears it.
         const m = readMemo(); const ck = `cap:${providerKey}`;
         let row;
         if (m && m.has(ck)) row = m.get(ck) ? { ...m.get(ck) } : null;
@@ -372,7 +372,7 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
         return await getRules();
     }
     async function controlFor(providerKey) {
-        // Memoized within an execution like capHit above; setProvider/setEndpoint clear the entry.
+        // Memoized within a planning pass like capHit above; setProvider/setEndpoint clear the entry.
         const m = readMemo(); const ck = `control:${providerKey}`;
         if (m && m.has(ck)) { const hit = m.get(ck); return hit ? { ...hit } : null; }
         const row = await db.prepare('SELECT * FROM provider_controls WHERE provider_key = ?').get(providerKey) || null;

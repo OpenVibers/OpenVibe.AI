@@ -347,10 +347,10 @@ t.test('deadline_hours is 1 to 72', async () => {
     } finally { await h.stop(); await stub.close(); }
 });
 
-async function teardown() {
-    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
-    if (theStub && theStub.realClose) await theStub.realClose().catch(() => {});
-}
-const realExit = process.exit.bind(process);
-process.exit = (code) => { teardown().finally(() => realExit(code)); };
+// Strict cleanup: the shared boot and stub are stopped as a test, so a teardown failure fails
+// the file (the suite runner's own exit path then closes the shared database, also strictly).
+t.test('shutdown', async () => {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop(); }
+    if (theStub && theStub.realClose) await theStub.realClose();
+});
 t.run();

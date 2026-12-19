@@ -423,7 +423,7 @@ async function trimProviders(h, keep) {
     for (const table of ['models', 'provider_model_syncs', 'provider_controls', 'provider_spend_caps', 'provider_credits', 'provider_credit_grants', 'provider_health', 'provider_circuits', 'provider_failure_counts', 'provider_metrics', 'provider_stats_daily', 'provider_secrets']) {
         // Satellite tables name the provider column differently (`provider` on provider_stats_daily):
         // delete by whichever of the known names the table actually has, and skip it if none do.
-        const cols = (await h.db.prepare(`SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND column_name IN ('provider_key', 'provider', 'key')`).all(table)).map((r) => r.column_name);
+        const cols = (await h.db.prepare(`SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name IN ('provider_key', 'provider', 'key')`).all(table)).map((r) => r.column_name);
         const col = cols.includes('provider_key') ? 'provider_key' : cols[0];
         if (col) await h.db.prepare(`DELETE FROM ${table} WHERE ${col} NOT IN (${list})`).run();
     }
@@ -431,12 +431,18 @@ async function trimProviders(h, keep) {
 }
 
 /** Empty tables (name-checked), for sharing one boot across a file's tests without leaking state.
- * One TRUNCATE for all of them: a DELETE per table per test was its own measurable cost on PGlite. */
+ * One TRUNCATE for all of them: a DELETE per table per test was its own measurable cost on PGlite.
+ * The PostgreSQL test fixture's role may only DML (no TRUNCATE), so fall back to DELETEs there. */
 async function resetTables(h, tables) {
     for (const table of tables) {
         if (!/^[a-z_]+$/.test(table)) throw new Error(`bad table ${table}`);
     }
-    if (tables.length) await h.db.prepare(`TRUNCATE TABLE ${tables.join(', ')} CASCADE`).run();
+    if (!tables.length) return;
+    try {
+        await h.db.prepare(`TRUNCATE TABLE ${tables.join(', ')} CASCADE`).run();
+    } catch {
+        for (const table of tables) await h.db.prepare(`DELETE FROM ${table}`).run();
+    }
 }
 
 module.exports = { bodyOf, token, boot, request, seamServer, suite, tmpDir, silent, publicKey, privateKey, ISSUER, ALL, fixedClock, closeSharedDatabase, closeOwnedTestDatabase, trimProviders, resetTables };

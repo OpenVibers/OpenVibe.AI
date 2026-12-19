@@ -156,9 +156,9 @@ t.test('policy parsing: defaults, compat option, and the 3/100 ceilings', async 
     assert.deepStrictEqual(advisor.words('one two', 3), { text: 'one two', count: 2 });
 });
 
-async function teardown() {
-    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
-}
-const realExit = process.exit.bind(process);
-process.exit = (code) => { teardown().finally(() => realExit(code)); };
+// Strict cleanup: the shared boot is stopped as a test, so a teardown failure fails the file
+// (the suite runner's own exit path then closes the shared database, also strictly).
+t.test('shutdown', async () => {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop(); }
+});
 t.run();
