@@ -11,7 +11,7 @@ const http = require('http');
 const path = require('path');
 const { uncovered } = require('openvibe-sdk/account-data');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
-const { boot, request, suite, token, privateKey, ISSUER } = require('./helpers');
+const { boot, request, suite, token, privateKey, ISSUER, closeSharedDatabase } = require('./helpers');
 const { TABLES, EXEMPT } = require('../server/account-data');
 const { createMemory } = require('../server/memory');
 
@@ -503,6 +503,7 @@ async function teardown() {
     if (networkStub) {
         try { await networkStub.close(); } catch (err) { errors.push(err); }
     }
+    try { await closeSharedDatabase(); } catch (err) { errors.push(err); }
     if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'teardown failed');
 }
 const realExit = process.exit.bind(process);
@@ -510,7 +511,8 @@ process.exit = (code) => {
     teardown().then(
         () => realExit(code),
         (err) => {
-            const causes = err && Array.isArray(err.errors) && err.errors.length ? err.errors : [err];
+            const flatten = (e) => (e && Array.isArray(e.errors) && e.errors.length ? e.errors.flatMap(flatten) : [e]);
+            const causes = flatten(err);
             console.error(`teardown failed${causes.length > 1 ? ` (${causes.length} cleanup errors)` : ''}:`);
             for (const cause of causes) console.error(cause && cause.stack ? cause.stack : String(cause));
             realExit(code || 1);

@@ -8,7 +8,7 @@
  */
 const assert = require('assert');
 const http = require('http');
-const { boot, request, token, suite } = require('./helpers');
+const { boot, request, token, suite, closeSharedDatabase } = require('./helpers');
 const { createGpuFetch } = require('./fixtures/gpu-fetch');
 const { GPU_ORIGINS } = require('../server/settings');
 
@@ -397,6 +397,7 @@ async function teardown() {
             });
         } catch (err) { errors.push(err); }
     }
+    try { await closeSharedDatabase(); } catch (err) { errors.push(err); }
     if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'teardown failed');
 }
 const realExit = process.exit.bind(process);
@@ -404,7 +405,8 @@ process.exit = (code) => {
     teardown().then(
         () => realExit(code),
         (err) => {
-            const causes = err && Array.isArray(err.errors) && err.errors.length ? err.errors : [err];
+            const flatten = (e) => (e && Array.isArray(e.errors) && e.errors.length ? e.errors.flatMap(flatten) : [e]);
+            const causes = flatten(err);
             console.error(`teardown failed${causes.length > 1 ? ` (${causes.length} cleanup errors)` : ''}:`);
             for (const cause of causes) console.error(cause && cause.stack ? cause.stack : String(cause));
             realExit(code || 1);

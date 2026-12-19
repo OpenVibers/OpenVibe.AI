@@ -116,13 +116,35 @@ async function sharedBaseline() {
     sharedState = await sharedInit;
     return sharedState;
 }
-// A process exit while the shared PGlite database is still open must not keep the test process alive.
+// Close the shared PGlite baseline once per suite and let callers await its rejection. A normal
+// event-loop exit also awaits it (beforeExit) instead of starting an unawaited close at 'exit'.
+let sharedClose = null;
+async function closeSharedDatabase() {
+    if (sharedClose) return await sharedClose;
+    sharedClose = (async () => {
+        const pending = sharedInit;
+        sharedInit = null;
+        const state = sharedState || (pending ? await pending.catch(() => null) : null);
+        sharedState = null;
+        if (!state) return;
+        state.busy = false;
+        state.lease = null;
+        await state.testdb.close();
+    })();
+    // Keep the rejection on the cached promise for every awaiting caller; do not create an
+    // unhandled rejection before the first caller attaches.
+    sharedClose.catch(() => {});
+    return await sharedClose;
+}
 function releaseSharedAtExit() {
     if (process._ovAiBaselineHooked) return;
     process._ovAiBaselineHooked = true;
-    process.once('exit', () => {
-        const state = sharedState;
-        if (state && state.testdb && typeof state.testdb.close === 'function') state.testdb.close().catch(() => {});
+    process.once('beforeExit', async () => {
+        try { await closeSharedDatabase(); }
+        catch (err) {
+            console.error(`shared database close failed: ${err && err.stack ? err.stack : err}`);
+            process.exitCode = 1;
+        }
     });
 }
 
@@ -307,6 +329,8 @@ function fixedClock(startIso = '2026-11-13T10:00:30.000Z') {
     };
 }
 
+const nativeProcessExit = process.exit;
+
 /** Sequential async test runner with a summary line; exits non-zero on any failure. */
 function suite(name) {
     const tests = [];
@@ -324,8 +348,19 @@ function suite(name) {
                 }
             }
             console.log(`${name}: ${tests.length - failed}/${tests.length} passed`);
+            const code = failed ? 1 : 0;
+            // Files with their own async teardown hook patch process.exit and close the shared DB
+            // there; plain suites await the pooled close here before exiting.
+            if (process.exit === nativeProcessExit) {
+                try { await closeSharedDatabase(); }
+                catch (err) {
+                    console.error(`shared database close failed: ${err && err.stack ? err.stack : err}`);
+                    process.exit(1);
+                    return;
+                }
+            }
             // Exit explicitly: a failed test may leave a server or timer open behind it.
-            process.exit(failed ? 1 : 0);
+            process.exit(code);
         },
     };
 }
@@ -354,4 +389,4 @@ function bodyOf(raw, contentType = '') {
     return out;
 }
 
-module.exports = { bodyOf, token, boot, request, seamServer, suite, tmpDir, silent, publicKey, privateKey, ISSUER, ALL, fixedClock };
+module.exports = { bodyOf, token, boot, request, seamServer, suite, tmpDir, silent, publicKey, privateKey, ISSUER, ALL, fixedClock, closeSharedDatabase };

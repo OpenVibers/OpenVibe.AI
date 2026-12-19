@@ -421,7 +421,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         if (jwks) jwks.stop();
         if (server) {
             server.closeAllConnections?.();
-            await new Promise(resolve => server.close(() => resolve()));
+            await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
         }
         await runs.drain();
         await require('./events').stop();   // after the runs: their last ai.run.* rows are queued first
