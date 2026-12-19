@@ -107,13 +107,31 @@ function withinHours(offer, now = Date.now()) {
     return start < end ? minute >= start && minute < end : minute >= start || minute < end;
 }
 
-/** The model id a server reports matches the declared one, allowing a quantization suffix the server adds. */
+/** The model id a server reports matches the declared one, allowing a quantization suffix the server adds.
+ *  When BOTH sides declare a quantization and they differ, that is a contradiction, not a match: an owner
+ *  who declared q8_0 served by a q4 machine is not serving the declared model. A suffix on only one side
+ *  stays allowed (the server adds one, or reports the bare id) — unverifiable, never silently equal. */
 function fingerprintMatches(reported, declared) {
     const a = norm(reported), b = norm(declared);
     if (!a || !b) return false;
     if (a === b) return true;
     const base = (s) => s.replace(/[:\-](q[0-9].*|gguf|awq|gptq|instruct)$/i, '').trim();
-    return base(a) === base(b);
+    if (base(a) !== base(b)) return false;
+    const quant = (s) => {
+        const m = s.match(/[:\-](q[0-9][^:\-]*|gguf|awq|gptq)$/i);
+        return m ? m[1].toLowerCase() : null;
+    };
+    const qa = quant(a), qb = quant(b);
+    return !(qa && qb && qa !== qb);
+}
+
+/** The reputation latency penalty (0-10): how far an offer's measured average latency sits above the cohort
+ *  median, on a curve that asymptotes at 10 (2x the median costs 5, 3x costs 7). No samples, no penalty. */
+function latencyPenalty(avgMs, cohortMedianMs) {
+    if (!(avgMs > 0) || !(cohortMedianMs > 0)) return 0;
+    const ratio = avgMs / cohortMedianMs;
+    if (ratio <= 1) return 0;
+    return Math.min(10, Math.round(10 * (1 - 1 / ratio)));
 }
 
 /** Token-overlap similarity for a spot re-run: a different sampling of the same model still shares most words. */
@@ -260,6 +278,24 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         return await db.prepare('SELECT * FROM community_offers WHERE offer_key = ?').get(key);
     }
 
+    /** Recent measured latency per offer (verified usage rows carrying latency), with the cohort median over
+     *  offers that have at least three samples. One small grouped read of the last 500 latency rows. */
+    async function latencyStats() {
+        const rows = await db.prepare(`SELECT offer_key, AVG(latency_ms) AS avg_ms, COUNT(*)::int AS samples FROM (
+            SELECT offer_key, latency_ms FROM community_usage WHERE latency_ms IS NOT NULL ORDER BY created_at DESC LIMIT 500
+        ) grouped GROUP BY offer_key`).all().catch(() => []);
+        const byKey = new Map();
+        const avgs = [];
+        for (const r of rows || []) {
+            const avg = Number(r.avg_ms) || 0, samples = Number(r.samples) || 0;
+            byKey.set(r.offer_key, { avg_ms: avg, samples });
+            if (samples >= 3 && avg > 0) avgs.push(avg);
+        }
+        avgs.sort((x, y) => x - y);
+        const median = avgs.length ? avgs[Math.floor(avgs.length / 2)] : null;
+        return { byKey, median };
+    }
+
     /**
      * The reputation: canaries 40, spot re-runs 40, observed uptime 20. A failed offer is 0, and a canary/spot failure
      * rate over 10% resets it to 0 even if the offer is still up: a machine that fails often is not trusted.
@@ -277,6 +313,11 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
             score += spots ? Math.round(40 * (1 - (Number(s.spot_failures) || 0) / spots)) : 20;
             const checks = Number(s.checks) || 0;
             score += checks ? Math.round(20 * (Number(s.up_checks) || 0) / checks) : 0;
+        }
+        if (score > 0) {
+            const { byKey, median } = await latencyStats();
+            const mine = byKey.get(key);
+            if (mine && median) score -= latencyPenalty(mine.avg_ms, median);
         }
         score = clamp(score, 0, 100);
         await db.prepare('UPDATE community_offers SET reputation = ?, updated_at = ? WHERE offer_key = ?').run(score, nowIso(clock), key);
@@ -554,6 +595,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                 }
             });
         } catch (err) { log.warn(`[community] usage ${chosen.key}: ${err.message}`); }
+        if (latencyMs != null) await refreshReputation(chosen.key);
         return { tokens_in: tin, tokens_out: tout, credits_micro: credits, earning_status: earning, self_served: selfServed, capped, kudos };
     }
 
@@ -703,6 +745,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         const dayStart = new Date(clock.now()); dayStart.setUTCHours(0, 0, 0, 0);
         const kudosRow = await db.prepare('SELECT COALESCE(SUM(delta),0) AS balance FROM community_kudos_ledger WHERE owner_subject = ?').get(owner);
         const kudos = Math.max(0, Number(kudosRow.balance) || 0);
+        const latStats = await latencyStats();
         const offerViews = await Promise.all(list.map(async (o) => {
             const openNow = o.hours ? withinHours(o, clock.now()) : null;
             const out = { offer_id: o.offer_id, kind: o.pool ? 'pool' : o.kind || 'machine', label: pools.label(o.pool), ...(o.pool ? { pool: o.pool } : {}), machine_id: o.machine_id, models: o.models, hours: o.hours, concurrency: o.concurrency,
@@ -726,6 +769,9 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                 out.free_only = s.status !== 'verified';
                 out.verified = s.status === 'verified';
                 out.uptime_pct = checks ? Math.round((up / checks) * 1000) / 10 : null;
+                const latMine = verified.map((x) => latStats.byKey.get(x.offer_key)).find(Boolean);
+                out.latency = latMine && latStats.median ? { avg_ms: Math.round(latMine.avg_ms), samples: latMine.samples,
+                    cohort_median_ms: Math.round(latStats.median), penalty: latencyPenalty(latMine.avg_ms, latStats.median) } : null;
                 // The daily cap holds until the machine has trustDays of verified service.
                 const first = s.first_verified_at ? Date.parse(s.first_verified_at) : NaN;
                 if (Number.isFinite(first) && clock.now() < first + (cfg.trustDays || 7) * 86400000) {
@@ -770,7 +816,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         }));
     }
 
-    return { enabled, offers, choose, execute, verify, sell, publicOffers, kudosBenefits, kudosBonus, queuePriority, _test: { normalize, withinHours, refreshReputation, fingerprintMatches, similar, messagesOf, freeTier } };
+    return { enabled, offers, choose, execute, verify, sell, publicOffers, kudosBenefits, kudosBonus, queuePriority, _test: { normalize, withinHours, refreshReputation, fingerprintMatches, latencyPenalty, latencyStats, similar, messagesOf, freeTier } };
 }
 
-module.exports = { createCommunity, CANARY_PROMPTS, withinHours, fingerprintMatches, similar, messagesOf };
+module.exports = { createCommunity, CANARY_PROMPTS, withinHours, fingerprintMatches, latencyPenalty, similar, messagesOf };
