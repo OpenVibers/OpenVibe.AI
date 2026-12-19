@@ -229,9 +229,14 @@ async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFe
         stop: async () => {
             if (stopped) return;
             stopped = true;
-            try { await h.close(); } catch (err) { if (!shared) throw err; }
-            if (shared) { if (sharedRef && sharedRef.lease === sharedLease) { sharedRef.busy = false; sharedRef.lease = null; } }
-            else if (!reuse) await testdb.close();
+            const errors = [];
+            try { await h.close(); } catch (err) { errors.push(err); }
+            if (shared) {
+                if (sharedRef && sharedRef.lease === sharedLease) { sharedRef.busy = false; sharedRef.lease = null; }
+            } else if (!reuse) {
+                try { await testdb.close(); } catch (err) { errors.push(err); }
+            }
+            if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'service stop failed');
         },
     };
 }
@@ -278,7 +283,10 @@ async function seamServer(handler) {
     s.server.keepAliveTimeout = 65000;
     await new Promise((r) => s.server.listen(0, '127.0.0.1', r));
     s.url = `http://127.0.0.1:${s.server.address().port}`;
-    s.close = () => new Promise((r) => { s.server.closeAllConnections?.(); s.server.close(() => r()); });
+    s.close = () => new Promise((resolve, reject) => {
+        s.server.closeAllConnections?.();
+        s.server.close((err) => (err ? reject(err) : resolve()));
+    });
     return s;
 }
 

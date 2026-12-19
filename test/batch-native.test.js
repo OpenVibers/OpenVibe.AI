@@ -457,7 +457,12 @@ async function teardown() {
     if (stubServer) {
         const server = stubServer;
         stubServer = null;
-        try { await new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }); } catch (err) { errors.push(err); }
+        try {
+            await new Promise((resolve, reject) => {
+                server.closeAllConnections?.();
+                server.close((err) => (err ? reject(err) : resolve()));
+            });
+        } catch (err) { errors.push(err); }
     }
     if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'teardown failed');
 }
@@ -466,7 +471,9 @@ process.exit = (code) => {
     teardown().then(
         () => realExit(code),
         (err) => {
-            console.error(`teardown failed: ${err && err.stack ? err.stack : err}`);
+            const causes = err && Array.isArray(err.errors) && err.errors.length ? err.errors : [err];
+            console.error(`teardown failed${causes.length > 1 ? ` (${causes.length} cleanup errors)` : ''}:`);
+            for (const cause of causes) console.error(cause && cause.stack ? cause.stack : String(cause));
             realExit(code || 1);
         },
     );

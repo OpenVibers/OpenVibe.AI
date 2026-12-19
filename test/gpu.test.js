@@ -408,7 +408,9 @@ process.exit = (code) => {
     teardown().then(
         () => realExit(code),
         (err) => {
-            console.error(`teardown failed: ${err && err.stack ? err.stack : err}`);
+            const causes = err && Array.isArray(err.errors) && err.errors.length ? err.errors : [err];
+            console.error(`teardown failed${causes.length > 1 ? ` (${causes.length} cleanup errors)` : ''}:`);
+            for (const cause of causes) console.error(cause && cause.stack ? cause.stack : String(cause));
             realExit(code || 1);
         },
     );
