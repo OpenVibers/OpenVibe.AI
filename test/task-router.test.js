@@ -15,15 +15,16 @@ const t = suite('task-router');
 const tok = token('live', ALL);
 let h;
 let sharedH = null;
+let sharedStop = null;
 async function getH() {
     if (!sharedH) {
         sharedH = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '50' } });
-        sharedH.stop = async () => {};
+        sharedStop = sharedH.stop.bind(sharedH);
     }
     await sharedH.db.prepare("DELETE FROM models WHERE provider_key IN (SELECT key FROM providers WHERE origin = 'admin')").run();
     await sharedH.db.prepare("DELETE FROM providers WHERE origin = 'admin'").run();
     await sharedH.db.prepare("DELETE FROM routes WHERE key LIKE 'test.%'").run();
-    return sharedH;
+    return { ...sharedH, stop: async () => {} };
 }
 
 async function provider(body) {
@@ -205,4 +206,9 @@ t.test('the run carries the task and the ranked candidates', async () => {
     await h.stop(); await srv.close();
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();

@@ -12,13 +12,14 @@ const { buildReceipt } = require('../server/exchange/receipts');
 
 const t = suite('community-endpoints');
 let sharedH = null;
+let sharedStop = null;
 async function getH() {
     if (!sharedH) {
         sharedH = await boot({ env: { AI_COMMUNITY: 'false' } });
-        sharedH.stop = async () => {};
+        sharedStop = sharedH.stop.bind(sharedH);
     }
     for (const table of ['community_endpoint_offers', 'community_offers', 'community_usage', 'community_kudos_ledger']) await sharedH.db.prepare(`DELETE FROM ${table}`).run();
-    return sharedH;
+    return { ...sharedH, stop: async () => {} };
 }
 const OWNER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
 const OTHER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B2';
@@ -286,4 +287,9 @@ t.test('the seller\'s concurrency is respected: over it the router falls back', 
     } finally { await h.stop(); }
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();

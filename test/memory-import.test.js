@@ -11,16 +11,17 @@ const { boot, request, suite, privateKey, ISSUER } = require('./helpers');
 // One booted service for the file's same-key tests; the clock is mutable for the expiry tests.
 let nowMs = Date.now();
 let sharedH = null;
+let sharedStop = null;
 async function getH() {
     if (!sharedH) {
         sharedH = await boot({ env: { AI_MEMORY_KEY: KEY, AI_MEMORY_JOBS: 'true' }, clock: { now: () => nowMs } });
-        sharedH.stop = async () => {};
+        sharedStop = sharedH.stop.bind(sharedH);
     }
     for (const table of ['memory_imports', 'memory_items', 'memory_reads', 'memory_profiles']) {
         await sharedH.db.prepare(`DELETE FROM ${table}`).run();
     }
     nowMs = Date.now();
-    return sharedH;
+    return { ...sharedH, stop: async () => {} };
 }
 const { makeZip } = require('./fixtures/zip');
 
@@ -264,4 +265,9 @@ t.test('a file that is not a zip is a 422, never a 500, and an unsupported zip s
     } finally { await h.stop(); }
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();

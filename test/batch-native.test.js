@@ -108,17 +108,18 @@ async function stubProvider() {
 
 /** One booted default-env service for the same-env batch tests; each test gets its own empty batch tables. */
 let sharedH = null;
+let sharedStop = null;
 async function getShared(stub) {
     if (!sharedH) {
         sharedH = await boot({ env: { AI_BATCH_NATIVE_MAX_ITEMS: '2', AI_BATCH_NATIVE_MAX_AGE_MS: '60000' } });
-        sharedH.stop = async () => {};
+        sharedStop = sharedH.stop.bind(sharedH);
     }
     for (const table of ['batch_items', 'batch_queue', 'provider_batches', 'batches', 'runs', 'requests', 'usage_daily']) {
         await sharedH.db.prepare(`DELETE FROM ${table}`).run();
     }
     await sharedH.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, provider_access: 'OWN_DEPLOYMENT' }, { actor: 'test' });
     await sharedH.registry.upsertModel({ provider_key: 'shared', model_key: MODEL, type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
-    return sharedH;
+    return { ...sharedH, stop: async () => {} };
 }
 
 /** A booted service whose shared provider is the stub, with a price card for the model. */
@@ -446,4 +447,14 @@ t.test('a token without ai.batches.create is refused even when it carries every 
     } finally { await h.stop(); await stub.close(); }
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+    if (stubServer) {
+        const server = stubServer;
+        stubServer = null;
+        await new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); });
+    }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();

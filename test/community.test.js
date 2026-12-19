@@ -11,13 +11,14 @@ const OTHER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B2';
 const MACHINE = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1';
 const t = suite('community');
 let sharedH = null;
+let sharedStop = null;
 async function getH() {
     if (!sharedH) {
         sharedH = await boot({ env: { AI_COMMUNITY: 'false' } });
-        sharedH.stop = async () => {};
+        sharedStop = sharedH.stop.bind(sharedH);
     }
     for (const table of ['community_offers', 'community_usage', 'community_kudos_ledger']) await sharedH.db.prepare(`DELETE FROM ${table}`).run();
-    return sharedH;
+    return { ...sharedH, stop: async () => {} };
 }
 
 function offerDoc(over = {}) {
@@ -244,4 +245,9 @@ t.test('followers and groups are enforced, everyone is open', async () => {
     } finally { await h.stop(); }
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();
