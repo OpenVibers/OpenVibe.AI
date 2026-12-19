@@ -185,6 +185,7 @@ t.test('a concurrency cap skips to the next offer, never errors', async () => {
     release();
     const done = await first;
     assert.strictEqual(done.provider, 'one-at-a-time', 'the first call still finishes on the provider');
+    await provider({ key: 'one-at-a-time', base_url: slowSeam.url, status: 'disabled' });   // out of the later tests' way
 });
 
 t.test('a free allowance leads while it lasts, and stops at its end date', async () => {
@@ -218,6 +219,7 @@ t.test('an uncensored offer (Sable) answers only the 18+ policy, never a standar
 t.test('a caller may name its data policy, and a bad one is refused', async () => {
     const bad = await request(h.base, 'POST', '/api/v1/generate', { tok: token('svc', ALL), body: { prompt: 'hi', options: { data_policy: 'nonsense' } } });
     assert.strictEqual(bad.status, 422, bad.text);
+    await h.stop();
 });
 
 t.test('the Exchange API accepts service_tier flex and a data policy', async () => {
