@@ -509,6 +509,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             return {
                 id: offerId(p.key, model), provider: p.key, model,
                 exactId: artifact ? artifact.id : null,
+                quant: (artifact && artifact.quant) || (row && row.metadata && row.metadata.quant) || null,
+                contextWindow: row && row.context_window != null ? Number(row.context_window) : null,
                 access: modelCatalog.accessOf(p),
                 free: isFreeProvider(p),
                 retail: row ? modelCatalog.retailRate(row, p) : null,

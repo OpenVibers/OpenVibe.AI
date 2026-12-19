@@ -2,7 +2,7 @@
 const { AiError } = require('../util');
 const { checkEffort } = require('./providers');
 const round = v => v == null ? null : Math.round(Number(v) * 1e8) / 1e8;
-function createAnalytics({ db, catalog, registry = null, pool = null, clock = { now: () => Date.now() } }) {
+function createAnalytics({ db, catalog, registry = null, pool = null, clock = { now: () => Date.now() }, fidelity = null }) {
     const cache = new Map();
     async function estimate(query) {
         const model = query.model;
@@ -77,7 +77,37 @@ function createAnalytics({ db, catalog, registry = null, pool = null, clock = { 
         const rungs = rows.map(r => ({ rung: Number(r.rung), n: Number(r.n), cost_usd: round(r.cost_usd) }));
         return { ladder_id: id, cost_usd: round(rungs.reduce((n, r) => n + r.cost_usd, 0)), rungs };
     }
-    return { estimate, ladder };
+    /** Matched quality-effort curves (item 124): Bench fidelity scores joined to 30-day receipt-backed
+     *  effort cost bands, per model and effort level. A point exists only where BOTH sides measured it —
+     *  unmatched models/levels are counted, never filled in. */
+    async function curves() {
+        let fidelityMap = new Map();
+        if (fidelity && typeof fidelity.read === 'function') {
+            try { fidelityMap = await fidelity.read() || new Map(); } catch { fidelityMap = new Map(); }
+        }
+        const byModel = new Map();
+        for (const [key, v] of fidelityMap) {
+            const model = String(key).split('\0')[1] || String(key);
+            if (!model || !v || v.score == null) continue;
+            const cur = byModel.get(model);
+            if (!cur || (v.n || 0) > cur.n) byModel.set(model, { score: v.score, n: v.n || 0 });
+        }
+        const models = [...byModel.keys()].sort().slice(0, 25);
+        const points = [];
+        let unmatched = 0;
+        for (const model of models) {
+            for (const effort of ['low', 'medium', 'high', 'max']) {
+                const est = await estimate({ model, effort }).catch(() => null);
+                if (!est || est.low_usd == null) { unmatched++; continue; }
+                points.push({ model, effort, quality_score: byModel.get(model).score, fidelity_n: byModel.get(model).n,
+                    cost_low_usd: est.low_usd, cost_high_usd: est.high_usd, receipts_n: est.n });
+            }
+        }
+        return { points, basis: { window_days: 30, fidelity_models: byModel.size, models_considered: models.length,
+            unmatched_points: unmatched, note: 'a point needs both a Bench fidelity score and >=20 receipts in 30 days' } };
+    }
+
+    return { estimate, ladder, curves };
 }
 async function cacheShares(db, clock) {
     const rows = await db.prepare(`SELECT q.provider_key, q.model_key, SUM(q.tokens_in)::numeric input,

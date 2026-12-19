@@ -23,6 +23,7 @@ const placement = require('openvibe-sdk/placement');
 const { nanoUsd, chargeTokens, costPerSuccessNano, formatNanoUsd } = require('openvibe-sdk/cost');
 const { tokensOf, leadingText } = require('./task');
 const { offerKey } = require('./metrics');
+const { offerPenalty } = require('./penalties');
 
 const POLICIES = { cheapest: 'economy', fastest: 'fast', balanced: 'balanced', auto: 'auto', private: 'private', exact: 'exact' };
 const OBJECTIVE = { cheapest: 'cheapest', fastest: 'fastest', balanced: 'balanced', auto: 'balanced' };
@@ -239,7 +240,7 @@ function createIncumbents({ db, clock = { now: () => Date.now() }, decisions = 3
 function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now() }, metrics, bench = null, resolveOffer, random = Math.random, log = console } = {}) {
     // D11 owner settings: the feature flag and its parameters are read live, so an ai.exchange change applies from
     // the next decision (the pool gates record/choose on enabled()).
-    let minSamples, alpha, floor, prior, affinityGain, minGain, decisions, share, expectedOutput;
+    let minSamples, alpha, floor, prior, affinityGain, minGain, decisions, share, expectedOutput, penaltiesCfg = {};
     function refreshCfg() {
         const cfg = config.routingEvidence || config || {};
         minSamples = Math.max(1, Number(cfg.minSamples) || 20);
@@ -251,6 +252,7 @@ function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now(
         decisions = Math.max(1, Number(cfg.hysteresisDecisions) || 3);
         share = Math.max(0, Math.min(1, Number(cfg.explorationShare) || 0));
         expectedOutput = Math.max(1, Number(cfg.expectedOutputTokens) || 512);
+        penaltiesCfg = cfg.penalties && typeof cfg.penalties === 'object' ? cfg.penalties : {};
     }
     refreshCfg();
     const incumbents = createIncumbents({ db, clock, decisions: () => decisions });
@@ -285,15 +287,24 @@ function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now(
         const metric = (metricsById ? metricsById.get(offer.id) : (await store.all()).get(offer.id)) || null;
         const benchRow = offer.exactId && bench ? await bench.get(offer.exactId) : { status: 'absent', samples: 0, exact_id: offer.exactId || null };
         const evidence = combineEvidence({ metric, bench: benchRow, minSamples, prior });
+        // Universal penalties (item 124): context truncation and declared quantization scale the chance
+        // this candidate succeeds on THIS request. Measured evidence carries the scaled probability into
+        // planAi; sparse candidates keep planAi's pull-to-prior, and the local order below applies the
+        // same multiplier to the prior every candidate is priced at here.
+        const penalty = offerPenalty({ promptTokens, outputTokens, contextWindow: offer.contextWindow, quant: offer.quant, config: penaltiesCfg });
         const ttft = measuredTtft({ metric, bench: benchRow, minSamples });
         const decode = measuredDecode({ metric, bench: benchRow, minSamples });
         const cache = measuredCache({ metric, minSamples });
         const rates = nanoRatesOf({ free: offer.free, retail: offer.retail, cards: offer.cards });
-        if (!rates) return { ...offer, metric, bench: benchRow, evidence, ttft, decode, cache, rates: null, priceNano: null, costPerSuccess: null };
+        if (penalty.multiplier < 1) {
+            if (evidence.p_success != null) evidence.p_success = Math.max(1e-9, evidence.p_success * penalty.multiplier);
+            if (evidence.evidence && evidence.evidence.p_success != null) evidence.evidence = { ...evidence.evidence, p_success: Math.max(1e-9, evidence.evidence.p_success * penalty.multiplier) };
+        }
+        if (!rates) return { ...offer, metric, bench: benchRow, evidence, ttft, decode, cache, rates: null, priceNano: null, costPerSuccess: null, penalty };
         const priceNano = priceAfterCacheNano({ promptTokens, outputTokens, cacheHitRatio: cache.ratio, rates });
         const blended = blendedInputRateNano({ promptTokens, cacheHitRatio: cache.ratio, rates });
         const plannerRate = { ...rates, input_nano_usd_per_m: blended, cached_read_nano_usd_per_m: '0' };
-        return { ...offer, metric, bench: benchRow, evidence, ttft, decode, cache, rates, plannerRate, priceNano, costPerSuccess: null };
+        return { ...offer, metric, bench: benchRow, evidence, ttft, decode, cache, rates, plannerRate, priceNano, costPerSuccess: null, penalty };
     }
 
     function policyOrder(policy, prepared, weights, warmId = null, affinityGain = 0.05) {
@@ -359,7 +370,10 @@ function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now(
         const unplanned = list.filter((c) => c && (c.provider === 'stub' || !plannedIds.has(offerKey(c.provider, c.model || ''))))
             .map((c) => ({ provider: c.provider, model: c.model || null }));
         for (const p of prepared) {
-            const eff = p.evidence.samples >= minSamples && p.evidence.p_success != null ? p.evidence.p_success : prior;
+            const fromEvidence = p.evidence.samples >= minSamples && p.evidence.p_success != null;
+            const effBase = fromEvidence ? p.evidence.p_success : prior;
+            // Measured p_success was already scaled by the penalty in prepare(); the prior was not.
+            const eff = !fromEvidence && p.penalty ? effBase * p.penalty.multiplier : effBase;
             p.pSuccess = eff;
             p.costPerSuccess = costPerSuccessNano(p.priceNano, eff, floor);
         }
@@ -447,6 +461,7 @@ function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now(
                 price_after_cache_nano_usd: formatNanoUsd(p.priceNano),
                 cost_per_success_nano_usd: p.costPerSuccess == null ? null : formatNanoUsd(p.costPerSuccess),
                 p_success: Number((plannerCand ? plannerCand.p_success : p.pSuccess).toFixed(6)),
+                penalty: p.penalty ? { multiplier: p.penalty.multiplier, truncation: p.penalty.truncation, quant: p.penalty.quant, overage_ratio: p.penalty.overageRatio } : null,
                 samples: p.evidence.samples,
                 sparse_evidence: plannerCand ? Boolean(plannerCand.sparse_evidence) : p.evidence.sparse,
                 evidence_source: plannerCand ? plannerCand.evidence_source : p.evidence.source,
