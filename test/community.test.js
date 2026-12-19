@@ -10,6 +10,16 @@ const OWNER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
 const OTHER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B2';
 const MACHINE = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1';
 const t = suite('community');
+let sharedH = null;
+let sharedStop = null;
+async function getH() {
+    if (!sharedH) {
+        sharedH = await boot({ env: { AI_COMMUNITY: 'false' } });
+        sharedStop = sharedH.stop.bind(sharedH);
+    }
+    for (const table of ['community_offers', 'community_usage', 'community_kudos_ledger']) await sharedH.db.prepare(`DELETE FROM ${table}`).run();
+    return { ...sharedH, stop: async () => {} };
+}
 
 function offerDoc(over = {}) {
     return {
@@ -58,7 +68,7 @@ async function communityFor(db, machines, { docs = [offerDoc()], followers = [],
 }
 
 t.test('only an opted-in request is placed on a community machine', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const machines = fakeMachines();
         const c = await communityFor(h.db, machines);
@@ -69,7 +79,7 @@ t.test('only an opted-in request is placed on a community machine', async () => 
 });
 
 t.test('a new machine serves the free tier only until verified', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const c = await communityFor(h.db, fakeMachines());
         assert.strictEqual(await c.choose({ ctx: { communityOptIn: true, creditsRequired: false }, operation: 'chat' }), null, 'not a paid run');
@@ -94,7 +104,7 @@ t.test('a new machine serves the free tier only until verified', async () => {
 });
 
 t.test('the Anthropic messages operation gets an Anthropic message back', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const c = await communityFor(h.db, fakeMachines());
         const out = await c.execute({ operation: 'messages', req: { system: 'Be brief.', messages: [{ role: 'user', content: 'hello' }] },
@@ -106,7 +116,7 @@ t.test('the Anthropic messages operation gets an Anthropic message back', async 
 });
 
 t.test('a wrong canary fails verification and stops that machine', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const machines = fakeMachines({ canary: false });
         const c = await communityFor(h.db, machines);
@@ -122,7 +132,7 @@ t.test('a wrong canary fails verification and stops that machine', async () => {
 });
 
 t.test('a model fingerprint must be the model the owner declared', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const machines = fakeMachines();
         machines.chat = async (args) => ({ ...(await fakeMachines().chat(args)), model: 'some-other-model:7b' });
@@ -150,7 +160,7 @@ t.test('the offer hours are checked by the router too, in the owner time zone', 
 });
 
 t.test('a run by the offer owner is self-served: zero credits, labelled', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const c = await communityFor(h.db, fakeMachines());
         const out = await c.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hi' }] },
@@ -165,7 +175,7 @@ t.test('a run by the offer owner is self-served: zero credits, labelled', async 
 });
 
 t.test('a requester merged into the owner is self-served too', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const c = await communityFor(h.db, fakeMachines(), { merges: { [OTHER]: OWNER } });
         const out = await c.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hi' }] },
@@ -176,7 +186,7 @@ t.test('a requester merged into the owner is self-served too', async () => {
 });
 
 t.test('a new machine\'s seller earnings are capped by the day', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const c = await communityFor(h.db, fakeMachines(), { dailyCapMicro: 1 });
         const out = await c.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hi' }] },
@@ -190,7 +200,7 @@ t.test('a new machine\'s seller earnings are capped by the day', async () => {
 });
 
 t.test('a volunteer earns kudos, never cash', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const c = await communityFor(h.db, fakeMachines(), { docs: [offerDoc({ price: { in_per_million: 0, out_per_million: 0 } })] });
         const out = await c.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hi' }] },
@@ -209,7 +219,7 @@ t.test('a volunteer earns kudos, never cash', async () => {
 });
 
 t.test('a canary/spot failure rate resets reputation', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const c = await communityFor(h.db, fakeMachines());
         const key = `${offerDoc().offer_id}|llama3.1:8b`;
@@ -224,7 +234,7 @@ t.test('a canary/spot failure rate resets reputation', async () => {
 });
 
 t.test('followers and groups are enforced, everyone is open', async () => {
-    const h = await boot({ env: { AI_COMMUNITY: 'false' } });
+    const h = await getH();
     try {
         const c = await communityFor(h.db, fakeMachines(), { docs: [offerDoc({ audience: 'followers' })], followers: [OTHER] });
         assert.ok(await c.choose({ ctx: { communityOptIn: true, creditsRequired: true, onBehalfOf: OTHER }, operation: 'chat' }), 'a follower may use it');
@@ -235,4 +245,9 @@ t.test('followers and groups are enforced, everyone is open', async () => {
     } finally { await h.stop(); }
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();

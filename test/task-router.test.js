@@ -14,6 +14,18 @@ const { boot, request, token, suite, seamServer, ALL } = require('./helpers');
 const t = suite('task-router');
 const tok = token('live', ALL);
 let h;
+let sharedH = null;
+let sharedStop = null;
+async function getH() {
+    if (!sharedH) {
+        sharedH = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '50' } });
+        sharedStop = sharedH.stop.bind(sharedH);
+    }
+    await sharedH.db.prepare("DELETE FROM models WHERE provider_key IN (SELECT key FROM providers WHERE origin = 'admin')").run();
+    await sharedH.db.prepare("DELETE FROM providers WHERE origin = 'admin'").run();
+    await sharedH.db.prepare("DELETE FROM routes WHERE key LIKE 'test.%'").run();
+    return { ...sharedH, stop: async () => {} };
+}
 
 async function provider(body) {
     const r = await request(h.base, 'POST', '/api/v1/providers', { tok, body: { kind: 'http', auth_mode: 'none', timeout_ms: 3000, ...body } });
@@ -34,7 +46,7 @@ const DESCRIBED = { listed: true, synced_at: '2026-10-31T00:00:00.000Z' };
 t.test('a vision request never goes to a model that cannot see', async () => {
     const seer = await seamServer(() => ({ text: 'a picture of a cat', model: 'seer-m', usage: { input: 5, output: 2 } }));
     const blind = await seamServer(() => ({ text: 'I never saw it', model: 'blind-m', usage: { input: 5, output: 2 } }));
-    h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    h = await getH();
     // Both providers serve images; the catalogue says one of the two models does not.
     await provider({ key: 'seer', base_url: seer.url, capabilities: ['chat', 'generate', 'vision', 'json'], default_model: 'seer-m' });
     await model('seer', 'seer-m', { supports: { json: true, vision: true }, metadata: { tier: 'balanced', ...DESCRIBED } });
@@ -55,7 +67,7 @@ t.test('a vision request never goes to a model that cannot see', async () => {
 
 t.test('a light job takes the cheapest capable model; a heavy one the strong tier', async () => {
     const srv = await seamServer(() => ({ text: 'an answer', model: 'm', usage: { input: 3, output: 1 } }));
-    h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    h = await getH();
     await provider({ key: 'weak', base_url: srv.url, capabilities: ['chat', 'classify', 'generate', 'json'], default_model: 'weak-m' });
     await model('weak', 'weak-m', { cost: { in_per_mtok: 1, out_per_mtok: 1 }, supports: { json: true }, metadata: { tier: 'fast', ...DESCRIBED } });
     await provider({ key: 'strong', base_url: srv.url, capabilities: ['chat', 'classify', 'generate', 'json'], default_model: 'strong-m' });
@@ -78,7 +90,7 @@ t.test('a light job takes the cheapest capable model; a heavy one the strong tie
 
 t.test("the person's free-first and price ceiling are respected", async () => {
     const srv = await seamServer(() => ({ text: 'an answer', model: 'm', usage: { input: 3, output: 1 } }));
-    h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    h = await getH();
     await provider({ key: 'freebie', base_url: srv.url, capabilities: ['chat', 'generate'], default_model: 'free-m', metadata: { billing_profile: 'free', paid: false } });
     await model('freebie', 'free-m', { supports: { json: true }, metadata: { tier: 'fast', ...DESCRIBED } });
     await provider({ key: 'paywall', base_url: srv.url, capabilities: ['chat', 'generate'], default_model: 'pay-m' });
@@ -110,7 +122,7 @@ t.test("the person's free-first and price ceiling are respected", async () => {
 t.test('a warm prompt cache wins a near tie', async () => {
     const one = await seamServer(() => ({ text: 'from one', model: 'm', usage: { input: 3, output: 1 } }));
     const two = await seamServer(() => ({ text: 'from two', model: 'm', usage: { input: 3, output: 1 } }));
-    h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    h = await getH();
     await provider({ key: 'warm-one', base_url: one.url, capabilities: ['chat', 'generate'], default_model: 'w1' });
     await model('warm-one', 'w1', { cost: { in_per_mtok: 10, out_per_mtok: 10 }, supports: { json: true }, metadata: { tier: 'balanced', ...DESCRIBED } });
     await provider({ key: 'warm-two', base_url: two.url, capabilities: ['chat', 'generate'], default_model: 'w2' });
@@ -137,7 +149,7 @@ t.test('a warm prompt cache wins a near tie', async () => {
 t.test('the fallback chain stops after three attempts', async () => {
     const dead = await seamServer(() => ({ status: 500, body: { error: { message: 'down' } } }));
     const good = await seamServer(() => ({ text: 'never reached', model: 'm', usage: { input: 1, output: 1 } }));
-    h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '50' } });
+    h = await getH();
     for (const k of ['d1', 'd2', 'd3', 'd4']) {
         await provider({ key: k, base_url: dead.url, capabilities: ['chat', 'generate'], default_model: k + '-m' });
         await model(k, k + '-m', { cost: { in_per_mtok: 1, out_per_mtok: 1 }, supports: { json: true } });
@@ -160,7 +172,7 @@ t.test('the fallback chain stops after three attempts', async () => {
 
 t.test("only_my_keys never leaves the person's keys", async () => {
     const srv = await seamServer(() => ({ text: 'a network answer', model: 'm', usage: { input: 1, output: 1 } }));
-    h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    h = await getH();
     await provider({ key: 'network', base_url: srv.url, capabilities: ['chat', 'generate'], default_model: 'n-m' });
     await model('network', 'n-m', { supports: { json: true } });
     const r = await route('test.onlymine', { capability: 'chat', constraints: { objective: 'cheapest' }, timeout_ms: 3000 });
@@ -179,7 +191,7 @@ t.test("only_my_keys never leaves the person's keys", async () => {
 
 t.test('the run carries the task and the ranked candidates', async () => {
     const srv = await seamServer(() => ({ text: 'the answer', model: 'm', usage: { input: 4, output: 2 } }));
-    h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    h = await getH();
     await provider({ key: 'runner', base_url: srv.url, capabilities: ['chat', 'generate'], default_model: 'run-m' });
     await model('runner', 'run-m', { cost: { in_per_mtok: 1, out_per_mtok: 2 }, supports: { json: true }, metadata: { tier: 'balanced', ...DESCRIBED } });
     const res = await request(h.base, 'POST', '/api/v1/generate?wait=8000', { tok, body: { prompt: 'say something', options: { cache: false } } });
@@ -194,4 +206,9 @@ t.test('the run carries the task and the ranked candidates', async () => {
     await h.stop(); await srv.close();
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();

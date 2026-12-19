@@ -20,89 +20,111 @@ const t = suite('batch-native');
 const MODEL = 'gpt-5-nano';
 const PRINCIPAL = { kind: 'service', sub: 'svc:test', subject: { type: 'service', id: 'test' }, onBehalfOf: null };
 
-/** A stub provider that speaks OpenAI's batch API. */
-function stubProvider() {
-    const state = { files: new Map(), batches: new Map(), seq: 0, calls: [] };
-    const server = http.createServer((req, res) => {
-        let raw = '';
-        req.on('data', (c) => { raw += c; });
-        req.on('end', () => {
-            const path = new URL(req.url, 'http://x').pathname;
-            let body = {};
-            body = bodyOf(raw, req.headers['content-type']);
-            state.calls.push({ path, method: req.method, body });
-            const send = (status, out, type) => {
-                res.writeHead(status, { 'Content-Type': type || 'application/json' });
-                res.end(typeof out === 'string' ? out : JSON.stringify(out));
-            };
-            if (path === '/v1/files' && req.method === 'POST') { if (!String(req.headers['content-type'] || '').startsWith('multipart/form-data')) return send(415, { error: { message: 'Invalid Content-Type header (application/json), expected multipart/form-data' } });
-                const id = `file_${++state.seq}`;
-                state.files.set(id, body.file || '');
-                return send(200, { id, object: 'file', bytes: (body.file || '').length });
-            }
-            if (path === '/v1/batches' && req.method === 'POST') {
-                const id = `batch_${++state.seq}`;
-                state.batches.set(id, { input_file_id: body.input_file_id, status: 'in_progress', output_file_id: null, error_file_id: null });
-                return send(200, { id, object: 'batch', status: 'in_progress' });
-            }
-            if (path.startsWith('/v1/batches/')) {
-                const id = path.split('/')[3];
-                const b = state.batches.get(id);
-                if (!b) return send(404, { error: { message: 'no such batch' } });
-                return send(200, { id, object: 'batch', status: b.status, output_file_id: b.output_file_id, error_file_id: b.error_file_id });
-            }
-            if (path.startsWith('/v1/files/') && path.endsWith('/content')) {
-                const id = path.split('/')[3];
-                return send(200, state.files.get(id) || '', 'application/x-ndjson');
-            }
-            if (path === '/v1/chat/completions') {
-                return send(200, { id: 'cmpl_1', object: 'chat.completion', model: body.model || MODEL, choices: [{ index: 0, message: { role: 'assistant', content: 'the ordinary path answered' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 } });
-            }
-            return send(404, { error: { message: 'not found' } });
-        });
-    });
-    return new Promise((resolve) => {
-        server.listen(0, '127.0.0.1', () => {
-            const url = `http://127.0.0.1:${server.address().port}`;
-            resolve({
-                url, state,
-                close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }),
-                /** The provider's answers for a batch: one line per request, plus the errors of the refused ones. */
-                answer(id, { text = null, error = null } = {}) {
+/** One stub provider server for the file; each test resets its state and uses the same base URL (the batcher caches adapters). */
+let stubServer = null;
+let stubState = null;
+let stubUrl = null;
+async function stubProvider() {
+    stubState = { files: new Map(), batches: new Map(), seq: 0, calls: [] };
+    if (!stubServer) {
+        stubServer = http.createServer((req, res) => {
+            let raw = '';
+            req.on('data', (c) => { raw += c; });
+            req.on('end', () => {
+                const state = stubState;
+                const path = new URL(req.url, 'http://x').pathname;
+                let body = {};
+                body = bodyOf(raw, req.headers['content-type']);
+                state.calls.push({ path, method: req.method, body });
+                const send = (status, out, type) => {
+                    res.writeHead(status, { 'Content-Type': type || 'application/json' });
+                    res.end(typeof out === 'string' ? out : JSON.stringify(out));
+                };
+                if (path === '/v1/files' && req.method === 'POST') { if (!String(req.headers['content-type'] || '').startsWith('multipart/form-data')) return send(415, { error: { message: 'Invalid Content-Type header (application/json), expected multipart/form-data' } });
+                    const id = `file_${++state.seq}`;
+                    state.files.set(id, body.file || '');
+                    return send(200, { id, object: 'file', bytes: (body.file || '').length });
+                }
+                if (path === '/v1/batches' && req.method === 'POST') {
+                    const id = `batch_${++state.seq}`;
+                    state.batches.set(id, { input_file_id: body.input_file_id, status: 'in_progress', output_file_id: null, error_file_id: null });
+                    return send(200, { id, object: 'batch', status: 'in_progress' });
+                }
+                if (path.startsWith('/v1/batches/')) {
+                    const id = path.split('/')[3];
                     const b = state.batches.get(id);
-                    const file = state.files.get(b.input_file_id) || '';
-                    const lines = file.split('\n').filter(Boolean).map((l) => JSON.parse(l));
-                    const out = [];
-                    const errs = [];
-                    for (const line of lines) {
-                        if (error && error.custom_id === line.custom_id) {
-                            errs.push(JSON.stringify({ id: 'req_x', custom_id: line.custom_id, response: null, error: { code: error.code || 'server_error', message: error.message || 'the provider failed this request' } }));
-                            continue;
-                        }
-                        out.push(JSON.stringify({
-                            id: 'req_1', custom_id: line.custom_id,
-                            response: { status_code: 200, body: { id: 'cmpl_1', object: 'chat.completion', model: line.body.model, choices: [{ index: 0, message: { role: 'assistant', content: (text && text[line.custom_id]) || `answer for ${line.custom_id}` }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } } },
-                            error: null,
-                        }));
-                    }
-                    const outId = `file_out_${++state.seq}`;
-                    state.files.set(outId, out.join('\n'));
-                    b.output_file_id = outId;
-                    if (errs.length) {
-                        const errId = `file_err_${++state.seq}`;
-                        state.files.set(errId, errs.join('\n'));
-                        b.error_file_id = errId;
-                    }
-                    b.status = 'completed';
-                    return id;
-                },
+                    if (!b) return send(404, { error: { message: 'no such batch' } });
+                    return send(200, { id, object: 'batch', status: b.status, output_file_id: b.output_file_id, error_file_id: b.error_file_id });
+                }
+                if (path.startsWith('/v1/files/') && path.endsWith('/content')) {
+                    const id = path.split('/')[3];
+                    return send(200, state.files.get(id) || '', 'application/x-ndjson');
+                }
+                if (path === '/v1/chat/completions') {
+                    return send(200, { id: 'cmpl_1', object: 'chat.completion', model: body.model || MODEL, choices: [{ index: 0, message: { role: 'assistant', content: 'the ordinary path answered' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 } });
+                }
+                return send(404, { error: { message: 'not found' } });
             });
         });
-    });
+        await new Promise((resolve) => stubServer.listen(0, '127.0.0.1', resolve));
+        stubUrl = `http://127.0.0.1:${stubServer.address().port}`;
+    }
+    return {
+        url: stubUrl,
+        get state() { return stubState; },
+        close: async () => {},
+        /** The provider's answers for a batch: one line per request, plus the errors of the refused ones. */
+        answer(id, { text = null, error = null } = {}) {
+            const state = stubState;
+            const b = state.batches.get(id);
+            const file = state.files.get(b.input_file_id) || '';
+            const lines = file.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+            const out = [];
+            const errs = [];
+            for (const line of lines) {
+                if (error && error.custom_id === line.custom_id) {
+                    errs.push(JSON.stringify({ id: 'req_x', custom_id: line.custom_id, response: null, error: { code: error.code || 'server_error', message: error.message || 'the provider failed this request' } }));
+                    continue;
+                }
+                out.push(JSON.stringify({
+                    id: 'req_1', custom_id: line.custom_id,
+                    response: { status_code: 200, body: { id: 'cmpl_1', object: 'chat.completion', model: line.body.model, choices: [{ index: 0, message: { role: 'assistant', content: (text && text[line.custom_id]) || `answer for ${line.custom_id}` }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } } },
+                    error: null,
+                }));
+            }
+            const outId = `file_out_${++state.seq}`;
+            state.files.set(outId, out.join('\n'));
+            b.output_file_id = outId;
+            if (errs.length) {
+                const errId = `file_err_${++state.seq}`;
+                state.files.set(errId, errs.join('\n'));
+                b.error_file_id = errId;
+            }
+            b.status = 'completed';
+            return id;
+        },
+    };
+}
+
+/** One booted default-env service for the same-env batch tests; each test gets its own empty batch tables. */
+let sharedH = null;
+let sharedStop = null;
+async function getShared(stub) {
+    if (!sharedH) {
+        sharedH = await boot({ env: { AI_BATCH_NATIVE_MAX_ITEMS: '2', AI_BATCH_NATIVE_MAX_AGE_MS: '60000' } });
+        sharedStop = sharedH.stop.bind(sharedH);
+    }
+    for (const table of ['batch_items', 'batch_queue', 'provider_batches', 'batches', 'runs', 'requests', 'usage_daily']) {
+        await sharedH.db.prepare(`DELETE FROM ${table}`).run();
+    }
+    await sharedH.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, provider_access: 'OWN_DEPLOYMENT' }, { actor: 'test' });
+    await sharedH.registry.upsertModel({ provider_key: 'shared', model_key: MODEL, type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
+    return { ...sharedH, stop: async () => {} };
 }
 
 /** A booted service whose shared provider is the stub, with a price card for the model. */
 async function bootWith(stub, env = {}, dir = undefined) {
+    if (dir === undefined && Object.keys(env).length === 0) return await getShared(stub);
     const h = await boot({ dir, env: { AI_BATCH_NATIVE_MAX_ITEMS: '2', AI_BATCH_NATIVE_MAX_AGE_MS: '60000', ...env } });
     await h.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, provider_access: 'OWN_DEPLOYMENT' }, { actor: 'test' });
     await h.registry.upsertModel({ provider_key: 'shared', model_key: MODEL, type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
@@ -425,4 +447,14 @@ t.test('a token without ai.batches.create is refused even when it carries every 
     } finally { await h.stop(); await stub.close(); }
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+    if (stubServer) {
+        const server = stubServer;
+        stubServer = null;
+        await new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); });
+    }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();
