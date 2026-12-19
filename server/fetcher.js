@@ -144,14 +144,18 @@ function createFetcher(config, { transport = null } = {}) {
                     err.upstreamStatus = res.statusCode;   // a caller can tell "gone" from "down" (file-inputs does)
                     return done(() => reject(err));
                 }
+                const tooLarge = (observedBytes) => Object.assign(
+                    new AiError(413, 'source.too_large', `source is larger than ${maxBytes} bytes`),
+                    { observedBytes },
+                );
                 const declared = Number(res.headers['content-length']);
-                if (Number.isFinite(declared) && declared > maxBytes) { res.resume(); return done(() => reject(new AiError(413, 'source.too_large', `source is larger than ${maxBytes} bytes`))); }
+                if (Number.isFinite(declared) && declared > maxBytes) { res.resume(); return done(() => reject(tooLarge(declared))); }
                 let bytes = 0;
                 const chunks = [];
                 const out = toFile ? fs.createWriteStream(toFile) : null;
                 res.on('data', (c) => {
                     bytes += c.length;
-                    if (bytes > maxBytes) { res.destroy(); if (out) out.destroy(); return done(() => reject(new AiError(413, 'source.too_large', `source is larger than ${maxBytes} bytes`))); }
+                    if (bytes > maxBytes) { res.destroy(); if (out) out.destroy(); return done(() => reject(tooLarge(bytes))); }
                     if (out) out.write(c); else chunks.push(c);
                 });
                 res.on('error', (err) => done(() => reject(new AiError(502, 'source.unavailable', err.message))));
