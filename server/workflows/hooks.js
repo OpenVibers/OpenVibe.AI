@@ -13,6 +13,7 @@
  * server/ai/media-analysis.js, server/recap/recap.js and server/internal/routes.js.
  */
 const { parseJsonLoose } = require('../util');
+const { heroActivitiesOf } = require('./hero-activities');
 
 // ── Live: shared bits ────────────────────────────────────
 const LANG_NAMES = {
@@ -591,7 +592,8 @@ const POSTPROCESS = {
         const j = r.json || parseJsonLoose(r.text);
         const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string').map((x) => x.slice(0, 200)).slice(0, 60) : []);
         if (!j || (!list(j.audiences).length && !list(j.quips).length)) return null;
-        return { audiences: list(j.audiences), quips: list(j.quips) };
+        const activities = heroActivitiesOf(j.activities);
+        return { audiences: list(j.audiences), quips: list(j.quips), ...(activities ? { activities } : {}) };
     },
     'live.easter_egg'(r) {
         const j = r.json || parseJsonLoose(r.text);
