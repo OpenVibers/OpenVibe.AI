@@ -27,6 +27,11 @@ function stubDecode(_cmd, args) {
     const server = http.createServer((req, res) => {
         if (req.url === '/small') return res.writeHead(200, { 'Content-Length': fixture.length }).end(fixture);
         if (req.url === '/unavailable') return res.writeHead(503).end();
+        if (req.url === '/pending') {
+            res.writeHead(200, { 'Content-Type': 'video/mp4' });
+            res.write(fixture);
+            return;
+        }
         if (req.url === '/unknown-size') {
             res.writeHead(200, { 'Content-Type': 'video/mp4' });
             res.write(Buffer.alloc(2048));
@@ -68,6 +73,49 @@ function stubDecode(_cmd, args) {
         assert.equal(output.duration_seconds, 1);
         assert.equal(output.media_sha256, hash, 'a small clip still downloads, verifies, and reaches analysis');
         assert.deepEqual(fs.readdirSync(dir), [], 'downloads leave no files after success or failure');
+
+        // Delay the ordinary local writer's open to make cancellation during setup deterministic.
+        const writeStream = fs.createWriteStream;
+        const controller = new AbortController();
+        let markStarted;
+        const started = new Promise((resolve) => { markStarted = resolve; });
+        let allowOpen;
+        let writer;
+        let finishClose;
+        const closed = new Promise((resolve) => { finishClose = resolve; });
+        fs.createWriteStream = (file) => {
+            writer = writeStream(file, { fs: {
+                open: (...args) => {
+                    allowOpen = () => { allowOpen = null; fs.open(...args); };
+                    markStarted();
+                },
+                write: fs.write, writev: fs.writev, close: fs.close,
+            } });
+            writer.once('close', finishClose);
+            return writer;
+        };
+        try {
+            const pending = fetcher.loadMediaToFile({ media_url: base + '/pending' },
+                { dir, maxBytes: 1024, timeoutMs: 5000, signal: controller.signal });
+            let settled = false;
+            const check = assert.rejects(pending, expected(409, 'run.cancelled'));
+            check.catch(() => {});
+            void pending.then(() => { settled = true; }, () => { settled = true; });
+            await Promise.race([started, pending]);
+            controller.abort();
+            await new Promise(setImmediate);
+            assert.equal(settled, false, 'cancellation must wait for a pending file writer to close');
+            allowOpen();
+            await check;
+            await closed;
+            assert.deepEqual(fs.readdirSync(dir), [], 'cancelled download leaves no file');
+        } finally {
+            fs.createWriteStream = writeStream;
+            // Also dispose the original implementation's writer when this regression fails.
+            writer?.destroy();
+            allowOpen?.();
+            if (writer) await closed;
+        }
     } finally {
         fs.statfsSync = statfs;
         server.closeAllConnections?.();
