@@ -265,9 +265,9 @@ t.test('Anthropic and Gemini batches turn on only for a configured provider', as
     assert.equal(gb.requests[0].request.contents[0].parts[0].text, 'hi');
 });
 
-async function teardown() {
-    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
-}
-const realExit = process.exit.bind(process);
-process.exit = (code) => { teardown().finally(() => realExit(code)); };
+// Strict cleanup: the shared boot is stopped as a test, so a teardown failure fails the file
+// (the suite runner's own exit path then closes the shared database, also strictly).
+t.test('shutdown', async () => {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop(); }
+});
 t.run();
