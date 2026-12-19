@@ -69,6 +69,15 @@ last week's per-minute baseline for that bucket. Above `AI_ABUSE_VELOCITY_MIN_TO
 `abuse.throttled` row goes to the operator audit log. The rate limit above records `abuse.rate_limited` the same
 way.
 
+Each distinct signal (same reason, bucket kind, ASN and tier) also opens one case in `abuse_review_cases`
+(migration `0111_abuse_review.sql`): repeat events while it is open fold into it (`events` counts them)
+instead of flooding a queue. Operators disposition a case — `acknowledged`, `dismissed` or `escalated`,
+with who, when and a note — at `POST /api/v1/admin/console/abuse-review/:id/disposition` (provider-manage
+cap, the same write cap as the rest of the console); `GET /api/v1/admin/console/abuse-review?status=`
+lists them under the usage-read cap, and the disposition itself lands in the audit log as
+`abuse.review_disposed`. A signal that recurs after disposition opens a fresh case. The cases hold the
+same ASN-and-counts facts as the audit row, never an address, device id or prompt.
+
 Operators see both on [Exchange's abuse page](https://openvibe.exchange/console/abuse), and the gauge `ai_abuse_throttles{reason}` (events in the last 15 minutes)
 is on `/metrics`. OpenVibe.Host's `deploy/prometheus/openvibe-rules.yml` raises `OpenVibeAiAbuseThrottling`
 (severity ticket) above 20 in 15 minutes.
@@ -86,6 +95,7 @@ is on `/metrics`. OpenVibe.Host's `deploy/prometheus/openvibe-rules.yml` raises 
 | Proof-of-work challenge hash | `abuse_pow` | one day after expiry, then pruned |
 | Network trust facts | AI process memory | 5 minutes (a miss: 1 minute) |
 | Throttle/rate events | `audit_log` (`target_type='abuse'`) | with the audit log; ASN, tier and counts only, never an address, device id or prompt |
+| Abuse review cases | `abuse_review_cases` | with the queue; ASN, tier, counts, disposition and note only |
 
 The salt is `AI_ABUSE_SALT`; without it a per-boot random key is used, so hashes cannot be linked across boots and
 device cookies are re-issued after a restart. Set it in production. Nothing in these tables can be turned back into

@@ -225,6 +225,7 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
 
     async function audit(action, { reason, kind = null, asn = null, hosting = false, tier = null, shared = false, accounts = null, trace = null } = {}) {
         noteThrottle(reason || action, now());
+        await openCase(action, { reason: reason || action, kind, asn, hosting, tier, shared, accounts, trace }).catch(() => {});
         if (!registry || typeof registry.audit !== 'function') return;
         try {
             await registry.audit('system', action, 'abuse', `${reason || action}${kind ? `:${kind}` : ''}`, {
@@ -423,6 +424,65 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
     }
 
     /** The operator console page's read: recent events, today's counters and the current signal sizes. */
+    const REVIEW_STATUSES = ['acknowledged', 'dismissed', 'escalated'];
+
+    /** Open (or refresh) the review case for one abuse signal. Repeat events while a case is open fold into
+     *  it (events + 1, last_at moves) instead of flooding the queue; a dismissed/acknowledged case reopens
+     *  as a fresh one on the next event. Privacy mirrors the audit row: ASN and counts only. */
+    async function openCase(action, { reason, kind = null, asn = null, hosting = false, tier = null, shared = false, accounts = null, trace = null } = {}) {
+        const at = iso(now());
+        const asnVal = asn == null ? null : Number(asn);
+        const existing = await db.prepare(`SELECT id FROM abuse_review_cases WHERE status = 'open' AND reason = ?
+            AND kind IS NOT DISTINCT FROM ? AND asn IS NOT DISTINCT FROM ? AND tier IS NOT DISTINCT FROM ? ORDER BY id DESC LIMIT 1`)
+            .get(reason, kind, asnVal, tier);
+        if (existing) {
+            await db.prepare(`UPDATE abuse_review_cases SET events = events + 1, last_at = ?, trace = COALESCE(?, trace),
+                accounts = COALESCE(?, accounts) WHERE id = ?`).run(at, trace, accounts == null ? null : Number(accounts), existing.id);
+            return Number(existing.id);
+        }
+        const out = await db.prepare(`INSERT INTO abuse_review_cases (kind, reason, asn, tier, hosting, shared, accounts, trace, status, events, first_at, last_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?) RETURNING id`)
+            .get(String(kind || action), reason, asnVal, tier, hosting ? 1 : 0, shared ? 1 : 0,
+                accounts == null ? null : Number(accounts), trace, at, at);
+        return out ? Number(out.id) : null;
+    }
+
+    async function reviewCases({ status = null, limit = 100 } = {}) {
+        const lim = Math.min(500, Math.max(1, Math.trunc(Number(limit)) || 100));
+        const rows = status
+            ? await db.prepare('SELECT * FROM abuse_review_cases WHERE status = ? ORDER BY last_at DESC, id DESC LIMIT ?').all(status, lim)
+            : await db.prepare('SELECT * FROM abuse_review_cases ORDER BY (status = \'open\') DESC, last_at DESC, id DESC LIMIT ?').all(lim);
+        const counts = await db.prepare('SELECT status, COUNT(*)::int AS n FROM abuse_review_cases GROUP BY status').all();
+        const byStatus = {};
+        for (const c of counts || []) byStatus[c.status] = Number(c.n) || 0;
+        return { cases: (rows || []).map((r) => ({ id: Number(r.id), kind: r.kind, reason: r.reason, asn: r.asn == null ? null : Number(r.asn),
+            tier: r.tier, hosting: Boolean(r.hosting), shared: Boolean(r.shared), accounts: r.accounts == null ? null : Number(r.accounts),
+            trace: r.trace, status: r.status, events: Number(r.events) || 0, note: r.note, reviewed_by: r.reviewed_by,
+            reviewed_at: r.reviewed_at, first_at: r.first_at, last_at: r.last_at })), counts: byStatus };
+    }
+
+    /** An operator's disposition of one case. The disposition itself is written to the audit log. */
+    async function disposeCase({ id, status, note = null, by = null, trace = null } = {}) {
+        if (!REVIEW_STATUSES.includes(status)) {
+            const err = new Error(`disposition must be one of ${REVIEW_STATUSES.join(', ')}`);
+            err.status = 422; err.code = 'abuse.review_status'; throw err;
+        }
+        const caseId = Math.trunc(Number(id));
+        if (!(caseId > 0)) { const err = new Error('case id must be a positive number'); err.status = 422; err.code = 'abuse.review_id'; throw err; }
+        const at = iso(now());
+        const out = await db.prepare(`UPDATE abuse_review_cases SET status = ?, note = ?, reviewed_by = ?, reviewed_at = ?
+            WHERE id = ? RETURNING id`).get(status, note == null ? null : String(note).slice(0, 2000), by, at, caseId);
+        if (!out) { const err = new Error('no such abuse review case'); err.status = 404; err.code = 'abuse.review_not_found'; throw err; }
+        if (registry && typeof registry.audit === 'function') {
+            try {
+                await registry.audit(by || 'system', 'abuse.review_disposed', 'abuse', String(caseId),
+                    { trace, metadata: { status, note: note == null ? null : String(note).slice(0, 500) } });
+            } catch (err) { log.warn(`[abuse] disposition audit not written: ${err && err.message}`); }
+        }
+        const row = await db.prepare('SELECT * FROM abuse_review_cases WHERE id = ?').get(caseId);
+        return { id: caseId, status, reviewed_by: by, reviewed_at: at, note: row ? row.note : null };
+    }
+
     async function overview({ limit = 50 } = {}) {
         const at = now();
         const day = iso(at).slice(0, 10);
@@ -443,6 +503,7 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
             pow: Number(pow && pow.n) || 0,
             asn_table: asn.status(),
             signals: signals.enabled,
+            review: (await reviewCases({ limit: 1 })).counts,
         };
     }
 
@@ -468,7 +529,7 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
     }
 
     return {
-        enabled, middleware, admit, record, allowanceOf, issueChallenge, overview, gaugeValues, router, prune,
+        enabled, middleware, admit, record, allowanceOf, issueChallenge, overview, reviewCases, disposeCase, gaugeValues, router, prune,
         // The tests and the docs use these; nothing else should.
         _test: { signDevice, verifyDevice, keyed, asn, signals, pow, cookieHeader, clientIp, velocityHit, deviceTable: db },
     };
