@@ -120,7 +120,7 @@ async function waitForRun(h, id, tok, tries = 200) {
 
         // Exchange holds only ai.complete on ai.run.create: design.deep_dive is the workflow its page starts.
         const exchange = token('exchange', ['ai.run.create'], { sub: 'svc:exchange', ns: ['ai.complete'] });
-        r = await request(h.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'a phone-first robot control panel', depth: 'quick', on_behalf_of: { type: 'user', id: USER }, options: { sites: 2, writeups: 1, images: { enabled: false } } } });
+        r = await request(h.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'a phone-first robot control panel', depth: 'quick', on_behalf_of: { type: 'user', id: USER } } });
         assert.strictEqual(r.status, 202);
         assert.ok(/^run_/.test(r.body.deep_dive.id));
         assert.strictEqual(r.body.price_usd, 0.2);
