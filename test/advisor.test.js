@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('assert');
-const { suite, boot, request, token, ALL } = require('./helpers');
+const { suite, boot, request, token, ALL, trimProviders, resetTables } = require('./helpers');
 const advisor = require('../server/advisor');
 
 const ULID = '01JQ8Z3K4M5N6P7Q8R9S0T1V2W';
@@ -9,6 +9,20 @@ const appToken = (project, app, cap = ['ai.app.run']) => token('app', cap, { sub
 const t = suite('advisor');
 const messages = [{ role: 'user', content: 'Change the failing test and run it.' }];
 
+// One booted service for the file (every test boots the default service): the tables the runs
+// write are emptied before each test, so no count or cached answer leaks into the next test.
+let sharedH = null;
+let sharedStop = null;
+async function getH() {
+    if (!sharedH) {
+        sharedH = await boot();
+        await trimProviders(sharedH, ['shared', 'local', 'stub', 'whisper']);
+        sharedStop = sharedH.stop.bind(sharedH);
+    }
+    await resetTables(sharedH, ['runs', 'requests', 'citations', 'ai_receipts', 'run_advisor_uses', 'usage_daily', 'usage_sample_outbox', 'event_outbox', 'credit_settle_queue', 'spend_consents', 'spend_task_spend', 'run_budgets', 'budget_credit_attempts', 'budget_credit_balances', 'budget_shadow_run_lineage', 'free_allowance_usage', 'cache_entries', 'provider_health', 'provider_circuits', 'provider_failure_counts', 'provider_metrics', 'provider_stats_daily', 'placement_state', 'route_decisions', 'usage_counters', 'audit_log']);
+    return { ...sharedH, stop: async () => {} };
+}
+
 async function startRun(h, tok, body) {
     const res = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok, body: { workflow: 'ai.complete', input: { messages }, ...body } });
     assert.ok([200, 201].includes(res.status), `${res.status} ${res.text}`);
@@ -16,7 +30,7 @@ async function startRun(h, tok, body) {
 }
 
 t.test('the advisor is off unless the run asks; caps and workflow are refused before a run exists', async () => {
-    const h = await boot();
+    const h = await getH();
     const tok = token('live', ALL);
     try {
         const plain = await startRun(h, tok);
@@ -35,7 +49,7 @@ t.test('the advisor is off unless the run asks; caps and workflow are refused be
 });
 
 t.test('one advice call makes a run, cuts the advice to the cap, and lands on the run explain and receipt', async () => {
-    const h = await boot();
+    const h = await getH();
     const tok = token('live', ALL);
     try {
         const run = await startRun(h, tok, { advisor: { max_uses: 3, max_words: 40, effort: 'low' }, effort: 'low' });
@@ -70,7 +84,7 @@ t.test('one advice call makes a run, cuts the advice to the cap, and lands on th
 });
 
 t.test('at most max_uses per run; a fourth call is refused and the owner check holds', async () => {
-    const h = await boot();
+    const h = await getH();
     const tok = token('live', ALL);
     const other = token('other', ALL);
     try {
@@ -94,7 +108,7 @@ t.test('at most max_uses per run; a fourth call is refused and the owner check h
 });
 
 t.test('a named model the route does not serve and a transcript that is not messages are 422', async () => {
-    const h = await boot();
+    const h = await getH();
     const tok = token('live', ALL);
     try {
         const run = await startRun(h, tok, { advisor: true });
@@ -109,7 +123,7 @@ t.test('a named model the route does not serve and a transcript that is not mess
 });
 
 t.test('a developer app may ask advice on its own run, never on another project\'s', async () => {
-    const h = await boot();
+    const h = await getH();
     const prj = `prj_${ULID}`;
     const app = appToken(prj, ULID);
     const other = appToken(`prj_${'01JQ8Z3K4M5N6P7Q8R9S0T1V2X'}`, '01JQ8Z3K4M5N6P7Q8R9S0T1V2X');
@@ -142,4 +156,9 @@ t.test('policy parsing: defaults, compat option, and the 3/100 ceilings', async 
     assert.deepStrictEqual(advisor.words('one two', 3), { text: 'one two', count: 2 });
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();

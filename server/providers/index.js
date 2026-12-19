@@ -2761,7 +2761,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence };
+    // execute/candidates (and a credential call) run inside one read memo (server/read-memo.js):
+    // their candidate loops re-read the same provider/model/control rows many times per call.
+    const { runWithMemo } = require('../read-memo');
+    const memoExecute = (...args) => runWithMemo(() => execute(...args));
+    const memoCandidates = (...args) => runWithMemo(() => candidates(...args));
+    const memoCredential = (...args) => runWithMemo(() => executeWithCredential(...args));
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute: memoExecute, executeWithCredential: memoCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates: memoCandidates, machines, routingEvidence };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

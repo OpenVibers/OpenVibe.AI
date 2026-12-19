@@ -409,4 +409,34 @@ function bodyOf(raw, contentType = '') {
     return out;
 }
 
-module.exports = { bodyOf, token, boot, request, seamServer, suite, tmpDir, silent, publicKey, privateKey, ISSUER, ALL, fixedClock, closeSharedDatabase, closeOwnedTestDatabase };
+/**
+ * Delete the seeded catalog providers except keepKeys (the explain-route trick): a pool execute
+ * walks every provider for controls, caps, credits and models, so the 70-odd catalog rows that no
+ * test uses cost hundreds of PGlite queries per execute. Tests create the providers they assert on
+ * after trimming; routes and the kept providers' models stay seeded.
+ */
+async function trimProviders(h, keep) {
+    const list = keep.map((k) => {
+        if (!/^[a-z][a-z0-9_.-]*$/.test(k)) throw new Error(`bad provider key ${k}`);
+        return `'${k}'`;
+    }).join(', ');
+    for (const table of ['models', 'provider_model_syncs', 'provider_controls', 'provider_spend_caps', 'provider_credits', 'provider_credit_grants', 'provider_health', 'provider_circuits', 'provider_failure_counts', 'provider_metrics', 'provider_stats_daily', 'provider_secrets']) {
+        // Satellite tables name the provider column differently (`provider` on provider_stats_daily):
+        // delete by whichever of the known names the table actually has, and skip it if none do.
+        const cols = (await h.db.prepare(`SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND column_name IN ('provider_key', 'provider', 'key')`).all(table)).map((r) => r.column_name);
+        const col = cols.includes('provider_key') ? 'provider_key' : cols[0];
+        if (col) await h.db.prepare(`DELETE FROM ${table} WHERE ${col} NOT IN (${list})`).run();
+    }
+    await h.db.prepare(`DELETE FROM providers WHERE key NOT IN (${list})`).run();
+}
+
+/** Empty tables (name-checked), for sharing one boot across a file's tests without leaking state.
+ * One TRUNCATE for all of them: a DELETE per table per test was its own measurable cost on PGlite. */
+async function resetTables(h, tables) {
+    for (const table of tables) {
+        if (!/^[a-z_]+$/.test(table)) throw new Error(`bad table ${table}`);
+    }
+    if (tables.length) await h.db.prepare(`TRUNCATE TABLE ${tables.join(', ')} CASCADE`).run();
+}
+
+module.exports = { bodyOf, token, boot, request, seamServer, suite, tmpDir, silent, publicKey, privateKey, ISSUER, ALL, fixedClock, closeSharedDatabase, closeOwnedTestDatabase, trimProviders, resetTables };

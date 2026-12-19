@@ -22,6 +22,7 @@ const path = require('path');
 const { AiError, parseJson } = require('./util');
 const { isUncensored } = require('./providers/pool-providers');
 const traits = require('./providers/traits');
+const { memo: readMemo } = require('./read-memo');
 const computeProviders = require('./gpu/compute-providers');
 
 const KINDS = ['chat', 'uncensored', 'embed', 'image', 'transcribe', 'batch'];
@@ -107,6 +108,7 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
         await db.prepare(`INSERT INTO provider_spend_caps (provider_key, daily_usd, monthly_usd, updated_by, updated_at)
             VALUES (?, ?, ?, ?, ?) ON CONFLICT(provider_key) DO UPDATE SET daily_usd = excluded.daily_usd, monthly_usd = excluded.monthly_usd, updated_by = excluded.updated_by, updated_at = excluded.updated_at`)
             .run(key, daily, monthly, actor, t);
+        { const mm = readMemo(); if (mm) mm.delete(`cap:${key}`); }
         await registry.audit(actor, 'provider.spend_cap', 'provider', key, { trace, metadata: { daily_usd: daily, monthly_usd: monthly } });
         return (await getCaps()).find((r) => r.provider_key === key);
     }
@@ -121,7 +123,12 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
     }
     /** The cap that would skip this provider now, or null. */
     async function capHit(providerKey) {
-        const row = await db.prepare('SELECT daily_usd, monthly_usd FROM provider_spend_caps WHERE provider_key = ?').get(providerKey);
+        // The cap row itself (not the spend under it, which capHit still reads fresh) is one of the
+        // per-candidate reads of an execution: memoize it there (server/read-memo.js); setCap clears it.
+        const m = readMemo(); const ck = `cap:${providerKey}`;
+        let row;
+        if (m && m.has(ck)) row = m.get(ck) ? { ...m.get(ck) } : null;
+        else { row = await db.prepare('SELECT daily_usd, monthly_usd FROM provider_spend_caps WHERE provider_key = ?').get(providerKey) || null; if (m) m.set(ck, row ? { ...row } : null); }
         if (!row || (row.daily_usd == null && row.monthly_usd == null)) return null;
         const s = await spendFor(providerKey);
         return { daily: row.daily_usd, monthly: row.monthly_usd, spent_today: s.today, spent_month: s.month, over: (row.daily_usd != null && s.today >= Number(row.daily_usd)) || (row.monthly_usd != null && s.month >= Number(row.monthly_usd)) };
@@ -365,7 +372,12 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
         return await getRules();
     }
     async function controlFor(providerKey) {
-        return await db.prepare('SELECT * FROM provider_controls WHERE provider_key = ?').get(providerKey);
+        // Memoized within an execution like capHit above; setProvider/setEndpoint clear the entry.
+        const m = readMemo(); const ck = `control:${providerKey}`;
+        if (m && m.has(ck)) { const hit = m.get(ck); return hit ? { ...hit } : null; }
+        const row = await db.prepare('SELECT * FROM provider_controls WHERE provider_key = ?').get(providerKey) || null;
+        if (m) m.set(ck, row ? { ...row } : null);
+        return row;
     }
     async function controls() {
         return await db.prepare('SELECT * FROM provider_controls ORDER BY provider_key').all();
@@ -427,6 +439,7 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(provider_key) DO UPDATE SET enabled = excluded.enabled, tier = excluded.tier, updated_by = excluded.updated_by, updated_at = excluded.updated_at`)
             .run(key, hasEnabled ? (input.enabled ? true : false) : (prev ? prev.enabled : null), tier,
                 prev ? prev.base_url : null, prev ? prev.model_key : null, prev ? prev.hourly_usd : null, prev ? prev.throughput_tokens_per_hour : null, actor, t);
+        { const mm = readMemo(); if (mm) mm.delete(`control:${key}`); }
         if (hasEnabled) await registry.upsertProvider({ key, status: input.enabled ? 'active' : 'disabled' }, { actor, trace });
         await registry.audit(actor, 'provider.control', 'provider', key, { trace, metadata: { enabled: hasEnabled ? input.enabled === true : (prev ? prev.enabled : null), tier } });
         return (await providerState()).find((r2) => r2.key === key) || null;
@@ -468,6 +481,7 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(provider_key) DO UPDATE SET base_url = excluded.base_url, model_key = excluded.model_key,
               hourly_usd = excluded.hourly_usd, throughput_tokens_per_hour = excluded.throughput_tokens_per_hour, updated_by = excluded.updated_by, updated_at = excluded.updated_at`)
             .run(key, prev ? prev.enabled : false, prev ? prev.tier : null, url.href, model, hourly, throughput, actor, t);
+        { const mm = readMemo(); if (mm) mm.delete(`control:${key}`); }
         await registry.audit(actor, 'provider.endpoint', 'provider', key, { trace, metadata: { base_url: url.href, model_key: model, hourly_usd: hourly, throughput_tokens_per_hour: throughput, usd_per_mtok: Number(usdPerMtok.toFixed(6)) } });
         return (await providerState()).find((r2) => r2.key === key) || null;
     }

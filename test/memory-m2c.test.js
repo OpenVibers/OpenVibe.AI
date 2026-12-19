@@ -11,7 +11,7 @@ const http = require('http');
 const { ids } = require('openvibe-contracts');
 const { uncovered } = require('openvibe-sdk/account-data');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
-const { boot, request, suite, seamServer, token, privateKey, ISSUER } = require('./helpers');
+const { boot, request, suite, seamServer, token, privateKey, ISSUER, trimProviders } = require('./helpers');
 const { TABLES, EXEMPT } = require('../server/account-data');
 const { sha256 } = require('../server/util');
 const { PROFILE_INTERVAL_MS, PROFILE_ITEMS } = require('../server/memory');
@@ -109,6 +109,7 @@ async function bootWithSeam(env = {}, seam, options = {}) {
     });
     // The stub provider answers synthetically: it must not stand between the store and the seam.
     await h.registry.upsertProvider({ key: 'stub', status: 'disabled' });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     return h;
 }
 

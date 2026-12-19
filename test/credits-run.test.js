@@ -10,7 +10,7 @@ const contractsLib = require('openvibe-contracts');
 const assert = require('assert');
 const crypto = require('crypto');
 const http = require('http');
-const { boot, request, token, suite, ALL, privateKey, ISSUER } = require('./helpers');
+const { boot, request, token, suite, ALL, privateKey, ISSUER, trimProviders, resetTables } = require('./helpers');
 
 const t = suite('credits-run');
 const service = token('live', ALL);
@@ -220,7 +220,7 @@ async function resetShared(h) {
         'cache_entries', 'provider_health', 'provider_circuits', 'provider_failure_counts', 'provider_metrics',
         'provider_stats_daily', 'placement_state', 'route_decisions', 'usage_counters', 'audit_log',
     ];
-    for (const table of tables) await h.db.prepare(`DELETE FROM ${table}`).run();
+    await resetTables(h, tables);
     await h.db.prepare("DELETE FROM models WHERE provider_key IN (SELECT key FROM providers WHERE origin = 'admin')").run();
     await h.db.prepare("DELETE FROM providers WHERE origin = 'admin'").run();
     await h.db.prepare("DELETE FROM models WHERE NOT EXISTS (SELECT 1 FROM providers WHERE providers.key = models.provider_key)").run();
@@ -230,13 +230,16 @@ async function bootWith(billing, env = {}) {
     if (Object.keys(env).length > 0) return freshBootWith(billing, env);
     if (!sharedH) {
         sharedH = await boot({ env: brokeredEnv(billing) });
+        await trimProviders(sharedH, ['shared', 'local', 'stub']);
         sharedStop = sharedH.stop.bind(sharedH);
     }
     await resetShared(sharedH);
     return { ...sharedH, stop: async () => {} };
 }
 async function freshBootWith(billing, env = {}) {
-    return boot({ env: brokeredEnv(billing, env) });
+    const h = await boot({ env: brokeredEnv(billing, env) });
+    await trimProviders(h, ['shared', 'local', 'stub']);
+    return h;
 }
 
 const chat = (h, { tok = producer, body = {}, headers = {} } = {}) => request(h.base, 'POST', '/v1/chat/completions', {
