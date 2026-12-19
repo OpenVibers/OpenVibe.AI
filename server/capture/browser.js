@@ -183,66 +183,49 @@ function createBrowserEngine({ config, log = console, allowLocal = false } = {})
             // never shot twice).
             const wantViews = Array.isArray(viewports) && viewports.length ? [VIEWPORTS.phone, VIEWPORTS.desktop].filter((v) => viewports.includes(v)) : [VIEWPORTS.phone, VIEWPORTS.desktop];
             const wantThemes = Array.isArray(themes) && themes.length ? schemes.filter((t) => themes.includes(t)) : schemes;
-            // The combos are independent pages on one browser: run them together (in job order in the
-            // result) instead of one after another — a sequential capture spent most of its wall time
-            // scrolling and shooting the same page four times in a row.
-            const jobs = [];
-            for (const viewport of wantViews) for (const theme of (wantThemes.length ? wantThemes : ['light'])) jobs.push({ viewport, theme });
-            const comboRun = async ({ viewport, theme }) => {
-                if (signal && signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'run.cancelled' });
-                const myDeadline = deadline(pageBudgetMs); comboDeadline = myDeadline;
-                const warnings = [];
-                // Each combo keeps its own page metadata: writing the shared result's title/final_url
-                // from parallel combos could save one viewport's URL under another's screenshots.
-                let ctx = null; let page = null; let title = null; let finalUrl = null;
-                const onAbort = () => { try { page && page.close(); } catch { /* closed */ } };
-                try {
-                    ctx = await browser.newContext({
+            for (const viewport of wantViews) {
+                for (const theme of (wantThemes.length ? wantThemes : ['light'])) {
+                    if (signal && signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'run.cancelled' });
+                    comboDeadline = deadline(pageBudgetMs);
+                    const ctx = await browser.newContext({
                         viewport: { width: viewport, height: viewport === VIEWPORTS.phone ? 844 : 900 },
                         colorScheme: theme, locale: 'en-US', userAgent: UA, serviceWorkers: 'block', reducedMotion: 'no-preference', javaScriptEnabled: true,
                     });
-                    page = await ctx.newPage();
+                    const page = await ctx.newPage();
                     page.setDefaultTimeout(Math.min(15000, pageBudgetMs));
                     page.setDefaultNavigationTimeout(Math.min(20000, pageBudgetMs));
                     await page.addInitScript(METRICS_INIT);
+                    const onAbort = () => { try { page.close(); } catch { /* closed */ } };
                     if (signal) signal.addEventListener('abort', onAbort, { once: true });
-                    if (myDeadline.signal) myDeadline.signal.addEventListener('abort', onAbort, { once: true });
-                    const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: Math.min(20000, pageBudgetMs) });
-                    title = await page.title().catch(() => null);
-                    finalUrl = page.url();
-                    if (res && res.status() >= 400) warnings.push(`${url} answered HTTP ${res.status()}`);
-                    await page.waitForTimeout(500);
-                    const height = await slowScroll(page, pageBudgetMs);
-                    const dom = await page.evaluate(collectDom, 4000);
-                    const full = await shot(page, upload, { name: `full-${viewport}-${theme}`, viewport, theme, ...base, full: true, height, maxHeight });
-                    const crops = [];
-                    const viewportHeight = viewport === VIEWPORTS.phone ? 844 : 900;
-                    const tops = [0];
-                    if (height > viewportHeight * 2) tops.push(Math.floor((height - viewportHeight) / 2));
-                    if (height > viewportHeight * 3) tops.push(Math.max(0, height - viewportHeight));
-                    for (const [i, y] of tops.entries()) crops.push({ id: `crop-${crops.length + 1}`, ...(await crop(page, upload, { name: `crop-${viewport}-${theme}-${i + 1}`, viewport, theme, y, ...base })) });
-                    const combo = { viewport, theme, full_page: true, media_id: full.media_id, width: viewport, height: Math.min(height, maxHeight), crops, title, final_url: finalUrl, dom, extras: null, captured_at: capturedAt, ms: Date.now() - started, cached: false };
-                    if (extras && viewport === VIEWPORTS.desktop && theme === 'light') {
-                        try { combo.extras = await extrasOn(page, upload, { viewport, theme, ...base }); } catch (err) { warnings.push(`expert extras failed: ${String((err && err.message) || err).slice(0, 160)}`); }
+                    if (comboDeadline.signal) comboDeadline.signal.addEventListener('abort', onAbort, { once: true });
+                    try {
+                        const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: Math.min(20000, pageBudgetMs) });
+                        out.title = out.title || (await page.title().catch(() => null));
+                        out.final_url = page.url();
+                        if (res && res.status() >= 400) out.warnings.push(`${url} answered HTTP ${res.status()}`);
+                        await page.waitForTimeout(500);
+                        const height = await slowScroll(page, pageBudgetMs);
+                        const dom = await page.evaluate(collectDom, 4000);
+                        const full = await shot(page, upload, { name: `full-${viewport}-${theme}`, viewport, theme, ...base, full: true, height, maxHeight });
+                        const crops = [];
+                        const viewportHeight = viewport === VIEWPORTS.phone ? 844 : 900;
+                        const tops = [0];
+                        if (height > viewportHeight * 2) tops.push(Math.floor((height - viewportHeight) / 2));
+                        if (height > viewportHeight * 3) tops.push(Math.max(0, height - viewportHeight));
+                        for (const [i, y] of tops.entries()) crops.push({ id: `crop-${crops.length + 1}`, ...(await crop(page, upload, { name: `crop-${viewport}-${theme}-${i + 1}`, viewport, theme, y, ...base })) });
+                        const combo = { viewport, theme, full_page: true, media_id: full.media_id, width: viewport, height: Math.min(height, maxHeight), crops, title: out.title, final_url: out.final_url, dom, extras: null, captured_at: capturedAt, ms: Date.now() - started, cached: false };
+                        if (extras && viewport === VIEWPORTS.desktop && theme === 'light') {
+                            try { combo.extras = await extrasOn(page, upload, { viewport, theme, ...base }); } catch (err) { out.warnings.push(`expert extras failed: ${String((err && err.message) || err).slice(0, 160)}`); }
+                        }
+                        out.combos.push(combo);
+                    } catch (err) {
+                        out.warnings.push(`${viewport} ${theme}: ${String((err && err.message) || err).slice(0, 200)}`);
+                    } finally {
+                        comboDeadline.clear();
+                        if (signal) signal.removeEventListener('abort', onAbort);
+                        await ctx.close().catch(() => {});
                     }
-                    return { combo, warnings, title, finalUrl };
-                } catch (err) {
-                    // A setup or page failure in one combo is that combo's warning only: the other
-                    // combos keep running on the shared browser instead of being torn down with it.
-                    warnings.push(`${viewport} ${theme}: ${String((err && err.message) || err).slice(0, 200)}`);
-                    return { combo: null, warnings, title, finalUrl };
-                } finally {
-                    myDeadline.clear();
-                    if (signal) signal.removeEventListener('abort', onAbort);
-                    if (ctx) await ctx.close().catch(() => {});
                 }
-            };
-            const results = await Promise.all(jobs.map(comboRun));
-            for (const r of results) {
-                out.warnings.push(...r.warnings);
-                if (r.combo) out.combos.push(r.combo);
-                if (!out.title && r.title) out.title = r.title;
-                if (r.finalUrl) out.final_url = r.finalUrl;
             }
             if (!out.combos.length) throw Object.assign(new Error(out.warnings[0] || 'the page did not load'), { code: 'capture.failed', warnings: out.warnings });
             out.ms = Date.now() - started;
