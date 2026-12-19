@@ -129,7 +129,14 @@ async function closeSharedDatabase() {
         if (!state) return;
         state.busy = false;
         state.lease = null;
-        await state.testdb.close();
+        const errors = [];
+        // The pinned SDK test-db wrapper catches db.close()'s native error; close the native handle
+        // first so a real failure surfaces, then call the wrapper to release the lease/drop the schema.
+        if (state.testdb && state.testdb.db && typeof state.testdb.db.close === 'function') {
+            try { await state.testdb.db.close(); } catch (err) { errors.push(err); }
+        }
+        try { await state.testdb.close(); } catch (err) { errors.push(err); }
+        if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'shared database close failed');
     })();
     // Keep the rejection on the cached promise for every awaiting caller; do not create an
     // unhandled rejection before the first caller attaches.
