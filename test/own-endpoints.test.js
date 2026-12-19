@@ -116,7 +116,9 @@ const billingEnv = (billing) => ({ AI_CREDITS: '1', OV_BILLING_INTERNAL_URL: bil
 
 let now = T0;
 let plainH = null;
+let plainStop = null;
 let billingH = null;
+let billingStop = null;
 let currentFetch = null;
 async function resetGpuState(h) {
     for (const table of ['own_endpoints', 'gpu_instances', 'exchange_supply_settings', 'gpu_spend', 'gpu_requests', 'provider_circuits', 'provider_health']) {
@@ -132,10 +134,10 @@ async function plainHarness() {
     now = T0;
     if (!plainH) {
         plainH = await boot({ clock: { now: () => now } });
-        plainH.stop = async () => {};
+        plainStop = plainH.stop.bind(plainH);
     }
     await resetGpuState(plainH);
-    return plainH;
+    return { ...plainH, stop: async () => {} };
 }
 async function billingHarness(m) {
     now = T0;
@@ -143,10 +145,10 @@ async function billingHarness(m) {
     if (!billingH) {
         const env = billingEnv({ url: billingUrl });
         billingH = await boot({ clock: { now: () => now }, fetchImpl: (url, opts) => currentFetch(url, opts), env });
-        billingH.stop = async () => {};
+        billingStop = billingH.stop.bind(billingH);
     }
     await resetGpuState(billingH);
-    return billingH;
+    return { ...billingH, stop: async () => {} };
 }
 
 
@@ -379,5 +381,16 @@ t.test('a person whose GPU margin is locked lower pays that one (Billing\'s pric
     } finally { await h.stop(); await billing.close(); }
 });
 
+async function teardown() {
+    for (const get of [() => plainStop, () => billingStop]) {
+        const stop = get();
+        if (stop) await stop().catch(() => {});
+    }
+    plainStop = null;
+    billingStop = null;
+    if (billingServer) await new Promise((r) => { billingServer.closeAllConnections?.(); billingServer.close(() => r()); });
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 if (require.main === module) t.run();
 module.exports = { suite: t };

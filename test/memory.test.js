@@ -71,6 +71,7 @@ async function startNetworkStub() {
 
 // One booted service for the keyed tests; each test gets empty memory tables, a clean stub and log buffer.
 let mainH = null;
+let mainStop = null;
 let networkStub = null;
 let logLines = [];
 const sharedLog = { log: (...a) => logLines.push(a.join(' ')), warn: (...a) => logLines.push(a.join(' ')), error: (...a) => logLines.push(a.join(' ')) };
@@ -81,14 +82,14 @@ async function getMain() {
             env: { AI_MEMORY_KEY: KEY, AI_MEMORY_JOBS: 'true', AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: networkStub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' },
             log: sharedLog,
         });
-        mainH.stop = async () => {};
+        mainStop = mainH.stop.bind(mainH);
     }
     for (const table of ['memory_items', 'memory_reads', 'memory_profiles', 'memory_imports', 'account_data_events']) {
         await mainH.db.prepare(`DELETE FROM ${table}`).run();
     }
     networkStub.calls.length = 0;
     logLines.length = 0;
-    return mainH;
+    return { ...mainH, stop: async () => {} };
 }
 
 t.test('without AI_MEMORY_KEY every route answers 503 memory.unavailable', async () => {
@@ -492,4 +493,10 @@ t.test('no item text reaches the logger during a full flow', async () => {
     } finally { await h.stop(); }
 });
 
+async function teardown() {
+    if (mainStop) { const stop = mainStop; mainStop = null; await stop().catch(() => {}); }
+    if (networkStub) await networkStub.close().catch(() => {});
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 t.run();

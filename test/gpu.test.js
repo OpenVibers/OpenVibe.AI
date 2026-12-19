@@ -41,6 +41,7 @@ const t = suite('gpu');
 
 // One booted service for the file; each test gets a fresh marketplace fixture, clock, instances and GPU settings.
 let sharedH = null;
+let sharedStop = null;
 let currentFetch = null;
 let now = T0;
 const { GPU_ORIGINS } = require('../server/settings');
@@ -49,7 +50,7 @@ async function gpuHarness(fetchImpl) {
     now = T0;
     if (!sharedH) {
         sharedH = await boot({ clock: { now: () => now }, fetchImpl: (url, opts) => currentFetch(url, opts) });
-        sharedH.stop = async () => {};
+        sharedStop = sharedH.stop.bind(sharedH);
     }
     for (const table of ['gpu_instances', 'exchange_supply_settings', 'gpu_spend', 'gpu_requests', 'provider_circuits', 'provider_health']) {
         await sharedH.db.prepare(`DELETE FROM ${table}`).run();
@@ -59,7 +60,7 @@ async function gpuHarness(fetchImpl) {
     const store = sharedH.settings.gpus.store;
     await store.apply(Object.fromEntries(Object.entries(GPU_ORIGINS).map(([n, o]) => [`${n}.origin`, o])), { merge: false, actor: OWNER, reason: 'test reset' });
     await store.deleteSecret('vast.key', { actor: OWNER, reason: 'test reset' }).catch(() => {});
-    return sharedH;
+    return { ...sharedH, stop: async () => {} };
 }
 
 t.test('the provisioner is off without a key and without a cap', async () => {
@@ -393,5 +394,10 @@ t.test('a lost create response retains its reservation and is recovered by label
     } finally { await h.stop(); }
 });
 
+async function teardown() {
+    if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop().catch(() => {}); }
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => { teardown().finally(() => realExit(code)); };
 if (require.main === module) t.run();
 module.exports = { suite: t };
