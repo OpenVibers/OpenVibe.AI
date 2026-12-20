@@ -69,7 +69,10 @@ function prepare({ stable, volatile, max_lines: n }) {
     const roster = new Set(stable.bots.map(({ bot: name }) => name));
     if (n !== volatile.budget.max_lines || roster.size !== stable.bots.length
         || volatile.bot_prior_lines.some(({ bot: name }) => !roster.has(name))) return { output: null };
-    if (!n || !volatile.moment || !roster.size) return { output: quiet() };
+    // Restricted modes belong to Live's direct replies, not this aggregate planner.
+    // Short-circuit the shared preparation step before interactive or batch routing.
+    const ambientMode = ['normal', 'economy'].includes(volatile.budget.mode);
+    if (!ambientMode || !n || !volatile.moment || !roster.size) return { output: quiet() };
     return {
         vars: { stable: JSON.stringify(stable), volatile: JSON.stringify(volatile), max_lines: n },
         params: { max_tokens: 70 * n + 120 },

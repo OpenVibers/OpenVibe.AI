@@ -128,7 +128,10 @@ that roster's own recent lines, public Rundown evidence, novelty and budget) obj
 Missing/malformed aggregate fields and raw chat/legacy contexts are rejected. Explicit
 `null` chat style means the local source had no adequate cohort; empty lists are normal.
 A complete snapshot with no eligible bots, no moment, or a zero line budget returns a
-quiet plan without inference. Named raw human chat and legacy thread IDs stay out of V3.
+quiet plan without inference. The replies_only and streamer_only modes also stay quiet
+before provider routing or batch admission, even with a moment and a positive budget:
+their direct replies belong to Live, not the aggregate director. Named raw human chat and
+legacy thread IDs stay out of V3.
 
 Live owns the adoption gate: keep scheduled passes and owner Preview on the existing key
 until both send the complete scoped object above. Before switching either caller, route
