@@ -111,6 +111,155 @@ t.test('refreshReputation subtracts the latency penalty and sell() exposes the f
     } finally { await h.stop(); }
 });
 
+t.test('fingerprint: compound labels parse fully and equivalent GGUF spellings match', async () => {
+    assert.strictEqual(fingerprintMatches('llama3.1:8b-q4_k_m-instruct', 'llama3.1:8b-q8_0'), false, 'a quant hiding behind -instruct still contradicts');
+    assert.strictEqual(fingerprintMatches('llama3.1:8b-q4_k_m-instruct', 'llama3.1:8b-q4_k_m'), true, 'same quant plus a format tag matches');
+    assert.strictEqual(fingerprintMatches('llama3.1:8b-gguf-q4_k_m', 'llama3.1:8b:q4km'), true, 'equivalent GGUF spellings match (separator/case/reorder)');
+    assert.strictEqual(fingerprintMatches('llama3.1:8b:GGUF-Q4_K_M', 'llama3.1:8b-q4_k_m'), true);
+    assert.strictEqual(fingerprintMatches('llama3.1:8b-q4_k_m.gguf', 'llama3.1:8b-q4_k_m'), true, 'a trailing .gguf file suffix is a format tag');
+    assert.strictEqual(fingerprintMatches('llama3.1:8b-awq-q8_0', 'llama3.1:8b-q4_k_m'), false, 'compound contradicting quant fails');
+    assert.strictEqual(fingerprintMatches('llama3.1:8b-q8_0.gguf', 'llama3.1:8b-q4_k_m.gguf'), false, 'both compound, different quants');
+    assert.strictEqual(fingerprintMatches('llama3.1:8b-gguf', 'llama3.1:8b-awq'), false, 'gguf vs awq still contradicts');
+    assert.strictEqual(fingerprintMatches(null, 'llama3.1:8b'), false);
+    assert.strictEqual(fingerprintMatches('llama3.1:8b-q4_k_m', ''), false);
+});
+
+async function usageRow(h, { id, key, offerId, machine, model = 'llama3.1:8b', latency, verified = true, selfServed = false, earning = 'pending', createdAt = null }) {
+    await h.db.prepare(`INSERT INTO community_usage (id, offer_key, offer_id, machine_id, owner_subject, model, request_id, tokens_in, tokens_out, latency_ms, credits_micro, verified, self_served, earning_status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 10, 5, ?, 100, ?, ?, ?, ${createdAt ? `'${createdAt}'` : 'now()'})`)
+        .run(id, key, offerId, machine, OWNER, model, id, latency, verified, selfServed, earning);
+}
+function communityWith(db, { chat, offersList = null, spotRate = 0 } = {}) {
+    const fetchImpl = async (url) => {
+        if (url.includes('/internal/ai/offers')) return { ok: true, json: async () => ({ offers: offersList || [offerDoc()] }) };
+        return { ok: false, status: 404, json: async () => null };
+    };
+    let ms = Date.parse('2026-11-06T12:00:00Z');
+    return createCommunity({
+        db, machines: { enabled: true, chat: chat || (async () => { throw new Error('unused'); }) }, fetchImpl,
+        clock: { now: () => ms }, random: () => 0,
+        config: { networkInternalUrl: 'http://network.test', console: { clientId: 'ai' }, community: { enabled: true, refreshMs: 1000, canaryMaxAgeMs: 21600000, spotRate, canaryTimeoutMs: 5000, trustDays: 7, dailyEarningCapMicro: 100000000, kudosPerThousandTokens: 1 } },
+        env: {}, tokens: { getToken: async () => 'test-token' }, log: { warn() {}, error() {} },
+    });
+}
+
+t.test('cohort is comparable-only: self-served, free, stale and other-model rows never move the median; even-count median averages; own-sample minimum gates', async () => {
+    const h = await getH();
+    try {
+        const keyA = await seedOffer(h, 'a', 100);
+        const keyB = await seedOffer(h, 'b', 500);
+        await seedOffer(h, 'c', 100);
+        await seedOffer(h, 'd', 200);
+        await seedOffer(h, 'e', 300);
+        await seedOffer(h, 'f', 400);
+        const keyG = await seedOffer(h, 'g', 5000, 2); // only 2 samples: no penalty however slow
+        const offerB = `ai:${MACHINE}-b`;
+        // Pollution that must not enter B's average or the cohort median:
+        for (let i = 0; i < 5; i++) await usageRow(h, { id: `poll-self-${i}`, key: keyB, offerId: offerB, machine: `${MACHINE}-b`, latency: 10, selfServed: true });
+        for (let i = 0; i < 5; i++) await usageRow(h, { id: `poll-free-${i}`, key: keyB, offerId: offerB, machine: `${MACHINE}-b`, latency: 10, verified: false, earning: 'free' });
+        for (let i = 0; i < 5; i++) await usageRow(h, { id: `poll-stale-${i}`, key: keyB, offerId: offerB, machine: `${MACHINE}-b`, latency: 10, createdAt: '2026-09-01T00:00:00.000Z' });
+        await h.db.prepare(`INSERT INTO community_offers (offer_key, offer_id, machine_id, owner_subject, model, models, price_in, price_out, status, canary_passes, checks, up_checks, reputation, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'other-model:7b', '["other-model:7b"]', 10, 30, 'new', 0, 0, 0, 10, now(), now())`)
+            .run(`${offerB}|other-model:7b`, offerB, `${MACHINE}-b`, OWNER);
+        for (let i = 0; i < 5; i++) await usageRow(h, { id: `poll-model-${i}`, key: `${offerB}|other-model:7b`, offerId: offerB, machine: `${MACHINE}-b`, model: 'other-model:7b', latency: 10000 });
+        const c = await communityFor(h.db);
+        for (const key of [keyA, keyB, keyG]) await c._test.refreshReputation(key);
+        const rep = async (key) => Number((await h.db.prepare('SELECT reputation FROM community_offers WHERE offer_key = ?').get(key)).reputation);
+        // Cohort avgs (comparable only): 100,500,100,200,300,400 → median (200+300)/2 = 250 (not the upper 300).
+        assert.strictEqual(await rep(keyA), 80, 'A at/below the median keeps the full score');
+        assert.strictEqual(await rep(keyB), 75, 'B at 2x the true median costs 5 despite pollution rows at 10ms');
+        assert.strictEqual(await rep(keyG), 80, 'two own samples never take a penalty however slow');
+        const sell = await c.sell(OWNER);
+        const viewA = sell.offers.find((o) => o.offer_id === 'ai:' + MACHINE + '-a');
+        assert.ok(viewA && viewA.latency, 'sell view carries latency for the seeded offer');
+        assert.strictEqual(viewA.latency.cohort_median_ms, 250, 'even-count cohort median averages the two middle values');
+        // A latency read failure keeps the stored reputation instead of erasing the factor.
+        const origPrepare = h.db.prepare.bind(h.db);
+        h.db.prepare = (sql, ...a) => { if (String(sql).includes('community_usage') && String(sql).includes('latency_ms')) throw new Error('read boom'); return origPrepare(sql, ...a); };
+        try {
+            await c._test.refreshReputation(keyB); // must not throw
+        } finally { h.db.prepare = origPrepare; }
+        assert.strictEqual(await rep(keyB), 75, 'stored reputation survives a latency read failure');
+    } finally { await h.stop(); }
+});
+
+t.test('recordUsage: a reputation failure after the ledger commit never aborts the served answer', async () => {
+    const h = await getH();
+    try {
+        const c = await communityFor(h.db);
+        const key = await seedOffer(h, 'r', 100);
+        const chosen = { key, model: 'llama3.1:8b', offer: { offer_id: `ai:${MACHINE}-r`, machine_id: `${MACHINE}-r`, owner: OWNER, price: { in_per_million: 10, out_per_million: 30 } } };
+        const origPrepare = h.db.prepare.bind(h.db);
+        h.db.prepare = (sql, ...a) => { if (String(sql).includes('UPDATE community_offers SET reputation')) throw new Error('reputation write boom'); return origPrepare(sql, ...a); };
+        let rec;
+        try {
+            rec = await c._test.recordUsage(chosen, { requestId: 'req-rep-1', usage: { input: 100, output: 50 }, verified: true, requester: 'usr_someone_else', latencyMs: 120 });
+        } finally { h.db.prepare = origPrepare; }
+        assert.strictEqual(rec.credits_micro, 2500, 'the ledger entry stands (100*10 + 50*30 micro-credits)');
+        assert.strictEqual(rec.earning_status, 'pending');
+        const row = await h.db.prepare('SELECT credits_micro FROM community_usage WHERE request_id = ?').get('req-rep-1');
+        assert.strictEqual(Number(row.credits_micro), 2500, 'usage row committed before the reputation failure');
+    } finally { await h.stop(); }
+});
+
+t.test('verify(): every canary answer model is fingerprint-checked; spot re-runs check the spot model too', async () => {
+    const h = await getH();
+    try {
+        const declared = 'llama3.1:8b-q4_k_m';
+        const offer = { ...offerDoc(), models: [declared], kind: 'machine' };
+        const answers = (firstModel) => async ({ messages }) => {
+            const text = messages[0].content;
+            if (text.includes('OPENVIBE-CANARY')) return { text: 'OPENVIBE-CANARY-7F3A', model: firstModel, usage: { input: 1, output: 1 } };
+            if (text.includes('17 + 25')) return { text: '42', model: declared, usage: { input: 1, output: 1 } };
+            return { text: 'canary-ok', model: declared, usage: { input: 1, output: 1 } };
+        };
+        const badFirst = communityWith(h.db, { chat: answers('llama3.1:8b-q8_0') });
+        await assert.rejects(badFirst.verify(offer, declared), /answers as llama3\.1:8b-q8_0, not llama3\.1:8b-q4_k_m/, 'a wrong model on the FIRST canary fails even though later canaries report correctly');
+        const good = communityWith(h.db, { chat: answers(declared) });
+        assert.strictEqual(await good.verify(offer, declared), true, 'all canaries reporting the declared model verify');
+        const silent = communityWith(h.db, { chat: async ({ messages }) => ({ text: messages[0].content.includes('OPENVIBE-CANARY') ? 'OPENVIBE-CANARY-7F3A' : messages[0].content.includes('17 + 25') ? '42' : 'canary-ok', usage: { input: 1, output: 1 } }) });
+        await assert.rejects(silent.verify(offer, declared), /reported no model/, 'a machine that never reports its model cannot verify');
+        // Spot re-run: the peer answers with the right words but the wrong model.
+        const peer = { ...offerDoc(), offer_id: 'ai:peer-machine', machine_id: 'dev_peer', owner: 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A2', models: [declared] };
+        const chosenKey = await seedOffer(h, 's', 100);
+        await h.db.prepare(`INSERT INTO community_offers (offer_key, offer_id, machine_id, owner_subject, model, models, price_in, price_out, status, canary_passes, checks, up_checks, reputation, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 10, 30, 'verified', 9, 4, 4, 80, now(), now())`)
+            .run(`${peer.offer_id}|${declared}`, peer.offer_id, peer.machine_id, peer.owner, declared, JSON.stringify([declared]));
+        const spotter = communityWith(h.db, { offersList: [peer], spotRate: 1, chat: async () => ({ text: 'same answer', model: 'llama3.1:8b-q8_0', usage: { input: 1, output: 1 } }) });
+        const chosen = { key: chosenKey, model: declared, offer: { offer_id: `ai:${MACHINE}-s`, machine_id: `${MACHINE}-s`, owner: OWNER, models: [declared], price: { in_per_million: 10, out_per_million: 30 } } };
+        await assert.rejects(spotter._test.spotCheck(chosen, [{ role: 'user', content: 'hi' }], { text: 'same answer' }), /answers as llama3\.1:8b-q8_0, not llama3\.1:8b-q4_k_m/, 'the spot model is fingerprint-checked, not just its words');
+        const failed = await h.db.prepare('SELECT status FROM community_offers WHERE offer_key = ?').get(chosenKey);
+        assert.strictEqual(failed.status, 'failed', 'a spot fingerprint mismatch fails the offer');
+    } finally { await h.stop(); }
+});
+
+t.test('sell(): the latency beside a reputation is that same model row\'s, against that model\'s cohort', async () => {
+    const h = await getH();
+    try {
+        const twoId = `ai:${MACHINE}-two`;
+        const llamaKey = `${twoId}|llama3.1:8b`, mistralKey = `${twoId}|mistral:7b`;
+        const insertOffer = async (key, model, status, reputation) => {
+            await h.db.prepare(`INSERT INTO community_offers (offer_key, offer_id, machine_id, owner_subject, model, models, price_in, price_out, status, canary_passes, checks, up_checks, reputation, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 10, 30, ?, 9, 4, 4, ?, now(), now())`)
+                .run(key, twoId, `${MACHINE}-two`, OWNER, model, JSON.stringify(['mistral:7b', 'llama3.1:8b']), status, reputation);
+        };
+        await insertOffer(mistralKey, 'mistral:7b', 'new', 10);
+        await insertOffer(llamaKey, 'llama3.1:8b', 'verified', 80);
+        for (let i = 0; i < 5; i++) await usageRow(h, { id: `two-mistral-${i}`, key: mistralKey, offerId: twoId, machine: `${MACHINE}-two`, model: 'mistral:7b', latency: 9999 });
+        for (let i = 0; i < 5; i++) await usageRow(h, { id: `two-llama-${i}`, key: llamaKey, offerId: twoId, machine: `${MACHINE}-two`, model: 'llama3.1:8b', latency: 100 });
+        await seedOffer(h, 'a', 100);
+        await seedOffer(h, 'c', 100);
+        const two = { ...offerDoc(), offer_id: twoId, machine_id: `${MACHINE}-two`, models: ['mistral:7b', 'llama3.1:8b'] };
+        const c = communityWith(h.db, { offersList: [two] });
+        const sell = await c.sell(OWNER);
+        const view = sell.offers.find((o) => o.offer_id === twoId);
+        assert.ok(view, 'seller dashboard lists the two-model offer');
+        assert.strictEqual(view.reputation, 80, 'the reputation shown is the verified (llama) row\'s');
+        assert.strictEqual(view.latency.avg_ms, 100, 'the latency beside it is the llama row\'s, not the mistral row\'s 9999');
+        assert.strictEqual(view.latency.cohort_median_ms, 100, 'against the llama cohort');
+    } finally { await h.stop(); }
+});
+
 async function teardown() {
     const errors = [];
     if (sharedStop) { const stop = sharedStop; sharedStop = null; try { await stop(); } catch (err) { errors.push(err); } }

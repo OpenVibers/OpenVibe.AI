@@ -112,17 +112,34 @@ function withinHours(offer, now = Date.now()) {
  *  who declared q8_0 served by a q4 machine is not serving the declared model. A suffix on only one side
  *  stays allowed (the server adds one, or reports the bare id) — unverifiable, never silently equal. */
 function fingerprintMatches(reported, declared) {
-    const a = norm(reported), b = norm(declared);
-    if (!a || !b) return false;
-    if (a === b) return true;
-    const base = (s) => s.replace(/[:\-](q[0-9].*|gguf|awq|gptq|instruct)$/i, '').trim();
-    if (base(a) !== base(b)) return false;
-    const quant = (s) => {
-        const m = s.match(/[:\-](q[0-9][^:\-]*|gguf|awq|gptq)$/i);
-        return m ? m[1].toLowerCase() : null;
+    // Parse the whole trailing tag sequence (any order, ':' or '-' separated): format tags
+    // (gguf/awq/gptq/instruct/chat) are stripped, and at most one quantization token is kept,
+    // canonicalised without separators so q4_k_m, Q4KM and q4-k-m are the same claim. Compound
+    // labels (…-q4-instruct, …-gguf-q8_0) parse fully — a quant hiding behind a format tag still
+    // contradicts, and equivalent compound spellings of the same label still match.
+    const FORMAT_CLAIM = /^(gguf|awq|gptq)$/;   // a format claim: gguf vs awq is a contradiction
+    const SUFFIX = /^(instruct|chat)$/;          // a mere variant suffix: stripped, never compared
+    const parse = (raw) => {
+        let s = norm(raw);
+        if (!s) return null;
+        let quant = null, format = null;
+        for (;;) {
+            const m = s.match(/^(.*?)(?:[:.\-])([a-z0-9_]+)$/);  // '.' too: GGUF ids end .gguf
+            if (!m) break;
+            const tag = m[2];
+            if (SUFFIX.test(tag)) { s = m[1]; continue; }
+            if (FORMAT_CLAIM.test(tag) && !format) { format = tag; s = m[1]; continue; }
+            const q = tag.replace(/[_-]/g, '');
+            if (!quant && /^q[0-9][a-z0-9]*$/.test(q)) { quant = q; s = m[1]; continue; }
+            break;
+        }
+        return { base: s, quant, format };
     };
-    const qa = quant(a), qb = quant(b);
-    return !(qa && qb && qa !== qb);
+    const a = parse(reported), b = parse(declared);
+    if (!a || !b) return false;
+    if (a.base !== b.base) return false;
+    if (a.format && b.format && a.format !== b.format) return false;
+    return !(a.quant && b.quant && a.quant !== b.quant);
 }
 
 /** The reputation latency penalty (0-10): how far an offer's measured average latency sits above the cohort
@@ -278,21 +295,30 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         return await db.prepare('SELECT * FROM community_offers WHERE offer_key = ?').get(key);
     }
 
-    /** Recent measured latency per offer (verified usage rows carrying latency), with the cohort median over
-     *  offers that have at least three samples. One small grouped read of the last 500 latency rows. */
-    async function latencyStats() {
+    // The latency cohort is comparable dispatches only: the same model, recent (trailing window), verified,
+    // paid and not self-served. Stale, failed/free, self-served and other-model rows never enter it.
+    const LATENCY_WINDOW_MS = 7 * 86400000;
+    const LATENCY_MIN_SAMPLES = 3;
+    async function latencyStats(model) {
+        const since = new Date(clock.now() - LATENCY_WINDOW_MS).toISOString();
         const rows = await db.prepare(`SELECT offer_key, AVG(latency_ms) AS avg_ms, COUNT(*)::int AS samples FROM (
-            SELECT offer_key, latency_ms FROM community_usage WHERE latency_ms IS NOT NULL ORDER BY created_at DESC LIMIT 500
-        ) grouped GROUP BY offer_key`).all().catch(() => []);
+            SELECT offer_key, latency_ms FROM community_usage
+            WHERE latency_ms IS NOT NULL AND model = ? AND verified = true AND self_served = false
+              AND earning_status <> 'free' AND created_at >= ?
+            ORDER BY created_at DESC LIMIT 500
+        ) grouped GROUP BY offer_key`).all(model, since);
         const byKey = new Map();
         const avgs = [];
         for (const r of rows || []) {
             const avg = Number(r.avg_ms) || 0, samples = Number(r.samples) || 0;
             byKey.set(r.offer_key, { avg_ms: avg, samples });
-            if (samples >= 3 && avg > 0) avgs.push(avg);
+            if (samples >= LATENCY_MIN_SAMPLES && avg > 0) avgs.push(avg);
         }
         avgs.sort((x, y) => x - y);
-        const median = avgs.length ? avgs[Math.floor(avgs.length / 2)] : null;
+        // The median: the middle average, averaging the two middle values on an even count (never the upper one).
+        const median = !avgs.length ? null
+            : avgs.length % 2 ? avgs[(avgs.length - 1) / 2]
+            : (avgs[avgs.length / 2 - 1] + avgs[avgs.length / 2]) / 2;
         return { byKey, median };
     }
 
@@ -301,26 +327,35 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
      * rate over 10% resets it to 0 even if the offer is still up: a machine that fails often is not trusted.
      */
     async function refreshReputation(key) {
-        const s = await stateOf(key);
-        if (!s) return;
-        const failures = (Number(s.canary_failures) || 0) + (Number(s.spot_failures) || 0);
-        const attempts = (Number(s.canary_passes) || 0) + failures + (Number(s.spot_runs) || 0);
-        const failureRate = attempts ? failures / attempts : 0;
-        let score = 0;
-        if (s.status !== 'failed' && failureRate <= 0.10) {
-            score += s.status === 'verified' ? 40 : 10;
-            const spots = Number(s.spot_runs) || 0;
-            score += spots ? Math.round(40 * (1 - (Number(s.spot_failures) || 0) / spots)) : 20;
-            const checks = Number(s.checks) || 0;
-            score += checks ? Math.round(20 * (Number(s.up_checks) || 0) / checks) : 0;
-        }
-        if (score > 0) {
-            const { byKey, median } = await latencyStats();
-            const mine = byKey.get(key);
-            if (mine && median) score -= latencyPenalty(mine.avg_ms, median);
-        }
-        score = clamp(score, 0, 100);
-        await db.prepare('UPDATE community_offers SET reputation = ?, updated_at = ? WHERE offer_key = ?').run(score, nowIso(clock), key);
+        // Reputation is bookkeeping, never part of a serving path: a failure here (a latency read gone wrong,
+        // a write race) is logged and swallowed, so a valid answer already dispatched and ledgered can never
+        // be aborted — and a failed latency read keeps the stored reputation instead of erasing the factor.
+        try {
+            const s = await stateOf(key);
+            if (!s) return;
+            const failures = (Number(s.canary_failures) || 0) + (Number(s.spot_failures) || 0);
+            const attempts = (Number(s.canary_passes) || 0) + failures + (Number(s.spot_runs) || 0);
+            const failureRate = attempts ? failures / attempts : 0;
+            let score = 0;
+            if (s.status !== 'failed' && failureRate <= 0.10) {
+                score += s.status === 'verified' ? 40 : 10;
+                const spots = Number(s.spot_runs) || 0;
+                score += spots ? Math.round(40 * (1 - (Number(s.spot_failures) || 0) / spots)) : 20;
+                const checks = Number(s.checks) || 0;
+                score += checks ? Math.round(20 * (Number(s.up_checks) || 0) / checks) : 0;
+            }
+            if (score > 0) {
+                let lat;
+                try { lat = await latencyStats(s.model); }
+                catch (err) { log.warn(`[community] reputation ${key}: latency cohort unreadable, keeping stored score: ${err.message}`); return; }
+                const mine = lat.byKey.get(key);
+                // Both sides need sufficient samples: this offer's own average and the cohort each need
+                // LATENCY_MIN_SAMPLES comparable dispatches before any penalty is taken.
+                if (mine && mine.samples >= LATENCY_MIN_SAMPLES && lat.median) score -= latencyPenalty(mine.avg_ms, lat.median);
+            }
+            score = clamp(score, 0, 100);
+            await db.prepare('UPDATE community_offers SET reputation = ?, updated_at = ? WHERE offer_key = ?').run(score, nowIso(clock), key);
+        } catch (err) { log.warn(`[community] reputation ${key}: ${err.message}`); }
     }
 
     /** Record one canary round. Successful: verified; a wrong answer: failed, traffic stops. */
@@ -371,7 +406,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         await db.prepare(`INSERT INTO community_offers (offer_key, offer_id, machine_id, owner_subject, model, models, price_in, price_out, status, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?) ON CONFLICT (offer_key) DO NOTHING`)
             .run(key, offer.offer_id, offer.machine_id, offer.owner, model, JSON.stringify(offer.models), offer.price.in_per_million, offer.price.out_per_million, nowIso(clock), nowIso(clock));
-        let lastModel = null;
+        let reportedModel = null;
         for (const canary of CANARY_PROMPTS) {
             let answer;
             try {
@@ -383,15 +418,22 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                 await markCanary(key, { ok: false, reason: `canary_call: ${String(err && err.message || err).slice(0, 200)}` });
                 throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} failed its canary: ${String(err && err.message || err).slice(0, 200)}`);
             }
-            lastModel = answer.model || lastModel;
+            // Every canary answer's reported model must fingerprint-match — not only the last one's.
+            if (answer.model) {
+                reportedModel = answer.model;
+                if (!fingerprintMatches(answer.model, model)) {
+                    await markCanary(key, { ok: false, reason: `fingerprint: ${String(answer.model).slice(0, 100)} is not ${model}` });
+                    throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} answers as ${String(answer.model).slice(0, 100)}, not ${model}`);
+                }
+            }
             if (!norm(answer.text).includes(norm(canary.expect))) {
                 await markCanary(key, { ok: false, reason: `canary_answer: expected ${canary.expect}` });
                 throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} failed its canary prompt`);
             }
         }
-        if (!fingerprintMatches(lastModel, model)) {
-            await markCanary(key, { ok: false, reason: `fingerprint: ${String(lastModel).slice(0, 100)} is not ${model}` });
-            throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} answers as ${String(lastModel).slice(0, 100)}, not ${model}`);
+        if (!reportedModel) {
+            await markCanary(key, { ok: false, reason: 'fingerprint: the machine reported no model' });
+            throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} reported no model to verify`);
         }
         await markCanary(key, { ok: true });
         return true;
@@ -529,11 +571,17 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         try { again = await dispatch(peer, chosen.model, messages, { maxTokens: 512, temperature: 0, timeoutMs: cfg.canaryTimeoutMs || 30000, requestId: `spot-${chosen.key}-${clock.now()}` }); }
         catch { return; }
         const at = nowIso(clock);
-        if (!similar(answer.text, again.text)) {
+        const spotModelBad = again.model && !fingerprintMatches(again.model, chosen.model);
+        if (spotModelBad || !similar(answer.text, again.text)) {
+            const reason = spotModelBad
+                ? `spot fingerprint: ${String(again.model).slice(0, 100)} is not ${chosen.model}`
+                : `spot_mismatch against ${peer.machine_id}`;
             await db.prepare(`UPDATE community_offers SET spot_runs = spot_runs + 1, spot_failures = spot_failures + 1, last_spot_at = ?, status = 'failed', reputation = 0,
-                failure_reason = ?, updated_at = ? WHERE offer_key = ?`).run(at, `spot_mismatch against ${peer.machine_id}`, at, chosen.key);
+                failure_reason = ?, updated_at = ? WHERE offer_key = ?`).run(at, reason, at, chosen.key);
             await refreshReputation(chosen.key);
-            throw new AiError(502, 'community.verification_failed', `community machine ${chosen.offer.machine_id} disagreed with a trusted machine on the spot re-run`);
+            throw new AiError(502, 'community.verification_failed', spotModelBad
+                ? `community machine ${chosen.offer.machine_id} answers as ${String(again.model).slice(0, 100)}, not ${chosen.model}`
+                : `community machine ${chosen.offer.machine_id} disagreed with a trusted machine on the spot re-run`);
         }
         await db.prepare(`UPDATE community_offers SET spot_runs = spot_runs + 1, last_spot_at = ?, updated_at = ? WHERE offer_key = ?`).run(at, at, chosen.key);
         await refreshReputation(chosen.key);
@@ -595,7 +643,9 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                 }
             });
         } catch (err) { log.warn(`[community] usage ${chosen.key}: ${err.message}`); }
-        if (latencyMs != null) await refreshReputation(chosen.key);
+        // After the ledger commit, reputation is best-effort bookkeeping: it must never throw past a
+        // served, already-recorded answer (refreshReputation also guards itself; this keeps the rule local).
+        if (latencyMs != null) { try { await refreshReputation(chosen.key); } catch (err) { log.warn(`[community] reputation ${chosen.key}: ${err.message}`); } }
         return { tokens_in: tin, tokens_out: tout, credits_micro: credits, earning_status: earning, self_served: selfServed, capped, kudos };
     }
 
@@ -710,7 +760,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
     async function sell(owner) {
         if (!USR.test(String(owner))) throw new AiError(422, 'input.invalid', 'owner must be a usr_ subject');
         const list = (await offers({ force: true })).filter((o) => o.owner === owner);
-        const rows = await db.prepare(`SELECT offer_key, offer_id, machine_id, models, price_in, price_out, status, canary_passes, canary_failures, spot_runs, spot_failures,
+        const rows = await db.prepare(`SELECT offer_key, offer_id, machine_id, model, models, price_in, price_out, status, canary_passes, canary_failures, spot_runs, spot_failures,
             reputation, first_verified_at, last_canary_at, last_spot_at, failure_reason, checks, up_checks
             FROM community_offers WHERE owner_subject = ? ORDER BY updated_at DESC`).all(owner);
         const byKey = new Map(rows.map((r) => [r.offer_key, r]));
@@ -745,7 +795,11 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         const dayStart = new Date(clock.now()); dayStart.setUTCHours(0, 0, 0, 0);
         const kudosRow = await db.prepare('SELECT COALESCE(SUM(delta),0) AS balance FROM community_kudos_ledger WHERE owner_subject = ?').get(owner);
         const kudos = Math.max(0, Number(kudosRow.balance) || 0);
-        const latStats = await latencyStats();
+        const latByModel = new Map();
+        const latFor = async (model) => {
+            if (!latByModel.has(model)) latByModel.set(model, await latencyStats(model).catch((err) => { log.warn(`[community] latency cohort for ${model} unreadable: ${err.message}`); return null; }));
+            return latByModel.get(model);
+        };
         const offerViews = await Promise.all(list.map(async (o) => {
             const openNow = o.hours ? withinHours(o, clock.now()) : null;
             const out = { offer_id: o.offer_id, kind: o.pool ? 'pool' : o.kind || 'machine', label: pools.label(o.pool), ...(o.pool ? { pool: o.pool } : {}), machine_id: o.machine_id, models: o.models, hours: o.hours, concurrency: o.concurrency,
@@ -769,8 +823,11 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                 out.free_only = s.status !== 'verified';
                 out.verified = s.status === 'verified';
                 out.uptime_pct = checks ? Math.round((up / checks) * 1000) / 10 : null;
-                const latMine = verified.map((x) => latStats.byKey.get(x.offer_key)).find(Boolean);
-                out.latency = latMine && latStats.median ? { avg_ms: Math.round(latMine.avg_ms), samples: latMine.samples,
+                // The latency beside this reputation is the SAME model row's (s), against that model's cohort —
+                // never another model's average next to this model's score.
+                const latStats = s ? await latFor(s.model) : null;
+                const latMine = latStats && s ? latStats.byKey.get(s.offer_key) : null;
+                out.latency = latMine && latStats.median && latMine.samples >= LATENCY_MIN_SAMPLES ? { avg_ms: Math.round(latMine.avg_ms), samples: latMine.samples,
                     cohort_median_ms: Math.round(latStats.median), penalty: latencyPenalty(latMine.avg_ms, latStats.median) } : null;
                 // The daily cap holds until the machine has trustDays of verified service.
                 const first = s.first_verified_at ? Date.parse(s.first_verified_at) : NaN;
@@ -816,7 +873,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         }));
     }
 
-    return { enabled, offers, choose, execute, verify, sell, publicOffers, kudosBenefits, kudosBonus, queuePriority, _test: { normalize, withinHours, refreshReputation, fingerprintMatches, latencyPenalty, latencyStats, similar, messagesOf, freeTier } };
+    return { enabled, offers, choose, execute, verify, sell, publicOffers, kudosBenefits, kudosBonus, queuePriority, _test: { normalize, withinHours, refreshReputation, fingerprintMatches, latencyPenalty, latencyStats, similar, messagesOf, freeTier, spotCheck, recordUsage } };
 }
 
 module.exports = { createCommunity, CANARY_PROMPTS, withinHours, fingerprintMatches, latencyPenalty, similar, messagesOf };
