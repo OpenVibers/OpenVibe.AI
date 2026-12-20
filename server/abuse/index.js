@@ -229,10 +229,10 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
 
     async function audit(action, { reason, kind = null, asn = null, hosting = false, tier = null, shared = false, accounts = null, trace = null } = {}) {
         noteThrottle(reason || action, now());
-        // The review-queue write is bounded: a slow case insert races a short deadline and continues in the
-        // background (its errors are swallowed either way), so queue work can never delay a throttle decision.
-        const caseWrite = openCase(action, { reason: reason || action, kind, asn, hosting, tier, shared, accounts, trace }).catch(() => {});
-        await Promise.race([caseWrite, new Promise((r) => setTimeout(r, 250))]);
+        // The review-queue write is fire-and-forget: never awaited on either throttle path, so a slow or
+        // hung case insert adds zero milliseconds to a throttle decision (its errors are swallowed; the
+        // write lands whenever the queue drains).
+        void openCase(action, { reason: reason || action, kind, asn, hosting, tier, shared, accounts, trace }).catch(() => {});
         if (!registry || typeof registry.audit !== 'function') return;
         try {
             await registry.audit('system', action, 'abuse', `${reason || action}${kind ? `:${kind}` : ''}`, {
@@ -424,7 +424,7 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
             ['velocity', 'DELETE FROM abuse_velocity WHERE minute < ?', Math.floor(at / MIN_MS) - 8 * 24 * 60],
             ['daily', 'DELETE FROM abuse_daily_usage WHERE day < ?', iso(at - 30 * DAY_MS).slice(0, 10)],
             ['devices', 'DELETE FROM abuse_devices WHERE last_seen < ?', iso(at - 180 * DAY_MS)],
-            ['review_cases', "DELETE FROM abuse_review_cases WHERE status <> 'open' AND last_at < ?", iso(at - 90 * DAY_MS)],
+            ['review_cases', "DELETE FROM abuse_review_cases WHERE status <> 'open' AND COALESCE(reviewed_at, last_at) < ?", iso(at - 90 * DAY_MS)],
         ]) {
             try { out[name] = (await db.prepare(sql).run(arg)).changes || 0; } catch (err) { log.warn(`[abuse] prune ${name}: ${err && err.message}`); }
         }
@@ -504,6 +504,13 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
         });
     }
 
+    // Last-known review counts, refreshed in the background on each overview: the overview answers from
+    // the cache instantly and never waits on case-table I/O (a slow queue must not delay the console).
+    let reviewCountsCache = {};
+    function refreshReviewCounts() {
+        void reviewCases({ limit: 1 }).then((r) => { reviewCountsCache = r.counts; })
+            .catch((err) => log.warn(`[abuse] review counts unreadable: ${err && err.message}`));
+    }
     async function overview({ limit = 50 } = {}) {
         const at = now();
         const day = iso(at).slice(0, 10);
@@ -514,6 +521,7 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
         const shared = await db.prepare('SELECT COUNT(*) AS n FROM (SELECT device_hash FROM abuse_devices GROUP BY device_hash HAVING COUNT(*) > 3) x').get();
         const network = await db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(hosting), 0) AS hosting FROM abuse_network_seen WHERE expires_at > ?').get(iso(at));
         const pow = await db.prepare('SELECT COUNT(*) AS n FROM abuse_pow WHERE used_at IS NULL AND expires_at > ?').get(iso(at));
+        refreshReviewCounts();
         return {
             day,
             events: events.map((e) => ({ id: Number(e.id), at: e.at, action: e.action, target: e.target_id, metadata: parseJson(e.metadata, {}) })),
@@ -524,7 +532,7 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
             pow: Number(pow && pow.n) || 0,
             asn_table: asn.status(),
             signals: signals.enabled,
-            review: await reviewCases({ limit: 1 }).then((r) => r.counts).catch((err) => { log.warn(`[abuse] review counts unreadable: ${err && err.message}`); return {}; }),
+            review: reviewCountsCache,
         };
     }
 

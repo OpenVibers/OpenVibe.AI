@@ -88,7 +88,9 @@ t.test('a throttle opens one case; repeats fold in; disposition closes it and is
     assert.strictEqual(open[0].events, 1);
     assert.notStrictEqual(open[0].id, caseId);
 
-    const overview = await abuse.overview();
+    // Overview review counts are served from the background-refreshed cache: poll until it lands.
+    let overview;
+    for (let i = 0; i < 50; i++) { overview = await abuse.overview(); if (overview.review.open === 1) break; await new Promise((r) => setTimeout(r, 20)); }
     assert.strictEqual(overview.review.open, 1);
     assert.strictEqual(overview.review.acknowledged, 1);
 });
@@ -211,11 +213,74 @@ t.test('disposition: exact ids only, re-disposition conflicts, audit failure rol
         (e) => e.status === 409 && e.code === 'abuse.review_conflict', 'a second disposition conflicts instead of rewriting history');
     await tdb.db.prepare('UPDATE abuse_review_cases SET last_at = ? WHERE id = ?').run(new Date(now - 100 * 86400000).toISOString(), caseId);
     await abuse._test.audit('abuse.throttled', { reason: 'velocity', kind: 'device', asn: null, tier: null });
-    const pruned = await abuse.prune();
-    assert.ok(pruned.review_cases >= 1, 'a disposed case past retention is pruned: ' + JSON.stringify(pruned));
+    let pruned = await abuse.prune();
+    assert.strictEqual(pruned.review_cases, 0, 'a case reviewed just now is retained however old its last event was');
+    await tdb.db.prepare('UPDATE abuse_review_cases SET reviewed_at = ? WHERE id = ?').run(new Date(now - 100 * 86400000).toISOString(), caseId);
+    pruned = await abuse.prune();
+    assert.ok(pruned.review_cases >= 1, 'a disposed case past retention (from disposition time) is pruned: ' + JSON.stringify(pruned));
     const left = await abuse.reviewCases({});
     assert.strictEqual(left.cases.length, 1, 'only the fresh open case remains');
     assert.strictEqual(left.cases[0].status, 'open');
+});
+
+t.test('queue I/O independence: a slow case write never delays audit(), and the overview answers from cache', async () => {
+    await clear();
+    const abuse = makeAbuse();
+    const origPrepare = tdb.db.prepare.bind(tdb.db);
+    const delayed = (stmt, ms) => ({
+        get: async (...a) => { await new Promise((r) => setTimeout(r, ms)); return stmt.get(...a); },
+        all: async (...a) => { await new Promise((r) => setTimeout(r, ms)); return stmt.all(...a); },
+        run: async (...a) => { await new Promise((r) => setTimeout(r, ms)); return stmt.run(...a); },
+    });
+    tdb.db.prepare = (sql, ...a) => {
+        const stmt = origPrepare(sql, ...a);
+        return String(sql).includes('abuse_review_cases') ? delayed(stmt, 600) : stmt;
+    };
+    try {
+        const t0 = Date.now();
+        await abuse._test.audit('abuse.throttled', { reason: 'velocity', kind: 'asn', asn: 64501, tier: 'new' });
+        const auditMs = Date.now() - t0;
+        assert.ok(auditMs < 300, `audit() returned without waiting for the slow case write (${auditMs} ms)`);
+        const t1 = Date.now();
+        const ov1 = await abuse.overview({});
+        const ovMs = Date.now() - t1;
+        assert.ok(ovMs < 300, `overview answered without waiting on case I/O (${ovMs} ms)`);
+        assert.deepStrictEqual(ov1.review, {}, 'first overview serves the empty cache, never blocks');
+    } finally { tdb.db.prepare = origPrepare; }
+    // The background write lands and the next overview's refresh populates the cache.
+    let review = {};
+    for (let i = 0; i < 50; i++) {
+        review = (await abuse.overview({})).review;
+        if (review.open >= 1) break;
+        await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.strictEqual(review.open, 1, 'the cache picked up the case the slow write eventually landed');
+});
+
+t.test('migration 0112 fold: duplicate open cases merge events and latest facts into the keeper', async () => {
+    await clear();
+    const db = tdb.db;
+    await db.prepare('DROP INDEX IF EXISTS uq_abuse_review_open_signal').run();
+    const ins = async (events, hosting, trace, lastAt) => db.prepare(
+        `INSERT INTO abuse_review_cases (kind, reason, asn, tier, hosting, shared, accounts, trace, status, events, first_at, last_at)
+         VALUES ('asn', 'velocity', 64502, 'new', ?, 0, NULL, ?, 'open', ?, '2026-11-01T00:00:00.000Z', ?) RETURNING id`)
+        .get(hosting, trace, events, lastAt);
+    const k = await ins(2, 0, 'trace-old', '2026-11-02T00:00:00.000Z');
+    await ins(3, 1, null, '2026-11-03T00:00:00.000Z');
+    await ins(4, 0, 'trace-newest', '2026-11-04T00:00:00.000Z');
+    const sql = require('fs').readFileSync(require('path').join(__dirname, '..', 'migrations', '0112_abuse_review_signal_key.sql'), 'utf8')
+        .split('\n').filter((l) => !l.trim().startsWith('--')).join('\n');
+    for (const stmt of sql.split(';').map((x) => x.trim()).filter(Boolean)) await db.prepare(stmt).run();
+    const rows = await db.prepare('SELECT * FROM abuse_review_cases ORDER BY id').all();
+    const open = rows.filter((r) => r.status === 'open');
+    assert.strictEqual(open.length, 1, 'exactly one open case after the fold');
+    assert.strictEqual(Number(open[0].id), Number(k.id), 'the lowest id is the keeper');
+    assert.strictEqual(Number(open[0].events), 9, 'event counts preserved: 2 + 3 + 4');
+    assert.strictEqual(open[0].trace, 'trace-newest', 'latest trace fact wins');
+    assert.strictEqual(Number(open[0].hosting), 0, 'newest duplicate hosting fact wins over the middle one');
+    assert.strictEqual(open[0].last_at, '2026-11-04T00:00:00.000Z', 'last_at is the newest');
+    const dismissed = rows.filter((r) => r.status === 'dismissed');
+    assert.strictEqual(dismissed.length, 2, 'both duplicates dismissed with their counts folded, not lost');
 });
 
 t.test('stop', async () => { await tdb.close(); });
