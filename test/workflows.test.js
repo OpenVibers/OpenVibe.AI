@@ -35,7 +35,7 @@ const EXAMPLES = {
     'media.analyze': { media_url: '__MEDIA__/fixture.mp4', language: 'en' },
     'network.site_copy': { sites: [{ id: 'live', name: 'OpenVibe.Live', what: 'live streaming' }], links: [{ id: 'tools', name: 'Tools', about: 'online tools' }] },
     'network.guest_answer': { question: 'How do I go live from my browser?', context: 'The Go live page', site: 'live' },
-    'network.term_discovery': { site: 'blog', url: 'https://openvibe.blog/p/nat', title: 'NAT traversal', text: 'Tailscale Funnel and WebRTC help with NAT traversal.' },
+    'network.term_discovery': { site: 'blog', url: 'https://openvibe.blog/p/nat', revision: 'rev-1', title: 'NAT traversal', text: 'Tailscale Funnel and WebRTC help with NAT traversal.' },
     'ai.chat': { messages: [{ role: 'user', content: 'hello' }] },
     'ai.complete': { messages: [{ role: 'user', content: 'hello' }], tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: { q: { type: 'string' } } } } }] },
     'ai.generate': { prompt: 'Write a haiku about SQLite.' },

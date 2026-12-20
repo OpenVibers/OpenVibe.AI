@@ -13,7 +13,11 @@ assert.strictEqual(workflow.key, 'network.term_discovery');
 assert.strictEqual(workflow.namespace, 'network');
 assert.strictEqual(workflow.owner, 'network');
 assert.deepStrictEqual(workflow.output_schema.properties.concepts.items, { type: 'string', maxLength: 80 });
-assert.strictEqual(workflow.output_schema.properties.concepts.maxItems, 12);
+assert.strictEqual(workflow.output_schema.properties.concepts.maxItems, 8);
+assert.deepStrictEqual(workflow.input_schema.required, ['site', 'url', 'revision', 'title', 'text']);
+assert.strictEqual(workflow.input_schema.properties.revision.maxLength, 128);
+assert.strictEqual(workflow.metadata.retain_input, false, 'published page text is never retained on the run record');
+assert.strictEqual(workflow.metadata.effort, 'low');
 assert.strictEqual(workflow.default_route, 'network.term_discovery');
 assert.strictEqual(workflow.steps[0].template, 'network.term_discovery');
 assert.strictEqual(workflow.steps[0].output, 'json');
@@ -23,9 +27,12 @@ assert.deepStrictEqual(ROUTE.settings.constraints, { objective: 'cheapest', late
 assert.strictEqual(ROUTE.settings.response_format, 'json');
 assert.strictEqual(template.system_prompt, SYSTEM);
 assert.match(SYSTEM, /Never return a person's name/);
-assert.match(SYSTEM, /Never return an OpenVibe site or feature/);
+assert.match(SYSTEM, /Never return an OpenVibe site, product, feature or term/);
+assert.match(SYSTEM, /IP address/);
+assert.match(SYSTEM, /domain name/);
 assert.match(SYSTEM, /STRICT JSON only/);
 assert.match(template.user_prompt, /Publication site: \{\{site\}\}/);
+assert.match(template.user_prompt, /Revision: \{\{revision\}\}/);
 assert.match(template.user_prompt, /Text:\n\{\{text\}\}/);
 assert.doesNotMatch(template.user_prompt + template.system_prompt, /\$\{/);
 
