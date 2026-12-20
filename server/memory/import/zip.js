@@ -23,6 +23,19 @@ const MAX_TOTAL = 60 * 1024 * 1024;
 const MAX_ENTRY = 60 * 1024 * 1024;
 const MAX_JSON_ENTRIES = 200;
 
+/**
+ * Auxiliary export members this import never reads: the profile and billing files an export carries beside the
+ * conversations (ChatGPT's user.json, Grok's prod-mc-billing.json). They are skipped before anything is
+ * inflated, so their contents are never in memory here at all.
+ */
+const AUXILIARY_MEMBER = /(^|\/)[^/]*(?:profile|billing|payment|subscription|account)[^/]*\.json$/i;
+const AUXILIARY_BASENAME = /^(?:user|users|me|settings|preferences)\.json$/i;
+
+function auxiliaryMember(name) {
+    const base = String(name || '').split('/').pop();
+    return AUXILIARY_MEMBER.test(name) || AUXILIARY_BASENAME.test(base);
+}
+
 class ZipError extends Error {
     constructor(message) {
         super(message);
@@ -114,6 +127,7 @@ function readZip(buf) {
         at += 46 + nameLen + extraLen + commentLen;
         if (name.endsWith('/')) continue;
         if (!/\.json$/i.test(name)) continue;
+        if (auxiliaryMember(name)) continue;
         if (out.length >= MAX_JSON_ENTRIES) throw new ZipError(`that zip archive has more than ${MAX_JSON_ENTRIES} JSON files`);
         if (flags & 0x1) throw new ZipError('that zip archive is encrypted');
         if (method !== 0 && method !== 8) throw new ZipError('that zip archive uses a compression this service does not read');

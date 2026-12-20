@@ -120,13 +120,20 @@ function providerName(id) {
     return SOURCE_NAMES[id] || String(id || 'memory');
 }
 
+/** A real calendar date in the years an export can span. Out-of-range values read as no date, never a crash. */
+function plausibleDate(d) {
+    if (!Number.isFinite(d.getTime())) return false;
+    const y = d.getUTCFullYear();
+    return y >= 1970 && y <= 2100;
+}
+
 /** An ISO date-time from a vendor timestamp (seconds as a number, milliseconds, or a string). */
 function when(value, fallback) {
     if (value == null || value === '') return fallback || null;
     let d;
     if (typeof value === 'number') d = new Date(value < 1e12 ? value * 1000 : value);
     else d = new Date(value);
-    return Number.isFinite(d.getTime()) ? d.toISOString() : (fallback || null);
+    return plausibleDate(d) ? d.toISOString() : (fallback || null);
 }
 
 function clip(text, max = MAX_ITEM_CHARS) {
@@ -169,6 +176,15 @@ function guessKind(text) {
     return 'fact';
 }
 
+/** The heading a candidate carries beside it (usually the conversation's title). Titles are the person's own
+ *  words too: redacted like note text before the preview shows them, the sealed draft stores them, or a
+ *  shared note carries them on. A title that was nothing but a secret reads as a plain conversation. */
+function headingOf(ref) {
+    if (!ref || typeof ref !== 'object' || ref.heading == null) return ref || null;
+    const clean = clip(redact(clip(ref.heading, 300)).text, 300);
+    return { ...ref, heading: clean && !onlySecret(clean) ? clean : 'Conversation' };
+}
+
 /** A stored-memory candidate, after redaction. Null means it was blank or nothing but a secret. */
 function candidate(text, details) {
     const raw = clip(text);
@@ -180,7 +196,7 @@ function candidate(text, details) {
         kind: KIND_LABELS[String(details.label || '').toLowerCase()] || details.kind || guessKind(clean),
         scope: details.scope || 'user',
         source: details.source,
-        source_ref: details.source_ref || null,
+        source_ref: headingOf(details.source_ref),
         seen_at: details.seen_at || null,
         confidence: details.confidence == null ? 0.55 : details.confidence,
     };
@@ -378,13 +394,23 @@ function parseGeminiConversations(conversations, file, summary) {
 
 /* ── Grok ─────────────────────────────────────────────────────────────────────────────────────────────────── */
 
-/** A Grok timestamp: BSON extended JSON ({ $date: { $numberLong: "<ms>" } }) on messages, ISO on conversations. */
+/** A Grok timestamp: BSON extended JSON ({ $date: { $numberLong: "<ms>" } }) on messages, ISO on conversations.
+ *  A wrapped null is no date (not the epoch), a wrapped ISO string keeps its time, and out-of-range or
+ *  non-numeric values read as no date instead of throwing. */
 function grokWhen(value) {
     if (value && typeof value === 'object') {
         const inner = value.$date;
-        const ms = inner && typeof inner === 'object' ? (inner.$numberLong != null ? inner.$numberLong : inner.$numberInt) : inner;
-        const n = Number(ms);
-        return Number.isFinite(n) ? new Date(n).toISOString() : null;
+        if (inner == null) return null;
+        if (typeof inner === 'string') return when(inner);
+        if (typeof inner === 'object') {
+            const ms = inner.$numberLong != null ? inner.$numberLong : inner.$numberInt;
+            if (ms == null) return null;
+            const n = Number(ms);
+            if (!Number.isFinite(n)) return null;
+            const d = new Date(n);
+            return plausibleDate(d) ? d.toISOString() : null;
+        }
+        return when(inner);
     }
     return when(value);
 }
@@ -397,6 +423,13 @@ function grokMessages(item) {
         const role = String(r.sender || '').toLowerCase() === 'human' ? 'human' : 'assistant';
         return { role, text: typeof r.message === 'string' ? r.message : '', at: grokWhen(r.create_time) };
     });
+}
+
+/** Does this document look like a Grok account-data export at all: items carrying responses beside the conversation? */
+function grokShaped(doc) {
+    const items = Array.isArray(doc) ? doc : (doc && Array.isArray(doc.conversations) ? doc.conversations : []);
+    return items.some((item) => item && typeof item === 'object'
+        && (Array.isArray(item.responses) || Array.isArray(item.conversation && item.conversation.responses)));
 }
 
 function parseGrok(doc, file, summary) {
@@ -554,9 +587,20 @@ function parseExport({ provider, files = [], text = null, filename = '' } = {}) 
         }
     } else if (chosen === 'grok') {
         const grokFiles = files.filter((f) => /(^|\/)prod-grok-backend\.json$/i.test(f.name) || /(^|\/)grok[^/]*\.json$/i.test(f.name) || /(^|\/)conversations\.json$/i.test(f.name));
-        for (const file of grokFiles) add(parseGrok(readJson(file), baseName(file.name), summary));
         if (!grokFiles.length) {
             throw new ImportError('This zip has no prod-grok-backend.json in it. In Grok, choose Settings, then Data Controls, then Download account data.');
+        }
+        // The schema is the contract: a conversations.json from another assistant must not pass as Grok just
+        // because Grok was chosen. A Grok export's items carry their responses beside the conversation.
+        let shaped = false;
+        for (const file of grokFiles) {
+            const doc = readJson(file);
+            if (!grokShaped(doc)) continue;
+            shaped = true;
+            add(parseGrok(doc, baseName(file.name), summary));
+        }
+        if (!shaped) {
+            throw new ImportError('That file is not a Grok account-data export: none of its conversations carry Grok responses. In Grok, choose Settings, then Data Controls, then Download account data.');
         }
     } else if (chosen === 'paste') {
         throw new ImportError('Paste the answer to the extraction prompt, or drop an export zip.');

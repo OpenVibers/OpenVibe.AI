@@ -314,6 +314,94 @@ t.test('a file that is not a zip is a 422, never a 500, and an unsupported zip s
     } finally { await h.stop(); }
 });
 
+t.test('a real browser multipart boundary (mixed case) still reaches the preview', async () => {
+    const h = await getH();
+    try {
+        const who = userToken(A);
+        const boundary = '----WebKitFormBoundary7Ma4YWxkTrZu0gW';
+        const file = grokExport();
+        const body = Buffer.concat([
+            Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="provider"\r\n\r\ngrok\r\n`),
+            Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="export.zip"\r\nContent-Type: application/zip\r\n\r\n`),
+            file,
+            Buffer.from(`\r\n--${boundary}--\r\n`),
+        ]);
+        const out = await upload(h.base, '/api/v1/memory/import/preview', who, body, `multipart/form-data; boundary=${boundary}`);
+        assert.equal(out.status, 200, out.text);
+        assert.equal(out.body.import.provider, 'grok');
+        assert.equal(out.body.import.items.length, 1);
+    } finally { await h.stop(); }
+});
+
+t.test('a conversation title is redacted like note text before preview, storage or sharing', async () => {
+    const h = await getH();
+    try {
+        const who = userToken(A);
+        const zip = makeZip({
+            'prod-grok-backend.json': JSON.stringify([{
+                conversation: { id: 'c1', title: `Deploy token ${SECRET} habits`, create_time: '2026-02-01T09:00:00.000Z' },
+                responses: [
+                    { response: { sender: 'human', message: 'Please remember that I always deploy on Thursdays.', create_time: { $date: { $numberLong: '1770004800000' } } } },
+                ],
+            }]),
+        });
+        const out = await upload(h.base, '/api/v1/memory/import/preview', who, zip);
+        assert.equal(out.status, 200, out.text);
+        const heading = out.body.import.items[0].source_ref.heading;
+        assert.ok(!heading.includes('ghp_'), `the title secret is gone from the heading: ${heading}`);
+        assert.ok(heading.includes('[redacted]'));
+        const commit = await request(h.base, 'POST', `/api/v1/memory/import/${out.body.import.id}/commit`, { tok: who, body: { keep: [out.body.import.items[0].key] } });
+        assert.equal(commit.status, 200, JSON.stringify(commit.body));
+        const listed = await request(h.base, 'GET', '/api/v1/memory/items', { tok: who });
+        assert.equal(listed.status, 200, listed.text);
+        assert.ok(!listed.text.includes('ghp_'), 'the stored note carries no title secret either');
+    } finally { await h.stop(); }
+});
+
+t.test('auxiliary profile and billing members of an export are never read', () => {
+    const { readZip } = require('../server/memory/import/zip');
+    const names = readZip(grokExport()).map((f) => f.name);
+    assert.ok(names.some((n) => n.endsWith('prod-grok-backend.json')), 'the conversations file is read');
+    assert.ok(!names.some((n) => /billing/i.test(n)), 'the billing member is filtered before reading');
+    const chat = readZip(chatgptExport()).map((f) => f.name);
+    assert.ok(!chat.some((n) => /(^|\/)user\.json$/i.test(n)), 'the profile member is filtered before reading');
+});
+
+t.test('Grok dates: wrapped null, wrapped ISO and out-of-range values never lose or invent the time', async () => {
+    const h = await getH();
+    try {
+        const who = userToken(A);
+        const mk = (createTime) => makeZip({
+            'prod-grok-backend.json': JSON.stringify([{
+                conversation: { id: 'c1', title: 'Dates', create_time: '2026-02-01T09:00:00.000Z' },
+                responses: [
+                    { response: { sender: 'human', message: 'Please remember that I always deploy on Thursdays.', create_time: createTime } },
+                ],
+            }]),
+        });
+        const seenAt = async (value) => {
+            const out = await upload(h.base, '/api/v1/memory/import/preview', who, mk(value));
+            assert.equal(out.status, 200, out.text);
+            return out.body.import.items[0].seen_at;
+        };
+        assert.equal(await seenAt({ $date: null }), '2026-02-01T09:00:00.000Z', 'wrapped null falls back to the conversation time, not the epoch');
+        assert.equal(await seenAt({ $date: '2026-03-04T05:06:07.000Z' }), '2026-03-04T05:06:07.000Z', 'wrapped ISO keeps its time');
+        assert.equal(await seenAt({ $date: { $numberLong: '99999999999999999999' } }), '2026-02-01T09:00:00.000Z', 'out-of-range falls back instead of throwing');
+        assert.equal(await seenAt({ $date: { $numberLong: 'not-a-number' } }), '2026-02-01T09:00:00.000Z');
+    } finally { await h.stop(); }
+});
+
+t.test('choosing Grok for a ChatGPT-shaped export is refused, not silently accepted', async () => {
+    const h = await getH();
+    try {
+        const who = userToken(A);
+        const zip = multipartBody({ provider: 'grok' }, { name: 'export.zip', data: chatgptExport() });
+        const out = await upload(h.base, '/api/v1/memory/import/preview', who, zip.body, `multipart/form-data; boundary=${zip.boundary}`);
+        assert.equal(out.status, 422, out.text);
+        assert.match(out.text, /[Gg]rok/);
+    } finally { await h.stop(); }
+});
+
 async function teardown() {
     const errors = [];
     if (sharedStop) {
