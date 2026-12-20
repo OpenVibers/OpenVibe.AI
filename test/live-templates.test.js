@@ -212,7 +212,12 @@ t.test('clip confirmation renders as Live rendered it', () => {
 t.test('the AI viewers render as Live rendered them', () => {
     const tp = (k) => live.templates.find((x) => x.key === k);
     const plan = tp('live.viewers.plan');
-    assert.match(render(plan.system_prompt, PREPARE['live.viewers.plan']({ stable: 'STABLE', volatile: 'V' }).vars), /^You are the DIRECTOR of a cast of AI viewers[\s\S]*return skip=true with an empty lines array\.\n\nSTABLE$/);
+    assert.match(render(plan.system_prompt, PREPARE['live.viewers.plan']({ stable: 'STABLE', volatile: 'V' }).vars), /^You are the DIRECTOR of a small cast of AI viewers[\s\S]*unless it is a callback\.\n\nSTABLE$/);
+    // 12-19 (the owner: better than ailala, which hears, sees, hosts, takes direction and matches the mood): the rules say so
+    for (const rule of [/Concrete or nothing/, /The host \(the roster viewer marked host/, /Take direction\./, /See and hear together\./,
+        /Match the mood\./, /never to agree with, echo or compliment each other/, /return skip=true and an empty lines array/]) {
+        assert.match(plan.system_prompt, rule);
+    }
     assert.strictEqual(render(plan.user_prompt, PREPARE['live.viewers.plan']({ stable: 'S', volatile: 'VOL', max_lines: 4 }).vars), 'VOL\n\nPlan the next pass now (at most 4 lines). Return JSON only.');
     assert.strictEqual(PREPARE['live.viewers.plan']({ stable: 'S', volatile: 'V', max_lines: 4 }).params.max_tokens, 400);
     assert.strictEqual(render(tp('live.viewers.reply').user_prompt, PREPARE['live.viewers.reply']({ stable: 'S', situation: 'SIT', bot: 'goosebot', streamer_line: 'hi chat', max_words: 12 }).vars), 'SIT\n\nThe streamer just said: "hi chat"\n\nWrite ONE chat line as goosebot answering the streamer directly and specifically (max 12 words, plain text, in character). Return only the line.');
