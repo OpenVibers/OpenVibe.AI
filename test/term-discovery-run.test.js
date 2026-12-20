@@ -86,6 +86,9 @@ t.test('a cancelled no-retention run recovers with fresh input, idempotently and
     const refused = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry`, { tok: CAP });
     assert.strictEqual(refused.status, 409);
     assert.strictEqual(refused.body.code, 'run.input_not_retained');
+    const wrongInput = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input: { ...input, text: 'Different publisher text' } } });
+    assert.strictEqual(wrongInput.status, 409, wrongInput.text);
+    assert.strictEqual(wrongInput.body.code, 'run.input_mismatch', 'fresh input is bound to the original revision and content');
     const recovered = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input } });
     assert.strictEqual(recovered.status, 201, recovered.text);
     assert.strictEqual(recovered.body.run.status, 'succeeded', JSON.stringify(recovered.body.run.error));
@@ -98,6 +101,17 @@ t.test('a cancelled no-retention run recovers with fresh input, idempotently and
     const again = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input } });
     assert.strictEqual(again.body.run.id, recovered.body.run.id, 'same fresh input replays the same recovery run');
     assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs WHERE retry_of = ?').get(oldId)).n, 1, 'one recovery run per source and fresh input');
+
+    // Concurrent identical recovery requests return the same single child.
+    const sharedInput = { site: 'blog', url: 'https://openvibe.blog/p/concurrent-recovery', revision: 'rev-c1', title: 'Concurrent recovery', text: 'WebRTC' };
+    const sharedBody = { workflow: 'network.term_discovery', input: sharedInput, idempotency_key: 'term-discovery:recover-c1', data_policy: 'private' };
+    const sharedOpen = await request(h.base, 'POST', '/api/v1/runs', { tok: CAP, body: sharedBody });
+    assert.strictEqual(sharedOpen.status, 202, sharedOpen.text);
+    await request(h.base, 'POST', `/api/v1/runs/${sharedOpen.body.run.id}/cancel`, { tok: CAP });
+    const concurrent = await Promise.all(Array.from({ length: 5 }, () => request(h.base, 'POST', `/api/v1/runs/${sharedOpen.body.run.id}/retry?wait=10000`, { tok: CAP, body: { input: sharedInput } })));
+    assert.ok(concurrent.every((r) => r.status === 201 && r.body.run.status === 'succeeded'), JSON.stringify(concurrent.map((r) => [r.status, r.body && r.body.code])));
+    assert.strictEqual(new Set(concurrent.map((r) => r.body.run.id)).size, 1, 'concurrent recoveries return one run');
+    assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs WHERE retry_of = ?').get(sharedOpen.body.run.id)).n, 1);
 
     // A lineage that keeps getting cancelled stops after three fresh-input recoveries.
     await h.registry.upsertProvider({ key: 'private-local', metadata: { local: true, paid: false, billing_profile: 'free', delay_ms: 2000 } }, { actor: 'test' });
@@ -117,6 +131,25 @@ t.test('a cancelled no-retention run recovers with fresh input, idempotently and
     assert.strictEqual(limited.status, 409, limited.text);
     assert.strictEqual(limited.body.code, 'run.retry_limit');
     await h.registry.upsertProvider({ key: 'private-local', metadata: { local: true, paid: false, billing_profile: 'free', delay_ms: 150 } }, { actor: 'test' });
+});
+
+t.test('fresh recovery preserves the original workflow version and no-retention across workflow changes', async () => {
+    const input = { site: 'blog', url: 'https://openvibe.blog/p/scope', revision: 'rev-s1', title: 'Scope', text: 'PRIVATE SCOPE TEXT WebRTC' };
+    const body = { workflow: 'network.term_discovery', input, idempotency_key: 'term-discovery:scope-1', data_policy: 'private', options: { debug: true } };
+    const first = await request(h.base, 'POST', '/api/v1/runs', { tok: CAP, body });
+    assert.strictEqual(first.status, 202, first.text);
+    const oldId = first.body.run.id;
+    assert.strictEqual((await request(h.base, 'POST', `/api/v1/runs/${oldId}/cancel`, { tok: CAP })).body.run.status, 'cancelled');
+    await h.registry.createWorkflowVersion('network.term_discovery', { description: 'retaining version', metadata: { effort: 'low', retain_input: true } }, { actor: 'test' });
+    const recovered = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input } });
+    assert.strictEqual(recovered.status, 201, recovered.text);
+    assert.strictEqual(recovered.body.run.status, 'succeeded', JSON.stringify(recovered.body.run.error));
+    assert.strictEqual(recovered.body.run.workflow.version, 1, 'recovery keeps the original workflow version');
+    const row = await h.db.prepare('SELECT input, options, workflow_version FROM runs WHERE id = ?').get(recovered.body.run.id);
+    assert.strictEqual(row.workflow_version, 1);
+    assert.ok(!row.input.includes('PRIVATE SCOPE TEXT'), 'recovery keeps no-retention even after a workflow change');
+    assert.strictEqual(JSON.parse(row.options).input_retained, false);
+    assert.strictEqual(JSON.parse(row.options).debug, false, 'debug logging cannot turn recovery into retained input');
 });
 
 t.test('cleanup', async () => { await h.stop(); });

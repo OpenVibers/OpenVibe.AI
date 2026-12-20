@@ -338,14 +338,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return model && model.status === 'active' ? key : null;
     }
 
-    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false } = {}) {
+    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false, forceNoRetention = false, allowInactiveVersion = false } = {}) {
         if (!body || typeof body !== 'object') throw new AiError(400, 'input.invalid', 'JSON body required');
         const namedTask = choices && body.task ? await choices.task(String(body.task)) : null;
         if (body.task && !namedTask) throw new AiError(404, 'task.not_found', 'unknown task');
         const wfKey = String(body.workflow || namedTask?.workflow || '');
         const wf = body.version ? await registry.getWorkflow(wfKey, Number(body.version)) : await registry.activeWorkflow(wfKey);
         if (!wf) throw new AiError(404, 'workflow.not_found', `no active workflow ${wfKey}${body.version ? ` v${body.version}` : ''}`);
-        if (body.version && !['active', 'deprecated'].includes(wf.status)) throw new AiError(409, 'workflow.inactive', `${wfKey} v${wf.version} is ${wf.status}`);
+        if (body.version && !allowInactiveVersion && !['active', 'deprecated'].includes(wf.status)) throw new AiError(409, 'workflow.inactive', `${wfKey} v${wf.version} is ${wf.status}`);
         const viewer = wf.key === 'live.media.transcribe'
             ? (mediaViewer !== undefined ? normaliseMediaViewer(mediaViewer) : verifiedMediaViewer(principal))
             : null;
@@ -653,7 +653,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             }
             if (admission) ctx.abuse = admission;
         }
-        const kept = retainedInput(input, wf, Boolean(config.debugRawLog && options.debug));
+        // Fresh-input recovery keeps the original no-retention guarantee even if the workflow metadata or the
+        // debug-logging setting changed after the original run was created.
+        const kept = forceNoRetention
+            ? { value: { not_retained: 'passthrough prompt; see input_hash' }, full: false }
+            : retainedInput(input, wf, Boolean(config.debugRawLog && options.debug));
         const base = {
             id, workflow_key: wf.key, workflow_version: wf.version, template_key: tpl ? tpl.key : null, template_version: tpl ? tpl.version : null,
             route_key: route && !route.disabled ? route.key : routeKey, route_version: route && !route.disabled ? route.version : null,
@@ -666,7 +670,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             task_key: taskChoice && taskChoice.task ? taskChoice.task.name : null,
             input: null, input_hash: inputHash, idempotency_key: idem, trace_id: trace, request_id: requestId, retry_of: retryOf,
             latency_class: latencyClass,
-            options: JSON.stringify({ effort_policy: effortPolicy, ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: Boolean(options.debug), input_retained: kept.full,
+            options: JSON.stringify({ effort_policy: effortPolicy, ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: forceNoRetention ? false : Boolean(options.debug), input_retained: kept.full,
+                ...(!kept.full ? { input_binding: sha256(stableStringify(input)) } : {}),
                 ...(options.latency_clamped ? { latency_clamped: options.latency_clamped } : {}),
                 ...(credentialSubject !== null ? { credential_subject: credentialSubject } : {}), ...(credentialProvider !== null ? { credential_provider: credentialProvider } : {}),
                 ...((selfKeys || taskChoice && runPerson) ? { self_subject: runPerson } : {}),
@@ -1537,40 +1542,53 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         assertOwner(row, principal, 'ai.workflow.manage', principalHas);
         if (!['failed', 'cancelled'].includes(row.status)) throw new AiError(409, 'run.not_retryable', `only failed or cancelled runs can be retried (this one is ${row.status})`);
         const opts = parseJson(row.options, {});
-        let input;
-        let idempotencyKey;
         if (opts.input_retained === false) {
             if (freshInput === undefined) throw new AiError(409, 'run.input_not_retained', 'this run did not keep its input (inline media or a passthrough prompt); submit it again with the input');
-            // Count the whole retry lineage (including this source run); allow at most MAX_FRESH_INPUT_RETRIES recoveries.
-            const lineage = await db.prepare(`WITH RECURSIVE chain(id, retry_of) AS (
+            // Fresh input must match the original run's input binding exactly (same revision/content), so a recovery
+            // can never swap in unrelated text under the same no-retention run.
+            const binding = sha256(stableStringify(freshInput));
+            if (!opts.input_binding || opts.input_binding !== binding) {
+                throw new AiError(409, 'run.input_mismatch', 'fresh input does not match the original run input');
+            }
+            const chain = await db.prepare(`WITH RECURSIVE chain(id, retry_of) AS (
                 SELECT id, retry_of FROM runs WHERE id = ?
                 UNION ALL
                 SELECT r.id, r.retry_of FROM runs r JOIN chain c ON r.id = c.retry_of
-            ) SELECT COUNT(*)::int AS n FROM chain`).get(id);
-            if (Number(lineage && lineage.n) > MAX_FRESH_INPUT_RETRIES) {
-                throw new AiError(409, 'run.retry_limit', `a run without retained input can be retried with fresh input at most ${MAX_FRESH_INPUT_RETRIES} times`);
-            }
-            // Idempotent per source run and fresh input: the same retry replays the same recovery run; a different
-            // fresh input from the same source is bounded too.
-            const recoveryKey = `retry:${sha256(`${id}\n${stableStringify(freshInput)}`).slice(0, 48)}`;
-            const existingRecovery = await db.prepare('SELECT 1 AS x FROM runs WHERE requester_type = ? AND requester_id = ? AND idempotency_key = ?')
-                .get(principal.subject.type, principal.subject.id, recoveryKey);
-            if (!existingRecovery) {
-                const siblings = await db.prepare('SELECT COUNT(*)::int AS n FROM runs WHERE retry_of = ?').get(id);
-                if (Number(siblings && siblings.n) >= MAX_FRESH_INPUT_RETRIES) {
-                    throw new AiError(409, 'run.retry_limit', `a run without retained input can be recovered at most ${MAX_FRESH_INPUT_RETRIES} times`);
+            ) SELECT id, retry_of FROM chain`).all(id);
+            const root = (chain || []).find((r) => !r.retry_of) || { id };
+            const rootId = String(root.id || id);
+            const recoveryKey = `retry:${sha256(`${id}\n${binding}`).slice(0, 48)}`;
+            // One cumulative recovery budget per original run, enforced atomically under an advisory lock so
+            // concurrent callers and retries across the lineage cannot exceed the cap or create two children.
+            return await db.tx(async () => {
+                await db.prepare('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked').get(`run-recovery:${rootId}`);
+                const existing = await db.prepare('SELECT 1 AS x FROM runs WHERE requester_type = ? AND requester_id = ? AND idempotency_key = ?')
+                    .get(principal.subject.type, principal.subject.id, recoveryKey);
+                if (!existing) {
+                    await db.prepare(`INSERT INTO run_recovery_budgets (root_id, input_binding, used)
+                        VALUES (?, ?, 0) ON CONFLICT (root_id) DO NOTHING`).run(rootId, binding);
+                    const budget = await db.prepare('SELECT input_binding, used FROM run_recovery_budgets WHERE root_id = ? FOR UPDATE').get(rootId);
+                    if (!budget || budget.input_binding !== binding) throw new AiError(409, 'run.input_mismatch', 'fresh input does not match the original run input');
+                    if (Number(budget.used) >= MAX_FRESH_INPUT_RETRIES) {
+                        throw new AiError(409, 'run.retry_limit', `a run without retained input can be retried with fresh input at most ${MAX_FRESH_INPUT_RETRIES} times`);
+                    }
+                    await db.prepare('UPDATE run_recovery_budgets SET used = used + 1 WHERE root_id = ?').run(rootId);
                 }
-            }
-            input = freshInput;
-            idempotencyKey = recoveryKey;
-        } else {
-            input = parseJson(row.input, {});
+                return await create({
+                    workflow: row.workflow_key, version: row.workflow_version, input: freshInput,
+                    target: parseJson(row.target, null) || undefined,
+                    attribution: parseJson(row.attribution, null) || undefined, on_behalf_of: parseJson(row.on_behalf_of, null) || undefined,
+                    route: opts.pinned_offer || undefined, idempotency_key: recoveryKey,
+                    ...(opts.task_choice ? { task: opts.task_choice.task.name, choice: opts.task_choice.choice } : {}),
+                    // Recovery keeps the original no-retention guarantee even through workflow or debug-setting changes.
+                    options: { ...opts, cache: false, debug: false },
+                }, principal, { trace, requestId, retryOf: id, shadowIngress, forceNoRetention: true, allowInactiveVersion: true });
+            });
         }
         return await create({
-            workflow: row.workflow_key, input, target: parseJson(row.target, null) || undefined,
+            workflow: row.workflow_key, input: parseJson(row.input, {}), target: parseJson(row.target, null) || undefined,
             attribution: parseJson(row.attribution, null) || undefined, on_behalf_of: parseJson(row.on_behalf_of, null) || undefined,
             route: opts.pinned_offer || undefined,
-            ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
             ...(opts.task_choice ? { task: opts.task_choice.task.name, choice: opts.task_choice.choice } : {}),
             options: { ...opts, cache: false },
         }, principal, { trace, requestId, retryOf: id, shadowIngress });
