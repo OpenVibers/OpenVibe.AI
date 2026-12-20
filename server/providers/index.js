@@ -26,7 +26,7 @@
  * human sentence and Retry-After. The host's local model is a last offer for short text only, one request at
  * a time, labelled local on the receipt.
  */
-const { runWithMemo } = require('../read-memo');
+const { runWithMemo, memo } = require('../read-memo');
 const placement = require('openvibe-sdk/placement');
 const contracts = require('openvibe-contracts');
 const { AiError, providerSecret, sha256 } = require('../util');
@@ -1662,6 +1662,27 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     // earlier attempt is never dispatched to by a later fallback.
     const candidates = (...args) => runWithMemo(() => candidatesPlanned(...args));
 
+    /** The reservation key for the circuit a probe would use (FIX round 2): a per-model circuit keys by
+     *  model; with NO per-model rows the legacy provider-wide circuit is the actual circuit, so every model
+     *  of that provider shares one reservation. Memoized inside a planning pass via the read memo. */
+    async function circuitKey(key, model) {
+        const mk = model ? String(model) : '';
+        const mem = memo();
+        const ck = `circuitKey:${key}\0${mk}`;
+        if (mem && mem.has(ck)) return mem.get(ck);
+        let pk;
+        if (mk) {
+            const row = await getCircuit.get(key, mk).catch(() => null);
+            if (row) pk = `${key}\0${mk}`;
+            else {
+                const rows = await listCircuits.all(key).catch(() => []);
+                pk = rows && rows.length ? `${key}\0${mk}` : `${key}\0`;
+            }
+        } else pk = `${key}\0`;
+        if (mem) mem.set(ck, pk);
+        return pk;
+    }
+
     async function skipReason(p, a, features, model = undefined, { readOnly = false, claimProbe = false, probeHolder = null } = {}) {
         if (!p || !a) return 'unknown_provider';
         if (p.status !== 'active') return 'disabled';
@@ -1681,7 +1702,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             return 'circuit_open';
         }
         if (h.state === 'half_open') {
-            const pk = `${p.key}\0${model ? String(model) : ''}`;
+            const pk = await circuitKey(p.key, model);
             if (probesInFlight.has(pk)) return 'circuit_open';
             if (claimProbe) { probesInFlight.add(pk); if (probeHolder) probeHolder.key = pk; }
         }
@@ -2481,6 +2502,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const probeHolder = {};
             const why = await skipReason(p, a, features, model, { claimProbe: true, probeHolder });
             const releaseProbe = () => { if (probeHolder.key) { probesInFlight.delete(probeHolder.key); probeHolder.key = null; } };
+            // The reservation is held THROUGH outcome recording (FIX round 2): releasing at dispatch end
+            // let a second probe in while the first failure write was still pending. probeWillRecord says
+            // "the recording site owns the release now"; every other exit path releases in the finally.
+            let probeWillRecord = false;
             if (why) {
                 if (why === 'exhausted' || why === 'circuit_open' || why === 'key_refused') resting = true;
                 statFor(c.provider).skipped++;
@@ -2661,6 +2686,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const cost = priced.cost;
                     statFor(c.provider).ok++;
                     await recordSuccess(c.provider, model);
+                    probeWillRecord = true; releaseProbe();
                     if (ctx.logRequest) {
                         ctx.logRequest({
                             ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || result.vectors || result.segments || result.images || ''),
@@ -2734,18 +2760,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         continue;
                     }
                     if (attempt < retries && !insufficientBalance(err) && retryable(err) && !(operation === 'image' && err.code === 'provider.timeout')) { attempt += 1; await sleep(config.retryDelayMs + Math.floor(Math.random() * Math.min(700, config.retryDelayMs)), ctx.signal).catch(() => {}); continue; }
+                    probeWillRecord = true;
                     break;
                 }
             }
             } finally {
-                releaseProbe();
+                if (!probeWillRecord) releaseProbe();
                 if (local) releaseLocal();
                 if (concurrencyCap != null) activeCalls.set(c.provider, Math.max(0, (activeCalls.get(c.provider) || 1) - 1));
             }
             if (lastErr && lastErr.code === 'media.unreadable') unreadable = lastErr;
             // classifyFailure decides what a failure means: balance/auth open at once, a run of transient
             // failures opens for a doubling backoff, a 429 or a malformed request never opens a circuit.
-            const failedAs = await recordFailure(c.provider, model, lastErr);
+            let failedAs = null;
+            try { failedAs = await recordFailure(c.provider, model, lastErr); } finally { releaseProbe(); }
             tried.push({ provider: c.provider, error: String(lastErr && lastErr.message || lastErr).slice(0, 200), error_class: failedAs && failedAs.class });
             attempts.push({ key: 'openvibe', provider: c.provider, model: lastErr && lastErr.model || model, why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: lastErr && lastErr.code === 'provider.timeout' ? 'timeout' : 'failed', error: String(lastErr && lastErr.message || lastErr).slice(0, 300), error_class: failedAs && failedAs.class });
             log.warn(`[ai] ${operation} via ${c.provider}/${model || '-'} failed: ${lastErr && lastErr.message}`);

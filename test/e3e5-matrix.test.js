@@ -134,7 +134,7 @@ t.test('(a) breaker opens at one failure, next execute excludes the circuit, hal
     flakyDelayMs = 250;
     flakyCalls = 0;
     try {
-        const results = await Promise.all([exec(), exec(), exec()]);
+        const results = await Promise.all(Array.from({ length: 8 }, () => exec()));
         assert.ok(results.every((r) => r.provider === 'pricey'), 'every racer falls back to the healthy provider');
         assert.strictEqual(flakyCalls, 1, 'concurrent half-open executes share a single probe, never parallel probes');
     } finally { flakyDelayMs = 0; }
@@ -153,6 +153,34 @@ t.test('(a) the read memo is per-planning-pass and nested passes reuse it', asyn
         assert.strictEqual(memo().get('k'), 'v1');
     });
     assert.strictEqual(memo(), null, 'the memo ends with the pass: the next execute reads fresh');
+});
+
+t.test('(a) two models sharing the legacy provider-wide circuit share one probe reservation', async () => {
+    // No per-model circuit rows: health falls back to the legacy provider_health row, which is ONE
+    // circuit for the whole provider. Keying reservations by model would let both models probe at
+    // once; keying by the actual circuit lets exactly one through (FIX round 2).
+    const leg = await flaky();
+    h._seams.push(leg);
+    await provider({ key: 'legacyprov', base_url: leg.url, capabilities: ['chat'] });
+    await model('legacyprov', 'lm-a', 1);
+    await model('legacyprov', 'lm-b', 1);
+    await route('test.legacy-a', { capability: 'chat', primary: { provider: 'legacyprov', model: 'lm-a' }, fallbacks: [{ provider: 'pricey', model: 'm-pricey' }] });
+    await route('test.legacy-b', { capability: 'chat', primary: { provider: 'legacyprov', model: 'lm-b' }, fallbacks: [{ provider: 'pricey', model: 'm-pricey' }] });
+    const openedAt = clock.now() - 61000;
+    await h.db.prepare(`INSERT INTO provider_health (provider_key, state, consecutive_failures, opened_at, exhausted_at, last_error, last_success_at, last_failure_at)
+        VALUES ('legacyprov', 'open', 1, ?, NULL, 'down', NULL, ?) ON CONFLICT (provider_key) DO UPDATE SET state = 'open', opened_at = EXCLUDED.opened_at`)
+        .run(openedAt, openedAt);
+    const execFor = async (key) => {
+        const rr = await h.registry.resolveRoute(key);
+        return h.pool.execute(rr, 'chat', chatReq(), { routeKey: rr.key, routeVersion: rr.version, logRequest: () => {} });
+    };
+    flakyCalls = 0;
+    flakyDelayMs = 250;
+    try {
+        const results = await Promise.all([execFor('test.legacy-a'), execFor('test.legacy-b'), execFor('test.legacy-a'), execFor('test.legacy-b')]);
+        assert.ok(results.every((r) => r.provider === 'pricey'), 'every racer falls back');
+        assert.strictEqual(flakyCalls, 1, 'one legacy provider-wide circuit, one probe across both models');
+    } finally { flakyDelayMs = 0; }
 });
 
 // ── (b) contributor credits, at the community service level (fake machines as in community.test.js) ──
