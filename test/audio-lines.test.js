@@ -55,7 +55,7 @@ function fakeDb({ failRun = false, failReadOnce = false, interfere = null } = {}
     };
 }
 
-async function startWorld({ failWorkflow = null, failStore = false, failReadOnce = false, interfere = null, withDb = false, principal = null, objectOwner = undefined, objectShape = undefined, accessAllowed = null } = {}) {
+async function startWorld({ failWorkflow = null, failStore = false, failReadOnce = false, interfere = null, withDb = false, principal = null, objectOwner = undefined, objectShape = undefined, accessAllowed = null, accessThrows = null, objectThrows = null } = {}) {
     const created = [];
     let seq = 0;
     const runs = {
@@ -96,6 +96,7 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
     const mediaStore = {
         async access(id, opts = {}) {
             mediaCalls.access.push({ id: String(id), owner: opts.owner || null });
+            if (accessThrows) throw accessThrows;
             if (String(id) !== OID) return false;
             if (typeof accessAllowed === 'function') return Boolean(await accessAllowed(String(id), opts.owner || null));
             return accessAllowed !== false;
@@ -107,6 +108,7 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         },
         async object(id, opts = {}) {
             mediaCalls.object.push({ id: String(id), owner: opts.owner || null });
+            if (objectThrows) throw objectThrows;
             if (String(id) !== OID) throw Object.assign(new Error('not found'), { status: 404, code: 'media.not_found' });
             if (objectShape !== undefined) return objectShape;
             return { id: OID, app_id: 'ai', owner: { subject: objectOwner === undefined ? null : objectOwner } };
@@ -696,7 +698,17 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
             updated_at: '2026-12-17T00:00:00Z', source_revision: null,
         });
         seed('iw', 'en');
+        seed('in', 'en');
+        seed('sh', 'en');
         seed('pt-BR', 'en');
+        // Existing legacy alias rows stay readable by both the old name and the canonical Media name.
+        for (const [oldName, canonical] of [['iw', 'he'], ['in', 'id'], ['sh', 'sr-Latn']]) {
+            for (const ask of [oldName, canonical]) {
+                r = await w.call('/v1/audio/captions', { object_id: OID, lang: ask });
+                assert.strictEqual(r.status, 200, `${oldName}/${canonical} as ${ask}: ${JSON.stringify(r.body)}`);
+                assert.strictEqual(r.body.found, true, `${oldName} track is readable by ${ask}`);
+            }
+        }
         r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'he' });
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.body.found, true, 'the legacy alias track is found when Media asks for canonical he');
@@ -709,6 +721,23 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         assert.ok(w.db.rows.has(`${OID}|pt-BR|captions`), 'new stored keys use the Media canonical language form');
         r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'pt-br' });
         assert.strictEqual(r.body.found, true, 'a lower-case request still finds the canonical stored track');
+        // A stored row whose payload shape is malformed is a retryable 503, not found:false or a bogus empty track.
+        w.db.rows.set(`${OID}|fr|captions`, { payload: JSON.stringify({ source_lang: 'en' }), updated_at: '2026-12-17T00:00:00Z', source_revision: null });
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'fr' });
+        assert.strictEqual(r.status, 503, `malformed stored caption payload is 503 (${JSON.stringify(r.body)})`);
+        assert.ok(JSON.stringify(r.body).includes('track.read_failed'));
+        // A Media operational/storage failure during the access or ownership check is retryable 503; only
+        // confirmed not-readable/missing stays 404.
+        {
+            const flaky = await startWorld({ withDb: true, accessThrows: new Error('media object store down') });
+            r = await flaky.call('/v1/audio/captions', { object_id: OID, lang: 'es' });
+            assert.strictEqual(r.status, 503, `access storage failure is 503 (${JSON.stringify(r.body)})`);
+            await flaky.close();
+            const flakyWrite = await startWorld({ withDb: true, objectThrows: new Error('media object store down') });
+            r = await flakyWrite.call('/v1/audio/translate', { object_id: OID, lang: 'es', segments: [{ from: 0, to: 1, text: 'hi' }] });
+            assert.strictEqual(r.status, 503, `object lookup storage failure is 503 (${JSON.stringify(r.body)})`);
+            await flakyWrite.close();
+        }
         const beforeAliasRuns = w.created.length;
         r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'he', source_lang: 'iw', segments: [{ from: 0, to: 1, text: 'shalom' }] });
         assert.strictEqual(r.status, 200);

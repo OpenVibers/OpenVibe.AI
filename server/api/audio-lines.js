@@ -266,7 +266,10 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             }
             return true;
         } catch (e) {
-            const status = (e && e.status) === 503 ? 503 : 404;
+            // Only Media's confirmed not-readable/not-found/invalid answers are 404; an operational or storage
+            // failure (no status, 5xx, generic error) is a retryable 503.
+            const confirmedAbsent = e && [403, 404, 422].includes(e.status);
+            const status = confirmedAbsent ? 404 : 503;
             if (status === 503) log.warn(`[ai] audio-lines media check ${objectId}: ${e && e.message}`);
             openaiError(res, status, status === 503 ? 'OpenVibe.Media is unavailable' : 'OpenVibe.Media does not have that object, or the requester may not read it', (e && e.code) || 'media.not_readable');
             return false;
@@ -316,7 +319,9 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         try {
             obj = await mediaStore.object(objectId, { owner });
         } catch (e) {
-            const status = (e && e.status) === 503 ? 503 : 404;
+            // Only a confirmed missing/not-readable/invalid object is 404; an operational or storage failure is 503.
+            const confirmedAbsent = e && [403, 404, 422].includes(e.status);
+            const status = confirmedAbsent ? 404 : 503;
             if (status === 503) log.warn(`[ai] audio-lines media check ${objectId}: ${e && e.message}`);
             openaiError(res, status, status === 503 ? 'OpenVibe.Media is unavailable' : 'OpenVibe.Media does not have that object, or the requester may not write to it', (e && e.code) || 'media.not_writable');
             return false;
@@ -403,13 +408,6 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         }
         return [...byLang.values()].sort((a, b) => a.lang.localeCompare(b.lang));
     }
-    async function readTrack(objectId, lang, kind) {
-        try { return await readTrackStrict(objectId, lang, kind); } catch (e) {
-            log.warn(`[ai] audio track read ${objectId}/${lang}/${kind}: ${e && e.message}`);
-            return null;
-        }
-    }
-
     r.post('/v1/audio/transcribe', allow, async (req, res) => {
         const b = isObj(req.body) ? req.body : {};
         const objectId = cleanObjectId(b.object_id);
@@ -629,10 +627,15 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             return openaiError(res, 503, 'the stored caption track could not be read; retry', 'track.read_failed');
         }
         if (!found) return res.status(200).json({ object_id: objectId, lang, kind, found: false, segments: [], cues: [], langs });
-        const payload = found.payload || {};
+        const payload = found.payload;
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+            || (kind === 'descriptions' ? !Array.isArray(payload.cues) : !Array.isArray(payload.segments))) {
+            log.warn(`[ai] audio captions malformed stored track ${objectId}/${lang}/${kind}`);
+            return openaiError(res, 503, 'the stored caption track could not be read; retry', 'track.read_failed');
+        }
         return res.status(200).json({
             object_id: objectId, lang, kind, found: true, updated_at: found.updated_at, source_revision: found.source_revision || null, langs,
-            ...(kind === 'descriptions' ? { cues: payload.cues || [], scene: payload.scene || 'none' } : { source_lang: payload.source_lang || 'auto', segments: payload.segments || [] }),
+            ...(kind === 'descriptions' ? { cues: payload.cues, scene: payload.scene || 'none' } : { source_lang: payload.source_lang || 'auto', segments: payload.segments }),
         });
     });
 
