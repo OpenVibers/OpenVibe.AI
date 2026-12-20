@@ -115,7 +115,7 @@ t.test('(a) breaker opens at one failure, next execute excludes the circuit, hal
 
     const e2 = await exec();
     assert.strictEqual(e2.provider, 'pricey');
-    assert.strictEqual(flakyCalls, 1, 'inside the memo window the opened circuit is still excluded — no stale dispatch');
+    assert.strictEqual(flakyCalls, 1, 'the next execute excludes the opened circuit before dispatch');
     const f2 = e2.explain.candidates.find((c) => c.provider === 'flaky');
     assert.ok(f2 && f2.eligible === false, 'flaky is ineligible while its circuit is open: ' + JSON.stringify(f2));
 
