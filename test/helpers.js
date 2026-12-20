@@ -51,7 +51,7 @@ async function schemaSignature(db) {
     // One round trip, hashed server-side: the signature only has to match itself within this process.
     const row = await db.prepare(`SELECT md5(coalesce(string_agg(x, E'\\n' ORDER BY x), '')) AS sig FROM (
         SELECT 'T:' || tablename AS x FROM pg_tables WHERE schemaname = 'public'
-        UNION ALL SELECT 'C:' || table_name || ':' || column_name || ':' || data_type || ':' || udt_name || ':' || is_nullable || ':' || coalesce(column_default, '') FROM information_schema.columns WHERE table_schema = 'public'
+        UNION ALL SELECT 'C:' || table_name || ':' || ordinal_position || ':' || column_name || ':' || data_type || ':' || udt_name || ':' || is_nullable || ':' || coalesce(column_default, '') FROM information_schema.columns WHERE table_schema = 'public'
         UNION ALL SELECT 'I:' || tablename || ':' || indexname || ':' || indexdef FROM pg_indexes WHERE schemaname = 'public'
     ) s`).get();
     return row && row.sig;
@@ -77,7 +77,9 @@ async function nonemptyTables(db, tables) {
 async function prepareBaseline(db) {
     const tables = (await db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").all()).map((r) => r.tablename);
     const nonempty = await nonemptyTables(db, tables);
-    const seqs = (await db.prepare('SELECT sequencename, last_value FROM pg_sequences').all()).filter((s) => s.last_value != null);
+    // Every sequence, used or not: an unused-at-baseline sequence must restart on restore even though its
+    // table is empty at both ends and so is not truncated (insert/delete and nextval-only both leak it).
+    const seqs = await db.prepare('SELECT sequencename, last_value, start_value FROM pg_sequences').all();
     await db.prepare('CREATE SCHEMA IF NOT EXISTS _ov_baseline').run();
     if (nonempty.length) await db.exec(nonempty.map((t) => `CREATE TABLE _ov_baseline.${ident(t)} AS TABLE public.${ident(t)}`).join(';\n'));
     return { nonempty, seqs, schema: await schemaSignature(db) };
@@ -94,7 +96,9 @@ async function restoreBaseline(db, backup) {
         "SET session_replication_role = 'replica'",
         ...(truncate.length ? [`TRUNCATE TABLE ${truncate.map((t) => `public.${ident(t)}`).join(', ')} RESTART IDENTITY CASCADE`] : []),
         ...backup.nonempty.map((t) => `INSERT INTO public.${ident(t)} OVERRIDING SYSTEM VALUE SELECT * FROM _ov_baseline.${ident(t)}`),
-        ...backup.seqs.map((s) => `SELECT setval('${String(s.sequencename).replace(/'/g, "''")}', ${Number(s.last_value)}, true)`),
+        ...backup.seqs.map((s) => s.last_value != null
+            ? `SELECT setval('${String(s.sequencename).replace(/'/g, "''")}', ${Number(s.last_value)}, true)`
+            : `SELECT setval('${String(s.sequencename).replace(/'/g, "''")}', ${Number(s.start_value)}, false)`),
         "SET session_replication_role = 'origin'",
     ].join(';\n') + ';';
     await db.exec(statement);
@@ -463,4 +467,4 @@ async function resetTables(h, tables) {
     }
 }
 
-module.exports = { bodyOf, token, boot, request, seamServer, suite, tmpDir, silent, publicKey, privateKey, ISSUER, ALL, fixedClock, closeSharedDatabase, closeOwnedTestDatabase, trimProviders, resetTables };
+module.exports = { bodyOf, token, boot, request, seamServer, suite, tmpDir, silent, publicKey, privateKey, ISSUER, ALL, fixedClock, closeSharedDatabase, closeOwnedTestDatabase, trimProviders, resetTables, prepareBaseline, restoreBaseline };
