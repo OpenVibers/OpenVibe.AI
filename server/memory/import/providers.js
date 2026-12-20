@@ -416,7 +416,9 @@ function grokWhen(value) {
 }
 
 function grokMessages(item) {
-    const wrapped = Array.isArray(item && item.responses) ? item.responses : [];
+    // Responses sit beside the conversation in the shipped shape, and inside it in the nested one; both read.
+    const wrapped = Array.isArray(item && item.responses) ? item.responses
+        : Array.isArray(item && item.conversation && item.conversation.responses) ? item.conversation.responses : [];
     return wrapped.map((w) => {
         const r = (w && w.response && typeof w.response === 'object') ? w.response : (w || {});
         // Only "human" (any case) is the person; assistant text and model names alike are Grok speaking.

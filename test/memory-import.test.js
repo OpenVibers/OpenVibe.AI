@@ -365,6 +365,18 @@ t.test('auxiliary profile and billing members of an export are never read', () =
     assert.ok(!names.some((n) => /billing/i.test(n)), 'the billing member is filtered before reading');
     const chat = readZip(chatgptExport()).map((f) => f.name);
     assert.ok(!chat.some((n) => /(^|\/)user\.json$/i.test(n)), 'the profile member is filtered before reading');
+    // The Grok profile member under its other names, and valid conversation files the filter must not drop:
+    // a Gemini conversation is titled by its subject ("Account plan"), and lives under gemini/conversations/.
+    const mixed = readZip(makeZip({
+        'ttl/30d/export_data/u/prod-grok-backend.json': '[]',
+        'ttl/30d/export_data/u/user_info.json': '{"email":"a@b.c"}',
+        'ttl/30d/export_data/u/grok_profile.json': '{"name":"x"}',
+        'Takeout/Gemini Apps/gemini/conversations/Account plan.json': '[]',
+        'Account plan.json': '[]',
+    })).map((f) => f.name.toLowerCase());
+    assert.ok(!mixed.some((n) => n.endsWith('user_info.json')), 'the Grok user_info member is filtered');
+    assert.ok(!mixed.some((n) => n.endsWith('grok_profile.json')), 'the Grok profile member is filtered');
+    assert.ok(mixed.some((n) => n.includes('gemini/conversations/account plan.json')), 'a Gemini conversation titled "Account plan" is kept');
 });
 
 t.test('Grok dates: wrapped null, wrapped ISO and out-of-range values never lose or invent the time', async () => {
@@ -388,6 +400,27 @@ t.test('Grok dates: wrapped null, wrapped ISO and out-of-range values never lose
         assert.equal(await seenAt({ $date: '2026-03-04T05:06:07.000Z' }), '2026-03-04T05:06:07.000Z', 'wrapped ISO keeps its time');
         assert.equal(await seenAt({ $date: { $numberLong: '99999999999999999999' } }), '2026-02-01T09:00:00.000Z', 'out-of-range falls back instead of throwing');
         assert.equal(await seenAt({ $date: { $numberLong: 'not-a-number' } }), '2026-02-01T09:00:00.000Z');
+    } finally { await h.stop(); }
+});
+
+t.test('nested Grok responses (inside the conversation) yield their notes', async () => {
+    const h = await getH();
+    try {
+        const who = userToken(A);
+        const zip = makeZip({
+            'prod-grok-backend.json': JSON.stringify([{
+                conversation: {
+                    id: 'c1', title: 'Deploy habits', create_time: '2026-02-01T09:00:00.000Z',
+                    responses: [
+                        { response: { sender: 'human', message: 'Please remember that I always deploy on Thursdays.', create_time: { $date: { $numberLong: '1770004800000' } } } },
+                    ],
+                },
+            }]),
+        });
+        const out = await upload(h.base, '/api/v1/memory/import/preview', who, zip);
+        assert.equal(out.status, 200, out.text);
+        assert.equal(out.body.import.provider, 'grok');
+        assert.equal(out.body.import.items.length, 1, 'the nested human response is a candidate');
     } finally { await h.stop(); }
 });
 
