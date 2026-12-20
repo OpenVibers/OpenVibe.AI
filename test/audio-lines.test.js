@@ -112,7 +112,8 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
             return { id: OID, app_id: 'ai', owner: { subject: objectOwner === undefined ? null : objectOwner } };
         },
     };
-    app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} }, mediaStore, ...(withDb ? { db: fakeDb({ failRun: failStore, failReadOnce, interfere }) } : {}) }));
+    const database = withDb ? fakeDb({ failRun: failStore, failReadOnce, interfere }) : null;
+    app.use(audioLinesRouter({ runs, auth, config: { runs: { maxWaitMs: 1000 } }, log: { warn: () => {} }, mediaStore, ...(database ? { db: database } : {}) }));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -120,7 +121,7 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         const r = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
         return { status: r.status, body: await r.json().catch(() => null), runId: r.headers.get('x-openvibe-run-id') };
     };
-    return { created, call, mediaCalls, setPrincipal: (pr) => { currentPrincipal = pr; }, close: () => new Promise((r) => server.close(r)) };
+    return { created, call, mediaCalls, db: database, setPrincipal: (pr) => { currentPrincipal = pr; }, close: () => new Promise((r) => server.close(r)) };
 }
 
 (async () => {
@@ -680,5 +681,41 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         }
     }
 
-    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back, media access binding, write authority, owning-app source authority, failed-store 503');
+    // Stored caption reads distinguish an operational DB error (retryable 503) from a missing track (found:false),
+    // and legacy-alias / canonical-case stored language keys stay readable through Media's canonical lookup.
+    {
+        let w = await startWorld({ withDb: true, failReadOnce: true });
+        let r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'es' });
+        assert.strictEqual(r.status, 503, `a caption DB read error is retryable 503, not found:false (${JSON.stringify(r.body)})`);
+        assert.ok(JSON.stringify(r.body).includes('track.read_failed'), 'the error names the failed caption read');
+        await w.close();
+
+        w = await startWorld({ withDb: true });
+        const seed = (lang, source_lang) => w.db.rows.set(`${OID}|${lang}|captions`, {
+            payload: JSON.stringify({ source_lang, segments: [{ from: 0, to: 1, text: 'hi', translation: 'hola' }] }),
+            updated_at: '2026-12-17T00:00:00Z', source_revision: null,
+        });
+        seed('iw', 'en');
+        seed('pt-BR', 'en');
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'he' });
+        assert.strictEqual(r.status, 200);
+        assert.strictEqual(r.body.found, true, 'the legacy alias track is found when Media asks for canonical he');
+        assert.strictEqual(r.body.lang, 'he');
+        assert.ok(r.body.langs.some((entry) => entry.lang === 'he'), 'the stored inventory canonicalizes the legacy alias');
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'pt-BR' });
+        assert.strictEqual(r.body.found, true, 'the canonical-case stored key is found');
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'pt-BR', source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hi' }] });
+        assert.strictEqual(r.status, 200);
+        assert.ok(w.db.rows.has(`${OID}|pt-BR|captions`), 'new stored keys use the Media canonical language form');
+        r = await w.call('/v1/audio/captions', { object_id: OID, lang: 'pt-br' });
+        assert.strictEqual(r.body.found, true, 'a lower-case request still finds the canonical stored track');
+        const beforeAliasRuns = w.created.length;
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'he', source_lang: 'iw', segments: [{ from: 0, to: 1, text: 'shalom' }] });
+        assert.strictEqual(r.status, 200);
+        assert.strictEqual(r.body.runs.length, 0, 'legacy alias source_lang canonicalizes to the target language (no run)');
+        assert.strictEqual(w.created.length, beforeAliasRuns);
+        await w.close();
+    }
+
+    console.log('audio-lines: grounded sounds, consented scenes, explicit line, passthrough + chunked translate, failure mapping, stored-track read-back, canonical language aliases, caption DB errors, media access binding, write authority, owning-app source authority, failed-store 503');
 })().catch((e) => { console.error(e); process.exit(1); });
