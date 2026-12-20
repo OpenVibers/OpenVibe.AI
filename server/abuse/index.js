@@ -17,6 +17,10 @@
  * What is stored (migrations/0034_abuse.sql, docs/abuse-prevention.md): keyed hashes of the device id and the
  * /24–/48 prefix, the ASN, token counters and the challenge hash. No raw address, no raw device id, no prompt.
  * The prefix row lives 24 h; velocity rows are kept for the 7-day baseline; daily counters are per UTC day.
+ *
+ * The review queue beside it (migrations 0111/0112) is AI-API-only: cases open from abuse audit events and an
+ * operator dispositions them through this service's cap-gated console API. Exchange has no case controls and
+ * claims none — its surface is the throttles themselves (429s), never the queue.
  */
 const crypto = require('crypto');
 const net = require('net');
@@ -225,7 +229,10 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
 
     async function audit(action, { reason, kind = null, asn = null, hosting = false, tier = null, shared = false, accounts = null, trace = null } = {}) {
         noteThrottle(reason || action, now());
-        await openCase(action, { reason: reason || action, kind, asn, hosting, tier, shared, accounts, trace }).catch(() => {});
+        // The review-queue write is bounded: a slow case insert races a short deadline and continues in the
+        // background (its errors are swallowed either way), so queue work can never delay a throttle decision.
+        const caseWrite = openCase(action, { reason: reason || action, kind, asn, hosting, tier, shared, accounts, trace }).catch(() => {});
+        await Promise.race([caseWrite, new Promise((r) => setTimeout(r, 250))]);
         if (!registry || typeof registry.audit !== 'function') return;
         try {
             await registry.audit('system', action, 'abuse', `${reason || action}${kind ? `:${kind}` : ''}`, {
@@ -417,6 +424,7 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
             ['velocity', 'DELETE FROM abuse_velocity WHERE minute < ?', Math.floor(at / MIN_MS) - 8 * 24 * 60],
             ['daily', 'DELETE FROM abuse_daily_usage WHERE day < ?', iso(at - 30 * DAY_MS).slice(0, 10)],
             ['devices', 'DELETE FROM abuse_devices WHERE last_seen < ?', iso(at - 180 * DAY_MS)],
+            ['review_cases', "DELETE FROM abuse_review_cases WHERE status <> 'open' AND last_at < ?", iso(at - 90 * DAY_MS)],
         ]) {
             try { out[name] = (await db.prepare(sql).run(arg)).changes || 0; } catch (err) { log.warn(`[abuse] prune ${name}: ${err && err.message}`); }
         }
@@ -432,16 +440,20 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
     async function openCase(action, { reason, kind = null, asn = null, hosting = false, tier = null, shared = false, accounts = null, trace = null } = {}) {
         const at = iso(now());
         const asnVal = asn == null ? null : Number(asn);
-        const existing = await db.prepare(`SELECT id FROM abuse_review_cases WHERE status = 'open' AND reason = ?
-            AND kind IS NOT DISTINCT FROM ? AND asn IS NOT DISTINCT FROM ? AND tier IS NOT DISTINCT FROM ? ORDER BY id DESC LIMIT 1`)
-            .get(reason, kind, asnVal, tier);
-        if (existing) {
-            await db.prepare(`UPDATE abuse_review_cases SET events = events + 1, last_at = ?, trace = COALESCE(?, trace),
-                accounts = COALESCE(?, accounts) WHERE id = ?`).run(at, trace, accounts == null ? null : Number(accounts), existing.id);
-            return Number(existing.id);
-        }
+        // One atomic upsert against the partial unique index on signal_key (migrations/0112): concurrent
+        // first events serialise in the database (exactly one open row per signal, null dimensions included),
+        // repeat events fold in with the latest facts, and an event racing a disposition either folds into
+        // the still-open row or inserts a fresh case — never a duplicate, never a write into a closed case.
         const out = await db.prepare(`INSERT INTO abuse_review_cases (kind, reason, asn, tier, hosting, shared, accounts, trace, status, events, first_at, last_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?) RETURNING id`)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?)
+            ON CONFLICT (signal_key) WHERE status = 'open' DO UPDATE SET
+                events = abuse_review_cases.events + 1,
+                last_at = EXCLUDED.last_at,
+                hosting = EXCLUDED.hosting,
+                shared = EXCLUDED.shared,
+                trace = COALESCE(EXCLUDED.trace, abuse_review_cases.trace),
+                accounts = COALESCE(EXCLUDED.accounts, abuse_review_cases.accounts)
+            RETURNING id`)
             .get(String(kind || action), reason, asnVal, tier, hosting ? 1 : 0, shared ? 1 : 0,
                 accounts == null ? null : Number(accounts), trace, at, at);
         return out ? Number(out.id) : null;
@@ -467,20 +479,29 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
             const err = new Error(`disposition must be one of ${REVIEW_STATUSES.join(', ')}`);
             err.status = 422; err.code = 'abuse.review_status'; throw err;
         }
-        const caseId = Math.trunc(Number(id));
-        if (!(caseId > 0)) { const err = new Error('case id must be a positive number'); err.status = 422; err.code = 'abuse.review_id'; throw err; }
-        const at = iso(now());
-        const out = await db.prepare(`UPDATE abuse_review_cases SET status = ?, note = ?, reviewed_by = ?, reviewed_at = ?
-            WHERE id = ? RETURNING id`).get(status, note == null ? null : String(note).slice(0, 2000), by, at, caseId);
-        if (!out) { const err = new Error('no such abuse review case'); err.status = 404; err.code = 'abuse.review_not_found'; throw err; }
-        if (registry && typeof registry.audit === 'function') {
-            try {
+        // An exact case id: canonical decimal digits only and a safe integer — 1.5, '1e3' and '12x' are
+        // refused, never truncated or coerced onto some other case.
+        const idText = typeof id === 'number' ? String(id) : String(id ?? '').trim();
+        const caseId = /^\d+$/.test(idText) ? Number(idText) : NaN;
+        if (!Number.isSafeInteger(caseId) || caseId <= 0) { const err = new Error('case id must be a positive integer'); err.status = 422; err.code = 'abuse.review_id'; throw err; }
+        // Disposition, audit row and the response are ONE transaction: the case row is locked, only an open
+        // case can be disposed (a second disposition conflicts instead of silently rewriting history), and
+        // an audit failure rolls the disposition back — no half-recorded review decision.
+        return await db.tx(async () => {
+            const row = await db.prepare('SELECT * FROM abuse_review_cases WHERE id = ? FOR UPDATE').get(caseId);
+            if (!row) { const err = new Error('no such abuse review case'); err.status = 404; err.code = 'abuse.review_not_found'; throw err; }
+            if (row.status !== 'open') { const err = new Error(`case ${caseId} is already ${row.status}`); err.status = 409; err.code = 'abuse.review_conflict'; throw err; }
+            const at = iso(now());
+            const cleanNote = note == null ? null : String(note).slice(0, 2000);
+            const updated = await db.prepare(`UPDATE abuse_review_cases SET status = ?, note = ?, reviewed_by = ?, reviewed_at = ?
+                WHERE id = ? AND status = 'open' RETURNING id, note`).get(status, cleanNote, by, at, caseId);
+            if (!updated) { const err = new Error(`case ${caseId} is already disposed`); err.status = 409; err.code = 'abuse.review_conflict'; throw err; }
+            if (registry && typeof registry.audit === 'function') {
                 await registry.audit(by || 'system', 'abuse.review_disposed', 'abuse', String(caseId),
                     { trace, metadata: { status, note: note == null ? null : String(note).slice(0, 500) } });
-            } catch (err) { log.warn(`[abuse] disposition audit not written: ${err && err.message}`); }
-        }
-        const row = await db.prepare('SELECT * FROM abuse_review_cases WHERE id = ?').get(caseId);
-        return { id: caseId, status, reviewed_by: by, reviewed_at: at, note: row ? row.note : null };
+            }
+            return { id: caseId, status, reviewed_by: by, reviewed_at: at, note: updated.note };
+        });
     }
 
     async function overview({ limit = 50 } = {}) {
@@ -503,7 +524,7 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
             pow: Number(pow && pow.n) || 0,
             asn_table: asn.status(),
             signals: signals.enabled,
-            review: (await reviewCases({ limit: 1 })).counts,
+            review: await reviewCases({ limit: 1 }).then((r) => r.counts).catch((err) => { log.warn(`[abuse] review counts unreadable: ${err && err.message}`); return {}; }),
         };
     }
 
@@ -531,7 +552,7 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
     return {
         enabled, middleware, admit, record, allowanceOf, issueChallenge, overview, reviewCases, disposeCase, gaugeValues, router, prune,
         // The tests and the docs use these; nothing else should.
-        _test: { signDevice, verifyDevice, keyed, asn, signals, pow, cookieHeader, clientIp, velocityHit, deviceTable: db },
+        _test: { signDevice, verifyDevice, keyed, asn, signals, pow, cookieHeader, clientIp, velocityHit, deviceTable: db, audit, openCase },
     };
 }
 

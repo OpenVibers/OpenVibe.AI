@@ -211,7 +211,11 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
     r.post('/api/v1/admin/console/abuse-review/:id/disposition', json, write, wrap(async (req) => {
         if (!abuse) { const err = new Error('abuse module unavailable'); err.status = 503; err.code = 'abuse.unavailable'; throw err; }
         const body = req.body || {};
-        return await abuse.disposeCase({ id: req.params.id, status: body.status, note: body.note || null, by: actor(req), trace: req.ov && req.ov.traceId });
+        // Reviewed-by is the authenticated principal (the write cap already admitted this caller). A supplied
+        // x-ov-subject header is never trusted here: it is not bound to the principal, so it could attribute
+        // a disposition to someone else. The header fallback only serves principal-less test doubles.
+        const by = req.principal && req.principal.sub ? req.principal.sub : actor(req);
+        return await abuse.disposeCase({ id: req.params.id, status: body.status, note: body.note || null, by, trace: req.ov && req.ov.traceId });
     }));
     r.post('/api/v1/admin/console/credits', json, write, wrap(async (req) => ({ credit: await ownerConfig.setCredit(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
     r.post('/api/v1/admin/console/images/budget', json, write, wrap(async (req) => ({ budget: await ownerConfig.setKindCap({ ...(req.body || {}), kind: 'image' }, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));

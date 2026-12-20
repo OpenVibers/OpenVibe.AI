@@ -22,7 +22,8 @@ const BASE = {
     AI_ABUSE_RATE_PER_MIN: '1000', AI_ABUSE_HOSTING_RATE_PER_MIN: '1000', AI_ABUSE_VELOCITY_MIN_TOKENS_PER_MIN: '10000',
 };
 const audits = [];
-const registry = { audit: async (...args) => { audits.push(args); } };
+let auditThrows = false;
+const registry = { audit: async (...args) => { if (auditThrows) throw new Error('audit write boom'); audits.push(args); } };
 
 function makeAbuse(overrides = {}) {
     const env = { ...BASE, ...overrides };
@@ -126,17 +127,95 @@ t.test('the console routes list cases and record a disposition under the write c
         const bad = await fetch(`${base}/api/v1/admin/console/abuse-review/${caseId}/disposition`, {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'shrug' }) });
         assert.strictEqual(bad.status, 422);
+        // A forged x-ov-subject header must not attribute the review: reviewed_by is the authenticated principal.
+        await abuse._test.audit('abuse.throttled', { reason: 'velocity', kind: 'device', asn: null, tier: null });
+        const review2 = await abuse.reviewCases({ status: 'open' });
+        const second = review2.cases.find((c) => c.id !== caseId);
+        assert.ok(second, 'a second open case exists for the forged-header check');
+        const forged = await fetch(`${base}/api/v1/admin/console/abuse-review/${second.id}/disposition`, {
+            method: 'POST', headers: { 'content-type': 'application/json', 'x-ov-subject': 'usr_01JAB2C3D4E5F6G7H8J9K0MN99' }, body: JSON.stringify({ status: 'dismissed' }) });
+        const forgedBody = await forged.json();
+        assert.strictEqual(forged.status, 200, JSON.stringify(forgedBody));
+        assert.strictEqual(forgedBody.reviewed_by, 'svc:exchange', 'reviewed_by is the verified principal, never the supplied header');
         const done = await fetch(`${base}/api/v1/admin/console/abuse-review/${caseId}/disposition`, {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'escalated', note: 'hosting ASN pattern' }) });
         const doneBody = await done.json();
         assert.strictEqual(done.status, 200, JSON.stringify(doneBody));
         assert.strictEqual(doneBody.status, 'escalated');
         const after = await abuse.reviewCases({});
-        assert.strictEqual(after.cases[0].status, 'escalated');
-        assert.strictEqual(after.cases[0].note, 'hosting ASN pattern');
+        const disposed = after.cases.find((c) => c.id === caseId);
+        assert.strictEqual(disposed.status, 'escalated');
+        assert.strictEqual(disposed.note, 'hosting ASN pattern');
     } finally {
         await new Promise((resolve) => server.close(resolve));
     }
+});
+
+t.test('concurrent first events open exactly one case per signal (null ASN/tier included); disposition races stay consistent', async () => {
+    await clear();
+    const abuse = makeAbuse();
+    const fire = () => abuse._test.audit('abuse.throttled', { reason: 'velocity', kind: 'asn', asn: null, tier: null, hosting: true, trace: 't1' });
+    await Promise.all(Array.from({ length: 10 }, fire));
+    let review;
+    for (let i = 0; i < 50; i++) {
+        review = await abuse.reviewCases({});
+        if (review.cases.filter((c) => c.status === 'open').length === 1 && review.cases[0].events >= 10) break;
+        await new Promise((r) => setTimeout(r, 20));
+    }
+    const open = review.cases.filter((c) => c.status === 'open');
+    assert.strictEqual(open.length, 1, 'exactly one open case for the null-ASN signal under concurrency');
+    assert.strictEqual(open[0].events, 10, 'all ten concurrent events folded into the one case');
+    assert.strictEqual(open[0].hosting, true, 'latest facts are kept on fold-in');
+    const caseId = open[0].id;
+    const [disp] = await Promise.allSettled([
+        abuse.disposeCase({ id: caseId, status: 'dismissed', by: 'usr_operator' }),
+        fire(),
+    ]);
+    // The racing event's case write is bounded (250 ms race in audit): poll until it lands. Two consistent
+    // outcomes exist: the event folds into the case before the disposition locks (closed case carries all
+    // 11 events, nothing open), or the disposition lands first and the event opens a fresh case. Either
+    // way: at most one open case, and no event is ever lost.
+    for (let i = 0; i < 100; i++) {
+        review = await abuse.reviewCases({});
+        const total = review.cases.reduce((n, c) => n + c.events, 0);
+        if (total >= 11) break;
+        await new Promise((r) => setTimeout(r, 25));
+    }
+    const openAfter = review.cases.filter((c) => c.status === 'open');
+    assert.ok(openAfter.length <= 1, 'at most one open case survives the disposition race');
+    assert.strictEqual(review.cases.reduce((n, c) => n + c.events, 0), 11, 'no event lost in the race');
+    const closed = review.cases.find((c) => c.id === caseId);
+    assert.ok(['dismissed', 'open'].includes(closed.status), 'the raced case is either disposed or still (only) open');
+    if (closed.status === 'dismissed' && openAfter.length) assert.notStrictEqual(openAfter[0].id, caseId, 'a post-disposition event opened a fresh case');
+    assert.strictEqual(disp.status, 'fulfilled', 'the disposition itself succeeds against the open case');
+});
+
+t.test('disposition: exact ids only, re-disposition conflicts, audit failure rolls back, retention prunes disposed cases', async () => {
+    await clear();
+    const abuse = makeAbuse();
+    await abuse._test.audit('abuse.throttled', { reason: 'velocity', kind: 'asn', asn: 64500, tier: 'new' });
+    const review = await abuse.reviewCases({});
+    const caseId = review.cases[0].id;
+    await assert.rejects(() => abuse.disposeCase({ id: caseId + '.5', status: 'dismissed', by: 'x' }), (e) => e.status === 422 && e.code === 'abuse.review_id', 'a fractional id is refused, never truncated onto a real case');
+    await assert.rejects(() => abuse.disposeCase({ id: 1.5, status: 'dismissed', by: 'x' }), (e) => e.status === 422);
+    await assert.rejects(() => abuse.disposeCase({ id: '1e1', status: 'dismissed', by: 'x' }), (e) => e.status === 422);
+    await assert.rejects(() => abuse.disposeCase({ id: '12x', status: 'dismissed', by: 'x' }), (e) => e.status === 422);
+    auditThrows = true;
+    await assert.rejects(() => abuse.disposeCase({ id: caseId, status: 'dismissed', by: 'usr_operator' }), 'an audit failure aborts the disposition');
+    auditThrows = false;
+    let after = await abuse.reviewCases({});
+    assert.strictEqual(after.cases[0].status, 'open', 'rolled back: the case is still open after the audit failure');
+    const done = await abuse.disposeCase({ id: String(caseId), status: 'dismissed', by: 'usr_operator' });
+    assert.strictEqual(done.status, 'dismissed');
+    await assert.rejects(() => abuse.disposeCase({ id: caseId, status: 'acknowledged', by: 'usr_operator' }),
+        (e) => e.status === 409 && e.code === 'abuse.review_conflict', 'a second disposition conflicts instead of rewriting history');
+    await tdb.db.prepare('UPDATE abuse_review_cases SET last_at = ? WHERE id = ?').run(new Date(now - 100 * 86400000).toISOString(), caseId);
+    await abuse._test.audit('abuse.throttled', { reason: 'velocity', kind: 'device', asn: null, tier: null });
+    const pruned = await abuse.prune();
+    assert.ok(pruned.review_cases >= 1, 'a disposed case past retention is pruned: ' + JSON.stringify(pruned));
+    const left = await abuse.reviewCases({});
+    assert.strictEqual(left.cases.length, 1, 'only the fresh open case remains');
+    assert.strictEqual(left.cases[0].status, 'open');
 });
 
 t.test('stop', async () => { await tdb.close(); });
