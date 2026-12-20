@@ -481,8 +481,17 @@ const POSTPROCESS = {
         return { skip: !!p.skip && !lines.length, notes: String(p.notes || '').slice(0, 200), lines, threads_close: Array.isArray(p.threads_close) ? p.threads_close.map(String).slice(0, 20) : [] };
     },
     'live.viewers.reply'(r) {
-        const t = String(r.text || '').trim();
-        return t ? { text: t.slice(0, 500) } : null;
+        // 12-20 (review of AI #964): the reply is one line of chat text. A JSON answer (the director's {"skip": true} shape,
+        // or {"text": …}) is never posted as text; a blank, "skip" or quoted answer stays quiet or loses its quotes.
+        let t = String(r.text || '').trim();
+        if (/^[[{]/.test(t)) {
+            const j = parseJsonLoose(t);
+            if (!j || typeof j !== 'object') return null;
+            t = typeof j.text === 'string' ? j.text.trim() : '';
+        }
+        t = t.replace(/^["'\u201c\u201d\u2018\u2019`]+|["'\u201c\u201d\u2018\u2019`]+$/g, '').trim();
+        if (!t || /^(skip|none|nothing|n\/a|\(?no reply\)?|\.{2,}|-)$/i.test(t)) return null;
+        return { text: t.slice(0, 500) };
     },
     'live.viewers.fold'(r) {
         const j = r.json || parseJsonLoose(r.text);
