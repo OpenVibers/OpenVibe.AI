@@ -45,7 +45,7 @@ const { AiError, sha256, iso } = require('./util');
 const { approxTokens } = require('./providers/common');
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
 
-const MANAGED_ACCESS = new Set(['OWN_DEPLOYMENT', 'AUTHORIZED_WHOLESALE']);
+const MANAGED_ACCESS = new Set(['OWN_DEPLOYMENT', 'AUTHORIZED_WHOLESALE', 'COMMUNITY', 'COMMUNITY_ENDPOINT']);
 const PER_MILLION = 1000000n;
 const NANO_PER_USD = 1000000000n;
 const USR_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -232,6 +232,24 @@ function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalT
 }
 
 /**
+ * The settlement evidence a community promotion may rely on, or null. Billing's settle answer names the
+ * journal entry, the amount actually collected and any shortfall; a promotion needs all three to line up:
+ * a journal id, a positive charge, and no shortfall. A zero charge (nothing was collected), a partial
+ * collection (shortfall > 0), a missing journal, or a refused/absent answer never promotes. A replay of
+ * the same settle answers the same journal, so the gate passes again and the promotion stays idempotent.
+ */
+function settlementPromotes(settled) {
+    if (!settled || typeof settled !== 'object') return null;
+    const journalId = settled.journal_id ? String(settled.journal_id) : null;
+    if (!journalId) return null;
+    let charge = null, shortfall = null;
+    try { charge = BigInt(String(settled.charge_nano_usd)); } catch { return null; }
+    try { shortfall = BigInt(String(settled.shortfall_nano_usd == null ? '0' : settled.shortfall_nano_usd)); } catch { return null; }
+    if (charge <= 0n || shortfall > 0n) return null;
+    return { journalId, chargeNanoUsd: charge.toString(), shortfallNanoUsd: '0' };
+}
+
+/**
  * One request's Balance session. Created by `begin()`; the run drives it:
  *
  *   onRoute(facts, meta)   before each provider attempt; returns { maxTokens } to clamp the attempt,
@@ -240,9 +258,10 @@ function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalT
  *   settle({...})          once, after the answer (or after the partial usage of an abort/failure)
  *   release()              once, when no token was produced at all
  */
-function createSession({ manager, requestId, payer, projectId, credentialId = null, inputTokens, maxCostNano = null, startedAt, discount = null, costCheck = null, lockedMargin = null, memberPlan = null, forService = null }) {
+function createSession({ manager, requestId, runId = null, payer, projectId, credentialId = null, inputTokens, maxCostNano = null, startedAt, discount = null, costCheck = null, lockedMargin = null, memberPlan = null, forService = null }) {
     const s = {
         requestId: String(requestId),
+        runId: runId ? String(runId) : null,
         payer, projectId, credentialId,
         // The OpenVibe service a person's yes paid for (spend consents): the hold names it and their wallet line shows it
         // (contracts 0.462.0 for_service: "Codes · claude-sonnet-5-5 · 3 requests").
@@ -452,7 +471,7 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
             s.settled = false;
             // Durable: Billing may be down or slow now; the same body and key are retried by the outbox.
             if (manager.enqueueSettle) {
-                try { await manager.enqueueSettle({ holdId: s.holdId, requestId: s.requestId, body, error: err }); }
+                try { await manager.enqueueSettle({ holdId: s.holdId, requestId: s.requestId, runId: s.runId, body, error: err }); }
                 catch (qerr) { manager.log.warn(`[credits] queue settle ${settleKey} failed: ${qerr && qerr.message}`); }
             }
             throw err;
@@ -573,6 +592,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
         },
         enqueueSettle: settlements ? (row) => settlements.enqueue(row) : null,
         drainSettlements: settlements ? (opts) => settlements.runOnce(opts) : async () => ({ skipped: 'disabled' }),
+        reconcileSettlements: settlements ? (opts) => settlements.reconcile(opts) : async () => ({ skipped: 'disabled' }),
         pendingSettlements: settlements ? () => settlements.pending() : async () => [],
         startSettlements: settlements ? () => settlements.start() : () => null,
         stopSettlements: settlements ? () => settlements.stop() : () => {},
@@ -608,7 +628,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
          * Begin a request's Balance session, or null when there is no payer (the pool then refuses paid offers
          * that carry a versioned card), when an app names no project, or for a BYOK run (no managed route).
          */
-        begin({ requestId, ctx = {}, input = {}, attribution = null, onBehalfOf = null, credentialId = null, personPayer = true } = {}) {
+        begin({ requestId, runId = null, ctx = {}, input = {}, attribution = null, onBehalfOf = null, credentialId = null, personPayer = true } = {}) {
             // personPayer false: a service named the person, and only their own session token (or a subject
             // assertion they authorised) may spend their Balance. The run gets no hold of theirs.
             const payer = payerOf({ onBehalfOf: personPayer ? (onBehalfOf || ctx.onBehalfOf || null) : null, appId: ctx.appId });
@@ -625,7 +645,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
             if (ctx.maxCostNano != null) {
                 try { maxCostNano = BigInt(String(ctx.maxCostNano)); } catch { throw new AiError(422, 'input.invalid', 'max_cost_usd is invalid'); }
             } else if (ctx.maxCostUsd != null) maxCostNano = parseCostUsd(ctx.maxCostUsd);
-            return createSession({ manager, requestId: requestKey, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), forService: ctx.paidBy === 'consent' ? ctx.spendService : null, discount: ctx.discount || null, costCheck: ctx.costCheck || null, lockedMargin, memberPlan });
+            return createSession({ manager, requestId: requestKey, runId: runId || ctx.runId || null, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), forService: ctx.paidBy === 'consent' ? ctx.spendService : null, discount: ctx.discount || null, costCheck: ctx.costCheck || null, lockedMargin, memberPlan });
         },
     };
     return manager;
@@ -638,5 +658,5 @@ function accessOfProvider(provider) {
 
 module.exports = {
     createCredits, createBillingClient, createSession, retailOf, applyDiscount, retailChargeNano, affordable, parseCostUsd,
-    deltaText, payerOf, projectOf, accessOfProvider, CAPABILITIES, MANAGED_ACCESS,
+    deltaText, payerOf, projectOf, accessOfProvider, CAPABILITIES, MANAGED_ACCESS, settlementPromotes,
 };

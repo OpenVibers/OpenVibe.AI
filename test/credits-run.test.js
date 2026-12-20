@@ -13,7 +13,8 @@ const http = require('http');
 const { boot, request, token, suite, ALL, privateKey, ISSUER, trimProviders, resetTables } = require('./helpers');
 
 const t = suite('credits-run');
-const service = token('live', ALL);
+// The helper's 300s token life is shorter than this suite under load (many boots); mint one that outlives it.
+const service = token('live', ALL, { exp: Math.floor(Date.now() / 1000) + 14400 });
 const ULID = '01JAB2C3D4E5F6G7H8J9K0MNPQ';
 const PRJ = `prj_${ULID}`;
 const APP = `app_${ULID}`;

@@ -34,17 +34,17 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
     }
 
     /** Keep a failed settle. The id is its idempotency key, so the later delivery pays it exactly once. */
-    async function enqueue({ holdId, requestId = null, body, error = null }) {
+    async function enqueue({ holdId, requestId = null, runId = null, body, error = null }) {
         if (!holdId || !body || !body.idempotency_key) return null;
         const now = clock.now();
         // A 409 (the hold is already settled/terminal) or a 422 (Billing refused the body) is a decision, not an
         // outage: keep the row for a person to look at, never retry it.
         const decided = error && (error.status === 409 || error.status === 422);
         await db.prepare(`INSERT INTO credit_settle_queue
-            (id, hold_id, request_id, settle_body, attempts, status, tries, next_at, last_error, created_at, updated_at)
-            VALUES (?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?::timestamptz, ?, ?::timestamptz, ?::timestamptz)
+            (id, hold_id, request_id, run_id, settle_body, attempts, status, tries, next_at, last_error, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?::timestamptz, ?, ?::timestamptz, ?::timestamptz)
             ON CONFLICT (id) DO NOTHING`).run(
-            body.idempotency_key, holdId, requestId, JSON.stringify(body), JSON.stringify(body.attempts || []),
+            body.idempotency_key, holdId, requestId, runId ? String(runId) : null, JSON.stringify(body), JSON.stringify(body.attempts || []),
             decided ? 'review' : 'queued', decided ? 1 : 0, iso(now + base),
             error ? String(error.message || error.code || 'settle failed').slice(0, 500) : null, iso(now), iso(now));
         return body.idempotency_key;
@@ -53,9 +53,9 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
     async function due(limit, force) {
         const now = iso(clock.now());
         return force
-            ? db.prepare(`SELECT id, hold_id, request_id, settle_body, attempts, tries FROM credit_settle_queue
+            ? db.prepare(`SELECT id, hold_id, request_id, run_id, settle_body, attempts, tries FROM credit_settle_queue
                 WHERE status = 'queued' ORDER BY next_at, id LIMIT ?`).all(Math.max(1, Math.min(100, limit)))
-            : db.prepare(`SELECT id, hold_id, request_id, settle_body, attempts, tries FROM credit_settle_queue
+            : db.prepare(`SELECT id, hold_id, request_id, run_id, settle_body, attempts, tries FROM credit_settle_queue
                 WHERE status = 'queued' AND next_at <= ?::timestamptz ORDER BY next_at, id LIMIT ?`).all(now, Math.max(1, Math.min(100, limit)));
     }
 
@@ -90,9 +90,20 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
             for (const row of rows) {
                 const now = clock.now();
                 try {
-                    await send({ ...row, body: parse(row.settle_body, {}) });
+                    const settled = await send({ ...row, body: parse(row.settle_body, {}) });
+                    // Promotion runs BEFORE the row is marked sent: if it fails, the row goes back to the
+                    // queue (below) and the retry replays the idempotent settle and promotes then — a failed
+                    // promotion is recoverable, never silently lost behind a 'sent' row.
+                    if (onSettled) {
+                        try { await onSettled({ holdId: row.hold_id, requestId: row.request_id, runId: row.run_id || null, settlement: settled }); }
+                        catch (perr) {
+                            await reschedule(row, perr, now);
+                            out.retry++;
+                            log.warn(`[credits] settle ${row.id} landed but promotion failed, queued for recovery: ${perr && perr.message}`);
+                            continue;
+                        }
+                    }
                     await sent(row.id, now);
-                    if (onSettled) { try { await onSettled({ holdId: row.hold_id, requestId: row.request_id }); } catch { /* bookkeeping only */ } }
                     out.sent++;
                 } catch (err) {
                     const status = err && err.status;
@@ -124,12 +135,44 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
         timer = null;
     }
 
-    /** The queued rows, for the operator and the tests (no body: it carries ids, not text). */
-    async function pending() {
-        return db.prepare('SELECT id, hold_id, request_id, status, tries, next_at, last_error FROM credit_settle_queue ORDER BY created_at, id').all();
+    /**
+     * Reconcile rows already marked sent whose promotion may have been lost (the pre-recovery behaviour
+     * swallowed it after marking sent). Each sent row's settle is replayed — Billing answers an idempotent
+     * replay with the original settlement — and the promotion hook re-runs against that evidence; the hook
+     * is idempotent per earning, so already-promoted rows flip nothing. Never throws.
+     */
+    async function reconcile({ limit = 200 } = {}) {
+        if (running) return { skipped: 'running' };
+        if (!onSettled) return { skipped: 'no_hook' };
+        running = true;
+        const out = { reconciled: 0, promoted: 0, error: null };
+        try {
+            if (await drillActive()) return { skipped: 'drill' };
+            const rows = await db.prepare(`SELECT id, hold_id, request_id, run_id, settle_body, attempts, tries FROM credit_settle_queue
+                WHERE status = 'sent' ORDER BY updated_at, id LIMIT ?`).all(Math.max(1, Math.min(1000, limit)));
+            for (const row of rows) {
+                try {
+                    const settled = await send({ ...row, body: parse(row.settle_body, {}) });
+                    const flipped = await onSettled({ holdId: row.hold_id, requestId: row.request_id, runId: row.run_id || null, settlement: settled });
+                    out.reconciled++;
+                    out.promoted += Number(flipped) || 0;
+                } catch (err) {
+                    log.warn(`[credits] reconcile settle ${row.id} failed: ${err && err.message}`);
+                }
+            }
+        } catch (err) {
+            out.error = (err && err.code) || 'error';
+            log.warn(`[credits] settle reconcile stopped early: ${out.error}`);
+        } finally { running = false; }
+        return out;
     }
 
-    return { enqueue, runOnce, start, stop, pending };
+    /** The queued rows, for the operator and the tests (no body: it carries ids, not text). */
+    async function pending() {
+        return db.prepare('SELECT id, hold_id, request_id, run_id, status, tries, next_at, last_error FROM credit_settle_queue ORDER BY created_at, id').all();
+    }
+
+    return { enqueue, runOnce, reconcile, start, stop, pending };
 }
 
 module.exports = { createCreditSettlements };

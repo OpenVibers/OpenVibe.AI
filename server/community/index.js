@@ -595,8 +595,21 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                 owner: chosen.offer.owner, model: chosen.model, price: chosen.offer.price,
                 verification: chosen.status, reputation: chosen.reputation, free_tier: freeTier(ctx), self_served: selfServed },
         };
+        // A paid-intended answer (verified, priced, third-party) opens the requester's Billing hold like any
+        // managed route, on the offer's own price card (a community credit is the Balance nano, so the price
+        // converts per-million like the batch capacity rule); genuinely free (unverified), volunteer (price 0)
+        // and self-served work declares paid:false and never holds. The settle then promotes the earnings.
+        const paidIntended = chosen.status === 'verified' && !selfServed
+            && (Number(chosen.offer.price.in_per_million) > 0 || Number(chosen.offer.price.out_per_million) > 0);
         if (typeof ctx.onRoute === 'function') {
-            const routed = await ctx.onRoute(facts, { model: chosen.model, maxTokens: req.maxTokens, paid: false, retail: null });
+            const routed = await ctx.onRoute(facts, paidIntended
+                ? { provider: 'community', model: chosen.model, maxTokens: req.maxTokens, paid: true, retail: {
+                    version: 'community',
+                    input_nano_usd_per_m: String(Math.round(Number(chosen.offer.price.in_per_million || 0) * 1e9)),
+                    cached_read_nano_usd_per_m: '0', cache_write_nano_usd_per_m: '0',
+                    output_nano_usd_per_m: String(Math.round(Number(chosen.offer.price.out_per_million || 0) * 1e9)),
+                    per_request_nano_usd: '0' } }
+                : { model: chosen.model, maxTokens: req.maxTokens, paid: false, retail: null });
             if (routed && routed.skip) return null;
         }
         const t0 = clock.now();
@@ -673,8 +686,10 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         let runIds = [];
         if (runId) runIds = [String(runId)];
         else if (clientRequestId) {
+            // Legacy queue rows carry no run id: resolve the client request id only when it names exactly
+            // one run. A shared request id must never promote other runs' earnings.
             const rows = await db.prepare('SELECT id FROM runs WHERE request_id = ?').all(String(clientRequestId)).catch(() => []);
-            runIds = (rows || []).map((r) => r.id);
+            runIds = rows && rows.length === 1 ? [rows[0].id] : [];
         }
         if (!runIds.length) return 0;
         const set = runIds.map(() => '?').join(', ');

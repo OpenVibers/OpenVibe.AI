@@ -8,6 +8,7 @@ const assert = require('assert');
 const { boot, suite, closeSharedDatabase } = require('./helpers');
 const { createCommunity } = require('../server/community');
 const { createCreditSettlements } = require('../server/credit-settlements');
+const { settlementPromotes } = require('../server/credits');
 
 const OWNER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
 const OTHER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B2';
@@ -45,9 +46,9 @@ function fakeMachines() {
     };
 }
 
-async function communityFor(db) {
+async function communityFor(db, price = null) {
     const fetchImpl = async (url) => {
-        if (url.includes('/internal/ai/offers')) return { ok: true, json: async () => ({ offers: [offerDoc()] }) };
+        if (url.includes('/internal/ai/offers')) return { ok: true, json: async () => ({ offers: [offerDoc(price ? { price } : {})] }) };
         if (url.includes('/internal/identity/resolve')) {
             const id = decodeURIComponent(String(url).split('subject_id=')[1] || '');
             return { ok: true, json: async () => ({ subject: { id } }) };
@@ -131,13 +132,144 @@ t.test('a queued settle that finally lands fires onSettled with its hold and req
             body: { idempotency_key: 'idem_q1', attempts: [] }, error: new Error('billing down') });
         const out = await settlements.runOnce({ force: true });
         assert.strictEqual(out.sent, 1, 'the queued settle was delivered');
-        assert.deepStrictEqual(calls, [{ holdId: 'hold_q1', requestId: 'client-req-q1' }]);
+        assert.deepStrictEqual(calls, [{ holdId: 'hold_q1', requestId: 'client-req-q1', runId: null, settlement: { ok: true } }]);
         calls.length = 0;
         await settlements.enqueue({ holdId: 'hold_q2', requestId: 'client-req-q2',
             body: { idempotency_key: 'idem_q2', attempts: [] }, error: Object.assign(new Error('refused'), { status: 422 }) });
         const refused = await settlements.runOnce({ force: true });
         assert.strictEqual(refused.sent, 0);
         assert.deepStrictEqual(calls, [], 'a decided refusal (422) never flips earnings spendable');
+    } finally { await h.stop(); }
+});
+
+t.test('a client request id shared by two runs promotes neither (legacy rows bind only when unique)', async () => {
+    const h = await getH();
+    try {
+        const c = await communityFor(h.db);
+        await paidRun(c, 'run_spendable_a', OTHER);
+        await paidRun(c, 'run_spendable_b', OTHER);
+        for (const id of ['run_spendable_a', 'run_spendable_b']) {
+            await h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, status, requester_type, requester_id, input, input_hash, request_id, created_at, started_at)
+                VALUES (?, 'chat', 1, 'succeeded', 'user', ?, '{}', 'x', 'client-shared', now(), now())`).run(id, OTHER);
+        }
+        assert.strictEqual(await c.markSpendable({ clientRequestId: 'client-shared', chargeId: 'txn_shared' }), 0,
+            'an ambiguous client request id flips nothing');
+        const sell = await c.sell(OWNER);
+        assert.strictEqual(sell.totals.spendable_credits_micro, 0);
+        assert.ok(sell.totals.pending_credits_micro > 0);
+    } finally { await h.stop(); }
+});
+
+t.test('paid-intended community work declares a priced hold meta; self-served and free work does not', async () => {
+    const h = await getH();
+    try {
+        const metas = [];
+        const capture = async (facts, meta) => { metas.push(meta); return null; };
+        const c = await communityFor(h.db);
+        await c.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hello' }] },
+            ctx: { communityOptIn: true, creditsRequired: true, runId: 'run_meta_paid', onBehalfOf: OTHER, onRoute: capture } });
+        assert.strictEqual(metas.length, 1);
+        assert.strictEqual(metas[0].paid, true, 'verified priced third-party work is paid-intended');
+        assert.strictEqual(metas[0].retail.version, 'community');
+        assert.strictEqual(metas[0].retail.input_nano_usd_per_m, String(10 * 1e9), 'the offer price converts per-million like the batch rule');
+        assert.strictEqual(metas[0].retail.output_nano_usd_per_m, String(30 * 1e9));
+
+        metas.length = 0;
+        await c.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hi' }] },
+            ctx: { communityOptIn: true, creditsRequired: true, runId: 'run_meta_self', onBehalfOf: OWNER, onRoute: capture } });
+        assert.strictEqual(metas[0].paid, false, 'self-served work never holds');
+
+        metas.length = 0;
+        const free = await communityFor(h.db, { in_per_million: 0, out_per_million: 0 });
+        await free.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hi' }] },
+            ctx: { communityOptIn: true, creditsRequired: true, runId: 'run_meta_free', onBehalfOf: OTHER, onRoute: capture } });
+        assert.strictEqual(metas[0].paid, false, 'a volunteer (price 0) offer is genuinely free');
+    } finally { await h.stop(); }
+});
+
+t.test('promotion evidence: full and replayed settlements promote; zero, partial and rejected do not', async () => {
+    const full = { journal_id: 'txn_1', charge_nano_usd: '1000', released_nano_usd: '0', shortfall_nano_usd: '0' };
+    assert.deepStrictEqual(settlementPromotes(full), { journalId: 'txn_1', chargeNanoUsd: '1000', shortfallNanoUsd: '0' });
+    assert.deepStrictEqual(settlementPromotes({ ...full }), settlementPromotes(full), 'a replay answers the same journal and promotes the same way');
+    assert.strictEqual(settlementPromotes({ ...full, charge_nano_usd: '0' }), null, 'zero charge collected: nothing promotes');
+    assert.strictEqual(settlementPromotes({ ...full, charge_nano_usd: '400', shortfall_nano_usd: '600' }), null, 'partial collection: not promoted');
+    assert.strictEqual(settlementPromotes({ ...full, journal_id: '' }), null, 'no journal id: not promoted');
+    assert.strictEqual(settlementPromotes(null), null);
+    assert.strictEqual(settlementPromotes(undefined), null);
+    assert.strictEqual(settlementPromotes({ code: 'billing.conflict' }), null, 'a rejection carries no settlement evidence');
+});
+
+t.test('a failed promotion is not lost behind a sent row: the row retries and promotes on the next pass', async () => {
+    const h = await getH();
+    try {
+        const c = await communityFor(h.db);
+        await paidRun(c, 'run_spendable_rec', OTHER);
+        const infos = [];
+        let failPromotion = true;
+        const settlements = createCreditSettlements({
+            db: h.db, clock: { now: () => Date.parse('2026-11-06T12:00:00Z') }, log: { warn() {}, error() {} },
+            send: async () => ({ journal_id: 'txn_rec', charge_nano_usd: '5000', shortfall_nano_usd: '0' }),
+            onSettled: async (info) => {
+                infos.push(info);
+                if (failPromotion) throw new Error('community db momentarily down');
+                const evidence = settlementPromotes(info.settlement);
+                return evidence ? c.markSpendable({ runId: info.runId, chargeId: evidence.journalId }) : 0;
+            },
+        });
+        await settlements.enqueue({ holdId: 'hold_rec', requestId: 'client-rec', runId: 'run_spendable_rec',
+            body: { idempotency_key: 'idem_rec', attempts: [] }, error: new Error('billing down') });
+        const first = await settlements.runOnce({ force: true });
+        assert.strictEqual(first.sent, 0, 'the settle landed but promotion failed, so the row is not sent');
+        const pending = await settlements.pending();
+        assert.strictEqual(pending.find((r) => r.id === 'idem_rec').status, 'queued', 'the row stays queued for recovery');
+        assert.strictEqual(pending.find((r) => r.id === 'idem_rec').run_id, 'run_spendable_rec');
+        let sell = await c.sell(OWNER);
+        assert.strictEqual(sell.totals.spendable_credits_micro, 0, 'still pending after the failed promotion');
+
+        failPromotion = false;
+        const second = await settlements.runOnce({ force: true });
+        assert.strictEqual(second.sent, 1, 'the retry replays the settle and promotes');
+        assert.strictEqual(infos[1].runId, 'run_spendable_rec', 'the hook binds the immutable run');
+        sell = await c.sell(OWNER);
+        assert.strictEqual(sell.totals.spendable_credits_micro > 0, true);
+        const row = await h.db.prepare('SELECT earning_status, charge_id FROM community_usage WHERE request_id = ?').get('run_spendable_rec');
+        assert.strictEqual(row.earning_status, 'spendable');
+        assert.strictEqual(row.charge_id, 'txn_rec', 'the earning is stamped with Billing\'s settlement journal, not the hold');
+    } finally { await h.stop(); }
+});
+
+t.test('reconcile replays sent rows and promotes only on Billing evidence', async () => {
+    const h = await getH();
+    try {
+        const c = await communityFor(h.db);
+        await paidRun(c, 'run_spendable_old', OTHER);
+        await paidRun(c, 'run_spendable_zero', OTHER);
+        const nowIso = '2026-11-06T12:00:00Z';
+        const insertSent = (id, holdId, runId) => h.db.prepare(`INSERT INTO credit_settle_queue
+            (id, hold_id, request_id, run_id, settle_body, attempts, status, tries, next_at, last_error, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?::jsonb, '[]'::jsonb, 'sent', 1, ?::timestamptz, NULL, ?::timestamptz, ?::timestamptz)`)
+            .run(id, holdId, 'client-old', runId, JSON.stringify({ idempotency_key: id, attempts: [] }), nowIso, nowIso, nowIso);
+        await insertSent('idem_old', 'hold_old', 'run_spendable_old');
+        await insertSent('idem_zero', 'hold_zero', 'run_spendable_zero');
+        const settlements = createCreditSettlements({
+            db: h.db, clock: { now: () => Date.parse(nowIso) }, log: { warn() {}, error() {} },
+            send: async (row) => row.hold_id === 'hold_old'
+                ? { journal_id: 'txn_old', charge_nano_usd: '9000', shortfall_nano_usd: '0' }
+                : { journal_id: 'txn_zero', charge_nano_usd: '0', shortfall_nano_usd: '0' },
+            onSettled: async (info) => {
+                const evidence = settlementPromotes(info.settlement);
+                if (!evidence) return 0;
+                return c.markSpendable({ runId: info.runId, chargeId: evidence.journalId });
+            },
+        });
+        const out = await settlements.reconcile();
+        assert.strictEqual(out.reconciled, 2);
+        assert.strictEqual(out.promoted, 1, 'only the row with a real collected charge promotes');
+        const old = await h.db.prepare('SELECT earning_status, charge_id FROM community_usage WHERE request_id = ?').get('run_spendable_old');
+        assert.strictEqual(old.earning_status, 'spendable');
+        assert.strictEqual(old.charge_id, 'txn_old');
+        const zero = await h.db.prepare('SELECT earning_status FROM community_usage WHERE request_id = ?').get('run_spendable_zero');
+        assert.strictEqual(zero.earning_status, 'pending', 'a zero-charge settlement never promotes, even in reconcile');
     } finally { await h.stop(); }
 });
 

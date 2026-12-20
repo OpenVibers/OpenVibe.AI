@@ -19,7 +19,7 @@
 const { shadowWorkflowMatches } = require('./budget/shadow-lineage');
 const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
-const { parseCostUsd } = require('./credits');
+const { parseCostUsd, settlementPromotes } = require('./credits');
 const { CACHE_INPUT } = require('./workflows/hooks');
 const { preferenceLines } = require('./user-modules');
 const { preferredTarget } = require('./providers/task');
@@ -1199,9 +1199,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 } catch { supplyCostUsd = costUsd; }
             }
             const settled = await credit.settle({ usage, supplyCostUsd, attempts });
-            // The requester is charged: the community earnings this run recorded become spendable (item 119).
-            if (settled && requestId && community && typeof community.markSpendable === 'function') {
-                try { await community.markSpendable({ runId: requestId, chargeId: credit.holdId }); } catch { /* bookkeeping only; the settle already landed */ }
+            // The requester is charged: the community earnings this run recorded become spendable (item 119),
+            // but only on Billing's settlement evidence — a journal id, a positive charge, no shortfall —
+            // verified against this exact run before anything flips.
+            const evidence = settlementPromotes(settled);
+            if (evidence && requestId && community && typeof community.markSpendable === 'function') {
+                try { await community.markSpendable({ runId: requestId, chargeId: evidence.journalId }); } catch { /* bookkeeping only; the settle already landed */ }
             }
             return settled;
         } catch (err) {
@@ -1246,7 +1249,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // On for everyone, or the paying person is a tester (12-08: the owner tries the money path first).
             creditsOn = Boolean(credits && (credits.enabled || (typeof credits.enabledFor === 'function' && ctx.personPays !== false && !ctx.appId && credits.enabledFor(ctx.onBehalfOf))));
             if (creditsOn) {
-                credit = credits.begin({ requestId: row.request_id || id, ctx, input, attribution: parseJson(row.attribution, null), onBehalfOf: ctx.onBehalfOf || null, personPayer: ctx.personPays !== false });
+                credit = credits.begin({ requestId: row.request_id || id, runId: id, ctx, input, attribution: parseJson(row.attribution, null), onBehalfOf: ctx.onBehalfOf || null, personPayer: ctx.personPays !== false });
                 // No payer (or no project) on a run that is not BYOK: the pool must not serve a paid managed offer
                 // with a versioned card, because nobody could be charged for it. The exception is a calling service's
                 // own run-token budget: it pays for the run, counted against that budget, and the person's Balance is
