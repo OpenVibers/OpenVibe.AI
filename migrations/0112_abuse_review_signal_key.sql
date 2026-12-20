@@ -1,37 +1,33 @@
 -- phase: expand
--- One open case per signal is now DB-enforced, not just SELECT-then-INSERT discipline: signal_key
--- folds the nullable dimensions (kind/asn/tier) into one text key (null kind -> '', null ASN -> -1,
--- null tier -> ''), and the partial unique index admits at most one OPEN row per key. Repeat events
--- upsert into that row; after a disposition the next event inserts a fresh case. Pre-existing
--- duplicate open rows (from concurrent first events) merge into the lowest id: the keeper absorbs
--- every duplicate's event count and the latest facts (newest duplicate wins per field), then the
--- duplicates are dismissed — no event count and no fact is lost in the merge.
+-- One OPEN case per null-safe signal. Fold duplicates into the lowest id, with facts
+-- ordered by event time (including the keeper); a folded row is not an operator dismissal.
 ALTER TABLE abuse_review_cases ADD COLUMN IF NOT EXISTS signal_key text GENERATED ALWAYS AS
     (reason || '|' || COALESCE(kind, '') || '|' || COALESCE(asn, -1)::text || '|' || COALESCE(tier, '')) STORED;
-UPDATE abuse_review_cases keep SET
-    events = keep.events + agg.extra_events,
-    hosting = agg.latest_hosting,
-    shared = agg.latest_shared,
-    trace = COALESCE(agg.latest_trace, keep.trace),
-    accounts = COALESCE(agg.latest_accounts, keep.accounts),
-    last_at = GREATEST(keep.last_at, agg.latest_last_at)
+ALTER TABLE abuse_review_cases ADD COLUMN IF NOT EXISTS folded_into bigint;
+ALTER TABLE abuse_review_cases ADD COLUMN IF NOT EXISTS trace_at text COLLATE "C";
+ALTER TABLE abuse_review_cases ADD COLUMN IF NOT EXISTS accounts_at text COLLATE "C";
+
+UPDATE abuse_review_cases SET trace_at = last_at WHERE trace IS NOT NULL AND trace_at IS NULL;
+UPDATE abuse_review_cases SET accounts_at = last_at WHERE accounts IS NOT NULL AND accounts_at IS NULL;
+
+WITH merged AS (
+    SELECT MIN(id) AS keeper_id, SUM(events) AS total_events, MIN(first_at) AS first_at, MAX(last_at) AS last_at,
+        (array_agg(hosting ORDER BY last_at DESC, id DESC))[1] AS hosting,
+        (array_agg(shared ORDER BY last_at DESC, id DESC))[1] AS shared,
+        (array_agg(trace ORDER BY trace_at DESC NULLS LAST, id DESC) FILTER (WHERE trace IS NOT NULL))[1] AS trace,
+        (array_agg(accounts ORDER BY accounts_at DESC NULLS LAST, id DESC) FILTER (WHERE accounts IS NOT NULL))[1] AS accounts,
+        MAX(trace_at) FILTER (WHERE trace IS NOT NULL) AS trace_at,
+        MAX(accounts_at) FILTER (WHERE accounts IS NOT NULL) AS accounts_at
+    FROM abuse_review_cases WHERE status = 'open'
+    GROUP BY signal_key HAVING COUNT(*) > 1
+)
+UPDATE abuse_review_cases keep SET events = m.total_events, first_at = m.first_at, last_at = m.last_at,
+    hosting = m.hosting, shared = m.shared, trace = m.trace, trace_at = m.trace_at,
+    accounts = m.accounts, accounts_at = m.accounts_at
+FROM merged m WHERE keep.id = m.keeper_id;
+UPDATE abuse_review_cases dup SET status = 'folded', folded_into = keep.id
 FROM (
-    SELECT dup.signal_key,
-        SUM(dup.events) AS extra_events,
-        (array_agg(dup.hosting ORDER BY dup.id DESC))[1] AS latest_hosting,
-        (array_agg(dup.shared ORDER BY dup.id DESC))[1] AS latest_shared,
-        (array_agg(dup.trace ORDER BY dup.id DESC) FILTER (WHERE dup.trace IS NOT NULL))[1] AS latest_trace,
-        (array_agg(dup.accounts ORDER BY dup.id DESC) FILTER (WHERE dup.accounts IS NOT NULL))[1] AS latest_accounts,
-        MAX(dup.last_at) AS latest_last_at,
-        (SELECT MIN(k.id) FROM abuse_review_cases k WHERE k.signal_key = dup.signal_key AND k.status = 'open') AS keeper_id
-    FROM abuse_review_cases dup
-    WHERE dup.status = 'open'
-      AND EXISTS (SELECT 1 FROM abuse_review_cases k WHERE k.signal_key = dup.signal_key AND k.status = 'open' AND k.id < dup.id)
-    GROUP BY dup.signal_key
-) agg
-WHERE keep.id = agg.keeper_id AND keep.status = 'open';
-UPDATE abuse_review_cases dup SET status = 'dismissed', note = COALESCE(dup.note, 'duplicate merged by 0112'),
-    reviewed_at = COALESCE(dup.reviewed_at, dup.last_at)
-FROM abuse_review_cases keep
-WHERE dup.status = 'open' AND keep.status = 'open' AND dup.signal_key = keep.signal_key AND dup.id > keep.id;
+    SELECT signal_key, MIN(id) AS id FROM abuse_review_cases WHERE status = 'open' GROUP BY signal_key
+) keep
+WHERE dup.status = 'open' AND dup.signal_key = keep.signal_key AND dup.id > keep.id;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_abuse_review_open_signal ON abuse_review_cases (signal_key) WHERE status = 'open';

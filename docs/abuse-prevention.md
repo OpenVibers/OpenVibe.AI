@@ -78,7 +78,13 @@ lists them under the usage-read cap, and the disposition itself lands in the aud
 `abuse.review_disposed`. A signal that recurs after disposition opens a fresh case. The cases hold the
 same ASN-and-counts facts as the audit row, never an address, device id or prompt.
 
-Operators see both on [Exchange's abuse page](https://openvibe.exchange/console/abuse), and the gauge `ai_abuse_throttles{reason}` (events in the last 15 minutes)
+The review queue is best effort, separate from the throttle audit. PostgreSQL uses one bounded review worker and
+one distinct connection; the legacy overview returns last-known counts, with a coalesced background refresh.
+On embedded PGlite, the explicit queue or maintenance drains the backlog instead of sharing the single connection
+with background work from a throttle or overview. A full or unavailable queue does not suppress the original audit.
+Event time orders case facts; rolled-up duplicates do not appear as operator dispositions.
+
+[Exchange's abuse page](https://openvibe.exchange/console/abuse) still shows the legacy throttle audit, and the gauge `ai_abuse_throttles{reason}` (events in the last 15 minutes)
 is on `/metrics`. OpenVibe.Host's `deploy/prometheus/openvibe-rules.yml` raises `OpenVibeAiAbuseThrottling`
 (severity ticket) above 20 in 15 minutes.
 
