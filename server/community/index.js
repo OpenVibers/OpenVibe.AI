@@ -539,10 +539,14 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
             await db.tx(async () => {
                 await db.prepare(`INSERT INTO community_usage (id, offer_key, offer_id, machine_id, owner_subject, model, request_id, requester_subject,
                     tokens_in, tokens_out, latency_ms, credits_micro, verified, self_served, earning_status, charge_id, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (offer_key, request_id) DO NOTHING`)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (offer_key, request_id)
+                    DO UPDATE SET tokens_in = community_usage.tokens_in + EXCLUDED.tokens_in,
+                        tokens_out = community_usage.tokens_out + EXCLUDED.tokens_out,
+                        credits_micro = community_usage.credits_micro + EXCLUDED.credits_micro,
+                        latency_ms = ? WHERE community_usage.earning_status = 'pending'`)
                     .run(id, chosen.key, chosen.offer.offer_id, chosen.offer.machine_id, owner, chosen.model, request, person,
                         tin, tout, latencyMs == null ? null : Math.max(0, Math.round(latencyMs)), credits, Boolean(verified), selfServed, earning,
-                        chargeId || null, nowIso(clock));
+                        chargeId || null, nowIso(clock), latencyMs == null ? null : Math.max(0, Math.round(latencyMs)));
                 if (verified && !selfServed && chosen.offer.price.in_per_million === 0 && chosen.offer.price.out_per_million === 0 && tin + tout > 0) {
                     kudos = Math.max(1, Math.floor((tin + tout) / 1000)) * (cfg.kudosPerThousandTokens || 1);
                     const balance = await db.prepare(`SELECT COALESCE(SUM(delta), 0) AS balance FROM community_kudos_ledger WHERE owner_subject = ?`).get(owner);
@@ -601,8 +605,9 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         // and self-served work declares paid:false and never holds. The settle then promotes the earnings.
         const paidIntended = chosen.status === 'verified' && !selfServed
             && (Number(chosen.offer.price.in_per_million) > 0 || Number(chosen.offer.price.out_per_million) > 0);
+        let routed = null;
         if (typeof ctx.onRoute === 'function') {
-            const routed = await ctx.onRoute(facts, paidIntended
+            routed = await ctx.onRoute(facts, paidIntended
                 ? { provider: 'community', model: chosen.model, maxTokens: req.maxTokens, paid: true, retail: {
                     version: 'community',
                     input_nano_usd_per_m: String(Math.round(Number(chosen.offer.price.in_per_million || 0) * 1e9)),
@@ -615,8 +620,11 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         const t0 = clock.now();
         let answer;
         try {
+            // The hold prices an affordable output cap (session onRoute); dispatching past it would spend
+            // tokens the requester never held for (AI#960 review). The route's own cap wins when present.
+            const affordable = routed && Number(routed.maxTokens) > 0 ? Math.trunc(Number(routed.maxTokens)) : null;
             answer = await dispatch(chosen.offer, chosen.model, messages, {
-                maxTokens: Math.max(1, Math.min(Number(req.maxTokens) || 1024, 32768)),
+                maxTokens: Math.max(1, Math.min(Number(req.maxTokens) || 1024, 32768, affordable == null ? Infinity : affordable)),
                 temperature: req.temperature == null ? null : Number(req.temperature),
                 tools, timeoutMs, requestId,
             });
@@ -681,7 +689,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
      *  recorded when the machine answers, before the requester's hold settles, so they start pending; the run's
      *  settle (or its queued retry landing) calls this with the hold that paid. Only verified third-party
      *  earnings flip — free, self-served and capped rows never become spendable, and a second call is a no-op. */
-    async function markSpendable({ runId = null, clientRequestId = null, chargeId = null } = {}) {
+    async function markSpendable({ runId = null, clientRequestId = null, chargeId = null, chargeNanoUsd = null } = {}) {
         if (!chargeId) return 0;
         let runIds = [];
         if (runId) runIds = [String(runId)];
@@ -692,11 +700,37 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
             runIds = rows && rows.length === 1 ? [rows[0].id] : [];
         }
         if (!runIds.length) return 0;
-        const set = runIds.map(() => '?').join(', ');
-        const out = await db.prepare(`UPDATE community_usage SET earning_status = 'spendable', charge_id = ?
-            WHERE earning_status = 'pending' AND verified AND NOT self_served AND request_id IN (${set})`)
-            .run(String(chargeId), ...runIds);
-        return out && out.changes != null ? out.changes : 0;
+        const chargeIdStr = String(chargeId);
+        // Bind the settlement to one immutable run (AI#960 review): a journal id already spent on another
+        // run's earnings can never fund this one too. And the spendable total never exceeds the actual
+        // charge, however the seller priced the usage (batch retail is discounted; seller cost is not).
+        let budget = null;
+        if (chargeNanoUsd != null) { try { budget = BigInt(String(chargeNanoUsd)); } catch { return 0; } if (budget <= 0n) return 0; }
+        return db.tx(async () => {
+            const spent = await db.prepare(`SELECT COUNT(*) AS n FROM community_usage
+                WHERE charge_id = ? AND earning_status = 'spendable' AND request_id NOT IN (${runIds.map(() => '?').join(', ')})`)
+                .get(chargeIdStr, ...runIds).catch(() => null);
+            if (spent && Number(spent.n) > 0) return 0;
+            const set = runIds.map(() => '?').join(', ');
+            const pending = await db.prepare(`SELECT id, credits_micro FROM community_usage
+                WHERE earning_status = 'pending' AND verified AND NOT self_served AND request_id IN (${set})
+                ORDER BY created_at, id`).all(...runIds);
+            let flipped = 0;
+            for (const row of pending) {
+                let credits = BigInt(String(row.credits_micro));
+                if (budget != null) {
+                    if (budget <= 0n) break;
+                    if (credits > budget) credits = budget;
+                }
+                const out = await db.prepare(`UPDATE community_usage SET earning_status = 'spendable', charge_id = ?, credits_micro = ?
+                    WHERE id = ? AND earning_status = 'pending'`).run(chargeIdStr, credits.toString(), row.id);
+                if (out && out.changes) {
+                    flipped += out.changes;
+                    if (budget != null) budget -= credits;
+                }
+            }
+            return flipped;
+        });
     }
 
     /** The /sell dashboard: this owner's offers, what they served, what they earned (credits, never cash). */

@@ -148,8 +148,19 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
         const out = { reconciled: 0, promoted: 0, error: null };
         try {
             if (await drillActive()) return { skipped: 'drill' };
-            const rows = await db.prepare(`SELECT id, hold_id, request_id, run_id, settle_body, attempts, tries FROM credit_settle_queue
-                WHERE status = 'sent' ORDER BY updated_at, id LIMIT ?`).all(Math.max(1, Math.min(1000, limit)));
+            // Walk ALL sent rows in id batches: a fixed oldest-N window stalls forever behind rows that
+            // keep failing (or already promoted), so newer sent rows are never reached (AI#960 review).
+            const batch = Math.max(1, Math.min(1000, limit));
+            let afterId = '';
+            const rows = [];
+            for (;;) {
+                const page = await db.prepare(`SELECT id, hold_id, request_id, run_id, settle_body, attempts, tries FROM credit_settle_queue
+                    WHERE status = 'sent' AND id > ? ORDER BY id LIMIT ?`).all(afterId, batch);
+                if (!page.length) break;
+                rows.push(...page);
+                afterId = page[page.length - 1].id;
+                if (rows.length >= 50000) break;
+            }
             for (const row of rows) {
                 try {
                     const settled = await send({ ...row, body: parse(row.settle_body, {}) });

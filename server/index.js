@@ -50,7 +50,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
             settledHook: (info) => {
                 const evidence = require('./credits').settlementPromotes(info && info.settlement);
                 if (!evidence || !communityRef.current) return 0;
-                return communityRef.current.markSpendable({ runId: info.runId || null, clientRequestId: info.runId ? null : info.requestId, chargeId: evidence.journalId });
+                return communityRef.current.markSpendable({ runId: info.runId || null, clientRequestId: info.runId ? null : info.requestId, chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd });
             } });
         if (credits && !(config.modelCatalog && config.modelCatalog.enabled)) {
             log.warn('[credits] AI_CREDITS is on but AI_MODEL_CATALOG is off: no offer declares managed access, so no request is charged');

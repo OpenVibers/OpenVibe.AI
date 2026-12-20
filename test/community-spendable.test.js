@@ -281,4 +281,105 @@ async function teardown() {
 }
 const realExit = process.exit.bind(process);
 process.exit = (code) => { teardown().then(() => realExit(code), (err) => { console.error(err); realExit(1); }); };
+t.test('one journal funds one run, and spendable credits never exceed the charge (AI#960 review)', async () => {
+    const h = await getH();
+    try {
+        const c = await communityFor(h.db);
+        await paidRun(c, 'run_budget_a', OTHER);
+        await paidRun(c, 'run_budget_b', OTHER);
+        const rowA = await h.db.prepare('SELECT credits_micro FROM community_usage WHERE request_id = ?').get('run_budget_a');
+        const full = Number(rowA.credits_micro);
+        assert.ok(full > 1, 'the earning exceeds a 1-nano charge');
+        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_a', chargeId: 'txn_budget', chargeNanoUsd: '999999999' }), 1);
+        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_b', chargeId: 'txn_budget', chargeNanoUsd: '999999999' }), 0,
+            'the same journal cannot fund a second run');
+        const rowB = await h.db.prepare('SELECT earning_status FROM community_usage WHERE request_id = ?').get('run_budget_b');
+        assert.strictEqual(rowB.earning_status, 'pending', 'the second run stays pending');
+        // A charge smaller than the earning caps what flips spendable (batch retail vs seller cost).
+        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_b', chargeId: 'txn_small', chargeNanoUsd: '1' }), 1);
+        const capped = await h.db.prepare('SELECT earning_status, credits_micro, charge_id FROM community_usage WHERE request_id = ?').get('run_budget_b');
+        assert.strictEqual(capped.earning_status, 'spendable');
+        assert.strictEqual(String(capped.credits_micro), '1', 'spendable credits capped at the actual charge');
+        assert.strictEqual(capped.charge_id, 'txn_small');
+    } finally { await h.stop(); }
+});
+
+t.test('repeat usage of the same offer in one run accumulates instead of dropping (AI#960 review)', async () => {
+    const h = await getH();
+    try {
+        const c = await communityFor(h.db);
+        await paidRun(c, 'run_repeat_1', OTHER);
+        const first = await h.db.prepare('SELECT tokens_in, credits_micro FROM community_usage WHERE request_id = ?').get('run_repeat_1');
+        await paidRun(c, 'run_repeat_1', OTHER);
+        const both = await h.db.prepare('SELECT tokens_in, credits_micro FROM community_usage WHERE request_id = ?').get('run_repeat_1');
+        assert.strictEqual(Number(both.tokens_in), Number(first.tokens_in) * 2, 'the second answer\'s tokens are recorded');
+        assert.strictEqual(Number(both.credits_micro), Number(first.credits_micro) * 2, 'the second answer\'s credits accumulate');
+    } finally { await h.stop(); }
+});
+
+t.test('community dispatch is clamped to the affordable token limit (AI#960 review)', async () => {
+    const h = await getH();
+    try {
+        let seenMaxTokens = null;
+        const machines = {
+            enabled: true,
+            async chat({ model, messages, maxTokens }) {
+                const last = messages[messages.length - 1].content;
+                const text = last.includes('OPENVIBE-CANARY') ? 'OPENVIBE-CANARY-7F3A' : last.includes('17 + 25') ? '42' : last.includes('canary-ok') ? 'canary-ok' : `You said: ${last}`;
+                if (!last.includes('OPENVIBE-CANARY')) seenMaxTokens = maxTokens;
+                return { text, message: { role: 'assistant', content: text }, model, usage: { input: 10, output: 5 }, finish: 'stop' };
+            },
+        };
+        const fetchImpl = async (url) => {
+            if (url.includes('/internal/ai/offers')) return { ok: true, json: async () => ({ offers: [offerDoc()] }) };
+            if (url.includes('/internal/identity/resolve')) {
+                const id = decodeURIComponent(String(url).split('subject_id=')[1] || '');
+                return { ok: true, json: async () => ({ subject: { id } }) };
+            }
+            return { ok: false, status: 404, json: async () => null };
+        };
+        let ms = Date.parse('2026-11-06T12:00:00Z');
+        const c = createCommunity({
+            db: h.db, machines, fetchImpl, clock: { now: () => ms }, random: () => 0,
+            config: { networkInternalUrl: 'http://network.test', console: { clientId: 'ai' }, community: { enabled: true, refreshMs: 1000, canaryMaxAgeMs: 21600000, spotRate: 0, canaryTimeoutMs: 5000, trustDays: 7, dailyEarningCapMicro: 100000000, kudosPerThousandTokens: 1 } },
+            env: {}, tokens: { getToken: async () => 'test-token' }, log: { warn() {}, error() {} },
+        });
+        const out = await c.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hello' }], maxTokens: 100 },
+            ctx: { communityOptIn: true, creditsRequired: true, runId: 'run_clamp_1', onBehalfOf: OTHER,
+                onRoute: async () => ({ maxTokens: 10 }) } });
+        assert.ok(out, 'the run was placed');
+        assert.strictEqual(seenMaxTokens, 10, 'dispatch honours the affordable limit from the hold, not the requested cap');
+    } finally { await h.stop(); }
+});
+
+t.test('reconcile walks past the oldest 200 sent rows (AI#960 review)', async () => {
+    const h = await getH();
+    try {
+        const c = await communityFor(h.db);
+        await paidRun(c, 'run_spendable_old205', OTHER);
+        const base = Date.parse('2026-11-06T12:00:00Z');
+        const insertSent = (i) => h.db.prepare(`INSERT INTO credit_settle_queue
+            (id, hold_id, request_id, run_id, settle_body, attempts, status, tries, next_at, last_error, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?::jsonb, '[]'::jsonb, 'sent', 1, ?::timestamptz, NULL, ?::timestamptz, ?::timestamptz)`)
+            .run(`idem_r${i}`, `hold_r${i}`, 'client-r', i === 204 ? 'run_spendable_old205' : `run_dummy_${i}`,
+                JSON.stringify({ idempotency_key: `idem_r${i}`, attempts: [] }),
+                new Date(base + i * 60000).toISOString(), new Date(base + i * 60000).toISOString(), new Date(base + i * 60000).toISOString());
+        for (let i = 0; i < 205; i++) insertSent(i);
+        const settlements = createCreditSettlements({
+            db: h.db, clock: { now: () => base }, log: { warn() {}, error() {} },
+            send: async (row) => row.run_id === 'run_spendable_old205'
+                ? { journal_id: 'txn_205', charge_nano_usd: '999999999', shortfall_nano_usd: '0' }
+                : { journal_id: `txn_${row.id}`, charge_nano_usd: '0', shortfall_nano_usd: '0' },
+            onSettled: async (info) => {
+                const evidence = settlementPromotes(info.settlement);
+                return evidence ? c.markSpendable({ runId: info.runId, chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd }) : 0;
+            },
+        });
+        const out = await settlements.reconcile();
+        assert.strictEqual(out.promoted, 1, 'the 205th sent row is reached, not stalled behind the oldest 200');
+        const row = await h.db.prepare('SELECT earning_status FROM community_usage WHERE request_id = ?').get('run_spendable_old205');
+        assert.strictEqual(row.earning_status, 'spendable');
+    } finally { await h.stop(); }
+});
+
 t.run();
