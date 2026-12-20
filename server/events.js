@@ -9,6 +9,11 @@
  * never waits on Events. Payloads carry ids, the workflow, the requester, usage and counts, never
  * the input, the output or a prompt. Every ai.run.* event is internal (runs are private).
  *
+ * Alongside, a succeeded eligible run also queues one PUBLIC ai.activity (plan-ai-activity-1217):
+ * kind, site, minute-rounded time and token counts only — never an actor, a requester, a prompt or
+ * a target id — so Network's consent-scoped rollups can count AI work without ever seeing whose it
+ * was or what it did. Private/unlisted targets and every non-succeeded state name nothing.
+ *
  * Off unless EVENTS_URL and OV_OAUTH_CLIENT_SECRET are set (EVENTS_PUBLISH=off disables it).
  */
 const { createServiceOutbox } = require('openvibe-sdk/events');
@@ -67,6 +72,23 @@ function payloadOf(row) {
     };
 }
 
+const minuteOf = (v) => { const d = new Date(v || Date.now()); if (Number.isNaN(d.getTime())) return null; d.setUTCSeconds(0, 0); return d.toISOString(); };
+const privateTarget = (row) => [parse(row.target), parse(row.attribution)].some((x) => x && (x.visibility === 'private' || x.visibility === 'unlisted' || x.private === true));
+
+/** The public ai.activity payload for a finished run, or null when the run may not be counted (item 172). */
+function activityOf(row) {
+    if (!row || row.status !== 'succeeded' || privateTarget(row)) return null;
+    const at = minuteOf(row.finished_at || row.created_at);
+    if (!at) return null;
+    return {
+        kind: 'run.completed',
+        site: 'ai',
+        at,
+        counts: { runs: 1, tokens_in: Number(row.tokens_in) || 0, tokens_out: Number(row.tokens_out) || 0 },
+        actor: null,
+    };
+}
+
 /**
  * Queue the event for a run's new status. MUST be awaited inside the transaction that changed it; a no-op
  * while publishing is off, and for states without an event (running, cancelled).
@@ -83,6 +105,18 @@ async function runChanged(row) {
         payload: payloadOf(row),
     });
     queued++;
+    const activity = activityOf(row);
+    if (activity) {
+        await svc.emitIn(dbRef, {
+            event_type: 'ai.activity',
+            actor: { type: 'service', id: 'ai' },
+            subject: { type: 'run', id: row.id },
+            visibility: 'public',
+            priority: 'low',
+            payload: activity,
+        });
+        queued++;
+    }
     // Relay once the change (and its event) committed.
     dbRef.afterCommit(() => svc && svc.kick());
     return env;
@@ -225,6 +259,6 @@ async function stop() {
 }
 function _reset() { if (svc) svc.stop(); svc = null; queued = 0; }
 
-module.exports = { init, runChanged, credentialFailed, callRecorded, deepDiveUpdated, videoAnalysisUpdated, callPayload, payloadOf, status, stop, _reset };
+module.exports = { init, runChanged, credentialFailed, callRecorded, deepDiveUpdated, videoAnalysisUpdated, callPayload, payloadOf, activityOf, status, stop, _reset };
 
 

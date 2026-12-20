@@ -34,6 +34,8 @@ t.test('a run queues ai.run.queued then ai.run.succeeded, valid and without the 
     const evs = (await queued()).filter((e) => e.payload.run_id === r.body.run.id);
     // The run announces itself twice (queued, succeeded) and leaves one usage record (L40).
     assert.deepStrictEqual(evs.map((e) => e.event_type), ['ai.run.queued', 'ai.run.succeeded', 'ai.call.recorded']);
+    const activity = (await queued()).find((e) => e.event_type === 'ai.activity');
+    assert.ok(activity && activity.visibility === 'public' && activity.payload.actor === null, 'one anonymous public activity event beside the internal ones');
     evs.filter((e) => e.event_type.startsWith('ai.run.')).forEach(valid);
     const usage = evs.find((e) => e.event_type === 'ai.call.recorded');
     validUsage(usage);
