@@ -265,7 +265,8 @@ function load(env = process.env) {
             maxTokens: Math.max(1, int(env.AI_LOCAL_LLM_MAX_TOKENS, 512)),
             concurrency: Math.max(1, int(env.AI_LOCAL_LLM_CONCURRENCY, 1)),
             // How long work only the local model may do (private data, embeddings) waits for its turn; 0 refuses at once.
-            waitMs: Math.max(0, int(env.AI_LOCAL_LLM_WAIT_MS, 20000)),
+            // In tests the turn comes round in milliseconds: a 20 s queue wait made whole files wait, not work.
+            waitMs: Math.max(0, int(env.AI_LOCAL_LLM_WAIT_MS, nodeEnv === 'test' ? 250 : 20000)),
             // The same model on a Link machine (plan §AD.23 step 2, server/providers/machine-backed.js): a Bot machine
             // (dev_…), its owner (usr_…) and the model's name there (an Ollama tag, e.g. qwen2.5:1.5b). Unset: the host.
             machine: String(env.AI_LOCAL_LLM_MACHINE || '').trim(),
@@ -564,16 +565,18 @@ function load(env = process.env) {
             // The owner's loss budget (ai.batches.loss_budget_usd_per_day): what the network may absorb
             // per UTC day by running a batch item on ordinary capacity at its deadline. Zero never.
             lossBudgetUsdPerDay: Math.max(0, Number(env.AI_BATCH_LOSS_BUDGET_USD_PER_DAY || 0) || 0),
-            tickMs: Math.max(5000, int(env.AI_BATCH_TICK_MS, 60 * 1000)),
-            claimTtlMs: Math.max(60000, int(env.AI_BATCH_CLAIM_TTL_MS, 15 * 60 * 1000)),
+            // Floors guard production polling; in tests an explicit small value is honoured (10 ms floor),
+            // so a test drives the batcher in milliseconds instead of waiting out production intervals.
+            tickMs: Math.max(nodeEnv === 'test' ? 10 : 5000, int(env.AI_BATCH_TICK_MS, 60 * 1000)),
+            claimTtlMs: Math.max(nodeEnv === 'test' ? 10 : 60000, int(env.AI_BATCH_CLAIM_TTL_MS, 15 * 60 * 1000)),
             // The native batcher (BA2): the providers' own batch APIs.
             native: {
                 // How many requests one provider batch carries.
                 maxItemsPerGroup: Math.max(1, int(env.AI_BATCH_NATIVE_MAX_ITEMS, 1000)),
                 // How long a group waits before it is submitted anyway (milliseconds).
-                maxAgeMs: Math.max(1000, int(env.AI_BATCH_NATIVE_MAX_AGE_MS, 5 * 60 * 1000)),
-                pollMs: Math.max(5000, int(env.AI_BATCH_NATIVE_POLL_MS, 60 * 1000)),
-                claimTtlMs: Math.max(60000, int(env.AI_BATCH_NATIVE_CLAIM_TTL_MS, 5 * 60 * 1000)),
+                maxAgeMs: Math.max(nodeEnv === 'test' ? 10 : 1000, int(env.AI_BATCH_NATIVE_MAX_AGE_MS, 5 * 60 * 1000)),
+                pollMs: Math.max(nodeEnv === 'test' ? 10 : 5000, int(env.AI_BATCH_NATIVE_POLL_MS, 60 * 1000)),
+                claimTtlMs: Math.max(nodeEnv === 'test' ? 10 : 60000, int(env.AI_BATCH_NATIVE_CLAIM_TTL_MS, 5 * 60 * 1000)),
             },
         },
         // ── The living price book (server/pricebook/) ──
