@@ -9,10 +9,13 @@
  * never waits on Events. Payloads carry ids, the workflow, the requester, usage and counts, never
  * the input, the output or a prompt. Every ai.run.* event is internal (runs are private).
  *
- * Alongside, a succeeded eligible run also queues one PUBLIC ai.activity (plan-ai-activity-1217):
- * kind, site, minute-rounded time and token counts only — never an actor, a requester, a prompt or
- * a target id — so Network's consent-scoped rollups can count AI work without ever seeing whose it
- * was or what it did. Private/unlisted targets and every non-succeeded state name nothing.
+ * Alongside, a succeeded verified-public run also queues one INTERNAL raw ai.activity
+ * (plan-ai-activity-1217; pinned ai.activity@1): kind, site, minute-rounded time and counts only —
+ * never an actor, a requester, a prompt or a target id. Raw events are never public (the schema
+ * forbids it): Network's consumer rolls them into cohort-floored aggregates. Run references are
+ * plain entity refs that cannot carry a visibility, so AI can verify public work only where no
+ * target, attribution or on-behalf-of attaches and the output is real (not stub-synthetic);
+ * everything else — private, unlisted, unverified, synthetic, unfinished — names nothing.
  *
  * Off unless EVENTS_URL and OV_OAUTH_CLIENT_SECRET are set (EVENTS_PUBLISH=off disables it).
  */
@@ -73,18 +76,22 @@ function payloadOf(row) {
 }
 
 const minuteOf = (v) => { const d = new Date(v || Date.now()); if (Number.isNaN(d.getTime())) return null; d.setUTCSeconds(0, 0); return d.toISOString(); };
-const privateTarget = (row) => [parse(row.target), parse(row.attribution)].some((x) => x && (x.visibility === 'private' || x.visibility === 'unlisted' || x.private === true));
 
-/** The public ai.activity payload for a finished run, or null when the run may not be counted (item 172). */
+/** The raw ai.activity@1 payload for a finished run, or null when the run may not be counted
+ *  (item 172). Verified public, positively: real (non-stub) output and no target, attribution or
+ *  on-behalf-of reference attached — a stored entity ref ({service,type,id} only) can never prove
+ *  its work was public rather than private or unlisted, so any attached reference is unverifiable
+ *  and names nothing. */
 function activityOf(row) {
-    if (!row || row.status !== 'succeeded' || privateTarget(row)) return null;
+    if (!row || row.status !== 'succeeded' || row.synthetic) return null;
+    if (row.target != null || row.attribution != null || row.on_behalf_of != null) return null;
     const at = minuteOf(row.finished_at || row.created_at);
     if (!at) return null;
     return {
-        kind: 'run.completed',
+        kind: 'ai_run',
         site: 'ai',
         at,
-        counts: { runs: 1, tokens_in: Number(row.tokens_in) || 0, tokens_out: Number(row.tokens_out) || 0 },
+        counts: { actions: 1 },
         actor: null,
     };
 }
@@ -107,11 +114,14 @@ async function runChanged(row) {
     queued++;
     const activity = activityOf(row);
     if (activity) {
+        // Raw events stay internal (pinned schema: never publish or replay them publicly) — a
+        // public per-run envelope would expose individual run ids, timing and below-floor counts.
+        // Network's consumer aggregates these internally into its cohort-floored summary.
         await svc.emitIn(dbRef, {
             event_type: 'ai.activity',
             actor: { type: 'service', id: 'ai' },
             subject: { type: 'run', id: row.id },
-            visibility: 'public',
+            visibility: 'internal',
             priority: 'low',
             payload: activity,
         });
