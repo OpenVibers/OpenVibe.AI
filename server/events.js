@@ -8,10 +8,13 @@
  * openvibe.events, capability events.event.publish). Events down: rows wait and are retried; a run
  * never waits on Events. Payloads carry ids, the workflow, the requester, usage and counts, never
  * the input, the output or a prompt. Every ai.run.* event is internal (runs are private).
+ * Succeeded runs of the public-output workflows in server/ai-activity.js also queue one
+ * counts-only ai.activity event for Network's public rollups; private work never does.
  *
  * Off unless EVENTS_URL and OV_OAUTH_CLIENT_SECRET are set (EVENTS_PUBLISH=off disables it).
  */
 const { createServiceOutbox } = require('openvibe-sdk/events');
+const { publicActivityEnvelope } = require('./ai-activity');
 
 let svc = null;     // openvibe-sdk/events createServiceOutbox (event_outbox) while publishing is on
 let dbRef = null;   // the handle a run change commits through (its afterCommit kicks the relay)
@@ -83,6 +86,11 @@ async function runChanged(row) {
         payload: payloadOf(row),
     });
     queued++;
+    const activity = publicActivityEnvelope(row);
+    if (activity) {
+        await svc.emitIn(dbRef, activity);
+        queued++;
+    }
     // Relay once the change (and its event) committed.
     dbRef.afterCommit(() => svc && svc.kick());
     return env;
