@@ -113,3 +113,26 @@ has held for a while).
 - **YAMNet sound events** (`audio-events.js`) and frame capture (`stream-vision.js`) are Live
   capture code, not model calls; only the vision call moved.
 - **Run events** (`ai.run.queued|succeeded|failed|cached`) are not published to OpenVibe.Events yet.
+
+### AI viewer moment director: explicit Live opt-in
+
+`live.viewers.plan` remains the existing scheduler/Preview workflow, also used by the
+`ai_viewers_director` kind. Do not change its key, cached prompt, named-chat replies, thread
+IDs, or hook names for previously pinned runs. The separate `live.viewers.plan.v3` workflow
+has no task/kind alias. Only a Live caller that explicitly names that key opts in; it does
+not activate on boot for existing traffic or infer opt-in from serialized context strings.
+
+V3 accepts structured `stable` (eligible bot roster and channel rules) and `volatile` (one
+qualified moment, at most the latest minute of opted-in speech, chat style aggregates,
+that roster's own recent lines, public Rundown evidence, novelty and budget) objects.
+Missing/malformed aggregate fields and raw chat/legacy contexts are rejected. Explicit
+`null` chat style means the local source had no adequate cohort; empty lists are normal.
+A complete snapshot with no eligible bots, no moment, or a zero line budget returns a
+quiet plan without inference. Named raw human chat and legacy thread IDs stay out of V3.
+
+Live owns the adoption gate: keep scheduled passes and owner Preview on the existing key
+until both send the complete scoped object above. Before switching either caller, route
+addressed streamer prompts through `live.viewers.reply` even close to the scheduled tick,
+rather than deferring them to V3. Do not translate the legacy raw context into V3. Once Live
+opts in, verify the V1 replay against the same scoped fixture, with stub inference before
+any separately authorized live-model run.

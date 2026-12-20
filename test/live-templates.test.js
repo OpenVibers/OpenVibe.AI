@@ -10,6 +10,7 @@ const { suite } = require('./helpers');
 const { PREPARE, POSTPROCESS } = require('../server/workflows/hooks');
 const { render } = require('../server/templates');
 const live = require('../server/workflows/live');
+const schemas = require('../server/schemas');
 
 const t = suite('live-templates');
 const tpl = (live.templates || []).find((x) => x.key === 'live.moments.pick');
@@ -124,6 +125,33 @@ t.test('the verifier (C09) reads the minute around the moment and only answers f
     assert.strictEqual(live.workflows.find((w) => w.key === 'live.moments.verify').cache_mode, 'none');
 });
 
+t.test('hero activities are grounded, constrained and additive to existing slogan outputs', () => {
+    const template = live.templates.find((x) => x.key === 'live.hero.slogans');
+    const workflow = live.workflows.find((x) => x.key === template.key);
+    const input = { global: 'Chat: coding and chatting. Public Rundown topics: robotics', streamers: [{ name: 'fixture', text: 'Robot racing' }] };
+    assert.strictEqual(schemas.validate(workflow.input_schema, input).valid, true, 'the old Live input shape still works');
+    const prompt = render(template.user_prompt, PREPARE[template.key](input).vars);
+    assert.match(prompt, /Public Rundown topics: robotics/);
+    assert.match(prompt, /Robot racing/);
+    assert.match(prompt, /"activities": \[ 12–24 distinct/);
+    assert.match(prompt, /1–4 words[^.]+first word Title-case/);
+    assert.match(prompt, /not brands, named games, companies, people, usernames, or places/);
+    const legacy = { audiences: ['curious neighbors'], quips: ['Something new is on.'] };
+    const phrases = ['Live coding', 'Robot racing', 'Late-night chatting', 'Speedrunning', 'Retro games', 'Wood carving', 'Trail hiking', 'Street photography', 'Music making', 'Keyboard building', 'Cooking dinner', 'Creative writing'];
+    const reply = { ...legacy, activities: phrases };
+    assert.strictEqual(schemas.validate(template.output_schema, reply).valid, true);
+    assert.strictEqual(schemas.validate(template.output_schema, { ...legacy, activities: null }).valid, true, 'strict provider schema lets evidence be insufficient');
+    assert.strictEqual(schemas.validate(workflow.output_schema, reply).valid, true);
+    assert.strictEqual(schemas.validate(workflow.output_schema, legacy).valid, true, 'legacy results do not become invalid');
+    for (const activities of [phrases.slice(0, 11), [...phrases, ...phrases, 'Drawing'], [...phrases.slice(1), 'a lowercase phrase'], [...phrases.slice(1), 'Making too many words here']]) {
+        assert.strictEqual(schemas.validate(workflow.output_schema, { ...legacy, activities }).valid, false);
+    }
+    const process = POSTPROCESS[template.key];
+    assert.deepStrictEqual(process({ json: { ...reply, activities: [...phrases, 'LIVE CODING'] } }), reply, 'case-independent duplicate activity is removed');
+    assert.deepStrictEqual(process({ json: { ...legacy, activities: phrases.slice(0, 11) } }), legacy, 'an undersized optional list does not discard working copy');
+    assert.deepStrictEqual(process({ json: legacy }), legacy);
+});
+
 t.test('slogans, the daily secret and the star render as Live rendered them', () => {
     const tp = (k) => live.templates.find((x) => x.key === k);
     const sl = render(tp('live.hero.slogans').user_prompt, PREPARE['live.hero.slogans']({ users: [{ name: 'goosely', text: 'loves   croutons' }], usernames: ['goosely'], count: 20 }).vars);
@@ -181,23 +209,10 @@ t.test('clip confirmation renders as Live rendered it', () => {
     assert.deepStrictEqual(POSTPROCESS['live.clips.confirm']({ text: '{"clip": "yes", "title": " A  B "}' }), { clip: false, title: 'A B', desc: '' });
 });
 
-t.test('the AI viewers plan natural, short, grounded moments and allow a genuinely quiet pass', () => {
+t.test('the AI viewers render as Live rendered them', () => {
     const tp = (k) => live.templates.find((x) => x.key === k);
     const plan = tp('live.viewers.plan');
-    const rules = render(plan.system_prompt, PREPARE['live.viewers.plan']({ stable: 'STABLE', volatile: 'V' }).vars);
-    assert.match(rules, /^You are the DIRECTOR of a cast of AI viewers[\s\S]*\nSTABLE$/);
-    assert.match(rules, /Zero lines is normal/);
-    assert.match(rules, /1–6 words/);
-    assert.match(rules, /No screen description/);
-    assert.match(rules, /Praise is rare and specific/);
-    assert.match(rules, /aggregate message length, emote and question rates/);
-    assert.match(rules, /banned topic/);
-    assert.deepStrictEqual([plan.output_schema.properties.lines.minItems, plan.output_schema.properties.lines.maxItems], [0, 8]);
-    const workflow = live.workflows.find((x) => x.key === 'live.viewers.plan');
-    assert.deepStrictEqual(workflow.output_schema, plan.output_schema, 'template and registered workflow enforce the same output');
-    assert.deepStrictEqual(workflow.input_schema.properties.max_lines, { type: 'integer', minimum: 0, maximum: 8 });
-    assert.deepStrictEqual(PREPARE['live.viewers.plan']({ max_lines: 0 }), { output: { skip: true, notes: '', lines: [], threads_close: [] } });
-    assert.strictEqual(PREPARE['live.viewers.plan']({ max_lines: 25 }).vars.max_lines, 8);
+    assert.match(render(plan.system_prompt, PREPARE['live.viewers.plan']({ stable: 'STABLE', volatile: 'V' }).vars), /^You are the DIRECTOR of a cast of AI viewers[\s\S]*return skip=true with an empty lines array\.\n\nSTABLE$/);
     assert.strictEqual(render(plan.user_prompt, PREPARE['live.viewers.plan']({ stable: 'S', volatile: 'VOL', max_lines: 4 }).vars), 'VOL\n\nPlan the next pass now (at most 4 lines). Return JSON only.');
     assert.strictEqual(PREPARE['live.viewers.plan']({ stable: 'S', volatile: 'V', max_lines: 4 }).params.max_tokens, 400);
     assert.strictEqual(render(tp('live.viewers.reply').user_prompt, PREPARE['live.viewers.reply']({ stable: 'S', situation: 'SIT', bot: 'goosebot', streamer_line: 'hi chat', max_words: 12 }).vars), 'SIT\n\nThe streamer just said: "hi chat"\n\nWrite ONE chat line as goosebot answering the streamer directly and specifically (max 12 words, plain text, in character). Return only the line.');
@@ -206,22 +221,56 @@ t.test('the AI viewers plan natural, short, grounded moments and allow a genuine
     assert.strictEqual(fold.params.max_tokens, 320);
     const clone = render(tp('live.viewers.clone').user_prompt, PREPARE['live.viewers.clone']({ name: 'bob', samples: ['W', 'LETS GO'] }).vars);
     assert.strictEqual(clone, 'You are profiling a chat viewer named "bob" so an AI can role-play as them.\n\nSample messages they\'ve sent:\n- W\n- LETS GO\n\nWrite a tight 2-3 sentence character brief capturing their vibe, interests, and how they type (tone, casing, slang, length). Second person ("You are ..."). No preamble.');
-    const post = (json, max_lines) => POSTPROCESS['live.viewers.plan']({ json }, { max_lines });
+    const p = POSTPROCESS['live.viewers.plan']({ json: { skip: true, notes: 'n', lines: [{ bot: 'goosebot', target: 'weird', text: 'honk', delay_ms: 99999 }, { text: 'no bot' }], threads_close: [3] } });
+    assert.deepStrictEqual([p.skip, p.lines.length, p.lines[0].target, p.lines[0].delay_ms, p.threads_close], [false, 1, 'ambient', 45000, ['3']]);
+});
+
+t.test('V3 is a separate, strict aggregate director: no legacy activation or addressed-streamer deferral', () => {
+    const { KEY, scheduled, preview } = require('./fixtures/viewer-plan-v3');
+    const schemas = require('../server/schemas');
+    const plan = live.templates.find((x) => x.key === KEY);
+    const workflow = live.workflows.find((x) => x.key === KEY);
+    const legacy = live.workflows.find((x) => x.key === 'live.viewers.plan');
+    assert.strictEqual(live.KIND_TO_WORKFLOW.ai_viewers_director, legacy.key);
+    assert.deepStrictEqual(workflow.input_schema, plan.input_schema);
+    assert.deepStrictEqual(workflow.output_schema, plan.output_schema);
+    assert.deepStrictEqual([legacy.steps[0].template, legacy.steps[0].prepare, legacy.steps[0].postprocess], Array(3).fill(legacy.key));
+    assert.deepStrictEqual([workflow.steps[0].template, workflow.steps[0].prepare, workflow.steps[0].postprocess], Array(3).fill(KEY));
+    assert.deepStrictEqual(legacy.output_schema.properties.lines.items.properties.target.enum, ['viewer', 'bot', 'streamer', 'ambient']);
+    assert.deepStrictEqual([plan.output_schema.properties.lines.minItems, plan.output_schema.properties.lines.maxItems], [0, 8]);
+    const attach = (changes) => ({ ...scheduled, volatile: { ...scheduled.volatile, ...changes } });
+    for (const input of [scheduled, preview, attach({ human_chat_style: null }), { ...scheduled, stable: { ...scheduled.stable, bots: [] }, volatile: { ...scheduled.volatile, bot_prior_lines: [] } }]) {
+        assert.ok(schemas.validate(workflow.input_schema, input).valid, JSON.stringify(input));
+    }
+    for (const input of [
+        { stable: JSON.stringify(scheduled.stable), volatile: JSON.stringify(scheduled.volatile), max_lines: 2 },
+        attach({ human_chat_style: undefined }),
+        attach({ human_chat_style: { median_words: 4, emote_rate: 0.2 } }),
+        attach({ human_chat_style: { median_words: 4, emote_rate: 1.1, question_rate: 0.1 } }),
+        attach({ human_chat_style: { ...scheduled.volatile.human_chat_style, names: ['fictional viewer'] } }),
+        attach({ messages: [{ author: 'fictional viewer', text: 'sample text' }] }),
+        attach({ local_wake_kinds: ['streamer'] }),
+        attach({ moment: { source: 'vision', kind: 'story', salience: 0.85 } }),
+        { ...scheduled, max_lines: 9 },
+    ]) assert.strictEqual(schemas.validate(workflow.input_schema, input).valid, false, JSON.stringify(input));
+    const prep = PREPARE[KEY](scheduled);
+    const rules = render(plan.system_prompt, prep.vars);
+    for (const rule of [/Zero lines is normal/, /1–6 words/, /No screen description/, /Praise is rare and specific/, /aggregate message length, emote and question rates/, /banned topic/]) assert.match(rules, rule);
+    assert.ok(rules.endsWith(JSON.stringify(scheduled.stable)));
+    assert.match(render(plan.user_prompt, prep.vars), /"human_chat_style":\{"median_words":4,"emote_rate":0.2,"question_rate":0.1\}/);
+    assert.strictEqual(prep.params.max_tokens, 260);
+    assert.deepStrictEqual(PREPARE[KEY](preview).output, { skip: true, notes: '', lines: [], threads_close: [] });
+    assert.strictEqual(PREPARE[KEY](attach({ budget: { ...scheduled.volatile.budget, max_lines: 0 } })).output, null);
+    assert.strictEqual(PREPARE[KEY](attach({ bot_prior_lines: [{ bot: 'unknown', lines: ['not part of roster'] }] })).output, null);
     const line = { bot: 'goosebot', target: 'ambient', text: 'honk', delay_ms: 99999 };
-    const p = post({ skip: false, notes: 'n', lines: [
-        { ...line, reply_to: 'hidden-viewer', thread: '3' }, { ...line, target: 'viewer' }, { ...line, target: 'weird' }, { text: 'no bot' },
-    ], threads_close: [3] }, 4);
-    assert.deepStrictEqual([p.skip, p.lines.length, p.lines[0].target, p.lines[0].delay_ms, p.threads_close], [false, 1, 'ambient', 45000, []]);
-    assert.deepStrictEqual([p.lines[0].reply_to, p.lines[0].thread], [null, null]);
-    const exchange = post({ skip: false, lines: [{ ...line, target: 'bot', reply_to: 'byte', thread: 'new' }] }, 1);
-    assert.deepStrictEqual([exchange.lines[0].reply_to, exchange.lines[0].thread], ['byte', 'new']);
-    assert.strictEqual(post({ skip: 'true', lines: [line] }, 1).skip, true);
-    assert.deepStrictEqual(post({ skip: true, lines: [line], threads_close: ['3'] }, 8), { skip: true, notes: '', lines: [], threads_close: [] });
-    assert.deepStrictEqual(post({ skip: false, lines: [] }, 0), { skip: true, notes: '', lines: [], threads_close: [] });
-    assert.strictEqual(post({ skip: false, lines: Array(8).fill(line) }, 8).lines.length, 8);
-    assert.strictEqual(post({ skip: false, lines: Array(9).fill(line) }, 12).skip, true);
-    assert.strictEqual(post({ skip: false, lines: [line, line] }, 1).skip, true);
-    assert.strictEqual(post({ skip: false, lines: [line] }, 0).skip, true);
+    const post = (lines, input = scheduled, skip = false) => POSTPROCESS[KEY]({ json: { skip, lines, threads_close: ['old-id'] } }, input);
+    const out = post([{ ...line, reply_to: 'unknown', thread: 'old-id' }, { ...line, target: 'viewer' }]);
+    assert.deepStrictEqual(out, { skip: false, notes: '', lines: [{ bot: 'goosebot', target: 'ambient', text: 'honk', delay_ms: 45000, reply_to: null, thread: null, topic: null, reason: '' }], threads_close: [] });
+    assert.strictEqual(post([{ ...line, target: 'bot', reply_to: 'goosebot' }]).skip, true);
+    assert.strictEqual(post([{ ...line, target: 'bot', reply_to: 'byte', thread: 'new' }]).lines[0].thread, 'new');
+    assert.strictEqual(post([line, line, line]).skip, true);
+    assert.strictEqual(post([line], scheduled, 'true').skip, true);
+    assert.strictEqual(post([]).skip, true);
 });
 
 t.test("AI text may describe people: no looks ban in the public prose prompts", () => {
