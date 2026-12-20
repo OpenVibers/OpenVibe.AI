@@ -7,7 +7,7 @@
 
 const assert = require('assert');
 const crypto = require('crypto');
-const { boot, request, token, suite, ALL } = require('./helpers');
+const { boot, request, token, suite, seamServer, ALL } = require('./helpers');
 
 const t = suite('auth');
 let h;
@@ -64,14 +64,46 @@ t.test('a namespace-limited token may only run workflows in its namespaces', asy
     assert.strictEqual(r.body.code, 'capability.namespace_denied');
 });
 
-t.test('publishing.review_cited: the Blog, the Wiki and News run their AI editor with their own namespace; no one else (12-15)', async () => {
-    const input = { site: 'OpenVibe.Blog', kind: 'digest', title: 'x', paragraphs: [{ text: 'Source 0 reports an example.', citations: [0] }], sources: [{ source_type: 'sources.item', title: 'a', content: 'An example.' }, { source_type: 'sources.item', title: 'b', content: 'Another.' }] };
-    const run = async (svc, ns) => await request(h.base, 'POST', '/api/v1/runs', { tok: token(svc, ['ai.run.create'], { ns }), body: { workflow: 'publishing.review_cited', input } });
-    for (const [svc, ns] of [['blog', ['blog.*']], ['wiki', ['wiki.*', 'content.*']], ['news', ['news.*']]]) {
-        assert.notStrictEqual((await run(svc, ns)).status, 403, `svc:${svc} -> publishing.review_cited`);
+t.test('publishing.review_cited: Blog, Wiki and News can complete and read back a cited review; Live cannot', async () => {
+    // A 201 can also be a failed run. Use a local model with a known decision and no synthetic fallback.
+    const review = { decision: 'rejected', problems: [{ text: 'The source says two, not three.', citations: [0] }], note: 'Check the count.', citations: [0], gaps: [] };
+    const model = await seamServer(() => ({
+        choices: [{ message: { role: 'assistant', content: JSON.stringify(review) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 100, completion_tokens: 30 },
+    }));
+    let service;
+    try {
+        service = await boot({ env: { AI_PROVIDER: 'openai', AI_MODEL: 'gpt-4o-mini', AI_BASE_URL: `${model.url}/v1`, AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+        const run = (svc, ns, site, caps = ['ai.run.create']) => request(service.base, 'POST', '/api/v1/runs?wait=20000', {
+            tok: token(svc, caps, { ns }),
+            body: { workflow: 'publishing.review_cited', input: {
+                site, kind: 'digest', title: 'Count', paragraphs: [{ text: 'Three items.', citations: [0] }],
+                sources: [{ source_type: 'sources.item', title: 'Count', content: 'Two items.' }, { source_type: 'sources.item', title: 'Other', content: 'Another story.' }],
+            } },
+        });
+        for (const [svc, ns, site] of [['blog', ['blog.*'], 'OpenVibe.Blog'], ['wiki', ['wiki.*', 'content.*'], 'OpenVibe.Wiki'], ['news', ['news.*'], 'OpenVibe.News']]) {
+            const created = await run(svc, ns, site);
+            assert.strictEqual(created.status, 201, `${svc}: ${created.text.slice(0, 300)}`);
+            const { run: result } = created.body;
+            assert.strictEqual(result.status, 'succeeded', `${svc}: ${JSON.stringify(result.error)}`);
+            assert.deepStrictEqual(result.output, review);
+            const saved = await request(service.base, 'GET', `/api/v1/runs/${result.id}`, { tok: token(svc, ['ai.run.read'], { ns }) });
+            assert.strictEqual(saved.status, 200);
+            assert.strictEqual(saved.body.run.workflow.key, 'publishing.review_cited');
+            assert.deepStrictEqual(saved.body.run.output, review);
+            assert.deepStrictEqual(saved.body.run.grounding.cited, [0]);
+            assert.deepStrictEqual(saved.body.citations.map(c => [c.ordinal, c.title, c.provenance.cited]), [[0, 'Count', true], [1, 'Other', false]]);
+        }
+        assert.strictEqual(model.calls, 3, 'one model call per publication');
+        const live = await run('live', ['live.*'], 'OpenVibe.Blog');
+        assert.deepStrictEqual([live.status, live.body.code], [403, 'capability.namespace_denied'], 'claiming to be Blog in the input grants nothing');
+        const readOnly = await run('blog', ['blog.*'], 'OpenVibe.Blog', ['ai.run.read']);
+        assert.deepStrictEqual([readOnly.status, readOnly.body.code], [403, 'capability.denied'], 'the owner still needs ai.run.create');
+        assert.strictEqual(model.calls, 3, 'denied requests never reach the model');
+    } finally {
+        await model.close();
+        if (service) await service.stop();
     }
-    const r = await run('live', ['live.*']);
-    assert.deepStrictEqual([r.status, r.body.code], [403, 'capability.namespace_denied'], 'svc:live may not');
 });
 
 t.test('namespaces fail closed: a token without ns runs nothing (C-22/C-23 retired)', async () => {
