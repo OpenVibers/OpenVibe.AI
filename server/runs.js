@@ -21,6 +21,7 @@ const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
 const { parseCostUsd } = require('./credits');
 const { CACHE_INPUT } = require('./workflows/hooks');
+const viewerPlan = require('./workflows/viewer-plan-v3');
 const { preferenceLines } = require('./user-modules');
 const { preferredTarget } = require('./providers/task');
 const latency = require('./latency');
@@ -407,6 +408,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             }
         }
 
+        // A local V3 result (or input insufficiency) needs no estimate, but still goes through
+        // the same authorization, request quotas, queue, audit and run lifecycle below.
+        const noInference = viewerPlan.noInference(wf, input);
         const llmStep = wf.steps.find(s => s.kind === 'llm');
         const tpl = llmStep ? await registry.activeTemplate(llmStep.template) : null;
         const routeKey = (wf.steps[0] && wf.steps[0].route) || (tpl && tpl.default_route) || wf.default_route || null;
@@ -425,7 +429,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
         // The Setup page's monthly cap for this task kind: checked before any cache, quota or provider
         // call, so a cap refuses the run before it can spend. 0 is no cap.
-        if (caps && route && route.key) await caps.check({ db, routeKey: route.key, now: clock.now() });
+        if (!noInference && caps && route && route.key) await caps.check({ db, routeKey: route.key, now: clock.now() });
         const options = body.options && typeof body.options === 'object' ? body.options : {};
         // BA1: the latency class of this run. The workflow's own class is the route it uses
         // (constraints.latency_class); a caller may ask for a SLOWER class with options.latency and never a
@@ -742,7 +746,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // provider; a free-only app run cannot be placed on paid capacity either.
             const appFreeOnly = Boolean(ctx.appRun && (ctx.sandbox || !(tiers && tiers.enabled)));
             let prepared = null;
-            if (batch && typeof batch.planRun === 'function' && engine.prepareBatch
+            if (!noInference && batch && typeof batch.planRun === 'function' && engine.prepareBatch
                 && credentialSubject === null && !projectProvider && !selfKeys && !freeUse && !communityOptIn && !appFreeOnly && !effortPolicy.role_default) {
                 try {
                     prepared = await engine.prepareBatch(wf, { template_key: tpl ? tpl.key : null, template_version: tpl ? tpl.version : null }, input, { ...ctx, runId: id });
@@ -798,11 +802,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const holdAmount = PRICED_RUNS.has(wf.key) && body.options && body.options.hold && typeof body.options.hold === 'object'
             ? { usd: Math.max(0, Math.min(100, Number(body.options.hold.usd) || 0)), tokens: Math.max(0, Math.min(50000000, Number(body.options.hold.tokens) || 0)) }
             : null;
-        const hold = credentialSubject !== null || projectProvider || selfKeys || !tiers ? null : await tiers.admit(ctx, id, holdAmount);
+        const hold = noInference || credentialSubject !== null || projectProvider || selfKeys || !tiers ? null : await tiers.admit(ctx, id, holdAmount);
         let reserved;
         try {
             // BA2/BA3: a batch run reserves its quota when the answer is here, not while it waits.
-            reserved = credentialSubject !== null || selfKeys || (principal && principal.deferBatch) || autoBatch ? null : await quotas.reserve(ctx);
+            reserved = noInference ? await quotas.reserve(ctx, { requestsOnly: true })
+                : credentialSubject !== null || selfKeys || (principal && principal.deferBatch) || autoBatch ? null : await quotas.reserve(ctx);
         } catch (err) { if (hold) await tiers.release(hold); throw err; }
         // Files on the turn (ai.file@1): the per-turn caps first, then the per-person quota's file limits
         // (server/quota.js chargeFiles). Both are checked before the run is stored or a provider is called;

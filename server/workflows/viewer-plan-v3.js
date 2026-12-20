@@ -64,15 +64,29 @@ const OUTPUT = object({
 
 const quiet = (notes = '') => ({ skip: true, notes, lines: [], threads_close: [] });
 
-function prepare({ stable, volatile, max_lines: n }) {
+function localResult({ stable, volatile, max_lines: n }) {
     // create() has validated the stored workflow input schema before this hook.
     const roster = new Set(stable.bots.map(({ bot: name }) => name));
     if (n !== volatile.budget.max_lines || roster.size !== stable.bots.length
-        || volatile.bot_prior_lines.some(({ bot: name }) => !roster.has(name))) return { output: null };
+        || volatile.bot_prior_lines.some(({ bot: name }) => !roster.has(name))) return null;
     // Restricted modes belong to Live's direct replies, not this aggregate planner.
     // Short-circuit the shared preparation step before interactive or batch routing.
     const ambientMode = ['normal', 'economy'].includes(volatile.budget.mode);
-    if (!ambientMode || !n || !volatile.moment || !roster.size) return { output: quiet() };
+    if (!ambientMode || !n || !volatile.moment || !roster.size) return quiet();
+}
+
+// Admission can omit spend estimates only for a version whose entire execution is this hook.
+// A renamed workflow, a different prepare hook, or an additional step still needs the usual hold.
+function noInference(wf, input) {
+    const step = wf.key === KEY && wf.steps.length === 1 ? wf.steps[0] : null;
+    if (step?.kind !== 'llm' || step.template !== KEY || step.prepare !== KEY) return false;
+    try { return localResult(input) !== undefined; }
+    catch { return false; } // an administratively changed input schema must not broaden the exemption
+}
+
+function prepare({ stable, volatile, max_lines: n }) {
+    const output = localResult({ stable, volatile, max_lines: n });
+    if (output !== undefined) return { output };
     return {
         vars: { stable: JSON.stringify(stable), volatile: JSON.stringify(volatile), max_lines: n },
         params: { max_tokens: 70 * n + 120 },
@@ -101,4 +115,4 @@ function postprocess(r, input) {
     return result.length ? { skip: false, notes, lines: result, threads_close: [] } : quiet(notes);
 }
 
-module.exports = { KEY, INPUT, OUTPUT, prepare, postprocess };
+module.exports = { KEY, INPUT, OUTPUT, noInference, prepare, postprocess };
