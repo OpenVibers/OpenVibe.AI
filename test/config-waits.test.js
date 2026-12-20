@@ -12,14 +12,14 @@ const SMALL = {
     AI_BATCH_NATIVE_MAX_AGE_MS: '10', AI_BATCH_NATIVE_POLL_MS: '10', AI_BATCH_NATIVE_CLAIM_TTL_MS: '10',
 };
 
-t.test('test mode: small batch intervals honoured, local queue wait is milliseconds', () => {
+t.test('test mode: small batch intervals honoured, local queue wait caps at 2s', () => {
     const c = load({ NODE_ENV: 'test', ...SMALL });
     assert.equal(c.batches.tickMs, 10);
     assert.equal(c.batches.claimTtlMs, 10);
     assert.equal(c.batches.native.maxAgeMs, 10);
     assert.equal(c.batches.native.pollMs, 10);
     assert.equal(c.batches.native.claimTtlMs, 10);
-    assert.equal(c.localLlm.waitMs, 250);
+    assert.equal(c.localLlm.waitMs, 2000);
     const explicit = load({ NODE_ENV: 'test', AI_LOCAL_LLM_WAIT_MS: '777' });
     assert.equal(explicit.localLlm.waitMs, 777, 'an explicit wait still wins');
 });

@@ -265,8 +265,9 @@ function load(env = process.env) {
             maxTokens: Math.max(1, int(env.AI_LOCAL_LLM_MAX_TOKENS, 512)),
             concurrency: Math.max(1, int(env.AI_LOCAL_LLM_CONCURRENCY, 1)),
             // How long work only the local model may do (private data, embeddings) waits for its turn; 0 refuses at once.
-            // In tests the turn comes round in milliseconds: a 20 s queue wait made whole files wait, not work.
-            waitMs: Math.max(0, int(env.AI_LOCAL_LLM_WAIT_MS, nodeEnv === 'test' ? 250 : 20000)),
+            // In tests the wait caps at 2 s, not 20 s: queued local work still gets its turn (holders in tests run
+            // hundreds of ms), but a stuck slot cannot stall a whole file for twenty seconds.
+            waitMs: Math.max(0, int(env.AI_LOCAL_LLM_WAIT_MS, nodeEnv === 'test' ? 2000 : 20000)),
             // The same model on a Link machine (plan §AD.23 step 2, server/providers/machine-backed.js): a Bot machine
             // (dev_…), its owner (usr_…) and the model's name there (an Ollama tag, e.g. qwen2.5:1.5b). Unset: the host.
             machine: String(env.AI_LOCAL_LLM_MACHINE || '').trim(),
