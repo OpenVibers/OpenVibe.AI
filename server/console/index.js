@@ -51,7 +51,7 @@ function consoleRouter({ config, db, registry, env = process.env, clock = { now:
             return send(res, 403, pages.message({ title: 'Not authorized', text: 'This page needs an OpenVibe.Network person account. Your sign-in was recorded.', back: '/', site: 'your runs' }));
         }
         await db.tx(async () => {
-            await personSessions.create(res, { subject: person.subject, username: person.username });
+            await personSessions.create(res, { subject: person.subject, username: person.username, display_name: person.display_name });
             await audit(person.subject, 'run_page.sign_in', {}, req);
         });
         return res.redirect(303, flow.n || '/');

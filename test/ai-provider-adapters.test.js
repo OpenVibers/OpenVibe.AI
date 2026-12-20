@@ -304,4 +304,56 @@ t.test('a booted service seeds the registry and preserves the existing environme
     } finally { await h.stop(); }
 });
 
+t.test('a concurrent owner edit after the bulk seed read is never overwritten (providers or models)', async () => {
+    const source = pool.byKey.get('qwen');
+    const snapshot = { ...seed.recordOf(source), base_url: 'https://old.example/v1', origin: 'catalog' };
+    const owner = { ...snapshot, origin: 'admin', status: 'active', base_url: 'https://owner.example/v1' };
+    const m0 = source.models[0];
+    const rowOk = { ...seed.modelOf(source, m0), cost: { ...seed.modelOf(source, m0).cost, in_per_mtok: 123 } };
+    const ownerModel = { ...rowOk, cost: { ...rowOk.cost, in_per_mtok: 999 }, metadata: { ...rowOk.metadata, owner_override: true } };
+    const providers = new Map([['qwen', snapshot]]);
+    const models = new Map([[`${source.key}/${m0.model_key}`, rowOk]]);
+    const writtenProviders = new Set(), writtenModels = new Set();
+    let providerEdited = false, modelEdited = false;
+    const registry = {
+        listProviders: async () => [...providers.values()],
+        listModels: async () => [...models.values()],
+        getProvider: async (key) => {
+            if (key === 'qwen' && !providerEdited) { providerEdited = true; providers.set('qwen', owner); }
+            return providers.get(key) || null;
+        },
+        upsertProvider: async (row) => { writtenProviders.add(row.key); providers.set(row.key, { ...row, origin: 'catalog' }); },
+        getModel: async (provider, model) => {
+            const k = `${provider}/${model}`;
+            if (provider === 'qwen' && k === `${source.key}/${m0.model_key}` && !modelEdited) { modelEdited = true; models.set(k, ownerModel); }
+            return models.get(k) || null;
+        },
+        upsertModel: async (row) => { const k = `${row.provider_key}/${row.model_key}`; writtenModels.add(k); models.set(k, row); },
+    };
+    await seed.seedPoolProviders({ registry });
+    assert.strictEqual(writtenProviders.has('qwen'), false, 'the owner-changed provider was not overwritten');
+    assert.strictEqual(providers.get('qwen').base_url, 'https://owner.example/v1');
+    assert.strictEqual(providers.get('qwen').status, 'active');
+    assert.strictEqual(writtenModels.has(`${source.key}/${m0.model_key}`), false, 'the owner-changed model was not overwritten');
+    assert.strictEqual(models.get(`${source.key}/${m0.model_key}`).cost.in_per_mtok, 999);
+});
+
+t.test('guarded provider/model writes are atomic against a newer owner row', async () => {
+    const h = await boot({ env: { AI_STUB_FALLBACK: 'false' } });
+    try {
+        const qwen = await h.registry.getProvider('qwen');
+        await h.registry.upsertProvider({ key: 'qwen', base_url: 'https://owner.example/v1', status: 'active' }, { actor: 'owner', origin: 'admin' });
+        const skippedProvider = await h.registry.upsertProviderIfMatch(seed.recordOf(pool.byKey.get('qwen')), qwen, { actor: 'seed', origin: 'catalog' });
+        assert.strictEqual(skippedProvider, null, 'stale provider expectation is not written');
+        assert.strictEqual((await h.registry.getProvider('qwen')).base_url, 'https://owner.example/v1');
+        assert.strictEqual((await h.registry.getProvider('qwen')).status, 'active');
+        const model = (await h.registry.listModels({ provider: 'qwen' }))[0];
+        assert.ok(model, 'a seeded qwen model');
+        await h.registry.upsertModel({ provider_key: model.provider_key, model_key: model.model_key, cost: { ...model.cost, in_per_mtok: 1234 } }, { actor: 'owner' });
+        const skippedModel = await h.registry.upsertModelIfMatch(seed.modelOf(pool.byKey.get('qwen'), pool.byKey.get('qwen').models.find((m) => m.model_key === model.model_key)), model, { actor: 'seed' });
+        assert.strictEqual(skippedModel, null, 'stale model expectation is not written');
+        assert.strictEqual((await h.registry.getModel(model.provider_key, model.model_key)).cost.in_per_mtok, 1234);
+    } finally { await h.stop(); }
+});
+
 t.run();

@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.467.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.478.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -524,6 +524,10 @@ only its hash in `person_sessions`) and redirects only to the exact `/runs/run_<
 for. It grants no capability and never opens `/console`. The page shows a run only when the run's
 `on_behalf_of` is that session's `usr_…` subject; any other run is a 404. `GET /api/v1/actions` for
 the Action Center is separate: a first-party service token with `ai.actions.read` names the person.
+
+The receipt shows the `display_name` from the verified sign-in token. Older sessions and
+tokens without a label fall back to `@username`. A new sign-in refreshes the label. Neither
+the label nor the handle grants access to a run.
 
 ### Provider keys added from the console (`vault:`)
 
@@ -1138,7 +1142,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.467.0
-- openvibe-sdk: v0.216.0
-- openvibe-shared: v4.458.0
+- openvibe-contracts: v0.478.0
+- openvibe-sdk: v0.227.0
+- openvibe-shared: v4.472.0
 <!-- versions:end -->

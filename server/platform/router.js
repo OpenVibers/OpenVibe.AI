@@ -2,6 +2,7 @@
 const express = require('express');
 const { CAPS } = require('../auth');
 const { AiError, sendError } = require('../util');
+const { isPrivateClipRequest } = require('../api/local-clip');
 const { createKeys } = require('./keys');
 const { claimRequest } = require('./idempotency');
 const { createSearch, CHARGE } = require('../search');
@@ -386,6 +387,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                     'Invalid, expired or revoked Exchange key',
                 );
             if (inference) req.body = await presets.expand(key.owner, req.body || {}, req.path === '/v1/messages' ? 'messages' : 'openai');
+            if (inference && isPrivateClipRequest(req.body))
+                throw new AiError(403, 'clip.private_model', 'Private CLIP requires the direct Vision service route');
             if (inference) require('../exchange/compat-routing').request(req.body || {});
             const allowed = JSON.parse(key.allowed_models);
             if (inference && allowed.length && [req.body?.model || req.body?.models?.[0] || 'openvibe/auto', ...(req.body?.models || [])].some(model => !allowed.includes(require('../exchange/compat-routing').modelName(model).model)))

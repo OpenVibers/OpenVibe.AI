@@ -10,7 +10,7 @@
 //     the per-attempt request log still there.
 const assert = require('assert');
 const contracts = require('openvibe-contracts');
-const { boot, request, token, suite, seamServer, tmpDir, ALL } = require('./helpers');
+const { boot, request, token, suite, seamServer, tmpDir, ALL, trimProviders } = require('./helpers');
 
 const t = suite('provider-router');
 const tok = token('live', ALL);
@@ -37,6 +37,7 @@ const CANDIDATE_KEYS = ['cost', 'eligible', 'excluded_reason', 'latency', 'model
 t.test('forced failure on every route: a logged fallback, or an explicit 503 (never synthetic)', async () => {
     const ok = await seamServer(() => ({ text: 'a real answer', model: 'seam-model', usage: { input: 5, output: 2 } }));
     h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '50' } });
+    await trimProviders(h, ['shared', 'local', 'stub', 'whisper']);
     await provider({ key: 'dead', base_url: 'http://127.0.0.1:1/x', capabilities: ['chat', 'generate', 'summarize', 'extract', 'json'] });
     await provider({ key: 'ok', base_url: ok.url, capabilities: ['chat', 'generate', 'summarize', 'extract', 'json'] });
 
@@ -89,6 +90,7 @@ t.test('a local embedding model makes default.embedding a pool: the failing paid
         AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '50',
         AI_PROVIDER: 'openai', AI_BASE_URL: `${paid.url}/v1`, AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_EMBED_MODEL: 'nomic-embed-text',
     } });
+    await trimProviders(h, ['shared', 'local', 'stub', 'whisper']);
     const lp = await h.registry.getProvider('local');
     assert.ok(lp.capabilities.includes('embed'), 'local advertises embed with an embedding model configured');
     const lm = await h.registry.getModel('local', 'nomic-embed-text');
@@ -134,6 +136,7 @@ t.test('the local provider embeds on AI_LOCAL_EMBED_URL while chat stays on AI_L
         AI_LOCAL_LLM_URL: `${chat.url}/v1`, AI_LOCAL_LLM_MODEL: 'chat-model',
         AI_LOCAL_EMBED_URL: `${embedSrv.url}/v1`, AI_LOCAL_EMBED_MODEL: 'bge-small-en-v1.5',
     } });
+    await trimProviders(h, ['shared', 'local', 'stub', 'whisper']);
     const local = await h.registry.getProvider('local');
     assert.strictEqual(local.metadata.embed_url, `${embedSrv.url}/v1`, 'the seeded local provider carries the embedding URL');
 
@@ -158,7 +161,7 @@ t.test('the local embedding model goes with its setting and comes back with it; 
     const off = { ...on, AI_LOCAL_LLM_URL: '' };
     const restart = async (env, act = async () => {}) => {
         const b = await boot({ dir, env });
-        try { await act(b.registry); const m = await b.registry.getModel('local', 'bge-small-en-v1.5'); return [m.status, m.metadata]; } finally { await b.stop(); }
+        try { await trimProviders(b, ['shared', 'local', 'stub', 'whisper']); await act(b.registry); const m = await b.registry.getModel('local', 'bge-small-en-v1.5'); return [m.status, m.metadata]; } finally { await b.stop(); }
     };
     assert.deepStrictEqual(await restart(on), ['active', { seeded: true }]);
     assert.deepStrictEqual(await restart(off), ['disabled', { seeded: true, retired_by: 'seed' }]);
@@ -177,6 +180,7 @@ t.test('vectors a stand-in made are not handed out again once the local embeddin
         AI_PROVIDER: 'openai', AI_BASE_URL: `${standIn.url}/v1`,
         AI_LOCAL_LLM_URL: `${own.url}/v1`, AI_LOCAL_LLM_MODEL: 'chat-model', AI_LOCAL_EMBED_MODEL: 'bge-small-en-v1.5',
     } });
+    await trimProviders(h, ['shared', 'local', 'stub', 'whisper']);
     const embed = async () => {
         const r = await request(h.base, 'POST', '/api/v1/embed?wait=5000', { tok, body: { input: ['the same page'] } });
         return [r.body.run.status, r.body.run.provenance.model, r.body.run.output && r.body.run.output.dimensions];
@@ -192,6 +196,7 @@ t.test('two providers on one capability: the cheaper is chosen; a circuit-open o
     const ok = await seam();
     const flaky = await seamServer(() => ({ status: 500, body: { error: { message: 'boom' } } }));
     h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '2', AI_BREAKER_COOLDOWN_MS: '600000', AI_PLACEMENT_MIN_GAIN: '0' } });
+    await trimProviders(h, ['shared', 'local', 'stub', 'whisper']);
     await provider({ key: 'cheap', base_url: ok.url, capabilities: ['classify'], default_model: 'cheap-m' });
     await model('cheap', 'cheap-m', 1);
     await provider({ key: 'pricey', base_url: ok.url, capabilities: ['classify'], default_model: 'pricey-m' });
@@ -246,6 +251,30 @@ t.test('two providers on one capability: the cheaper is chosen; a circuit-open o
     assert.match(flakyCand.excluded_reason, /health down/);
     assert.strictEqual(e3.provider, 'good');
     await ok.close(); await flaky.close();
+});
+
+t.test('a provider disabled during an earlier attempt is not dispatched to by the fallback', async () => {
+    // Dispatch-time reads stay fresh (the planning pass may snapshot the pool): the fallback
+    // re-reads the provider row, so a disable landing while the primary fails keeps the
+    // fallback from ever being called.
+    const pricey = await seamServer(() => ({ text: 'pricey answer', model: 'm-pricey', usage: { input: 3, output: 2 } }));
+    const flaky = await seamServer(async () => {
+        await h.registry.upsertProvider({ key: 'pricey', status: 'disabled' }, { actor: 'test' });
+        return { status: 500, body: { error: 'boom' } };
+    });
+    try {
+        for (const [key, url, model] of [['flaky', flaky.url, 'm-flaky'], ['pricey', pricey.url, 'm-pricey']]) {
+            assert.strictEqual((await request(h.base, 'POST', '/api/v1/providers', { tok, body: { key, kind: 'http', auth_mode: 'none', base_url: url, default_model: model, capabilities: ['chat'] } })).status, 201, key);
+            assert.strictEqual((await request(h.base, 'POST', '/api/v1/models', { tok, body: { provider_key: key, model_key: model, type: 'chat', cost: { in_per_mtok: 9, out_per_mtok: 9, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } } })).status, 201, key);
+        }
+        assert.strictEqual((await request(h.base, 'POST', '/api/v1/routes/test.dispatch-fresh/versions', { tok, body: { primary: { provider: 'flaky', model: 'm-flaky' }, fallbacks: [{ provider: 'pricey', model: 'm-pricey' }] } })).status, 201);
+        const route = await h.registry.resolveRoute('test.dispatch-fresh');
+        let err = null;
+        try { await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'hi' }], timeoutMs: 3000 }, { routeKey: route.key, routeVersion: route.version }); } catch (e) { err = e; }
+        assert.ok(err, 'nothing eligible answers once the fallback is disabled');
+        assert.strictEqual(pricey.calls, 0, 'the disabled fallback was never dispatched to');
+        assert.strictEqual(flaky.calls, 1);
+    } finally { await flaky.close(); await pricey.close(); }
 });
 
 t.test('an invalid offer fails closed before reaching the planner', async () => {
@@ -411,7 +440,6 @@ t.test('a route whose named model no enabled provider serves falls back to the p
     assert.ok(!ids.includes('workhost:gone-m'), 'never the retired name on another provider');
     // Still served somewhere: the pin holds (the 11-15 rule stays).
     await h.registry.upsertModel({ provider_key: 'retiredhost', model_key: 'gone-m', type: 'chat', status: 'active' });
-    await new Promise((res) => setTimeout(res, 5));
     await ok.close();
 });
 

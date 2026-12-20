@@ -8,8 +8,9 @@
  */
 const assert = require('assert');
 const http = require('http');
-const { boot, request, token, suite } = require('./helpers');
+const { boot, request, token, suite, closeSharedDatabase } = require('./helpers');
 const { createGpuFetch } = require('./fixtures/gpu-fetch');
+const { GPU_ORIGINS } = require('../server/settings');
 
 const t = suite('own-endpoints');
 const T0 = Date.parse('2026-11-06T12:00:00Z');
@@ -22,62 +23,69 @@ function userToken(subject = PERSON) {
     return token('a-person', [], { sub: subject, actorType: 'user', aud: 'openvibe.network', ns: null, exp: Math.floor(T0 / 1000) + 3600, extra: { iat: Math.floor(T0 / 1000) } });
 }
 
-/** A local fake Billing: the OAuth token and the four hold routes, with a balance and a real settle charge. */
+/** One local fake Billing server for the file; each fakeBilling() call resets its state and keeps the same URL. */
+let billingServer = null;
+let billingState = null;
+let billingUrl = null;
 async function fakeBilling({ balance = 10_000_000_000n } = {}) {
-    const state = { balance, held: 0n, holds: new Map(), settlements: new Map(), releases: [], calls: [] };
-    const server = http.createServer((req, res) => {
-        let raw = '';
-        req.on('data', (c) => { raw += c; });
-        req.on('end', () => {
-            const path = new URL(req.url, 'http://x').pathname;
-            let body = {};
-            try { body = raw ? JSON.parse(raw) : {}; } catch { body = {}; }
-            if (path !== '/oauth/token') state.calls.push({ path, body });
-            const send = (status, out) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); };
-            if (path === '/oauth/token') return send(200, { access_token: 'test-token', token_type: 'Bearer', expires_in: 300 });
-            if (path === '/internal/credits/holds') {
-                const prev = state.holds.get(body.idempotency_key);
-                if (prev) return send(201, { hold_id: prev.hold_id, held_nano_usd: prev.held, available_nano_usd: String(state.balance - state.held) });
-                const amount = BigInt(String(body.max_nano_usd));
-                if (state.balance - state.held < amount) return send(402, { code: 'billing.insufficient_funds', detail: 'not enough Balance' });
-                const hold = { hold_id: `hld_${String(state.holds.size + 1).padStart(26, '0')}`, held: String(amount), status: 'active', max: String(amount) };
-                state.holds.set(body.idempotency_key, hold);
-                state.held += amount;
-                return send(201, { hold_id: hold.hold_id, held_nano_usd: hold.held, available_nano_usd: String(state.balance - state.held) });
-            }
-            let m = /^\/internal\/credits\/holds\/([^/]+)\/settle$/.exec(path);
-            if (m) {
-                const prev = state.settlements.get(body.idempotency_key);
-                if (prev) return send(201, prev);
-                const hold = [...state.holds.values()].find((x) => x.hold_id === decodeURIComponent(m[1]));
-                if (!hold) return send(404, { code: 'billing.hold_not_found' });
-                const perM = body.retail.nano_usd_per_m || {};
-                const part = (n, r) => { const x = BigInt(n || 0) * BigInt(r || 0); return x === 0n ? 0n : (x % 1000000n === 0n ? x / 1000000n : x / 1000000n + 1n); };
-                const charge = part(body.usage.input_tokens, perM.input) + part(body.usage.output_tokens, perM.output) + BigInt(body.retail.per_request_nano_usd || 0);
-                const out = { charge_nano_usd: String(charge), released_nano_usd: String(BigInt(hold.held) - charge), journal_id: 'txn_1', shortfall_nano_usd: '0' };
-                state.settlements.set(body.idempotency_key, out);
-                hold.status = 'settled';
-                state.held -= BigInt(hold.held);
-                state.balance -= charge;
-                return send(201, out);
-            }
-            // Billing's price book (12-08): one person's prices, the GPU margin locked as the test says.
-            m = /^\/internal\/credits\/prices\/([^/]+)$/.exec(path);
-            if (m) return send(200, { subject: decodeURIComponent(m[1]), prices: state.gpuLocked == null ? [] : [{ item: 'ai.gpu', kind: 'margin_percent', value: String(state.gpuLocked) }] });
-            m = /^\/internal\/credits\/holds\/([^/]+)\/release$/.exec(path);
-            if (m) {
-                const id = decodeURIComponent(m[1]);
-                const hold = [...state.holds.values()].find((x) => x.hold_id === id);
-                if (hold && hold.status !== 'settled') { hold.status = 'released'; state.held -= BigInt(hold.held); state.releases.push(id); }
-                return send(200, { hold_id: id, released_nano_usd: hold ? hold.held : '0' });
-            }
-            return send(404, { code: 'not_found', detail: path });
+    billingState = { balance, held: 0n, holds: new Map(), settlements: new Map(), releases: [], calls: [], gpuLocked: null };
+    if (!billingServer) {
+        billingServer = http.createServer((req, res) => {
+            const state = billingState;
+            let raw = '';
+            req.on('data', (c) => { raw += c; });
+            req.on('end', () => {
+                const path = new URL(req.url, 'http://x').pathname;
+                let body = {};
+                try { body = raw ? JSON.parse(raw) : {}; } catch { body = {}; }
+                if (path !== '/oauth/token') state.calls.push({ path, body });
+                const send = (status, out) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); };
+                if (path === '/oauth/token') return send(200, { access_token: 'test-token', token_type: 'Bearer', expires_in: 300 });
+                if (path === '/internal/credits/holds') {
+                    const prev = state.holds.get(body.idempotency_key);
+                    if (prev) return send(201, { hold_id: prev.hold_id, held_nano_usd: prev.held, available_nano_usd: String(state.balance - state.held) });
+                    const amount = BigInt(String(body.max_nano_usd));
+                    if (state.balance - state.held < amount) return send(402, { code: 'billing.insufficient_funds', detail: 'not enough Balance' });
+                    const hold = { hold_id: `hld_${String(state.holds.size + 1).padStart(26, '0')}`, held: String(amount), status: 'active', max: String(amount) };
+                    state.holds.set(body.idempotency_key, hold);
+                    state.held += amount;
+                    return send(201, { hold_id: hold.hold_id, held_nano_usd: hold.held, available_nano_usd: String(state.balance - state.held) });
+                }
+                let m = /^\/internal\/credits\/holds\/([^/]+)\/settle$/.exec(path);
+                if (m) {
+                    const prev = state.settlements.get(body.idempotency_key);
+                    if (prev) return send(201, prev);
+                    const hold = [...state.holds.values()].find((x) => x.hold_id === decodeURIComponent(m[1]));
+                    if (!hold) return send(404, { code: 'billing.hold_not_found' });
+                    const perM = body.retail.nano_usd_per_m || {};
+                    const part = (n, r) => { const x = BigInt(n || 0) * BigInt(r || 0); return x === 0n ? 0n : (x % 1000000n === 0n ? x / 1000000n : x / 1000000n + 1n); };
+                    const charge = part(body.usage.input_tokens, perM.input) + part(body.usage.output_tokens, perM.output) + BigInt(body.retail.per_request_nano_usd || 0);
+                    const out = { charge_nano_usd: String(charge), released_nano_usd: String(BigInt(hold.held) - charge), journal_id: 'txn_1', shortfall_nano_usd: '0' };
+                    state.settlements.set(body.idempotency_key, out);
+                    hold.status = 'settled';
+                    state.held -= BigInt(hold.held);
+                    state.balance -= charge;
+                    return send(201, out);
+                }
+                // Billing's price book (12-08): one person's prices, the GPU margin locked as the test says.
+                m = /^\/internal\/credits\/prices\/([^/]+)$/.exec(path);
+                if (m) return send(200, { subject: decodeURIComponent(m[1]), prices: state.gpuLocked == null ? [] : [{ item: 'ai.gpu', kind: 'margin_percent', value: String(state.gpuLocked) }] });
+                m = /^\/internal\/credits\/holds\/([^/]+)\/release$/.exec(path);
+                if (m) {
+                    const id = decodeURIComponent(m[1]);
+                    const hold = [...state.holds.values()].find((x) => x.hold_id === id);
+                    if (hold && hold.status !== 'settled') { hold.status = 'released'; state.held -= BigInt(hold.held); state.releases.push(id); }
+                    return send(200, { hold_id: id, released_nano_usd: hold ? hold.held : '0' });
+                }
+                return send(404, { code: 'not_found', detail: path });
+            });
         });
-    });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    state.url = `http://127.0.0.1:${server.address().port}`;
-    state.close = () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); });
-    return state;
+        await new Promise((r) => billingServer.listen(0, '127.0.0.1', r));
+        billingUrl = `http://127.0.0.1:${billingServer.address().port}`;
+    }
+    billingState.url = billingUrl;
+    billingState.close = async () => {};
+    return billingState;
 }
 
 /** The GPU fixture plus a canned OpenAI answer and the fake Billing's own HTTP, so one fetch serves all. */
@@ -106,8 +114,46 @@ async function setGpus(h, { key = 'vast-test-key', cap = '50000000000', idle = n
 
 const billingEnv = (billing) => ({ AI_CREDITS: '1', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url, OV_OAUTH_CLIENT_SECRET: 'test-secret' });
 
+let now = T0;
+let plainH = null;
+let plainStop = null;
+let billingH = null;
+let billingStop = null;
+let currentFetch = null;
+async function resetGpuState(h) {
+    for (const table of ['own_endpoints', 'gpu_instances', 'exchange_supply_settings', 'gpu_spend', 'gpu_requests', 'provider_circuits', 'provider_health']) {
+        await h.db.prepare(`DELETE FROM ${table}`).run();
+    }
+    await h.db.prepare("DELETE FROM models WHERE provider_key LIKE 'own-%'").run();
+    await h.db.prepare("DELETE FROM providers WHERE key LIKE 'own-%'").run();
+    const store = h.settings.gpus.store;
+    await store.apply(Object.fromEntries(Object.entries(GPU_ORIGINS).map(([n, o]) => [`${n}.origin`, o])), { merge: false, actor: OWNER, reason: 'test reset' });
+    await store.deleteSecret('vast.key', { actor: OWNER, reason: 'test reset' }).catch(() => {});
+}
+async function plainHarness() {
+    now = T0;
+    if (!plainH) {
+        plainH = await boot({ clock: { now: () => now } });
+        plainStop = plainH.stop.bind(plainH);
+    }
+    await resetGpuState(plainH);
+    return { ...plainH, stop: async () => {} };
+}
+async function billingHarness(m) {
+    now = T0;
+    currentFetch = m.fetchImpl;
+    if (!billingH) {
+        const env = billingEnv({ url: billingUrl });
+        billingH = await boot({ clock: { now: () => now }, fetchImpl: (url, opts) => currentFetch(url, opts), env });
+        billingStop = billingH.stop.bind(billingH);
+    }
+    await resetGpuState(billingH);
+    return { ...billingH, stop: async () => {} };
+}
+
+
 t.test('the two owner inputs are marked for Setup: key and cap, group gpus, needed for own endpoints', async () => {
-    const h = await boot({ clock: { now: () => T0 } });
+    const h = await plainHarness();
     try {
         const sum = await h.settings.gpus.store.summary();
         for (const key of ['vast.key', 'runpod.key', 'monthly_cap']) {
@@ -123,8 +169,7 @@ t.test('the two owner inputs are marked for Setup: key and cap, group gpus, need
 });
 
 t.test('off without a GPU key or a cap, with a plain reason; nothing is rented', async () => {
-    const now = T0;
-    const h = await boot({ clock: { now: () => now } });
+    const h = await plainHarness();
     try {
         const st = h.ownEndpoints.status();
         assert.strictEqual(st.enabled, false);
@@ -147,8 +192,7 @@ t.test('off without a GPU key or a cap, with a plain reason; nothing is rented',
 });
 
 t.test('off when pay-as-you-go is not on, even with a key and a cap', async () => {
-    const now = T0;
-    const h = await boot({ clock: { now: () => now } });
+    const h = await plainHarness();
     try {
         await setGpus(h);
         const st = h.ownEndpoints.status();
@@ -163,8 +207,7 @@ t.test('off when pay-as-you-go is not on, even with a key and a cap', async () =
 t.test('a person starts a private endpoint: the hold is taken first, the rent is never an offer, and the proxy answers', async () => {
     const billing = await fakeBilling();
     const m = marketplace(billing);
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    const h = await billingHarness(m);
     try {
         await setGpus(h, { cap: '50000000000', idle: 1 });
         const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
@@ -224,8 +267,7 @@ t.test('a person starts a private endpoint: the hold is taken first, the rent is
 t.test('the owner monthly cap stops a new start, with a plain reason', async () => {
     const billing = await fakeBilling();
     const m = marketplace(billing);
-    const now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    const h = await billingHarness(m);
     try {
         await setGpus(h, { cap: '1000000' });   // $0.001: less than an hour of a $0.1348/h GPU
         const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
@@ -242,8 +284,7 @@ t.test('the owner monthly cap stops a new start, with a plain reason', async () 
 t.test('own weights and a LoRA run on the same provisioner, never on a catalog key', async () => {
     const billing = await fakeBilling();
     const m = marketplace(billing);
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    const h = await billingHarness(m);
     try {
         await setGpus(h);
         const made = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: {
@@ -266,8 +307,7 @@ t.test('own weights and a LoRA run on the same provisioner, never on a catalog k
 t.test('a person sees only their own endpoints', async () => {
     const billing = await fakeBilling();
     const m = marketplace(billing);
-    const now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    const h = await billingHarness(m);
     try {
         await setGpus(h);
         const made = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
@@ -281,8 +321,7 @@ t.test('a person sees only their own endpoints', async () => {
 t.test('the owner margin (ai.gpus markup_percent 5): the hold and the charge are the cost +5 %, shown beside the cost; Billing still sees the real cost', async () => {
     const billing = await fakeBilling();
     const m = marketplace(billing);
-    let now = T0;
-    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    const h = await billingHarness(m);
     try {
         await setGpus(h, { cap: '50000000000', idle: 1 });
         await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
@@ -325,7 +364,8 @@ t.test('a person whose GPU margin is locked lower pays that one (Billing\'s pric
     const billing = await fakeBilling();
     billing.gpuLocked = 2;
     const m = marketplace(billing);
-    let now = T0;
+    // Fresh boot: the credits manager caches a person's price book for five minutes, and the prior test cached the markup.
+    now = T0;
     const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
     try {
         await setGpus(h, { cap: '50000000000', idle: 1 });
@@ -341,5 +381,37 @@ t.test('a person whose GPU margin is locked lower pays that one (Billing\'s pric
     } finally { await h.stop(); await billing.close(); }
 });
 
+async function teardown() {
+    const errors = [];
+    for (const get of [() => plainStop, () => billingStop]) {
+        const stop = get();
+        if (stop) { try { await stop(); } catch (err) { errors.push(err); } }
+    }
+    plainStop = null;
+    billingStop = null;
+    if (billingServer) {
+        try {
+            await new Promise((resolve, reject) => {
+                billingServer.closeAllConnections?.();
+                billingServer.close((err) => (err ? reject(err) : resolve()));
+            });
+        } catch (err) { errors.push(err); }
+    }
+    try { await closeSharedDatabase(); } catch (err) { errors.push(err); }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'teardown failed');
+}
+const realExit = process.exit.bind(process);
+process.exit = (code) => {
+    teardown().then(
+        () => realExit(code),
+        (err) => {
+            const flatten = (e) => (e && Array.isArray(e.errors) && e.errors.length ? e.errors.flatMap(flatten) : [e]);
+            const causes = flatten(err);
+            console.error(`teardown failed${causes.length > 1 ? ` (${causes.length} cleanup errors)` : ''}:`);
+            for (const cause of causes) console.error(cause && cause.stack ? cause.stack : String(cause));
+            realExit(code || 1);
+        },
+    );
+};
 if (require.main === module) t.run();
 module.exports = { suite: t };

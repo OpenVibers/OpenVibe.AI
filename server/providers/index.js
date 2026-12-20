@@ -26,6 +26,7 @@
  * human sentence and Retry-After. The host's local model is a last offer for short text only, one request at
  * a time, labelled local on the receipt.
  */
+const { runWithMemo } = require('../read-memo');
 const placement = require('openvibe-sdk/placement');
 const contracts = require('openvibe-contracts');
 const { AiError, providerSecret, sha256 } = require('../util');
@@ -285,7 +286,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     const rateGate = require('./rate-gate').createRateGate({ now: () => clock.now() });
     // A person's own machine as their model (credential provider node, server/machines.js).
     const machines = machineModels || require('../machines').createMachineModels({ config, env, fetchImpl });
-    const cache = new Map();          // key -> { stamp, adapter }
+    const cache = new Map();          // key -> { stamp, adapter, usesCredential }
     const stats = {};                 // key -> { calls, failures, ... } (in memory; tests + /api/ready)
     // One local generation at a time (AI_LOCAL_LLM_CONCURRENCY, default 1): the host's model shares its CPU
     // with live streams, so a paid outage must not turn into a local-model stampede.
@@ -523,8 +524,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
 
     function statFor(key) { return stats[key] || (stats[key] = { calls: 0, ok: 0, failures: 0, skipped: 0 }); }
 
-    function build(p) {
-        const apiKey = providerSecret(p, env);
+    function build(p, apiKey) {
         switch (p.kind) {
             case 'stub': return createStubProvider(p, { stats: statFor(p.key) });
             case 'openai': {
@@ -567,11 +567,15 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // the provider record keeps its own origin, and the owner's URL is what the adapter calls.
         const control = ownerSettings && ownerSettings.controlFor ? await ownerSettings.controlFor(key).catch(() => null) : null;
         const record = control && control.base_url ? { ...p, base_url: control.base_url } : p;
-        const stamp = `${p.updated_at}|${p.secret_ref}|${providerSecret(p, env) ? 1 : 0}|${control ? control.updated_at : ''}`;
-        const hit = await cache.get(key);
-        if (hit && hit.stamp === stamp) return { record, adapter: hit.adapter };
-        const a = build(record);
-        cache.set(key, { stamp, adapter: a });
+        // The vault can activate a new key before a row revision changes. Read once and
+        // synchronously bind the adapter to that same value. Equality stays in a private
+        // closure: never put the credential or a derived identifier on the adapter/record.
+        const apiKey = providerSecret(p, env);
+        const stamp = `${p.updated_at}|${p.secret_ref}|${control ? control.updated_at : ''}`;
+        const hit = cache.get(key);
+        if (hit && hit.stamp === stamp && hit.usesCredential(apiKey)) return { record, adapter: hit.adapter };
+        const a = build(record, apiKey);
+        cache.set(key, { stamp, adapter: a, usesCredential: (value) => value === apiKey });
         return { record, adapter: a };
     }
 
@@ -1501,7 +1505,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return serves.length ? [...p.capabilities, ...serves] : p.capabilities;
     }
 
-    async function candidates(route, features, operation, ctx = {}) {
+    async function candidatesPlanned(route, features, operation, ctx = {}) {
         let { order, explain, placement: result = null, ...rest } = route.capability && operation
             ? await poolCandidates(route, features, operation, ctx)
             : await pinnedCandidates(route, features, ctx);
@@ -1646,6 +1650,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const reasons = new Map(ranked.order.map((e) => [e.provider + ':' + (e.model || ''), reasonFor(e, task)]));
         return { order, ranked: view, reasons, keepOrder };
     }
+
+    // The planning pass reads the same provider/model/control/cap rows for every candidate,
+    // several times over: memoize those reads for this one candidates() call (server/read-memo.js).
+    // Dispatch-time reads in execute() (adapter(), skipReason(), the traitRow/pricing reads) run
+    // outside the memo and stay fresh, so a provider disabled, retired or repriced during an
+    // earlier attempt is never dispatched to by a later fallback.
+    const candidates = (...args) => runWithMemo(() => candidatesPlanned(...args));
 
     async function skipReason(p, a, features, model = undefined, { readOnly = false } = {}) {
         if (!p || !a) return 'unknown_provider';

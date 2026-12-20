@@ -320,7 +320,10 @@ function createWhisperProvider(record, { config, asrRun = null }) {
                         const off = offsetSec + i * pieceSec;
                         const r = await node.decode(pieces[i], { timeoutMs: Math.max(1000, Math.min(60000, deadline - Date.now())), signal });
                         if (signal && signal.aborted) throw new ProviderError('cancelled', { code: 'provider.cancelled' });
-                        if (!r.ok && !hereOk) throw Object.assign(new ProviderError(`the shared node did not decode a piece (${r.error}); try again later`, { code: 'provider.unavailable' }), { nodeMiss: true });
+                        // A miss fails when this host may not decode (AI_ASR_LOCAL_FALLBACK=off). A busy node
+                        // does not (12-17): after its retries the piece decodes here, one at a time in the local
+                        // lane — 13,167 runs failed on exactly this in production while this lane sat idle.
+                        if (!r.ok && !hereOk && !r.busy) throw Object.assign(new ProviderError(`the shared node did not decode a piece (${r.error}); try again later`, { code: 'provider.unavailable' }), { nodeMiss: true });
                         parts[i] = r.ok ? parseParakeet(r.stderr, off, { words }) : await here(i, off);
                     }
                 };

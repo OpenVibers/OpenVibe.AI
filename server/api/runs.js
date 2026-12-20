@@ -32,7 +32,9 @@
 const express = require('express');
 const { AiError, sendError } = require('../util');
 const { CAPS, namespaceAllowed, appOrCap } = require('../auth');
+const { verifiedMediaViewer } = require('../runs');
 const { appMayRun, appAttribution, DIRECT_OPS } = require('../apps');
+const { SHADOW_WORKFLOW } = require('../budget/shadow-lineage');
 
 function runsRouter({ choices = null, runs, registry, auth, config, log = console }) {
     const r = express.Router();
@@ -42,6 +44,13 @@ function runsRouter({ choices = null, runs, registry, auth, config, log = consol
     const createApp = auth.appOrCap(CAPS.appRun, CAPS.runCreate);
     const readApp = auth.appOrCap(CAPS.appRun, CAPS.runRead, CAPS.runCreate, CAPS.usageRead);
     const has = (req) => (id) => auth.principalHas(req, id);
+    // This internal marker comes only from an authenticated, non-streaming HTTP run/retry path.
+    function shadowIngress(req) {
+        const p = req.principal;
+        return p?.sub === 'svc:live' && p.claims?.actor_type === 'service' && p.subject?.type === 'service'
+            && p.subject.id === 'live' && p.onBehalfOf == null && p.claims.on_behalf_of == null
+            && auth.principalHas(req, CAPS.runCreate) && namespaceAllowed(p, SHADOW_WORKFLOW);
+    }
 
     /**
      * The service that owns a product workflow may run that workflow even when its Network grant names a narrower
@@ -82,7 +91,8 @@ function runsRouter({ choices = null, runs, registry, auth, config, log = consol
         const idem = body.idempotency_key || req.ov.idempotencyKey || undefined;
         // BA1: the caller's wait goes with the run, so a background run answers inside it (a Flex tier that is
         // too slow for the wait gives way to the standard tier in time; most callers do not poll after a 202).
-        const created = await runs.create({ ...body, idempotency_key: idem }, req.principal, { trace: req.ov.traceId, requestId: req.ov.requestId, abuse: req.abuse, callerWaitMs: waitMs });
+        const created = await runs.create({ ...body, idempotency_key: idem }, req.principal, { trace: req.ov.traceId, requestId: req.ov.requestId, abuse: req.abuse, callerWaitMs: waitMs,
+            shadowIngress: body.workflow === SHADOW_WORKFLOW && shadowIngress(req) });
         const run = await runs.explained(await runs.wait(created, waitMs));
         const status = !created.created ? 200 : (runs.TERMINAL.has(run.status) ? 201 : 202);
         if (status === 202) res.setHeader('Location', `/api/v1/runs/${run.id}`);
@@ -137,11 +147,13 @@ function runsRouter({ choices = null, runs, registry, auth, config, log = consol
 
     r.get('/api/v1/runs', read, async (req, res) => {
         const all = req.query.all === '1' && auth.principalHas(req, CAPS.usageRead);
-        res.json({ runs: await runs.list(req.principal, { status: req.query.status, workflow: req.query.workflow, target: req.query.target, limit: req.query.limit, before: req.query.before, all }) });
+        // Shared app reads are authorized for the CURRENT verified reader, never a stored original viewer.
+        const viewer = verifiedMediaViewer(req.principal) ?? null;
+        res.json({ runs: await runs.list(req.principal, { status: req.query.status, workflow: req.query.workflow, target: req.query.target, limit: req.query.limit, before: req.query.before, all, viewer }) });
     });
 
     async function owned(req) {
-        const run = await runs.get(req.params.id);
+        const run = await runs.get(req.params.id, { viewer: verifiedMediaViewer(req.principal) ?? null });
         if (!run) throw new AiError(404, 'run.not_found', 'no such run');
         const s = req.principal.subject;
         const mine = run.requester.type === s.type && run.requester.id === s.id;
@@ -162,7 +174,8 @@ function runsRouter({ choices = null, runs, registry, auth, config, log = consol
 
     r.post('/api/v1/runs/:id/retry', create, async (req, res) => {
         try {
-            const created = await runs.retry(req.params.id, req.principal, { trace: req.ov.traceId, requestId: req.ov.requestId, principalHas: has(req) });
+            const created = await runs.retry(req.params.id, req.principal, { trace: req.ov.traceId, requestId: req.ov.requestId,
+                principalHas: has(req), shadowIngress: req.query.stream !== '1' && shadowIngress(req) });
             const wait = Math.max(0, Math.min(Number(req.query.wait) || 0, config.runs.maxWaitMs));
             const run = await runs.explained(await runs.wait(created, wait));
             res.status(runs.TERMINAL.has(run.status) ? 201 : 202).json({ run });

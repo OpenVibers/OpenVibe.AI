@@ -25,7 +25,7 @@ const pkg = require('../package.json');
 const { adminRoutes } = require('openvibe-shared/config');
 const ownerInputs = require('./owner-inputs');
 
-function createApp({ choices = null, spendConsents = null, searchFetch = null, config, db, registry, pool, quotas, cache, runs, auth, keys, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, credentials = null, preferences = null, grants = null, vault = null, settings = null, benchEvents = null, runBudgets = null, memory = null, memoryImport = null, memoryServices = null, memorySharing = null, community = null, endpoints = null, webhooks = null, presets = null, receipts = null, balance = null, creditGrants = null, sessionCookies = null, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, modelDiscovery = null, ownEndpoints = null, refusal = null, willingness = null, abliterationTax = null, batches = null, share = null, deepDive = null, videoAnalysis = null, mediaStore = null, search = null, valkey = null, decisionModels = null }) {
+function createApp({ machines = null, choices = null, spendConsents = null, searchFetch = null, config, db, registry, pool, quotas, cache, runs, auth, keys, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, credentials = null, preferences = null, grants = null, vault = null, settings = null, benchEvents = null, runBudgets = null, memory = null, memoryImport = null, memoryServices = null, memorySharing = null, community = null, endpoints = null, webhooks = null, presets = null, receipts = null, balance = null, creditGrants = null, sessionCookies = null, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, modelDiscovery = null, ownEndpoints = null, refusal = null, willingness = null, abliterationTax = null, batches = null, share = null, deepDive = null, videoAnalysis = null, mediaStore = null, search = null, valkey = null, decisionModels = null }) {
     const app = express();
     // /.well-known/agent.json (openvibe-shared/agent-layer, SEO-2): what this site serves, for agents.
     // auto: false: the public pages moved to Exchange, and so did their Markdown twins (home.js sends each old address there). A twin made
@@ -146,6 +146,8 @@ function createApp({ choices = null, spendConsents = null, searchFetch = null, c
     app.get('/api/ready', readiness.handler);
     // GET /openapi.json: the public OpenAPI 3.1 document (server/openapi.js); /api/v1/openapi.json redirects here.
     openapi.mount(app);
+    // Private CLIP precedes Exchange key admission: never create a paid hold, replay record or persisted run.
+    require('./api/local-clip').mountLocalClip(app, { auth, config, registry, quotas, machines, log });
     // Opaque Exchange keys are admitted only by the platform middleware; management keeps Network auth.
     const baseAppOrCap = auth.appOrCap.bind(auth);
     auth = { ...auth, appOrCap: (...caps) => {
@@ -198,6 +200,19 @@ function createApp({ choices = null, spendConsents = null, searchFetch = null, c
         return next();
     });
     if (benchEvents) app.use(benchEvents.router);
+    // D28 observation mode only. This must not change admission, legacy pacing or cash caps.
+    if (env.AI_BUDGET_OBSERVE === '1') {
+        let budgetAccounts = null;
+        try { budgetAccounts = require('./budget/accounts').createBudgetAccounts({ env, fetchImpl, clock }); }
+        catch { log.warn('[ai] invalid credit budget observation configuration'); }
+        app.get('/internal/budget/accounts', auth.requireCap(CAPS.configManage), async (req, res) => {
+            res.set('Cache-Control', 'private, no-store');
+            if (!budgetAccounts) return http.sendProblem(res, 503, 'ai.budget_config_unavailable', { ctx: req.ov });
+            try { return res.json({ accounts: await budgetAccounts.list() }); }
+            catch (err) { sendError(res, err, req.ov, log); }
+        });
+    }
+
 
     // D11 owner settings (openvibe-shared/config): Network's admin proxy, acting for the owner, reads and writes
     // ai.exchange, ai.provider_keys and ai.gpus (the GPU provisioner's marketplace keys and its monthly cap). Loopback only (the /internal guard above), guarded by ai.config.manage; the
@@ -338,6 +353,7 @@ function createApp({ choices = null, spendConsents = null, searchFetch = null, c
     app.use(require('./api/messages').messagesRouter({ runs, auth, config, registry, presets, receipts, db, log }));
     // The Exchange speech endpoint (POST /v1/audio/speech): runs of ai.speak, metered per character.
     app.use(require('./api/speech').speechRouter({ runs, auth, config, presets, receipts, db, log }));
+    app.use(require('./api/audio-lines').audioLinesRouter({ runs, auth, config, presets, receipts, db, mediaStore, log }));
     app.use(require('./api/attribution-quotas').attributionQuotasRouter({ db, quotas, auth, clock, sendError: (res, err, ctx) => sendError(res, err, ctx, log) }));
     if (memory) app.use(require('./memory').memoryRouter({ memory, memoryImport, services: memoryServices, sharing: memorySharing, auth, config, clock, log, sendError: (res, err, ctx) => sendError(res, err, ctx, log) }));
     // Memory M5: the uniform share routes for kind memory-store (and /api/v1/share/people, /api/v1/shared-with-me).

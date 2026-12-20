@@ -18,6 +18,79 @@
 
 const pool = require('./pool-providers');
 const { providerSecret } = require('../util');
+const { provenance } = require('./rate-cards');
+
+/** Stable JSON for comparing a stored row with what the seed would write (key order is not meaningful). */
+function canonical(value) {
+    if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+    if (value && typeof value === 'object') {
+        return `{${Object.keys(value).filter((k) => value[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`;
+    }
+    return JSON.stringify(value === undefined ? null : value);
+}
+
+/** Would upsertProvider write the same provider row? */
+function sameProvider(prev, input) {
+    if (!prev) return false;
+    const timeout = Number.isFinite(Number(input.timeout_ms)) ? Math.max(1000, Math.min(600000, Number(input.timeout_ms))) : prev.timeout_ms;
+    const priority = Number.isFinite(Number(input.priority)) ? Number(input.priority) : prev.priority;
+    return prev.display_name === (input.display_name || prev.display_name || input.key)
+        && prev.kind === (input.kind || prev.kind)
+        && prev.status === (input.status || prev.status || 'active')
+        && prev.base_url === (input.base_url !== undefined ? (input.base_url || null) : prev.base_url)
+        && prev.auth_mode === (input.auth_mode || prev.auth_mode || 'none')
+        && prev.secret_ref === (input.secret_ref !== undefined ? (input.secret_ref || null) : prev.secret_ref)
+        && prev.default_model === (input.default_model !== undefined ? (input.default_model || null) : prev.default_model)
+        && canonical(prev.capabilities) === canonical(input.capabilities || prev.capabilities || [])
+        && prev.timeout_ms === timeout
+        && prev.priority === priority
+        && prev.billing_profile === (input.billing_profile || prev.billing_profile || (input.metadata && input.metadata.billing_profile) || 'metered')
+        && prev.pool_key === (input.pool_key !== undefined ? (input.pool_key || null) : (prev.pool_key == null ? null : prev.pool_key))
+        && prev.provider_access === (input.provider_access || prev.provider_access || 'UNVERIFIED')
+        && canonical(prev.metadata) === canonical(input.metadata || prev.metadata || {});
+}
+
+/** Would upsertModel write the same model row? */
+function sameModel(prev, input) {
+    if (!prev) return false;
+    const type = input.type || prev.type || 'chat';
+    const status = input.status || prev.status || 'active';
+    const cost = input.cost || prev.cost || {};
+    const terms = provenance(cost);
+    const sup = input.supports || prev.supports || {};
+    const expected = {
+        display_name: input.display_name || prev.display_name || input.model_key,
+        type, status,
+        context_window: input.context_window ?? prev.context_window ?? null,
+        max_output: input.max_output ?? prev.max_output ?? null,
+        cost: {
+            in_per_mtok: cost.in_per_mtok ?? null,
+            out_per_mtok: cost.out_per_mtok ?? null,
+            cached_per_mtok: cost.cached_per_mtok ?? null,
+            ...(cost.cache_write_per_mtok == null ? {} : { cache_write_per_mtok: cost.cache_write_per_mtok }),
+            free_allowance: terms.free_allowance ?? 0,
+            reset_period: terms.reset_period || 'month',
+            effective_from: terms.effective_from || null,
+            source: terms.source || null,
+            verified_at: terms.verified_at || null,
+        },
+        supports: {
+            json: sup.json === false ? false : true,
+            tools: Boolean(sup.tools),
+            streaming: Boolean(sup.streaming),
+            vision: Boolean(sup.vision),
+        },
+        metadata: input.metadata || prev.metadata || {},
+    };
+    return prev.display_name === expected.display_name
+        && prev.type === expected.type
+        && prev.status === expected.status
+        && (prev.context_window ?? null) === expected.context_window
+        && (prev.max_output ?? null) === expected.max_output
+        && canonical(prev.cost || {}) === canonical(expected.cost)
+        && canonical(prev.supports || {}) === canonical(expected.supports)
+        && canonical(prev.metadata || {}) === canonical(expected.metadata);
+}
 
 /** The catalogue's facts that carry the day they were read; seedPoolProviders keeps the newest reading. */
 const DATED_FACTS = Object.freeze(['free_tier', 'privacy', 'data_policy']);
@@ -98,6 +171,29 @@ function cataloguePrice(row) {
     return pool.PROVIDERS.some((p) => p.models.some((m) => m.source === source));
 }
 
+/** True when the row the caller planned from is still the current one; a concurrent owner edit is never overwritten. */
+async function untouched(read, prev) {
+    if (typeof read !== 'function') return true;
+    const now = await read();
+    return canonical(now == null ? null : now) === canonical(prev == null ? null : prev);
+}
+
+/** Write a provider only if it is still the row the decision was read from (one locked transaction with the real registry). */
+async function writeProviderIfMatch(registry, input, expected, opts) {
+    if (typeof registry.upsertProviderIfMatch === 'function') return (await registry.upsertProviderIfMatch(input, expected, opts)) !== null;
+    if (!(await untouched(() => registry.getProvider(input.key), expected))) return false;
+    await registry.upsertProvider(input, opts);
+    return true;
+}
+
+/** Write a model only if it is still the row the decision was read from (one locked transaction with the real registry). */
+async function writeModelIfMatch(registry, input, expected, opts) {
+    if (typeof registry.upsertModelIfMatch === 'function') return (await registry.upsertModelIfMatch(input, expected, opts)) !== null;
+    if (!(await untouched(() => registry.getModel(input.provider_key, input.model_key), expected))) return false;
+    await registry.upsertModel(input, opts);
+    return true;
+}
+
 /**
  * Seed the catalogued providers and their models. A provider the owner has edited (its origin is not 'catalog')
  * keeps everything the owner set: only its key slot and its catalogue metadata are refreshed. A model the owner has
@@ -107,11 +203,12 @@ function cataloguePrice(row) {
  */
 async function seedPoolProviders({ registry, actor = 'system', env = process.env }) {
     const out = { providers: [], models: [], skipped: [] };
+    const bulkProviders = typeof registry.listProviders === 'function' ? new Map((await registry.listProviders()).map((r) => [r.key, r])) : null;
+    const bulkModels = typeof registry.listModels === 'function' ? new Map((await registry.listModels()).map((r) => [`${r.provider_key}/${r.model_key}`, r])) : null;
     for (const p of pool.PROVIDERS) {
-        const prev = await registry.getProvider(p.key);
+        const prev = bulkProviders ? (bulkProviders.get(p.key) || null) : await registry.getProvider(p.key);
         if (!prev) {
-            await registry.upsertProvider(recordOf(p), { actor, origin: 'catalog' });
-            out.providers.push(p.key);
+            if (await writeProviderIfMatch(registry, recordOf(p), null, { actor, origin: 'catalog' })) out.providers.push(p.key);
         } else if (prev.origin === 'catalog') {
             const defaults = recordOf(p);
             const configured = prev.auth_mode === 'none' || Boolean(providerSecret(prev, env));
@@ -136,14 +233,15 @@ async function seedPoolProviders({ registry, actor = 'system', env = process.env
             }
             // A key is bound to its origin. A documentation refresh must never move a working
             // provider or change its wire format; endpoint changes are explicit owner edits.
-            await registry.upsertProvider({
+            const input = {
                 ...defaults,
                 ...(configured ? { base_url: prev.base_url, kind: prev.kind, auth_mode: prev.auth_mode } : {}),
                 status: prev.status === 'active' && !configured ? 'disabled' : prev.status,
                 secret_ref: prev.secret_ref,
                 provider_access: prev.provider_access || p.provider_access,
                 metadata,
-            }, { actor, origin: 'catalog' });
+            };
+            if (!sameProvider(prev, input)) await writeProviderIfMatch(registry, input, prev, { actor, origin: 'catalog' });
         } else {
             out.skipped.push(p.key);
             const protocol = recordOf(p).metadata;
@@ -156,13 +254,12 @@ async function seedPoolProviders({ registry, actor = 'system', env = process.env
                 additions.models_endpoint = protocol.models_endpoint;
             const engines = [...new Set([...(prev.metadata.search_adapters || []), ...(protocol.search_adapters || [])])];
             if (engines.length !== (prev.metadata.search_adapters || []).length) additions.search_adapters = engines;
-            if (Object.keys(additions).length) await registry.upsertProvider({ key: p.key, metadata: { ...prev.metadata, ...additions } }, { actor, origin: prev.origin });
+            if (Object.keys(additions).length) await writeProviderIfMatch(registry, { key: p.key, metadata: { ...prev.metadata, ...additions } }, prev, { actor, origin: prev.origin });
         }
         for (const m of p.models) {
-            const row = await registry.getModel(p.key, m.model_key);
+            const row = bulkModels ? (bulkModels.get(`${p.key}/${m.model_key}`) || null) : await registry.getModel(p.key, m.model_key);
             if (!row) {
-                await registry.upsertModel(modelOf(p, m), { actor });
-                out.models.push(`${p.key}/${m.model_key}`);
+                if (await writeModelIfMatch(registry, modelOf(p, m), null, { actor })) out.models.push(`${p.key}/${m.model_key}`);
                 continue;
             }
             if (row.status !== 'active') {
@@ -173,13 +270,13 @@ async function seedPoolProviders({ registry, actor = 'system', env = process.env
                 const facts = {};
                 if (m.routing && JSON.stringify((row.metadata && row.metadata.routing) || null) !== JSON.stringify(m.routing)) facts.routing = m.routing;
                 if (m.service_tier && !(row.metadata && row.metadata.service_tier)) facts.service_tier = m.service_tier;
-                if (Object.keys(facts).length) await registry.upsertModel({ ...row, metadata: { ...(row.metadata || {}), ...facts } }, { actor });
+                if (Object.keys(facts).length) await writeModelIfMatch(registry, { ...row, metadata: { ...(row.metadata || {}), ...facts } }, row, { actor });
                 continue;
             }
             if (row.metadata && row.metadata.price_book) continue;    // the price book owns this price: it refreshes it
             if (row.cost.in_per_mtok != null && !cataloguePrice(row)) continue;   // a person's own price: it stays
             const next = modelOf(p, m);
-            await registry.upsertModel({
+            const input = {
                 ...next,
                 display_name: row.metadata?.owner_display_name ? row.display_name : next.display_name,
                 status: row.status,
@@ -187,7 +284,8 @@ async function seedPoolProviders({ registry, actor = 'system', env = process.env
                 max_output: row.max_output ?? next.max_output,
                 metadata: { ...row.metadata, ...next.metadata,
                     ...(row.metadata?.owner_content_tier ? { uncensored: row.metadata.uncensored, min_age: row.metadata.min_age } : {}) },
-            }, { actor });
+            };
+            if (!sameModel(row, input)) await writeModelIfMatch(registry, input, row, { actor });
         }
     }
     return out;
@@ -242,4 +340,4 @@ async function applyCatalogPrices({ registry, provider, actor = 'system' }) {
     return out;
 }
 
-module.exports = { seedPoolProviders, applyCatalogPrices, recordOf, modelOf, cataloguePrice };
+module.exports = { seedPoolProviders, applyCatalogPrices, recordOf, modelOf, cataloguePrice, sameModel, untouched, writeModelIfMatch };

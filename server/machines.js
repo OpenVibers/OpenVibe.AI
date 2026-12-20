@@ -117,7 +117,7 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
     }
 
     /** One `ai` command to a machine through Bot as the person (X-OV-Subject) → Bot's ack body; a refusal or a miss throws. */
-    async function post(machine, subject, value, { signal = null, timeoutMs = 120000 } = {}) {
+    async function post(machine, subject, value, { signal = null, timeoutMs = 120000, privatePayload = false } = {}) {
         const token = await tokenClient().getToken({ audience: 'openvibe.bot' });
         let res;
         try {
@@ -125,6 +125,7 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
                 method: 'POST',
                 headers: { ...headersFor(token, subject), 'Content-Type': 'application/json' },
                 body: JSON.stringify({ kind: 'ai', value, ms: Math.min(600000, Math.max(5000, timeoutMs)) }),
+                ...(privatePayload ? { redirect: 'error', cache: 'no-store' } : {}),
                 signal: signal || AbortSignal.timeout(Math.min(610000, timeoutMs + 10000)),
             });
         } catch (err) {
@@ -144,15 +145,16 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
      * Vectors from a model on one named machine (contracts 0.448.0: bot.command@1's ai value { model, input }; Link
      * v0.82.0 answers { model, embeddings, usage }). → { vectors, model, usage }, in the order of `input`.
      */
-    async function embed({ machine, subject, model, input, signal = null, timeoutMs = 60000 } = {}) {
+    async function embed({ machine, subject, model, input, signal = null, timeoutMs = 60000, privatePayload = false } = {}) {
         if (!enabled) throw new AiError(503, 'machine.unavailable', 'a person\'s own machine cannot be reached from this service (OV_BOT_INTERNAL_URL)');
         if (!MACHINE_RE.test(String(machine)) || !SUBJECT_RE.test(String(subject)) || !model) throw new AiError(422, 'credential.invalid', 'an embedding on a machine names a dev_ machine of a usr_ person and a model');
         // A text, or (plan 3.3b, CLIP) {text} / {image: base64} as Link's ai plugin 0.6.0 takes them; anything else is text.
         const texts = (Array.isArray(input) ? input : [input]).map((x) => (x && typeof x === 'object' && !Array.isArray(x) && (typeof x.image === 'string' || typeof x.text === 'string')
             ? (typeof x.image === 'string' ? { image: x.image } : { text: x.text }) : String(x == null ? '' : x)));
         if (!texts.length) return { vectors: [], model, usage: { input: 0, output: 0, cached: 0 } };
-        const body = await post(machine, subject, { model: String(model), input: texts }, { signal, timeoutMs });
+        const body = await post(machine, subject, { model: String(model), input: texts }, { signal, timeoutMs, privatePayload });
         const d = body.data || {};
+        if (privatePayload && d.model !== model) throw new AiError(502, 'machine.failed', 'the machine did not identify the requested model');
         if (!Array.isArray(d.embeddings) || d.embeddings.length !== texts.length || !d.embeddings.every((v) => Array.isArray(v) && v.length)) {
             throw new AiError(502, 'machine.failed', 'the machine gave no embeddings');
         }

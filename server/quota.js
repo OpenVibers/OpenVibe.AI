@@ -107,12 +107,21 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(scope_type, scope_id, "window", window_start, workflow_prefix)
         DO UPDATE SET requests = usage_counters.requests + excluded.requests, tokens = usage_counters.tokens + excluded.tokens, cost_usd = usage_counters.cost_usd + excluded.cost_usd`);
+    // Atomic conditional cost bump (10:40): the estimate lands only if the cap still holds
+    // at write time. Under PG concurrency two transactions can both READ cost 0 and pass
+    // the check above, but only the first conditional bump fits under the cap -- the loser
+    // updates zero rows and its whole reservation rolls back.
+    const bumpCostCapped = db.prepare(`UPDATE usage_counters SET requests = usage_counters.requests + 1, cost_usd = usage_counters.cost_usd + ?
+        WHERE scope_type = ? AND scope_id = ? AND "window" = ? AND window_start = ? AND workflow_prefix = ?
+        AND usage_counters.cost_usd + ? <= ? RETURNING scope_type`);
     const bumpFiles = db.prepare(`INSERT INTO usage_counters (scope_type, scope_id, "window", window_start, workflow_prefix, files, file_bytes)
         VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(scope_type, scope_id, "window", window_start, workflow_prefix)
         DO UPDATE SET files = usage_counters.files + excluded.files, file_bytes = usage_counters.file_bytes + excluded.file_bytes`);
 
-    const reserveTx = async (ctx) => await db.tx(async () => {
+    const reserveTx = async (ctx, costUsd = 0) => {
+        try {
+            return await db.tx(async () => {
         const qs = await applicable(ctx);
         const t = nowSec();
         let worst = null;
@@ -122,7 +131,9 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
             let reason = null;
             if (q.max_requests != null && c.requests + 1 > q.max_requests) reason = `${q.max_requests} requests per ${q.window}`;
             else if (q.max_tokens != null && c.tokens >= q.max_tokens) reason = `${q.max_tokens} tokens per ${q.window}`;
-            else if (q.max_cost_usd != null && c.cost_usd >= q.max_cost_usd) reason = `$${q.max_cost_usd} per ${q.window}`;
+            // With a cost estimate (10:13) the cap must hold for spent + estimate, so concurrent
+            // reservations see each other's dollars; without one the old at-cap check stands.
+            else if (q.max_cost_usd != null && (costUsd > 0 ? c.cost_usd + costUsd > q.max_cost_usd : c.cost_usd >= q.max_cost_usd)) reason = `$${q.max_cost_usd} per ${q.window}`;
             if (reason) {
                 const retryAfter = ws + WINDOWS[q.window] - t;
                 if (!worst || retryAfter > worst.retryAfter) worst = { q, cid, reason, retryAfter };
@@ -140,13 +151,49 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
             if (q.workflow_prefix) keys.set(`${q.scope_type}|${cid}|${q.window}|${q.workflow_prefix}`, { scope_type: q.scope_type, scope_id: cid, window: q.window, workflow_prefix: q.workflow_prefix, ws: windowStart(q.window, t) });
         }
         const counted = [...keys.values()];
-        for (const k of counted) await bump.run(k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix, 1, 0, 0);
+        // Capped counters move their dollars through the conditional bump (10:40); the
+        // read-check above is only the fast path now. Zero rows updated = a concurrent
+        // reservation took the budget first: throw so the whole transaction rolls back.
+        // Strictest cap wins (10:56): an exact quota and a wildcard quota for the same
+        // counter both apply -- keep the SMALLER max_cost_usd, never last-row-wins over
+        // unordered query results.
+        const quotaByKey = new Map();
+        for (const { q, cid } of qs) {
+            const key = `${q.scope_type}|${cid}|${q.window}|${q.workflow_prefix || ''}`;
+            const prev = quotaByKey.get(key);
+            if (!prev || (q.max_cost_usd != null && (prev.q.max_cost_usd == null || q.max_cost_usd < prev.q.max_cost_usd))) quotaByKey.set(key, { q, cid });
+        }
+        for (const k of counted) {
+            const hit = costUsd > 0 ? quotaByKey.get(`${k.scope_type}|${k.scope_id}|${k.window}|${k.workflow_prefix}`) : null;
+            if (hit && hit.q.max_cost_usd != null) {
+                await bump.run(k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix, 0, 0, 0);
+                const landed = await bumpCostCapped.get(costUsd, k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix, costUsd, hit.q.max_cost_usd);
+                if (!landed) {
+                    const denied = new Error('quota cost cap reached');
+                    denied.quotaDenied = { q: hit.q, cid: hit.cid, reason: `$${hit.q.max_cost_usd} per ${hit.q.window}`, retryAfter: k.ws + WINDOWS[hit.q.window] - t };
+                    throw denied;
+                }
+            } else {
+                await bump.run(k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix, 1, 0, costUsd);
+            }
+        }
         return { ok: true, quotas: counted };
-    });
+            });
+        } catch (err) {
+            if (err && err.quotaDenied) return { ok: false, ...err.quotaDenied };
+            throw err;
+        }
+    };
 
-    /** Check + count one request. Throws 429 quota.exceeded before any provider is touched. */
-    async function reserve(ctx) {
-        const r = await reserveTx(ctx);
+    /**
+     * Check + count one request. Throws 429 quota.exceeded before any provider is touched.
+     * `{ costUsd }` (10:13) additionally reserves estimated dollars atomically in the same
+     * transaction -- the estimate is bumped into every counter now, so a concurrent
+     * reservation is checked against spent + reserved, never the same empty budget twice;
+     * account() then reconciles the delta (actual - estimate) via `reservedCostUsd`.
+     */
+    async function reserve(ctx, { costUsd = 0 } = {}) {
+        const r = await reserveTx(ctx, Math.max(0, Number(costUsd) || 0));
         if (!r.ok) {
             throw new AiError(429, 'quota.exceeded', `quota exceeded for ${r.q.scope_type} ${r.cid}: ${r.reason}`, {
                 retry_after_seconds: Math.max(1, r.retryAfter), quota: { id: r.q.id, scope_type: r.q.scope_type, scope_id: r.cid, window: r.q.window },
@@ -270,13 +317,15 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         for (const a of tried) if (await has(a.provider_key)) covered += Math.max(0, Number(a.cost_usd) || 0);
         return Math.max(0, Number(cost) - covered);
     }
-    async function account(ctx, reserved, { provider, model, tokensIn = 0, tokensOut = 0, tokensCached = 0, cost = 0, attempts = null, writeUsage = true, runId = null, traceId = null, hold = null }) {
+    async function account(ctx, reserved, { provider, model, tokensIn = 0, tokensOut = 0, tokensCached = 0, cost = 0, attempts = null, writeUsage = true, runId = null, traceId = null, hold = null, reservedCostUsd = 0, unbilled = false }) {
         const tokens = tokensIn + tokensOut;
         const day = iso(clock.now()).slice(0, 10);
         let freeUsd = 0;
         const limitCost = await notCredited(provider, cost, attempts);
         await db.tx(async () => {
-            for (const r of reserved || []) await bump.run(r.scope_type, r.scope_id, r.window, r.ws, r.workflow_prefix, 0, tokens, limitCost);
+            // Reconcile a reserved estimate (10:13): the counter already carries
+            // reservedCostUsd from reserve(), so only the delta lands here (net = actual).
+            for (const r of reserved || []) await bump.run(r.scope_type, r.scope_id, r.window, r.ws, r.workflow_prefix, 0, tokens, limitCost - Math.max(0, Number(reservedCostUsd) || 0));
             if (writeUsage) await insDaily.run(day, `${ctx.requesterType}:${ctx.requesterId}`, ctx.attributionKey || '', ctx.workflowKey, provider || '', model || '', tokensIn, tokensOut, tokensCached, cost);
             // One reading per finished attempt per token kind, for Billing (server/usage-samples.js).
             if (writeUsage && runId) {
@@ -306,7 +355,13 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
             }
             await recordStats(day, attempts);
         });
-        if (tiers && hold) await tiers.settle(hold, { tokens: (Number(tokensIn) || 0) + (Number(tokensOut) || 0), usd: Math.max(0, (Number(cost) || 0) - freeUsd) });
+        if (tiers && hold) {
+            // Confirmed unbilled (10:40): nothing reached a billable provider call, so the
+            // hold goes back (release) instead of committing a zero settle that keeps the
+            // budget counted until expiry. A billed zero (free allowance) still settles.
+            if (unbilled) await tiers.release(hold);
+            else await tiers.settle(hold, { tokens: (Number(tokensIn) || 0) + (Number(tokensOut) || 0), usd: Math.max(0, (Number(cost) || 0) - freeUsd) });
+        }
     }
 
     /**

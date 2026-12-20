@@ -388,6 +388,8 @@ function load(env = process.env) {
         // Let routes fall back to the deterministic stub when every real provider fails.
         // Off in production: synthetic output must never stand in for a real answer there.
         stubFallback: bool(env.AI_STUB_FALLBACK, !isProduction),
+        // Live speech streaming (Review 5): default off; AI_AUDIO_STREAM=1 enables /v1/audio/stream.
+        audioStreamEnabled: bool(env.AI_AUDIO_STREAM, false),
 
         pricing: {
             table: pricing,
@@ -430,6 +432,8 @@ function load(env = process.env) {
         // ── Runs ──
         runs: {
             maxWaitMs: int(env.AI_MAX_WAIT_MS, 60000),
+            // The shortest Flex allowance a waiting caller gets (a test seam; production is 10 s).
+            flexMinBudgetMs: Math.max(0, int(env.AI_FLEX_MIN_BUDGET_MS, 10000)),
             maxConcurrent: Math.max(1, int(env.AI_MAX_CONCURRENT_RUNS, 4)),
             // Runs waiting for a slot: past either cap a new run is refused 429 queue.full + Retry-After.
             maxQueued: Math.max(1, int(env.AI_MAX_QUEUED_RUNS, 200)),

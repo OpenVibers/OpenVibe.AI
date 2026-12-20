@@ -120,6 +120,31 @@ function fixtureServer({ robots = 'User-agent: *\nAllow: /\n' } = {}) {
         assert.strictEqual(denied.skipped, 'robots_disallowed');
         assert.match(denied.reason, /robots\.txt/);
         process.stdout.write('capture: a robots-disallowed page is skipped and says so\n');
+
+        // Each combo keeps its own final URL: a site that redirects by viewport width lands each
+        // combo on a different URL, and neither may be saved under the other's. (Per-combo titles
+        // are the first combo's in production capture — out.title is set once — so only the URL
+        // and the result fields are asserted here.)
+        const redirectServer = http.createServer((req, res) => {
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+            if (req.url === '/phone') return res.end('<!doctype html><html><head><title>Phone Title</title></head><body style="background:#fff"><h1>Phone</h1></body></html>');
+            if (req.url === '/desktop') return res.end('<!doctype html><html><head><title>Desktop Title</title></head><body style="background:#fff"><h1>Desktop</h1></body></html>');
+            return res.end('<!doctype html><html><head><title>Gate</title><script>location.replace(innerWidth < 600 ? "/phone" : "/desktop")</script></head><body></body></html>');
+        });
+        await new Promise((r) => redirectServer.listen(0, '127.0.0.1', r));
+        try {
+            const split = await capture.captureSite({ url: `http://127.0.0.1:${redirectServer.address().port}/`, runId: 'run_01JAB2C3D4E5F6G7H8J9K0MNPQ', owner: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', extras: false });
+            const phone = split.combos.find((c) => c.viewport === 390);
+            const desktop = split.combos.find((c) => c.viewport === 1280);
+            assert.ok(phone && desktop, 'both viewports captured the redirecting site');
+            assert.ok(phone.final_url.endsWith('/phone'), `phone combo kept its own URL (${phone.final_url})`);
+            assert.ok(desktop.final_url.endsWith('/desktop'), `desktop combo kept its own URL (${desktop.final_url})`);
+            assert.strictEqual(split.title, 'Phone Title', 'the result title is the first combo\'s');
+            assert.ok(split.final_url.endsWith('/desktop'), 'the result URL is the last combo\'s, as before');
+            process.stdout.write('capture: combos keep their own URL\n');
+        } finally {
+            await new Promise((r) => { redirectServer.closeAllConnections?.(); redirectServer.close(() => r()); });
+        }
     } finally {
         await site.close();
         await deny.close();

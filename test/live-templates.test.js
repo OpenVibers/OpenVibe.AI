@@ -10,6 +10,7 @@ const { suite } = require('./helpers');
 const { PREPARE, POSTPROCESS } = require('../server/workflows/hooks');
 const { render } = require('../server/templates');
 const live = require('../server/workflows/live');
+const schemas = require('../server/schemas');
 
 const t = suite('live-templates');
 const tpl = (live.templates || []).find((x) => x.key === 'live.moments.pick');
@@ -122,6 +123,33 @@ t.test('the verifier (C09) reads the minute around the moment and only answers f
     assert.strictEqual(post({ json: { verdict: 'probably', unsupported: [] } }), null, 'a verdict outside the set is no answer');
     assert.strictEqual(post({ text: 'Looks fine to me!' }), null);
     assert.strictEqual(live.workflows.find((w) => w.key === 'live.moments.verify').cache_mode, 'none');
+});
+
+t.test('hero activities are grounded, constrained and additive to existing slogan outputs', () => {
+    const template = live.templates.find((x) => x.key === 'live.hero.slogans');
+    const workflow = live.workflows.find((x) => x.key === template.key);
+    const input = { global: 'Chat: coding and chatting. Public Rundown topics: robotics', streamers: [{ name: 'fixture', text: 'Robot racing' }] };
+    assert.strictEqual(schemas.validate(workflow.input_schema, input).valid, true, 'the old Live input shape still works');
+    const prompt = render(template.user_prompt, PREPARE[template.key](input).vars);
+    assert.match(prompt, /Public Rundown topics: robotics/);
+    assert.match(prompt, /Robot racing/);
+    assert.match(prompt, /"activities": \[ 12–24 distinct/);
+    assert.match(prompt, /1–4 words[^.]+first word Title-case/);
+    assert.match(prompt, /not brands, named games, companies, people, usernames, or places/);
+    const legacy = { audiences: ['curious neighbors'], quips: ['Something new is on.'] };
+    const phrases = ['Live coding', 'Robot racing', 'Late-night chatting', 'Speedrunning', 'Retro games', 'Wood carving', 'Trail hiking', 'Street photography', 'Music making', 'Keyboard building', 'Cooking dinner', 'Creative writing'];
+    const reply = { ...legacy, activities: phrases };
+    assert.strictEqual(schemas.validate(template.output_schema, reply).valid, true);
+    assert.strictEqual(schemas.validate(template.output_schema, { ...legacy, activities: null }).valid, true, 'strict provider schema lets evidence be insufficient');
+    assert.strictEqual(schemas.validate(workflow.output_schema, reply).valid, true);
+    assert.strictEqual(schemas.validate(workflow.output_schema, legacy).valid, true, 'legacy results do not become invalid');
+    for (const activities of [phrases.slice(0, 11), [...phrases, ...phrases, 'Drawing'], [...phrases.slice(1), 'a lowercase phrase'], [...phrases.slice(1), 'Making too many words here']]) {
+        assert.strictEqual(schemas.validate(workflow.output_schema, { ...legacy, activities }).valid, false);
+    }
+    const process = POSTPROCESS[template.key];
+    assert.deepStrictEqual(process({ json: { ...reply, activities: [...phrases, 'LIVE CODING'] } }), reply, 'case-independent duplicate activity is removed');
+    assert.deepStrictEqual(process({ json: { ...legacy, activities: phrases.slice(0, 11) } }), legacy, 'an undersized optional list does not discard working copy');
+    assert.deepStrictEqual(process({ json: legacy }), legacy);
 });
 
 t.test('slogans, the daily secret and the star render as Live rendered them', () => {

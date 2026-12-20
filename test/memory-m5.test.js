@@ -9,7 +9,7 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const http = require('http');
-const { boot, request, suite, privateKey, ISSUER } = require('./helpers');
+const { boot, request, suite, privateKey, ISSUER, trimProviders } = require('./helpers');
 
 const t = suite('memory-m5');
 const KEY = 'a'.repeat(64);
@@ -120,6 +120,7 @@ t.test('mem0, Letta and Zep: each adapter reads its stub API, and the key never 
         memoryTransport: transport,
         memoryLookup: lookup,
     });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         const put = async (provider, key, base) => {
             const r = await request(h.base, 'PUT', `/api/v1/memory/services/${provider}`, { tok: userToken(A), body: { key, base_url: base } });
@@ -183,6 +184,7 @@ t.test('a private or malformed base_url is refused at save and at sync, and the 
         memoryTransport: transport,
         memoryLookup: lookup,
     });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         const refusedSave = async (url) => {
             const before = transport.calls.length;
@@ -249,6 +251,7 @@ t.test('a private or malformed base_url is refused at save and at sync, and the 
 
 t.test('the portable file exports decrypted items, imports into another account, and round-trips', async () => {
     const h = await boot({ env: { AI_MEMORY_KEY: KEY, AI_CREDENTIALS_KEY: CRED } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
             { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code', scope: 'user' },
@@ -288,6 +291,7 @@ t.test('a shared store is readable only by its members, and the answer is never 
     const h = await boot({
         env: { AI_MEMORY_KEY: KEY, AI_CREDENTIALS_KEY: CRED, OV_OAUTH_CLIENT_SECRET: 'ai-secret', OV_NETWORK_INTERNAL_URL: stub.url, AI_EVENTS_URL: `${stub.url}/events`, AI_EVENTS_SUBSCRIBE: '0' },
     });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         assert.ok(h.memorySharing, 'sharing is wired when the Network client and Events are configured');
         await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [{ text: 'Team remembers the deploy order.', kind: 'procedure' }] } });

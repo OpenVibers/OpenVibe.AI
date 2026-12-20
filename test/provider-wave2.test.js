@@ -111,14 +111,11 @@ t.test('an OpenRouter offer can pin a provider and carry the tier, and drops fie
 
 let h;
 let seam;
-let slowSeam;
-let release;
 const provider = (body) => h.registry.upsertProvider({ kind: 'http', auth_mode: 'none', status: 'active', capabilities: ['chat', 'generate'], priority: 50, ...body });
 const model = (provider_key, model_key, cost, metadata = {}) => h.registry.upsertModel({ provider_key, model_key, status: 'active', cost, metadata, supports: { streaming: true } });
 
 t.test('boot with a seam provider and a fallback', async () => {
     seam = await seamServer(() => ({ text: 'answered', model: 'seam-model', usage: { input: 4, output: 2 } }));
-    slowSeam = await seamServer(() => new Promise((resolve) => { release = () => resolve({ text: 'slow answer', model: 'seam-model', usage: { input: 4, output: 2 } }); }));
     h = await boot({ env: { AI_STUB_FALLBACK: 'false' } });
     await provider({ key: 'fallback-open', base_url: seam.url, timeout_ms: 5000, metadata: {
         data_policy: { trains: false, training: false, retention: 'none' }, privacy: { label: 'private', wording: 'keeps nothing, trains on nothing', checked: '2026-11-10' },
@@ -174,17 +171,35 @@ t.test('a free tier that trains is overflow: after free no-train capacity, befor
 });
 
 t.test('a concurrency cap skips to the next offer, never errors', async () => {
-    await provider({ key: 'one-at-a-time', base_url: slowSeam.url, timeout_ms: 10000, metadata: { data_policy: { trains: false, retention: 'none' }, traits: { concurrency: 1, source: 'https://example.test/limits', checked: '2026-11-10' } } });
-    await model('one-at-a-time', 'm', { in_per_mtok: 0, out_per_mtok: 0 });
-    const route = { key: 'wave-cap', primary: { provider: 'one-at-a-time', model: 'm' }, fallbacks: [{ provider: 'fallback-open', model: 'm' }] };
-    const first = h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'first' }], maxTokens: 5 });
-    await new Promise((r) => setTimeout(r, 120));
-    const second = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'second' }], maxTokens: 5 });
-    assert.strictEqual(second.provider, 'fallback-open', 'the second request skips the busy provider');
-    assert.ok(second.explain.attempts.some((a) => a.provider === 'one-at-a-time' && /concurrency_cap/.test(a.error || '')), 'the cap is named');
-    release();
-    const done = await first;
-    assert.strictEqual(done.provider, 'one-at-a-time', 'the first call still finishes on the provider');
+    let markEntered;
+    let release;
+    const entered = new Promise((resolve) => { markEntered = resolve; });
+    const released = new Promise((resolve) => { release = resolve; });
+    const slowSeam = await seamServer(async () => {
+        markEntered();
+        await released;
+        return { text: 'slow answer', model: 'seam-model', usage: { input: 4, output: 2 } };
+    });
+    let first;
+    try {
+        await provider({ key: 'one-at-a-time', base_url: slowSeam.url, timeout_ms: 10000, metadata: { data_policy: { trains: false, retention: 'none' }, traits: { concurrency: 1, source: 'https://example.test/limits', checked: '2026-11-10' } } });
+        await model('one-at-a-time', 'm', { in_per_mtok: 0, out_per_mtok: 0 });
+        const route = { key: 'wave-cap', primary: { provider: 'one-at-a-time', model: 'm' }, fallbacks: [{ provider: 'fallback-open', model: 'm' }] };
+        first = h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'first' }], maxTokens: 5 });
+        // Start the second call only once the first is held by the fake provider.
+        await Promise.race([entered, first.then(() => assert.fail('the first call finished without reaching the slow provider'))]);
+        const second = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'second' }], maxTokens: 5 });
+        assert.strictEqual(second.provider, 'fallback-open', 'the second request skips the busy provider');
+        assert.ok(second.explain.attempts.some((a) => a.provider === 'one-at-a-time' && /concurrency_cap/.test(a.error || '')), 'the cap is named');
+        release();
+        const done = await first;
+        assert.strictEqual(done.provider, 'one-at-a-time', 'the first call still finishes on the provider');
+        await provider({ key: 'one-at-a-time', base_url: slowSeam.url, status: 'disabled' });   // out of the later tests' way
+    } finally {
+        release();
+        await first?.catch(() => {}); // drain the held call without masking a test failure
+        await slowSeam.close();
+    }
 });
 
 t.test('a free allowance leads while it lasts, and stops at its end date', async () => {
@@ -218,6 +233,7 @@ t.test('an uncensored offer (Sable) answers only the 18+ policy, never a standar
 t.test('a caller may name its data policy, and a bad one is refused', async () => {
     const bad = await request(h.base, 'POST', '/api/v1/generate', { tok: token('svc', ALL), body: { prompt: 'hi', options: { data_policy: 'nonsense' } } });
     assert.strictEqual(bad.status, 422, bad.text);
+    await h.stop();
 });
 
 t.test('the Exchange API accepts service_tier flex and a data policy', async () => {

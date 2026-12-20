@@ -124,15 +124,32 @@ function createFetcher(config, { transport = null } = {}) {
                 lookup: internal ? undefined : safeLookup,
                 timeout: timeoutMs,
             });
-            const fail = (err) => { try { req.destroy(); } catch { /* */ } reject(err); };
+            let out = null;
+            let settled = false;
             const onAbort = () => fail(new AiError(409, 'run.cancelled', 'cancelled'));
-            if (signal) { if (signal.aborted) return onAbort(); signal.addEventListener('abort', onAbort, { once: true }); }
             const timer = setTimeout(() => fail(new AiError(502, 'source.unavailable', `fetch timed out after ${timeoutMs}ms`)), timeoutMs);
-            const done = (fn) => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); fn(); };
-            req.on('timeout', () => done(() => fail(new AiError(502, 'source.unavailable', 'fetch timed out'))));
-            req.on('error', (err) => done(() => reject(err.code === 'EADDRNOTPUBLIC'
+            const done = (fn) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                signal?.removeEventListener('abort', onAbort);
+                fn();
+            };
+            const fail = (err) => done(() => {
+                // Destroy is asynchronous: even a writer that has not opened yet can
+                // create the path. Reject after it has closed so the caller can unlink it.
+                if (out && !out.closed) {
+                    out.once('close', () => reject(err));
+                    out.destroy();
+                } else {
+                    reject(err);
+                }
+                req.destroy();
+            });
+            req.on('timeout', () => fail(new AiError(502, 'source.unavailable', 'fetch timed out')));
+            req.on('error', (err) => fail(err.code === 'EADDRNOTPUBLIC'
                 ? new AiError(422, 'fetch.refused', err.message)
-                : new AiError(502, 'source.unavailable', `fetch failed: ${err.message}`))));
+                : new AiError(502, 'source.unavailable', `fetch failed: ${err.message}`)));
             req.on('response', (res) => {
                 if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
                     res.resume();
@@ -144,22 +161,45 @@ function createFetcher(config, { transport = null } = {}) {
                     err.upstreamStatus = res.statusCode;   // a caller can tell "gone" from "down" (file-inputs does)
                     return done(() => reject(err));
                 }
+                const tooLarge = (observedBytes) => Object.assign(
+                    new AiError(413, 'source.too_large', `source is larger than ${maxBytes} bytes`),
+                    { observedBytes },
+                );
                 const declared = Number(res.headers['content-length']);
-                if (Number.isFinite(declared) && declared > maxBytes) { res.resume(); return done(() => reject(new AiError(413, 'source.too_large', `source is larger than ${maxBytes} bytes`))); }
+                if (Number.isFinite(declared) && declared > maxBytes) { res.resume(); return done(() => reject(tooLarge(declared))); }
                 let bytes = 0;
                 const chunks = [];
-                const out = toFile ? fs.createWriteStream(toFile) : null;
+                out = toFile ? fs.createWriteStream(toFile) : null;
+                out?.on('error', (err) => fail(err.code === 'ENOSPC' || err.code === 'EDQUOT'
+                    ? new AiError(503, 'media.no_space', 'not enough free disk to download media right now')
+                    : new AiError(503, 'media.write_failed', 'could not write downloaded media')));
+                out?.on('drain', () => { if (!settled) res.resume(); });
                 res.on('data', (c) => {
+                    if (settled) return;
                     bytes += c.length;
-                    if (bytes > maxBytes) { res.destroy(); if (out) out.destroy(); return done(() => reject(new AiError(413, 'source.too_large', `source is larger than ${maxBytes} bytes`))); }
-                    if (out) out.write(c); else chunks.push(c);
+                    if (bytes > maxBytes) return fail(tooLarge(bytes));
+                    if (out) {
+                        if (!out.write(c)) res.pause();
+                    } else {
+                        chunks.push(c);
+                    }
                 });
-                res.on('error', (err) => done(() => reject(new AiError(502, 'source.unavailable', err.message))));
+                res.on('error', (err) => fail(new AiError(502, 'source.unavailable', err.message)));
                 res.on('end', () => {
+                    if (settled) return;
                     const finish = () => done(() => resolve({ contentType: String(res.headers['content-type'] || ''), bytes, buffer: out ? null : Buffer.concat(chunks), file: toFile || null }));
-                    if (out) out.end(finish); else finish();
+                    if (out) {
+                        out.once('close', finish);
+                        out.end();
+                    } else {
+                        finish();
+                    }
                 });
             });
+            if (signal) {
+                if (signal.aborted) return onAbort();
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
             req.end();
         });
     }

@@ -4,7 +4,7 @@
 // over down its offer list. When nothing can answer, the problem is 503 ai.resting with a human sentence and
 // Retry-After, not a bare provider.unavailable.
 const assert = require('assert');
-const { boot, request, token, suite, seamServer, ALL } = require('./helpers');
+const { boot, request, token, suite, seamServer, ALL, trimProviders } = require('./helpers');
 const { AiError, sendError } = require('../server/util');
 
 const t = suite('provider-exhausted');
@@ -25,6 +25,7 @@ t.test('402 Insufficient Balance opens the circuit at once, fails over, and neve
         AI_PROVIDER: 'openai', AI_BASE_URL: `${paid.url}/v1`, AI_API_KEY: 'test-key', AI_MODEL: 'paid-model',
         AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_LOCAL_LLM_TIMEOUT_MS: '5000',
     } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     const route = await h.registry.resolveRoute('default.chat');
     const logs = [];
     const ask = (signal) => h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'summarise this' }], maxTokens: 60, timeoutMs: 3000 }, { routeKey: route.key, routeVersion: route.version, logRequest: (e) => logs.push(e) });
@@ -85,6 +86,7 @@ t.test('an OpenAI-style 429 insufficient_quota is exhausted too, not ordinary ra
         AI_PROVIDER: 'openai', AI_BASE_URL: `${paid.url}/v1`, AI_API_KEY: 'test-key', AI_MODEL: 'paid-model',
         AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_LOCAL_LLM_TIMEOUT_MS: '5000',
     } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     const route = await h.registry.resolveRoute('default.chat');
     const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 30, timeoutMs: 3000 }, { routeKey: route.key });
     assert.strictEqual(out.provider, 'local');
@@ -109,6 +111,7 @@ t.test('the local model is short text only, capped, and one request at a time', 
         AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_LOCAL_LLM_TIMEOUT_MS: '5000',
         AI_LOCAL_LLM_MAX_TOKENS: '256', AI_LOCAL_LLM_CONCURRENCY: '1',
     } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     const route = await h.registry.resolveRoute('default.chat');
     const req = { messages: [{ role: 'user', content: 'summarise' }], maxTokens: 600, timeoutMs: 3000 };
 
@@ -166,6 +169,7 @@ t.test('work only the local model may do waits its turn: private data and embedd
         };
     };
     let h = await boot({ env });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     let { ask, embed } = await run(h);
     const first = embed('page one');
     while (!active) await new Promise((r) => setTimeout(r, 5));
@@ -179,6 +183,7 @@ t.test('work only the local model may do waits its turn: private data and embedd
     await h.stop();
 
     h = await boot({ env: { ...env, AI_LOCAL_LLM_WAIT_MS: '40' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
     ({ ask, embed } = await run(h));
     let free; held = new Promise((r) => { free = r; });
     const busy = ask('private D');
