@@ -106,6 +106,7 @@ EXAMPLES['chat.profile'] = EXAMPLES['live.chat.profile'];
 EXAMPLES['chat.person-memory'] = { level: 'day', period: '2026-11-10', prior_summary: '', sources_text: '[{"message":"hello chat","timestamp":"2026-11-10 12:00:00","stream_id":1}]' };
 EXAMPLES['live.person.overview'] = { as_streamer: 'Codes rust late at night.', as_chatter: 'Jokes about croutons.' };
 EXAMPLES['live.stream.titles'] = { summaries: ['Fixed a borrow checker bug live', 'Built a robot arm and it waved'] };
+EXAMPLES['live.clip.title'] = { draft: 'cat falls off desk lol', context: 'Stream: Cozy desk setup Friday (games) · Said in the clip: the cat walked across the desk and knocked a mug over · On screen: a cat on a desk next to a fallen mug' };
 EXAMPLES['live.moments.rank'] = { vods: [{ title: 'Rust night', overview: 'the build finally compiles', views: 30, clips: 2, peak_viewers: 5 }, { title: 'Chill', overview: 'sitting at a desk', views: 3, clips: 0, peak_viewers: 1 }], want: 2 };
 EXAMPLES['live.hero.slogans'] = { global: 'Chat argued about croutons all day.', users: [{ name: 'goosely', text: 'always defends croutons' }], streamers: [{ name: 'ann', text: 'codes rust at night' }], vods: [{ name: 'Rust night', text: 'the build finally compiles' }], usernames: ['goosely', 'ann'], count: 20 };
 EXAMPLES['live.easter_egg'] = { vibe: 'croutons' };
@@ -137,7 +138,9 @@ const t = suite('workflows');
 const HAS_FFMPEG = require('child_process').spawnSync('ffprobe', ['-version']).status === 0;
 let h;
 let media;
-const tok = token('live', ALL);
+// The helper's 300s token life is shorter than this suite under load (every seeded workflow runs end to
+// end); mint one that outlives the suite or the later groups fail with token.expired.
+const tok = token('live', ALL, { exp: Math.floor(Date.now() / 1000) + 14400 });
 
 t.test('boot seeds every required workflow key', async () => {
     const fixture = require('fs').readFileSync(require('path').join(__dirname, 'fixtures', 'media-analysis.mp4'));

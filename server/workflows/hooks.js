@@ -203,6 +203,12 @@ const PREPARE = {
     'live.stream.titles'(input) {
         return { vars: { list: input.summaries.map((t, i) => `${i}. ${String(t).replace(/\s+/g, ' ').slice(0, 200)}`).join('\n') } };
     },
+    'live.clip.title'(input) {
+        return { vars: {
+            draft: String(input.draft || '').replace(/\s+/g, ' ').trim().slice(0, 200) || '(none yet)',
+            context: String(input.context || '').replace(/\s+/g, ' ').trim().slice(0, 1500) || '(nothing known)',
+        } };
+    },
     'live.moments.rank'(input) {
         const vods = input.vods || [];
         const list = vods.map((v, i) => `${i}. [${v.views || 0} views · ${v.clips || 0} clips · peak ${v.peak_viewers || 0}] "${String(v.title || '').replace(/\s+/g, ' ').trim().slice(0, 70)}" — ${String(v.overview || '').replace(/\s+/g, ' ').trim().slice(0, 260) || '(no summary)'}`).join('\n');
@@ -578,6 +584,14 @@ const POSTPROCESS = {
         const titles = arr.filter((x) => x && Number.isInteger(Number(x.index)) && Number(x.index) >= 0 && Number(x.index) < input.summaries.length && x.title)
             .map((x) => ({ index: Number(x.index), title: String(x.title).replace(/^["'\s]+|["'\s]+$/g, '').slice(0, 80) }));
         return { titles };
+    },
+    'live.clip.title'(r) {
+        const j = r.json || parseJsonLoose(r.text);
+        let t = j && typeof j.title === 'string' ? j.title : (r.text || '');
+        t = String(t).replace(/^\s*["'`]+/, '').replace(/["'`.\s]+$/, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const words = t.split(' ').filter(Boolean);
+        if (words.length > 8) t = words.slice(0, 8).join(' ');
+        return t ? { title: t } : null;
     },
     'live.moments.rank'(r, input) {
         const j = r.json || parseJsonLoose(r.text);
