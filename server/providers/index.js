@@ -293,6 +293,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     const localLimit = Math.max(1, (config.localLlm && config.localLlm.concurrency) || 1);
     // Per-provider in-flight calls, for the concurrency cap a provider states (IteraCompute: 1 per account).
     const activeCalls = new Map();
+    // Half-open probes are single-flight per process (FIX AI#956): while one request is probing a
+    // recovered circuit, concurrent executes see it as still open and fall back instead of each
+    // spending their own probe against the recovering upstream.
+    const probesInFlight = new Set();
     let localActive = 0;
     // Work only the local model may do waits its turn (2026-12-06): private data has nowhere else to go, and another model's vectors cannot be
     // compared with the stored ones. While Search embedded its backlog, every private request was refused within half a second.
@@ -1658,7 +1662,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     // earlier attempt is never dispatched to by a later fallback.
     const candidates = (...args) => runWithMemo(() => candidatesPlanned(...args));
 
-    async function skipReason(p, a, features, model = undefined, { readOnly = false } = {}) {
+    async function skipReason(p, a, features, model = undefined, { readOnly = false, claimProbe = false, probeHolder = null } = {}) {
         if (!p || !a) return 'unknown_provider';
         if (p.status !== 'active') return 'disabled';
         // Read the current model state even on pinned/default routes: a sync retirement or owner switch
@@ -1675,6 +1679,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             if (h.failure_class === 'balance' || h.exhausted_at) return 'exhausted';
             if (h.failure_class === 'auth') return 'key_refused';
             return 'circuit_open';
+        }
+        if (h.state === 'half_open') {
+            const pk = `${p.key}\0${model ? String(model) : ''}`;
+            if (probesInFlight.has(pk)) return 'circuit_open';
+            if (claimProbe) { probesInFlight.add(pk); if (probeHolder) probeHolder.key = pk; }
         }
         return null;
     }
@@ -2469,7 +2478,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     continue;
                 }
             }
-            const why = await skipReason(p, a, features, model);
+            const probeHolder = {};
+            const why = await skipReason(p, a, features, model, { claimProbe: true, probeHolder });
+            const releaseProbe = () => { if (probeHolder.key) { probesInFlight.delete(probeHolder.key); probeHolder.key = null; } };
             if (why) {
                 if (why === 'exhausted' || why === 'circuit_open' || why === 'key_refused') resting = true;
                 statFor(c.provider).skipped++;
@@ -2487,6 +2498,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 tried.push({ provider: c.provider, skipped: 'unsupported' });
                 attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: 'the local model is not offered this job' });
                 if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'unsupported' });
+                releaseProbe();
                 continue;
             }
             let holdsLocal = false;
@@ -2507,10 +2519,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 tried.push({ provider: c.provider, skipped: 'busy' });
                 attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: 'the local model is busy with another answer' });
                 if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'busy' });
+                releaseProbe();
                 continue;
             }
             // L36 Y7: the fallback chain stops after three providers.
-            if (attemptsMade >= maxAttempts) break;
+            if (attemptsMade >= maxAttempts) { releaseProbe(); break; }
             attemptsMade += 1;
             rateGate.take(p, model);
             // Claim the local slot and the provider's concurrency slot synchronously, before any await, so two
@@ -2725,6 +2738,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 }
             }
             } finally {
+                releaseProbe();
                 if (local) releaseLocal();
                 if (concurrencyCap != null) activeCalls.set(c.provider, Math.max(0, (activeCalls.get(c.provider) || 1) - 1));
             }
