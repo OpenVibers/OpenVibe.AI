@@ -77,9 +77,17 @@ async function nonemptyTables(db, tables) {
 async function prepareBaseline(db) {
     const tables = (await db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").all()).map((r) => r.tablename);
     const nonempty = await nonemptyTables(db, tables);
-    // Every sequence, used or not: an unused-at-baseline sequence must restart on restore even though its
-    // table is empty at both ends and so is not truncated (insert/delete and nextval-only both leak it).
-    const seqs = await db.prepare('SELECT sequencename, last_value, start_value FROM pg_sequences').all();
+    // Every public sequence with its exact pending state, used or not: an unused-at-baseline sequence must
+    // restart on restore even though its table is empty at both ends and so is not truncated (insert/delete
+    // and nextval-only both leak it), and a preset first value (is_called false) must survive as preset.
+    // Read from the sequence relation itself: pg_sequences.last_value is not the pending value when the
+    // sequence was never called, and unscoped names can resolve to another schema's sequence.
+    const seqNames = (await db.prepare("SELECT sequencename FROM pg_sequences WHERE schemaname = 'public' ORDER BY 1").all()).map((r) => r.sequencename);
+    const seqs = [];
+    for (const sequencename of seqNames) {
+        const row = await db.prepare(`SELECT last_value, is_called FROM public.${ident(sequencename)}`).get();
+        seqs.push({ sequencename, last_value: row ? row.last_value : null, is_called: row ? !!row.is_called : false });
+    }
     await db.prepare('CREATE SCHEMA IF NOT EXISTS _ov_baseline').run();
     if (nonempty.length) await db.exec(nonempty.map((t) => `CREATE TABLE _ov_baseline.${ident(t)} AS TABLE public.${ident(t)}`).join(';\n'));
     return { nonempty, seqs, schema: await schemaSignature(db) };
@@ -96,9 +104,7 @@ async function restoreBaseline(db, backup) {
         "SET session_replication_role = 'replica'",
         ...(truncate.length ? [`TRUNCATE TABLE ${truncate.map((t) => `public.${ident(t)}`).join(', ')} RESTART IDENTITY CASCADE`] : []),
         ...backup.nonempty.map((t) => `INSERT INTO public.${ident(t)} OVERRIDING SYSTEM VALUE SELECT * FROM _ov_baseline.${ident(t)}`),
-        ...backup.seqs.map((s) => s.last_value != null
-            ? `SELECT setval('${String(s.sequencename).replace(/'/g, "''")}', ${Number(s.last_value)}, true)`
-            : `SELECT setval('${String(s.sequencename).replace(/'/g, "''")}', ${Number(s.start_value)}, false)`),
+        ...backup.seqs.map((s) => `SELECT setval('public.${ident(s.sequencename)}', ${Number(s.last_value)}, ${s.is_called})`),
         "SET session_replication_role = 'origin'",
     ].join(';\n') + ';';
     await db.exec(statement);
