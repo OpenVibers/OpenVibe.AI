@@ -71,6 +71,54 @@ t.test('the same revision key reuses one queued/running run; a different revisio
     assert.notStrictEqual(other.body.run.id, first.body.run.id, 'a new revision runs under its own key');
 });
 
+t.test('a cancelled no-retention run recovers with fresh input, idempotently and boundedly', async () => {
+    const input = { site: 'blog', url: 'https://openvibe.blog/p/recover', revision: 'rev-r1', title: 'Recovery', text: 'Tailscale Funnel' };
+    const body = { workflow: 'network.term_discovery', input, idempotency_key: 'term-discovery:recover-r1', data_policy: 'private' };
+    const first = await request(h.base, 'POST', '/api/v1/runs', { tok: CAP, body });
+    assert.strictEqual(first.status, 202, first.text);
+    const oldId = first.body.run.id;
+    const cancelled = await request(h.base, 'POST', `/api/v1/runs/${oldId}/cancel`, { tok: CAP });
+    assert.strictEqual(cancelled.body.run.status, 'cancelled');
+    const replay = await request(h.base, 'POST', '/api/v1/runs', { tok: CAP, body });
+    assert.strictEqual(replay.status, 200, replay.text);
+    assert.strictEqual(replay.body.run.id, oldId);
+    assert.strictEqual(replay.body.run.status, 'cancelled');
+    const refused = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry`, { tok: CAP });
+    assert.strictEqual(refused.status, 409);
+    assert.strictEqual(refused.body.code, 'run.input_not_retained');
+    const recovered = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input } });
+    assert.strictEqual(recovered.status, 201, recovered.text);
+    assert.strictEqual(recovered.body.run.status, 'succeeded', JSON.stringify(recovered.body.run.error));
+    assert.notStrictEqual(recovered.body.run.id, oldId);
+    assert.strictEqual(recovered.body.run.retry_of, oldId);
+    const child = await h.db.prepare('SELECT input, options FROM runs WHERE id = ?').get(recovered.body.run.id);
+    assert.ok(!child.input.includes('Tailscale Funnel'));
+    assert.ok(child.input.includes('not_retained'));
+    assert.strictEqual(JSON.parse(child.options).input_retained, false, 'recovery still keeps no publisher input');
+    const again = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input } });
+    assert.strictEqual(again.body.run.id, recovered.body.run.id, 'same fresh input replays the same recovery run');
+    assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs WHERE retry_of = ?').get(oldId)).n, 1, 'one recovery run per source and fresh input');
+
+    // A lineage that keeps getting cancelled stops after three fresh-input recoveries.
+    await h.registry.upsertProvider({ key: 'private-local', metadata: { local: true, paid: false, billing_profile: 'free', delay_ms: 2000 } }, { actor: 'test' });
+    const boundInput = { site: 'blog', url: 'https://openvibe.blog/p/bound', revision: 'rev-r2', title: 'Bound', text: 'WebRTC' };
+    const boundBody = { workflow: 'network.term_discovery', input: boundInput, idempotency_key: 'term-discovery:recover-r2', data_policy: 'private' };
+    const opened = await request(h.base, 'POST', '/api/v1/runs', { tok: CAP, body: boundBody });
+    assert.strictEqual(opened.status, 202, opened.text);
+    let current = opened.body.run.id;
+    assert.strictEqual((await request(h.base, 'POST', `/api/v1/runs/${current}/cancel`, { tok: CAP })).body.run.status, 'cancelled');
+    for (let i = 1; i <= 3; i++) {
+        const next = await request(h.base, 'POST', `/api/v1/runs/${current}/retry`, { tok: CAP, body: { input: boundInput } });
+        assert.strictEqual(next.status, 202, `retry ${i}: ${next.text}`);
+        current = next.body.run.id;
+        assert.strictEqual((await request(h.base, 'POST', `/api/v1/runs/${current}/cancel`, { tok: CAP })).body.run.status, 'cancelled');
+    }
+    const limited = await request(h.base, 'POST', `/api/v1/runs/${current}/retry`, { tok: CAP, body: { input: boundInput } });
+    assert.strictEqual(limited.status, 409, limited.text);
+    assert.strictEqual(limited.body.code, 'run.retry_limit');
+    await h.registry.upsertProvider({ key: 'private-local', metadata: { local: true, paid: false, billing_profile: 'free', delay_ms: 150 } }, { actor: 'test' });
+});
+
 t.test('cleanup', async () => { await h.stop(); });
 
 t.run();

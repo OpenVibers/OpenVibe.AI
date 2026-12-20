@@ -38,6 +38,9 @@ const privacy = require('./exchange/privacy');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'cached']);
 const QUEUE_RETRY_AFTER_S = 5;
+// A no-retention workflow keeps no input, so a failed or cancelled run recovers only when its owner supplies fresh
+// input. Bound the retry lineage so a broken caller cannot loop recovery forever.
+const MAX_FRESH_INPUT_RETRIES = 3;
 const newRunId = () => `run_${ids.ulid()}`;
 // The runs whose price the API route computes and the run holds on the tier budgets: a deep dive and a video analysis.
 const PRICED_RUNS = new Set(['design.deep_dive', 'research.deep_dive', 'video.analyze']);
@@ -1528,17 +1531,46 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return await get(id);
     }
 
-    async function retry(id, principal, { trace = null, requestId = null, principalHas, shadowIngress = false } = {}) {
+    async function retry(id, principal, { trace = null, requestId = null, principalHas, shadowIngress = false, input: freshInput } = {}) {
         const row = await getRow(id);
         if (!row) throw new AiError(404, 'run.not_found', 'no such run');
         assertOwner(row, principal, 'ai.workflow.manage', principalHas);
         if (!['failed', 'cancelled'].includes(row.status)) throw new AiError(409, 'run.not_retryable', `only failed or cancelled runs can be retried (this one is ${row.status})`);
         const opts = parseJson(row.options, {});
-        if (opts.input_retained === false) throw new AiError(409, 'run.input_not_retained', 'this run did not keep its input (inline media or a passthrough prompt); submit it again');
+        let input;
+        let idempotencyKey;
+        if (opts.input_retained === false) {
+            if (freshInput === undefined) throw new AiError(409, 'run.input_not_retained', 'this run did not keep its input (inline media or a passthrough prompt); submit it again with the input');
+            // Count the whole retry lineage (including this source run); allow at most MAX_FRESH_INPUT_RETRIES recoveries.
+            const lineage = await db.prepare(`WITH RECURSIVE chain(id, retry_of) AS (
+                SELECT id, retry_of FROM runs WHERE id = ?
+                UNION ALL
+                SELECT r.id, r.retry_of FROM runs r JOIN chain c ON r.id = c.retry_of
+            ) SELECT COUNT(*)::int AS n FROM chain`).get(id);
+            if (Number(lineage && lineage.n) > MAX_FRESH_INPUT_RETRIES) {
+                throw new AiError(409, 'run.retry_limit', `a run without retained input can be retried with fresh input at most ${MAX_FRESH_INPUT_RETRIES} times`);
+            }
+            // Idempotent per source run and fresh input: the same retry replays the same recovery run; a different
+            // fresh input from the same source is bounded too.
+            const recoveryKey = `retry:${sha256(`${id}\n${stableStringify(freshInput)}`).slice(0, 48)}`;
+            const existingRecovery = await db.prepare('SELECT 1 AS x FROM runs WHERE requester_type = ? AND requester_id = ? AND idempotency_key = ?')
+                .get(principal.subject.type, principal.subject.id, recoveryKey);
+            if (!existingRecovery) {
+                const siblings = await db.prepare('SELECT COUNT(*)::int AS n FROM runs WHERE retry_of = ?').get(id);
+                if (Number(siblings && siblings.n) >= MAX_FRESH_INPUT_RETRIES) {
+                    throw new AiError(409, 'run.retry_limit', `a run without retained input can be recovered at most ${MAX_FRESH_INPUT_RETRIES} times`);
+                }
+            }
+            input = freshInput;
+            idempotencyKey = recoveryKey;
+        } else {
+            input = parseJson(row.input, {});
+        }
         return await create({
-            workflow: row.workflow_key, input: parseJson(row.input, {}), target: parseJson(row.target, null) || undefined,
+            workflow: row.workflow_key, input, target: parseJson(row.target, null) || undefined,
             attribution: parseJson(row.attribution, null) || undefined, on_behalf_of: parseJson(row.on_behalf_of, null) || undefined,
             route: opts.pinned_offer || undefined,
+            ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
             ...(opts.task_choice ? { task: opts.task_choice.task.name, choice: opts.task_choice.choice } : {}),
             options: { ...opts, cache: false },
         }, principal, { trace, requestId, retryOf: id, shadowIngress });

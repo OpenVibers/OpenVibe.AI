@@ -40,7 +40,8 @@ const workflow = {
     steps: [{ kind: 'llm', template: 'network.term_discovery', operation: 'generate', output: 'json', params: { max_tokens: 600, temperature: 0.1, timeout_ms: 30000 } }],
     cache_mode: 'none',
     // The page text is never kept on the run record; Network also sends data_policy: 'private' with each run so only
-    // offers that keep nothing and train on nothing (or OpenVibe's own deployment) are eligible providers.
+    // offers that keep nothing and train on nothing (or OpenVibe's own deployment) are eligible providers. A failed or
+    // cancelled run recovers through retry with fresh publisher input (still unretained), idempotently and bounded.
     metadata: { effort: 'low', retain_input: false },
 };
 /** The route's pool settings (seed.js): cheapest healthy structured offer, small extraction budget. */
