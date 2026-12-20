@@ -502,8 +502,8 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
      * The seller ledger for one served request. Credits are recorded in integer micro-credits (1 credit = 1,000,000).
      *   - a run whose requester is the offer's owner, or an account merged into it, is self-served: 0 credits, labelled;
      *   - a new/free-tier machine's tokens are `free`;
-     *   - verified tokens are `pending` until the requester's own Balance was charged in the same request (then
-     *     `spendable`, with the charge id); until requester charging exists they never become spendable;
+     *   - verified tokens are `pending` until the requester's own Balance charge settles in the same request (then
+     *     `spendable`, with the charge id — see markSpendable);
      *   - until the machine has `trustDays` of verified service a seller earns at most the daily cap;
      *   - a volunteer (price 0) earns kudos instead, never cash.
      */

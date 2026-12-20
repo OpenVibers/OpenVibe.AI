@@ -103,9 +103,10 @@ for verified tokens.
 
 - **Self-dealing is zero.** A run whose requester is the offer's owner, or an account merged into it (Network
   `identity.subject.resolve`), is `self_served`: 0 credits, labelled in the receipt and in `/sell`.
-- **Pending, not spendable.** Credits are earned only against a charge to the requester's Balance in the same request.
-  Until requester charging exists, every verified row is `pending`; `spendable` is reserved for a future Balance charge
-  id. `/sell` shows both and says plainly that pending credits cannot be spent.
+- **Pending until charged, then spendable.** Credits are earned only against a charge to the requester's Balance in the same request.
+  A verified row starts `pending`; once Billing settles that charge (its journal id recorded on the row), the row becomes
+  `spendable`. Free, self-served and capped rows never become spendable. `/sell` shows both totals and says plainly that
+  pending credits cannot be spent.
 - **Daily cap until trusted.** Until a machine has 7 days of verified service (`AI_COMMUNITY_TRUST_DAYS`), its seller
   earns at most `AI_COMMUNITY_DAILY_CAP_CREDITS` (100) a day; the row is `capped` when the cap binds.
 - **Reputation resets on failures.** A canary/spot failure rate over 10% sets reputation to 0; a failed offer is 0.

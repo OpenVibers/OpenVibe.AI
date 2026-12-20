@@ -1204,7 +1204,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // verified against this exact run before anything flips.
             const evidence = settlementPromotes(settled);
             if (evidence && requestId && community && typeof community.markSpendable === 'function') {
-                try { await community.markSpendable({ runId: requestId, chargeId: evidence.journalId }); } catch { /* bookkeeping only; the settle already landed */ }
+                try { await community.markSpendable({ runId: requestId, chargeId: evidence.journalId }); } catch (perr) {
+                    // The settle landed but promotion did not: losing it strands earned credits pending
+                    // forever. Keep durable retry evidence under the same body/key — the settlement loop
+                    // replays the settle idempotently and its settled hook promotes then (AI#960 review).
+                    log.warn(`[credits] spendable promotion for run ${requestId} failed after settlement; queued for recovery: ${perr && perr.message}`);
+                    try { if (typeof credit.queueSettleRecovery === 'function') await credit.queueSettleRecovery(perr); }
+                    catch (qerr) { log.warn(`[credits] queue settle recovery for run ${requestId} failed: ${qerr && qerr.message}`); }
+                }
             }
             return settled;
         } catch (err) {

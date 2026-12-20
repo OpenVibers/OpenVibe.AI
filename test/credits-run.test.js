@@ -529,6 +529,33 @@ t.test('a provider failure before the first token releases the hold', async () =
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+t.test('a promotion failure after an inline settle keeps durable recovery evidence (AI#960 review)', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up);
+        const session = h.credits.begin({ requestId: 'req_promo_recovery_1', ctx: { runId: 'run_promo_recovery', requesterType: 'app', requesterId: APP, appId: APP, projectId: PRJ }, input: { messages: [{ role: 'user', content: 'hello' }] } });
+        assert.ok(session, 'a payer session begins');
+        await session.onRoute({ resolved_model: 'org/model@r1', revision: 'r1', deployment: 'up', provider_access: 'OWN_DEPLOYMENT', rate_version: 'retail-1' },
+            { retail: { version: 'retail-1', input_nano_usd_per_m: '1000000000', output_nano_usd_per_m: '2000000000', cached_read_nano_usd_per_m: '0', cache_write_nano_usd_per_m: '0', per_request_nano_usd: '0' }, maxTokens: 100 });
+        const settled = await session.settle({ usage: { input: 100, output: 10 }, attempts: [] });
+        assert.ok(settled && settled.charge_nano_usd, 'the inline settle landed');
+        assert.strictEqual(billing.settlements.size, 1, 'Billing settled once');
+        // runs.js promotes community earnings after this settle; if that throws, the session must
+        // keep durable retry evidence (the same body/key) instead of swallowing the failure.
+        const key = await session.queueSettleRecovery(new Error('promotion failed'));
+        assert.ok(key, 'recovery evidence queued');
+        const queued = await h.credits.pendingSettlements();
+        assert.strictEqual(queued.length, 1, 'one recovery row kept');
+        assert.strictEqual(queued[0].status, 'queued');
+        assert.strictEqual(queued[0].id, key, 'the row carries the settle idempotency key');
+        const out = await h.credits.drainSettlements({ force: true });
+        assert.strictEqual(out.sent, 1, JSON.stringify(out));
+        assert.strictEqual(billing.settlements.size, 1, 'the replay did not double-charge');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('a settle Billing cannot take is queued and retried with the same key: exactly one settlement', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');

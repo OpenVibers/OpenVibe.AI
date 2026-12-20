@@ -465,6 +465,7 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
             attempts: Array.isArray(attempts) ? attempts : [],
         };
         s.settled = true;
+        s.settleBody = body;
         try {
             return await manager.settle(s.holdId, body, s.requestId);
         } catch (err) {
@@ -476,6 +477,17 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
             }
             throw err;
         }
+    }
+
+    /**
+     * Keep durable retry evidence after a settle that landed but whose follow-up bookkeeping failed
+     * (AI#960 review: spendable promotion after an inline settle). Enqueues the same body/key: the
+     * settlement loop replays the settle idempotently and its settled hook runs the follow-up then.
+     * Returns the queue id, or null when there is nothing to keep or no queue is wired.
+     */
+    async function queueSettleRecovery(error) {
+        if (!s.holdId || !s.settleBody || !manager.enqueueSettle) return null;
+        return manager.enqueueSettle({ holdId: s.holdId, requestId: s.requestId, runId: s.runId, body: s.settleBody, error });
     }
 
     /** Release a hold whose request never produced a token; harmless when no hold was ever made. */
@@ -491,7 +503,7 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
     }
 
     return {
-        onRoute, holdRoute, observe, settle, release, projectedNano, usageOf, requestId: s.requestId,
+        onRoute, holdRoute, observe, settle, queueSettleRecovery, release, projectedNano, usageOf, requestId: s.requestId,
         get holdId() { return s.holdId; }, get heldNano() { return s.heldNano; }, get retail() { return s.retail; },
         get streamedChars() { return s.streamedChars; }, get settled() { return s.settled; }, get released() { return s.released; },
         get inputTokens() { return s.inputTokens; }, get payer() { return s.payer; },
