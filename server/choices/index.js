@@ -18,6 +18,9 @@ const MAX_COST_USD = 1000;
 const CACHE_MS = 60000;
 
 const built = (model = 'openvibe/auto') => ({ model, source: 'openvibe' });
+const ownerPick = (task, owner, subject) => owner
+    ? (task.kind === 'image' && owner.image_model ? owner.image_model : subject ? owner.signed_in : owner.signed_out)
+    : null;
 
 // The tasks the plan names, seeded once. A service registers its own with POST /api/v1/tasks.
 const SEEDS = [
@@ -174,7 +177,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     // The providers, kept 30 s like the catalogue: the OpenVibe group lists only what managed routing can run.
     const providersNow = memo(async () => new Map((await registry.listProviders()).map((p) => [p.key, p])), 30_000, clock);
     const catalogFor = (kind) => {
-        if (!catalogs.has(kind)) catalogs.set(kind, memo(() => catalog.models({ kind }), 30_000, clock));
+        if (!catalogs.has(kind)) catalogs.set(kind, memo(() => catalog.models({ kind, imagePrices: kind === 'image' }), 30_000, clock));
         return catalogs.get(kind)();
     };
     let cachedAt = 0;
@@ -294,7 +297,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         const saved = subject ? await db.prepare('SELECT choice FROM ai_task_choices WHERE subject = ? AND task = ?').get(subject, name) : null;
         const prefs = subject && preferences ? await preferences.get(subject) : null;
         const perKind = prefs && prefs.defaults ? prefs.defaults[t.kind] : null;
-        const fromOwner = (owner && (t.kind === 'image' && owner.image_model ? owner.image_model : subject ? owner.signed_in : owner.signed_out)) || null;
+        const fromOwner = ownerPick(t, owner, subject) || null;
         const picked = explicit ? { value: choice(explicit), why: 'run' }
             : saved ? { value: JSON.parse(saved.choice), why: 'saved' }
                 : perKind && perKind !== 'auto' ? { value: built(perKind), why: 'kind' }
@@ -325,9 +328,10 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     /** What the chip's sheet shows: the resolved choice, why, and the options grouped by source. */
     async function get(name, { subject = null } = {}) {
         const resolved = await resolve(name, { subject });
+        const recommended = ownerPick(resolved.task, (await defaults())[name], subject) || resolved.task.default;
         if (resolved.task.kind === 'search') {
             return {
-                ...resolved, picked: resolved.choice, recommended: resolved.choice, recommended_pick: resolved.choice, catalog_estimate: null, adult: false,
+                ...resolved, picked: resolved.choice, recommended, recommended_pick: recommended, catalog_estimate: null, adult: false,
                 options: {
                     openvibe: ENGINES.map((engine) => ({ model: `search/${engine}`, source: 'openvibe', name: engine, maker: null, price_estimate_usd: engine === 'deepseek' ? null : 0, speed_ms: null, quality: null, adult: false })),
                     keys: [], machines: [],
@@ -351,8 +355,9 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
             // picker offered Free Gemma 4 26B from an UNVERIFIED provider, and the run answered "No requested model is
             // available"). The person's own key still reaches every offer of its provider (the Keys group below).
             const managed = m.offers.filter((o) => { const p = providerBy && providerBy.get(o.provider); return !providerBy || (p && managedAccessAllowed(p)); });
-            // An estimate for one run: 1,000 input and 1,000 output tokens, the plan's own measure.
-            const prices = managed.filter((o) => o.price).map((o) => (o.price.in + o.price.out) / 1000);
+            // One picture for images; 1,000 input and 1,000 output tokens for text, code and vision.
+            const prices = managed.map((o) => resolved.task.kind === 'image' ? o.price_per_image_usd
+                : o.price && (o.price.in + o.price.out) / 1000).filter(Number.isFinite);
             const speeds = managed.map((o) => o.speed && o.speed.p50_ms).filter((n) => n != null).sort((a, b) => a - b);
             const rated = qualityRows.find((r) => r.id === m.canonical);
             const row = {
@@ -376,8 +381,6 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
                 options.machines.push({ model, source: 'machines', machine: machine.id, name: model, maker: null, machine_name: machine.name, price_estimate_usd: 0, speed_ms: null, quality: null, adult: false });
             }
         }
-        const owner = (await defaults())[name];
-        const recommended = owner ? (subject ? owner.signed_in : owner.signed_out) : resolved.task.default;
         // Keep the concrete catalogue previews for existing clients. They are not route predictions:
         // Auto leaves the model to the router, and even Cheapest can fall back. Only run.answered names the result.
         const lowest = options.openvibe.filter((o) => !o.adult && Number.isFinite(o.price_estimate_usd))

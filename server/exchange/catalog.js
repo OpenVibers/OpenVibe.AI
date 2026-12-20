@@ -165,8 +165,9 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
      * window: its name (24h, 7d, 30d, all), said in the answer. The week's own fields (requests_7d, cached_7d,
      *   cache_hit_share_7d) are there on the week only; every window has requests and cached.
      * kind: only models of this kind (chat, embedding, stt, image); null for every kind.
+     * imagePrices: internal model-sheet view, with the registry's per-picture card (never a token-rate proxy).
      */
-    async function models({ days = 7, kind = null, window = null } = {}) {
+    async function models({ days = 7, kind = null, window = null, imagePrices = false } = {}) {
         const week = Number(days) === 7;
         const now = clock.now();
         const providers = await registry.listProviders();
@@ -320,6 +321,11 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
                 // model the provider had called gone answered again. null when none of that happened.
                 lifecycle: lifecycleOf(row),
             };
+            if (imagePrices && row.type === 'image') {
+                const raw = row.metadata?.price_per_image_usd;
+                const picturePrice = typeof raw === 'number' || (typeof raw === 'string' && raw.trim()) ? Number(raw) : NaN;
+                offer.price_per_image_usd = provider.kind === 'local' ? 0 : Number.isFinite(picturePrice) && picturePrice >= 0 ? picturePrice : null;
+            }
             if (!groups.has(slug)) {
                 groups.set(slug, {
                     slug, canonical,

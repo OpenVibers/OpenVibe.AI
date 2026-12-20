@@ -188,5 +188,87 @@ t.test('a Report that never answers in time holds no sheet up: 300 ms at most on
  const ok=createRatings({clock:{now:()=>now},firstWaitMs:300,fetchImpl:async()=>({ok:true,json:async()=>({rows:[{id:'a/b'}]})})});
  assert.deepEqual((await ok()).map((r)=>r.id),['a/b'],'a quick Report is used at once');
 });
+
+t.test('search recommendations are owner or built-in defaults, never a person’s pick',async()=>{
+ const person='usr_01ARZ3NDEKTSV4RRFFQ69G5FAY';
+ const store=createChoices({db:h.db,registry:h.registry,preferences:{get:async()=>({defaults:{search:'search/deepseek'}})}});
+ const saved=c('search/openverse'), personal=c('search/deepseek');
+ await store.save(person,'search.web',saved);
+ for(const [name,builtin,pick] of [
+  ['search.web','search/wikipedia',saved],['search.images','search/commons',personal],
+  ['wiki.article.images','search/commons',personal],
+ ]){
+  const sheet=await store.get(name,{subject:person}), base=c(builtin);
+  assert.deepEqual(sheet.picked,pick,name);
+  assert.deepEqual(sheet.recommended_pick,base,name);
+  assert.deepEqual(sheet.recommended,base,name);
+  assert.equal(sheet.catalog_estimate,null,name);
+ }
+ const signedIn=c('search/commons'), signedOut=c('search/wikipedia');
+ await store.putDefaults({defaults:[{task:'search.web', value:{signed_in:signedIn,signed_out:signedOut}}]},subject);
+ const userSheet=await store.get('search.web',{subject:person}), guestSheet=await store.get('search.web');
+ assert.deepEqual(userSheet.picked,saved);
+ assert.deepEqual(userSheet.recommended_pick,signedIn);
+ assert.deepEqual(guestSheet.picked,signedOut);
+ assert.deepEqual(guestSheet.recommended_pick,signedOut);
+});
+
+t.test('registered and general image-task recommendations use the configured image model, without pinning the pick',async()=>{
+ const catalog={models:async()=>({models:[]})};
+ const store=createChoices({db:h.db,registry:h.registry,catalog});
+ const person='usr_01ARZ3NDEKTSV4RRFFQ69G5FAZ';
+ const pinned=c('fixture/selected'), preferred=c('fixture/preferred');
+ await store.register({name:'design.image-test',kind:'image',sentence:'Make an image.',default:c('openvibe/auto'),workflow:'ai.image'},'design');
+ const names=['design.image-test','image.generate','image.picture'];
+ await store.putDefaults({defaults:names.map(task=>({task,value:{
+  signed_in:c('fixture/fallback-signed-in'), signed_out:c('fixture/fallback-signed-out'), image_model:preferred,
+ }}))},subject);
+ for(const name of names){
+  await store.save(person,name,pinned);
+  const userSheet=await store.get(name,{subject:person}), guestSheet=await store.get(name);
+  assert.deepEqual(userSheet.picked,pinned,name);
+  assert.deepEqual(userSheet.recommended_pick,preferred,name);
+  assert.deepEqual(guestSheet.picked,preferred,name);
+  assert.deepEqual(guestSheet.recommended_pick,preferred,name);
+  assert.deepEqual(guestSheet.recommended,preferred,name);
+  assert.deepEqual((await store.resolve(name,{subject:person,choice:c('fixture/run-override')})).choice,c('fixture/run-override'));
+ }
+ await store.putDefaults({defaults:[{task:'design.image-test',value:{
+  signed_in:c('fixture/fallback-signed-in'),signed_out:c('fixture/fallback-signed-out'),image_model:null,
+ }}]},subject);
+ assert.deepEqual((await store.get('design.image-test',{subject:person})).recommended_pick,c('fixture/fallback-signed-in'));
+ assert.deepEqual((await store.get('design.image-test')).recommended_pick,c('fixture/fallback-signed-out'));
+});
+
+t.test('image examples use real per-picture cards, not token rates, without exposing catalog internals',async()=>{
+ const {createCatalog}=require('../server/exchange/catalog');
+ const provider=(key,access='AUTHORIZED_WHOLESALE')=>({key,kind:'openai',status:'active',auth_mode:'none',provider_access:access,metadata:{}});
+ const providers=[provider('art-a'),provider('art-b'),provider('art-unverified','UNVERIFIED')];
+ const row=(provider_key,name,usd)=>({provider_key,model_key:'fixture/'+name,status:'active',type:'image',
+  metadata:usd===undefined?{}:{price_per_image_usd:usd},supports:{},cost:{}});
+ const rows=[row('art-a','secondary',0.04),row('art-b','secondary',0.03),row('art-unverified','secondary',0),
+  row('art-b','primary',0.02),row('art-b','unknown',null),row('art-b','bare'),row('art-b','free',0)];
+ const card=(price)=>({in:{unit_price_usd:price},out:{unit_price_usd:price},cached:{unit_price_usd:0}});
+ const read=async(provider,name)=>card(name.endsWith('/secondary')?0.001:2);
+ const registry={...h.registry,listProviders:async()=>providers,listModels:async()=>rows};
+ const catalog=createCatalog({db:h.db,registry,pool:{rateCardsFor:read},env:{}});
+ const publicCatalog=await catalog.models({kind:'image'});
+ assert(publicCatalog.models.every(m=>m.offers.every(o=>!Object.hasOwn(o,'price_per_image_usd'))));
+ const store=createChoices({db:h.db,registry,catalog});
+ const task='design.image-price-fixture';
+ await store.register({name:task,kind:'image',sentence:'Make an image.',default:c('openvibe/auto'),workflow:'ai.image'},'design');
+ const sheet=await store.get(task);
+ const estimates=Object.fromEntries(sheet.options.openvibe.map(o=>[o.model,o.price_estimate_usd]));
+ assert.deepEqual(estimates,{'fixture/bare':null,'fixture/free':0,'fixture/primary':0.02,'fixture/secondary':0.03,'fixture/unknown':null});
+ assert.deepEqual(sheet.picked,c('openvibe/auto'));
+ assert.deepEqual(sheet.catalog_estimate,{basis:'lowest_priced_standard_offer',model:'fixture/free',price_estimate_usd:0});
+ const filtered=(keep)=>createCatalog({db:h.db,registry:{...registry,listModels:async()=>rows.filter(keep)},pool:{rateCardsFor:read},env:{}});
+ const paid=await createChoices({db:h.db,registry,catalog:filtered(r=>!r.model_key.endsWith('/free'))}).get(task);
+ assert.equal(paid.catalog_estimate.model,'fixture/primary','cheap token price or an unverified offer cannot win');
+ const unpriced=await createChoices({db:h.db,registry,catalog:filtered(r=>['fixture/unknown','fixture/bare'].includes(r.model_key))}).get(task);
+ assert.equal(unpriced.catalog_estimate,null,'an unpriced image cannot fall back to a token price');
+ assert.deepEqual(unpriced.choice,unpriced.picked);
+});
+
 t.test('finish',async()=>h.stop());
 t.run();

@@ -1311,7 +1311,7 @@ function openapi() {
                     task: ref('Task'), picked: ref('Choice'), recommended_pick: ref('Choice'),
                     choice: ref('Choice'), recommended: ref('Choice'),
                     catalog_estimate: nullable('object', {
-                        description: 'Lowest priced standard managed catalogue example for Auto or Cheapest, not a quote, cap or routing prediction. Null for fixed selections or no known price.',
+                        description: 'Lowest priced standard managed catalogue example for Auto or Cheapest: one picture for images, 1,000 input and 1,000 output tokens for text, code and vision. Not a quote, cap or routing prediction. Null for search, fixed selections or no known price.',
                         required: ['basis', 'model', 'price_estimate_usd'],
                         properties: { basis: str({ enum: ['lowest_priced_standard_offer'] }), model: str(), price_estimate_usd: { type: 'number' } },
                     }),
@@ -1321,7 +1321,7 @@ function openapi() {
                 } },
                 ChoiceOption: { type: 'object', required: ['model', 'source', 'name'], properties: {
                     model: str(), source: str({ enum: ['openvibe', 'keys', 'machines'] }), name: str(), maker: nullable('string'),
-                    price_estimate_usd: nullable('number', { description: 'an estimate for one run (1,000 input and 1,000 output tokens); null when no price was measured' }),
+                    price_estimate_usd: nullable('number', { description: 'an estimate for one picture (image tasks) or 1,000 input and 1,000 output tokens (text, code and vision); null without a known price' }),
                     speed_ms: nullable('number'), quality: nullable('number'), adult: { type: 'boolean' }, machine: str(), machine_name: str(),
                 } },
                 WorkflowRef: { type: 'object', required: ['key', 'version'], properties: { key: str(), version: integer() } },
