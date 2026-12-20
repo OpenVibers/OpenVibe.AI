@@ -339,4 +339,33 @@ t.test("The Rundown's Today card: the prompt carries the takes and the ids, and 
     assert.ok(live.workflows.find((w) => w.key === 'live.rundown.today' && w.steps[0].template === 'live.rundown.today'));
 });
 
+t.test('live.clip.title accepts only a valid 3-8 word JSON title (AI#969 FIX)', () => {
+    const post = POSTPROCESS['live.clip.title'];
+    // Valid plain and fenced JSON, with quote/period handling.
+    assert.deepStrictEqual(post({ json: { title: 'Cat falls off the desk' }, text: '{"title":"Cat falls off the desk"}' }), { title: 'Cat falls off the desk' });
+    assert.deepStrictEqual(post({ text: '```json\n{"title":"Cat naps on warm keyboard"}\n```' }), { title: 'Cat naps on warm keyboard' }, 'fenced JSON');
+    assert.deepStrictEqual(post({ json: { title: '"Cat falls off desk."' } }), { title: 'Cat falls off desk' }, 'surrounding quotes and trailing period stripped');
+    assert.deepStrictEqual(post({ json: { title: 'One two three four five six seven eight' } }), { title: 'One two three four five six seven eight' }, 'eight words is valid');
+    // Blank and synthetic results: blank is no title; a synthetic stub answer is let through in shape
+    // (truncated to eight words), as the engine does for other substance-checking postprocesses.
+    assert.strictEqual(post({ text: '' }), null, 'blank answer');
+    assert.strictEqual(post({ json: { title: '   ' } }), null, 'whitespace-only title');
+    assert.deepStrictEqual(
+        post({ synthetic: true, json: { title: '(synthetic) title: one two three four five six seven eight nine' } }),
+        { title: '(synthetic) title: one two three four five six' }, 'synthetic stub truncated to eight words');
+    // Wrong shape and malformed JSON never become a title Live writes into the draft.
+    assert.strictEqual(post({ json: { name: 'Cat falls off desk' } }), null, 'missing title field');
+    assert.strictEqual(post({ json: { title: 42 } }), null, 'non-string title');
+    assert.strictEqual(post({ json: ['Cat falls off desk'] }), null, 'array answer');
+    assert.strictEqual(post({ text: '{"title":' }), null, 'malformed JSON');
+    assert.strictEqual(post({ text: 'Cat falls off the desk' }), null, 'bare prose is not the strict-JSON answer');
+    // Refusals, in JSON or as prose.
+    assert.strictEqual(post({ json: { title: 'I cannot help with that request today' } }), null, 'refusal inside the title field');
+    assert.strictEqual(post({ text: 'Sorry, I cannot generate a title for that.' }), null, 'prose refusal');
+    // Length: one and two words, and nine-plus words from a real provider, are not valid titles.
+    assert.strictEqual(post({ json: { title: 'Cat falls' } }), null, 'two words');
+    assert.strictEqual(post({ json: { title: 'Cat' } }), null, 'one word');
+    assert.strictEqual(post({ json: { title: 'one two three four five six seven eight nine' } }), null, 'nine words');
+});
+
 t.run();

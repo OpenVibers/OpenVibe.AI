@@ -586,12 +586,23 @@ const POSTPROCESS = {
         return { titles };
     },
     'live.clip.title'(r) {
+        // Only a parsed JSON answer with a string title counts: malformed JSON, a wrong shape and
+        // bare prose are not titles (the run fails and Live keeps the person's draft untouched).
         const j = r.json || parseJsonLoose(r.text);
-        let t = j && typeof j.title === 'string' ? j.title : (r.text || '');
-        t = String(t).replace(/^\s*["'`]+/, '').replace(/["'`.\s]+$/, '').replace(/\s+/g, ' ').trim().slice(0, 80);
-        const words = t.split(' ').filter(Boolean);
-        if (words.length > 8) t = words.slice(0, 8).join(' ');
-        return t ? { title: t } : null;
+        if (!j || Array.isArray(j) || typeof j.title !== 'string') return null;
+        const t = j.title.replace(/^\s*["'`]+/, '').replace(/["'`.\s]+$/, '').replace(/\s+/g, ' ').trim();
+        if (/^(sorry|apologies)\b[,.:\u2014-]?\s+(i\b|we\b|but\b|that\b|this\b)|^i(?:'m| am)?\s+(sorry|unable|cannot|can't|can\u2019t|won't|will not|apologize)|^(?:unable|cannot|can't|can\u2019t|not able) to (?:help|comply|assist|generate|provide|create)|^as an ai\b/i.test(t)) return null;
+        let words = t.split(' ').filter(Boolean);
+        if (words.length < 3) return null;
+        if (words.length > 8) {
+            // A synthetic stub answer is let through in the right shape (see the engine); a real
+            // provider's over-long reply is not a 3-8 word title.
+            if (!r.synthetic) return null;
+            words = words.slice(0, 8);
+        }
+        const title = words.join(' ').slice(0, 80);
+        const kept = title.split(' ').filter(Boolean);
+        return kept.length >= 3 && kept.length <= 8 ? { title } : null;
     },
     'live.moments.rank'(r, input) {
         const j = r.json || parseJsonLoose(r.text);
