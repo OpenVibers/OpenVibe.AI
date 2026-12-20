@@ -11,6 +11,10 @@
  *            that have memory, memories.json ({ content, created_at }). The saved memories are the strongest signal.
  *   Gemini   Google Takeout: Takeout/My Activity/Gemini Apps/My Activity.json (activity records with a `title`
  *            holding the prompt), and, on some accounts, Gemini/conversations/*.json.
+ *   Grok     an xAI account-data zip: prod-grok-backend.json holding wrapped conversations
+ *            ({ conversation, responses[] }, each response wrapped again as { response }); the person's
+ *            messages are sender "human", their text is `message`, and message dates are BSON
+ *            { $date: { $numberLong } } milliseconds while conversation dates are ISO strings.
  *
  * The extraction prompt is the method Claude's own memory import uses: ask the assistant to list what it remembers,
  * then paste the answer back. The answer is parsed as bullets, with an optional [preference] / [fact] / … label.
@@ -78,11 +82,26 @@ const PROVIDERS = [
         time: 'A few minutes to several hours; Google emails you when it is ready. The download link expires in 7 days.',
         prompt_where: 'Start a new chat in Gemini and paste the prompt below, then paste its answer back here.',
     },
+    {
+        id: 'grok',
+        name: 'Grok',
+        what: 'Your Grok chats from your xAI account-data download.',
+        url: 'https://accounts.x.ai/data',
+        export_label: 'Settings, then Data Controls, then Download account data',
+        steps: [
+            'On grok.com open Settings, then Data Controls, and choose Download account data (accounts.x.ai/data).',
+            'xAI emails you a download link; the file is a .zip.',
+            'Drop the .zip here. We read prod-grok-backend.json and skip the profile and billing files.',
+        ],
+        arrives: 'A .zip with prod-grok-backend.json (your conversations), prod-mc-auth-mgmt-api.json and prod-mc-billing.json, which we do not read.',
+        time: 'Usually minutes to hours; xAI emails the link when the export is ready.',
+        prompt_where: 'Start a new chat in Grok and paste the prompt below, then paste its answer back here.',
+    },
 ];
 
 const PROVIDER_BY_ID = new Map(PROVIDERS.map((p) => [p.id, p]));
-const ALIASES = { chatgpt: 'chatgpt', openai: 'chatgpt', claude: 'claude-ai', 'claude-ai': 'claude-ai', claudeai: 'claude-ai', gemini: 'gemini-apps', bard: 'gemini-apps', 'gemini-apps': 'gemini-apps', takeout: 'gemini-apps', paste: 'paste', other: 'paste' };
-const SOURCE_NAMES = { chatgpt: 'ChatGPT', 'claude-ai': 'Claude', 'gemini-apps': 'Gemini', paste: 'Pasted memory' };
+const ALIASES = { chatgpt: 'chatgpt', openai: 'chatgpt', claude: 'claude-ai', 'claude-ai': 'claude-ai', claudeai: 'claude-ai', gemini: 'gemini-apps', bard: 'gemini-apps', 'gemini-apps': 'gemini-apps', takeout: 'gemini-apps', grok: 'grok', xai: 'grok', paste: 'paste', other: 'paste' };
+const SOURCE_NAMES = { chatgpt: 'ChatGPT', 'claude-ai': 'Claude', 'gemini-apps': 'Gemini', grok: 'Grok', paste: 'Pasted memory' };
 
 class ImportError extends Error {
     constructor(message, code = 'import.invalid') {
@@ -357,6 +376,50 @@ function parseGeminiConversations(conversations, file, summary) {
     return out;
 }
 
+/* ── Grok ─────────────────────────────────────────────────────────────────────────────────────────────────── */
+
+/** A Grok timestamp: BSON extended JSON ({ $date: { $numberLong: "<ms>" } }) on messages, ISO on conversations. */
+function grokWhen(value) {
+    if (value && typeof value === 'object') {
+        const inner = value.$date;
+        const ms = inner && typeof inner === 'object' ? (inner.$numberLong != null ? inner.$numberLong : inner.$numberInt) : inner;
+        const n = Number(ms);
+        return Number.isFinite(n) ? new Date(n).toISOString() : null;
+    }
+    return when(value);
+}
+
+function grokMessages(item) {
+    const wrapped = Array.isArray(item && item.responses) ? item.responses : [];
+    return wrapped.map((w) => {
+        const r = (w && w.response && typeof w.response === 'object') ? w.response : (w || {});
+        // Only "human" (any case) is the person; assistant text and model names alike are Grok speaking.
+        const role = String(r.sender || '').toLowerCase() === 'human' ? 'human' : 'assistant';
+        return { role, text: typeof r.message === 'string' ? r.message : '', at: grokWhen(r.create_time) };
+    });
+}
+
+function parseGrok(doc, file, summary) {
+    const items = Array.isArray(doc) ? doc : (doc && Array.isArray(doc.conversations) ? doc.conversations : []);
+    const out = [];
+    for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const conversation = (item.conversation && typeof item.conversation === 'object') ? item.conversation : item;
+        const title = clip(conversation.title || 'Grok conversation', 300);
+        const messages = grokMessages(item);
+        summary.conversations++;
+        summary.messages += messages.length;
+        const at = when(conversation.create_time, messages.find((m) => m.at)?.at);
+        for (const message of messages) {
+            if (message.role !== 'human') continue;
+            out.push(...candidatesFromText(message.text, {
+                source: 'grok', source_ref: { path: file, heading: title }, seen_at: message.at || at,
+            }));
+        }
+    }
+    return out;
+}
+
 /* ── the extraction prompt's paste-back ─────────────────────────────────────────────────────────────────── */
 
 function labelFrom(text) {
@@ -424,6 +487,7 @@ function detectProvider(files, provider) {
     if (explicit) return explicit;
     const names = files.map((f) => f.name.toLowerCase());
     if (names.some((n) => /(^|\/)my activity\.json$/.test(n) || n.includes('gemini apps/') || n.includes('/bard/'))) return 'gemini-apps';
+    if (names.some((n) => /(^|\/)prod-grok-backend\.json$/.test(n))) return 'grok';
     for (const file of files) {
         if (!/(^|\/)conversations\.json$/i.test(file.name)) continue;
         const doc = readJson(file);
@@ -453,7 +517,7 @@ function parseExport({ provider, files = [], text = null, filename = '' } = {}) 
     }
     if (!files.length) throw new ImportError('That file is empty, or it is not a zip archive.');
     chosen = detectProvider(files, chosen);
-    if (!chosen) throw new ImportError('This zip is not a ChatGPT, Claude or Gemini export. Choose the assistant, or drop the .zip the export email links to.');
+    if (!chosen) throw new ImportError('This zip is not a ChatGPT, Claude, Gemini or Grok export. Choose the assistant, or drop the .zip the export email links to.');
     const seen = new Set();
     const items = [];
     const add = (list) => {
@@ -487,6 +551,12 @@ function parseExport({ provider, files = [], text = null, filename = '' } = {}) 
         }
         if (!activity.length && !gem.length) {
             throw new ImportError('This Takeout zip has no Gemini Apps activity JSON. In Takeout, choose My Activity, then Gemini Apps, not “Gemini”.');
+        }
+    } else if (chosen === 'grok') {
+        const grokFiles = files.filter((f) => /(^|\/)prod-grok-backend\.json$/i.test(f.name) || /(^|\/)grok[^/]*\.json$/i.test(f.name) || /(^|\/)conversations\.json$/i.test(f.name));
+        for (const file of grokFiles) add(parseGrok(readJson(file), baseName(file.name), summary));
+        if (!grokFiles.length) {
+            throw new ImportError('This zip has no prod-grok-backend.json in it. In Grok, choose Settings, then Data Controls, then Download account data.');
         }
     } else if (chosen === 'paste') {
         throw new ImportError('Paste the answer to the extraction prompt, or drop an export zip.');

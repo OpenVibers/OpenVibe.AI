@@ -98,12 +98,30 @@ const geminiExport = () => makeZip({
     ]),
 });
 
-t.test('the walkthroughs are person-only and carry the three providers and the prompt', async () => {
+/** A Grok account-data zip, in the shape xAI ships: prod-grok-backend.json under ttl/30d/export_data/<uuid>/,
+ *  conversations wrapped with their responses, sender 'human' for the person, BSON message dates. */
+const grokExport = () => makeZip({
+    'ttl/30d/export_data/11111111-2222-3333-4444-555555555555/prod-grok-backend.json': JSON.stringify([{
+        conversation: { id: 'conv-1', title: 'Deploy habits', create_time: '2026-02-01T09:00:00.000Z', modify_time: '2026-02-01T09:05:00.000Z', user_id: 'u-1' },
+        responses: [
+            { response: { _id: 'r1', parent_response_id: null, sender: 'human', message: `Please remember that I always deploy on Thursdays and my token is ${SECRET}.`, create_time: { $date: { $numberLong: '1770004800000' } }, model: 'grok-3' }, share_link: {} },
+            { response: { _id: 'r2', parent_response_id: 'r1', sender: 'grok-3', message: 'Noted — I will remember that you always deploy on Thursdays.', create_time: { $date: { $numberLong: '1770004860000' } }, model: 'grok-3' }, share_link: {} },
+        ],
+    }, {
+        conversation: { id: 'conv-2', title: 'Small talk', create_time: '2026-02-02T10:00:00.000Z' },
+        responses: [
+            { response: { _id: 'r3', sender: 'HUMAN', message: 'What is the weather today?', create_time: { $date: { $numberLong: '1770096000000' } } }, share_link: {} },
+        ],
+    }]),
+    'ttl/30d/export_data/11111111-2222-3333-4444-555555555555/prod-mc-billing.json': JSON.stringify({ credits: 12 }),
+});
+
+t.test('the walkthroughs are person-only and carry the four providers and the prompt', async () => {
     const h = await getH();
     try {
         const r = await request(h.base, 'GET', '/api/v1/memory/import/providers', { tok: userToken(A) });
         assert.equal(r.status, 200);
-        assert.deepStrictEqual(r.body.providers.map((p) => p.id), ['chatgpt', 'claude-ai', 'gemini-apps']);
+        assert.deepStrictEqual(r.body.providers.map((p) => p.id), ['chatgpt', 'claude-ai', 'gemini-apps', 'grok']);
         assert.ok(r.body.providers.every((p) => p.url && p.steps.length && p.time && p.arrives), 'each walkthrough is complete');
         assert.match(r.body.prompt, /remember about me/i);
         const service = await request(h.base, 'GET', '/api/v1/memory/import/providers', { tok: require('./helpers').token('codes', ['ai.memory.read']) });
@@ -180,6 +198,37 @@ t.test('the commit keeps only the ticked cells, and the left-out ones are not st
         assert.equal(rows[0].status, 'active', 'the person chose it, so it is not a suggestion');
         const drafts = await h.db.prepare('SELECT COUNT(*) AS n FROM memory_imports WHERE owner = ?').get(`user:${A}`);
         assert.equal(Number(drafts.n), 0, 'the draft is gone');
+    } finally { await h.stop(); }
+});
+
+t.test('a Grok zip is found on its own and previews only the human side, redacted, with BSON dates read', async () => {
+    const h = await getH();
+    try {
+        const who = userToken(A);
+        const out = await upload(h.base, '/api/v1/memory/import/preview', who, grokExport());
+        assert.equal(out.status, 200, out.text);
+        const draft = out.body.import;
+        assert.equal(draft.provider, 'grok', 'prod-grok-backend.json detects as Grok with no choice needed');
+        assert.equal(draft.items.length, 1, 'only the human sentence that looks like a memory');
+        assert.equal(draft.items[0].source, 'grok');
+        assert.equal(draft.items[0].source_ref.heading, 'Deploy habits');
+        assert.ok(!draft.items[0].text.includes('ghp_'), 'the token is gone before the preview');
+        assert.ok(draft.items[0].text.includes('[redacted]'));
+        assert.match(draft.items[0].seen_at || '', /^2026-02-/, 'the BSON message date became seen_at');
+        assert.equal(draft.summary.conversations, 2);
+        assert.equal(draft.summary.secrets_removed, 1);
+        const commit = await request(h.base, 'POST', `/api/v1/memory/import/${draft.id}/commit`, { tok: who, body: { keep: [draft.items[0].key] } });
+        assert.equal(commit.status, 200, JSON.stringify(commit.body));
+        assert.equal(commit.body.kept, 1);
+        const rows = await h.db.prepare('SELECT source FROM memory_items WHERE owner = ?').all(`user:${A}`);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].source, 'grok');
+
+        // The xAI alias answers to the same card when a person picks it explicitly.
+        const zip = multipartBody({ provider: 'xai' }, { name: 'export.zip', data: grokExport() });
+        const aliased = await upload(h.base, '/api/v1/memory/import/preview', who, zip.body, `multipart/form-data; boundary=${zip.boundary}`);
+        assert.equal(aliased.status, 200, aliased.text);
+        assert.equal(aliased.body.import.provider, 'grok');
     } finally { await h.stop(); }
 });
 

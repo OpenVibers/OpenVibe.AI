@@ -1,4 +1,4 @@
-# Memory import (M3): ChatGPT, Claude and Gemini exports
+# Memory import (M3): ChatGPT, Claude, Gemini and Grok exports
 
 The Memory page in Codes (`/memory?tab=import`) walks a person through bringing what their cloud assistants
 already remember into OpenVibe Memory. The parsing and the redaction live in OpenVibe.AI, beside the store M2
@@ -14,7 +14,7 @@ reads; Codes only forwards the person's token and the bytes, then renders what c
 2. **Keep** — `POST /api/v1/memory/import/:id/commit` with `{ keep: ["k1", "k3"] }`.
    Only those keys go through the store's normal batch import (which redacts again and dedupes), and the draft is
    deleted. Keys that are not ticked are deleted with it. `DELETE /api/v1/memory/import/:id` throws the draft away.
-3. **Walkthroughs** — `GET /api/v1/memory/import/providers` returns the three cards (where to request the export,
+3. **Walkthroughs** — `GET /api/v1/memory/import/providers` returns the four cards (where to request the export,
    what arrives, how long) and the extraction prompt. It contains no note.
 
 ## What each parser reads
@@ -26,6 +26,7 @@ reads; Codes only forwards the person's token and the bytes, then renders what c
 | Claude | `conversations.json` | `chat_messages[]`, `sender: "human"`, content blocks |
 | Gemini | `Takeout/My Activity/Gemini Apps/My Activity.json` | the activity record's prompt title (`Said …`, `Prompted …`) |
 | Gemini | `Gemini/conversations/*.json` | `messages[]` with `role: "user"` |
+| Grok | `prod-grok-backend.json` (in the account-data zip) | wrapped `{ conversation, responses[] }` items; the person's messages are `response.sender: "human"` with `response.message` text and BSON dates |
 | Any | pasted answer | bullets, with an optional `[preference]` / `[fact]` / `[project rule]` / `[procedure]` / `[decision]` / `[lesson]` label |
 
 An export with no candidate is still a successful preview: it says so and points at the extraction prompt, which
@@ -44,4 +45,5 @@ removed with the rest of that source later.
 
 `test/memory-import.test.js` builds its own exports with `test/fixtures/zip.js` (no real exports in the repo):
 redaction before the preview, no note stored by a preview, the sealed draft, the per-item commit, Claude
-`memories.json`, a Gemini Takeout path, a pasted answer, service-token refusal, owner isolation and expiry.
+`memories.json`, a Gemini Takeout path, a Grok account-data zip, a pasted answer, service-token refusal, owner
+isolation and expiry.
