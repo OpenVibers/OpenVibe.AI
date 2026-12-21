@@ -54,7 +54,7 @@ async function fakeBilling() {
             const available = () => state.balance - state.held;
             let raw = '';
             req.on('data', (c) => { raw += c; });
-            req.on('end', () => {
+            req.on('end', async () => {
                 const path = new URL(req.url, 'http://x').pathname;
                 const body = (() => { try { return raw ? JSON.parse(raw) : {}; } catch { return {}; } })();
                 state.calls.push({ path, body });
@@ -75,7 +75,7 @@ async function fakeBilling() {
                     }
                     const amount = BigInt(String(body.max_nano_usd));
                     if (state.short || available() < amount) return send(402, { code: 'billing.insufficient_funds', detail: `need ${amount}, have ${state.short ? 0 : available()}` });
-                    const hold = { hold_id: `hld_${String(++state.seq).padStart(26, '0')}`, held_nano_usd: String(amount), fingerprint: body.request_fingerprint, status: 'active' };
+                    const hold = { hold_id: `hld_${String(++state.seq).padStart(26, '0')}`, held_nano_usd: String(amount), fingerprint: body.request_fingerprint, status: 'active', subject: body.subject, project_id: body.project_id || null };
                     state.holds.set(key, hold);
                     state.held += amount;
                     return send(201, { hold_id: hold.hold_id, held_nano_usd: hold.held_nano_usd, available_nano_usd: String(available()), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
@@ -92,6 +92,7 @@ async function fakeBilling() {
                 }
                 m = /^\/internal\/credits\/holds\/([^/]+)\/settle$/.exec(path);
                 if (m) {
+                    if (state.beforeSettle) { try { await state.beforeSettle(body); } catch (err) { return send(500, { detail: err.message }); } }
                     if (state.failSettle > 0) { state.failSettle--; return send(500, { code: 'billing.internal', detail: 'settle is down' }); }
                     const prev = state.settlements.get(body.idempotency_key);
                     if (prev) return send(201, prev);
@@ -99,7 +100,7 @@ async function fakeBilling() {
                     if (!hold) return send(404, { code: 'billing.hold_not_found' });
                     const charge = body.byok ? 0n : chargeOf(body.usage, body.retail);
                     const held = BigInt(hold.held_nano_usd);
-                    const out = { charge_nano_usd: String(charge), released_nano_usd: String(charge >= held ? 0n : held - charge), journal_id: `txn_${state.settlements.size + 1}`, shortfall_nano_usd: '0' };
+                    const out = { hold_id: hold.hold_id, subject: hold.subject, project_id: hold.project_id, charge_nano_usd: String(charge), released_nano_usd: String(charge >= held ? 0n : held - charge), journal_id: `txn_${state.settlements.size + 1}`, shortfall_nano_usd: '0' };
                     state.settlements.set(body.idempotency_key, out);
                     hold.status = 'settled';
                     state.held -= held;
@@ -216,7 +217,7 @@ let sharedStop = null;
 async function resetShared(h) {
     const tables = [
         'runs', 'requests', 'citations', 'ai_receipts', 'run_advisor_uses', 'usage_daily', 'usage_sample_outbox',
-        'event_outbox', 'credit_settle_queue', 'spend_consents', 'spend_task_spend', 'run_budgets',
+        'event_outbox', 'credit_settle_queue', 'community_paid_allocations', 'spend_consents', 'spend_task_spend', 'run_budgets',
         'budget_credit_attempts', 'budget_credit_balances', 'budget_shadow_run_lineage', 'free_allowance_usage',
         'cache_entries', 'provider_health', 'provider_circuits', 'provider_failure_counts', 'provider_metrics',
         'provider_stats_daily', 'placement_state', 'route_decisions', 'usage_counters', 'audit_log',
@@ -382,6 +383,29 @@ t.test('max_cost_usd clamps the provider\'s max_tokens and the settled charge ne
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+t.test('a two-step paid workflow uses one cap and reports the exact charged cost', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up, { cost: { in_per_mtok: 0, out_per_mtok: 0.002 } });
+        const workflow = await h.registry.getWorkflow('ai.complete');
+        const key = 'ai.credits-cap-fixture';
+        await h.registry.createWorkflowVersion(key, { ...workflow, name: 'Two-call synthetic ledger', cache_mode: 'none', steps: [workflow.steps[0], workflow.steps[0]] });
+        const run = await request(h.base, 'POST', '/api/v1/runs?wait=60000', {
+            tok: userToken('openvibe.ai'), body: { workflow: key, input: { messages: [{ role: 'user', content: 'hello' }], max_tokens: 100 }, max_cost_usd: '0.00000004' },
+        });
+        assert.equal(run.status, 201, run.text);
+        assert.equal(run.body.run.status, 'succeeded', run.text);
+        assert.deepEqual(up.bodies.map(call => call.max_tokens), [20, 8], 'first 12 output tokens leave exactly eight second-step tokens');
+        assert.equal(run.body.run.usage.cost_usd, 0.00000004);
+        const receipts = [...billing.settlements.values()];
+        assert.equal(receipts.length, 1);
+        assert.equal(receipts[0].charge_nano_usd, '40', 'the fake Billing computation also enforces the total cap');
+        assert.equal(billing.calls.find(call => call.path.endsWith('/settle')).body.usage.output_tokens, 20);
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('a pricier managed fallback extends the hold by the difference (clamped by max_cost_usd)', async () => {
     const billing = await fakeBilling();
     const bad = await upstream('fail');
@@ -495,20 +519,28 @@ t.test('an abort mid-stream settles the partial usage, never a release', async (
     }
 });
 
-t.test('one settle per request, even when the request is retried with the same request id', async () => {
+t.test('an idempotent retry shares its run; correlation id alone cannot reuse another run’s hold', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');
     const h = await bootWith(billing);
     try {
         await seed(h, up);
-        const headers = { 'x-openvibe-request-id': 'req_credits_retry_1' };
+        const headers = { 'x-openvibe-request-id': 'req_credits_retry_1', 'idempotency-key': 'idem_credits_retry_1' };
         const first = await chat(h, { headers });
         const second = await chat(h, { headers });
         assert.strictEqual(first.status, 200, first.text);
         assert.strictEqual(second.status, 200, second.text);
         const settles = billing.calls.filter((c) => c.path.endsWith('/settle'));
-        assert.strictEqual(settles.length, 2, 'each attempt asked Billing');
-        assert.strictEqual(billing.settlements.size, 1, '...and Billing settled once: the second is a replay');
+        assert.strictEqual(runIdOf(second), runIdOf(first), 'idempotency binds the original run');
+        assert.strictEqual(settles.length, 1, 'an idempotent retry never asks Billing again');
+        assert.strictEqual(billing.settlements.size, 1);
+        const another = await chat(h, { headers: { ...headers, 'idempotency-key': 'idem_credits_distinct' } });
+        assert.strictEqual(another.status, 200, another.text);
+        assert.notStrictEqual(runIdOf(another), runIdOf(first), 'the correlation id is not an idempotency key');
+        const holds = billing.calls.filter(c => c.path === '/internal/credits/holds');
+        assert.strictEqual(holds.length, 2);
+        assert.notStrictEqual(holds[0].body.idempotency_key, holds[1].body.idempotency_key);
+        assert.strictEqual(billing.settlements.size, 2);
         const settled = [...billing.settlements.values()][0];
         assert.ok(BigInt(settled.charge_nano_usd) > 0n);
         assert.strictEqual(settles[0].body.attempts.length, 1, 'the single managed attempt is reported');
@@ -529,30 +561,50 @@ t.test('a provider failure before the first token releases the hold', async () =
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
-t.test('a promotion failure after an inline settle keeps durable recovery evidence (AI#960 review)', async () => {
+t.test('terminal recovery evidence survives an interruption before any Billing send', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');
     const h = await bootWith(billing);
     try {
         await seed(h, up);
-        const session = h.credits.begin({ requestId: 'req_promo_recovery_1', ctx: { runId: 'run_promo_recovery', requesterType: 'app', requesterId: APP, appId: APP, projectId: PRJ }, input: { messages: [{ role: 'user', content: 'hello' }] } });
-        assert.ok(session, 'a payer session begins');
-        await session.onRoute({ resolved_model: 'org/model@r1', revision: 'r1', deployment: 'up', provider_access: 'OWN_DEPLOYMENT', rate_version: 'retail-1' },
-            { retail: { version: 'retail-1', input_nano_usd_per_m: '1000000000', output_nano_usd_per_m: '2000000000', cached_read_nano_usd_per_m: '0', cache_write_nano_usd_per_m: '0', per_request_nano_usd: '0' }, maxTokens: 100 });
-        const settled = await session.settle({ usage: { input: 100, output: 10 }, attempts: [] });
-        assert.ok(settled && settled.charge_nano_usd, 'the inline settle landed');
-        assert.strictEqual(billing.settlements.size, 1, 'Billing settled once');
-        // runs.js promotes community earnings after this settle; if that throws, the session must
-        // keep durable retry evidence (the same body/key) instead of swallowing the failure.
-        const key = await session.queueSettleRecovery(new Error('promotion failed'));
-        assert.ok(key, 'recovery evidence queued');
-        const queued = await h.credits.pendingSettlements();
-        assert.strictEqual(queued.length, 1, 'one recovery row kept');
-        assert.strictEqual(queued[0].status, 'queued');
-        assert.strictEqual(queued[0].id, key, 'the row carries the settle idempotency key');
-        const out = await h.credits.drainSettlements({ force: true });
-        assert.strictEqual(out.sent, 1, JSON.stringify(out));
-        assert.strictEqual(billing.settlements.size, 1, 'the replay did not double-charge');
+        const session = h.credits.begin({ requestId: 'req_promo_recovery_1', runId: 'run_promo_recovery',
+            ctx: { requesterType: 'app', requesterId: APP, appId: APP, projectId: PRJ }, input: {} });
+        await session.onRoute({ resolved_model: 'org/model@r1', provider_access: 'OWN_DEPLOYMENT' },
+            { retail: { version: 'retail-1', input_nano_usd_per_m: '1000000000', output_nano_usd_per_m: '2000000000' }, maxTokens: 100 });
+        const prepared = await session.prepareSettlement({ usage: { input: 100, output: 10 } });
+        // Inject a DB rollback after staging, then a committed stage with no inline send (as if the process exited).
+        await assert.rejects(h.db.tx(async () => { await session.stageSettlement(prepared); throw new Error('simulate transaction rollback'); }), /rollback/);
+        assert.equal((await h.credits.pendingSettlements()).length, 0);
+        await h.db.tx(() => session.stageSettlement(prepared));
+        assert.equal(billing.settlements.size, 0, 'no remote charge before durable recovery evidence');
+        const [queued] = await h.credits.pendingSettlements();
+        assert.equal(queued.id, prepared.body.idempotency_key);
+        assert.equal(queued.run_id, 'run_promo_recovery');
+        assert.equal(queued.status, 'queued');
+        assert.equal((await h.credits.drainSettlements({ force: true })).sent, 1);
+        assert.equal(billing.settlements.size, 1);
+        assert.equal((await h.credits.pendingSettlements())[0].status, 'sent');
+        assert.equal((await h.credits.drainSettlements({ force: true })).sent, 0);
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('ordinary run commits its immutable recovery row before the first attempted charge', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up);
+        let captured;
+        billing.beforeSettle = async (body) => {
+            captured = await h.db.prepare(`SELECT q.status AS queue_status, r.status AS run_status, q.run_id, q.receipt_binding
+                FROM credit_settle_queue q JOIN runs r ON r.id = q.run_id WHERE q.id = ?`).get(body.idempotency_key);
+        };
+        const out = await chat(h, {});
+        assert.equal(out.status, 200, out.text);
+        assert.ok(captured, 'recoverable payment row is already committed before the first Billing request');
+        assert.deepEqual([captured.run_status, captured.queue_status, captured.run_id], ['succeeded','queued',runIdOf(out)]);
+        assert.ok(captured.receipt_binding);
+        assert.equal(billing.settlements.size, 1);
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 

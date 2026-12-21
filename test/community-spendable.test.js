@@ -1,14 +1,14 @@
 'use strict';
 // Earned community credits become spendable when the requester's Billing charge settles (plan item 119).
 // Earnings are recorded pending when a machine answers; nobody used to flip them, so they stayed pending
-// forever (ctx.requesterChargeId was never set by any caller). markSpendable is the settlement trigger:
+// forever. markSpendable is driven by the identity-checked settlement outbox:
 // runs.js calls it after a successful settle, and the credit-settle retry loop calls it when a queued
 // settle finally lands. Free, self-served and capped earnings never flip.
 const assert = require('assert');
 const { boot, suite, closeSharedDatabase } = require('./helpers');
 const { createCommunity } = require('../server/community');
 const { createCreditSettlements } = require('../server/credit-settlements');
-const { settlementPromotes } = require('../server/credits');
+const { settlementPromotes, boundSettlement, payerBinding } = require('../server/credits');
 
 const OWNER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
 const OTHER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B2';
@@ -21,7 +21,7 @@ async function getH() {
         sharedH = await boot({ env: { AI_COMMUNITY: 'false' } });
         sharedStop = sharedH.stop.bind(sharedH);
     }
-    for (const table of ['community_offers', 'community_usage', 'community_kudos_ledger', 'credit_settle_queue']) await sharedH.db.prepare(`DELETE FROM ${table}`).run();
+    for (const table of ['community_offers', 'community_usage', 'community_kudos_ledger', 'credit_settle_queue', 'community_paid_allocations']) await sharedH.db.prepare(`DELETE FROM ${table}`).run();
     try { await sharedH.db.prepare(`DELETE FROM runs WHERE id LIKE 'run_spendable_%'`).run(); } catch { /* runs table shape varies by migration set */ }
     return { ...sharedH, stop: async () => {} };
 }
@@ -79,8 +79,8 @@ t.test('a settled charge flips pending earnings to spendable, once, with the cha
         let sell = await c.sell(OWNER);
         assert.ok(sell.totals.pending_credits_micro > 0);
         assert.strictEqual(sell.totals.spendable_credits_micro, 0);
-        assert.strictEqual(await c.markSpendable({ runId: 'run_spend1', chargeId: 'hold_1' }), 1);
-        assert.strictEqual(await c.markSpendable({ runId: 'run_spend1', chargeId: 'hold_1' }), 0, 'idempotent');
+        assert.strictEqual(await c.markSpendable({ runId: 'run_spend1', holdId: 'hold_1', chargeId: 'hold_1', chargeNanoUsd: '999999999' }), 1);
+        assert.strictEqual(await c.markSpendable({ runId: 'run_spend1', holdId: 'hold_1', chargeId: 'hold_1', chargeNanoUsd: '999999999' }), 0, 'idempotent');
         sell = await c.sell(OWNER);
         assert.strictEqual(sell.totals.pending_credits_micro, 0);
         assert.strictEqual(sell.totals.spendable_credits_micro > 0, true);
@@ -99,23 +99,23 @@ t.test('self-served earnings never become spendable', async () => {
         const out = await c.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hi' }] },
             ctx: { communityOptIn: true, creditsRequired: true, onBehalfOf: OWNER, runId: 'run_spend_self' } });
         assert.strictEqual(out.explain.community.self_served, true);
-        assert.strictEqual(await c.markSpendable({ runId: 'run_spend_self', chargeId: 'hold_self' }), 0);
+        assert.strictEqual(await c.markSpendable({ runId: 'run_spend_self', holdId: 'hold_self', chargeId: 'hold_self', chargeNanoUsd: '999999999' }), 0);
         const sell = await c.sell(OWNER);
         assert.strictEqual(sell.totals.spendable_credits_micro, 0);
     } finally { await h.stop(); }
 });
 
-t.test('the retry path resolves the run by client request id', async () => {
+t.test('a legacy client request id is not an authenticated run and payer binding', async () => {
     const h = await getH();
     try {
         const c = await communityFor(h.db);
         await paidRun(c, 'run_spendable_retry', OTHER);
         await h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, status, requester_type, requester_id, input, input_hash, request_id, created_at, started_at)
             VALUES ('run_spendable_retry', 'chat', 1, 'succeeded', 'user', ?, '{}', 'x', 'client-req-9', now(), now())`).run(OTHER);
-        assert.strictEqual(await c.markSpendable({ clientRequestId: 'client-req-9', chargeId: 'hold_retry' }), 1);
+        assert.strictEqual(await c.markSpendable({ clientRequestId: 'client-req-9', holdId: 'hold_retry', chargeId: 'txn_retry', chargeNanoUsd: '999999999' }), 0);
         const row = await h.db.prepare('SELECT earning_status, charge_id FROM community_usage WHERE request_id = ?').get('run_spendable_retry');
-        assert.strictEqual(row.earning_status, 'spendable');
-        assert.strictEqual(row.charge_id, 'hold_retry');
+        assert.strictEqual(row.earning_status, 'pending');
+        assert.strictEqual(row.charge_id, null);
     } finally { await h.stop(); }
 });
 
@@ -213,7 +213,7 @@ t.test('a failed promotion is not lost behind a sent row: the row retries and pr
                 infos.push(info);
                 if (failPromotion) throw new Error('community db momentarily down');
                 const evidence = settlementPromotes(info.settlement);
-                return evidence ? c.markSpendable({ runId: info.runId, chargeId: evidence.journalId }) : 0;
+                return evidence ? c.markSpendable({ runId: info.runId, holdId: info.holdId, chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd }) : 0;
             },
         });
         await settlements.enqueue({ holdId: 'hold_rec', requestId: 'client-rec', runId: 'run_spendable_rec',
@@ -259,7 +259,7 @@ t.test('reconcile replays sent rows and promotes only on Billing evidence', asyn
             onSettled: async (info) => {
                 const evidence = settlementPromotes(info.settlement);
                 if (!evidence) return 0;
-                return c.markSpendable({ runId: info.runId, chargeId: evidence.journalId });
+                return c.markSpendable({ runId: info.runId, holdId: info.holdId, chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd });
             },
         });
         const out = await settlements.reconcile();
@@ -290,13 +290,14 @@ t.test('one journal funds one run, and spendable credits never exceed the charge
         const rowA = await h.db.prepare('SELECT credits_micro FROM community_usage WHERE request_id = ?').get('run_budget_a');
         const full = Number(rowA.credits_micro);
         assert.ok(full > 1, 'the earning exceeds a 1-nano charge');
-        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_a', chargeId: 'txn_budget', chargeNanoUsd: '999999999' }), 1);
-        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_b', chargeId: 'txn_budget', chargeNanoUsd: '999999999' }), 0,
+        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_a', holdId: 'hold_a', chargeId: 'txn_budget', chargeNanoUsd: '999999999' }), 1);
+        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_b', holdId: 'hold_b', chargeId: 'txn_budget', chargeNanoUsd: '999999999' }), 0,
             'the same journal cannot fund a second run');
         const rowB = await h.db.prepare('SELECT earning_status FROM community_usage WHERE request_id = ?').get('run_budget_b');
         assert.strictEqual(rowB.earning_status, 'pending', 'the second run stays pending');
         // A charge smaller than the earning caps what flips spendable (batch retail vs seller cost).
-        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_b', chargeId: 'txn_small', chargeNanoUsd: '1' }), 1);
+        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_b', holdId: 'hold_b', chargeId: 'txn_small', chargeNanoUsd: '999' }), 0);
+        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_b', holdId: 'hold_b', chargeId: 'txn_small', chargeNanoUsd: '1999' }), 1);
         const capped = await h.db.prepare('SELECT earning_status, credits_micro, charge_id FROM community_usage WHERE request_id = ?').get('run_budget_b');
         assert.strictEqual(capped.earning_status, 'spendable');
         assert.strictEqual(String(capped.credits_micro), '1', 'spendable credits capped at the actual charge');
@@ -352,33 +353,86 @@ t.test('community dispatch is clamped to the affordable token limit (AI#960 revi
     } finally { await h.stop(); }
 });
 
-t.test('reconcile walks past the oldest 200 sent rows (AI#960 review)', async () => {
+t.test('receipt identity, retry fairness and durable cursor survive restarting at the preceding rows', async () => {
     const h = await getH();
     try {
         const c = await communityFor(h.db);
-        await paidRun(c, 'run_spendable_old205', OTHER);
-        const base = Date.parse('2026-11-06T12:00:00Z');
-        const insertSent = (i) => h.db.prepare(`INSERT INTO credit_settle_queue
-            (id, hold_id, request_id, run_id, settle_body, attempts, status, tries, next_at, last_error, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?::jsonb, '[]'::jsonb, 'sent', 1, ?::timestamptz, NULL, ?::timestamptz, ?::timestamptz)`)
-            .run(`idem_r${i}`, `hold_r${i}`, 'client-r', i === 204 ? 'run_spendable_old205' : `run_dummy_${i}`,
-                JSON.stringify({ idempotency_key: `idem_r${i}`, attempts: [] }),
-                new Date(base + i * 60000).toISOString(), new Date(base + i * 60000).toISOString(), new Date(base + i * 60000).toISOString());
-        for (let i = 0; i < 205; i++) insertSent(i);
-        const settlements = createCreditSettlements({
-            db: h.db, clock: { now: () => base }, log: { warn() {}, error() {} },
-            send: async (row) => row.run_id === 'run_spendable_old205'
-                ? { journal_id: 'txn_205', charge_nano_usd: '999999999', shortfall_nano_usd: '0' }
-                : { journal_id: `txn_${row.id}`, charge_nano_usd: '0', shortfall_nano_usd: '0' },
+        const subject = { type: 'user', id: OTHER };
+        const binding = { payer: payerBinding(subject, null), communityNano: '1999' };
+        const row = { holdId: 'hold_proof', runId: 'run_proof', binding,
+            settlement: { hold_id: 'hold_proof', subject, project_id: null, journal_id: 'txn_proof', charge_nano_usd: '5000', shortfall_nano_usd: '0' } };
+        assert.equal(boundSettlement(row).chargeNanoUsd, '1999');
+        for (const bad of [{ hold_id: 'hold_other' }, { subject: { ...subject, id: OWNER } }, { project_id: 'project_other' }]) {
+            assert.throws(() => boundSettlement({ ...row, settlement: { ...row.settlement, ...bad } }), e => e.code === 'billing.receipt_mismatch');
+        }
+        assert.equal(boundSettlement({ ...row, binding: null }), null);
+        for (const patch of [{ charge_nano_usd: '0' }, { shortfall_nano_usd: '1' }]) {
+            assert.equal(boundSettlement({ ...row, settlement: { ...row.settlement, ...patch } }), null);
+        }
+        await paidRun(c, row.runId, OTHER);
+        await paidRun(c, 'run_earlier', OTHER);
+        let now = Date.parse('2026-11-06T12:00:00Z');
+        // Large acknowledged prefix is not re-read or replayed; the two following rows are due.
+        await h.db.prepare(`INSERT INTO credit_settle_queue (id, hold_id, status, settle_body, attempts, next_at, created_at, updated_at, reconciled_at)
+            SELECT 'old_' || i, 'synthetic_hold_' || i, 'sent', '{}'::jsonb, '[]'::jsonb, now(), now(), now(), now()
+            FROM generate_series(1, 50007) i`).run();
+        const body = (id) => ({ idempotency_key: id, attempts: [] });
+        const calls = [];
+        let failed = true;
+        const manager = () => createCreditSettlements({ db: h.db, clock: { now: () => now }, log: { warn() {} },
+            send: async (queued) => {
+                calls.push(queued.id);
+                return { ...row.settlement, hold_id: queued.hold_id, journal_id: queued.id };
+            },
             onSettled: async (info) => {
-                const evidence = settlementPromotes(info.settlement);
-                return evidence ? c.markSpendable({ runId: info.runId, chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd }) : 0;
+                if (info.runId === 'run_earlier' && failed) throw new Error('temporary local lookup unavailable');
+                const evidence = boundSettlement(info);
+                return evidence ? c.markSpendable({ runId: info.runId, holdId: info.holdId, chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd }) : 0;
             },
         });
-        const out = await settlements.reconcile();
-        assert.strictEqual(out.promoted, 1, 'the 205th sent row is reached, not stalled behind the oldest 200');
-        const row = await h.db.prepare('SELECT earning_status FROM community_usage WHERE request_id = ?').get('run_spendable_old205');
-        assert.strictEqual(row.earning_status, 'spendable');
+        const a = manager();
+        for (const [id, holdId, runId] of [['a_retry','hold_first','run_earlier'], ['b_fresh',row.holdId,row.runId]]) {
+            await a.enqueue({ holdId, runId, binding, body: body(id) });
+            await h.db.prepare("UPDATE credit_settle_queue SET status = 'sent' WHERE id = ?").run(id);
+        }
+        assert.equal((await a.reconcile({ limit: 1 })).promoted, 0);
+        const b = manager(); // the process restarted
+        assert.equal((await b.reconcile({ limit: 1 })).promoted, 1);
+        assert.equal((await b.reconcile({ limit: 1 })).reconciled, 0);
+        assert.deepEqual(calls, ['a_retry','b_fresh']);
+        failed = false;
+        now += 301000;
+        assert.equal((await manager().reconcile({ limit: 1 })).promoted, 1);
+        assert.deepEqual(calls, ['a_retry','b_fresh','a_retry']);
+    } finally { await h.stop(); }
+});
+
+t.test('concurrent replay shares one paid budget across two sellers and cannot fund another run', async () => {
+    const h = await getH();
+    try {
+        const c = await communityFor(h.db);
+        const run = 'run_spendable_sellers';
+        await paidRun(c, run, OTHER);
+        await paidRun(c, 'run_spendable_other', OTHER);
+        await h.db.prepare(`INSERT INTO community_offers
+            (offer_key, offer_id, machine_id, owner_subject, model, models, price_in, price_out, status, created_at, updated_at)
+            SELECT 'offer_second', 'offer_second', machine_id, 'seller_second', model, models, price_in, price_out, status, created_at, updated_at
+            FROM community_offers LIMIT 1`).run();
+        await h.db.prepare(`INSERT INTO community_usage
+            (id, offer_key, offer_id, machine_id, owner_subject, model, request_id, tokens_in, tokens_out, credits_micro, verified, earning_status, created_at)
+            SELECT 'zz_second_usage', 'offer_second', 'offer_second', machine_id, 'seller_second', model, ?, 10, 5, 250, TRUE, 'pending', created_at
+            FROM community_usage WHERE request_id = ?`).run(run, run);
+        const claim = { runId: run, holdId: 'hold_paid', chargeId: 'journal_paid', chargeNanoUsd: '300999' };
+        const results = await Promise.all([c.markSpendable(claim), c.markSpendable(claim)]);
+        assert.deepEqual(results.sort((a,b) => a-b), [0,2]);
+        const sellers = await h.db.prepare('SELECT credits_micro, charge_id FROM community_usage WHERE request_id = ? ORDER BY id').all(run);
+        assert.deepEqual(sellers.map(r => [Number(r.credits_micro),r.charge_id]), [[250,'journal_paid'],[50,'journal_paid']]);
+        assert.equal(await c.markSpendable({ ...claim, runId: 'run_spendable_other' }), 0, 'same hold and journal cannot fund another run');
+        assert.equal(await c.markSpendable({ ...claim, runId: 'run_spendable_other', holdId: 'another_hold' }), 0, 'journal cannot fund a second hold');
+        assert.equal(await c.markSpendable({ ...claim, runId: 'run_spendable_other', chargeId: 'another_journal' }), 0, 'hold cannot fund a second journal');
+        assert.equal(await c.markSpendable({ ...claim, holdId: 'another_hold', chargeId: 'another_journal' }), 0, 'one run cannot apply a second payment allocation');
+        const other = await h.db.prepare('SELECT earning_status FROM community_usage WHERE request_id = ?').get('run_spendable_other');
+        assert.equal(other.earning_status, 'pending');
     } finally { await h.stop(); }
 });
 

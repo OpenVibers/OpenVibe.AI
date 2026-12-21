@@ -71,13 +71,15 @@ function stubProvider() {
                 answer(id, { text = 'the batch answer' } = {}) {
                     const b = state.batches.get(id);
                     const lines = (state.files.get(b.input_file_id) || '').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-                    const out = lines.map((line) => JSON.stringify({
+                    const out = lines.map((line) => {
+                        const outputTokens = Math.min(Number(line.body.max_completion_tokens || line.body.max_tokens) || 50, 50);
+                        return JSON.stringify({
                         id: 'req_1', custom_id: line.custom_id,
                         response: { status_code: 200, body: { id: 'cmpl_1', object: 'chat.completion', model: line.body.model,
                             choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
-                            usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } } },
+                            usage: { prompt_tokens: 100, completion_tokens: outputTokens, total_tokens: 100 + outputTokens } } },
                         error: null,
-                    }));
+                    }); });
                     const outId = `file_out_${++state.seq}`;
                     state.files.set(outId, out.join('\n'));
                     b.output_file_id = outId;
@@ -141,14 +143,20 @@ async function fakeBilling() {
                 const want = BigInt(String(body.max_nano_usd || '0'));
                 if (want > state.balance - state.held) return send(402, { detail: 'not enough balance', title: 'Insufficient funds' });
                 const id = `hld_${++state.seq}`;
-                state.holds.set(body.idempotency_key, { hold_id: id, held_nano_usd: String(body.max_nano_usd) });
+                state.holds.set(body.idempotency_key, { hold_id: id, held_nano_usd: String(body.max_nano_usd), subject: body.subject, project_id: body.project_id || null });
                 state.held += want;
                 return send(201, { hold_id: id, held_nano_usd: String(body.max_nano_usd), available_nano_usd: String(state.balance - state.held), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
             }
             if (p.startsWith('/internal/credits/holds/') && p.endsWith('/settle')) {
                 state.settlements.push({ path: p, body });
                 const hold = [...state.holds.values()].find((x) => x.hold_id === decodeURIComponent(p.split('/')[4]));
-                return send(201, { charge_nano_usd: '0', released_nano_usd: String(hold ? hold.held_nano_usd : '0'), journal_id: `txn_${state.settlements.length}`, shortfall_nano_usd: '0' });
+                const use = body.usage;
+                const rates = body.retail.nano_usd_per_m;
+                const amount = [[use.input_tokens, rates.input], [use.cached_read_tokens, rates.cached_read],
+                    [use.cache_write_tokens, rates.cache_write], [use.output_tokens, rates.output]]
+                    .reduce((sum, [n, rate]) => sum + (BigInt(n) * BigInt(rate) + 999999n) / 1000000n, BigInt(body.retail.per_request_nano_usd));
+                return send(201, { hold_id: hold.hold_id, subject: hold.subject, project_id: hold.project_id, charge_nano_usd: String(amount),
+                    released_nano_usd: '0', journal_id: `txn_${state.settlements.length}`, shortfall_nano_usd: '0' });
             }
             if (p.startsWith('/internal/credits/holds/') && p.endsWith('/release')) return send(200, { released: true });
             if (p === '/oauth/token') return send(200, { access_token: 'test-token', token_type: 'Bearer', expires_in: 300, scope: '' });
@@ -333,6 +341,40 @@ t.test('the ordinary payer is charged the batch price, and the Balance is checke
         assert.strictEqual(run.service_tier, 'batch');
         assert.strictEqual(String(settle.body.supply_cost_nano_usd), String(Math.round(Number(run.cost_usd) * 1e9)));
     } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+t.test('a discounted queued batch stores and sends only the affordable token cap', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, {
+        env: { AI_CREDITS: '1', USAGE_SAMPLES: 'off', OV_BILLING_INTERNAL_URL: billing.url,
+            OV_NETWORK_INTERNAL_URL: billing.url, OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai' },
+    });
+    try {
+        const person = token('dana', ALL, { sub: 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B3', actorType: 'user' });
+        await h.registry.upsertModel({ provider_key: 'shared', model_key: MODEL, type: 'chat',
+            cost: { in_per_mtok: 0, out_per_mtok: 0.002, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
+        const out = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: person, body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'hello' }], max_tokens: 100 },
+            max_cost_usd: '0.00000004', options: { latency: 'batch', cache: false },
+        } });
+        assert.equal(out.status, 202, out.text);
+        const id = out.body.run.id;
+        const row = await h.db.prepare('SELECT request_body, plan FROM batch_queue WHERE run_id = ?').get(id);
+        assert.equal(JSON.parse(row.request_body).max_tokens, 40);
+        assert.equal(JSON.parse(row.plan).maxTokens, 40);
+        await ageGroup(h);
+        assert.equal((await h.batcher.submitOnce()).sent, 1);
+        const batch = stub.state.batches.keys().next().value;
+        const providerBody = JSON.parse(stub.state.files.get(stub.state.batches.get(batch).input_file_id)).body;
+        assert.equal(providerBody.max_tokens, 40);
+        stub.answer(batch);
+        await h.batcher.pollOnce();
+        const run = await h.db.prepare('SELECT status,cost_usd FROM runs WHERE id = ?').get(id);
+        assert.equal(run.status, 'succeeded');
+        assert.equal(Number(run.cost_usd), 0.00000004);
+        assert.equal(billing.state.settlements[0].body.usage.output_tokens, 40);
+    } finally { await h.stop(); await billing.close(); await stub.close(); }
 });
 
 t.test('deadline_hours is 1 to 72', async () => {

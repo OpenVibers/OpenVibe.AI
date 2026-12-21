@@ -48,9 +48,11 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         if (credits || !(config.credits && (config.credits.enabled || testers.length))) return credits;
         credits = require('./credits').createCredits({ config, db, registry, env, fetchImpl, clock, log, networkUrl: config.networkInternalUrl,
             settledHook: (info) => {
-                const evidence = require('./credits').settlementPromotes(info && info.settlement);
-                if (!evidence || !communityRef.current) return 0;
-                return communityRef.current.markSpendable({ runId: info.runId || null, clientRequestId: info.runId ? null : info.requestId, chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd });
+                const evidence = require('./credits').boundSettlement(info);
+                if (!evidence) return 0; // legacy rows and non-paid/shortfall receipts cannot fund a seller
+                if (!communityRef.current) throw new Error('community settlement hook is not ready');
+                return communityRef.current.markSpendable({ runId: info.runId, holdId: info.holdId,
+                    chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd });
             } });
         if (credits && !(config.modelCatalog && config.modelCatalog.enabled)) {
             log.warn('[credits] AI_CREDITS is on but AI_MODEL_CATALOG is off: no offer declares managed access, so no request is charged');

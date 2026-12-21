@@ -238,6 +238,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             } catch { continue; }
             if (!body || !Array.isArray(body.messages) || !body.messages.length) continue;
             body.model = offer.model;
+            let maxTokens = prepared.maxTokens;
             // BA2's probe: a real hold, released at once. A payer who cannot cover the run is refused now,
             // so the network never owes a provider for an answer nobody can pay for.
             if (credits && typeof credits.probe === 'function') {
@@ -248,14 +249,20 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                     maxTokens: prepared.maxTokens,
                 });
                 if (!verdict.ok) throw new AiError(402, String(verdict.reason || 'billing.insufficient_funds'), String(verdict.detail || 'Not enough Balance'));
+                if (Number.isSafeInteger(verdict.maxTokens) && verdict.maxTokens > 0 && verdict.maxTokens < maxTokens) {
+                    maxTokens = verdict.maxTokens;
+                    // Reasoning-family adapters use max_completion_tokens; never add a conflicting field.
+                    const key = body.max_completion_tokens == null ? 'max_tokens' : 'max_completion_tokens';
+                    body[key] = Math.min(Number(body[key]) || maxTokens, maxTokens);
+                }
             }
             return {
                 provider: offer.provider, model: offer.model, body, prompt: prepared.prompt || '',
-                stepKind: prepared.stepKind, operation: prepared.operation, maxTokens: prepared.maxTokens,
+                stepKind: prepared.stepKind, operation: prepared.operation, maxTokens,
                 holdCard: cards.retail,
                 data: {
-                    principal: planOf({ principal, input, card: cards.retail, maxTokens: prepared.maxTokens, discount: 'half', maxCostNano, requestId, servicePaid: Boolean(ctx.serviceBudgeted) }).principal,
-                    input: input || null, card: cards.retail, maxTokens: Number(prepared.maxTokens) || 4096,
+                    principal: planOf({ principal, input, card: cards.retail, maxTokens, discount: 'half', maxCostNano, requestId, servicePaid: Boolean(ctx.serviceBudgeted) }).principal,
+                    input: input || null, card: cards.retail, maxTokens: Number(maxTokens) || 4096,
                     discount: 'half', maxCostNano: maxCostNano == null ? null : String(maxCostNano),
                     requestId: requestId || null, route: null, charge: null,
                     runLevel: true, stepKind: prepared.stepKind, ctx: ctxSnapshot(ctx),
@@ -311,6 +318,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                 maxTokens,
             });
             if (!verdict.ok) throw new AiError(402, String(verdict.reason || 'billing.insufficient_funds'), String(verdict.detail || 'Not enough Balance'));
+            if (Number.isSafeInteger(verdict.maxTokens) && verdict.maxTokens > 0) maxTokens = Math.min(maxTokens, verdict.maxTokens);
         }
         // The principal carries the flag: only the batcher sets it, so no caller can hold a run open.
         const created = await runs.create(body, { ...principal, deferBatch: true, servicePaid: Boolean(servicePaid) }, { requestId, discount, prefer, costCheck });

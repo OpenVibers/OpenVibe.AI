@@ -19,7 +19,7 @@
 const { shadowWorkflowMatches } = require('./budget/shadow-lineage');
 const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
-const { parseCostUsd, settlementPromotes } = require('./credits');
+const { parseCostUsd } = require('./credits');
 const { CACHE_INPUT } = require('./workflows/hooks');
 const { preferenceLines } = require('./user-modules');
 const { preferredTarget } = require('./providers/task');
@@ -985,7 +985,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
      * It answers the money it computed, so the receipt of the same run (server/exchange/receipts.js) carries the
      * same numbers and never a second, different price.
      */
-    async function publishUsage({ row, outcome, usage = {}, provider = null, model = null, attempts = 0, latencyMs = null, ttftMs = null, streamed = false, firstDeltaAt = null, workflow = null }) {
+    async function publishUsage({ row, outcome, usage = {}, provider = null, model = null, attempts = 0, latencyMs = null, ttftMs = null, streamed = false, firstDeltaAt = null, workflow = null, balanceCharge = undefined }) {
         try {
             const opts = parseJson(row.options, {});
             const explain = parseJson(row.explain, {}) || {};
@@ -998,6 +998,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const cards = provider ? await pool.rateCardsFor(provider, model) : null;
             const prices = usageRecord.pricesOf(cards);
             const money = usageRecord.moneyOf({ prices, tokens, paidBy: payer.paid_by, feeRate: (config.usage && config.usage.feeRate) || 0 });
+            if (balanceCharge !== undefined) money.charged_usd = balanceCharge != null && /^[0-9]+$/.test(String(balanceCharge))
+                ? Number(balanceCharge) / 1e9 : null;
             // The attempt log is where the operation, the failed attempts and the error class come from. A run
             // served from the cache has no attempts; its workflow still names the operation.
             const requests = await db.prepare('SELECT operation, status, error_class, error FROM requests WHERE run_id = ? ORDER BY seq').all(row.id).catch(() => []);
@@ -1180,8 +1182,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return out;
     }
 
-    /** Settle the request's Balance hold once; a failure is logged, never allowed to fail an answer already made. */
-    async function settleCredits(credit, { usage, costUsd, explain, logged = [], startedAt, endedAt, requestId = null }) {
+    /** Prepare the immutable body before terminal-state commit; remote Billing is never called inside that txn. */
+    async function prepareCredits(credit, { usage, costUsd, explain, logged = [], startedAt, endedAt }) {
         if (!credit || !credit.holdId) return null;
         try {
             const attempts = await billingAttempts({ explain, logged, startedAt, endedAt });
@@ -1198,24 +1200,19 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     if (Number(priced) > 0 && Number.isFinite(Number(own))) supplyCostUsd = Number(costUsd) * (Number(own) / Number(priced));
                 } catch { supplyCostUsd = costUsd; }
             }
-            const settled = await credit.settle({ usage, supplyCostUsd, attempts });
-            // The requester is charged: the community earnings this run recorded become spendable (item 119),
-            // but only on Billing's settlement evidence — a journal id, a positive charge, no shortfall —
-            // verified against this exact run before anything flips.
-            const evidence = settlementPromotes(settled);
-            if (evidence && requestId && community && typeof community.markSpendable === 'function') {
-                try { await community.markSpendable({ runId: requestId, chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd }); } catch (perr) {
-                    // The settle landed but promotion did not: losing it strands earned credits pending
-                    // forever. Keep durable retry evidence under the same body/key — the settlement loop
-                    // replays the settle idempotently and its settled hook promotes then (AI#960 review).
-                    log.warn(`[credits] spendable promotion for run ${requestId} failed after settlement; queued for recovery: ${perr && perr.message}`);
-                    try { if (typeof credit.queueSettleRecovery === 'function') await credit.queueSettleRecovery(perr); }
-                    catch (qerr) { log.warn(`[credits] queue settle recovery for run ${requestId} failed: ${qerr && qerr.message}`); }
-                }
-            }
-            return settled;
+            return await credit.prepareSettlement({ usage, supplyCostUsd, attempts });
         } catch (err) {
-            log.warn(`[credits] settle ${credit.holdId} failed; queued for retry (a 409/422 needs review): ${err && err.message}`);
+            // A batch refused under its configured supply-cost guard releases its hold before making anything payable.
+            if (err && err.code === 'batch.cost_exceeded') return null;
+            throw err;
+        }
+    }
+
+    async function sendCredits(credit, prepared) {
+        if (!prepared) return null;
+        try { return await credit.deliverSettlement(prepared); }
+        catch (err) {
+            log.warn(`[credits] settle ${credit.holdId} deferred or held for review: ${err && err.message}`);
             return null;
         }
     }
@@ -1312,7 +1309,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 throw new AiError(502, String((batchAnswer.error && batchAnswer.error.code) || 'batch.item_failed'), String((batchAnswer.error && batchAnswer.error.detail) || 'the provider did not answer this request'));
             }
             if (batchAnswer && batchAnswer.ok && credit && typeof credit.holdRoute === 'function') {
-                await credit.holdRoute({ card: batchAnswer.holdRetail || null, provider: batchAnswer.provider || null, model: batchAnswer.model || null, access: batchAnswer.access || null, maxTokens: batchAnswer.maxTokens || 4096 });
+                await credit.holdRoute({ card: batchAnswer.holdRetail || null, provider: batchAnswer.provider || null, model: batchAnswer.model || null, access: batchAnswer.access || null, maxTokens: batchAnswer.maxTokens || 4096, usage: batchAnswer.usage || null });
             }
             let r = null;
             // BA3: a run-level answer resumes the workflow's own step (engine.execute reads it); a customer
@@ -1377,7 +1374,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // product that reads a run show the same label the receipt carries.
             r.explain = { ...(r.explain || {}), privacy: privacy.view(await privacyLabelFor({ provider: r.provider, explain: r.explain })) };
             if (controller.signal.aborted) throw new AiError(409, 'run.cancelled', 'cancelled');
-            // The status, its citations and the ai.run.succeeded event commit together.
+            const prepared = await prepareCredits(credit, { usage: r.usage, costUsd: r.cost, explain: r.explain, logged,
+                startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()) });
+            if (prepared && credit.plannedNano != null) r.cost = Number(credit.plannedNano) / 1e9;
+            // The status, its citations, Billing recovery evidence and the ai.run.succeeded event commit together.
             const done = await db.tx(async () => {
                 const d = await db.prepare(`UPDATE runs SET status = 'succeeded', output = ?, grounding = ?, synthetic = ?, provider_key = ?, model_key = ?, fallback_used = ?, attempts = ?, tokens_in = ?, tokens_out = ?, cost_usd = ?,
                     service_tier = ?, saved_usd = ?, route_key = COALESCE(?, route_key), route_version = COALESCE(?, route_version), explain = ?, finished_at = ? WHERE id = ? AND status = 'running'`)
@@ -1386,13 +1386,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                         r.route ? r.route.key : null, r.route ? r.route.version : null, r.explain ? JSON.stringify(r.explain) : null, iso(clock.now()), id);
                 if (!d.changes) return d;
                 if (r.citations.length) await addCitations(id, r.citations, 'workflow');
+                if (prepared) await credit.stageSettlement(prepared);
                 await events.runChanged(await getRow(id));
                 return d;
             });
-            if (!done.changes) return;       // cancelled while finishing
-            // One settle for the request, with the four token counts, the answering card, the supply cost and
-            // every attempt. A failure never turns the answer into an error: Billing expires an unsettled hold.
-            if (credit) await settleCredits(credit, { usage: r.usage, costUsd: r.cost, explain: r.explain, logged, startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()), requestId: id });
+            if (!done.changes) throw new AiError(409, 'run.cancelled', 'cancelled while finishing');
+            const settled = await sendCredits(credit, prepared);
             // A self-key run has no reservation and no tier hold; if it fell back to the network, its usage is still
             // recorded (the fallback is named in explain). A run that used the person's own key spends nothing here.
             const usedOwnKey = String(r.provider || '').startsWith('byo:self:');
@@ -1407,7 +1406,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const finishedRun = await getRow(id);
             const timing = { latencyMs: require('./exchange/timing').durationMs(finishedRun.started_at, finishedRun.finished_at),
                 ttftMs: firstDeltaAt === null ? null : Math.max(0, firstDeltaAt - startedAt) };
-            const published = await publishUsage({ row: finishedRun, outcome: 'succeeded', usage: r.usage, provider: r.provider, model: r.model, attempts, streamed, firstDeltaAt, workflow: wf, ...timing });
+            const published = await publishUsage({ row: finishedRun, outcome: 'succeeded', usage: r.usage, provider: r.provider, model: r.model, attempts, streamed, firstDeltaAt, workflow: wf, balanceCharge: prepared ? settled?.charge_nano_usd ?? null : undefined, ...timing });
             // The receipt of the answer (server/exchange/receipts.js): the offer, the price, the tokens, the cache,
             // the latency, why the router chose it, the fallbacks it would have used, the payer and the privacy label.
             await writeReceipt({
@@ -1459,39 +1458,39 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // and the explain, never appended to that sentence.
             const extra = err instanceof AiError && err.extra && err.code !== 'ai.resting' ? JSON.stringify(err.extra).slice(0, 2000) : null;
             const explain = err instanceof AiError && err.extra && err.extra.explain ? JSON.stringify(err.extra.explain) : null;
-            await db.tx(async () => {
-                const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain), finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
-                    .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain, iso(clock.now()), id);
-                if (f.changes) await events.runChanged(await getRow(id));
-            });
             const spent = await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
             const lastAttempt = logged.filter(e => e.status !== 'skipped').at(-1);
-            await writeReceipt({ row: { ...await getRow(id), cost_usd: Number(spent.c) || 0, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) } });
-            // Balance: nothing reached a provider (or it failed before the first token) releases the hold; an abort
-            // or a failure after tokens streamed settles the partial usage it did produce.
-            if (credit && credit.holdId) {
-                try {
-                    const streamedOut = Math.ceil(credit.streamedChars / 4);
-                    const produced = Number(spent.ti) > 0 || Number(spent.tout) > 0 || streamedOut > 0 || logged.some((e) => e.status === 'ok');
-                    if (produced) {
-                        await settleCredits(credit, {
-                            usage: { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: 0 },
-                            costUsd: Number(spent.c) || 0,
-                            explain: err instanceof AiError && err.extra && err.extra.explain ? err.extra.explain : null, logged,
-                            startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()), requestId: id,
-                        });
-                    } else {
-                        await credit.release();
-                    }
-                } catch (cers) {
-                    log.warn(`[credits] ${id} ${cers && cers.code || 'release/settle'}: ${cers && cers.message}`);
+            let prepared = null;
+            if (credit && credit.holdId && !credit.settled && !credit.released) {
+                const streamedOut = Math.ceil(credit.streamedChars / 4);
+                const produced = Number(spent.ti) > 0 || Number(spent.tout) > 0 || streamedOut > 0
+                    || credit.plannedNano > 0n || logged.some((e) => e.status === 'ok');
+                if (produced) {
+                    prepared = await prepareCredits(credit, {
+                        usage: { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: Number(spent.tw) || 0 },
+                        costUsd: Number(spent.c) || 0, explain: parseJson(explain, null), logged,
+                        startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),
+                    });
+                } else {
+                    try { await credit.release(); }
+                    catch (err) { log.warn(`[credits] ${id} release failed: ${err && err.message}`); }
                 }
             }
+            const realCost = prepared && credit.plannedNano != null ? Number(credit.plannedNano) / 1e9 : Number(spent.c) || 0;
+            await db.tx(async () => {
+                const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain), cost_usd = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
+                    .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain, realCost, iso(clock.now()), id);
+                if (prepared) await credit.stageSettlement(prepared);
+                if (f.changes) await events.runChanged(await getRow(id));
+            });
+            const settled = await sendCredits(credit, prepared);
+            const money = settled ? { charged_usd: Number(settled.charge_nano_usd) / 1e9 } : null;
+            await writeReceipt({ row: { ...await getRow(id), cost_usd: realCost, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) }, money });
             // A run that broke still spent: its record says what it cost and who paid (L40).
             await publishUsage({ row: await getRow(id), outcome: cancelled ? 'cancelled' : 'failed',
                 usage: { input: Number(spent.ti) || 0, output: Number(spent.tout) || 0, cached: Number(spent.tc) || 0 },
                 provider: logged.length ? logged[logged.length - 1].provider_key : null, model: null, attempts,
-                streamed, firstDeltaAt, workflow: wf });
+                streamed, firstDeltaAt, workflow: wf, balanceCharge: prepared ? settled?.charge_nano_usd ?? null : undefined });
             // Account the spent tokens/cost as before, but always roll up the finished attempts (the failed
             // ones included) into provider_stats_daily/placement_state: a run that answered nothing still
             // tells the router a provider was unhealthy.
@@ -1822,7 +1821,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // A run-level run re-routed to the background path is charged at the ordinary price, not half.
                 if (d.runLevel) { const rest = { ...baseCtx }; delete rest.discount; baseCtx = rest; }
             }
-            const ctx = { ...baseCtx, batchAnswer: Promise.resolve(answer), ...(costCheck ? { costCheck } : {}) };
+            const ctx = { ...baseCtx, batchAnswer: Promise.resolve(answer), ...(plan?.maxCostNano != null ? { maxCostNano: String(plan.maxCostNano) } : {}), ...(costCheck ? { costCheck } : {}) };
             try {
                 const reserved = await quotas.reserve(ctx).catch(() => null);
                 await execute(key, { controller: d.controller, reserved, scope: d.scope, ctx, input: d.input, hold: d.hold });

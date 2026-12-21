@@ -2618,7 +2618,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const modelMax = ownerCap != null && Number.isSafeInteger(ownerCap) && ownerCap >= 1
                     ? Math.min(Number(modelMaxBase) || ownerCap, ownerCap)
                     : modelMaxBase;
-                const attemptMeta = { provider: p ? p.key : null, model, maxTokens: modelMax, paid: !isFreeProvider(p), retail: modelCatalog.retailRate(attemptRow, p),
+                const attemptMeta = { tracked: true, provider: p ? p.key : null, model, maxTokens: modelMax, paid: !isFreeProvider(p), retail: modelCatalog.retailRate(attemptRow, p),
                     // A person's locked margin (Billing's price book) charges the lower one: the Balance session asks for it.
                     retailFor: (maxMarkup) => modelCatalog.retailRate(attemptRow, p, { maxMarkup }) };
                 const routed = typeof ctx.onRoute === 'function' ? await ctx.onRoute(attemptFacts, attemptMeta) : null;
@@ -2669,6 +2669,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (uncensored) { result.policy = 'uncensored'; result.label = tier.LABEL; }
                     const latency = Date.now() - t0;
                     const usage = result.usage || { input: 0, output: 0, cached: 0 };
+                    routed?.finishUsage?.(usage);
                     await recordEvidence({ provider: c.provider, model, ok: true, timeout: false, ttftMs, latencyMs: latency,
                         outputTokens: usage.output || 0, inputTokens: usage.input || 0, cachedTokens: usage.cached || 0 });
                     // An image is metered per image (usage.output = images). The image task (workflow image.picture)
@@ -2725,6 +2726,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (priced.saved > 0) explain.saved_usd = priced.saved;
                     return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage, cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
                 } catch (err) {
+                    routed?.finishUsage?.(null);
                     lastErr = err;
                     if (ctx.signal && ctx.signal.aborted) {
                         if (ctx.logRequest) ctx.logRequest({ ...base, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });

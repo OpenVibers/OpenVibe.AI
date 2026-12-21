@@ -8,8 +8,8 @@
  *     hold = ceil(input estimate × retail input) + ceil(max_tokens × retail output) + per-request
  *
  * capped by the caller's optional `max_cost_usd` (parsed as an exact decimal, at most 9 fractional digits, finer
- * digits rounded up to the next nano-USD; never a float). The hold is keyed by the request id and fingerprinted
- * with the resolved model, the token caps, the retail rate version, the payer and the project. Billing's 402
+ * digits rounded up to the next nano-USD; never a float). The hold is keyed by the immutable run and payer and
+ * fingerprinted with the resolved model, token caps and rate version. Billing's 402
  * `billing.insufficient_funds` becomes AI's own 402 before the provider runs; any other Billing failure fails
  * closed (503 `billing.unavailable`) rather than serving unpaid capacity.
  *
@@ -25,14 +25,11 @@
  * own worst case exceeds the hold extends the hold by the difference (capped by max_cost_usd, clamping its
  * output the same way); if Billing refuses the extension the attempt is skipped as `hold_not_extended`.
  *
- * While a stream runs, `observe()` estimates the output from the deltas and extends the hold in steps when the
- * projected charge nears it (capped by max_cost_usd; a refused extension never loses the usage — Billing settles
- * the overage as a recorded shortfall). At the end, one settle carries the four token counts, the answering
- * model's retail card (version included), the supply cost and the attempts the router made, in the contract's
- * exact attempt shape. The settle key is the request id too, so a retried request replays Billing's answer
- * instead of charging twice. A settle Billing cannot take is queued (`credit_settle_queue`) and retried with
- * backoff; a 409 or 422 marks the row for review. An error before the first token releases the hold; an abort
- * settles what was streamed.
+ * Paid dispatches debit one run-wide budget at their own cards. A later free route cannot erase earlier spend.
+ * At the end one settlement carries the paid token counts and exact retail total. Its immutable body is committed
+ * with the run before Billing can charge; identical replays do not take money twice. An outage retries through the
+ * outbox; a terminal refusal goes to review. An error before producing any managed usage releases its hold;
+ * an abort settles the partial managed usage that did reach the caller.
  *
  * BYOK is never charged and never held: a run on a person's own key, their machine or a project's own provider
  * only produces CUSTOMER_BYOK attempts, so no hold is ever created for it (there is no hold to settle `byok` on;
@@ -238,6 +235,32 @@ function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalT
  * collection (shortfall > 0), a missing journal, or a refused/absent answer never promotes. A replay of
  * the same settle answers the same journal, so the gate passes again and the promotion stays idempotent.
  */
+function payerBinding(subject, project) {
+    if (!subject || !subject.id || !['user', 'app'].includes(subject.type)) return null;
+    return sha256({ type: subject.type, id: subject.id, project: project || null });
+}
+
+function boundSettlement({ settlement, holdId, runId, binding }) {
+    if (!binding) return null; // legacy rows have no immutable payer evidence; review, never promote from a guessed run
+    if (!runId || !holdId || !settlement || settlement.hold_id !== holdId
+        || !binding.payer || payerBinding(settlement.subject, settlement.project_id) !== binding.payer
+        || !/^[0-9]+$/.test(String(settlement.charge_nano_usd))
+        || !/^[0-9]+$/.test(String(settlement.shortfall_nano_usd))
+        || !/^[0-9]+$/.test(String(binding.communityNano))) {
+        throw new AiError(409, 'billing.receipt_mismatch', 'Billing receipt does not match this run, hold and payer');
+    }
+    const paid = settlementPromotes(settlement);
+    if (!paid) {
+        if (BigInt(settlement.charge_nano_usd) > 0n && BigInt(settlement.shortfall_nano_usd) === 0n) {
+            throw new AiError(409, 'billing.receipt_mismatch', 'a paid Billing receipt must name its journal');
+        }
+        return null;
+    }
+    const charge = BigInt(paid.chargeNanoUsd);
+    const sellerCharge = BigInt(binding.communityNano);
+    return { ...paid, chargeNanoUsd: String(charge < sellerCharge ? charge : sellerCharge) };
+}
+
 function settlementPromotes(settled) {
     if (!settled || typeof settled !== 'object') return null;
     const journalId = settled.journal_id ? String(settled.journal_id) : null;
@@ -258,7 +281,7 @@ function settlementPromotes(settled) {
  *   settle({...})          once, after the answer (or after the partial usage of an abort/failure)
  *   release()              once, when no token was produced at all
  */
-function createSession({ manager, requestId, runId = null, payer, projectId, credentialId = null, inputTokens, maxCostNano = null, startedAt, discount = null, costCheck = null, lockedMargin = null, memberPlan = null, forService = null }) {
+function createSession({ manager, requestId, runId = null, purpose = 'run', payer, projectId, credentialId = null, inputTokens, maxCostNano = null, startedAt, discount = null, costCheck = null, lockedMargin = null, memberPlan = null, forService = null }) {
     const s = {
         requestId: String(requestId),
         runId: runId ? String(runId) : null,
@@ -281,14 +304,80 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
         pending: null,
         startedAt,
     };
-    const holdKey = `ai-hold:${s.requestId}`;
-    const settleKey = `ai-settle:${s.requestId}`;
+    // Client request ids are scoped and can be reused; only the immutable run, request and payer may replay its hold.
+    const key = s.runId ? sha256({ run: s.runId, request: s.requestId, payer: s.payer, project: s.projectId, credential: s.credentialId }) : s.requestId;
+    const holdKey = `ai-hold:${purpose === 'probe' ? 'probe:' : ''}${key}`;
+    const settleKey = `ai-settle:${key}`;
+    const finished = [];
+    let active = null;
+    let tracked = false;
+    let admission = Promise.resolve();
+
+    // The existing workflow dispatches sequentially. Serialize admission/hold extension and refuse an overlapping
+    // paid call against this session rather than guessing which call owns the streamed usage.
+    function onRoute(facts, meta) {
+        const admitted = admission.then(() => route(facts, meta));
+        admission = admitted.catch(() => {});
+        return admitted;
+    }
+
+    function setActive(retail, meta, inputTokens, maxTokens) {
+        const entry = { retail, meta, inputTokens, maxTokens, chars: 0 };
+        active = entry;
+        return { maxTokens, finishUsage(usage) {
+            if (active !== entry) return;
+            active = null;
+            const counted = usage || (entry.chars ? { input: entry.inputTokens, output: Math.ceil(entry.chars / 4) } : null);
+            if (!counted) return; // confirmed no output: a fallback can reuse the reservation
+            const u = usageOf(counted);
+            const charged = retailChargeNano(retail, { input: u.input_tokens, cached: u.cached_read_tokens, cacheWrite: u.cache_write_tokens, output: u.output_tokens });
+            const remaining = s.maxCostNano == null ? null : s.maxCostNano - spentNano();
+            const nano = remaining != null && charged > remaining ? remaining : charged;
+            finished.push({ retail, usage: u, nano, charged, community: meta.provider === 'community' });
+        } };
+    }
+
+    function spentNano() { return finished.reduce((sum, part) => sum + part.nano, 0n); }
+
+    function priceParts(rawUsage) {
+        if (!tracked) return { usage: usageOf(rawUsage), retail: s.retail, communityNano: null };
+        if (active) {
+            const entry = active;
+            active = null;
+            if (entry.chars) {
+                const u = usageOf({ input: entry.inputTokens, output: Math.ceil(entry.chars / 4) });
+                const charged = retailChargeNano(entry.retail, { input: u.input_tokens, output: u.output_tokens });
+                const room = s.maxCostNano == null ? null : s.maxCostNano - spentNano();
+                finished.push({ retail: entry.retail, usage: u, nano: room != null && charged > room ? room : charged, charged, community: entry.meta.provider === 'community' });
+            }
+        }
+        const usage = finished.reduce((total, part) => {
+            for (const field of Object.keys(total)) total[field] += part.usage[field];
+            return total;
+        }, usageOf());
+        const totalNano = spentNano();
+        const communityNano = finished.reduce((sum, part) => part.community ? sum + part.nano : sum, 0n);
+        // Billing accepts one rate card and recomputes the amount. Preserve the actual single card when possible;
+        // with multiple cards/fees (or provider over-reporting above the hard cap), use the exact precomputed charge.
+        const retail = finished.length === 1 && finished[0].nano === finished[0].charged ? finished[0].retail
+            : finished.length ? { ...ZERO_RETAIL, version: 'managed-run-total-v1', per_request_nano_usd: String(totalNano) } : ZERO_RETAIL;
+        return { usage, retail, communityNano };
+    }
+
+    function acceptHold(created, amount) {
+        if (!created || !created.hold_id || (created.subject && (created.subject.type !== s.payer.type || created.subject.id !== s.payer.id))
+            || (Object.hasOwn(created, 'project_id') && (created.project_id || null) !== (s.projectId || null))) {
+            throw new AiError(409, 'billing.hold_mismatch', 'Billing returned a hold for a different payer');
+        }
+        s.holdId = created.hold_id;
+        s.heldNano = BigInt(String(created.held_nano_usd == null ? amount : created.held_nano_usd));
+    }
 
     /**
      * The first managed paid attempt holds its worst case. A later managed fallback with a bigger worst case
      * extends the hold by the difference (never above max_cost_usd); a refused extension skips that offer.
      */
-    async function onRoute(facts, meta) {
+    async function route(facts, meta) {
         if (s.settled || s.released) return null;
         if (!meta) return null;                                                   // a person's own key or machine
         // A person's locked margin (Billing's price book, 12-08: the prices in force when you joined are the most you pay),
@@ -309,14 +398,19 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
         s.answeredModel = meta && meta.model;
         // A prepaid offer (free, subscription, BYOK, the stub) never spends Balance. After an earlier managed
         // attempt it may still answer (a free fallback): the settle then uses its card, or zero.
-        if (meta.paid === false) { if (s.holdId) s.retail = card || ZERO_RETAIL; return null; }
+        if (meta.paid === false) { if (s.holdId && !tracked) s.retail = card || ZERO_RETAIL; return null; }
         if (!MANAGED_ACCESS.has(facts && facts.provider_access)) return null;     // BYOK/unverified: no managed offer
         const retail = card;
         if (!retail) throw new AiError(503, 'billing.rate_unavailable', 'this route has no versioned retail rate card, so its credit cannot be held');
+        if (active) return { skip: 'hold_not_extended' };
+        if (s.pending) await s.pending;
         const requested = Math.max(1, Math.trunc(Number(meta.maxTokens) || 1024));
+        const input = Math.max(s.inputTokens, Math.trunc(Number(meta.inputTokens) || 0));
+        const already = spentNano();
+        const remaining = s.maxCostNano == null ? null : s.maxCostNano - already;
         let plan;
         try {
-            plan = affordable(retail, { inputTokens: s.inputTokens, maxTokens: requested, maxCostNano: s.maxCostNano });
+            plan = affordable(retail, { inputTokens: input, maxTokens: requested, maxCostNano: remaining });
         } catch (err) {
             // The first offer cannot be bought at this cap: 402 before the provider. A fallback simply cannot be
             // covered, so it is skipped and a cheaper offer (or a later failure) decides the run.
@@ -324,11 +418,12 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
             throw err;
         }
         s.retail = retail;
+        if (meta.tracked) tracked = true;
+        const required = already + plan.amount;
         if (!s.holdId) {
-            s.heldNano = plan.amount;
             const fingerprint = sha256({
-                resolved_model: (facts && facts.resolved_model) || null, revision: (facts && facts.revision) || null,
-                input_tokens: s.inputTokens, output_tokens: plan.maxTokens, max_cost_usd: s.maxCostNano == null ? null : String(s.maxCostNano),
+                run_id: s.runId, resolved_model: (facts && facts.resolved_model) || null, revision: (facts && facts.revision) || null,
+                input_tokens: input, output_tokens: plan.maxTokens, max_cost_usd: s.maxCostNano == null ? null : String(s.maxCostNano),
                 rate_version: retail.version, subject: s.subject, project_id: s.projectId,
             });
             // D12: an app names its project's Balance; a person's hold is personal and carries no project_id.
@@ -337,21 +432,20 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
                 max_nano_usd: String(plan.amount), rate_version: retail.version, request_fingerprint: fingerprint, service: 'ai',
                 ...(s.forService ? { for_service: s.forService } : {}),
             }, s.requestId);
-            s.holdId = created.hold_id;
-            s.heldNano = BigInt(String(created.held_nano_usd == null ? plan.amount : created.held_nano_usd));
-            return { maxTokens: plan.maxTokens };
+            acceptHold(created, required);
+            return meta.tracked ? setActive(retail, meta, input, plan.maxTokens) : { maxTokens: plan.maxTokens };
         }
-        if (plan.amount > s.heldNano) {
-            const add = plan.amount - s.heldNano;
+        if (required > s.heldNano) {
+            const add = required - s.heldNano;
             try {
                 await manager.extend(s.holdId, { add_nano_usd: String(add) }, s.requestId);
-                s.heldNano = plan.amount;
+                s.heldNano = required;
             } catch (err) {
                 if (err && (err.code === 'billing.insufficient_funds' || err.code === 'billing.conflict')) return { skip: 'hold_not_extended' };
                 throw err;
             }
         }
-        return { maxTokens: plan.maxTokens };
+        return meta.tracked ? setActive(retail, meta, input, plan.maxTokens) : { maxTokens: plan.maxTokens };
     }
 
     /**
@@ -361,7 +455,7 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
      * request is a batch. A provider the network has no managed access to is not held for (fail closed:
      * nobody is charged and the network carries the cost).
      */
-    async function holdRoute({ card = null, provider = null, model = null, access = null, maxTokens = 4096 } = {}) {
+    async function holdRoute({ card = null, provider = null, model = null, access = null, maxTokens = 4096, usage = null } = {}) {
         if (s.settled || s.released) return null;
         if (!card || !card.nano_usd_per_m) return null;
         const base = card;
@@ -371,12 +465,12 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
         s.answeredModel = model;
         if (!MANAGED_ACCESS.has(String(access || ''))) return null;    // not a managed paid offer: nobody is charged
         if (!retail) return null;
-        const plan = affordable(retail, { inputTokens: s.inputTokens, maxTokens });
+        const plan = affordable(retail, { inputTokens: s.inputTokens, maxTokens, maxCostNano: s.maxCostNano });
         s.retail = retail;
         if (!s.holdId) {
             s.heldNano = plan.amount;
             const fingerprint = sha256({
-                resolved_model: model || null, revision: null,
+                run_id: s.runId, resolved_model: model || null, revision: null,
                 input_tokens: s.inputTokens, output_tokens: plan.maxTokens, max_cost_usd: s.maxCostNano == null ? null : String(s.maxCostNano),
                 rate_version: retail.version, subject: s.subject, project_id: s.projectId,
             });
@@ -385,8 +479,11 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
                 max_nano_usd: String(plan.amount), rate_version: retail.version, request_fingerprint: fingerprint, service: 'ai',
                 ...(s.forService ? { for_service: s.forService } : {}),
             }, s.requestId);
-            s.holdId = created.hold_id;
-            s.heldNano = BigInt(String(created.held_nano_usd == null ? plan.amount : created.held_nano_usd));
+            acceptHold(created, plan.amount);
+        }
+        if (usage) {
+            tracked = true;
+            setActive(retail, { provider }, s.inputTokens, plan.maxTokens).finishUsage(usage);
         }
         return { maxTokens: plan.maxTokens };
     }
@@ -424,7 +521,8 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
         const text = deltaText(delta);
         if (!text) return;
         s.streamedChars += text.length;
-        maybeExtend();
+        if (active) active.chars += text.length;
+        else if (!tracked) maybeExtend();
     }
 
     function usageOf(usage = {}) {
@@ -434,12 +532,11 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
         return { input_tokens: Math.max(0, whole - cached - cacheWrite), cached_read_tokens: cached, cache_write_tokens: cacheWrite, output_tokens: Math.max(0, Math.trunc(Number(usage.output) || 0)) };
     }
 
-    /** One settle, with the four token counts, the answering card, the supply cost and the attempts. */
-    async function settle({ usage = {}, supplyCostUsd = 0, attempts = [] } = {}) {
+    /** Build the exact Billing body once. No writes and no remote settle during terminal-state preparation. */
+    async function prepareSettlement({ usage = {}, supplyCostUsd = 0, attempts = [] } = {}) {
+        if (s.prepared) return s.prepared;
         if (!s.holdId || s.settled || s.released) return null;
         if (s.pending) await s.pending;
-        // A batch settles only when the route it really used costs at most what the customer was charged.
-        // When it does not, the hold is released, nothing is charged, and the caller keeps waiting.
         if (s.costCheck) {
             const check = await s.costCheck({ usage: usageOf(usage), retail: s.retail, retailBase: s.retailBase, provider: s.answeredProvider, model: s.answeredModel, supplyCostUsd });
             if (check && check.ok === false) {
@@ -450,44 +547,52 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
                 throw err;
             }
         }
-        // The provider's own cost comes as a float from the rate cards; turn it into integer nano-USD through a
-        // decimal string (never a nano conversion by float multiplication).
         let supply = 0n;
         if (Number.isFinite(supplyCostUsd) && supplyCostUsd > 0) {
             try { supply = parseCostUsd(Number(supplyCostUsd).toFixed(9)) || 0n; } catch { supply = 0n; }
         }
+        const parts = priceParts(usage);
         const body = {
             idempotency_key: settleKey,
-            usage: usageOf(usage),
-            retail: s.retail,
+            usage: parts.usage,
+            retail: parts.retail,
             supply_cost_nano_usd: String(supply),
             byok: false,
             attempts: Array.isArray(attempts) ? attempts : [],
         };
+        // The queue carries no extra raw person identifier; the binding is verified against Billing's own receipt.
+        const binding = s.runId ? {
+            payer: payerBinding(s.payer, s.projectId), communityNano: String(parts.communityNano ?? 0n),
+        } : null;
+        s.prepared = { holdId: s.holdId, requestId: s.requestId, runId: s.runId, binding, body };
+        return s.prepared;
+    }
+
+    // In a run this is called in the same DB transaction as its terminal state. Failure to persist is not success.
+    async function stageSettlement(prepared) {
+        if (prepared && manager.enqueueSettle) await manager.enqueueSettle(prepared);
+    }
+
+    async function deliverSettlement(prepared) {
+        if (!prepared || s.settled || s.released) return null;
         s.settled = true;
-        s.settleBody = body;
         try {
-            return await manager.settle(s.holdId, body, s.requestId);
+            const receipt = manager.deliverSettle
+                ? await manager.deliverSettle(prepared.body.idempotency_key)
+                : await manager.settle(s.holdId, prepared.body, s.requestId);
+            if (receipt && /^[0-9]+$/.test(String(receipt.charge_nano_usd))) s.chargedNano = BigInt(receipt.charge_nano_usd);
+            return receipt;
         } catch (err) {
             s.settled = false;
-            // Durable: Billing may be down or slow now; the same body and key are retried by the outbox.
-            if (manager.enqueueSettle) {
-                try { await manager.enqueueSettle({ holdId: s.holdId, requestId: s.requestId, runId: s.runId, body, error: err }); }
-                catch (qerr) { manager.log.warn(`[credits] queue settle ${settleKey} failed: ${qerr && qerr.message}`); }
-            }
             throw err;
         }
     }
 
-    /**
-     * Keep durable retry evidence after a settle that landed but whose follow-up bookkeeping failed
-     * (AI#960 review: spendable promotion after an inline settle). Enqueues the same body/key: the
-     * settlement loop replays the settle idempotently and its settled hook runs the follow-up then.
-     * Returns the queue id, or null when there is nothing to keep or no queue is wired.
-     */
-    async function queueSettleRecovery(error) {
-        if (!s.holdId || !s.settleBody || !manager.enqueueSettle) return null;
-        return manager.enqueueSettle({ holdId: s.holdId, requestId: s.requestId, runId: s.runId, body: s.settleBody, error });
+    async function settle(input) {
+        if (s.settled || s.released) return null;
+        const prepared = await prepareSettlement(input);
+        await stageSettlement(prepared);
+        return deliverSettlement(prepared);
     }
 
     /** Release a hold whose request never produced a token; harmless when no hold was ever made. */
@@ -503,8 +608,10 @@ function createSession({ manager, requestId, runId = null, payer, projectId, cre
     }
 
     return {
-        onRoute, holdRoute, observe, settle, queueSettleRecovery, release, projectedNano, usageOf, requestId: s.requestId,
+        onRoute, holdRoute, observe, settle, prepareSettlement, stageSettlement, deliverSettlement, release, projectedNano, usageOf, requestId: s.requestId,
         get holdId() { return s.holdId; }, get heldNano() { return s.heldNano; }, get retail() { return s.retail; },
+        get plannedNano() { return tracked ? spentNano() : null; },
+        get chargedNano() { return s.chargedNano ?? null; },
         get streamedChars() { return s.streamedChars; }, get settled() { return s.settled; }, get released() { return s.released; },
         get inputTokens() { return s.inputTokens; }, get payer() { return s.payer; },
         // Which offer answered: the supply cost Billing books is that offer's own price (runs.js settleCredits).
@@ -603,6 +710,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
             return billing.release(holdId, requestId);
         },
         enqueueSettle: settlements ? (row) => settlements.enqueue(row) : null,
+        deliverSettle: settlements ? (id) => settlements.deliver(id) : null,
         drainSettlements: settlements ? (opts) => settlements.runOnce(opts) : async () => ({ skipped: 'disabled' }),
         reconcileSettlements: settlements ? (opts) => settlements.reconcile(opts) : async () => ({ skipped: 'disabled' }),
         pendingSettlements: settlements ? () => settlements.pending() : async () => [],
@@ -622,10 +730,11 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
             if (!card) return { ok: true, skipped: 'no card' };
             // The probe holds under its own key: the run's own hold (taken when the answer arrives) must
             // not find the key taken.
-            const session = manager.begin({ requestId: `probe:${String(requestId || ctx.runId || '')}`, ctx, input, attribution: ctx.attribution || null, onBehalfOf: ctx.onBehalfOf || null, personPayer: ctx.personPays !== false });
+            const session = manager.begin({ requestId: `probe:${String(requestId || ctx.runId || '')}`, purpose: 'probe', ctx, input, attribution: ctx.attribution || null, onBehalfOf: ctx.onBehalfOf || null, personPayer: ctx.personPays !== false });
             if (!session) return { ok: true, skipped: 'no payer' };        // nobody pays: the network carries the run
+            let routed;
             try {
-                await session.holdRoute({ card, provider, model, access, maxTokens });
+                routed = await session.holdRoute({ card, provider, model, access, maxTokens });
             } catch (err) {
                 if (err && (err.status === 402 || err.code === 'billing.insufficient_funds')) {
                     return { ok: false, reason: 'billing.insufficient_funds', detail: String((err && err.detail) || 'Not enough Vibes for this') };
@@ -633,14 +742,14 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
                 throw err;
             }
             await session.release().catch(() => null);
-            return { ok: true };
+            return { ok: true, ...(routed ? { maxTokens: routed.maxTokens } : {}) };
         },
 
         /**
          * Begin a request's Balance session, or null when there is no payer (the pool then refuses paid offers
          * that carry a versioned card), when an app names no project, or for a BYOK run (no managed route).
          */
-        begin({ requestId, runId = null, ctx = {}, input = {}, attribution = null, onBehalfOf = null, credentialId = null, personPayer = true } = {}) {
+        begin({ requestId, runId = null, purpose = 'run', ctx = {}, input = {}, attribution = null, onBehalfOf = null, credentialId = null, personPayer = true } = {}) {
             // personPayer false: a service named the person, and only their own session token (or a subject
             // assertion they authorised) may spend their Balance. The run gets no hold of theirs.
             const payer = payerOf({ onBehalfOf: personPayer ? (onBehalfOf || ctx.onBehalfOf || null) : null, appId: ctx.appId });
@@ -657,7 +766,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
             if (ctx.maxCostNano != null) {
                 try { maxCostNano = BigInt(String(ctx.maxCostNano)); } catch { throw new AiError(422, 'input.invalid', 'max_cost_usd is invalid'); }
             } else if (ctx.maxCostUsd != null) maxCostNano = parseCostUsd(ctx.maxCostUsd);
-            return createSession({ manager, requestId: requestKey, runId: runId || ctx.runId || null, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), forService: ctx.paidBy === 'consent' ? ctx.spendService : null, discount: ctx.discount || null, costCheck: ctx.costCheck || null, lockedMargin, memberPlan });
+            return createSession({ manager, requestId: requestKey, runId: runId || ctx.runId || null, purpose, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), forService: ctx.paidBy === 'consent' ? ctx.spendService : null, discount: ctx.discount || null, costCheck: ctx.costCheck || null, lockedMargin, memberPlan });
         },
     };
     return manager;
@@ -670,5 +779,5 @@ function accessOfProvider(provider) {
 
 module.exports = {
     createCredits, createBillingClient, createSession, retailOf, applyDiscount, retailChargeNano, affordable, parseCostUsd,
-    deltaText, payerOf, projectOf, accessOfProvider, CAPABILITIES, MANAGED_ACCESS, settlementPromotes,
+    deltaText, payerOf, projectOf, accessOfProvider, CAPABILITIES, MANAGED_ACCESS, settlementPromotes, boundSettlement, payerBinding,
 };
