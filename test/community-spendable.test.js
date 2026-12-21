@@ -5,10 +5,11 @@
 // runs.js calls it after a successful settle, and the credit-settle retry loop calls it when a queued
 // settle finally lands. Free, self-served and capped earnings never flip.
 const assert = require('assert');
-const { boot, suite, closeSharedDatabase } = require('./helpers');
+const { suite, closeSharedDatabase } = require('./helpers');
+const { testDb } = require('./db');
 const { createCommunity } = require('../server/community');
 const { createCreditSettlements } = require('../server/credit-settlements');
-const { settlementPromotes, boundSettlement, payerBinding } = require('../server/credits');
+const { settlementPromotes, boundSettlement, createSession } = require('../server/credits');
 
 const OWNER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
 const OTHER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B2';
@@ -18,8 +19,8 @@ let sharedH = null;
 let sharedStop = null;
 async function getH() {
     if (!sharedH) {
-        sharedH = await boot({ env: { AI_COMMUNITY: 'false' } });
-        sharedStop = sharedH.stop.bind(sharedH);
+        sharedH = await testDb();
+        sharedStop = sharedH.close.bind(sharedH);
     }
     for (const table of ['community_offers', 'community_usage', 'community_kudos_ledger', 'credit_settle_queue', 'community_paid_allocations']) await sharedH.db.prepare(`DELETE FROM ${table}`).run();
     try { await sharedH.db.prepare(`DELETE FROM runs WHERE id LIKE 'run_spendable_%'`).run(); } catch { /* runs table shape varies by migration set */ }
@@ -46,19 +47,19 @@ function fakeMachines() {
     };
 }
 
-async function communityFor(db, price = null) {
+async function communityFor(db, price = null, extra = {}) {
     const fetchImpl = async (url) => {
-        if (url.includes('/internal/ai/offers')) return { ok: true, json: async () => ({ offers: [offerDoc(price ? { price } : {})] }) };
+        if (url.includes('/internal/ai/offers')) return { ok: true, json: async () => ({ offers: extra.offers || [offerDoc(price ? { price } : {})] }) };
         if (url.includes('/internal/identity/resolve')) {
             const id = decodeURIComponent(String(url).split('subject_id=')[1] || '');
-            return { ok: true, json: async () => ({ subject: { id } }) };
+            return extra.alias ? extra.alias(id) : { ok: true, json: async () => ({ subject: { id } }) };
         }
         return { ok: false, status: 404, json: async () => null };
     };
     let ms = Date.parse('2026-11-06T12:00:00Z');
     return createCommunity({
-        db, machines: fakeMachines(), fetchImpl, clock: { now: () => ms }, random: () => 0,
-        config: { networkInternalUrl: 'http://network.test', console: { clientId: 'ai' }, community: { enabled: true, refreshMs: 1000, canaryMaxAgeMs: 21600000, spotRate: 0, canaryTimeoutMs: 5000, trustDays: 7, dailyEarningCapMicro: 100000000, kudosPerThousandTokens: 1 } },
+        db, machines: fakeMachines(), endpoints: extra.endpoints, fetchImpl, clock: { now: () => ms }, random: () => 0,
+        config: { networkInternalUrl: 'http://network.test', console: { clientId: 'ai' }, community: { enabled: true, refreshMs: 1000, canaryMaxAgeMs: 21600000, spotRate: 0, canaryTimeoutMs: 5000, trustDays: 7, dailyEarningCapMicro: extra.dailyCap ?? 100000000, kudosPerThousandTokens: 1 } },
         env: {}, tokens: { getToken: async () => 'test-token' }, log: { warn() {}, error() {} },
     });
 }
@@ -69,28 +70,6 @@ async function paidRun(c, runId, onBehalfOf) {
     assert.ok(out, 'the run was placed on the community machine');
     return out;
 }
-
-t.test('a settled charge flips pending earnings to spendable, once, with the charge id recorded', async () => {
-    const h = await getH();
-    try {
-        const c = await communityFor(h.db);
-        const out = await paidRun(c, 'run_spend1', OTHER);
-        assert.strictEqual(out.explain.community.earning_status, 'pending', 'recorded pending before any settle (the pre-119 behaviour)');
-        let sell = await c.sell(OWNER);
-        assert.ok(sell.totals.pending_credits_micro > 0);
-        assert.strictEqual(sell.totals.spendable_credits_micro, 0);
-        assert.strictEqual(await c.markSpendable({ runId: 'run_spend1', holdId: 'hold_1', chargeId: 'hold_1', chargeNanoUsd: '999999999' }), 1);
-        assert.strictEqual(await c.markSpendable({ runId: 'run_spend1', holdId: 'hold_1', chargeId: 'hold_1', chargeNanoUsd: '999999999' }), 0, 'idempotent');
-        sell = await c.sell(OWNER);
-        assert.strictEqual(sell.totals.pending_credits_micro, 0);
-        assert.strictEqual(sell.totals.spendable_credits_micro > 0, true);
-        const row = await h.db.prepare('SELECT earning_status, charge_id FROM community_usage WHERE request_id = ?').get('run_spend1');
-        assert.strictEqual(row.earning_status, 'spendable');
-        assert.strictEqual(row.charge_id, 'hold_1');
-        assert.strictEqual(await c.markSpendable({ runId: 'run_spend1', chargeId: null }), 0, 'no charge id, no flip');
-        assert.strictEqual(await c.markSpendable({ runId: 'no-such-run', chargeId: 'hold_x' }), 0, 'unknown run flips nothing');
-    } finally { await h.stop(); }
-});
 
 t.test('self-served earnings never become spendable', async () => {
     const h = await getH();
@@ -132,7 +111,7 @@ t.test('a queued settle that finally lands fires onSettled with its hold and req
             body: { idempotency_key: 'idem_q1', attempts: [] }, error: new Error('billing down') });
         const out = await settlements.runOnce({ force: true });
         assert.strictEqual(out.sent, 1, 'the queued settle was delivered');
-        assert.deepStrictEqual(calls, [{ holdId: 'hold_q1', requestId: 'client-req-q1', runId: null, settlement: { ok: true } }]);
+        assert.deepStrictEqual(calls, [{ queueId: 'idem_q1', holdId: 'hold_q1', requestId: 'client-req-q1', runId: null, settlement: { ok: true } }]);
         calls.length = 0;
         await settlements.enqueue({ holdId: 'hold_q2', requestId: 'client-req-q2',
             body: { idempotency_key: 'idem_q2', attempts: [] }, error: Object.assign(new Error('refused'), { status: 422 }) });
@@ -142,7 +121,7 @@ t.test('a queued settle that finally lands fires onSettled with its hold and req
     } finally { await h.stop(); }
 });
 
-t.test('a client request id shared by two runs promotes neither (legacy rows bind only when unique)', async () => {
+t.test('a client request id shared by two runs promotes neither (legacy rows have no step evidence)', async () => {
     const h = await getH();
     try {
         const c = await communityFor(h.db);
@@ -199,80 +178,6 @@ t.test('promotion evidence: full and replayed settlements promote; zero, partial
     assert.strictEqual(settlementPromotes({ code: 'billing.conflict' }), null, 'a rejection carries no settlement evidence');
 });
 
-t.test('a failed promotion is not lost behind a sent row: the row retries and promotes on the next pass', async () => {
-    const h = await getH();
-    try {
-        const c = await communityFor(h.db);
-        await paidRun(c, 'run_spendable_rec', OTHER);
-        const infos = [];
-        let failPromotion = true;
-        const settlements = createCreditSettlements({
-            db: h.db, clock: { now: () => Date.parse('2026-11-06T12:00:00Z') }, log: { warn() {}, error() {} },
-            send: async () => ({ journal_id: 'txn_rec', charge_nano_usd: '5000', shortfall_nano_usd: '0' }),
-            onSettled: async (info) => {
-                infos.push(info);
-                if (failPromotion) throw new Error('community db momentarily down');
-                const evidence = settlementPromotes(info.settlement);
-                return evidence ? c.markSpendable({ runId: info.runId, holdId: info.holdId, chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd }) : 0;
-            },
-        });
-        await settlements.enqueue({ holdId: 'hold_rec', requestId: 'client-rec', runId: 'run_spendable_rec',
-            body: { idempotency_key: 'idem_rec', attempts: [] }, error: new Error('billing down') });
-        const first = await settlements.runOnce({ force: true });
-        assert.strictEqual(first.sent, 0, 'the settle landed but promotion failed, so the row is not sent');
-        const pending = await settlements.pending();
-        assert.strictEqual(pending.find((r) => r.id === 'idem_rec').status, 'queued', 'the row stays queued for recovery');
-        assert.strictEqual(pending.find((r) => r.id === 'idem_rec').run_id, 'run_spendable_rec');
-        let sell = await c.sell(OWNER);
-        assert.strictEqual(sell.totals.spendable_credits_micro, 0, 'still pending after the failed promotion');
-
-        failPromotion = false;
-        const second = await settlements.runOnce({ force: true });
-        assert.strictEqual(second.sent, 1, 'the retry replays the settle and promotes');
-        assert.strictEqual(infos[1].runId, 'run_spendable_rec', 'the hook binds the immutable run');
-        sell = await c.sell(OWNER);
-        assert.strictEqual(sell.totals.spendable_credits_micro > 0, true);
-        const row = await h.db.prepare('SELECT earning_status, charge_id FROM community_usage WHERE request_id = ?').get('run_spendable_rec');
-        assert.strictEqual(row.earning_status, 'spendable');
-        assert.strictEqual(row.charge_id, 'txn_rec', 'the earning is stamped with Billing\'s settlement journal, not the hold');
-    } finally { await h.stop(); }
-});
-
-t.test('reconcile replays sent rows and promotes only on Billing evidence', async () => {
-    const h = await getH();
-    try {
-        const c = await communityFor(h.db);
-        await paidRun(c, 'run_spendable_old', OTHER);
-        await paidRun(c, 'run_spendable_zero', OTHER);
-        const nowIso = '2026-11-06T12:00:00Z';
-        const insertSent = (id, holdId, runId) => h.db.prepare(`INSERT INTO credit_settle_queue
-            (id, hold_id, request_id, run_id, settle_body, attempts, status, tries, next_at, last_error, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?::jsonb, '[]'::jsonb, 'sent', 1, ?::timestamptz, NULL, ?::timestamptz, ?::timestamptz)`)
-            .run(id, holdId, 'client-old', runId, JSON.stringify({ idempotency_key: id, attempts: [] }), nowIso, nowIso, nowIso);
-        await insertSent('idem_old', 'hold_old', 'run_spendable_old');
-        await insertSent('idem_zero', 'hold_zero', 'run_spendable_zero');
-        const settlements = createCreditSettlements({
-            db: h.db, clock: { now: () => Date.parse(nowIso) }, log: { warn() {}, error() {} },
-            send: async (row) => row.hold_id === 'hold_old'
-                ? { journal_id: 'txn_old', charge_nano_usd: '9000', shortfall_nano_usd: '0' }
-                : { journal_id: 'txn_zero', charge_nano_usd: '0', shortfall_nano_usd: '0' },
-            onSettled: async (info) => {
-                const evidence = settlementPromotes(info.settlement);
-                if (!evidence) return 0;
-                return c.markSpendable({ runId: info.runId, holdId: info.holdId, chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd });
-            },
-        });
-        const out = await settlements.reconcile();
-        assert.strictEqual(out.reconciled, 2);
-        assert.strictEqual(out.promoted, 1, 'only the row with a real collected charge promotes');
-        const old = await h.db.prepare('SELECT earning_status, charge_id FROM community_usage WHERE request_id = ?').get('run_spendable_old');
-        assert.strictEqual(old.earning_status, 'spendable');
-        assert.strictEqual(old.charge_id, 'txn_old');
-        const zero = await h.db.prepare('SELECT earning_status FROM community_usage WHERE request_id = ?').get('run_spendable_zero');
-        assert.strictEqual(zero.earning_status, 'pending', 'a zero-charge settlement never promotes, even in reconcile');
-    } finally { await h.stop(); }
-});
-
 async function teardown() {
     const errors = [];
     if (sharedStop) { const stop = sharedStop; sharedStop = null; try { await stop(); } catch (err) { errors.push(err); } }
@@ -281,30 +186,6 @@ async function teardown() {
 }
 const realExit = process.exit.bind(process);
 process.exit = (code) => { teardown().then(() => realExit(code), (err) => { console.error(err); realExit(1); }); };
-t.test('one journal funds one run, and spendable credits never exceed the charge (AI#960 review)', async () => {
-    const h = await getH();
-    try {
-        const c = await communityFor(h.db);
-        await paidRun(c, 'run_budget_a', OTHER);
-        await paidRun(c, 'run_budget_b', OTHER);
-        const rowA = await h.db.prepare('SELECT credits_micro FROM community_usage WHERE request_id = ?').get('run_budget_a');
-        const full = Number(rowA.credits_micro);
-        assert.ok(full > 1, 'the earning exceeds a 1-nano charge');
-        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_a', holdId: 'hold_a', chargeId: 'txn_budget', chargeNanoUsd: '999999999' }), 1);
-        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_b', holdId: 'hold_b', chargeId: 'txn_budget', chargeNanoUsd: '999999999' }), 0,
-            'the same journal cannot fund a second run');
-        const rowB = await h.db.prepare('SELECT earning_status FROM community_usage WHERE request_id = ?').get('run_budget_b');
-        assert.strictEqual(rowB.earning_status, 'pending', 'the second run stays pending');
-        // A charge smaller than the earning caps what flips spendable (batch retail vs seller cost).
-        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_b', holdId: 'hold_b', chargeId: 'txn_small', chargeNanoUsd: '999' }), 0);
-        assert.strictEqual(await c.markSpendable({ runId: 'run_budget_b', holdId: 'hold_b', chargeId: 'txn_small', chargeNanoUsd: '1999' }), 1);
-        const capped = await h.db.prepare('SELECT earning_status, credits_micro, charge_id FROM community_usage WHERE request_id = ?').get('run_budget_b');
-        assert.strictEqual(capped.earning_status, 'spendable');
-        assert.strictEqual(String(capped.credits_micro), '1', 'spendable credits capped at the actual charge');
-        assert.strictEqual(capped.charge_id, 'txn_small');
-    } finally { await h.stop(); }
-});
-
 t.test('repeat usage of the same offer in one run accumulates instead of dropping (AI#960 review)', async () => {
     const h = await getH();
     try {
@@ -353,87 +234,182 @@ t.test('community dispatch is clamped to the affordable token limit (AI#960 revi
     } finally { await h.stop(); }
 });
 
-t.test('receipt identity, retry fairness and durable cursor survive restarting at the preceding rows', async () => {
+
+function paidFixture(h, c, runId, { payer = { type: 'user', id: OTHER }, projectId = null, discount = null, journalId = null } = {}) {
+    const holdId = `hold-${runId}`;
+    const counts = { holds: 0, sends: 0 };
+    let intercept = null;
+    const receipt = (prepared) => ({
+        hold_id: holdId, subject: payer, project_id: projectId, journal_id: journalId || `journal-${runId}`,
+        charge_nano_usd: prepared.binding.totalNano, shortfall_nano_usd: '0',
+    });
+    const makeOutbox = () => createCreditSettlements({
+        db: h.db, log: { warn() {} }, retryMs: 1000, maxRetryMs: 1000,
+        send: async (row) => {
+            counts.sends++;
+            const binding = typeof row.receipt_binding === 'string' ? JSON.parse(row.receipt_binding) : row.receipt_binding;
+            const answer = receipt({ binding });
+            if (intercept) return intercept(row, answer);
+            return answer;
+        },
+        onSettled: (info) => c.markSpendable(info),
+    });
+    const outbox = makeOutbox();
+    const manager = {
+        log: { warn() {} },
+        hold: async (body) => {
+            counts.holds++;
+            assert.deepEqual(body.subject, payer);
+            assert.equal(body.project_id ?? null, projectId);
+            return { hold_id: holdId, subject: payer, project_id: projectId, held_nano_usd: body.max_nano_usd };
+        },
+        extend: async () => {},
+        enqueueSettle: (row) => outbox.enqueue(row),
+        deliverSettle: (id) => outbox.deliver(id),
+    };
+    const session = createSession({ manager, requestId: 'same-public-client-key', runId, payer, projectId, discount, inputTokens: 0 });
+    const route = (ctx = {}, offer = c) => offer.execute({
+        operation: 'chat', req: { messages: [{ role: 'user', content: 'a licensed fixture answer' }] },
+        ctx: { communityOptIn: true, creditsRequired: true, runId, projectId,
+            ...(payer.type === 'user' ? { onBehalfOf: payer.id } : {}),
+            onRoute: (facts, meta) => session.onRoute(facts, meta), ...ctx },
+    });
+    const stage = async () => {
+        const prepared = await session.prepareSettlement({ usage: { input: 10, output: 5 } });
+        if (prepared) await h.db.tx(() => session.stageSettlement(prepared));
+        return prepared;
+    };
+    return { session, holdId, counts, outbox, makeOutbox, route, stage, receipt, intercept: (fn) => { intercept = fn; } };
+}
+
+const usageFor = (h, runId) => h.db.prepare(`SELECT offer_id, settle_step, credits_micro, earning_status, charge_id FROM community_usage
+    WHERE COALESCE(settle_run_id, request_id) = ? ORDER BY offer_id, settle_step`).all(runId);
+const normalizeRows = (rows) => rows.map(r => [r.offer_id, Number(r.credits_micro), r.earning_status, r.charge_id]);
+const SECOND = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B9';
+const DEVICE2 = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2D2';
+
+t.test('both exact offers receive their own discounted paid share; bare references cannot promote or change prior rows', async () => {
     const h = await getH();
-    try {
-        const c = await communityFor(h.db);
-        const subject = { type: 'user', id: OTHER };
-        const binding = { payer: payerBinding(subject, null), communityNano: '1999' };
-        const row = { holdId: 'hold_proof', runId: 'run_proof', binding,
-            settlement: { hold_id: 'hold_proof', subject, project_id: null, journal_id: 'txn_proof', charge_nano_usd: '5000', shortfall_nano_usd: '0' } };
-        assert.equal(boundSettlement(row).chargeNanoUsd, '1999');
-        for (const bad of [{ hold_id: 'hold_other' }, { subject: { ...subject, id: OWNER } }, { project_id: 'project_other' }]) {
-            assert.throws(() => boundSettlement({ ...row, settlement: { ...row.settlement, ...bad } }), e => e.code === 'billing.receipt_mismatch');
-        }
-        assert.equal(boundSettlement({ ...row, binding: null }), null);
-        for (const patch of [{ charge_nano_usd: '0' }, { shortfall_nano_usd: '1' }]) {
-            assert.equal(boundSettlement({ ...row, settlement: { ...row.settlement, ...patch } }), null);
-        }
-        await paidRun(c, row.runId, OTHER);
-        await paidRun(c, 'run_earlier', OTHER);
-        let now = Date.parse('2026-11-06T12:00:00Z');
-        // Large acknowledged prefix is not re-read or replayed; the two following rows are due.
-        await h.db.prepare(`INSERT INTO credit_settle_queue (id, hold_id, status, settle_body, attempts, next_at, created_at, updated_at, reconciled_at)
-            SELECT 'old_' || i, 'synthetic_hold_' || i, 'sent', '{}'::jsonb, '[]'::jsonb, now(), now(), now(), now()
-            FROM generate_series(1, 50007) i`).run();
-        const body = (id) => ({ idempotency_key: id, attempts: [] });
-        const calls = [];
-        let failed = true;
-        const manager = () => createCreditSettlements({ db: h.db, clock: { now: () => now }, log: { warn() {} },
-            send: async (queued) => {
-                calls.push(queued.id);
-                return { ...row.settlement, hold_id: queued.hold_id, journal_id: queued.id };
-            },
-            onSettled: async (info) => {
-                if (info.runId === 'run_earlier' && failed) throw new Error('temporary local lookup unavailable');
-                const evidence = boundSettlement(info);
-                return evidence ? c.markSpendable({ runId: info.runId, holdId: info.holdId, chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd }) : 0;
-            },
-        });
-        const a = manager();
-        for (const [id, holdId, runId] of [['a_retry','hold_first','run_earlier'], ['b_fresh',row.holdId,row.runId]]) {
-            await a.enqueue({ holdId, runId, binding, body: body(id) });
-            await h.db.prepare("UPDATE credit_settle_queue SET status = 'sent' WHERE id = ?").run(id);
-        }
-        assert.equal((await a.reconcile({ limit: 1 })).promoted, 0);
-        const b = manager(); // the process restarted
-        assert.equal((await b.reconcile({ limit: 1 })).promoted, 1);
-        assert.equal((await b.reconcile({ limit: 1 })).reconciled, 0);
-        assert.deepEqual(calls, ['a_retry','b_fresh']);
-        failed = false;
-        now += 301000;
-        assert.equal((await manager().reconcile({ limit: 1 })).promoted, 1);
-        assert.deepEqual(calls, ['a_retry','b_fresh','a_retry']);
-    } finally { await h.stop(); }
+    const a = offerDoc(), b = offerDoc({ offer_id: `ai:${DEVICE2}`, machine_id: DEVICE2, owner: SECOND });
+    const c = await communityFor(h.db, null, { offers: [a,b] });
+    const f = paidFixture(h, c, 'run-two', { discount: 'half' });
+    assert.ok(await f.route({ communityOfferId: a.offer_id }));
+    assert.ok(await f.route({ communityOfferId: b.offer_id }));
+    assert.deepEqual(normalizeRows(await usageFor(h, 'run-two')), [[a.offer_id,250,'pending',null],[b.offer_id,250,'pending',null]]);
+    assert.equal(await c.markSpendable({ runId:'run-two', holdId:f.holdId, chargeId:'bare' }), 0);
+    const p = await f.stage();
+    assert.deepEqual(p.binding.communityShares.map(x => x.nano), ['125000','125000']);
+    assert.equal(p.binding.totalNano, '250000');
+    assert.equal(f.counts.sends, 0);
+    await f.session.deliverSettlement(p);
+    assert.deepEqual(normalizeRows(await usageFor(h, 'run-two')), [[a.offer_id,125,'spendable','journal-run-two'],[b.offer_id,125,'spendable','journal-run-two']]);
+    assert.equal(f.counts.holds, 1);
+    await f.makeOutbox().deliver(p.body.idempotency_key);
+    assert.equal(f.counts.sends,1);
 });
 
-t.test('concurrent replay shares one paid budget across two sellers and cannot fund another run', async () => {
+t.test('same offer keeps paid, capped and volunteer steps distinct, with no paid share to the capped or volunteer rows', async () => {
     const h = await getH();
-    try {
-        const c = await communityFor(h.db);
-        const run = 'run_spendable_sellers';
-        await paidRun(c, run, OTHER);
-        await paidRun(c, 'run_spendable_other', OTHER);
-        await h.db.prepare(`INSERT INTO community_offers
-            (offer_key, offer_id, machine_id, owner_subject, model, models, price_in, price_out, status, created_at, updated_at)
-            SELECT 'offer_second', 'offer_second', machine_id, 'seller_second', model, models, price_in, price_out, status, created_at, updated_at
-            FROM community_offers LIMIT 1`).run();
-        await h.db.prepare(`INSERT INTO community_usage
-            (id, offer_key, offer_id, machine_id, owner_subject, model, request_id, tokens_in, tokens_out, credits_micro, verified, earning_status, created_at)
-            SELECT 'zz_second_usage', 'offer_second', 'offer_second', machine_id, 'seller_second', model, ?, 10, 5, 250, TRUE, 'pending', created_at
-            FROM community_usage WHERE request_id = ?`).run(run, run);
-        const claim = { runId: run, holdId: 'hold_paid', chargeId: 'journal_paid', chargeNanoUsd: '300999' };
-        const results = await Promise.all([c.markSpendable(claim), c.markSpendable(claim)]);
-        assert.deepEqual(results.sort((a,b) => a-b), [0,2]);
-        const sellers = await h.db.prepare('SELECT credits_micro, charge_id FROM community_usage WHERE request_id = ? ORDER BY id').all(run);
-        assert.deepEqual(sellers.map(r => [Number(r.credits_micro),r.charge_id]), [[250,'journal_paid'],[50,'journal_paid']]);
-        assert.equal(await c.markSpendable({ ...claim, runId: 'run_spendable_other' }), 0, 'same hold and journal cannot fund another run');
-        assert.equal(await c.markSpendable({ ...claim, runId: 'run_spendable_other', holdId: 'another_hold' }), 0, 'journal cannot fund a second hold');
-        assert.equal(await c.markSpendable({ ...claim, runId: 'run_spendable_other', chargeId: 'another_journal' }), 0, 'hold cannot fund a second journal');
-        assert.equal(await c.markSpendable({ ...claim, holdId: 'another_hold', chargeId: 'another_journal' }), 0, 'one run cannot apply a second payment allocation');
-        const other = await h.db.prepare('SELECT earning_status FROM community_usage WHERE request_id = ?').get('run_spendable_other');
-        assert.equal(other.earning_status, 'pending');
-    } finally { await h.stop(); }
+    const c = await communityFor(h.db, null, { dailyCap: 300 });
+    const f = paidFixture(h,c,'run-classes',{ discount:'half' });
+    assert.ok(await f.route());
+    assert.ok(await f.route());
+    const volunteer = await communityFor(h.db, { in_per_million:0, out_per_million:0 });
+    assert.ok(await f.route({}, volunteer));
+    const p = await f.stage();
+    assert.equal(p.binding.communityShares.length,1);
+    assert.equal(p.binding.totalNano,'250000');
+    await f.session.deliverSettlement(p);
+    const rows = await usageFor(h,'run-classes');
+    assert.equal(new Set(rows.map(r=>r.settle_step)).size,3);
+    assert.deepEqual(rows.map(r => [Number(r.credits_micro),r.earning_status,r.charge_id]).sort((a,b)=>a[0]-b[0]),[
+        [0,'pending',null],[50,'capped',null],[125,'spendable','journal-run-classes'],
+    ]);
+});
+
+t.test('failed initial seller INSERT recovers before send; failed promotion transaction retries the same frozen proof after restart', async () => {
+    const h = await getH();
+    let fail = true;
+    const inject = new Proxy(h.db, { get(db, key) {
+        if (key !== 'prepare') return typeof db[key] === 'function' ? db[key].bind(db) : db[key];
+        return (sql) => {
+            const q = db.prepare(sql);
+            if (fail && String(sql).includes('INSERT INTO community_usage (id,')) return { ...q, run: async () => { fail = false; throw Error('synthetic seller insert retry'); } };
+            return q;
+        };
+    } });
+    const c = await communityFor(inject);
+    const f = paidFixture(h,c,'run-put');
+    assert.ok(await f.route());
+    assert.deepEqual(await usageFor(h,'run-put'),[]);
+    const p = await f.stage();
+    const original = (await usageFor(h,'run-put'))[0];
+    assert.equal(original.earning_status,'pending');
+    await h.db.prepare('DELETE FROM community_usage WHERE settle_run_id = ?').run('run-put');
+    await assert.rejects(f.session.deliverSettlement(p), /recorded seller step/);
+    assert.equal((await f.outbox.pending())[0].status,'queued');
+    assert.equal(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM community_paid_allocations').get()).n),0);
+    await h.db.tx(() => f.session.stageSettlement(p));
+    assert.equal((await f.makeOutbox().runOnce({force:true})).sent,1);
+    const fresh = (await usageFor(h,'run-put'))[0];
+    assert.equal(fresh.settle_step,original.settle_step);
+    assert.equal(fresh.earning_status,'spendable');
+    assert.equal(f.counts.sends,2,'one idempotent fake Billing outcome recovered after restarting the queue');
+    assert.equal((await f.makeOutbox().runOnce({force:true})).sent,0);
+});
+
+t.test('identity-checked app/project, project self-use, folded owner and unresolved identity', async () => {
+    const h = await getH();
+    const app = { type:'app',id:'app-fixture' }, project = 'proj_fixture', same = 'proj_seller';
+    const seller = offerDoc({offer_id:'endpoint:fixture',kind:'endpoint',projectId:same,endpoint:{id:'fixture'},health:'up'});
+    const c = await communityFor(h.db,null,{offers:[],endpoints:{
+        enabled:true, liveOffers:async()=>[seller], chat:(_offer,args)=>fakeMachines().chat(args),
+    }});
+    const f = paidFixture(h,c,'run-project',{payer:app,projectId:project});
+    assert.ok(await f.route());
+    const p = await f.stage();
+    f.intercept((_row,r)=>({...r,project_id:same}));
+    await assert.rejects(f.session.deliverSettlement(p), /does not match/);
+    assert.equal((await usageFor(h,'run-project'))[0].earning_status,'pending');
+    const own = paidFixture(h,c,'run-own-project',{payer:app,projectId:same});
+    assert.ok(await own.route());
+    assert.equal(await own.stage(),null);
+    assert.equal((await usageFor(h,'run-own-project'))[0].earning_status,'self');
+    const folded = await communityFor(h.db,null,{alias: (id)=>({ok:true,json:async()=>({subject:{id:id===OTHER?OWNER:id}})})});
+    const person = paidFixture(h,folded,'run-folded');
+    assert.ok(await person.route());
+    assert.equal(await person.stage(),null);
+    const unknown = await communityFor(h.db,null,{alias:()=>({ok:false,status:503})});
+    const unresolved = paidFixture(h,unknown,'run-unknown');
+    assert.equal(await unresolved.route(),null);
+    assert.equal(unresolved.counts.holds,0);
+    const free = paidFixture(h,c,'run-explicit-free',{payer:app,projectId:project});
+    assert.ok(await free.route({freeOnly:true}));
+    assert.equal(await free.stage(),null);
+    assert.equal(free.counts.holds,0);
+    assert.equal((await usageFor(h,'run-explicit-free'))[0].earning_status,'free');
+});
+
+t.test('full durable receipt replays only its one run; legacy, zero and refused settlements stay pending', async () => {
+    const h=await getH(), c=await communityFor(h.db);
+    const first=paidFixture(h,c,'run-original',{journalId:'one-journal'});
+    const second=paidFixture(h,c,'run-other',{journalId:'one-journal'});
+    await first.route(); await second.route();
+    const a=await first.stage(), b=await second.stage();
+    await h.db.prepare("UPDATE credit_settle_queue SET status = 'sent', reconcile_after = NULL WHERE id = ?").run(a.body.idempotency_key);
+    assert.equal((await first.makeOutbox().reconcile()).promoted,1);
+    await second.session.deliverSettlement(b);
+    assert.equal((await usageFor(h,'run-original'))[0].earning_status,'spendable');
+    assert.equal((await usageFor(h,'run-other'))[0].earning_status,'pending');
+    const third=paidFixture(h,c,'run-zero');
+    await third.route();
+    const z=await third.stage();
+    third.intercept((_row,r)=>({...r,charge_nano_usd:'0',journal_id:null}));
+    await third.session.deliverSettlement(z);
+    assert.equal((await usageFor(h,'run-zero'))[0].earning_status,'pending');
+    const legacy=await paidRun(c,'run-legacy',OTHER);
+    assert.equal(legacy.explain.community.earning_status,'pending');
+    assert.equal(boundSettlement({runId:'r',holdId:'h',binding:null,settlement:{journal_id:'j',charge_nano_usd:'999'}}),null);
 });
 
 t.run();

@@ -1,7 +1,7 @@
 -- phase: expand
 -- Immutable run binding for queued Billing settles: a settle retry promotes the community earnings of
 -- exactly one run, so the queue row must name that run (its immutable id), not only the client request
--- id, which many runs can share. NULL on legacy rows: those resolve by request id only when unique.
+-- id, which many runs can share. Legacy rows without step proof cannot promote a seller.
 ALTER TABLE credit_settle_queue ADD COLUMN IF NOT EXISTS run_id text;
 CREATE INDEX IF NOT EXISTS credit_settle_queue_run ON credit_settle_queue (run_id) WHERE run_id IS NOT NULL;
 
@@ -23,3 +23,11 @@ CREATE TABLE IF NOT EXISTS community_paid_allocations (
 );
 CREATE INDEX IF NOT EXISTS community_usage_run_pending ON community_usage (request_id, created_at, id)
     WHERE earning_status = 'pending' AND verified AND NOT self_served;
+
+-- Expand only: keep the original offer/request unique key for existing binaries. New billed steps
+-- each get a private step request key and retain their actual run identifier in a separate column.
+ALTER TABLE community_usage ADD COLUMN IF NOT EXISTS settle_run_id text;
+ALTER TABLE community_usage ADD COLUMN IF NOT EXISTS settle_step text NOT NULL DEFAULT '';
+ALTER TABLE community_usage ADD COLUMN IF NOT EXISTS settle_payer text;
+CREATE UNIQUE INDEX IF NOT EXISTS community_usage_offer_run_step ON community_usage (offer_key, settle_run_id, settle_step)
+    WHERE settle_run_id IS NOT NULL;

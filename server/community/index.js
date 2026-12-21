@@ -392,7 +392,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         if (!subject || !USR.test(String(subject))) return subject || null;
         const hit = aliasCache.get(subject);
         if (hit && clock.now() - hit.at < 300000) return hit.subject;
-        let resolved = subject;
+        let resolved = null;
         if (identityTokens) {
             try {
                 const token = await identityTokens.getToken({ audience: 'openvibe.network' });
@@ -404,9 +404,9 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                     const id = body && body.subject && body.subject.id;
                     if (id && USR.test(String(id))) resolved = String(id);
                 }
-            } catch { /* Network down: the subject itself is the safe answer; a merge made it conservative */ }
+            } catch { /* unresolved: a raw comparison could mistake a folded account for a different person */ }
         }
-        aliasCache.set(subject, { at: clock.now(), subject: resolved });
+        if (resolved) aliasCache.set(subject, { at: clock.now(), subject: resolved });
         return resolved;
     }
 
@@ -508,16 +508,11 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
      *   - until the machine has `trustDays` of verified service a seller earns at most the daily cap;
      *   - a volunteer (price 0) earns kudos instead, never cash.
      */
-    async function recordUsage(chosen, { requestId, usage, verified, requester = null, projectId = null, latencyMs = null }) {
+    async function recordUsage(chosen, { requestId, usage, verified, owner, person = null, selfServed, freeUse = false, latencyMs = null, step = null }) {
         const tin = Math.max(0, Math.trunc(Number(usage && usage.input) || 0));
         const tout = Math.max(0, Math.trunc(Number(usage && usage.output) || 0));
-        const owner = await survivor(chosen.offer.owner);
-        const person = requester ? await survivor(requester) : null;
-        // Self-dealing: the owner themselves, an account merged into it, or the project that registered the endpoint.
-        const selfServed = Boolean((person && owner && person === owner)
-            || (projectId && chosen.offer.projectId && String(projectId) === String(chosen.offer.projectId)));
-        let credits = verified && !selfServed ? Math.round(tin * chosen.offer.price.in_per_million + tout * chosen.offer.price.out_per_million) : 0;
-        let earning = !verified ? 'free' : selfServed ? 'self' : 'pending';
+        let credits = verified && !selfServed && !freeUse ? Math.round(tin * chosen.offer.price.in_per_million + tout * chosen.offer.price.out_per_million) : 0;
+        let earning = selfServed ? 'self' : !verified || freeUse ? 'free' : 'pending';
         let capped = false;
         const state = await stateOf(chosen.key);
         if (credits > 0 && state && state.first_verified_at) {
@@ -534,20 +529,23 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
             }
         }
         const request = String(requestId || `usage-${clock.now()}`);
-        const id = `cu_${sha256(`${chosen.key}|${request}`).slice(0, 26)}`;
+        const stepKey = step ? step.step : '';
+        const usageKey = step ? `settle-step:${step.step}` : request;
+        const id = `cu_${sha256(JSON.stringify([chosen.key, usageKey])).slice(0, 26)}`;
+        const createdAt = nowIso(clock);
+        const latency = latencyMs == null ? null : Math.max(0, Math.round(latencyMs));
         let kudos = 0;
-        try {
-            await db.tx(async () => {
+        const persist = () => db.tx(async () => {
                 await db.prepare(`INSERT INTO community_usage (id, offer_key, offer_id, machine_id, owner_subject, model, request_id, requester_subject,
-                    tokens_in, tokens_out, latency_ms, credits_micro, verified, self_served, earning_status, charge_id, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (offer_key, request_id)
+                    tokens_in, tokens_out, latency_ms, credits_micro, verified, self_served, earning_status, charge_id, created_at, settle_run_id, settle_step, settle_payer)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (offer_key, request_id)
                     DO UPDATE SET tokens_in = community_usage.tokens_in + EXCLUDED.tokens_in,
                         tokens_out = community_usage.tokens_out + EXCLUDED.tokens_out,
                         credits_micro = community_usage.credits_micro + EXCLUDED.credits_micro,
-                        latency_ms = ? WHERE community_usage.earning_status = 'pending'`)
-                    .run(id, chosen.key, chosen.offer.offer_id, chosen.offer.machine_id, owner, chosen.model, request, person,
-                        tin, tout, latencyMs == null ? null : Math.max(0, Math.round(latencyMs)), credits, Boolean(verified), selfServed, earning,
-                        null, nowIso(clock), latencyMs == null ? null : Math.max(0, Math.round(latencyMs)));
+                        latency_ms = ? WHERE community_usage.earning_status = 'pending' AND EXCLUDED.earning_status = 'pending' AND EXCLUDED.settle_step = ''`)
+                    .run(id, chosen.key, chosen.offer.offer_id, chosen.offer.machine_id, owner, chosen.model, usageKey, person,
+                        tin, tout, latency, credits, Boolean(verified), selfServed, earning, null, createdAt,
+                        step ? request : null, stepKey, step?.payer || null, latency);
                 if (verified && !selfServed && chosen.offer.price.in_per_million === 0 && chosen.offer.price.out_per_million === 0 && tin + tout > 0) {
                     kudos = Math.max(1, Math.floor((tin + tout) / 1000)) * (cfg.kudosPerThousandTokens || 1);
                     const balance = await db.prepare(`SELECT COALESCE(SUM(delta), 0) AS balance FROM community_kudos_ledger WHERE owner_subject = ?`).get(owner);
@@ -557,9 +555,12 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                         VALUES (?, ?, ?, 'served', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
                         .run(kid, owner, kudos, chosen.key, chosen.offer.offer_id, request, after, nowIso(clock));
                 }
-            });
-        } catch (err) { log.warn(`[community] usage ${chosen.key}: ${err.message}`); }
-        return { tokens_in: tin, tokens_out: tout, credits_micro: credits, earning_status: earning, self_served: selfServed, capped, kudos };
+        });
+        try { await persist(); } catch (err) { log.warn(`[community] usage ${chosen.key}: ${err.message}`); }
+        // Billing cannot send until stageSettlement safely records this exact immutable row; an initial
+        // transient INSERT failure still gets a retry, without claiming or transferring its share early.
+        return { tokens_in: tin, tokens_out: tout, credits_micro: credits, earning_status: earning, self_served: selfServed, capped, kudos,
+            ...(step ? { settlement: { eligible: earning === 'pending' && credits > 0, persist } } : {}) };
     }
 
     /**
@@ -588,8 +589,10 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         const timeoutMs = Math.max(5000, Math.min(Number(req.timeoutMs) || 60000, 300000));
         const requestId = String(ctx.runId || `community-${clock.now()}`);
         const requester = requesterOf(ctx);
-        const selfServed = Boolean((requester && (await survivor(requester)) === (await survivor(chosen.offer.owner)))
+        const [owner, person] = await Promise.all([survivor(chosen.offer.owner), requester ? survivor(requester) : null]);
+        const selfServed = Boolean((requester && (requester === chosen.offer.owner || (owner && person === owner)))
             || (ctx.projectId && chosen.offer.projectId && String(ctx.projectId) === String(chosen.offer.projectId)));
+        const identityKnown = Boolean(owner && (!requester || person));
         const isEndpoint = chosen.offer.kind === 'endpoint';
         const source = isEndpoint ? `community-endpoint:${chosen.offer.endpoint.id}` : `community:${chosen.offer.machine_id}`;
         const facts = {
@@ -604,12 +607,15 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         // managed route, on the offer's own price card (convert credits to Billing nanos per million);
         // genuinely free (unverified), volunteer (price 0)
         // and self-served work declares paid:false and never holds. The settle then promotes the earnings.
-        const paidIntended = chosen.status === 'verified' && !selfServed
-            && (Number(chosen.offer.price.in_per_million) > 0 || Number(chosen.offer.price.out_per_million) > 0);
+        const wantsPaid = Number(chosen.offer.price.in_per_million) > 0 || Number(chosen.offer.price.out_per_million) > 0;
+        const freeUse = wantsPaid && Boolean(ctx.freeOnly || ctx.freeUse || ctx.communityFree);
+        const paidIntended = chosen.status === 'verified' && !selfServed && wantsPaid && !freeUse;
+        // A verified priced answer cannot be allocated when seller or paying-person alias resolution failed.
+        if (paidIntended && !identityKnown) return null;
         let routed = null;
         if (typeof ctx.onRoute === 'function') {
             routed = await ctx.onRoute(facts, paidIntended
-                ? { tracked: true, provider: 'community', model: chosen.model, maxTokens: Math.max(1, Math.min(Number(req.maxTokens) || 1024, 32768)), inputTokens: approxTokens(JSON.stringify(messages)), paid: true, retail: {
+                ? { tracked: true, provider: 'community', communityOfferKey: chosen.key, model: chosen.model, maxTokens: Math.max(1, Math.min(Number(req.maxTokens) || 1024, 32768)), inputTokens: approxTokens(JSON.stringify(messages)), paid: true, retail: {
                     version: 'community',
                     input_nano_usd_per_m: String(Math.round(Number(chosen.offer.price.in_per_million || 0) * 1e9)),
                     cached_read_nano_usd_per_m: '0', cache_write_nano_usd_per_m: '0',
@@ -617,6 +623,12 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                     per_request_nano_usd: '0' } }
                 : { tracked: true, model: chosen.model, maxTokens: req.maxTokens, paid: false, retail: null });
             if (routed && routed.skip) return null;
+        }
+        const step = routed?.communityStep || null;
+        if (step && (step.runId !== ctx.runId || step.offerKey !== chosen.key
+            || (step.projectId && step.projectId !== ctx.projectId))) {
+            routed.finishUsage(null);
+            return null;
         }
         const t0 = clock.now();
         let answer;
@@ -641,9 +653,10 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         // for a pool as for one machine; a failed pool then serves the free tier only.
         try { await spotCheck(chosen, messages, answer); }
         catch (err) { routed?.finishUsage?.(null); throw err; }
-        routed?.finishUsage?.(usage);
         const latencyMs = clock.now() - t0;
-        const recorded = await recordUsage(chosen, { requestId, usage, verified: chosen.status === 'verified', requester, projectId: ctx.projectId || null, latencyMs });
+        const recorded = await recordUsage(chosen, { requestId, usage, verified: chosen.status === 'verified', owner: owner || chosen.offer.owner,
+            person, selfServed, freeUse, latencyMs, step });
+        routed?.finishUsage?.(usage, recorded.settlement);
         const text = answer.text || '';
         const message = answer.message || { role: 'assistant', content: text };
         const result = operation === 'complete'
@@ -688,33 +701,37 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         return (await kudosBenefits(subject)).queue_priority;
     }
 
-    /** Allocate one identity-checked settlement once, among all of this run's paid seller rows. */
-    async function markSpendable({ runId, holdId, chargeId, chargeNanoUsd } = {}) {
-        if (!runId || !holdId || !chargeId || !/^[0-9]{1,19}$/.test(String(chargeNanoUsd))) return 0;
-        // The community retail card multiplies a credit by 10^9 nanos; the seller ledger uses 10^6 micros.
-        // Round down, never at the requester's expense: 999 nanos cannot fund one spendable micro-credit.
-        let room = BigInt(chargeNanoUsd) / 1000n;
-        if (room <= 0n) return 0;
+    /** Apply only the paid share of the specific, durably recorded seller step. */
+    async function markSpendable({ queueId, runId, holdId, settlement } = {}) {
+        if (!queueId || !runId || !holdId || !settlement) return 0;
         return db.tx(async () => {
+            const queued = await db.prepare(`SELECT receipt_binding FROM credit_settle_queue
+                WHERE id = ? AND run_id = ? AND hold_id = ? AND status IN ('queued','sent')`).get(queueId, runId, holdId);
+            if (!queued?.receipt_binding) return 0;
+            const binding = typeof queued.receipt_binding === 'string' ? JSON.parse(queued.receipt_binding) : queued.receipt_binding;
+            const receipt = require('../credits').boundSettlement({ runId, holdId, binding, settlement });
+            if (!receipt) return 0;
+            const shares = receipt.communityShares.filter(share => BigInt(share.nano) >= 1000n);
+            if (!shares.length) return 0;
+            const budget = shares.reduce((sum, share) => sum + BigInt(share.nano) / 1000n, 0n);
             const claim = await db.prepare(`INSERT INTO community_paid_allocations (charge_id, hold_id, run_id, budget_micro)
-                VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING charge_id`)
-                .get(String(chargeId), String(holdId), String(runId), String(room));
+                VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING charge_id`).get(receipt.journalId, holdId, runId, String(budget));
             if (!claim) return 0;
-            const pending = await db.prepare(`SELECT id, credits_micro FROM community_usage
-                WHERE earning_status = 'pending' AND verified AND NOT self_served AND request_id = ?
-                ORDER BY created_at, id FOR UPDATE`).all(String(runId));
             let flipped = 0;
-            for (const row of pending) {
-                if (room <= 0n) break;
-                const earned = BigInt(String(row.credits_micro));
-                if (earned <= 0n) continue;
-                const credits = earned < room ? earned : room;
-                const out = await db.prepare(`UPDATE community_usage SET earning_status = 'spendable', charge_id = ?, credits_micro = ?
-                    WHERE id = ? AND earning_status = 'pending'`).run(String(chargeId), String(credits), row.id);
-                if (out && out.changes) {
-                    flipped += out.changes;
-                    room -= credits;
-                }
+            for (const share of shares) {
+                const row = await db.prepare(`SELECT id, credits_micro, earning_status, verified, self_served FROM community_usage
+                    WHERE settle_run_id = ? AND settle_step = ? AND offer_key = ? AND settle_payer = ? FOR UPDATE`)
+                    .get(runId, share.step, share.offerKey, binding.payer);
+                // Roll back the claim as well as any first seller's update; the outbox can then recover.
+                if (!row) throw new Error('recorded seller step is not yet available');
+                if (!row.verified || row.self_served || row.earning_status !== 'pending') continue;
+                const earned = BigInt(row.credits_micro);
+                const paid = BigInt(share.nano) / 1000n;
+                const credits = earned < paid ? earned : paid;
+                if (credits <= 0n) continue;
+                const changed = await db.prepare(`UPDATE community_usage SET earning_status = 'spendable', charge_id = ?, credits_micro = ?
+                    WHERE id = ? AND earning_status = 'pending'`).run(receipt.journalId, String(credits), row.id);
+                flipped += changed.changes;
             }
             return flipped;
         });

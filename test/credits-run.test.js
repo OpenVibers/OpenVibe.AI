@@ -980,4 +980,80 @@ async function teardown() {
 }
 const realExit = process.exit.bind(process);
 process.exit = (code) => { teardown().finally(() => realExit(code)); };
+
+t.test('mounted community workflow binds each Balance receipt to that run and exact selected seller, for both payer kinds', async () => {
+    const billing = await fakeBilling();
+    const owner = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
+    const machine = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1';
+    const selected = [];
+    let seller;
+    const community = {
+        enabled: true,
+        execute: async (args) => {
+            selected.push({ runId: args.ctx.runId, projectId: args.ctx.projectId || null });
+            return seller.execute(args);
+        },
+        markSpendable: (info) => seller.markSpendable(info),
+        kudosBonus: (subject) => seller.kudosBonus(subject),
+        queuePriority: (subject) => seller.queuePriority(subject),
+    };
+    const h = await boot({ env: brokeredEnv(billing, { AI_COMMUNITY: '1' }), community });
+    try {
+        const offer = {
+            offer_id: 'ai:' + machine, machine_id: machine, owner, models: ['fixture-model'],
+            hours: { start: '00:00', end: '23:59', tz: 'UTC' }, concurrency: 1, ready: true,
+            price: { in_per_million: 10, out_per_million: 30 }, audience: 'everyone', health: { status: 'up' },
+        };
+        seller = require('../server/community').createCommunity({
+            db: h.db,
+            machines: { enabled: true, chat: async ({model,messages}) => {
+                const last = messages.at(-1).content;
+                const text = last.includes('OPENVIBE-CANARY') ? 'OPENVIBE-CANARY-7F3A' : last.includes('17 + 25') ? '42' : 'You said: '+last;
+                return { text, message: { role: 'assistant',content: text }, model, usage: { input:10,output:5 }, finish:'stop' };
+            } },
+            config: { networkInternalUrl:'http://fixture.invalid', console:{ clientId:'ai' },
+                community:{ enabled:true, refreshMs:1000, canaryMaxAgeMs:21600000, spotRate:0, canaryTimeoutMs:5000, trustDays:7, dailyEarningCapMicro:1e8 } },
+            clock: { now:()=>Date.parse('2026-11-06T12:00:00Z') }, random:()=>0, env:{}, tokens:{getToken:async()=> 'mounted-test-only'},
+            log:{warn(){},error(){}},
+            fetchImpl: async (url) => {
+                const selectedUrl = new URL(url);
+                if (selectedUrl.pathname === '/internal/identity/resolve') return json(200,{subject:{id:selectedUrl.searchParams.get('subject_id')}});
+                assert.equal(selectedUrl.pathname, '/internal/ai/offers');
+                return json(200,{offers:[offer]});
+            },
+        });
+        assert.ok(await seller.verify((await seller.offers())[0], 'fixture-model'));
+        const cases = [
+            { tok:userToken('openvibe.ai'), principal:{type:'user',id:PERSON}, project:null },
+            { tok:producer, principal:{type:'app',id:APP}, project:PRJ },
+        ];
+        const ids = [];
+        for (const e of cases) {
+            const response = e.project
+                ? await chat(h, {tok:e.tok,headers:{'x-openvibe-community':'1'}})
+                : await request(h.base,'POST','/api/v1/runs?wait=5000',{tok:e.tok,body:{
+                    workflow:'ai.complete', options:{ community:true }, input:{messages:[{role:'user',content:'licensed catalog lesson'}]},
+                }});
+            assert.ok(response.status<300,response.text);
+            if (!e.project) assert.equal(response.body.run.status,'succeeded',response.text);
+            const id=e.project ? runIdOf(response) : response.body.run.id;
+            assert.ok(id,response.text);
+            ids.push(id);
+            assert.deepEqual(selected.at(-1),{runId:id,projectId:e.project});
+            const queue=await h.db.prepare('SELECT hold_id, status, receipt_binding FROM credit_settle_queue WHERE run_id = ?').get(id);
+            const row=await h.db.prepare('SELECT settle_run_id,offer_id,earning_status,credits_micro,charge_id FROM community_usage WHERE settle_run_id = ?').get(id);
+            assert.equal(queue.status,'sent');
+            assert.equal(row.offer_id,offer.offer_id);
+            assert.equal(row.earning_status,'spendable');
+            assert.equal(Number(row.credits_micro),250);
+            const paid=[...billing.settlements.values()].find(r=>r.hold_id===queue.hold_id);
+            assert.deepEqual(paid.subject,e.principal);
+            assert.equal(paid.project_id,e.project);
+            assert.equal(row.charge_id,paid.journal_id);
+        }
+        assert.equal(new Set(ids).size,2);
+        assert.equal(billing.settlements.size,2);
+    } finally { await h.stop(); }
+});
+
 t.run();

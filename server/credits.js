@@ -246,7 +246,8 @@ function boundSettlement({ settlement, holdId, runId, binding }) {
         || !binding.payer || payerBinding(settlement.subject, settlement.project_id) !== binding.payer
         || !/^[0-9]+$/.test(String(settlement.charge_nano_usd))
         || !/^[0-9]+$/.test(String(settlement.shortfall_nano_usd))
-        || !/^[0-9]+$/.test(String(binding.communityNano))) {
+        || (binding.communityShares !== undefined ? !Array.isArray(binding.communityShares) || !/^[0-9]{1,19}$/.test(String(binding.totalNano))
+            : !/^[0-9]+$/.test(String(binding.communityNano)))) {
         throw new AiError(409, 'billing.receipt_mismatch', 'Billing receipt does not match this run, hold and payer');
     }
     const paid = settlementPromotes(settlement);
@@ -257,8 +258,21 @@ function boundSettlement({ settlement, holdId, runId, binding }) {
         return null;
     }
     const charge = BigInt(paid.chargeNanoUsd);
-    const sellerCharge = BigInt(binding.communityNano);
-    return { ...paid, chargeNanoUsd: String(charge < sellerCharge ? charge : sellerCharge) };
+    if (!Array.isArray(binding.communityShares) || !binding.communityShares.length) return null;
+    const seen = new Set();
+    let total = 0n;
+    for (const share of binding.communityShares) {
+        if (!share || typeof share.step !== 'string' || !share.step.startsWith(holdId + ':') || seen.has(share.step)
+            || typeof share.offerKey !== 'string' || !share.offerKey || !/^[0-9]{1,19}$/.test(String(share.nano))) {
+            throw new AiError(409, 'billing.receipt_mismatch', 'Billing receipt does not have distinct bound seller steps');
+        }
+        seen.add(share.step);
+        total += BigInt(share.nano);
+    }
+    if (charge !== BigInt(binding.totalNano) || total > charge) {
+        throw new AiError(409, 'billing.receipt_mismatch', 'Billing receipt does not match the frozen charge');
+    }
+    return { ...paid, communityShares: binding.communityShares };
 }
 
 function settlementPromotes(settled) {
@@ -309,6 +323,7 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
     const holdKey = `ai-hold:${purpose === 'probe' ? 'probe:' : ''}${key}`;
     const settleKey = `ai-settle:${key}`;
     const finished = [];
+    let nextCommunityStep = 0;
     let active = null;
     let tracked = false;
     let admission = Promise.resolve();
@@ -324,7 +339,12 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
     function setActive(retail, meta, inputTokens, maxTokens) {
         const entry = { retail, meta, inputTokens, maxTokens, chars: 0 };
         active = entry;
-        return { maxTokens, finishUsage(usage) {
+        // This is a local, server-created step of the immutable charged run, not a client request or trace id.
+        const communityStep = purpose === 'run' && s.runId && meta.provider === 'community' && meta.communityOfferKey
+            ? { runId: s.runId, step: `${s.holdId}:${++nextCommunityStep}`, offerKey: meta.communityOfferKey,
+                payer: payerBinding(s.payer, s.projectId), projectId: s.projectId }
+            : null;
+        return { maxTokens, ...(communityStep ? { communityStep } : {}), finishUsage(usage, earning) {
             if (active !== entry) return;
             active = null;
             const counted = usage || (entry.chars ? { input: entry.inputTokens, output: Math.ceil(entry.chars / 4) } : null);
@@ -333,7 +353,7 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
             const charged = retailChargeNano(retail, { input: u.input_tokens, cached: u.cached_read_tokens, cacheWrite: u.cache_write_tokens, output: u.output_tokens });
             const remaining = s.maxCostNano == null ? null : s.maxCostNano - spentNano();
             const nano = remaining != null && charged > remaining ? remaining : charged;
-            finished.push({ retail, usage: u, nano, charged, community: meta.provider === 'community' });
+            finished.push({ retail, usage: u, nano, charged, communityStep, earning: communityStep ? earning : null });
         } };
     }
 
@@ -348,7 +368,7 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
                 const u = usageOf({ input: entry.inputTokens, output: Math.ceil(entry.chars / 4) });
                 const charged = retailChargeNano(entry.retail, { input: u.input_tokens, output: u.output_tokens });
                 const room = s.maxCostNano == null ? null : s.maxCostNano - spentNano();
-                finished.push({ retail: entry.retail, usage: u, nano: room != null && charged > room ? room : charged, charged, community: entry.meta.provider === 'community' });
+                finished.push({ retail: entry.retail, usage: u, nano: room != null && charged > room ? room : charged, charged });
             }
         }
         const usage = finished.reduce((total, part) => {
@@ -356,12 +376,14 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
             return total;
         }, usageOf());
         const totalNano = spentNano();
-        const communityNano = finished.reduce((sum, part) => part.community ? sum + part.nano : sum, 0n);
+        const eligible = finished.filter(part => part.communityStep && part.earning);
+        const communityShares = eligible.filter(part => part.earning.eligible && part.nano > 0n)
+            .map(({communityStep: step, nano}) => ({step: step.step, offerKey: step.offerKey, nano: String(nano)}));
         // Billing accepts one rate card and recomputes the amount. Preserve the actual single card when possible;
         // with multiple cards/fees (or provider over-reporting above the hard cap), use the exact precomputed charge.
         const retail = finished.length === 1 && finished[0].nano === finished[0].charged ? finished[0].retail
             : finished.length ? { ...ZERO_RETAIL, version: 'managed-run-total-v1', per_request_nano_usd: String(totalNano) } : ZERO_RETAIL;
-        return { usage, retail, communityNano };
+        return { usage, retail, communityShares, earnings: eligible.map(part => part.earning), totalNano };
     }
 
     function acceptHold(created, amount) {
@@ -562,15 +584,23 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
         };
         // The queue carries no extra raw person identifier; the binding is verified against Billing's own receipt.
         const binding = s.runId ? {
-            payer: payerBinding(s.payer, s.projectId), communityNano: String(parts.communityNano ?? 0n),
+            payer: payerBinding(s.payer, s.projectId),
+            ...(parts.communityShares && parts.communityShares.length
+                ? { communityShares: parts.communityShares, totalNano: String(parts.totalNano) }
+                : { communityShares: [], totalNano: String(retailChargeNano(parts.retail, {
+                    input: parts.usage.input_tokens, cached: parts.usage.cached_read_tokens,
+                    cacheWrite: parts.usage.cache_write_tokens, output: parts.usage.output_tokens })) }),
         } : null;
-        s.prepared = { holdId: s.holdId, requestId: s.requestId, runId: s.runId, binding, body };
+        s.prepared = { holdId: s.holdId, requestId: s.requestId, runId: s.runId, binding, body, earnings: parts.earnings || [] };
         return s.prepared;
     }
 
     // In a run this is called in the same DB transaction as its terminal state. Failure to persist is not success.
     async function stageSettlement(prepared) {
-        if (prepared && manager.enqueueSettle) await manager.enqueueSettle(prepared);
+        if (!prepared) return;
+        for (const earning of prepared.earnings || []) await earning.persist();
+        if (manager.enqueueSettle) await manager.enqueueSettle(prepared);
+        else if (prepared.earnings && prepared.earnings.length) throw new Error('seller settlement requires a durable queue');
     }
 
     async function deliverSettlement(prepared) {

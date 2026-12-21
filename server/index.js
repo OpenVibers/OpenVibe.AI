@@ -8,7 +8,7 @@
  * clock/fetch/env/log, and returns handles to every part so they can be driven directly.
  */
 const { load } = require('./config');
-const { openDb } = require('./db');
+const { openDb, openReviewDb } = require('./db');
 const { createRegistry } = require('./registry');
 const { createProviderPool } = require('./providers');
 const { createBenchEvidence } = require('./bench/evidence');
@@ -48,11 +48,8 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         if (credits || !(config.credits && (config.credits.enabled || testers.length))) return credits;
         credits = require('./credits').createCredits({ config, db, registry, env, fetchImpl, clock, log, networkUrl: config.networkInternalUrl,
             settledHook: (info) => {
-                const evidence = require('./credits').boundSettlement(info);
-                if (!evidence) return 0; // legacy rows and non-paid/shortfall receipts cannot fund a seller
                 if (!communityRef.current) throw new Error('community settlement hook is not ready');
-                return communityRef.current.markSpendable({ runId: info.runId, holdId: info.holdId,
-                    chargeId: evidence.journalId, chargeNanoUsd: evidence.chargeNanoUsd });
+                return communityRef.current.markSpendable(info);
             } });
         if (credits && !(config.modelCatalog && config.modelCatalog.enabled)) {
             log.warn('[credits] AI_CREDITS is on but AI_MODEL_CATALOG is off: no offer declares managed access, so no request is charged');
@@ -98,7 +95,8 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     const community = givenCommunity || require('./community').createCommunity({ db, config, env, machines, endpoints, clock, fetchImpl, log });
     communityRef.current = community;
     // Plan E5: the free tier's allowance by trust, device and network signals, proof of work and anomaly throttling.
-    const abuse = givenAbuse || require('./abuse').createAbuse({ db, config, env, clock, fetchImpl, log, registry, community });
+    const reviewDb = !givenDb && !givenAbuse ? openReviewDb(config, { log }) : null;
+    const abuse = givenAbuse || require('./abuse').createAbuse({ db, reviewDb, config, env, clock, fetchImpl, log, registry, community });
     // BENCH-11: Bench's ratings as routing evidence, and the opted-in tie rule inside placement.
     const bench = createBenchEvidence({ db, registry, config, clock, fetchImpl, log });
     // Network owns the 18+ account flag; the adult tier checks it before placement.
@@ -181,7 +179,13 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // The weekly real-traffic share (stage B8): the public read stores the week; the housekeeping pass
     // publishes it even when nobody reads it, before the receipts it came from are pruned.
     const share = require('./exchange/share').createShare({ db, clock, log, k: config.trafficShare.k });
-    const choices = require('./choices').createChoices({ db, registry, preferences, credentials, machines, adultStatus, ratings: require('./choices/ratings').createRatings({ fetchImpl, clock }), clock, catalog: require('./exchange/catalog').createCatalog({ db, registry, pool, config, env, clock }) });
+    const { createRatings, createCategoryModel } = require('./choices/ratings');
+    const choicesCatalog = require('./exchange/catalog').createCatalog({ db, registry, pool, config, env, clock });
+    const choices = require('./choices').createChoices({
+        db, registry, preferences, credentials, machines, adultStatus, clock, catalog: choicesCatalog,
+        ratings: createRatings({ fetchImpl, clock }),
+        categoryModel: config.nodeEnv === 'test' ? undefined : createCategoryModel({ catalog: choicesCatalog, registry, fetchImpl, clock, benchUrl: config.bench?.url }),
+    });
     await choices.seed();
     const projectSecrets = require('./project-secrets').createProjectSecrets({ config, env, fetchImpl });
     ensureCredits();
@@ -454,6 +458,8 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
             if (w && w.adapter.killActive) w.adapter.killActive();
         });
         await attempt(() => tiers.close());
+        if (!givenAbuse) await attempt(() => abuse.stopReview());
+        if (reviewDb) await attempt(() => reviewDb.close());
         if (!givenDb) await attempt(() => db.close());
         if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'ai service close failed');
     }

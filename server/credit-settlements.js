@@ -80,7 +80,7 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
     }
 
     function settleInfo(row, settlement) {
-        return { holdId: row.hold_id, requestId: row.request_id, runId: row.run_id || null,
+        return { queueId: row.id, holdId: row.hold_id, requestId: row.request_id, runId: row.run_id || null,
             ...(row.receipt_binding == null ? {} : { binding: parse(row.receipt_binding, null) }), settlement };
     }
 

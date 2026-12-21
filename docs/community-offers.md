@@ -103,12 +103,12 @@ for verified tokens.
 
 - **Self-dealing is zero.** A run whose requester is the offer's owner, or an account merged into it (Network
   `identity.subject.resolve`), is `self_served`: 0 credits, labelled in the receipt and in `/sell`.
-- **Pending until charged, then spendable.** A verified seller row starts `pending`. The run's durable Billing
-  outbox records the expected run, hold, and payer before settlement. A matching, fully collected journal can fund
-  exactly one allocation, shared across the run's eligible sellers. Only the collected community portion funds sellers;
-  convert Billing nanos to whole ledger micros (round down) before allocating. Free, self-served, capped or unpaid
-  amounts never become spendable. The run's cap applies across its paid calls, even if a later step is free.
-  `/sell` shows both totals. A legacy correlation ID alone cannot authorize a payment allocation.
+- **Pending until charged, then spendable.** Each verified, third-party paid step has its own seller accrual.
+  The run commits it and the Billing outbox before sending, with the immutable run, hold, payer/project and
+  selected offer. A matching, fully collected journal funds only that step's own paid amount after discounts
+  and the run-wide cap; it cannot shift a leftover share to another seller. Free, self-served and capped
+  accruals cannot be promoted. An interrupted write retries before a charge; an interrupted promotion retries
+  on the same immutable Billing receipt. Unbound legacy earnings remain pending for review.
 - **Daily cap until trusted.** Until a machine has 7 days of verified service (`AI_COMMUNITY_TRUST_DAYS`), its seller
   earns at most `AI_COMMUNITY_DAILY_CAP_CREDITS` (100) a day; the row is `capped` when the cap binds.
 - **Reputation resets on failures.** A canary/spot failure rate over 10% sets reputation to 0; a failed offer is 0.

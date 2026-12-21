@@ -183,7 +183,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     }
 
     /** Who pays for the run, and at what discount: the payer's own view of it. */
-    function payerCtx(principal, { discount, maxCostNano, requestId }) {
+    function payerCtx(principal, { discount, maxCostNano, runId = null }) {
         const app = principal.kind === 'app';
         const person = !app && principal.subject && principal.subject.type === 'user' ? String(principal.subject.id) : null;
         return {
@@ -192,7 +192,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             personPays: Boolean(person),
             discount: discount || null,
             maxCostNano: maxCostNano == null ? null : String(maxCostNano),
-            runId: requestId || null,
+            runId,
         };
     }
 
@@ -200,7 +200,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     function ctxSnapshot(ctx) {
         const out = {};
         for (const k of ['appRun', 'projectId', 'sandbox', 'appId', 'onBehalfOf', 'personSubject', 'personPays', 'serviceBudgeted',
-            'freeUse', 'byok', 'maxCostNano', 'communityOptIn', 'contentPolicy', 'presetPolicy', 'presetName']) {
+            'freeUse', 'byok', 'maxCostNano', 'communityOptIn', 'communityOfferId', 'contentPolicy', 'presetPolicy', 'presetName']) {
             if (ctx && ctx[k] !== undefined) out[k] = ctx[k];
         }
         return out;
@@ -244,7 +244,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             if (credits && typeof credits.probe === 'function') {
                 const verdict = await credits.probe({
                     requestId: requestId || String(ctx.runId || ''),
-                    ctx: payerCtx(principal, { discount: 'half', maxCostNano, requestId }),
+                    ctx: payerCtx(principal, { discount: 'half', maxCostNano, runId: ctx.runId || null }),
                     input, card: cards.retail, provider: offer.provider, model: offer.model, access: cards.access,
                     maxTokens: prepared.maxTokens,
                 });
@@ -309,7 +309,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         if (credits && holdCard) {
             const verdict = await credits.probe({
                 requestId,
-                ctx: payerCtx(principal, { discount, maxCostNano, requestId }),
+                ctx: payerCtx(principal, { discount, maxCostNano }),
                 input,
                 card: holdCard,
                 provider,
