@@ -17,6 +17,10 @@
  * What is stored (migrations/0034_abuse.sql, docs/abuse-prevention.md): keyed hashes of the device id and the
  * /24–/48 prefix, the ASN, token counters and the challenge hash. No raw address, no raw device id, no prompt.
  * The prefix row lives 24 h; velocity rows are kept for the 7-day baseline; daily counters are per UTC day.
+ *
+ * The review queue beside it (migrations 0111/0112) is AI-API-only: cases open from abuse audit events and an
+ * operator dispositions them through this service's cap-gated console API. Exchange has no case controls and
+ * claims none — its surface is the throttles themselves (429s), never the queue.
  */
 const crypto = require('crypto');
 const net = require('net');
@@ -31,6 +35,8 @@ const USR = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const DAY_MS = 86_400_000;
 const MIN_MS = 60_000;
 const RING_CAP = 2000;
+const REVIEW_BACKLOG_CAP = 256;
+const REVIEW_REFRESH_MS = 5000;
 const COOKIE_MAX_AGE_S = 365 * 24 * 3600;
 
 function isLoopback(address) {
@@ -53,7 +59,7 @@ function cookiesOf(header) {
     return out;
 }
 
-function createAbuse({ db, config, env = process.env, clock = { now: () => Date.now() }, log = console, registry = null, community = null, fetchImpl = globalThis.fetch, tokens = null } = {}) {
+function createAbuse({ db, reviewDb = null, config, env = process.env, clock = { now: () => Date.now() }, log = console, registry = null, community = null, fetchImpl = globalThis.fetch, tokens = null } = {}) {
     const cfg = (config && config.abuse) || {};
     const enabled = cfg.enabled !== false;
     // A per-boot salt when the owner has not set one: hashes and device signatures then cannot be linked across
@@ -224,7 +230,9 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
     }
 
     async function audit(action, { reason, kind = null, asn = null, hosting = false, tier = null, shared = false, accounts = null, trace = null } = {}) {
-        noteThrottle(reason || action, now());
+        const at = now();
+        noteThrottle(reason || action, at);
+        enqueueReview({ action, reason: reason || action, kind, asn, hosting, tier, shared, accounts, trace, at: iso(at) });
         if (!registry || typeof registry.audit !== 'function') return;
         try {
             await registry.audit('system', action, 'abuse', `${reason || action}${kind ? `:${kind}` : ''}`, {
@@ -419,10 +427,218 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
         ]) {
             try { out[name] = (await db.prepare(sql).run(arg)).changes || 0; } catch (err) { log.warn(`[abuse] prune ${name}: ${err && err.message}`); }
         }
+        try {
+            await flushEmbeddedReview();
+            out.review_cases = await optionalReview(async (handle) => (await handle.prepare(
+                "DELETE FROM abuse_review_cases WHERE status <> 'open' AND COALESCE(reviewed_at, last_at) < ?"
+            ).run(iso(at - 90 * DAY_MS))).changes || 0);
+            if (out.review_cases) reviewVersion++;
+        } catch { log.warn('[abuse] review retention could not run'); }
         return out;
     }
 
     /** The operator console page's read: recent events, today's counters and the current signal sizes. */
+    const REVIEW_STATUSES = ['acknowledged', 'dismissed', 'escalated'];
+
+    // Per-signal DB transaction lock, shared by the worker and a console disposition. Check the
+    // committed cutoff only after taking it: an open-only upsert can see an event before the review
+    // commits, then insert a new open case after it. Keep the lock order signal, then case row.
+    async function lockReviewSignal(handle, signal) {
+        await handle.prepare("SELECT pg_advisory_xact_lock(hashtext('ai.abuse-review'), hashtext(?))").get(signal);
+    }
+
+    /** The case key and event tally are atomic; arrival order is not the priority for facts. */
+    async function writeReviewCase(handle, { action, reason, kind, asn, hosting, tier, shared, accounts, trace, at }) {
+        const reviewKind = String(kind || action);
+        const reviewAsn = asn == null ? null : Number(asn);
+        // Match the stored generated signal_key (0112) for all NULL and non-NULL buckets.
+        const signal = [reason, reviewKind, reviewAsn ?? -1, tier ?? ''].join('|');
+        await lockReviewSignal(handle, signal);
+        const reviewed = await handle.prepare(
+            'SELECT 1 FROM abuse_review_cases WHERE signal_key = ? AND folded_into IS NULL AND reviewed_at >= ? LIMIT 1'
+        ).get(signal, at);
+        // The legacy audit retains the event. It must not rewrite a reviewed snapshot or count
+        // against its successor. Equal millisecond timestamps cannot prove a recurrence.
+        if (reviewed) return null;
+        const out = await handle.prepare(`INSERT INTO abuse_review_cases
+            (kind, reason, asn, tier, hosting, shared, accounts, trace, status, events, first_at, last_at, accounts_at, trace_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?)
+            ON CONFLICT (signal_key) WHERE status = 'open' DO UPDATE SET
+                events = abuse_review_cases.events + 1,
+                first_at = LEAST(abuse_review_cases.first_at, EXCLUDED.first_at),
+                last_at = GREATEST(abuse_review_cases.last_at, EXCLUDED.last_at),
+                hosting = CASE WHEN EXCLUDED.last_at >= abuse_review_cases.last_at THEN EXCLUDED.hosting ELSE abuse_review_cases.hosting END,
+                shared = CASE WHEN EXCLUDED.last_at >= abuse_review_cases.last_at THEN EXCLUDED.shared ELSE abuse_review_cases.shared END,
+                trace = CASE WHEN EXCLUDED.trace_at IS NOT NULL AND
+                    (abuse_review_cases.trace_at IS NULL OR EXCLUDED.trace_at >= abuse_review_cases.trace_at)
+                    THEN EXCLUDED.trace ELSE abuse_review_cases.trace END,
+                trace_at = GREATEST(abuse_review_cases.trace_at, EXCLUDED.trace_at),
+                accounts = CASE WHEN EXCLUDED.accounts_at IS NOT NULL AND
+                    (abuse_review_cases.accounts_at IS NULL OR EXCLUDED.accounts_at >= abuse_review_cases.accounts_at)
+                    THEN EXCLUDED.accounts ELSE abuse_review_cases.accounts END,
+                accounts_at = GREATEST(abuse_review_cases.accounts_at, EXCLUDED.accounts_at)
+            RETURNING id`)
+            .get(reviewKind, reason, reviewAsn, tier, hosting ? 1 : 0, shared ? 1 : 0,
+                accounts == null ? null : Number(accounts), trace, at, at, accounts == null ? null : at, trace == null ? null : at);
+        return out ? Number(out.id) : null;
+    }
+
+    const reviewBacklog = [];
+    let reviewWorker = null;
+    let reviewWake = null;
+    let reviewStopping = false;
+    let backlogFull = false;
+    let refreshQueued = false;
+    let refreshing = false;
+    let refreshDue = 0;
+    let reviewVersion = 0;
+    let readSequence = 0;
+    let publishedSequence = 0;
+    let reviewCountsCache = {};
+
+    // The dedicated PostgreSQL pool does not borrow a foreground connection, including one held
+    // by an ambient transaction. Keep both row-lock and query work bounded at the database as well.
+    async function optionalReview(fn) {
+        if (!reviewDb) return await fn(db);
+        return await reviewDb.tx(async (tx) => {
+            await tx.prepare("SELECT set_config('statement_timeout', '750ms', true), set_config('lock_timeout', '200ms', true)").get();
+            return await fn(tx);
+        }, { retries: 0 });
+    }
+
+    function enqueueReview(event) {
+        if (reviewStopping) return;
+        if (reviewBacklog.length >= REVIEW_BACKLOG_CAP) {
+            if (!backlogFull) log.warn('[abuse] review backlog full; legacy audit is unchanged');
+            backlogFull = true;
+            return;
+        }
+        reviewBacklog.push(event);
+        scheduleReview();
+    }
+
+    async function persistReview(event, run) {
+        try {
+            if (await run((handle) => writeReviewCase(handle, event))) reviewVersion++;
+        } catch { log.warn('[abuse] review case not written; legacy audit is unchanged'); }
+    }
+
+    function scheduleReview() {
+        if (!reviewDb || reviewStopping || reviewWorker || reviewWake || (!refreshQueued && !reviewBacklog.length)) return;
+        reviewWake = setImmediate(() => {
+            reviewWake = null;
+            // Refreshes have a rate cap, but should not starve behind continuous writes.
+            const refresh = refreshQueued;
+            refreshQueued = false;
+            refreshing = refresh;
+            const stamp = { version: reviewVersion, sequence: ++readSequence };
+            reviewWorker = (refresh
+                ? optionalReview(readReviewCounts).then((counts) => publishCounts(counts, stamp))
+                    .catch(() => log.warn('[abuse] review counts unreadable'))
+                : persistReview(reviewBacklog.shift(), optionalReview)).finally(() => {
+                if (reviewBacklog.length < REVIEW_BACKLOG_CAP / 2) backlogFull = false;
+                refreshing = false;
+                reviewWorker = null;
+                scheduleReview();
+            });
+        });
+        reviewWake.unref?.();
+    }
+
+    // Embedded PGlite has one serialized connection. A throttle or legacy overview must not
+    // start optional I/O on it. The explicit review console and housekeeping take bounded snapshots.
+    async function flushEmbeddedReview() {
+        if (reviewDb || reviewStopping) return;
+        if (!reviewWorker && reviewBacklog.length) {
+            reviewWorker = (async () => {
+                for (let n = reviewBacklog.length; n > 0; n--) {
+                    await persistReview(reviewBacklog.shift(), (fn) => db.tx(fn));
+                }
+            })().finally(() => { backlogFull = false; reviewWorker = null; });
+        }
+        if (reviewWorker) await reviewWorker;
+    }
+
+    async function stopReview() {
+        reviewStopping = true;
+        if (reviewWake) clearImmediate(reviewWake);
+        reviewWake = null;
+        refreshQueued = false;
+        if (reviewWorker) await reviewWorker;
+        if (reviewBacklog.length) log.warn('[abuse] pending review cases not written before shutdown; legacy audit is unchanged');
+        reviewBacklog.length = 0;
+    }
+
+    async function readReviewCounts(handle) {
+        const rows = await handle.prepare('SELECT status, COUNT(*)::int AS n FROM abuse_review_cases WHERE folded_into IS NULL GROUP BY status').all();
+        return Object.fromEntries((rows || []).map((r) => [r.status, Number(r.n) || 0]));
+    }
+
+    function publishCounts(counts, { version, sequence }) {
+        if (version !== reviewVersion || sequence <= publishedSequence) return;
+        reviewCountsCache = counts;
+        publishedSequence = sequence;
+    }
+
+    function refreshReviewCounts() {
+        const at = Date.now();
+        if (!reviewDb || reviewStopping || refreshQueued || refreshing || at < refreshDue) return;
+        refreshDue = at + REVIEW_REFRESH_MS;
+        refreshQueued = true;
+        scheduleReview();
+    }
+
+    async function reviewCases({ status = null, limit = 100 } = {}) {
+        await flushEmbeddedReview();
+        const lim = Math.min(500, Math.max(1, Math.trunc(Number(limit)) || 100));
+        const rows = status
+            ? await db.prepare('SELECT * FROM abuse_review_cases WHERE status = ? AND folded_into IS NULL ORDER BY last_at DESC, id DESC LIMIT ?').all(status, lim)
+            : await db.prepare("SELECT * FROM abuse_review_cases WHERE folded_into IS NULL ORDER BY (status = 'open') DESC, last_at DESC, id DESC LIMIT ?").all(lim);
+        const stamp = { version: reviewVersion, sequence: ++readSequence };
+        const counts = await readReviewCounts(db);
+        publishCounts(counts, stamp);
+        return { cases: (rows || []).map((r) => ({ id: Number(r.id), kind: r.kind, reason: r.reason, asn: r.asn == null ? null : Number(r.asn),
+            tier: r.tier, hosting: Boolean(r.hosting), shared: Boolean(r.shared), accounts: r.accounts == null ? null : Number(r.accounts),
+            trace: r.trace, status: r.status, events: Number(r.events) || 0, note: r.note, reviewed_by: r.reviewed_by,
+            reviewed_at: r.reviewed_at, first_at: r.first_at, last_at: r.last_at })), counts };
+    }
+
+    /** An operator's disposition of one case. The disposition itself is written to the audit log. */
+    async function disposeCase({ id, status, note = null, by = null, trace = null } = {}) {
+        if (!REVIEW_STATUSES.includes(status)) {
+            const err = new Error(`disposition must be one of ${REVIEW_STATUSES.join(', ')}`);
+            err.status = 422; err.code = 'abuse.review_status'; throw err;
+        }
+        // An exact case id: canonical decimal digits only and a safe integer — 1.5, '1e3' and '12x' are
+        // refused, never truncated or coerced onto some other case.
+        const idText = typeof id === 'number' ? String(id) : String(id ?? '').trim();
+        const caseId = /^\d+$/.test(idText) ? Number(idText) : NaN;
+        if (!Number.isSafeInteger(caseId) || caseId <= 0) { const err = new Error('case id must be a positive integer'); err.status = 422; err.code = 'abuse.review_id'; throw err; }
+        // Disposition, audit row and the response are ONE transaction: the case row is locked, only an open
+        // case can be disposed (a second disposition conflicts instead of silently rewriting history), and
+        // an audit failure rolls the disposition back — no half-recorded review decision.
+        await flushEmbeddedReview();
+        const result = await db.tx(async (tx) => {
+            const target = await tx.prepare('SELECT signal_key FROM abuse_review_cases WHERE id = ? AND folded_into IS NULL').get(caseId);
+            if (target) await lockReviewSignal(tx, target.signal_key);
+            const row = target && await tx.prepare('SELECT status FROM abuse_review_cases WHERE id = ? AND folded_into IS NULL FOR UPDATE').get(caseId);
+            if (!row) { const err = new Error('no such abuse review case'); err.status = 404; err.code = 'abuse.review_not_found'; throw err; }
+            if (row.status !== 'open') { const err = new Error(`case ${caseId} is already ${row.status}`); err.status = 409; err.code = 'abuse.review_conflict'; throw err; }
+            const at = iso(now());
+            const cleanNote = note == null ? null : String(note).slice(0, 2000);
+            const updated = await tx.prepare(`UPDATE abuse_review_cases SET status = ?, note = ?, reviewed_by = ?, reviewed_at = ?
+                WHERE id = ? AND status = 'open' RETURNING id, note`).get(status, cleanNote, by, at, caseId);
+            if (!updated) { const err = new Error(`case ${caseId} is already disposed`); err.status = 409; err.code = 'abuse.review_conflict'; throw err; }
+            if (registry && typeof registry.audit === 'function') {
+                await registry.audit(by || 'system', 'abuse.review_disposed', 'abuse', String(caseId),
+                    { trace, metadata: { status, note: note == null ? null : String(note).slice(0, 500) } });
+            }
+            return { id: caseId, status, reviewed_by: by, reviewed_at: at, note: updated.note };
+        });
+        reviewVersion++;
+        return result;
+    }
+
     async function overview({ limit = 50 } = {}) {
         const at = now();
         const day = iso(at).slice(0, 10);
@@ -433,6 +649,7 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
         const shared = await db.prepare('SELECT COUNT(*) AS n FROM (SELECT device_hash FROM abuse_devices GROUP BY device_hash HAVING COUNT(*) > 3) x').get();
         const network = await db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(hosting), 0) AS hosting FROM abuse_network_seen WHERE expires_at > ?').get(iso(at));
         const pow = await db.prepare('SELECT COUNT(*) AS n FROM abuse_pow WHERE used_at IS NULL AND expires_at > ?').get(iso(at));
+        refreshReviewCounts();
         return {
             day,
             events: events.map((e) => ({ id: Number(e.id), at: e.at, action: e.action, target: e.target_id, metadata: parseJson(e.metadata, {}) })),
@@ -443,6 +660,7 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
             pow: Number(pow && pow.n) || 0,
             asn_table: asn.status(),
             signals: signals.enabled,
+            review: reviewCountsCache,
         };
     }
 
@@ -468,9 +686,9 @@ function createAbuse({ db, config, env = process.env, clock = { now: () => Date.
     }
 
     return {
-        enabled, middleware, admit, record, allowanceOf, issueChallenge, overview, gaugeValues, router, prune,
+        enabled, middleware, admit, record, allowanceOf, issueChallenge, overview, reviewCases, disposeCase, gaugeValues, router, prune, stopReview,
         // The tests and the docs use these; nothing else should.
-        _test: { signDevice, verifyDevice, keyed, asn, signals, pow, cookieHeader, clientIp, velocityHit, deviceTable: db },
+        _test: { signDevice, verifyDevice, keyed, asn, signals, pow, cookieHeader, clientIp, velocityHit, deviceTable: db, audit, writeReviewCase },
     };
 }
 

@@ -8,7 +8,7 @@
  * clock/fetch/env/log, and returns handles to every part so they can be driven directly.
  */
 const { load } = require('./config');
-const { openDb } = require('./db');
+const { openDb, openReviewDb } = require('./db');
 const { createRegistry } = require('./registry');
 const { createProviderPool } = require('./providers');
 const { createBenchEvidence } = require('./bench/evidence');
@@ -84,7 +84,8 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     const webhooks = givenWebhooks || require('./exchange/webhooks').createWebhooks({ db, config, clock, log });
     const community = givenCommunity || require('./community').createCommunity({ db, config, env, machines, endpoints, clock, fetchImpl, log });
     // Plan E5: the free tier's allowance by trust, device and network signals, proof of work and anomaly throttling.
-    const abuse = givenAbuse || require('./abuse').createAbuse({ db, config, env, clock, fetchImpl, log, registry, community });
+    const reviewDb = !givenDb && !givenAbuse ? openReviewDb(config, { log }) : null;
+    const abuse = givenAbuse || require('./abuse').createAbuse({ db, reviewDb, config, env, clock, fetchImpl, log, registry, community });
     // BENCH-11: Bench's ratings as routing evidence, and the opted-in tie rule inside placement.
     const bench = createBenchEvidence({ db, registry, config, clock, fetchImpl, log });
     // Network owns the 18+ account flag; the adult tier checks it before placement.
@@ -446,6 +447,8 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
             if (w && w.adapter.killActive) w.adapter.killActive();
         });
         await attempt(() => tiers.close());
+        if (!givenAbuse) await attempt(() => abuse.stopReview());
+        if (reviewDb) await attempt(() => reviewDb.close());
         if (!givenDb) await attempt(() => db.close());
         if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'ai service close failed');
     }
