@@ -128,7 +128,7 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
         return db.prepare('SELECT id, hold_id, request_id, status, tries, next_at, last_error FROM credit_settle_queue ORDER BY created_at, id').all();
     }
 
-    return { enqueue, runOnce, start, stop, pending };
+    return { enqueue, runOnce, start, stop, pending, confirm: (id) => sent(id, clock.now()) };
 }
 
 module.exports = { createCreditSettlements };

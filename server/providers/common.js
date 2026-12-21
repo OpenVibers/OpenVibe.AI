@@ -30,24 +30,34 @@ function describeAbort(err, signal, timeoutMs) {
 /** Who is asking. Node's own "node" is refused by some (Featherless answers it 404 "Gone." with a good key, 2026-12-07). */
 const AGENT = 'OpenVibe.AI/0.1 (+https://ai.openvibe.services)';
 
-async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch } = {}) {
-    let res;
+async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, physical = null } = {}) {
+    const bytes = JSON.stringify(body);
+    // The guarded caller owns a ticket for this exact body, never for a logical adapter invocation.
+    // No redirects: one admission cannot authorize a second request to another endpoint.
+    const ticket = physical ? await physical.before(body, { signal }) : null;
+    let res, j, err, text;
     try {
-        res = await fetchImpl(url, { method: 'POST', headers: { 'User-Agent': AGENT, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body), signal: deadline(signal, timeoutMs) });
-    } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+        try {
+            res = await fetchImpl(url, { method: 'POST', headers: { 'User-Agent': AGENT, 'Content-Type': 'application/json', ...headers }, body: bytes,
+                signal: deadline(signal, timeoutMs), ...(physical ? { redirect: 'error' } : {}) });
+        } catch (e) {
+            throw describeAbort(e, signal, timeoutMs) || new ProviderError(`connection failed: ${e.message}`, { code: 'provider.unreachable' });
+        }
+        try { text = await res.text(); } catch (e) {
+            throw describeAbort(e, signal, timeoutMs) || new ProviderError(`read failed: ${e.message}`, { code: 'provider.unreachable' });
+        }
+        try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
+        if (!res.ok) {
+            const msg = (j.error && (j.error.message || j.error)) || `HTTP ${res.status}: ${String(text).slice(0, 200)}`;
+            throw new ProviderError(typeof msg === 'string' ? msg : JSON.stringify(msg), { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http', body: j });
+        }
+        return j;
+    } catch (e) {
+        err = e;
+        throw e;
+    } finally {
+        if (physical) await physical.after(ticket, { response: res, payload: j, error: err });
     }
-    let text;
-    try { text = await res.text(); } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`read failed: ${err.message}`, { code: 'provider.unreachable' });
-    }
-    let j = {};
-    try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
-    if (!res.ok) {
-        const msg = (j.error && (j.error.message || j.error)) || `HTTP ${res.status}: ${String(text).slice(0, 200)}`;
-        throw new ProviderError(typeof msg === 'string' ? msg : JSON.stringify(msg), { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http', body: j });
-    }
-    return j;
 }
 
 /**

@@ -53,6 +53,7 @@ const { createStabilityProvider } = require('./stability');
 const { createDeepgramProvider } = require('./deepgram');
 const { createVoyageProvider } = require('./voyage');
 const rates = require('./rate-cards');
+const { tariffFor } = require('../budget/physical-attempts');
 const tiers = require('./tiers');
 const traits = require('./traits');
 const latency = require('../latency');
@@ -1965,6 +1966,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * own keys, a task choice or community capacity would be tried before it, so such a ctx is refused.
      */
     async function execute(route, operation, req, ctx = {}) {
+        if (ctx.physicalBudget && (operation !== 'complete' || ctx.credential || ctx.communityOptIn ||
+            ctx.selfPreferences?.only_my_keys || (ctx.taskChoice && ctx.taskChoice.choice?.source !== 'openvibe'))) {
+            throw new AiError(402, 'billing.physical_rate_unavailable', 'this operation or credential has no bounded physical tariff');
+        }
         if (ctx.planOnly && (ctx.credential || ctx.taskChoice || ctx.communityOptIn
             || (Array.isArray(ctx.selfCredentials) && ctx.selfCredentials.length) || (ctx.selfSubject && ctx.selfPreferences?.only_my_keys)))
             throw new AiError(400, 'input.invalid', 'a routing plan covers the network router only: not a personal key, own keys, a task choice or community capacity');
@@ -2038,7 +2043,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const selfAttempts = [];
         // The adult tier is network supply only: a person's own provider key is not an offer marked uncensored, and
         // only such an offer may answer an uncensored request. Their key is still used for every standard request.
-        const selfList = uncensored || ctx.compatRouting || ctx.routePin ? [] : (Array.isArray(ctx.selfCredentials) ? ctx.selfCredentials : []);
+        const selfList = ctx.physicalBudget || uncensored || ctx.compatRouting || ctx.routePin ? [] : (Array.isArray(ctx.selfCredentials) ? ctx.selfCredentials : []);
         if (!uncensored && (selfList.length || (ctx.selfSubject && prefs.only_my_keys))) {
             const order = [...selfList].sort((a, b) => {
                 const rank = (x) => (x.status === 'failing' ? 2 : x.status === 'untested' ? 1 : 0);
@@ -2559,13 +2564,41 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // L36 Y7: the fallback chain stops after three providers.
             if (attemptsMade >= maxAttempts) break;
             attemptsMade += 1;
-            rateGate.take(p, model);
+            if (!ctx.physicalBudget) rateGate.take(p, model);
             // Claim the local slot and the provider's concurrency slot synchronously, before any await, so two
             // requests cannot both pass the check.
             if (local && !holdsLocal) localActive++;
             if (concurrencyCap != null) activeCalls.set(c.provider, (activeCalls.get(c.provider) || 0) + 1);
             let lastErr = null;
+            let physicalOffer = null;
             try {
+            if (ctx.physicalBudget) {
+                physicalOffer = ctx.physicalBudget.forOffer({ base, onDispatch() { rateGate.take(p, model); statFor(c.provider).calls++; }, async loadTariff() {
+                    // Re-read on every wire attempt, including an adapter's own recursive retry. The
+                    // existing adapter must still name the same endpoint/credential; never apply another
+                    // route's newer tariff to the old transport.
+                    const current = await registry.getProvider(p.key);
+                    const sameProvider = current?.status === 'active' && ['kind', 'base_url', 'auth_mode', 'secret_ref', 'provider_access', 'billing_profile']
+                        .every(field => current[field] === p[field]);
+                    const row = model && sameProvider ? await registry.getModel(p.key, model) : null;
+                    if (local || !sameProvider || row?.status !== 'active' || row.metadata?.missing_since || !modelCatalog.managedAccessAllowed(current))
+                        throw new AiError(402, 'billing.physical_rate_unavailable', 'the exact provider offer is no longer available to cap');
+                    const bare = tariffFor({ provider: current, row, model });
+                    if (!bare) throw new AiError(402, 'billing.physical_rate_unavailable', 'the exact provider offer has no complete bounded tariff');
+                    const metered = Object.values(bare.tiers).some(t => Object.values(t.supply).some(rate => rate !== '0'));
+                    if (!metered) return { tariff: bare };
+                    if (isFreeProvider(current)) throw new AiError(402, 'billing.physical_rate_unavailable', 'this prepaid offer has no verified zero or bounded retail charge');
+                    if (!ctx.physicalBalance) {
+                        if (!ctx.physicalServiceBudgeted) throw new AiError(402, 'billing.payer_required', 'this priced offer needs a payer before dispatch');
+                        return { tariff: bare };
+                    }
+                    const meta = { retail: modelCatalog.retailRate(row, current), retailFor: (m) => modelCatalog.retailRate(row, current, { maxMarkup: m }) };
+                    const retail = await ctx.physicalBalance.routeRate({ provider_access: modelCatalog.accessOf(current) }, meta);
+                    const tariff = tariffFor({ provider: current, row, model, retail, useRetail: true });
+                    if (!tariff) throw new AiError(402, 'billing.physical_rate_unavailable', 'the exact retail tariff is incomplete');
+                    return { tariff, needsFunding: true };
+                } });
+            }
             // An image generation outlasts the shared provider's chat timeout (AI_PROVIDER_TIMEOUT_MS): the route's wins. So does a
             // route that says so (options.outlast_provider_timeout: space.build writes a whole app, a minute or two). Otherwise
             // the provider's timeout stays strict, so a slow provider fails over quickly.
@@ -2652,12 +2685,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 try {
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
-                    statFor(c.provider).calls += p.kind === 'stub' ? 0 : 1;   // stub counts its own calls
+                    if (!physicalOffer && p.kind !== 'stub') statFor(c.provider).calls++;   // stub counts its own calls
                     // BA1: a Flex attempt for a caller that waits gets only the part of the wait it may use, so a
                     // too-slow tier gives way to the standard one in time (ctx.flexBudgetMs, server/runs.js).
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
                     const attemptTimeout = flexCapped ? Math.max(1000, Math.min(timeoutMs, Number(ctx.flexBudgetMs))) : timeoutMs;
-                    const result = await fn({ ...callReq, ...(onDelta ? { onDelta } : {}), model, signal: ctx.signal, timeoutMs: attemptTimeout });
+                    const result = await fn({ ...callReq, ...(onDelta && !physicalOffer ? { onDelta } : {}),
+                        ...(physicalOffer ? { physical: physicalOffer } : {}), model, signal: ctx.signal, timeoutMs: attemptTimeout });
+                    if (physicalOffer && !physicalOffer.sent) throw new AiError(503, 'billing.physical_unavailable', 'adapter returned without admitted transport');
                     if (operation === 'embed' && (!Array.isArray(result.vectors) || result.vectors.length !== req.input.length
                         || result.vectors.some(v => !Array.isArray(v) || !v.length || v.some(n => typeof n !== 'number' || !Number.isFinite(n)))))
                         throw new ProviderError('embedding response has invalid vectors', { code: 'provider.output' });
@@ -2695,7 +2730,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const cost = priced.cost;
                     statFor(c.provider).ok++;
                     await recordSuccess(c.provider, model);
-                    if (ctx.logRequest) {
+                    if (ctx.logRequest && !physicalOffer) {
                         ctx.logRequest({
                             ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || result.vectors || result.segments || result.images || ''),
                             tokens_in: usage.input || 0, tokens_out: usage.output || 0, tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0,
@@ -2732,14 +2767,22 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage, cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
                 } catch (err) {
                     lastErr = err;
+                    if (physicalOffer && ['billing.physical_meter_overrun', 'billing.physical_settlement_pending', 'billing.physical_unavailable', 'billing.charge_unknown'].includes(err?.code)) throw err;
+                    if (physicalOffer && ['billing.physical_cap', 'billing.physical_rate_unavailable', 'billing.insufficient_funds', 'billing.payer_required'].includes(err?.code)) {
+                        if (!physicalOffer.sent) attemptsMade -= 1;
+                        tried.push({ provider: c.provider, skipped: err.code });
+                        attempts.push({ key: 'openvibe', provider: c.provider, model, status: 'skipped', error: err.code });
+                        if (ctx.logRequest) await ctx.logRequest({ ...base, status: 'skipped', skip_reason: err.code });
+                        continue candidate;
+                    }
                     if (ctx.signal && ctx.signal.aborted) {
-                        if (ctx.logRequest) ctx.logRequest({ ...base, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });
+                        if (ctx.logRequest && !physicalOffer) ctx.logRequest({ ...base, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });
                         throw new AiError(409, 'run.cancelled', 'run was cancelled');
                     }
                     await recordEvidence({ provider: c.provider, model, ok: false, timeout: Boolean(err && err.code === 'provider.timeout'), latencyMs: Date.now() - t0 });
                     statFor(c.provider).failures++;
                     const failure = classifyFailure(err);
-                    if (ctx.logRequest) ctx.logRequest({ ...base, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : err && err.code === 'provider.timeout' ? 'timeout' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: failure ? failure.class : null });
+                    if (ctx.logRequest && !physicalOffer) ctx.logRequest({ ...base, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : err && err.code === 'provider.timeout' ? 'timeout' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: failure ? failure.class : null });
                     // A stream that broke off still delivers what the upstream had already said (the guard's held tail
                     // included), unless that tail itself breaks the floor.
                     if (streamed && floorGuard) {
@@ -2787,6 +2830,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         explain.selected = null;
         explain.paid_by = 'openvibe';
         explain.attempts = attempts;
+        if (ctx.physicalBudget && attempts.some(a => a.error === 'billing.physical_cap' || a.error === 'billing.insufficient_funds')) {
+            throw new AiError(402, 'billing.physical_cap', 'no remaining priced attempt fits this request', { tried, explain });
+        }
+        if (ctx.physicalBudget && !attempts.some(a => a.status !== 'skipped')) {
+            throw new AiError(402, 'billing.physical_rate_unavailable', 'no eligible offer has a complete bounded physical tariff', { tried, explain });
+        }
         // The media itself could not be read: no provider will do better, and the caller should hear why (and not
         // retry as if a provider were down).
         if (unreadable) {

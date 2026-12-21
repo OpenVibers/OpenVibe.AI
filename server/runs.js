@@ -336,8 +336,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return model && model.status === 'active' ? key : null;
     }
 
-    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false } = {}) {
+    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false, strictCost = false } = {}) {
         if (!body || typeof body !== 'object') throw new AiError(400, 'input.invalid', 'JSON body required');
+        if (strictCost && !config.physicalAttemptCap?.enabled) throw new AiError(503, 'billing.physical_disabled', 'capped physical attempts are not enabled');
         const requester = principal.subject;
         const idem = body.idempotency_key != null ? String(body.idempotency_key) : null;
         if (idem !== null && !/^[A-Za-z0-9._:-]{8,128}$/.test(idem)) throw new AiError(422, 'input.invalid', 'idempotency_key must be 8-128 of [A-Za-z0-9._:-]');
@@ -373,6 +374,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (askedPolicy.error) throw new AiError(422, askedPolicy.error, askedPolicy.detail);
         const contentPolicy = askedPolicy.policy;
         const input = body.input === undefined ? {} : body.input;
+        if (strictCost && (wf.key !== 'ai.complete' || input?.max_cost_usd == null || principal.deferBatch || body.community || body.credential || body.project_provider)) {
+            throw new AiError(422, 'input.invalid', 'capped completions require max_cost_usd and bounded managed text without a credential, project provider, batch or community placement');
+        }
         const prevOptions = prev ? parseJson(prev.options, {}) : null;
         // input_hash includes the resolved policy for cache/usage identity. For an idempotency
         // comparison reuse the stored resolution after checking only the caller's effort controls.
@@ -401,7 +405,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const where = first ? `: ${String(first.path || '/').slice(0, 120)} ${String(first.message || '').slice(0, 160)}` : '';
             throw new AiError(422, 'input.invalid', `input does not match ${wf.key} v${wf.version}${where}`, { errors: v.errors });
         }
-        const inputHash = sha256({ input, effortPolicy, advisorPolicy, choice: body.choice || null, task: body.task || null });
+        const inputHash = sha256({ input, effortPolicy, advisorPolicy, choice: body.choice || null, task: body.task || null, ...(strictCost ? { strictCost: true } : {}) });
         // A developer app (ADR-014): the requester IS its project, the run is metered with the project's
         // id on every Billing reading, and a sandbox run may use free/local capacity only (server/providers).
         const app = principal.kind === 'app' ? { projectId: principal.projectId, sandbox: principal.env === 'sandbox' } : null;
@@ -602,6 +606,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // field on the OpenAI and Messages routes and an input/option field on the direct ones; parsed as an exact
         // decimal into integer nano-USD, never through a float (0.000000001 is one nano, 0.0000000011 rounds up).
         const rawMaxCost = body.max_cost_usd != null ? body.max_cost_usd : options.max_cost_usd != null ? options.max_cost_usd : input.max_cost_usd;
+        // The ordinary compatibility option rounds finer decimals up. A hard ceiling must not.
+        if (strictCost && !/^\d+(?:\.\d{1,9}0*)?$/.test(String(rawMaxCost ?? '').trim())) {
+            throw new AiError(422, 'input.invalid', 'max_cost_usd for a capped request must be exact to the nano-USD');
+        }
         let maxCostNano = rawMaxCost == null ? null : parseCostUsd(rawMaxCost);
         const taskCostCap = taskChoice?.max_cost_usd ?? (pinned ? taskDefaults?.max_cost_usd : null);
         if (taskCostCap != null) {
@@ -683,7 +691,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             task_key: taskChoice?.task.name || registeredTask?.name || null,
             input: null, input_hash: inputHash, idempotency_key: idem, trace_id: trace, request_id: requestId, retry_of: retryOf,
             latency_class: latencyClass,
-            options: JSON.stringify({ effort_policy: effortPolicy, ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: Boolean(options.debug), input_retained: kept.full,
+            options: JSON.stringify({ effort_policy: effortPolicy, ...(strictCost ? { strict_cost_cap_nano: String(maxCostNano) } : {}), ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: !strictCost && options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: Boolean(options.debug), input_retained: kept.full,
                 ...(options.latency_clamped ? { latency_clamped: options.latency_clamped } : {}),
                 ...(credentialSubject !== null ? { credential_subject: credentialSubject } : {}), ...(credentialProvider !== null ? { credential_provider: credentialProvider } : {}),
                 ...((selfKeys || taskChoice && runPerson) ? { self_subject: runPerson } : {}),
@@ -705,7 +713,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // and another model's answer under the same prompt would silently break the pin. A run that may use the
         // person's own key is never cached either: their key must be used, and the answer is theirs, not the scope's.
         // A community or adult-tier answer cannot be reused by a request without the same policy.
-        const scope = taskChoice || options.cache === false || credentialSubject !== null || projectProvider || pinned || selfKeys || communityOptIn || contentPolicy !== 'standard' || advisorPolicy.enabled || !answerCacheOn ? null : cache.scopeFor(wf.cache_mode, ctx);
+        const scope = strictCost || taskChoice || options.cache === false || credentialSubject !== null || projectProvider || pinned || selfKeys || communityOptIn || contentPolicy !== 'standard' || advisorPolicy.enabled || !answerCacheOn ? null : cache.scopeFor(wf.cache_mode, ctx);
         let cacheKey = null;
         if (scope) {
             // Some workflows key the cache on less than their whole input (hooks.js CACHE_INPUT: a signed URL's signature).
@@ -757,7 +765,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // the deferrable run still answers, at once, in the background class — it is never delayed.
         let autoBatch = null;
         let batchDeadline = null;
-        if (latencyClass === 'batch' && !(principal && principal.deferBatch) && batchesOn) {
+        if (!strictCost && latencyClass === 'batch' && !(principal && principal.deferBatch) && batchesOn) {
             batchDeadline = batchDeadlineHours(options.deadline_hours);
             // A run paid by somebody else's key or by a free allowance is not put on the network's batch
             // provider; a free-only app run cannot be placed on paid capacity either.
@@ -1230,7 +1238,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const row = await getRow(id);
         if (!row || row.status !== 'queued') { inflight.delete(id); return; }
         const startedAt = clock.now();
-        await db.prepare("UPDATE runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'").run(iso(startedAt), id);
+        const started = await db.prepare("UPDATE runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'").run(iso(startedAt), id);
+        if (!started.changes) { inflight.delete(id); return; }
         const wf = await registry.getWorkflow(row.workflow_key, row.workflow_version);
         const opts = parseJson(row.options, {});
         if (row.workflow_key === 'live.media.transcribe') ctx.mediaViewer = rowMediaViewer(row);
@@ -1250,6 +1259,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             });
         };
         let credit = null;
+        let physicalBudget = null;
+        let physicalBalance = null;
         let creditsOn = false;
         let billingDelta = null;
         let firstDeltaAt = null;
@@ -1261,7 +1272,21 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // and never touches Billing.
             // On for everyone, or the paying person is a tester (12-08: the owner tries the money path first).
             creditsOn = Boolean(credits && (credits.enabled || (typeof credits.enabledFor === 'function' && ctx.personPays !== false && !ctx.appId && credits.enabledFor(ctx.onBehalfOf))));
-            if (creditsOn) {
+            if (opts.strict_cost_cap_nano != null) {
+                const begin = (id) => creditsOn ? credits.begin({ requestId: id, ctx, input,
+                    attribution: parseJson(row.attribution, null), onBehalfOf: ctx.onBehalfOf || null,
+                    personPayer: ctx.personPays !== false }) : null;
+                physicalBalance = begin(`${id}:physical:quote`);
+                physicalBudget = require('./budget/physical-attempts').makePhysicalBudget({ db, runId: id, capNano: opts.strict_cost_cap_nano, clock, logRequest,
+                    fund: physicalBalance ? async (ticket) => {
+                        const session = begin(ticket.id);
+                        if (!session) return null;
+                        await session.holdPhysical({ amount: ticket.limits.bound, version: ticket.tariff.version,
+                            provider: ticket.tariff.provider, model: ticket.tariff.model });
+                        return session;
+                    } : null,
+                });
+            } else if (creditsOn) {
                 credit = credits.begin({ requestId: row.request_id || id, ctx, input, attribution: parseJson(row.attribution, null), onBehalfOf: ctx.onBehalfOf || null, personPayer: ctx.personPays !== false });
                 // No payer (or no project) on a run that is not BYOK: the pool must not serve a paid managed offer
                 // with a versioned card, because nobody could be charged for it. The exception is a calling service's
@@ -1331,6 +1356,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // limited to free and local capacity when it is a sandbox run or when no tier budget governs its
                 // project (AI_GOVERN_TIERS off): metered capacity is only ever spent under a project budget.
                 appRun: Boolean(ctx.appRun), freeOnly: Boolean(ctx.appRun && (ctx.sandbox || !(tiers && tiers.enabled))),
+                ...(physicalBudget ? { physicalBudget, physicalBalance, physicalServiceBudgeted: Boolean(ctx.serviceBudgeted) } : {}),
                 // Who asked, for a step that must not call the caller back (research: Search's own web ladder).
                 requesterType: ctx.requesterType, requesterId: ctx.requesterId,
                 // AI Exchange F: no payer on this run (and not BYOK): the pool skips paid offers with a card.
@@ -1382,6 +1408,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // The privacy label of the answer, in the run's own explain: the API routes, the Exchange's chat and every
             // product that reads a run show the same label the receipt carries.
             r.explain = { ...(r.explain || {}), privacy: privacy.view(await privacyLabelFor({ provider: r.provider, explain: r.explain })) };
+            if (physicalBudget) {
+                const physical = await physicalBudget.summary();
+                r.cost = physical.cost;
+                r.usage = physical.usage;
+                attempts = physical.disclosure.attempts;
+                r.explain.physical_cost = physical.disclosure;
+            }
             if (controller.signal.aborted) throw new AiError(409, 'run.cancelled', 'cancelled');
             // The status, its citations and the ai.run.succeeded event commit together.
             const done = await db.tx(async () => {
@@ -1464,13 +1497,18 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // ai.resting's detail is the one sentence products show; its tries and Retry-After live in the problem body
             // and the explain, never appended to that sentence.
             const extra = err instanceof AiError && err.extra && err.code !== 'ai.resting' ? JSON.stringify(err.extra).slice(0, 2000) : null;
-            const explain = err instanceof AiError && err.extra && err.extra.explain ? JSON.stringify(err.extra.explain) : null;
+            const physical = physicalBudget ? await physicalBudget.summary() : null;
+            if (physical) attempts = physical.disclosure.attempts;
+            const failureExplain = err instanceof AiError && err.extra?.explain ? err.extra.explain : null;
+            const explain = physical ? JSON.stringify({ ...failureExplain, physical_cost: physical.disclosure })
+                : failureExplain ? JSON.stringify(failureExplain) : null;
             await db.tx(async () => {
-                const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain), finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
-                    .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain, iso(clock.now()), id);
+                const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain), cost_usd = COALESCE(?, cost_usd), tokens_in = COALESCE(?, tokens_in), tokens_out = COALESCE(?, tokens_out), finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
+                    .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain, physical?.cost ?? null, physical?.usage.input ?? null, physical?.usage.output ?? null, iso(clock.now()), id);
                 if (f.changes) await events.runChanged(await getRow(id));
             });
-            const spent = await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
+            const spent = physical ? { ti: physical.usage.input, tout: physical.usage.output, tc: physical.usage.cached, tw: 0, c: physical.cost }
+                : await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
             const lastAttempt = logged.filter(e => e.status !== 'skipped').at(-1);
             await writeReceipt({ row: { ...await getRow(id), cost_usd: Number(spent.c) || 0, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) } });
             // Balance: nothing reached a provider (or it failed before the first token) releases the hold; an abort
@@ -1555,6 +1593,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         assertOwner(row, principal, 'ai.workflow.manage', principalHas);
         if (!['failed', 'cancelled'].includes(row.status)) throw new AiError(409, 'run.not_retryable', `only failed or cancelled runs can be retried (this one is ${row.status})`);
         const opts = parseJson(row.options, {});
+        if (opts.strict_cost_cap_nano != null) throw new AiError(409, 'run.not_retryable', 'a capped run cannot be replayed as a new provider request');
         if (opts.input_retained === false) throw new AiError(409, 'run.input_not_retained', 'this run did not keep its input (inline media or a passthrough prompt); submit it again');
         const task = row.task_key || opts.task_choice?.task?.name;
         return await create({
@@ -1739,17 +1778,21 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
 
     /** The run with its Billing readings in explain.usage_readings (server/usage-samples.js readingsFor); unchanged when it has none. */
     async function explained(run) {
+        if (!run) return run;
         const ids = run && run.usage ? run.usage.usage_sample_ids : null;
         const readings = ids && ids.length ? await usageSamples.readingsFor(db, ids) : [];
         // AL3: a run's advisor uses are part of its explain, so GET /runs/:id answers them beside the receipt.
         const row = run && run.id ? await getRow(run.id) : null;
         const advisorBlock = row ? await advisorSummaryOf(row) : null;
+        const cap = row ? parseJson(row.options, {}).strict_cost_cap_nano : null;
+        const physical = cap == null ? null : await require('./budget/physical-attempts').makePhysicalBudget({ db, runId: row.id, capNano: cap }).summary();
         const explain = {
             ...(run.explain || {}),
             ...(readings.length ? { usage_readings: readings } : {}),
             ...(advisorBlock ? { advisor: advisorBlock } : {}),
+            ...(physical ? { physical_cost: physical.disclosure } : {}),
         };
-        return readings.length || advisorBlock ? { ...run, explain } : run;
+        return readings.length || advisorBlock || physical ? { ...run, explain } : run;
     }
 
     async function requestsFor(runId) {

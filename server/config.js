@@ -248,6 +248,8 @@ function load(env = process.env) {
         modelCatalog: {
             enabled: bool(env.AI_MODEL_CATALOG, false),
         },
+        // No capped provider dispatch in a fresh install or after turning the guarded route off.
+        physicalAttemptCap: { enabled: bool(env.AI_PHYSICAL_ATTEMPT_CAP, false) },
         // Configurable local HTTP seam: POST {operation, request} JSON to this URL.
         httpSeamUrl: trimUrl(env.AI_HTTP_SEAM_URL),
         // A local model server speaking the OpenAI API (llama.cpp's llama-server, Ollama's /v1): the provider `local`,

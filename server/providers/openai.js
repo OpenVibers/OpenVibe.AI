@@ -309,8 +309,8 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     async function complete(req) {
         const o = req.openai || {};
         const body = buildCompleteBody(routed({ ...req, openai: o }));
-        if (typeof req.onDelta === 'function') return await completeStreaming(body, req);
-        const j = await postJson(`${baseUrl}/chat/completions`, headers(), body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+        if (!req.physical && typeof req.onDelta === 'function') return await completeStreaming(body, req);
+        const j = await postJson(`${baseUrl}/chat/completions`, headers(), body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl, physical: req.physical });
         if (!Array.isArray(j.choices) || !j.choices.length) throw new ProviderError('completion has no choices', { code: 'provider.output' });
         const msg = j.choices[0].message || {};
         const u = j.usage || {};

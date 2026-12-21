@@ -1,0 +1,297 @@
+'use strict';
+// Mounted AI with its actual router, real databases, and fixed fixture-only providers/Billing.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { request, token, trimProviders, tmpDir, publicKey, silent, ALL } = require('./helpers');
+const { load } = require('../server/config');
+const { start } = require('../server');
+const { testDb } = require('./db');
+const service = token('actor', ALL);
+const project = 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+const app = token('app', ['ai.app.run'], { sub: 'app:app_01JAB2C3D4E5F6G7H8J9K0MNPQ', actorType: 'app',
+    ns: [project, `app.${project}.*`], extra: { project_id: project, env: 'production' } });
+const billingUrl = 'http://127.0.0.1:7794';
+const providerUrl = 'http://127.0.0.1:7795';
+const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+const price = { in_per_mtok: 1, out_per_mtok: 2, cached_per_mtok: 0.5 };
+const ok = (req, { text = 'ordinary answer', tier = 'standard', input = 18, output = 7, reasoning = 1, finish = 'stop' } = {}) => ({
+    model: req.model, service_tier: tier, choices: [{ message: { role: 'assistant', content: text }, finish_reason: finish }],
+    usage: { prompt_tokens: input, completion_tokens: output, completion_tokens_details: { reasoning_tokens: reasoning } },
+});
+
+async function main() {
+    let h;
+    const offers = new Map(), holds = [], paid = [], providerCalls = [], releaseCalls = [];
+    const snapshot = () => ({ held: holds.length, paid: paid.length, called: providerCalls.length, released: releaseCalls.length });
+    let settlementUnavailable = false;
+    let modifiedOffer;
+    let refuseBound = null;
+    const commits = new Map();
+    const fetchImpl = async (input, init = {}) => {
+        const u = new URL(input);
+        if (u.origin === billingUrl && u.pathname === '/oauth/token') {
+            return json(200, { access_token: 'fixture-billing', token_type: 'Bearer', expires_in: 300, scope: new URLSearchParams(init.body).get('scope') });
+        }
+        if (u.origin === billingUrl) {
+            const body = JSON.parse(init.body || '{}');
+            if (u.pathname === '/internal/credits/holds') {
+                if (body.max_nano_usd === refuseBound) return json(402, { code: 'billing.insufficient_funds', detail: 'fixture refusal' });
+                const id = `hld_${String(holds.length + 1).padStart(26, '0')}`;
+                holds.push({ id, ...body });
+                return json(201, { hold_id: id, held_nano_usd: body.max_nano_usd, available_nano_usd: '1000000000', lease_expires_at: new Date(Date.now() + 300000).toISOString() });
+            }
+            if (/\/settle$/.test(u.pathname)) {
+                paid.push({ hold: u.pathname.split('/')[4], ...body });
+                const perM = body.retail.nano_usd_per_m;
+                const charge = ['input', 'cached_read', 'cache_write', 'output'].reduce((n, key) =>
+                    n + (BigInt(body.usage[key + '_tokens']) * BigInt(perM[key]) + 999999n) / 1000000n, 0n);
+                const prior = commits.get(body.idempotency_key);
+                if (prior != null) assert.equal(prior, String(charge), 'a retry cannot change a committed charge');
+                commits.set(body.idempotency_key, String(charge));
+                if (settlementUnavailable) return json(503, { code: 'billing.fixture_unavailable' });
+                return json(201, { charge_nano_usd: String(charge), released_nano_usd: '0', journal_id: 'fixture', shortfall_nano_usd: '0' });
+            }
+            if (/\/release$/.test(u.pathname)) {
+                releaseCalls.push(body);
+                return json(200, { hold_id: u.pathname.split('/')[4], released_nano_usd: '0' });
+            }
+            if (u.pathname.startsWith('/internal/credits/prices/')) return json(404, { code: 'fixture_unavailable' });
+            return json(404, { code: 'fixture_not_found' });
+        }
+        if (u.origin !== providerUrl) return json(503, { error: { message: 'all other network disabled in fixture' } });
+        const m = /^\/([^/]+)\/v1\/chat\/completions$/.exec(u.pathname);
+        assert.ok(m, u.pathname);
+        const spec = offers.get(m[1]);
+        const body = JSON.parse(init.body);
+        providerCalls.push({ key: m[1], body });
+        if (init.redirect === 'error') {
+            const attempt = await h.db.prepare(`SELECT state, reserved_nano, billing_hold_id FROM ai_physical_attempts
+                WHERE provider_key = ? AND model_key = ? AND state = 'dispatched'`).get(m[1], body.model);
+            assert.ok(attempt, 'the real provider request is preceded by a persisted dispatch');
+            if (Number(attempt.reserved_nano) > 0) {
+                assert.equal(holds.at(-1)?.id, attempt.billing_hold_id, 'the real Balance hold already exists at HTTP dispatch');
+                assert.equal(holds.at(-1)?.max_nano_usd, String(attempt.reserved_nano), 'hold is the full high-tier bound');
+            }
+        }
+        return spec.answer(body, h);
+    };
+    const env = { AI_PHYSICAL_ATTEMPT_CAP: '1', AI_CREDITS: '1', AI_MODEL_CATALOG: '1', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0',
+        AI_GOVERN_TIERS: '1', AI_GOVERN_POLICY_JSON: JSON.stringify({ 'ai-token': { free: {} }, 'ai-usd': { free: {} } }),
+        OV_BILLING_INTERNAL_URL: billingUrl, OV_NETWORK_INTERNAL_URL: billingUrl,
+        OV_OAUTH_CLIENT_ID: 'ai', OV_OAUTH_CLIENT_SECRET: 'fixture', USAGE_SAMPLES: 'off' };
+    // A direct migrated fixture, then exactly one genuine listening AI process. Don't
+    // require the separate provider-registry seed snapshot just to construct a test route.
+    const fixture = await testDb();
+    const mode = { NODE_ENV: 'test', PORT: '0', OV_NETWORK_PUBLIC_KEY: publicKey, AI_QUOTA_SERVICE_RPM: '0',
+        AI_QUOTA_SERVICE_RPD: '0', AI_MEDIA_ANALYSIS_DIR: path.join(tmpDir(), 'media'), ...env };
+    try {
+        h = await start({ config: load(mode), env: mode, db: fixture.db, fetchImpl, log: silent });
+    } catch (err) {
+        await fixture.close();
+        throw err;
+    }
+    h.base = 'http://127.0.0.1:' + h.server.address().port;
+    await trimProviders(h, ['openvibe']);
+    const define = async (key, options = {}) => {
+        const model = options.model || `fixture-${key}`;
+        const spec = { model, answer: options.answer || (req => json(200, ok(req))) };
+        offers.set(key, spec);
+        const a = await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
+            key, kind: 'openai', base_url: `${providerUrl}/${key}/v1`, auth_mode: 'none', default_model: model,
+            capabilities: ['chat'], provider_access: 'OWN_DEPLOYMENT', billing_profile: 'metered',
+            metadata: options.tierRates ? { tier_rates: options.tierRates } : {},
+        } });
+        assert.ok(a.status < 300, a.text);
+        const b = await request(h.base, 'POST', '/api/v1/models', { tok: service, body: {
+            provider_key: key, model_key: model, type: 'chat', context_window: options.context || 2048, cost: options.cost || price,
+            metadata: { rate_version: 'fixture-existing-table-v1', ...(options.attested !== false ? {
+                physical_meter: { protocol: 'openai-text-v1', request_fee: false, tiers: options.tiers || ['standard'] },
+            } : {}) },
+        } });
+        assert.ok(b.status < 300, b.text);
+        return { provider: key, model };
+    };
+    const pin = async (...list) => {
+        const a = await request(h.base, 'POST', '/api/v1/routes/default.chat/versions', { tok: service,
+            body: { primary: list[0], fallbacks: list.slice(1), timeout_ms: 5000 } });
+        assert.ok(a.status < 300, a.text);
+    };
+    const post = (params = {}, headers = {}, path = '/v1/chat/completions/capped', tok = app) =>
+        request(h.base, 'POST', path, { tok, headers, body: { messages: [{ role: 'user', content: 'Write a polite greeting.' }],
+            max_tokens: 8, ...params } });
+    const runId = r => r.headers.get('x-openvibe-run-id');
+    const summary = r => JSON.parse(r.headers.get('x-openvibe-physical-cost'));
+    const attempts = (r) => h.db.prepare('SELECT * FROM ai_physical_attempts WHERE run_id = ? ORDER BY seq').all(runId(r));
+    const check = async (name, cb) => {
+        try { await cb(); console.log('PASS', name); }
+        catch (err) { failures.push(name); console.error('FAIL', name, err); }
+    };
+    const failures = [];
+    try {
+        await check('settle both real reasoning requests, each with its own highest-tier hold', async () => {
+            let i = 0;
+            await pin(await define('reason', { model: 'gpt-5-mini', tiers: ['standard', 'flex', 'priority'], tierRates: { flex: 0.5, priority: 2 },
+                answer: req => json(200, ++i === 1 ? ok(req, { text: '', output: 121, reasoning: 121, finish: 'length' }) : ok(req, { tier: 'flex' })) }));
+            const before = snapshot();
+            const headers = { 'Idempotency-Key': 'physical-fixture-reason' };
+            const r = await post({ max_cost_usd: '0.060', max_tokens: 1 }, headers);
+            assert.equal(r.status, 200, r.text);
+            const rows = await attempts(r);
+            assert.deepEqual(providerCalls.slice(before.called).map(x => x.body.max_completion_tokens), [4352, 12544]);
+            assert.deepEqual(holds.slice(before.held).map(x => x.max_nano_usd), ['21504000', '54272000']);
+            assert.deepEqual(paid.slice(before.paid).map(x => x.usage.output_tokens), [121, 7]);
+            assert.equal(new Set(paid.slice(before.paid).map(x => x.idempotency_key)).size, 2);
+            assert.deepEqual(rows.map(x => [x.state, x.actual_tier, String(x.actual_nano)]), [['settled', 'standard', '260000'], ['settled', 'flex', '16000']]);
+            assert.equal(summary(r).spent_nano_usd, '276000');
+            assert.equal(r.body.usage.completion_tokens, 128);
+            assert.equal(r.body.usage.prompt_tokens, 36);
+            assert.equal(r.body.x_openvibe.physical_cost.attempts, 2);
+            assert.equal((await post({ max_cost_usd: '0.060', max_tokens: 1 }, headers)).headers.get('x-openvibe-replayed'), '1');
+            assert.equal(snapshot().called, before.called + 2, 'idempotency replay sends nothing');
+            assert.equal((await post({ max_cost_usd: '0.060', max_tokens: 1 }, headers, '/v1/chat/completions')).status, 409, 'ordinary and capped requests cannot alias');
+        });
+        await check('a reasoning retry that grew at the wire is stopped without a second request', async () => {
+            await pin({ provider: 'reason', model: 'gpt-5-mini' });
+            offers.get('reason').answer = req => json(200, ok(req, { text: '', output: 121, reasoning: 121, finish: 'length' }));
+            const before = snapshot();
+            const r = await post({ max_cost_usd: '0.03', max_tokens: 1 });
+            assert.equal(r.status, 402, r.text);
+            assert.equal(r.body.error.code, 'billing.physical_cap');
+            assert.equal(snapshot().called, before.called + 1);
+            assert.equal(snapshot().held, before.held + 1);
+            assert.equal(summary(r).spent_nano_usd, '260000');
+        });
+        await check('Flex refusal and standard fallback reserve separately at the highest possible tier', async () => {
+            let sent = 0;
+            await pin(await define('flex', { tiers: ['standard', 'flex', 'priority'], tierRates: { flex: 0.5, priority: 2 }, answer: req => {
+                if (++sent === 1) return json(429, { ...ok(req, { tier: 'flex', input: 0, output: 0, reasoning: 0 }),
+                    error: { code: 'resource_unavailable', message: 'Flex service tier has no capacity' } });
+                return json(200, ok(req, { tier: 'standard' }));
+            } }));
+            const before = snapshot();
+            const r = await post({ max_cost_usd: '0.008256', service_tier: 'flex' });
+            assert.equal(r.status, 200, r.text);
+            assert.deepEqual(providerCalls.slice(before.called).map(x => x.body.service_tier ?? 'standard'), ['flex', 'standard']);
+            assert.deepEqual(holds.slice(before.held).map(x => x.max_nano_usd), ['4128000', '4128000']);
+            assert.deepEqual((await attempts(r)).map(x => [x.requested_tier, x.actual_tier, String(x.actual_nano)]),
+                [['flex', 'flex', '0'], ['standard', 'standard', '32000']]);
+        });
+        await check('a refused Balance hold releases its reservation before trying the cheaper funded offer', async () => {
+            const first = await define('unfunded', { cost: { in_per_mtok: 2, out_per_mtok: 3, cached_per_mtok: 1 } });
+            const second = await define('funded');
+            await pin(first, second);
+            refuseBound = '4120000';
+            const before = snapshot();
+            try {
+                const r = await post({ max_cost_usd: '0.004120' });
+                assert.equal(r.status, 200, r.text);
+                assert.deepEqual(providerCalls.slice(before.called).map(x => x.key), ['funded']);
+                assert.deepEqual((await attempts(r)).map(x => x.state), ['released', 'settled']);
+                assert.equal(summary(r).held_nano_usd, '0');
+            } finally { refuseBound = null; }
+        });
+        await check('a missing meter and an expensive offer are skipped before a priced exact fit', async () => {
+            const unknown = await define('unknown', { cost: { in_per_mtok: 1, out_per_mtok: 0 } });
+            const costly = await define('costly', { cost: { in_per_mtok: 2, out_per_mtok: 3, cached_per_mtok: 1 } });
+            const cheap = await define('cheap');
+            await pin(unknown, costly, cheap);
+            const before = snapshot();
+            const r = await post({ max_cost_usd: '0.002064' });
+            assert.equal(r.status, 200, r.text);
+            assert.deepEqual(providerCalls.slice(before.called).map(x => x.key), ['cheap']);
+            assert.equal(holds.at(-1).max_nano_usd, '2064000');
+            assert.equal((await attempts(r)).length, 1);
+        });
+        await check('a priced zero is not the same as unknown or a legacy default', async () => {
+            const noProof = await define('noproof', { attested: false });
+            await pin(noProof);
+            const before = snapshot();
+            const refused = await post({ max_cost_usd: '0' });
+            assert.equal(refused.status, 402, refused.text);
+            assert.equal(refused.body.error.code, 'billing.physical_rate_unavailable');
+            assert.deepEqual(snapshot(), before);
+            const legacy = await post({}, {}, '/v1/chat/completions');
+            assert.equal(legacy.status, 200, legacy.text);
+            assert.equal(providerCalls.at(-1).key, 'noproof');
+            const zero = await define('zero', { cost: { in_per_mtok: 0, out_per_mtok: 0, cached_per_mtok: 0 } });
+            await pin(zero);
+            const prior = snapshot();
+            const response = await post({ max_cost_usd: '0' });
+            assert.equal(response.status, 200, response.text);
+            assert.equal(summary(response).spent_nano_usd, '0');
+            assert.equal(snapshot().held, prior.held);
+            assert.deepEqual((await attempts(response)).map(r => [r.state, String(r.actual_nano)]), [['settled', '0']]);
+        });
+        await check('a time/response-uncertain first attempt holds its budget and cannot dispatch an over-cap fallback', async () => {
+            const unsure = await define('unsure', { answer: () => json(503, { error: { message: 'outcome unknown' } }) });
+            const backup = await define('backup');
+            await pin(unsure, backup);
+            const before = snapshot();
+            const response = await post({ max_cost_usd: '0.002064' });
+            assert.equal(response.status, 402, response.text);
+            assert.equal(response.body.error.code, 'billing.physical_cap');
+            assert.deepEqual(providerCalls.slice(before.called).map(x => x.key), ['unsure']);
+            const [row] = await attempts(response);
+            assert.equal(row.state, 'unknown');
+            assert.equal(row.actual_nano, null);
+            assert.equal(summary(response).held_nano_usd, '2064000');
+            assert.equal(snapshot().released, before.released);
+            assert.equal(snapshot().paid, before.paid);
+        });
+        await check('a changed table cannot replace the in-flight attempt tariff; an unknown answering tier is held', async () => {
+            modifiedOffer = await define('versioned', { answer: async req => {
+                await h.db.prepare('UPDATE models SET cost_out_per_mtok = 10 WHERE provider_key = ?').run('versioned');
+                return json(200, ok(req));
+            } });
+            await pin(modifiedOffer);
+            const base = await post({ max_cost_usd: '0.002064' });
+            assert.equal(base.status, 200, base.text);
+            const [prior] = await attempts(base);
+            assert.equal(String(prior.actual_nano), '32000');
+            assert.equal(prior.tariff.tiers.standard.supply.output, '2000000000');
+            offers.get('versioned').answer = req => json(200, ok(req, { tier: 'priority' }));
+            const next = await post({ max_cost_usd: '0.002128' });
+            assert.equal(next.status, 503, next.text);
+            assert.equal(next.body.error.code, 'billing.charge_unknown');
+            const [row] = await attempts(next);
+            assert.equal(row.state, 'unknown');
+            assert.equal(row.tariff.tiers.standard.supply.output, '10000000000');
+            assert.notEqual(row.tariff.version, prior.tariff.version);
+        });
+        await check('charged result is durable and does not get another provider when Billing acknowledgement is lost', async () => {
+            const paidOffer = await define('outbox');
+            await pin(paidOffer);
+            const before = snapshot();
+            settlementUnavailable = true;
+            try {
+                const r = await post({ max_cost_usd: '0.002064' });
+                assert.equal(r.status, 503, r.text);
+                assert.equal(r.body.error.code, 'billing.physical_settlement_pending');
+                assert.equal(snapshot().called, before.called + 1);
+                assert.equal((await attempts(r))[0].state, 'settled');
+                assert.equal(summary(r).spent_nano_usd, '32000');
+                const pending = await h.db.prepare('SELECT id, status FROM credit_settle_queue WHERE id = ?').get(`ai-settle:${runId(r)}:physical:1`);
+                assert.equal(pending?.status, 'queued', 'this exact failed Balance report is kept for idempotent retry');
+            } finally { settlementUnavailable = false; }
+            const bill = paid.at(-1);
+            const committed = commits.size;
+            const drained = await h.credits.drainSettlements({ force: true });
+            assert.equal(drained.sent, 1);
+            assert.equal(paid.at(-1).idempotency_key, bill.idempotency_key);
+            assert.equal(commits.size, committed, 'an already committed charge is not paid again after lost acknowledgement');
+        });
+        await check('a missing cap or streaming mode never sends a provider request', async () => {
+            const before = snapshot();
+            assert.equal((await post()).status, 400);
+            assert.equal((await post({ max_cost_usd: '1', stream: true })).status, 400);
+            assert.equal((await post({}, {}, '/v1/chat/completions/CAPPED/')).status, 400);
+            assert.equal((await post({ max_cost_usd: '1', files: ['fixture'] })).status, 400);
+            assert.equal((await post({ max_cost_usd: '0.0000000001' })).status, 400);
+            assert.deepEqual(snapshot(), before);
+        });
+        assert.deepEqual(failures, []);
+    } finally {
+        try { await h.close(); } finally { await fixture.close(); }
+    }
+}
+main().catch(err => { console.error(err); process.exitCode = 1; });
