@@ -116,13 +116,24 @@ const grokExport = () => makeZip({
     'ttl/30d/export_data/11111111-2222-3333-4444-555555555555/prod-mc-billing.json': JSON.stringify({ credits: 12 }),
 });
 
-t.test('the walkthroughs are person-only and carry the four providers and the prompt', async () => {
+t.test('the walkthroughs are person-only, with Grok hidden until the Codes rollout is enabled', async () => {
     const h = await getH();
     try {
         const r = await request(h.base, 'GET', '/api/v1/memory/import/providers', { tok: userToken(A) });
         assert.equal(r.status, 200);
-        assert.deepStrictEqual(r.body.providers.map((p) => p.id), ['chatgpt', 'claude-ai', 'gemini-apps', 'grok']);
+        const defaults = ['chatgpt', 'claude-ai', 'gemini-apps'];
+        assert.deepStrictEqual(r.body.providers.map((p) => p.id), defaults);
         assert.ok(r.body.providers.every((p) => p.url && p.steps.length && p.time && p.arrives), 'each walkthrough is complete');
+        const { load } = require('../server/config');
+        assert.equal(load({}).memoryImportGrokCard, false);
+        assert.equal(load({ AI_MEMORY_IMPORT_GROK_CARD: 'unconfigured' }).memoryImportGrokCard, false);
+        h.config.memoryImportGrokCard = load({ AI_MEMORY_IMPORT_GROK_CARD: '1' }).memoryImportGrokCard;
+        try {
+            const ready = await request(h.base, 'GET', '/api/v1/memory/import/providers', { tok: userToken(A) });
+            assert.equal(ready.status, 200);
+            assert.deepStrictEqual(ready.body.providers.map((p) => p.id), [...defaults, 'grok']);
+            assert.match(ready.body.providers.at(-1).arrives, /prod-mc-auth-mgmt-api\.json/);
+        } finally { h.config.memoryImportGrokCard = false; }
         assert.match(r.body.prompt, /remember about me/i);
         const service = await request(h.base, 'GET', '/api/v1/memory/import/providers', { tok: require('./helpers').token('codes', ['ai.memory.read']) });
         assert.equal(service.status, 403);
@@ -377,6 +388,77 @@ t.test('auxiliary profile and billing members of an export are never read', () =
     assert.ok(!mixed.some((n) => n.endsWith('user_info.json')), 'the Grok user_info member is filtered');
     assert.ok(!mixed.some((n) => n.endsWith('grok_profile.json')), 'the Grok profile member is filtered');
     assert.ok(mixed.some((n) => n.includes('gemini/conversations/account plan.json')), 'a Gemini conversation titled "Account plan" is kept');
+});
+
+t.test('Grok auth/profile JSON is skipped before inflation without losing Gemini chats by title', () => {
+    const zlib = require('node:zlib');
+    const { readZip } = require('../server/memory/import/zip');
+    const { parseExport } = require('../server/memory/import/providers');
+    const documented = 'prod-mc-auth-mgmt-api.json';
+    const grokFolder = 'ttl/30d/export_data/fixture/';
+    const geminiFolder = 'Takeout/Gemini Apps/gemini/conversations/';
+    const auth = '{"fixture":"not a conversation"}';
+    const storedZip = makeZip({
+        [grokFolder + documented.toUpperCase()]: auth,
+        [documented]: auth,
+        [grokFolder + 'prod-grok-backend.json']: '[]',
+        [geminiFolder + documented]: JSON.stringify({ title: 'Imported sample', messages: [
+            { role: 'user', text: 'Remember that I prefer synthetic examples.' },
+        ] }),
+        [geminiFolder + 'Account.json']: '[]',
+        [geminiFolder + 'Dinner settings.json']: '[]',
+    });
+    const sentinel = zlib.deflateRawSync(auth);
+    const original = zlib.inflateRawSync;
+    let auxiliaryInflations = 0;
+    let files;
+    try {
+        zlib.inflateRawSync = (data, options) => {
+            if (data.equals(sentinel)) auxiliaryInflations++;
+            return original(data, options);
+        };
+        files = readZip(storedZip);
+    } finally { zlib.inflateRawSync = original; }
+    assert.equal(auxiliaryInflations, 0, 'never inflate the synthetic auth payload even when adjacent to records with similar names');
+    assert.deepStrictEqual(files.map(f => f.name), [
+        grokFolder + 'prod-grok-backend.json', geminiFolder + documented, geminiFolder + 'Account.json', geminiFolder + 'Dinner settings.json',
+    ]);
+    assert.equal(parseExport({ provider: 'gemini', files }).items[0].source, 'gemini-apps');
+});
+
+t.test('both canonical empty Grok shapes are successful no-notes previews without a draft', async () => {
+    const h = await getH();
+    const who = userToken(A);
+    for (const doc of [[], { conversations: [] }]) {
+        const body = makeZip({
+            'ttl/30d/export_data/fixture/PROD-GROK-BACKEND.JSON': JSON.stringify(doc),
+            'ttl/30d/export_data/fixture/prod-mc-auth-mgmt-api.json': '{"fixture":true}',
+        });
+        for (const explicit of [false, true]) {
+            const form = explicit && multipartBody({ provider: 'xai' }, { name: 'empty.zip', data: body });
+            const res = await upload(h.base, '/api/v1/memory/import/preview', who, form ? form.body : body,
+                form ? 'multipart/form-data; boundary=' + form.boundary : 'application/zip');
+            assert.equal(res.status, 200, res.text);
+            const preview = res.body.import;
+            assert.equal(preview.provider, 'grok');
+            assert.deepStrictEqual([preview.id, preview.expires_at, preview.items], [null, null, []]);
+            assert.deepStrictEqual([preview.summary.conversations, preview.summary.messages, preview.summary.found], [0, 0, 0]);
+            assert.equal(preview.summary.files.length, 1, 'auxiliary members do not appear in the preview');
+            assert.match(preview.summary.note, /No sentences/);
+        }
+    }
+    assert.equal(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM memory_imports').get()).n), 0);
+    assert.equal(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM memory_items').get()).n), 0);
+    for (const files of [
+        { 'conversations.json': '[]' },
+        { 'conversations.json': '{"conversations":[]}' },
+        { 'prod-grok-backend.json': '{}' },
+        { 'prod-grok-backend.json': '{"conversations":[{"title":"wrong shape"}]}' },
+        { 'conversations.json': '[{"chat_messages":[]}]' },
+    ]) {
+        const res = await upload(h.base, '/api/v1/memory/import/preview?provider=grok', who, makeZip(files));
+        assert.equal(res.status, 422, res.text);
+    }
 });
 
 t.test('Grok dates: wrapped null, wrapped ISO and out-of-range values never lose or invent the time', async () => {

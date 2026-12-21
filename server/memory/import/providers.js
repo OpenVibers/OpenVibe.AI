@@ -427,15 +427,21 @@ function grokMessages(item) {
     });
 }
 
-/** Does this document look like a Grok account-data export at all: items carrying responses beside the conversation? */
-function grokShaped(doc) {
-    const items = Array.isArray(doc) ? doc : (doc && Array.isArray(doc.conversations) ? doc.conversations : []);
-    return items.some((item) => item && typeof item === 'object'
-        && (Array.isArray(item.responses) || Array.isArray(item.conversation && item.conversation.responses)));
+const GROK_ACCOUNT_EXPORT = 'prod-grok-backend.json';
+
+function grokConversations(doc) {
+    if (Array.isArray(doc)) return doc;
+    return Array.isArray(doc?.conversations) ? doc.conversations : null;
 }
 
-function parseGrok(doc, file, summary) {
-    const items = Array.isArray(doc) ? doc : (doc && Array.isArray(doc.conversations) ? doc.conversations : []);
+function grokShaped(items, canonical) {
+    // An empty generic conversations.json could also be from ChatGPT or Claude.
+    // Only the vendor's own named archive member makes an empty list identifiable.
+    return items != null && ((canonical && items.length === 0) || items.some((item) => item && typeof item === 'object'
+        && (Array.isArray(item.responses) || Array.isArray(item.conversation?.responses))));
+}
+
+function parseGrok(items, file, summary) {
     const out = [];
     for (const item of items) {
         if (!item || typeof item !== 'object') continue;
@@ -522,7 +528,7 @@ function detectProvider(files, provider) {
     if (explicit) return explicit;
     const names = files.map((f) => f.name.toLowerCase());
     if (names.some((n) => /(^|\/)my activity\.json$/.test(n) || n.includes('gemini apps/') || n.includes('/bard/'))) return 'gemini-apps';
-    if (names.some((n) => /(^|\/)prod-grok-backend\.json$/.test(n))) return 'grok';
+    if (names.some((n) => baseName(n) === GROK_ACCOUNT_EXPORT)) return 'grok';
     for (const file of files) {
         if (!/(^|\/)conversations\.json$/i.test(file.name)) continue;
         const doc = readJson(file);
@@ -588,18 +594,20 @@ function parseExport({ provider, files = [], text = null, filename = '' } = {}) 
             throw new ImportError('This Takeout zip has no Gemini Apps activity JSON. In Takeout, choose My Activity, then Gemini Apps, not “Gemini”.');
         }
     } else if (chosen === 'grok') {
-        const grokFiles = files.filter((f) => /(^|\/)prod-grok-backend\.json$/i.test(f.name) || /(^|\/)grok[^/]*\.json$/i.test(f.name) || /(^|\/)conversations\.json$/i.test(f.name));
+        const grokFiles = files.filter((f) => {
+            const name = baseName(f.name).toLowerCase();
+            return name === GROK_ACCOUNT_EXPORT || /^grok.*\.json$/.test(name) || name === 'conversations.json';
+        });
         if (!grokFiles.length) {
             throw new ImportError('This zip has no prod-grok-backend.json in it. In Grok, choose Settings, then Data Controls, then Download account data.');
         }
-        // The schema is the contract: a conversations.json from another assistant must not pass as Grok just
-        // because Grok was chosen. A Grok export's items carry their responses beside the conversation.
         let shaped = false;
         for (const file of grokFiles) {
-            const doc = readJson(file);
-            if (!grokShaped(doc)) continue;
+            const name = baseName(file.name);
+            const items = grokConversations(readJson(file));
+            if (!grokShaped(items, name.toLowerCase() === GROK_ACCOUNT_EXPORT)) continue;
             shaped = true;
-            add(parseGrok(doc, baseName(file.name), summary));
+            add(parseGrok(items, name, summary));
         }
         if (!shaped) {
             throw new ImportError('That file is not a Grok account-data export: none of its conversations carry Grok responses. In Grok, choose Settings, then Data Controls, then Download account data.');

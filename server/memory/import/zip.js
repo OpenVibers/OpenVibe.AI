@@ -24,21 +24,19 @@ const MAX_ENTRY = 60 * 1024 * 1024;
 const MAX_JSON_ENTRIES = 200;
 
 /**
- * Auxiliary export members this import never reads: the profile and billing files an export carries beside the
- * conversations (ChatGPT's user.json, Grok's prod-mc-billing.json and user_info.json). They are skipped before
- * anything is inflated, so their contents are never in memory here at all. The match is anchored to known
- * auxiliary basenames on purpose: a Gemini conversation file is titled by its subject ("Account plan.json")
- * and must never be dropped for its name, so files under gemini/conversations/ are exempt by location, and
- * "account" only matches the exact account.json, never as a substring.
+ * Skip auxiliary members by name without reading their local headers or decoding their payloads.
+ * Grok's account and billing files and ChatGPT's user file are not conversations. Gemini names
+ * its chat files after their subjects; in that exact directory a matching title is still a chat.
  */
 const AUXILIARY_BASENAME = /^(?:prod-mc-billing|billing|payments?|subscriptions?|profile|user-profile|userinfo|user_info|settings|preferences|account|user|users|me)(?:[._-].*)?\.json$/i;
 const AUXILIARY_SUFFIX = /(?:profile|billing|payments?|subscriptions?|settings)\.json$/i;
-const CONVERSATION_DIR = /gemini\/conversations\//i;
+const GROK_ACCOUNT_MEMBER = /^prod-mc-auth-mgmt-api\.json$/i;
+const GEMINI_CONVERSATION = /(^|\/)gemini\/conversations\/[^/]+\.json$/i;
 
 function auxiliaryMember(name) {
-    if (CONVERSATION_DIR.test(name)) return false;
+    if (GEMINI_CONVERSATION.test(name)) return false;
     const base = String(name || '').split('/').pop();
-    return AUXILIARY_BASENAME.test(base) || AUXILIARY_SUFFIX.test(base);
+    return GROK_ACCOUNT_MEMBER.test(base) || AUXILIARY_BASENAME.test(base) || AUXILIARY_SUFFIX.test(base);
 }
 
 class ZipError extends Error {
@@ -122,17 +120,18 @@ function readZip(buf) {
         const commentLen = buf.readUInt16LE(at + 32);
         let local = buf.readUInt32LE(at + 42);
         const name = buf.subarray(at + 46, at + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
-        const extra = buf.subarray(at + 46 + nameLen, at + 46 + nameLen + extraLen);
+        const extraAt = at + 46 + nameLen;
+        at = extraAt + extraLen + commentLen;
+        // Decide from the name alone. Never inspect the local header or inflate an auxiliary member.
+        if (name.endsWith('/') || !/\.json$/i.test(name) || auxiliaryMember(name)) continue;
         if (compressed === 0xffffffff || size === 0xffffffff || local === 0xffffffff) {
-            const z = zip64Extra(extra, { size: size === 0xffffffff, compressed: compressed === 0xffffffff, offset: local === 0xffffffff });
+            const z = zip64Extra(buf.subarray(extraAt, extraAt + extraLen), {
+                size: size === 0xffffffff, compressed: compressed === 0xffffffff, offset: local === 0xffffffff,
+            });
             if (z.compressed != null) compressed = z.compressed;
             if (z.size != null) size = z.size;
             if (z.offset != null) local = z.offset;
         }
-        at += 46 + nameLen + extraLen + commentLen;
-        if (name.endsWith('/')) continue;
-        if (!/\.json$/i.test(name)) continue;
-        if (auxiliaryMember(name)) continue;
         if (out.length >= MAX_JSON_ENTRIES) throw new ZipError(`that zip archive has more than ${MAX_JSON_ENTRIES} JSON files`);
         if (flags & 0x1) throw new ZipError('that zip archive is encrypted');
         if (method !== 0 && method !== 8) throw new ZipError('that zip archive uses a compression this service does not read');

@@ -180,7 +180,8 @@ function createMemoryImport({ memory, db, config, clock = { now: () => Date.now(
 
     /** The walkthrough copy and the extraction prompt. No note ever appears in it. */
     function providers() {
-        return { providers: PROVIDERS, prompt: EXTRACTION_PROMPT };
+        const cards = config.memoryImportGrokCard === true ? PROVIDERS : PROVIDERS.filter((p) => p.id !== 'grok');
+        return { providers: cards, prompt: EXTRACTION_PROMPT };
     }
 
     return { preview, commit, discard, providers, expire, expireDrafts, aadFor };
