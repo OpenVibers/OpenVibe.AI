@@ -63,7 +63,9 @@ function createMemoryImport({ memory, db, config, clock = { now: () => Date.now(
     /** The request's bytes, as a file or as pasted text, with the provider named in the form or by its shape. */
     function readInput(req) {
         const asked = normalizeProvider((req.query && req.query.provider) || null);
-        const type = String(req.get('content-type') || '').toLowerCase();
+        // The multipart boundary is case-sensitive: keep the header as sent for parsing, lowered only for matching.
+        const sentType = String(req.get('content-type') || '');
+        const type = sentType.toLowerCase();
         let provider = asked;
         let filename = '';
         let text = null;
@@ -72,7 +74,7 @@ function createMemoryImport({ memory, db, config, clock = { now: () => Date.now(
         if (Buffer.isBuffer(body)) {
             if (body.length > MAX_BYTES) throw new ImportError('That upload is larger than 25 MB. Export only the assistant’s data, or paste the extraction answer instead.');
             if (type.includes('multipart/form-data')) {
-                const parsed = parseMultipart(body, type);
+                const parsed = parseMultipart(body, sentType);
                 if (parsed.fields.provider) provider = normalizeProvider(parsed.fields.provider) || provider;
                 if (parsed.fields.text) text = parsed.fields.text;
                 if (parsed.file) { filename = parsed.file.name; files = readZip(parsed.file.data); }
@@ -178,7 +180,8 @@ function createMemoryImport({ memory, db, config, clock = { now: () => Date.now(
 
     /** The walkthrough copy and the extraction prompt. No note ever appears in it. */
     function providers() {
-        return { providers: PROVIDERS, prompt: EXTRACTION_PROMPT };
+        const cards = config.memoryImportGrokCard === true ? PROVIDERS : PROVIDERS.filter((p) => p.id !== 'grok');
+        return { providers: cards, prompt: EXTRACTION_PROMPT };
     }
 
     return { preview, commit, discard, providers, expire, expireDrafts, aadFor };
