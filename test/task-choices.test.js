@@ -105,7 +105,7 @@ t.test('the cheapest is never the stub: a dynamic choice answers with a real mod
  assert.deepEqual(seen,['stub'],'a choice that names the stub still gets it');
 });
 t.test('the OpenVibe group lists only what managed routing can run (12-11: Free Gemma from an UNVERIFIED provider)',async()=>{
- const offer=(provider,price)=>({provider,price:{in:price,out:price}});
+ const offer=(provider,price,access=provider==='gem'?'UNVERIFIED':'AUTHORIZED_WHOLESALE')=>({provider,access,price:{in:price,out:price}});
  const catalog={models:async()=>({models:[
   {canonical:'google/gemma-4-26b-a4b-it',name:'Gemma 4 26B',offers:[offer('gem',0)]},
   {canonical:'deepseek/deepseek-chat',name:'DeepSeek Chat',offers:[offer('ds',0.3),offer('gem',0.1)]},
@@ -129,7 +129,7 @@ t.test('a saved mode, a catalogue price example and the model that answered are 
   listModels:async()=>['small','large'].map(model_key=>({model_key,provider_key:'ds',status:'active',type:'chat'})),
  };
  const catalog={models:async()=>({models:['large','small'].map((name,i)=>({
-  name,canonical:'ds/'+name,offers:[{provider:'ds',price:{in:1-i,out:1-i}}],
+  name,canonical:'ds/'+name,offers:[{provider:'ds',access:'AUTHORIZED_WHOLESALE',price:{in:1-i,out:1-i}}],
  }))})};
  const store=createChoices({db:h.db,registry,catalog});
  const person='usr_01ARZ3NDEKTSV4RRFFQ69G5FAX';
@@ -341,6 +341,92 @@ t.test('writing categories route from measured evidence, owner settings, then ta
  assert.equal((await store.resolve(name,{subject:second})).choice.model,'personal/kind');
  assert.equal((await store.resolve(name,{subject})).choice.model,'personal/model');
 });
+// The catalog groups public labels, not credentials. Exercise the real projection from
+// registry rows before Choices computes a price example.
+for (const kind of ['image','text','code','vision']) {
+ t.test(kind+' choices price the actual offer, not the public provider label',async()=>{
+  const {createCatalog}=require('../server/exchange/catalog');
+  const yes='AUTHORIZED_WHOLESALE', own='OWN_DEPLOYMENT', no='UNVERIFIED';
+  const provider=(key,access,metadata={})=>({key,kind:'openai',status:'active',auth_mode:'none',provider_access:access,metadata});
+  const person='usr_01ARZ3NDEKTSV4RRFFQ69G5FAX';
+  const name='design.access-fixture-'+kind;
+  const type=kind==='image'?'image':kind==='vision'?'vision':'chat';
+  const key=label=>'offer-fixture/'+label;
+  const per=price=>kind==='image'?price/100:price*2/1000;
+  const view=sheet=>Object.fromEntries(sheet.options.openvibe.map(o=>[o.model,o.price_estimate_usd]));
+  const table={};
+  for(const [label,poolAccess,displayAccess] of [
+   ['missing display record',yes,null],
+   ['unverified display record',yes,no],
+   ['unverified pool with verified display',no,yes],
+   ['unknown pool with verified display',undefined,yes],
+   ['both verified',yes,own],
+  ]){
+   const providers=[provider('shared',poolAccess,{provider_name:'openrouter'}),provider('own-fixture',own)];
+   if(displayAccess) providers.push(provider('openrouter',displayAccess));
+   const costs=[['shared','pooled',1],['shared','paired',1],['own-fixture','direct',4]];
+   if(displayAccess) costs.push(['openrouter','paired',3],['openrouter','label-only',3]);
+   const prices=new Map(costs.map(([source,model,price])=>[source+'/'+key(model),price]));
+   const rows=costs.map(([provider_key,model,price])=>({provider_key,model_key:key(model),status:'active',type,
+    metadata:{price_per_image_usd:price/100},supports:{},cost:{}}));
+   const registry={...h.registry,listProviders:async()=>providers,listModels:async()=>rows};
+   const rateCardsFor=async(source,model)=>{
+    const price=prices.get(source+'/'+model);
+    return {in:{unit_price_usd:price},out:{unit_price_usd:price},cached:{unit_price_usd:0}};
+   };
+   const catalog=createCatalog({db:h.db,registry,pool:{rateCardsFor},env:{}});
+   const store=createChoices({db:h.db,registry,catalog});
+   await store.register({name,kind,sentence:'Choose an offer.',default:c('openvibe/auto'),workflow:'ai.generate'},'design');
+   const raw=await catalog.models({kind:kind==='image'?'image':'chat'});
+   const paired=raw.models.find(m=>m.canonical===key('paired')).offers;
+   assert.deepEqual(paired.map(o=>[o.provider,o.access]),[
+    ['openrouter',poolAccess||no],...(displayAccess?[['openrouter',displayAccess]]:[]),
+   ],'the exact catalog keeps access distinct on offers with an identical public label');
+   assert(paired.every(o=>!Object.hasOwn(o,'provider_key')),'do not expose the private registry key');
+
+   const auto=await store.get(name);
+   await store.save(person,name,c('openvibe/cheapest'));
+   const cheapest=await store.get(name,{subject:person});
+   assert.deepEqual([auto.picked,cheapest.picked],[c('openvibe/auto'),c('openvibe/cheapest')]);
+   await store.save(person,name,c(key('direct')));
+   const pinned=await store.get(name,{subject:person});
+   assert.deepEqual([pinned.choice,pinned.picked,pinned.catalog_estimate],[c(key('direct')),c(key('direct')),null]);
+   table[label]=[view(auto),auto.catalog_estimate?.price_estimate_usd,cheapest.catalog_estimate?.price_estimate_usd];
+  }
+  const ownOnly={ [key('direct')]:per(4) };
+  const pooled={ ...ownOnly,[key('paired')]:per(1),[key('pooled')]:per(1) };
+  const labelOnly={ ...ownOnly,[key('paired')]:per(3),[key('label-only')]:per(3) };
+  assert.deepEqual(table,{
+   'missing display record':[pooled,per(1),per(1)],
+   'unverified display record':[pooled,per(1),per(1)],
+   'unverified pool with verified display':[labelOnly,per(3),per(3)],
+   'unknown pool with verified display':[labelOnly,per(3),per(3)],
+   'both verified':[{...pooled,[key('label-only')]:per(3)},per(1),per(1)],
+  });
+ });
+}
+
+t.test('missing access never qualifies via a matching display record, including category ratings',async()=>{
+ const {createCategoryModel}=require('../server/choices/ratings');
+ const yes='AUTHORIZED_WHOLESALE', no='UNVERIFIED';
+ const registry={...h.registry,listProviders:async()=>[
+  {key:'matched',kind:'openai',status:'active',provider_access:yes},
+  {key:'shared',kind:'openai',status:'active',provider_access:yes},
+ ]};
+ const by=(name,provider,access,status='up')=>({canonical:'offer-fixture/'+name,offers:[{provider,access,status,price:{in:1,out:1}}]});
+ const rows=[by('missing','matched',undefined),by('unverified','matched',no),
+  by('pooled','not-in-registry',yes),by('unavailable','matched',yes,'down')];
+ const catalog={models:async()=>({models:rows})};
+ const getCategory=createCategoryModel({registry,catalog,clock:{now:()=>10000},fetchImpl:async()=>({
+  ok:true,json:async()=>({board:{rows:rows.map((m,i)=>({subject:m.canonical,category:'writing',games:20,elo:[2600,2500,1700,2400][i]}))}}),
+ })});
+ const recommended=await getCategory('writing');
+ const sheet=await createChoices({db:h.db,registry,catalog}).get('chat.reply');
+ assert(!sheet.options.openvibe.some(o=>['offer-fixture/missing','offer-fixture/unverified'].includes(o.model)));
+ assert(sheet.options.openvibe.some(o=>o.model==='offer-fixture/pooled'));
+ assert.deepEqual(recommended,{model:'offer-fixture/pooled',elo:1700,games:20});
+});
+
 t.test('category ratings require category evidence and an eligible managed deployment', async () => {
  const {createCategoryModel}=require('../server/choices/ratings');
  const asked=[];
@@ -348,8 +434,8 @@ t.test('category ratings require category evidence and an eligible managed deplo
   clock:{now:()=>100000},
   registry:{listProviders:async()=>[{key:'managed',status:'active',provider_access:'AUTHORIZED_WHOLESALE',metadata:{}}]},
   catalog:{models:async()=>({models:[
-   {canonical:'test/writer',offers:[{provider:'managed'}]},
-   {canonical:'test/coder',offers:[{provider:'managed'}]},
+   {canonical:'test/writer',offers:[{provider:'managed',access:'AUTHORIZED_WHOLESALE',status:'up'}]},
+   {canonical:'test/coder',offers:[{provider:'managed',access:'AUTHORIZED_WHOLESALE',status:'up'}]},
   ]})},
   fetchImpl:async(url)=>{
    const category=new URL(url).searchParams.get('category');asked.push(category);
@@ -390,7 +476,7 @@ t.test('failed Bench refreshes cannot extend the useful life of a rating', async
  const model=createCategoryModel({
   clock:{now:()=>now},
   registry:{listProviders:async()=>[{key:'managed',status:'active',provider_access:'AUTHORIZED_WHOLESALE',metadata:{}}]},
-  catalog:{models:async()=>({models:['first','second'].map(id=>({canonical:'test/'+id,offers:[{provider:'managed'}]}))})},
+  catalog:{models:async()=>({models:['first','second'].map(id=>({canonical:'test/'+id,offers:[{provider:'managed',access:'AUTHORIZED_WHOLESALE',status:'up'}]}))})},
   fetchImpl:async()=>{
    reads++;
    if (state==='offline') throw new Error('Bench is unavailable');

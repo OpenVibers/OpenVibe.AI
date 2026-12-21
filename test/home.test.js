@@ -67,6 +67,11 @@ t.test('/llms.txt stays on AI and carries the creation catalogue', async () => {
     assert.ok(r.text.includes('## What AI can make'), 'names the catalogue section');
     assert.ok(r.text.includes('/api/v1/creations'), 'names the endpoint');
     assert.ok(r.text.includes('Write a blog post'), 'lists a live creation');
+    assert.ok(r.text.includes('## Command line'), 'llms.txt has a Command line section');
+    assert.ok(r.text.includes(`curl -fsS "${SITE}/api/v1/creations" | jq '.count'`));
+    assert.ok(r.text.includes(`curl -fsS "${SITE}/api/health" | jq '{status, service}'`));
+    assert.ok(r.text.includes(`curl -fsS "${SITE}/api/v1/creations.md" | head -20`));
+    assert.ok(r.text.indexOf('## Command line') < r.text.indexOf('## Optional\n'), 'command line comes before Optional');
 });
 
 t.test('an unknown human page goes to the same path on Exchange (its page, or its honest 404); an unknown API path stays a problem document', async () => {

@@ -198,8 +198,6 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     // the menu's Vibe waited on it (11-18).
     const { memo } = require('../api/exchange');
     const catalogs = new Map();
-    // The providers, kept 30 s like the catalogue: the OpenVibe group lists only what managed routing can run.
-    const providersNow = memo(async () => new Map((await registry.listProviders()).map((p) => [p.key, p])), 30_000, clock);
     const catalogFor = (kind) => {
         if (!catalogs.has(kind)) catalogs.set(kind, memo(() => catalog.models({ kind, imagePrices: kind === 'image' }), 30_000, clock));
         return catalogs.get(kind)();
@@ -454,23 +452,22 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
                 },
             };
         }
-        const [qualityRows, adult, raw, keys, own, providerBy] = await Promise.all([
+        const [qualityRows, adult, raw, keys, own] = await Promise.all([
             ratings(),
             subject && adultStatus ? adultStatus.adultFor(subject).catch(() => false) : false,
             catalogFor(resolved.task.kind === 'image' ? 'image' : 'chat'),
             subject && credentials ? credentials.listSelf(subject) : [],
             subject && machines ? machines.mine(subject).catch(() => []) : [],
-            providersNow(),
         ]);
         const options = { openvibe: [], keys: [], machines: [] };
-        const { managedAccessAllowed } = require('../providers/model-catalog');
+        const { managedCatalogOfferAllowed } = require('../providers/model-catalog');
         for (const m of raw.models) {
             if (m.uncensored && !adult) continue;
             if (resolved.task.kind === 'vision' && !(m.capabilities && m.capabilities.vision)) continue;
             // OpenVibe's own supply is what managed routing may run: offers the network may resell (12-11: Actor's
             // picker offered Free Gemma 4 26B from an UNVERIFIED provider, and the run answered "No requested model is
             // available"). The person's own key still reaches every offer of its provider (the Keys group below).
-            const managed = m.offers.filter((o) => { const p = providerBy && providerBy.get(o.provider); return !providerBy || (p && managedAccessAllowed(p)); });
+            const managed = m.offers.filter(managedCatalogOfferAllowed);
             // One picture for images; 1,000 input and 1,000 output tokens for text, code and vision.
             const prices = managed.map((o) => resolved.task.kind === 'image' ? o.price_per_image_usd
                 : o.price && (o.price.in + o.price.out) / 1000).filter(Number.isFinite);
