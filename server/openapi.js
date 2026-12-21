@@ -171,9 +171,20 @@ route('get', '/prices/gpus', {
 });
 
 // ── AI tasks and choices (rich-content plan §1) ──────────────────────────────────────────────
+const taskCategory = str({ enum: require('./choices').CATEGORIES });
+const taskTags = { ...arrayOf(str({ pattern: '^[a-z][a-z0-9_-]{0,39}$' })), maxItems: 12, uniqueItems: true };
+const taskQuality = nullable('string', { enum: ['low', 'medium', 'high', 'max', null] });
+
+route('get', '/task-categories', {
+    operationId: 'listTaskCategories', summary: 'The default model and quality for each task category', tags: ['choices'], security: [],
+    description: 'Public. Lists each category and its tasks, with the eligible model selected by Exchange Arena measurements, the owner’s default, or the built-in. Only a measured selection includes an Arena result.',
+    responses: { 200: json('The routing categories', {
+        type: 'object', required: ['categories'], properties: { categories: arrayOf(ref('TaskCategoryRoute')) },
+    }), ...errors([429]) },
+});
 route('get', '/tasks', {
     operationId: 'listTasks', summary: 'The task catalogue: every named piece of AI work', tags: ['choices'], security: [],
-    description: 'Public. A task names its service, its kind (text, code, vision, image, search), one sentence and its built-in default choice. A service registers its own with POST /api/v1/tasks. image.picture is the shared image task: find licensed Commons/Openverse pictures or make one with the owner\'s configured image model, every picture stored in Media and returned by Media id.',
+    description: 'Public. A task names its service, its kind (text, code, vision, image, search), its routing category and tags, one sentence and its built-in default choice. A service registers its own with POST /api/v1/tasks. image.picture is the shared image task: find licensed Commons/Openverse pictures or make one with the owner\'s configured image model, every picture stored in Media and returned by Media id.',
     responses: { 200: json('The catalogue', { type: 'object', required: ['tasks'], properties: { tasks: arrayOf(ref('Task')) } }), ...errors([429]) },
 });
 route('post', '/tasks', {
@@ -181,13 +192,13 @@ route('post', '/tasks', {
     description: 'ai.workflow.manage. Only a service token registers tasks, and only under its own namespace: the workflow is the service’s own or a general AI workflow (ai.generate, ai.complete, ai.image, image.picture, research.gather). A registration is audited.',
     requestBody: body({ type: 'object', required: ['name', 'kind', 'sentence', 'default'], properties: {
         name: str({ pattern: '^[a-z][a-z0-9_-]*\\.[a-z0-9_.-]{1,100}$' }), kind: str({ enum: ['text', 'code', 'vision', 'image', 'search'] }),
-        sentence: str({ maxLength: 300 }), default: ref('Choice'), workflow: str(),
+        category: taskCategory, tags: taskTags, sentence: str({ maxLength: 300 }), default: ref('Choice'), workflow: str(),
     } }),
     responses: { 200: json('The registered task', { type: 'object', required: ['task'], properties: { task: ref('Task') } }), 422: problem, ...errors([400, 401, 403]) },
 });
 route('get', '/choices', {
     operationId: 'getChoice', summary: 'The resolved model for a task, and the options to choose from', tags: ['choices'], security: [],
-    description: 'The person\'s own token is optional: with none, the signed-out default resolves. Returns the choice, why that step picked it (run, saved, kind, owner, builtin), the owner\'s recommendation and the options grouped by source (openvibe, keys, machines). Price is an estimate for one run; a missing measurement stays null, never zero.',
+    description: 'The person\'s own token is optional: with none, the signed-out default resolves. Returns the choice, why that step picked it (run, saved, kind, owner, category, builtin), the owner\'s recommendation and the options grouped by source (openvibe, keys, machines). Price is an estimate for one run; a missing measurement stays null, never zero.',
     parameters: [query('task', str({ pattern: '^[a-z][a-z0-9_-]*\\.[a-z0-9_.-]{1,100}$' }), 'The task (design.icon). Omitted, the route answers 404.')],
     responses: { 200: json('The resolved choice and the options', ref('ChoiceView')), 401: problem, 404: problem, 422: problem, ...errors([429]) },
 });
@@ -1303,13 +1314,22 @@ function openapi() {
                     source: str({ enum: ['openvibe', 'keys', 'machines'], description: 'OpenVibe’s supply, the person’s own key, or one of their machines through OpenVibe Link' }),
                     machine: str({ pattern: '^(any|dev_[0-9A-HJKMNP-TV-Z]{26})$', description: 'only a machine choice names one' }),
                 } },
-                Task: { type: 'object', required: ['name', 'kind', 'sentence', 'default'], properties: {
+                Task: { type: 'object', required: ['name', 'kind', 'category', 'tags', 'sentence', 'default'], properties: {
                     name: str(), service: str(), kind: str({ enum: ['text', 'code', 'vision', 'image', 'search'] }),
-                    sentence: str(), default: ref('Choice'), workflow: str(),
+                    category: taskCategory, tags: taskTags, sentence: str(), default: ref('Choice'), workflow: str(),
+                } },
+                TaskCategoryRoute: { type: 'object', required: ['category', 'model', 'quality', 'source', 'measurement', 'tasks'], properties: {
+                    category: taskCategory, model: nullable('string'), quality: taskQuality,
+                    source: str({ enum: ['measurement', 'owner', 'builtin'] }),
+                    measurement: nullable('object', { required: ['model', 'elo', 'games'], properties: {
+                        model: str(), elo: { type: 'number' }, games: integer({ minimum: 20 }),
+                    } }),
+                    tasks: arrayOf(str()),
                 } },
                 ChoiceView: { type: 'object', required: ['task', 'choice', 'why', 'options'], properties: {
                     task: ref('Task'), choice: ref('Choice'), recommended: ref('Choice'),
-                    why: str({ enum: ['run', 'saved', 'kind', 'owner', 'builtin'], description: 'which resolution step picked the choice' }),
+                    why: str({ enum: ['run', 'saved', 'kind', 'owner', 'category', 'builtin'], description: 'which resolution step picked the choice' }),
+                    quality: taskQuality, category_source: nullable('string', { enum: ['measurement', 'owner', null] }),
                     options: { type: 'object', properties: { openvibe: arrayOf(ref('ChoiceOption')), keys: arrayOf(ref('ChoiceOption')), machines: arrayOf(ref('ChoiceOption')) } },
                     fallbacks: arrayOf(ref('Choice')), max_cost_usd: nullable('number'), adult: { type: 'boolean' },
                 } },

@@ -12,12 +12,14 @@
  * Alongside, a succeeded verified-public run also queues one INTERNAL raw ai.activity
  * (plan-ai-activity-1217; pinned ai.activity@1): kind, site, minute-rounded time and counts only —
  * never an actor, a requester, a prompt or a target id. Raw events are never public (the schema
- * forbids it): Network's consumer rolls them into cohort-floored aggregates. Run references are
- * plain entity refs that cannot carry a visibility, so AI can verify public work only where no
- * target, attribution or on-behalf-of attaches and the output is real (not stub-synthetic);
- * everything else — private, unlisted, unverified, synthetic, unfinished — names nothing.
+ * forbids it): Network's consumer rolls them into cohort-floored aggregates. A service principal,
+ * a finished run and its plain references do not prove publication. Only a trusted, server-wired
+ * authority can confirm that the exact run was public. Nothing reads that decision from the request.
  *
- * Off unless EVENTS_URL and OV_OAUTH_CLIENT_SECRET are set (EVENTS_PUBLISH=off disables it).
+ * The ordinary outbox stays off unless EVENTS_URL and OV_OAUTH_CLIENT_SECRET are set
+ * (EVENTS_PUBLISH=off disables it). Activity separately requires AI_ACTIVITY_PUBLISH=on AND that
+ * authority. No production authority is wired here; keep it off until one is deployed, Events#523
+ * enforces internal envelopes, and Network's aggregation is ready.
  */
 const crypto = require('crypto');
 const { createServiceOutbox } = require('openvibe-sdk/events');
@@ -25,12 +27,14 @@ const { createServiceOutbox } = require('openvibe-sdk/events');
 let svc = null;     // openvibe-sdk/events createServiceOutbox (event_outbox) while publishing is on
 let dbRef = null;   // the handle a run change commits through (its afterCommit kicks the relay)
 let pruneTimer = null;
+let publicWork = null; // optional trusted server dependency, not a run request field
 let queued = 0;
 const PRUNE_EVERY_MS = 6 * 60 * 60 * 1000;
 
 /** Starts the relay and returns the PostgreSQL outbox under it (null while publishing is off). */
 function init(db, { eventsUrl = process.env.EVENTS_URL, clientSecret = process.env.OV_OAUTH_CLIENT_SECRET, clientId = process.env.OV_OAUTH_CLIENT_ID || 'ai',
-    networkUrl = process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000', fetchImpl, intervalMs, log = console } = {}) {
+    networkUrl = process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000', fetchImpl, intervalMs, log = console,
+    activityEnabled = process.env.AI_ACTIVITY_PUBLISH === 'on', verifyPublicWork } = {}) {
     if (svc) return svc.outbox;
     dbRef = db;
     if (process.env.EVENTS_PUBLISH === 'off' || !eventsUrl || !clientSecret) return null;
@@ -39,6 +43,7 @@ function init(db, { eventsUrl = process.env.EVENTS_URL, clientSecret = process.e
         db, source: 'ai', eventsUrl: String(eventsUrl).replace(/\/+$/, ''), networkInternalUrl: networkUrl, clientId, clientSecret,
         intervalMs: intervalMs || 2000, fetch: fetchImpl, log,
     });
+    publicWork = activityEnabled && typeof verifyPublicWork === 'function' ? verifyPublicWork : null;
     svc.start();
     pruneTimer = setInterval(() => { if (svc) svc.outbox.prune().catch((err) => log.warn('[Events] outbox prune failed:', err && err.message)); }, PRUNE_EVERY_MS);
     if (pruneTimer.unref) pruneTimer.unref();
@@ -76,25 +81,43 @@ function payloadOf(row) {
     };
 }
 
-const minuteOf = (v) => { const d = new Date(v || Date.now()); if (Number.isNaN(d.getTime())) return null; d.setUTCSeconds(0, 0); return d.toISOString(); };
+const PUBLIC_WORK_TIMEOUT_MS = 500;
+const minuteOf = (v) => {
+    if (!v) return null;
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) return null;
+    d.setUTCSeconds(0, 0);
+    return d.toISOString();
+};
 
-/** The raw ai.activity@1 payload for a finished run, or null when the run may not be counted
- *  (item 172). Verified public, positively: real (non-stub) output and no target, attribution or
- *  on-behalf-of reference attached — a stored entity ref ({service,type,id} only) can never prove
- *  its work was public rather than private or unlisted, so any attached reference is unverifiable
- *  and names nothing. */
-function activityOf(row) {
-    if (!row || row.status !== 'succeeded' || row.synthetic) return null;
-    if (row.target != null || row.attribution != null || row.on_behalf_of != null) return null;
-    const at = minuteOf(row.finished_at || row.created_at);
+/** Only the authoritative publication state of this exact finished service run can qualify it.
+ *  The verifier receives persisted routing identity only: no input/output or caller-supplied proof.
+ *  Its result must bind both the run and source service; unknown or unavailable means no event. */
+async function activityOf(row, verify) {
+    if (typeof verify !== 'function' || !row || row.status !== 'succeeded'
+        || (row.synthetic !== 0 && row.synthetic !== false)
+        || row.requester_type !== 'service' || !row.requester_id || row.source_service !== row.requester_id
+        || row.on_behalf_of != null || !row.id) return null;
+    const at = minuteOf(row.finished_at);
     if (!at) return null;
-    return {
-        kind: 'ai_run',
-        site: 'ai',
-        at,
-        counts: { actions: 1 },
-        actor: null,
-    };
+
+    const identity = { run_id: row.id, service: row.source_service, workflow: row.workflow_key };
+    const controller = new AbortController();
+    let timer;
+    try {
+        const result = await Promise.race([
+            new Promise(resolve => {
+                timer = setTimeout(() => { resolve(null); controller.abort(); }, PUBLIC_WORK_TIMEOUT_MS);
+            }),
+            Promise.resolve().then(() => verify({ ...identity, signal: controller.signal })),
+        ]);
+        if (result?.visibility !== 'public' || result.run_id !== identity.run_id || result.service !== identity.service) return null;
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+    return { kind: 'ai_run', site: 'ai', at, counts: { actions: 1 }, actor: null };
 }
 
 /**
@@ -113,7 +136,7 @@ async function runChanged(row) {
         payload: payloadOf(row),
     });
     queued++;
-    const activity = activityOf(row);
+    const activity = publicWork && (await activityOf(row, publicWork));
     if (activity) {
         // Raw events stay internal (pinned schema: never publish or replay them publicly) — a
         // public per-run envelope would expose individual run ids, timing and below-floor counts.
@@ -271,9 +294,10 @@ async function stop() {
     pruneTimer = null;
     const o = svc;
     svc = null;
+    publicWork = null;
     if (o) await o.stop();
 }
-function _reset() { if (svc) svc.stop(); svc = null; queued = 0; }
+function _reset() { if (svc) svc.stop(); svc = null; publicWork = null; queued = 0; }
 
 module.exports = { init, runChanged, credentialFailed, callRecorded, deepDiveUpdated, videoAnalysisUpdated, callPayload, payloadOf, activityOf, status, stop, _reset };
 
