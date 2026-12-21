@@ -8,6 +8,7 @@ const path = require('path');
 const Module = require('module');
 const { AsyncLocalStorage, createHook } = require('async_hooks');
 const { clearTimeout: nativeClearTimeout, clearImmediate: nativeClearImmediate } = require('timers');
+const { StringDecoder } = require('string_decoder');
 
 const HELPERS = path.join(__dirname, 'helpers.js');
 const realExit = process.exit.bind(process);
@@ -21,6 +22,7 @@ const origLoad = Module._load;
 process._ovAiBaselineHooked = true;
 let helpersLoaded = false;
 const persistentExitListeners = new Set(process.listeners('exit'));
+const FINALIZER_EXIT = Symbol('finalizerExit');
 
 class ExitSignal {
     constructor(code) { this.code = code; }
@@ -32,6 +34,9 @@ let patchedExit = null;
 let shuttingDown = false;
 const fileContext = new AsyncLocalStorage();
 let finishShutdown = null;
+let internalAsyncCreate = false;
+let internalCheckHandle = null;
+let captureDecoders = [new StringDecoder('utf8'), new StringDecoder('utf8')];
 
 // Files that call suite().run() end in process.exit (intercepted below), so handles they leave behind
 // survive into the next file in this worker; a later file that ends by draining the event loop (no
@@ -42,7 +47,7 @@ const trackedTimeouts = new Set();
 const trackedImmediates = new Set();
 createHook({
     init(_asyncId, type, _triggerAsyncId, resource) {
-        if (!current || !resource) return;
+        if (!current || !resource || internalAsyncCreate) return;
         if (type === 'Timeout') trackedTimeouts.add(resource);
         else if (type === 'Immediate') trackedImmediates.add(resource);
     },
@@ -71,16 +76,21 @@ function cleanupResources() {
     }
 }
 
-function captureWrite(chunk, encoding, cb) {
+function resetCaptureDecoders() {
+    captureDecoders = [new StringDecoder('utf8'), new StringDecoder('utf8')];
+}
+
+function captureWrite(which, chunk, encoding, cb) {
     if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
     try {
-        capture += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString(encoding || 'utf8');
+        const buf = typeof chunk === 'string' ? Buffer.from(chunk, encoding || 'utf8') : Buffer.from(chunk);
+        capture += captureDecoders[which].write(buf);
     } catch { capture += String(chunk); }
     if (typeof cb === 'function') process.nextTick(cb);
     return true;
 }
-process.stdout.write = captureWrite;
-process.stderr.write = captureWrite;
+process.stdout.write = (chunk, encoding, cb) => captureWrite(0, chunk, encoding, cb);
+process.stderr.write = (chunk, encoding, cb) => captureWrite(1, chunk, encoding, cb);
 
 function patchExit() {
     if (!patchedExit) {
@@ -162,16 +172,35 @@ async function shutdown(code = 0) {
 
 function runExitFinalizers(code, run) {
     let diagnostics = '';
+    let finalCode = code;
+    let exitRequested = false;
+    const savedExit = process.exit;
+    process.exit = function finalizerExit(requested) {
+        exitRequested = true;
+        finalCode = requested === undefined
+            ? (Number.isInteger(process.exitCode) ? process.exitCode : 0)
+            : (Number(requested) || 0);
+        throw FINALIZER_EXIT;
+    };
     const listeners = process.listeners('exit').slice();
-    fileContext.run(run, () => {
-        for (const listener of listeners) {
-            try { listener(code); } catch (err) { diagnostics += `\n${err && err.stack ? err.stack : String(err)}\n`; }
-        }
-    });
+    try {
+        fileContext.run(run, () => {
+            for (const listener of listeners) {
+                try {
+                    listener.call(process, finalCode);
+                } catch (err) {
+                    if (err === FINALIZER_EXIT) break;
+                    diagnostics += `\n${err && err.stack ? err.stack : String(err)}\n`;
+                }
+            }
+        });
+    } finally {
+        process.exit = savedExit;
+    }
     for (const listener of listeners) {
         if (!persistentExitListeners.has(listener)) process.removeListener('exit', listener);
     }
-    return diagnostics;
+    return { diagnostics, code: finalCode, exitRequested };
 }
 
 function finish(code = null, extra = '') {
@@ -183,16 +212,17 @@ function finish(code = null, extra = '') {
     let exitCode = !natural
         ? (Number(code) || 0)
         : (run.exitRequested !== null ? run.exitRequested : (Number.isInteger(process.exitCode) ? process.exitCode : 0));
-    process.exitCode = 0;
     process.argv = realArgv.slice();
     cleanupResources();
-    const finalizerErrors = runExitFinalizers(exitCode, run);
-    if (finalizerErrors) {
-        capture += finalizerErrors;
-        if (natural && exitCode === 0) exitCode = 1;
-    }
+    const finals = runExitFinalizers(exitCode, run);
+    if (finals.diagnostics) capture += finals.diagnostics;
+    if (finals.exitRequested) exitCode = finals.code;
+    else if (finals.diagnostics && natural && exitCode === 0) exitCode = 1;
+    capture += captureDecoders[0].end() + captureDecoders[1].end();
+    resetCaptureDecoders();
     const output = capture;
     capture = '';
+    process.exitCode = 0;
     if (process.channel && typeof process.channel.ref === 'function') process.channel.ref();
     const usage = typeof process.resourceUsage === 'function' ? process.resourceUsage() : null;
     const rssBytes = process.memoryUsage().rss;
@@ -203,8 +233,55 @@ function finish(code = null, extra = '') {
     });
 }
 
+function hasPendingReferencedResources() {
+    for (const timer of trackedTimeouts) {
+        try {
+            if (timer._destroyed === true) continue;
+            if (typeof timer.hasRef !== 'function' || timer.hasRef()) return true;
+        } catch { /* already gone */ }
+    }
+    for (const im of trackedImmediates) {
+        try {
+            if (im._destroyed === true) continue;
+            if (typeof im.hasRef !== 'function' || im.hasRef()) return true;
+        } catch { /* already gone */ }
+    }
+    if (typeof process._getActiveHandles === 'function') {
+        for (const handle of process._getActiveHandles()) {
+            if (!handle || baselineHandles.has(handle) || handle === internalCheckHandle) continue;
+            if (handle === process.channel || handle === process.stdout || handle === process.stderr || handle === process.stdin) continue;
+            try {
+                if (typeof handle.hasRef === 'function' && !handle.hasRef()) continue;
+            } catch { /* already gone */ }
+            return true;
+        }
+    }
+    return false;
+}
+
+function scheduleBeforeExitCheck(run) {
+    if (run.beforeExitScheduled) return;
+    run.beforeExitScheduled = true;
+    internalAsyncCreate = true;
+    let handle;
+    try {
+        handle = setImmediate(() => {
+            if (internalCheckHandle === handle) internalCheckHandle = null;
+            run.beforeExitScheduled = false;
+            if (current !== run) return;
+            // Let a beforeExit listener's timer/immediate/handle run and fire beforeExit again; only finish
+            // when the loop is still empty after the listeners and their microtasks had their turn.
+            if (hasPendingReferencedResources()) return;
+            finish();
+        });
+    } finally {
+        internalAsyncCreate = false;
+    }
+    internalCheckHandle = handle;
+}
+
 process.on('beforeExit', () => {
-    if (current) finish();
+    if (current) scheduleBeforeExitCheck(current);
 });
 
 function handledProcessError(reason, label) {
@@ -233,9 +310,10 @@ process.on('message', (msg) => {
     if (msg.type === 'shutdown') { shutdown(0); return; }
     if (msg.type !== 'run') return;
     if (current) { finish(1, '\n[worker] overlapping run request\n'); return; }
-    const run = { id: msg.id, file: msg.file, exitRequested: null };
+    const run = { id: msg.id, file: msg.file, exitRequested: null, beforeExitScheduled: false };
     current = run;
     capture = '';
+    resetCaptureDecoders();
     process.exitCode = 0;
     process.argv = [process.execPath, path.join(__dirname, msg.file)];
     patchExit();

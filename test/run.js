@@ -10,7 +10,9 @@
  *   npm test                     # everything
  *   npm test -- quota cache      # only files whose name contains one of the words
  *   npm test -- --strict         # a skipped test fails the run too
- *   AI_TEST_WORKERS=2 npm test   # choose the number of pooled workers (default min(4, cores/2))
+ *   npm test -- --allow-empty    # exit 0 when no file matches (or OV_TEST_ALLOW_EMPTY=1)
+ *   OV_TEST_PARALLEL=2 npm test  # choose the number of pooled workers (default min(4, cores/2))
+ *   AI_TEST_WORKERS=2 npm test   # same when OV_TEST_PARALLEL is unset
  *   AI_TEST_WORKER_FILES=8       # recycle a worker after this many files
  *   AI_TEST_WORKER_RSS_MB=1229   # ... or when its peak RSS reaches this many MB (default 1.2 GiB)
  *   AI_TEST_REVERSE=1 npm test   # reverse the file order (isolation proof)
@@ -23,6 +25,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, fork } = require('child_process');
+const { StringDecoder } = require('string_decoder');
 const { skipsIn } = require('openvibe-shared/test-runner');
 
 const DIR = __dirname;
@@ -57,18 +60,29 @@ function runStandalone(file) {
             cwd: CWD, env: { ...process.env, NODE_ENV: 'test' }, stdio: ['ignore', 'pipe', 'pipe'],
         });
         let output = '';
-        child.stdout.on('data', (d) => { output += d; });
-        child.stderr.on('data', (d) => { output += d; });
+        const outDec = new StringDecoder('utf8');
+        const errDec = new StringDecoder('utf8');
+        let flushed = false;
+        const flush = () => {
+            if (flushed) return;
+            flushed = true;
+            output += outDec.end() + errDec.end();
+        };
+        child.stdout.on('data', (d) => { output += outDec.write(d); });
+        child.stderr.on('data', (d) => { output += errDec.write(d); });
         const timer = setTimeout(() => {
+            flush();
             output += `\n[run] timed out after ${TIMEOUT_MS}ms`;
             try { child.kill('SIGKILL'); } catch { /* already gone */ }
         }, TIMEOUT_MS);
         child.on('close', (code, signal) => {
             clearTimeout(timer);
+            flush();
             resolve(makeResult(file, code === 0 ? 0 : (code ?? signal ?? 1), output, Date.now() - started));
         });
         child.on('error', (err) => {
             clearTimeout(timer);
+            flush();
             resolve(makeResult(file, 1, `${output}\n${err && err.stack ? err.stack : err}\n`, Date.now() - started));
         });
     });
@@ -102,6 +116,10 @@ function shutdownWorker(worker) {
             done = true;
             clearTimeout(timer);
             reportWorker(worker);
+            try {
+                const flushed = (worker._stdoutDecoder ? worker._stdoutDecoder.end() : '') + (worker._stderrDecoder ? worker._stderrDecoder.end() : '');
+                if (flushed) worker._stderrTail = (worker._stderrTail + flushed).slice(-8192);
+            } catch { /* decoders gone */ }
             const t = worker._teardown;
             let ok = true;
             let error = null;
@@ -155,10 +173,16 @@ function ensureWorker(slot) {
     child._stats = { id: ++nextWorkerId, files: 0, peakRssKb: 0, reported: false };
     slot.worker = child;
     child._stderrTail = '';
-    child.stdout.on('data', (d) => { if (slot.pending && slot.pending.worker === child) slot.raw += d; });
+    child._stdoutDecoder = new StringDecoder('utf8');
+    child._stderrDecoder = new StringDecoder('utf8');
+    child.stdout.on('data', (d) => {
+        const text = child._stdoutDecoder.write(d);
+        if (slot.pending && slot.pending.worker === child) slot.raw += text;
+    });
     child.stderr.on('data', (d) => {
-        if (slot.pending && slot.pending.worker === child) slot.raw += d;
-        child._stderrTail = (child._stderrTail + d).slice(-8192);
+        const text = child._stderrDecoder.write(d);
+        if (slot.pending && slot.pending.worker === child) slot.raw += text;
+        child._stderrTail = (child._stderrTail + text).slice(-8192);
     });
     child.on('message', (msg) => {
         if (msg && msg.type === 'teardown') {
@@ -251,18 +275,24 @@ async function run() {
     teardownFailures.length = 0;
     const argv = process.argv.slice(2);
     const strict = argv.includes('--strict') || process.env.OV_TEST_STRICT === '1';
+    const allowEmpty = argv.includes('--allow-empty') || process.env.OV_TEST_ALLOW_EMPTY === '1';
     const filters = argv.filter((a) => !a.startsWith('-'));
     const files = fs.readdirSync(DIR).filter((f) => /\.test\.js$/.test(f))
         .filter((f) => !filters.length || filters.some((w) => f.includes(w))).sort();
     if (process.env.AI_TEST_REVERSE === '1') files.reverse();
     if (!files.length) {
-        console.log('no test files matched');
-        return { results: [], passed: 0, skipped: 0, failed: 0, strict, exitCode: 1, summary: 'no test files matched' };
+        const summary = allowEmpty ? 'no test files matched (allowed)' : 'no test files matched';
+        console.log(summary);
+        return { results: [], passed: 0, skipped: 0, failed: 0, strict, exitCode: allowEmpty ? 0 : 1, summary };
     }
     const cores = Math.max(1, (os.cpus() || []).length);
     const defaultWorkers = Math.max(1, Math.min(4, Math.floor(cores / 2)));
+    const ciWorkers = Math.floor(Number(process.env.OV_TEST_PARALLEL));
     const wantedWorkers = Math.floor(Number(process.env.AI_TEST_WORKERS));
-    const workers = Math.max(1, Math.min(files.length, Number.isFinite(wantedWorkers) && wantedWorkers >= 1 ? wantedWorkers : defaultWorkers));
+    let targetWorkers = defaultWorkers;
+    if (Number.isFinite(ciWorkers) && ciWorkers >= 1) targetWorkers = Math.min(32, ciWorkers);
+    else if (Number.isFinite(wantedWorkers) && wantedWorkers >= 1) targetWorkers = wantedWorkers;
+    const workers = Math.max(1, Math.min(files.length, targetWorkers));
     const slots = Array.from({ length: workers }, makeSlot);
     const own = files.filter(ownProcess);
     const queue = files.filter((f) => !ownProcess(f));
