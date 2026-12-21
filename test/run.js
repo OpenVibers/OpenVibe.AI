@@ -75,6 +75,7 @@ function runStandalone(file) {
 }
 
 const workerReports = [];
+const teardownFailures = [];
 let nextWorkerId = 0;
 function reportWorker(worker) {
     if (!worker || !worker._stats || worker._stats.reported || !worker._stats.files) return;
@@ -91,22 +92,58 @@ function retireSlotWorker(slot, worker) {
 }
 
 function shutdownWorker(worker) {
-    if (!worker || worker.exitCode !== null || worker.signalCode !== null) { reportWorker(worker); return Promise.resolve(); }
-    return new Promise((resolve) => {
+    if (!worker) return Promise.resolve({ ok: true });
+    if (worker._shutdownPromise) return worker._shutdownPromise;
+    worker._shutdownPromise = new Promise((resolve) => {
         let done = false;
+        let timedOut = false;
         const finish = () => {
             if (done) return;
             done = true;
             clearTimeout(timer);
             reportWorker(worker);
-            resolve();
+            const t = worker._teardown;
+            let ok = true;
+            let error = null;
+            if (timedOut) {
+                ok = false;
+                error = 'worker teardown timed out after 10000ms';
+            } else if (!t) {
+                ok = false;
+                error = `worker exited without teardown confirmation (code ${worker.exitCode}, signal ${worker.signalCode})`;
+            } else if (t.ok === false) {
+                ok = false;
+                error = t.error || 'shared database teardown failed';
+            }
+            if (!ok) {
+                const output = String(worker._stderrTail || '').trim();
+                teardownFailures.push({ id: worker._stats.id, timedOut, error, output: output && !error.includes(output) ? output : '' });
+            }
+            resolve({ ok, error });
         };
-        const timer = setTimeout(() => { try { worker.kill('SIGKILL'); } catch { /* already gone */ } finish(); }, 10_000);
+        const timer = setTimeout(() => {
+            timedOut = true;
+            try { worker.kill('SIGKILL'); } catch { /* gone */ }
+            finish();
+        }, 10_000);
         if (timer.unref) timer.unref();
+        if (worker.exitCode !== null || worker.signalCode !== null) {
+            finish();
+            return;
+        }
         worker.once('exit', finish);
-        try { worker.send({ type: 'shutdown' }, () => {}); }
-        catch { try { worker.kill('SIGKILL'); } catch { /* already gone */ } finish(); }
+        try {
+            worker.send({ type: 'shutdown' }, (err) => {
+                if (!err) return;
+                try { worker.kill('SIGKILL'); } catch { /* gone */ }
+                finish();
+            });
+        } catch {
+            try { worker.kill('SIGKILL'); } catch { /* gone */ }
+            finish();
+        }
     });
+    return worker._shutdownPromise;
 }
 
 function ensureWorker(slot) {
@@ -117,12 +154,22 @@ function ensureWorker(slot) {
     });
     child._stats = { id: ++nextWorkerId, files: 0, peakRssKb: 0, reported: false };
     slot.worker = child;
+    child._stderrTail = '';
     child.stdout.on('data', (d) => { if (slot.pending && slot.pending.worker === child) slot.raw += d; });
-    child.stderr.on('data', (d) => { if (slot.pending && slot.pending.worker === child) slot.raw += d; });
+    child.stderr.on('data', (d) => {
+        if (slot.pending && slot.pending.worker === child) slot.raw += d;
+        child._stderrTail = (child._stderrTail + d).slice(-8192);
+    });
     child.on('message', (msg) => {
+        if (msg && msg.type === 'teardown') {
+            child._teardown = { ok: msg.ok !== false, error: msg.error || null, code: Number(msg.code) || 0 };
+            try { child.send({ type: 'teardown-ack' }); } catch { /* gone */ }
+            return;
+        }
         const pending = slot.pending;
         if (!pending || pending.worker !== child || !msg || msg.type !== 'result' || msg.id !== pending.id) return;
         const output = `${msg.output == null ? '' : msg.output}${slot.raw}`;
+        child._stderrTail = '';
         const code = Number(msg.code) || 0;
         const stats = child._stats;
         stats.files += 1;
@@ -200,6 +247,8 @@ async function drainClosing(slot) {
 }
 
 async function run() {
+    workerReports.length = 0;
+    teardownFailures.length = 0;
     const argv = process.argv.slice(2);
     const strict = argv.includes('--strict') || process.env.OV_TEST_STRICT === '1';
     const filters = argv.filter((a) => !a.startsWith('-'));
@@ -258,17 +307,23 @@ async function run() {
         console.log(`\n── ${r.file} (exit ${r.code}) ──`);
         console.log(r.output.split('\n').slice(-40).join('\n'));
     }
+    for (const t of teardownFailures) {
+        console.log(`\n── worker ${t.id} teardown (${t.timedOut ? 'timeout' : 'error'}) ──`);
+        if (t.error) console.log(String(t.error).split('\n').slice(-40).join('\n'));
+        if (t.output) console.log(t.output.split('\n').slice(-40).join('\n'));
+    }
     const passed = results.length - failed.length - skipped.length;
     if (workerReports.length) {
         console.log(`pool: ${workerReports.length} worker processes (recycle at ${MAX_WORKER_FILES} files or ${Math.round(MAX_WORKER_RSS_MB)} MB RSS)`);
         for (const w of workerReports) console.log(`pool worker ${w.id}: ${w.files} files, peak RSS ${Math.round(w.peakRssKb / 1024)} MB`);
     }
-    const summary = skipped.length
+    let summary = skipped.length
         ? `${passed}/${results.length} test files passed, ${skipped.length} skipped (${skipped.map((r) => `${r.file}: ${r.skips.join('; ')}`).join(' | ')})${strict ? ' — strict: skips fail the run' : ''}`
         : `${passed}/${results.length} test files passed`;
+    if (teardownFailures.length) summary += `; ${teardownFailures.length} worker teardown failure${teardownFailures.length === 1 ? '' : 's'}`;
     console.log(`\n${summary}`);
-    const exitCode = failed.length || (strict && skipped.length) ? 1 : 0;
-    return { results, passed, skipped: skipped.length, failed: failed.length, strict, exitCode, summary, workers };
+    const exitCode = failed.length || teardownFailures.length || (strict && skipped.length) ? 1 : 0;
+    return { results, passed, skipped: skipped.length, failed: failed.length, teardownFailures: teardownFailures.slice(), strict, exitCode, summary, workers };
 }
 
 if (require.main === module) {

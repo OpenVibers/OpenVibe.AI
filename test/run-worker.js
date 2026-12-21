@@ -6,7 +6,7 @@
  */
 const path = require('path');
 const Module = require('module');
-const { createHook } = require('async_hooks');
+const { AsyncLocalStorage, createHook } = require('async_hooks');
 const { clearTimeout: nativeClearTimeout, clearImmediate: nativeClearImmediate } = require('timers');
 
 const HELPERS = path.join(__dirname, 'helpers.js');
@@ -20,6 +20,7 @@ const origLoad = Module._load;
 // worker closes it once on shutdown instead, so the baseline stays loaded across files.
 process._ovAiBaselineHooked = true;
 let helpersLoaded = false;
+const persistentExitListeners = new Set(process.listeners('exit'));
 
 class ExitSignal {
     constructor(code) { this.code = code; }
@@ -29,6 +30,8 @@ let capture = '';
 let current = null;
 let patchedExit = null;
 let shuttingDown = false;
+const fileContext = new AsyncLocalStorage();
+let finishShutdown = null;
 
 // Files that call suite().run() end in process.exit (intercepted below), so handles they leave behind
 // survive into the next file in this worker; a later file that ends by draining the event loop (no
@@ -99,9 +102,13 @@ Module._load = function load(request, parent, isMain) {
         try { resolved = Module._resolveFilename(request, parent, isMain); } catch { /* let the real load report */ }
         if (resolved === HELPERS) {
             const saved = process.exit;
+            const beforeExitListeners = new Set(process.listeners('exit'));
             process.exit = realExit;
             try {
                 const mod = origLoad.apply(this, arguments);
+                for (const listener of process.listeners('exit')) {
+                    if (!beforeExitListeners.has(listener)) persistentExitListeners.add(listener);
+                }
                 helpersLoaded = true;
                 return mod;
             } finally {
@@ -126,26 +133,66 @@ async function shutdown(code = 0) {
     process.exit = realExit;
     process.stdout.write = realStdoutWrite;
     process.stderr.write = realStderrWrite;
+    let teardownError = null;
     try {
         if (helpersLoaded) await require('./helpers').closeSharedDatabase();
     } catch (err) {
-        try { realStderrWrite(`shared database close failed: ${err && err.stack ? err.stack : err}\n`); } catch { /* ignore */ }
-        if (!code) code = 1;
+        teardownError = err && err.stack ? err.stack : String(err);
+        try { realStderrWrite(`shared database close failed: ${teardownError}\n`); } catch { /* ignore */ }
     }
-    realExit(code);
+    const finalCode = teardownError ? 1 : code;
+    let exited = false;
+    let fallback = null;
+    const exitNow = () => {
+        if (exited) return;
+        exited = true;
+        if (fallback) clearTimeout(fallback);
+        realExit(finalCode);
+    };
+    finishShutdown = exitNow;
+    // Wait for the parent to acknowledge the teardown result before leaving, so its diagnostics and
+    // failure status are never lost to an IPC/exit race. The fallback still lets a disconnected worker go.
+    fallback = setTimeout(exitNow, 5000);
+    try {
+        if (typeof process.send === 'function' && process.connected) {
+            process.send({ type: 'teardown', ok: !teardownError, error: teardownError, code: finalCode }, (err) => { if (err) exitNow(); });
+        } else exitNow();
+    } catch { exitNow(); }
 }
 
-function finish(code, extra = '') {
+function runExitFinalizers(code, run) {
+    let diagnostics = '';
+    const listeners = process.listeners('exit').slice();
+    fileContext.run(run, () => {
+        for (const listener of listeners) {
+            try { listener(code); } catch (err) { diagnostics += `\n${err && err.stack ? err.stack : String(err)}\n`; }
+        }
+    });
+    for (const listener of listeners) {
+        if (!persistentExitListeners.has(listener)) process.removeListener('exit', listener);
+    }
+    return diagnostics;
+}
+
+function finish(code = null, extra = '') {
     if (!current) return;
     const run = current;
     current = null;
     if (extra) capture += extra;
-    const output = capture;
-    capture = '';
-    const exitCode = run.exitRequested !== null ? run.exitRequested : (Number.isInteger(process.exitCode) ? process.exitCode : 0);
+    const natural = code === null || code === undefined;
+    let exitCode = !natural
+        ? (Number(code) || 0)
+        : (run.exitRequested !== null ? run.exitRequested : (Number.isInteger(process.exitCode) ? process.exitCode : 0));
     process.exitCode = 0;
     process.argv = realArgv.slice();
     cleanupResources();
+    const finalizerErrors = runExitFinalizers(exitCode, run);
+    if (finalizerErrors) {
+        capture += finalizerErrors;
+        if (natural && exitCode === 0) exitCode = 1;
+    }
+    const output = capture;
+    capture = '';
     if (process.channel && typeof process.channel.ref === 'function') process.channel.ref();
     const usage = typeof process.resourceUsage === 'function' ? process.resourceUsage() : null;
     const rssBytes = process.memoryUsage().rss;
@@ -160,24 +207,34 @@ process.on('beforeExit', () => {
     if (current) finish();
 });
 
-process.on('unhandledRejection', (reason) => {
-    if (reason instanceof ExitSignal) { finish(reason.code); return; }
-    if (!current) { try { realStderrWrite(`unhandled rejection outside a test: ${reason && reason.stack ? reason.stack : String(reason)}\n`); } catch { /* ignore */ } realExit(1); return; }
-    finish(1, `\n${reason && reason.stack ? reason.stack : String(reason)}\n`);
-});
+function handledProcessError(reason, label) {
+    const owner = fileContext.getStore();
+    if (reason instanceof ExitSignal) {
+        if (current && (!owner || owner === current)) finish(reason.code);
+        return;
+    }
+    // An error whose async context belongs to an earlier (already finished) file must not fail the
+    // next file: in its own process that file would already have exited.
+    if (owner && owner !== current) return;
+    if (current) {
+        finish(1, `\n${reason && reason.stack ? reason.stack : String(reason)}\n`);
+        return;
+    }
+    try { realStderrWrite(`${label} outside a test: ${reason && reason.stack ? reason.stack : String(reason)}\n`); } catch { /* ignore */ }
+    realExit(1);
+}
 
-process.on('uncaughtException', (err) => {
-    if (err instanceof ExitSignal) { finish(err.code); return; }
-    if (!current) { try { realStderrWrite(`uncaught exception outside a test: ${err && err.stack ? err.stack : String(err)}\n`); } catch { /* ignore */ } realExit(1); return; }
-    finish(1, `\n${err && err.stack ? err.stack : String(err)}\n`);
-});
+process.on('unhandledRejection', (reason) => handledProcessError(reason, 'unhandled rejection'));
+process.on('uncaughtException', (err) => handledProcessError(err, 'uncaught exception'));
 
 process.on('message', (msg) => {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'teardown-ack') { if (finishShutdown) finishShutdown(); return; }
     if (msg.type === 'shutdown') { shutdown(0); return; }
     if (msg.type !== 'run') return;
     if (current) { finish(1, '\n[worker] overlapping run request\n'); return; }
-    current = { id: msg.id, file: msg.file, exitRequested: null };
+    const run = { id: msg.id, file: msg.file, exitRequested: null };
+    current = run;
     capture = '';
     process.exitCode = 0;
     process.argv = [process.execPath, path.join(__dirname, msg.file)];
@@ -186,7 +243,7 @@ process.on('message', (msg) => {
     try {
         const file = require.resolve(path.join(__dirname, msg.file));
         delete require.cache[file];
-        require(file);
+        fileContext.run(run, () => { require(file); });
     } catch (err) {
         if (err instanceof ExitSignal) { finish(err.code); return; }
         finish(1, `\n${err && err.stack ? err.stack : String(err)}\n`);
