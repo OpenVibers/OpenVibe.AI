@@ -556,8 +556,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         let personPays = Boolean(runPerson) && (personOwnToken || Boolean(spendConsent && askedPaid));
         if (body.choice && !choices) throw new AiError(503, 'choice.unavailable', 'task choices are unavailable');
         if (body.choice && (pinned || body.credential || projectProvider)) throw new AiError(422, 'choice.invalid', 'choice cannot be combined with another routing control');
-        const taskChoice = choices && (namedTask || body.choice || await choices.task(wf.key))
-            ? await choices.resolve(namedTask ? namedTask.name : wf.key, { subject: runPerson, choice: body.choice }) : null;
+        const registeredTask = namedTask || await choices?.task(wf.key);
+        if (pinned && runPerson && (await personPreferences?.get(runPerson))?.only_my_keys) {
+            throw new AiError(422, 'ai.needs_key', 'only_my_keys is on; a pinned route uses OpenVibe supply');
+        }
+        const taskChoice = choices && !pinned && (registeredTask || body.choice)
+            ? await choices.resolve(registeredTask?.name || wf.key, { subject: runPerson, choice: body.choice }) : null;
         if (taskChoice && app && taskChoice.choice.source !== 'openvibe') throw new AiError(403, 'capability.denied', 'app runs use OpenVibe supply');
 
         // The calling service's own budget (a run token's registered budget): with it, a run for a named person may
@@ -588,7 +592,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // decimal into integer nano-USD, never through a float (0.000000001 is one nano, 0.0000000011 rounds up).
         const rawMaxCost = body.max_cost_usd != null ? body.max_cost_usd : options.max_cost_usd != null ? options.max_cost_usd : input.max_cost_usd;
         let maxCostNano = rawMaxCost == null ? null : parseCostUsd(rawMaxCost);
-        if (taskChoice?.max_cost_usd != null) { const cap = parseCostUsd(taskChoice.max_cost_usd); maxCostNano = maxCostNano == null || cap < maxCostNano ? cap : maxCostNano; }
+        const taskCostCap = taskChoice?.max_cost_usd ?? (pinned ? taskDefaults?.max_cost_usd : null);
+        if (taskCostCap != null) {
+            const cap = parseCostUsd(taskCostCap);
+            maxCostNano = maxCostNano == null || cap < maxCostNano ? cap : maxCostNano;
+        }
         // The person's cap a run binds whenever their yes may pay (12-11): never more than they said, whatever the caller asks.
         if (spendConsent && spendLeft > 0n) maxCostNano = maxCostNano == null || spendLeft < maxCostNano ? spendLeft : maxCostNano;
         const ctx = {
@@ -661,7 +669,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             source_service: requester.type === 'service' ? requester.id : null,
             target: body.target ? JSON.stringify(body.target) : null, target_key: ctx.targetKey,
             // The task the run is for (12-13): an image task's day budget is summed from its own runs.
-            task_key: taskChoice && taskChoice.task ? taskChoice.task.name : null,
+            task_key: taskChoice?.task.name || registeredTask?.name || null,
             input: null, input_hash: inputHash, idempotency_key: idem, trace_id: trace, request_id: requestId, retry_of: retryOf,
             latency_class: latencyClass,
             options: JSON.stringify({ effort_policy: effortPolicy, ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: Boolean(options.debug), input_retained: kept.full,
@@ -670,7 +678,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 ...((selfKeys || taskChoice && runPerson) ? { self_subject: runPerson } : {}),
                 ...(runPerson ? { person_pays: personPays } : {}),
                 ...(wf.key === 'live.media.transcribe' ? { media_viewer: viewer } : {}),
-                ...(projectProvider ? { project_provider: projectProvider } : {}), ...(pinned ? { pinned_offer: pinned } : {}),
+                ...(projectProvider ? { project_provider: projectProvider } : {}),
+                ...(pinned ? { pinned_offer: pinned, pinned_task_cap: taskCostCap } : {}),
                 ...(communityOptIn ? { community: true } : {}), ...(prefer ? { prefer } : {}),
                 ...(contentPolicy !== 'standard' ? { policy: contentPolicy } : {}),
                 ...(taskParent ? { task_parent: taskParent } : {}),
@@ -1023,7 +1032,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 operation, streamed: outcome === 'cached' ? false : Boolean(streamed),
                 tps: usageRecord.tpsOf({ output: tokens.output, streamed, firstDeltaAt, finishedAt }),
                 queue_ms: outcome === 'cached' ? null : require('./exchange/timing').durationMs(row.created_at, row.started_at),
-                task: opts.task_choice && opts.task_choice.task ? opts.task_choice.task.name : (row.workflow_key || null),
+                task: row.task_key || opts.task_choice?.task?.name || row.workflow_key || null,
                 task_id: taskId,
                 harness: 'openvibe',
                 place: await placeOf({ payer, provider: payer.provider || provider, explain }),
@@ -1320,7 +1329,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // Opted in to community capacity: the pool may place this run on a person's machine.
                 communityOptIn: Boolean(ctx.communityOptIn),
                 communityFree,
-                ...(ctx.routePin ? { routePin: ctx.routePin } : {}),
+                ...(ctx.routePin ? { routePin: ctx.routePin, pinnedTaskCap: opts.pinned_task_cap ?? opts.task_choice?.max_cost_usd } : {}),
                 // An exact model (2026-11-14: the decisions model): the run may only run on these own deployments,
                 // never on another model. The pool's exact path never re-ranks and never falls back to another offer.
                 ...(ctx.exact ? { exact: ctx.exact } : {}),
@@ -1536,11 +1545,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (!['failed', 'cancelled'].includes(row.status)) throw new AiError(409, 'run.not_retryable', `only failed or cancelled runs can be retried (this one is ${row.status})`);
         const opts = parseJson(row.options, {});
         if (opts.input_retained === false) throw new AiError(409, 'run.input_not_retained', 'this run did not keep its input (inline media or a passthrough prompt); submit it again');
+        const task = row.task_key || opts.task_choice?.task?.name;
         return await create({
             workflow: row.workflow_key, input: parseJson(row.input, {}), target: parseJson(row.target, null) || undefined,
             attribution: parseJson(row.attribution, null) || undefined, on_behalf_of: parseJson(row.on_behalf_of, null) || undefined,
             route: opts.pinned_offer || undefined,
-            ...(opts.task_choice ? { task: opts.task_choice.task.name, choice: opts.task_choice.choice } : {}),
+            ...(task ? { task } : {}),
+            ...(!opts.pinned_offer && opts.task_choice ? { choice: opts.task_choice.choice } : {}),
             options: { ...opts, cache: false },
         }, principal, { trace, requestId, retryOf: id, shadowIngress });
     }

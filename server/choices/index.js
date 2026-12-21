@@ -17,9 +17,13 @@ const QUALITY = ['low', 'medium', 'high', 'max'];
 const CATEGORIZED_KINDS = { code: 'coding', vision: 'vision', image: 'image', search: 'search' };
 const TAG_RE = /^[a-z][a-z0-9_-]{0,39}$/;
 
+function isWritingTask(name) {
+    return /^content\./.test(name) || /(?:^|\.)(write|draft|draft_post)(?:\.|$)/.test(name);
+}
+
 function categoryFor(name, kind, tags = []) {
     if (CATEGORIZED_KINDS[kind]) return CATEGORIZED_KINDS[kind];
-    if (/^(blog|content)\./.test(name) || /(?:^|\.)(write|draft|draft_post)(?:\.|$)/.test(name)) return 'writing';
+    if (isWritingTask(name)) return 'writing';
     if (/(?:^|\.)(code|coding|review|fix)(?:\.|$)/.test(name)) return 'coding';
     if (/(?:^|\.)(summarize|summary)(?:\.|$)/.test(name)) return 'summarizing';
     if (/(?:^|\.)(translate|translation)(?:\.|$)/.test(name)) return 'translating';
@@ -198,7 +202,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     };
     let cachedAt = 0;
 
-    const decode = (r) => r && ({ name: r.name, service: r.service, kind: r.kind, category: r.category || categoryFor(r.name, r.kind), tags: r.tags || [], sentence: r.sentence, default: JSON.parse(r.builtin), workflow: r.workflow });
+    const decode = (r) => r && ({ name: r.name, service: r.service, kind: r.kind, category: r.category || categoryFor(r.name, r.kind, r.tags || []), tags: r.tags || [], sentence: r.sentence, default: JSON.parse(r.builtin), workflow: r.workflow });
     const task = async (name) => decode(await db.prepare('SELECT * FROM ai_tasks WHERE name = ?').get(name));
     const tasks = async () => (await db.prepare('SELECT * FROM ai_tasks ORDER BY name').all()).map(decode);
 
@@ -252,12 +256,13 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         await db.tx(async () => {
             const before = await task(body.name);
             const nextTags = tags || before?.tags || [];
-            const category = body.category || (before?.kind === body.kind && tags === null ? before.category : categoryFor(body.name, body.kind, nextTags));
             await db.prepare(`INSERT INTO ai_tasks (name, service, kind, category, tags, sentence, builtin, workflow, updated_at)
                 VALUES (?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET
-                kind = excluded.kind, category = excluded.category, tags = excluded.tags, sentence = excluded.sentence,
+                kind = excluded.kind,
+                category = COALESCE(excluded.category, CASE WHEN ai_tasks.kind = excluded.kind THEN ai_tasks.category END),
+                tags = excluded.tags, sentence = excluded.sentence,
                 builtin = excluded.builtin, workflow = excluded.workflow, updated_at = excluded.updated_at`)
-                .run(body.name, service, body.kind, category, JSON.stringify(nextTags), body.sentence, JSON.stringify(c), workflow, iso(clock.now()));
+                .run(body.name, service, body.kind, body.category ?? null, JSON.stringify(nextTags), body.sentence, JSON.stringify(c), workflow, iso(clock.now()));
             await registry.audit(service, 'task.register', 'task', body.name, { metadata: { kind: body.kind, before, after: await task(body.name) } });
         });
         return task(body.name);
@@ -499,4 +504,4 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     return { seed, tasks, task, register, defaults, putDefaults, categoryDefaults, putCategoryDefaults, categories, taskQuality, save, resolve, get };
 }
 
-module.exports = { createChoices, choice, defaultValue, SEEDS, KINDS, SOURCES, CATEGORIES };
+module.exports = { createChoices, choice, defaultValue, SEEDS, KINDS, SOURCES, CATEGORIES, isWritingTask };

@@ -5,30 +5,38 @@
 // too; past that the last rows answer at once while one read runs behind them; even the very first read is waited for
 // 300 ms at most, and a sheet without ratings is shown without them.
 const FIRST_WAIT_MS = 300;
+const BENCH_MAX_AGE_MS = 15 * 60_000;
 function createRatings({
     fetchImpl = globalThis.fetch, clock = { now: () => Date.now() }, firstWaitMs = FIRST_WAIT_MS,
-    url = 'https://openvibe.report/api/v1/ai/leaderboard?limit=1000', select = (body) => body.rows, ttl = 120000,
+    url = 'https://openvibe.report/api/v1/ai/leaderboard?limit=1000', select = (body) => body.rows, ttl = 120000, maxAge = Infinity,
 } = {}) {
-    let rows = [], at = 0, pending = null;
+    let rows = [], lastAttempt = null, lastSuccess = null, pending = null;
+    const current = () => lastSuccess !== null && clock.now() - lastSuccess < maxAge ? rows : [];
     const refresh = () => {
         if (!pending) {
             pending = (async () => {
                 try {
                     const res = await fetchImpl(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
-                    if (res.ok) { const next = select(await res.json()); rows = Array.isArray(next) ? next : rows; }
+                    if (res.ok) {
+                        const next = select(await res.json());
+                        if (Array.isArray(next)) {
+                            rows = next;
+                            lastSuccess = clock.now();
+                        }
+                    }
                 } catch { /* measurements are optional */ }
-                at = clock.now();
-                return rows;
+                lastAttempt = clock.now();
+                return current();
             })().finally(() => { pending = null; });
         }
         return pending;
     };
     return async () => {
-        if (at && clock.now() - at < ttl) return rows;
+        if (lastAttempt !== null && clock.now() - lastAttempt < ttl) return current();
         const p = refresh();
-        if (at) { p.catch(() => {}); return rows; }
+        if (lastAttempt !== null) return current();
         let timer;
-        const soon = new Promise((resolve) => { timer = setTimeout(() => resolve(rows), firstWaitMs); });
+        const soon = new Promise((resolve) => { timer = setTimeout(() => resolve(current()), firstWaitMs); });
         try { return await Promise.race([p, soon]); } finally { clearTimeout(timer); }
     };
 }
@@ -46,11 +54,11 @@ function createCategoryModel({ catalog, registry, fetchImpl, clock, benchUrl = '
     }, 60000, clock);
     const boards = new Map(Object.entries(ARENA_CATEGORIES).map(([category, arena]) => [
         category, createRatings({
-            fetchImpl, clock, ttl: 60000,
+            fetchImpl, clock, ttl: 60_000, maxAge: BENCH_MAX_AGE_MS,
             url: `${benchUrl}/api/v1/boards/chat.arena?category=${arena}`,
-            select: ({ board }) => (board?.rows || []).slice(0, 1000)
+            select: ({ board }) => Array.isArray(board?.rows) ? board.rows.slice(0, 1000)
                 .filter((row) => row?.category === arena && row.games >= 20 && Number.isFinite(row.elo) && typeof row.subject === 'string')
-                .sort((a, b) => b.elo - a.elo || a.subject.localeCompare(b.subject)),
+                .sort((a, b) => b.elo - a.elo || a.subject.localeCompare(b.subject)) : null,
         }),
     ]));
     return async (category) => {

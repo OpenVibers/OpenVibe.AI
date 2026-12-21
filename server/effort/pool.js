@@ -1,6 +1,7 @@
 'use strict';
 const { AiError } = require('../util');
 const { modelsOf } = require('./defaults');
+const { isWritingTask } = require('../choices');
 // A local wrapper leaves the shared provider router's admission, caps, billing and
 // fallback rules in charge. Explicit caller model pins take precedence over defaults.
 function wrapPool(pool) {
@@ -19,7 +20,8 @@ function wrapPool(pool) {
                 runCtx = { ...ctx, taskChoice: null, policy: 'exact', exact: { id: `${chosen.provider}/${chosen.model}`, offers: selected.map(o => ({ provider: o.provider, model: o.model })) } };
             }
             const effort = policy?.effort_resolved;
-            const longOutput = effort === 'max' && runCtx.taskChoice?.quality === 'max' && Number.isFinite(request.maxTokens)
+            const longOutput = effort === 'max' && runCtx.taskChoice?.quality === 'max'
+                && isWritingTask(runCtx.taskChoice.task.name) && Number.isFinite(request.maxTokens)
                 ? { maxTokens: Math.max(request.maxTokens, 16000) } : {};
             const result = await pool.execute(route, operation, { ...request, ...longOutput, ...(effort ? { effort } : {}) }, runCtx);
             return { ...result, explain: { ...(result.explain || {}), effort_applied: result.result && result.result.effortApplied || null } };

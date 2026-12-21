@@ -228,14 +228,72 @@ t.test('category ratings require category evidence and an eligible managed deplo
  assert.equal(await model('image'),null);
  assert.deepEqual(asked,['writing','code']);
 });
+t.test('tag-only registration retains an explicit category until the caller changes it', async () => {
+ const route='/api/v1/tasks';
+ const spec={name:'design.color_notes',kind:'text',sentence:'Describe the selected colors.',default:c('openvibe/auto')};
+ const created=await request(h.base,'POST',route,{tok:svc,body:{...spec,category:'reasoning',tags:['initial']}});
+ assert.equal(created.status,200,created.text);
+ const updated=await request(h.base,'POST',route,{tok:svc,body:{...spec,tags:['accessible']}});
+ assert.equal(updated.status,200,updated.text);
+ assert.deepEqual([updated.body.task.category,updated.body.task.tags],['reasoning',['accessible']]);
+ const recategorized=await request(h.base,'POST',route,{tok:svc,body:{...spec,category:'chat'}});
+ assert.equal(recategorized.status,200,recategorized.text);
+ assert.deepEqual([recategorized.body.task.category,recategorized.body.task.tags],['chat',['accessible']]);
+ const inferred={...spec,name:'design.inferred_notes'};
+ const inferredCreate=await request(h.base,'POST',route,{tok:svc,body:{...inferred,tags:['chat']}});
+ assert.equal(inferredCreate.body.task.category,'chat');
+ const inferredUpdate=await request(h.base,'POST',route,{tok:svc,body:{...inferred,tags:['reasoning']}});
+ assert.equal(inferredUpdate.body.task.category,'reasoning');
+});
+t.test('failed Bench refreshes cannot extend the useful life of a rating', async () => {
+ const {createCategoryModel}=require('../server/choices/ratings');
+ let now=100000, state='first', reads=0;
+ const model=createCategoryModel({
+  clock:{now:()=>now},
+  registry:{listProviders:async()=>[{key:'managed',status:'active',provider_access:'AUTHORIZED_WHOLESALE',metadata:{}}]},
+  catalog:{models:async()=>({models:['first','second'].map(id=>({canonical:'test/'+id,offers:[{provider:'managed'}]}))})},
+  fetchImpl:async()=>{
+   reads++;
+   if (state==='offline') throw new Error('Bench is unavailable');
+   if (state==='malformed') return {ok:true,json:async()=>({board:{rows:null}})};
+   return {ok:true,json:async()=>({board:{rows:[{category:'writing',subject:'test/'+state,games:40,elo:1600}]}})};
+  },
+ });
+ const flush=()=>new Promise(resolve=>setImmediate(resolve));
+ assert.equal((await model('writing')).model,'test/first');
+ state='offline';
+ for (let i=0;i<14;i++) {
+  now+=60000;
+  assert.equal((await model('writing')).model,'test/first','a recent measurement survives a transient outage');
+  await flush();
+ }
+ state='malformed';
+ now+=60000;
+ assert.equal(await model('writing'),null,'the last successful measurement has expired');
+ await flush();
+ assert.equal(await model('writing'),null,'malformed success does not extend the age');
+ await model('writing');
+ assert.equal(reads,16,'an unavailable board still backs off between reads');
+ state='second';
+ now+=60000;
+ assert.equal(await model('writing'),null,'a refresh does not serve stale measurements while it runs');
+ await flush();
+ assert.equal((await model('writing')).model,'test/second','the next measured result restores routing');
+});
+
 t.test('max writes with the provider effort policy and a long output budget', async () => {
  const {wrapPool}=require('../server/effort/pool');
  const sent=[];
  const pool=wrapPool({execute:async(route,operation,req)=>{sent.push(req);return {}; }});
- const context={taskChoice:{quality:'max'},effortPolicy:{effort_resolved:'max'}};
+ const store=createChoices({db:h.db,registry:h.registry});
+ const classifier=await store.resolve('blog.changelog.tag');
+ assert.equal(classifier.max_cost_usd,0.1);
+ const context={taskChoice:{...(await store.resolve('blog.draft_post')),quality:'max'},effortPolicy:{effort_resolved:'max'}};
  await pool.execute({},'generate',{maxTokens:6000},context);
  await pool.execute({},'generate',{maxTokens:6000},{...context,effortPolicy:{effort_resolved:'low'}});
- assert.deepEqual(sent.map(({effort,maxTokens})=>[effort,maxTokens]),[['max',16000],['low',6000]]);
+ await pool.execute({},'generate',{maxTokens:2200},{...context,taskChoice:{...classifier,quality:'max'}});
+ assert.deepEqual(sent.map(({effort,maxTokens})=>[effort,maxTokens]),[['max',16000],['low',6000],['max',2200]]);
+ assert.equal(classifier.task.category,'chat');
 });
 
 t.test('finish',async()=>h.stop());
