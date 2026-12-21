@@ -21,6 +21,20 @@ const { heroActivitiesSchema } = require('./hero-activities');
 const ROLES = ['chat', 'vision', 'director', 'summary', 'legacy'];
 const LANG = { type: 'string', pattern: '^(auto|[a-z]{2})$' };
 const STR = (n) => ({ type: 'string', maxLength: n });
+const CHAT_MESSAGE_ID = { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
+const CHAT_MOMENT_KINDS = ['clip', 'save', 'room', 'ai'];
+const CHAT_GLOBAL_OUTPUT = {
+    type: 'object', additionalProperties: false, required: ['recent_overview', 'memory', 'timeline'],
+    properties: {
+        recent_overview: { type: 'string' },
+        memory: { type: 'string' },
+        timeline: { type: 'array', items: {
+            type: 'object', additionalProperties: false, required: ['label', 'detail', 'mins_ago'],
+            properties: { label: { type: 'string' }, detail: { type: 'string' }, mins_ago: { type: 'integer' },
+                message_id: CHAT_MESSAGE_ID, kind: { enum: CHAT_MOMENT_KINDS } },
+        } },
+    },
+};
 
 // ── Templates ────────────────────────────────────────────
 const templates = [
@@ -165,9 +179,9 @@ const templates = [
         key: 'live.chat.global', name: "Live: the global chat picture",
         description: "From chat-ai.js (chat_global): what the chat is about now, the running community notes, and 0-3 notable moments.",
         input_schema: { type: 'object' },
-        output_schema: {"type": "object", "additionalProperties": false, "required": ["recent_overview", "memory", "timeline"], "properties": {"recent_overview": {"type": "string"}, "memory": {"type": "string"}, "timeline": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["label", "detail", "mins_ago"], "properties": {"label": {"type": "string"}, "detail": {"type": "string"}, "mins_ago": {"type": "integer"}}}}}},
+        output_schema: CHAT_GLOBAL_OUTPUT,
         system_prompt: "",
-        user_prompt: "You write the line a person reads when they arrive in this chat room (roughly the {{window_label}}). Work only from the RECENT chat below: never invent a topic, a person or an event. A room with nothing worth saying is quiet, and you say so by leaving the overview empty.\n\nReturn ONLY a JSON object, no prose, with exactly these keys:\n{\n  \"recent_overview\": \"TWO short sentences, plain prose, no label or preamble. The FIRST says the room's vibe in a few words and what it is about right now (for example: Playful and hyped: everyone is guessing what the robot does next.). The SECOND gives the specifics: who is driving the talk, and anything decided, asked or happening, in the room's own words. Never lead with how many messages, people or rooms there were: the page shows those. If there is nothing worth saying, leave it empty: the room is quiet; never invent a topic, a person or an event.\",\n  \"memory\": \"Condensed running notes about this community carried forward: recurring topics, regulars, running jokes, ongoing events/dramas. Update the PRIOR notes with anything new; keep it under ~1400 chars.\",\n  \"timeline\": [ {\"label\":\"short title\",\"detail\":\"one sentence\",\"mins_ago\": <integer: minutes before now this happened, read from the [Xm ago] markers on the messages>} ]  // 0-3 genuinely NOTABLE moments from THIS window (raids, milestones, big drama, memorable bits). Use [] if nothing stands out — do not invent.\n}\n\nPRIOR running notes (may be empty):\n\"\"\"{{prior_memory}}\"\"\"\n\nRecent timeline entries already recorded (avoid duplicating these):\n{{recent_labels}}\n\nRECENT CHAT ({{count}} messages, oldest first):\n{{messages}}",
+        user_prompt: "You write the line a person reads when they arrive in this chat room (roughly the {{window_label}}). Work only from the RECENT chat below: never invent a topic, a person or an event. A room with nothing worth saying is quiet, and you say so by leaving the overview empty.\n\nReturn ONLY a JSON object, no prose, with exactly these keys:\n{\n  \"recent_overview\": \"TWO short sentences, plain prose, no label or preamble. The FIRST says the room's vibe in a few words and what it is about right now (for example: Playful and hyped: everyone is guessing what the robot does next.). The SECOND gives the specifics: who is driving the talk, and anything decided, asked or happening, in the room's own words. Never lead with how many messages, people or rooms there were: the page shows those. If there is nothing worth saying, leave it empty: the room is quiet; never invent a topic, a person or an event.\",\n  \"memory\": \"Condensed running notes about this community carried forward: recurring topics, regulars, running jokes, ongoing events/dramas. Update the PRIOR notes with anything new; keep it under ~1400 chars.\",\n  \"timeline\": [ {\"label\":\"short title\",\"detail\":\"one sentence\",\"mins_ago\": <integer: minutes before now this happened, read from the [Xm ago] markers on the messages>} ]  // 0-3 genuinely NOTABLE moments from THIS window (raids, milestones, big drama, memorable bits). Use [] if nothing stands out — do not invent.\n}\n\nPRIOR running notes (may be empty):\n\"\"\"{{prior_memory}}\"\"\"\n\nRecent timeline entries already recorded (avoid duplicating these):\n{{recent_labels}}{{#sourced}}\n\nFor each timeline item also return message_id (copy the exact number from its [message ID] marker) and kind (clip, save, room, or ai). Use only marked messages as the sources for timeline items.{{/sourced}}\n\nRECENT CHAT ({{count}} messages, oldest first):\n{{messages}}",
         default_route: 'live.legacy', owner: 'live', metadata: { json_name: 'chat_global' },
     },
     {
@@ -457,8 +471,8 @@ const structured = [
     {
         key: 'live.chat.global', name: "The global chat picture", namespace: 'live',
         description: "The prompt Live used to render (chat-ai.js), now a versioned template: the window, the prior notes, moments already recorded and the recent messages in.",
-        input_schema: TEXT_OUT({ window_label: STR(40), prior_memory: STR(4000), recent_labels: { type: 'array', maxItems: 20, items: STR(200) }, messages: { type: 'array', maxItems: 300, items: { type: 'object', required: ['author', 'text'], additionalProperties: false, properties: { mins_ago: { type: ['integer', 'null'], minimum: 0 }, where: { type: ['string', 'null'], maxLength: 80 }, author: STR(80), kind: { type: ['string', 'null'], maxLength: 40 }, text: STR(1000) } } } }, ['messages']),
-        output_schema: {"type": "object", "additionalProperties": false, "required": ["recent_overview", "memory", "timeline"], "properties": {"recent_overview": {"type": "string"}, "memory": {"type": "string"}, "timeline": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["label", "detail", "mins_ago"], "properties": {"label": {"type": "string"}, "detail": {"type": "string"}, "mins_ago": {"type": "integer"}}}}}},
+        input_schema: TEXT_OUT({ window_label: STR(40), prior_memory: STR(4000), recent_labels: { type: 'array', maxItems: 20, items: STR(200) }, messages: { type: 'array', maxItems: 300, items: { type: 'object', required: ['author', 'text'], additionalProperties: false, properties: { mins_ago: { type: ['integer', 'null'], minimum: 0 }, where: { type: ['string', 'null'], maxLength: 80 }, author: STR(80), message_id: CHAT_MESSAGE_ID, kind: { type: ['string', 'null'], maxLength: 40 }, text: STR(1000) } } } }, ['messages']),
+        output_schema: CHAT_GLOBAL_OUTPUT,
         steps: [{ kind: 'llm', template: 'live.chat.global', operation: 'generate', output: 'json', prepare: 'live.chat.global', postprocess: 'live.chat.insight', params: { max_tokens: 700 } }],
         cache_mode: 'none',
     },

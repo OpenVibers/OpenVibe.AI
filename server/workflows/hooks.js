@@ -117,7 +117,8 @@ function chatLines(messages, withWhere) {
         const when = Number.isInteger(m.mins_ago) ? `[${m.mins_ago}m ago] ` : '';
         const where = withWhere && m.where ? `[${m.where}] ` : '';
         const kind = m.kind && m.kind !== 'chat' ? `(${m.kind}) ` : '';
-        return `${when}${where}${m.author}: ${kind}${String(m.text || '').trim().slice(0, 220)}`;
+        const id = withWhere && Number.isSafeInteger(m.message_id) && m.message_id > 0 ? `[message ${m.message_id}] ` : '';
+        return `${when}${where}${id}${m.author}: ${kind}${String(m.text || '').trim().slice(0, 220)}`;
     }).join('\n');
     return out.length > 9000 ? out.slice(out.length - 9000) : out;
 }
@@ -184,6 +185,7 @@ const PREPARE = {
             window_label: input.window_label || 'past hour', prior_memory: String(input.prior_memory || '').slice(0, 1600),
             recent_labels: (input.recent_labels || []).slice(-8).map((l) => `- ${l}`).join('\n') || '(none yet)',
             count: (input.messages || []).length, messages: chatLines(input.messages, true),
+            sourced: (input.messages || []).some((m) => Number.isSafeInteger(m.message_id) && m.message_id > 0),
         } };
     },
     'live.chat.profile'(input) {
@@ -563,8 +565,16 @@ const POSTPROCESS = {
         if (!keys.some((k) => typeof j[k] === 'string' && j[k].trim())) return null;
         const out = {};
         for (const k of keys) out[k] = typeof j[k] === 'string' ? j[k].slice(0, 4000) : '';
-        out.timeline = (Array.isArray(j.timeline) ? j.timeline : []).filter((t) => t && t.label).slice(0, 5)
-            .map((t) => ({ label: String(t.label).slice(0, 120), detail: String(t.detail || '').slice(0, 400), mins_ago: Math.max(0, Math.round(Number(t.mins_ago) || 0)) }));
+        const sourceIds = new Set(input.subject_kind ? [] : (input.messages || []).map(m => m.message_id)
+            .filter(id => Number.isSafeInteger(id) && id > 0));
+        const kinds = new Set(['clip', 'save', 'room', 'ai']);
+        out.timeline = (Array.isArray(j.timeline) ? j.timeline : [])
+            .filter(t => t && t.label && (!sourceIds.size || sourceIds.has(t.message_id))).slice(0, 5)
+            .map(t => ({
+                label: String(t.label).slice(0, 120), detail: String(t.detail || '').slice(0, 400),
+                mins_ago: Math.max(0, Math.round(Number(t.mins_ago) || 0)),
+                ...(sourceIds.size ? { message_id: t.message_id, kind: kinds.has(t.kind) ? t.kind : 'ai' } : {}),
+            }));
         return out;
     },
     'live.person.overview'(r) {

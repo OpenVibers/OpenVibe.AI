@@ -169,6 +169,28 @@ t.test('slogans, the daily secret and the star render as Live rendered them', ()
     assert.strictEqual(POSTPROCESS['live.home.star']({ json: { headline: 'x' } }), null);
 });
 
+t.test('Chat Global accepts, prompts for, and returns verified source IDs and kinds', () => {
+    const workflow = live.workflows.find(x => x.key === 'chat.global');
+    const template = live.templates.find(x => x.key === 'live.chat.global');
+    const input = { messages: [{ message_id: 42, where: 'global', author: 'Ada', kind: 'clip', text: 'A cooking clip' }] };
+    assert.deepStrictEqual(schemas.validate(workflow.input_schema, input), { valid: true, errors: [] });
+    assert.equal(schemas.validate(workflow.input_schema, { messages: [{ ...input.messages[0], message_id: -1 }] }).valid, false);
+    const prompt = render(template.user_prompt, PREPARE[workflow.steps[0].prepare](input).vars);
+    assert.match(prompt, /return message_id/);
+    assert.ok(prompt.includes('[global] [message 42] Ada: (clip) A cooking clip'));
+    const output = POSTPROCESS[workflow.steps[0].postprocess]({ json: {
+        recent_overview: 'Cooking', memory: '', timeline: [
+            { label: 'The clip', detail: 'From Global', mins_ago: 5, message_id: 42, kind: 'clip' },
+            { label: 'Unverified reference', mins_ago: 1, message_id: 43, kind: 'clip' },
+            { label: 'Missing source', mins_ago: 1 },
+        ],
+    } }, input);
+    assert.deepStrictEqual(output.timeline, [{ label: 'The clip', detail: 'From Global', mins_ago: 5, message_id: 42, kind: 'clip' }]);
+    for (const schema of [workflow.output_schema, template.output_schema]) {
+        assert.deepStrictEqual(schemas.validate(schema, output), { valid: true, errors: [] });
+    }
+});
+
 t.test('chat analysis, person overviews, session titles and VOD ranking render as Live rendered them', () => {
     const tp = (k) => live.templates.find((x) => x.key === k).user_prompt;
     const g = render(tp('live.chat.global'), PREPARE['live.chat.global']({ window_label: 'past 3 hours', prior_memory: 'notes', recent_labels: ['a', 'b'], messages: [{ mins_ago: 12, where: 'global', author: 'goosely', text: ' hi ' }, { mins_ago: 3, where: '#ann', author: 'bob', kind: 'emote', text: 'waves' }] }).vars);
