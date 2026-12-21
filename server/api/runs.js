@@ -177,6 +177,7 @@ function runsRouter({ choices = null, runs, registry, auth, config, log = consol
             const body = req.body && typeof req.body === 'object' ? req.body : {};
             const created = await runs.retry(req.params.id, req.principal, { trace: req.ov.traceId, requestId: req.ov.requestId,
                 principalHas: has(req), shadowIngress: req.query.stream !== '1' && shadowIngress(req),
+                authorizeWorkflow: (workflowKey) => checkNamespace(req, workflowKey),
                 ...(Object.prototype.hasOwnProperty.call(body, 'input') ? { input: body.input } : {}) });
             const wait = Math.max(0, Math.min(Number(req.query.wait) || 0, config.runs.maxWaitMs));
             const run = await runs.explained(await runs.wait(created, wait));

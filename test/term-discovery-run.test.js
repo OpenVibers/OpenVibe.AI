@@ -152,6 +152,44 @@ t.test('fresh recovery preserves the original workflow version and no-retention 
     assert.strictEqual(JSON.parse(row.options).debug, false, 'debug logging cannot turn recovery into retained input');
 });
 
+t.test('recovery rechecks workflow access and refuses archived versions and orphaned budgets', async () => {
+    await h.registry.upsertProvider({ key: 'private-local', metadata: { local: true, paid: false, billing_profile: 'free', delay_ms: 2000 } }, { actor: 'test' });
+    const input = { site: 'blog', url: 'https://openvibe.blog/p/access', revision: 'rev-a1', title: 'Access', text: 'Tailscale Funnel' };
+    const body = { workflow: 'network.term_discovery', version: 1, input, idempotency_key: 'term-discovery:access-1', data_policy: 'private' };
+    const first = await request(h.base, 'POST', '/api/v1/runs', { tok: CAP, body });
+    assert.strictEqual(first.status, 202, first.text);
+    const id = first.body.run.id;
+    assert.strictEqual((await request(h.base, 'POST', `/api/v1/runs/${id}/cancel`, { tok: CAP })).body.run.status, 'cancelled');
+
+    const narrowed = token('network', ['ai.run.create', 'ai.run.read'], { sub: 'svc:network', ns: ['ai.*'] });
+    const denied = await request(h.base, 'POST', `/api/v1/runs/${id}/retry?wait=10000`, { tok: narrowed, body: { input } });
+    assert.strictEqual(denied.status, 403, denied.text);
+    assert.strictEqual(denied.body.code, 'capability.namespace_denied');
+
+    await h.registry.setStatus('workflow', 'network.term_discovery', 1, 'archived', { actor: 'test' });
+    try {
+        const inactive = await request(h.base, 'POST', `/api/v1/runs/${id}/retry?wait=10000`, { tok: CAP, body: { input } });
+        assert.strictEqual(inactive.status, 409, inactive.text);
+        assert.strictEqual(inactive.body.code, 'workflow.inactive');
+    } finally {
+        await h.registry.setStatus('workflow', 'network.term_discovery', 1, 'active', { actor: 'test' });
+    }
+
+    const child = await request(h.base, 'POST', `/api/v1/runs/${id}/retry`, { tok: CAP, body: { input } });
+    assert.strictEqual(child.status, 202, child.text);
+    const childId = child.body.run.id;
+    assert.strictEqual((await request(h.base, 'POST', `/api/v1/runs/${childId}/cancel`, { tok: CAP })).body.run.status, 'cancelled');
+
+    // Simulate retention removing the original run (and its budget row) while the recovery child survives.
+    await h.db.prepare("UPDATE runs SET finished_at = '2000-01-01T00:00:00Z' WHERE id = ?").run(id);
+    await h.runs.prune(30);
+    assert.strictEqual(await h.db.prepare('SELECT 1 AS x FROM runs WHERE id = ?').get(id), undefined, 'the original run was pruned');
+    const orphaned = await request(h.base, 'POST', `/api/v1/runs/${childId}/retry?wait=10000`, { tok: CAP, body: { input } });
+    assert.strictEqual(orphaned.status, 409, orphaned.text);
+    assert.strictEqual(orphaned.body.code, 'run.recovery_orphaned');
+    await h.registry.upsertProvider({ key: 'private-local', metadata: { local: true, paid: false, billing_profile: 'free', delay_ms: 150 } }, { actor: 'test' });
+});
+
 t.test('cleanup', async () => { await h.stop(); });
 
 t.run();

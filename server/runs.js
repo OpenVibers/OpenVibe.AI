@@ -339,7 +339,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return model && model.status === 'active' ? key : null;
     }
 
-    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false, forceNoRetention = false, allowInactiveVersion = false } = {}) {
+    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false, forceNoRetention = false, deferStart = false } = {}) {
         if (!body || typeof body !== 'object') throw new AiError(400, 'input.invalid', 'JSON body required');
         const requester = principal.subject;
         const idem = body.idempotency_key != null ? String(body.idempotency_key) : null;
@@ -353,7 +353,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const wf = prev ? await registry.getWorkflow(wfKey, Number(prev.workflow_version))
             : body.version ? await registry.getWorkflow(wfKey, Number(body.version)) : await registry.activeWorkflow(wfKey);
         if (!wf) throw new AiError(404, 'workflow.not_found', `no active workflow ${wfKey}${body.version ? ` v${body.version}` : ''}`);
-        if (!prev && body.version && !allowInactiveVersion && !['active', 'deprecated'].includes(wf.status)) throw new AiError(409, 'workflow.inactive', `${wfKey} v${wf.version} is ${wf.status}`);
+        if (!prev && body.version && !['active', 'deprecated'].includes(wf.status)) throw new AiError(409, 'workflow.inactive', `${wfKey} v${wf.version} is ${wf.status}`);
         const viewer = wf.key === 'live.media.transcribe'
             ? (mediaViewer !== undefined ? normaliseMediaViewer(mediaViewer) : verifiedMediaViewer(principal))
             : null;
@@ -927,9 +927,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // Whatever the run's end, a tier hold it did not settle (accounted) goes back.
         const promise = gate.then(async () => { try { await execute(id, { controller, reserved, scope, ctx, input, hold }); } finally { if (hold) await tiers.release(hold); } }).catch((err) => { log.error(`[runs] ${id}: ${err.stack || err}`); });
         inflight.set(id, { controller, promise, release, caller, priority });
-        queue.push(id);
-        pump();
-        return { run: await get(id), created: true, promise };
+        // A recovery create runs inside a transaction. PostgreSQL connections cannot see the queued row until that
+        // transaction commits, so defer queueing until the caller has committed (PGlite hid this in local tests).
+        const start = () => { queue.push(id); pump(); };
+        if (!deferStart) start();
+        return { run: await get(id), created: true, promise, ...(deferStart ? { start } : {}) };
     }
 
     /** Refuse a run that would wait in a full queue, globally or for this caller. */
@@ -1557,13 +1559,16 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return await get(id);
     }
 
-    async function retry(id, principal, { trace = null, requestId = null, principalHas, shadowIngress = false, input: freshInput } = {}) {
+    async function retry(id, principal, { trace = null, requestId = null, principalHas, shadowIngress = false, input: freshInput, authorizeWorkflow = null } = {}) {
         const row = await getRow(id);
         if (!row) throw new AiError(404, 'run.not_found', 'no such run');
         assertOwner(row, principal, 'ai.workflow.manage', principalHas);
         if (!['failed', 'cancelled'].includes(row.status)) throw new AiError(409, 'run.not_retryable', `only failed or cancelled runs can be retried (this one is ${row.status})`);
         const opts = parseJson(row.options, {});
         if (opts.input_retained === false) {
+            // Recheck the caller's current workflow permission before creating any recovery run: ownership of the old
+            // run alone must not let a token whose namespace access was narrowed recover it.
+            if (authorizeWorkflow) authorizeWorkflow(row.workflow_key);
             if (freshInput === undefined) throw new AiError(409, 'run.input_not_retained', 'this run did not keep its input (inline media or a passthrough prompt); submit it again with the input');
             // Fresh input must match the original run's input binding exactly (same revision/content), so a recovery
             // can never swap in unrelated text under the same no-retention run.
@@ -1576,12 +1581,15 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 UNION ALL
                 SELECT r.id, r.retry_of FROM runs r JOIN chain c ON r.id = c.retry_of
             ) SELECT id, retry_of FROM chain`).all(id);
-            const root = (chain || []).find((r) => !r.retry_of) || { id };
-            const rootId = String(root.id || id);
+            const root = (chain || []).find((r) => !r.retry_of);
+            // Retention removes the root run and its budget row together. A surviving descendant must not start a
+            // fresh budget: refuse orphaned recovery instead, with a new run as the caller's ordinary path.
+            if (!root) throw new AiError(409, 'run.recovery_orphaned', 'the original run of this recovery is no longer available; submit fresh input as a new run');
+            const rootId = String(root.id);
             const recoveryKey = `retry:${sha256(`${id}\n${binding}`).slice(0, 48)}`;
             // One cumulative recovery budget per original run, enforced atomically under an advisory lock so
             // concurrent callers and retries across the lineage cannot exceed the cap or create two children.
-            return await db.tx(async () => {
+            const created = await db.tx(async () => {
                 await db.prepare('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked').get(`run-recovery:${rootId}`);
                 const existing = await db.prepare('SELECT 1 AS x FROM runs WHERE requester_type = ? AND requester_id = ? AND idempotency_key = ?')
                     .get(principal.subject.type, principal.subject.id, recoveryKey);
@@ -1604,8 +1612,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     ...(!opts.pinned_offer && opts.task_choice ? { choice: opts.task_choice.choice } : {}),
                     // Recovery keeps the original no-retention guarantee even through workflow or debug-setting changes.
                     options: { ...opts, cache: false, debug: false },
-                }, principal, { trace, requestId, retryOf: id, shadowIngress, forceNoRetention: true, allowInactiveVersion: true });
+                }, principal, { trace, requestId, retryOf: id, shadowIngress, forceNoRetention: true, deferStart: true });
             });
+            if (created.start) created.start();
+            return created;
         }
         const task = row.task_key || opts.task_choice?.task?.name;
         return await create({
