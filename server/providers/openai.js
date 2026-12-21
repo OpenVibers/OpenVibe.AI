@@ -167,7 +167,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     const headers = () => ({ 'User-Agent': AGENT, ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) });
     const caps = new Set(record.capabilities && record.capabilities.length ? record.capabilities : [...TEXT_OPS, 'json', 'vision', 'embed', 'transcribe', 'image']);
 
-    const noSchema = new Map();   // model -> the JSON mode it answered in after refusing json_schema ('object' or null)
+    const noSchema = new Map();   // model (optionally scoped) -> the JSON mode it answered in after refusing json_schema ('object' or null)
     // The provider's own routing (plan 3.3, 12-09): an account-wide promise such as OpenRouter's { zdr: true,
     // data_collection: 'deny' } goes with every call. An offer's routing adds to it but never turns zero retention or
     // 'deny' off, so a provider whose data_policy says retention none because of it stays true to it on every call.
@@ -185,7 +185,8 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         // model that refused json_schema altogether starts where it last answered, so a gateway without structured
         // output (DeepSeek's API) costs no refused request after the first.
         let jsonMode = req.json ? (req.json.strict === false && toStrict(req.json.schema) ? 'strict' : 'schema') : null;
-        if (jsonMode && noSchema.has(req.model)) jsonMode = noSchema.get(req.model);
+        const fallbackKey = req.json?.fallbackScope ? JSON.stringify([req.model, req.json.fallbackScope]) : req.model;
+        if (jsonMode && noSchema.has(fallbackKey)) jsonMode = noSchema.get(fallbackKey);
         let refused = false;
         for (let attempt = 0; attempt < 4; attempt++) {
             const body = buildBody(routed({ ...req, baseUrl }), jsonMode);
@@ -200,7 +201,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                     emptyLog(`[ai] ${req.model}: an empty answer (finish ${finish || '?'}, ${reasoning} reasoning of ${(j.usage && j.usage.completion_tokens) || 0} completion tokens); trying once with more room`);
                     if (finish === 'length' || reasoning > 0) return chat({ ...req, thinkRoom: REASONING_HEADROOM * 3, retryEffort: 'low' });
                 }
-                if (refused && jsonMode !== 'strict' && jsonMode !== 'schema' && req.model && noSchema.size < 500) noSchema.set(req.model, jsonMode);
+                if (refused && jsonMode !== 'strict' && jsonMode !== 'schema' && req.model && noSchema.size < 500) noSchema.set(fallbackKey, jsonMode);
                 return { text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, finishReason: finish, model: j.model || req.model, serviceTier: j.service_tier || null, usage: usageParser.openAiCompatibleUsage(j.usage || {}) };
             } catch (e) {
                 // Gateways without structured-output support: schema -> json_object -> prose.

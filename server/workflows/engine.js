@@ -244,7 +244,8 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             system: systemBlocks,
             messages: [{ role: 'user', content: user }],
             image,
-            json: jsonSchema ? { name: (template.metadata && template.metadata.json_name) || 'result', schema: jsonSchema, strict: !prep.jsonSchema } : null,
+            json: jsonSchema ? { name: (template.metadata && template.metadata.json_name) || 'result', schema: jsonSchema, strict: prep.jsonStrict ?? !prep.jsonSchema,
+                ...(prep.jsonFallbackScope ? { fallbackScope: prep.jsonFallbackScope } : {}) } : null,
             maxTokens: Math.max(1, Math.round((prep.params && prep.params.max_tokens) || input.max_tokens || p.max_tokens || route.max_output_tokens || 400)),
             temperature: input.temperature !== undefined ? input.temperature : (p.temperature !== undefined ? p.temperature : null),
             timeoutMs: p.timeout_ms || route.timeout_ms || 30000,
@@ -256,7 +257,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
     async function llmStep(step, input, wf, run, ctx) {
         const p = await prepareLlm(step, input, wf, run, ctx);
         if (p.output !== undefined) return { output: p.output, noProvider: true, template: p.template };
-        const { template, system, user, route, jsonSchema, image, req } = p;
+        const { template, prep, system, user, route, jsonSchema, image, req } = p;
         // BA3: the answer came from the provider's own batch API. The step shapes it as it shapes a live
         // answer (JSON parse, postprocess, citations); no provider is called again.
         const batch = batchAnswerFor(ctx, 'llm');
@@ -275,7 +276,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         if (step.postprocess) {
             const post = POSTPROCESS[step.postprocess];
             if (!post) throw new AiError(500, 'workflow.broken', `postprocess hook ${step.postprocess} is missing`);
-            output = post(r, input);
+            output = post(r, input, prep);
         } else if (step.wrap) {
             const v = step.output === 'json' ? r.json : r.text;
             output = v == null || v === '' ? null : { [step.wrap]: v };
