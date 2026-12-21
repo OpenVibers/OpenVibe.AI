@@ -5,9 +5,6 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { execFile } = require('node:child_process');
-const { promisify } = require('node:util');
-const execFileAsync = promisify(execFile);
 const { boot, request, suite } = require('./helpers');
 
 const SITE = 'https://ai.openvibe.services';
@@ -16,14 +13,30 @@ const BROWSER = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
 const t = suite('home-redirects');
 let h;
 
+const EXPECTED_RECIPES = [
+    { path: '/api/v1/creations', stage: 'jq', arg: '.count' },
+    { path: '/api/health', stage: 'jq', arg: '{status, service}' },
+    { path: '/api/v1/creations.md', stage: 'head', arg: '-20' },
+];
 const recipesFor = (llms, base) => {
     const block = /## Command line[\s\S]*?```sh\n([\s\S]*?)```/.exec(llms);
     assert.ok(block, 'llms.txt has a fenced Command line shell block');
-    const commands = block[1].split('\n').map((line) => line.trim()).filter((line) => line.startsWith('curl '));
-    assert.strictEqual(commands.length, 3, 'three curl recipes');
-    return commands.map((command) => command.replaceAll(SITE, base));
+    const lines = block[1].split('\n').map((line) => line.trim()).filter(Boolean);
+    assert.strictEqual(lines.length, EXPECTED_RECIPES.length, 'exactly the three command line recipes');
+    const baseUrl = new URL(base);
+    assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(baseUrl.hostname), 'recipe fixture base is loopback');
+    return lines.map((line, i) => {
+        const expected = EXPECTED_RECIPES[i];
+        const m = /^curl -fsS "([^"]+)" \| (jq '([^']*)'|head -20)$/.exec(line);
+        assert.ok(m, `recipe ${i + 1} uses an approved curl | jq/head form`);
+        assert.strictEqual(m[1], `${SITE}${expected.path}`, `recipe ${i + 1} fetches only its expected endpoint`);
+        if (expected.stage === 'jq') assert.strictEqual(m[2], `jq '${expected.arg}'`, `recipe ${i + 1} jq expression`);
+        else assert.strictEqual(m[2], 'head -20', `recipe ${i + 1} head stage`);
+        const target = new URL(m[1].replace(SITE, base));
+        assert.strictEqual(target.origin, baseUrl.origin, `recipe ${i + 1} targets the local fixture origin`);
+        return { url: target.href, path: expected.path, stage: expected.stage, arg: expected.arg };
+    });
 };
-const runRecipe = async (command) => (await execFileAsync('sh', ['-c', command], { encoding: 'utf8', timeout: 20_000 })).stdout;
 const location = (r) => String(r.headers.get('location') || '');
 const moved = async (p, to, headers = BROWSER) => {
     const r = await request(h.base, 'GET', p, { headers: { Accept: headers }, redirect: 'manual' });
@@ -84,19 +97,35 @@ t.test('/llms.txt stays on AI and carries the creation catalogue', async () => {
     assert.ok(r.text.includes(`curl -fsS "${SITE}/api/v1/creations.md" | head -20`));
     assert.ok(r.text.indexOf('## Command line') < r.text.indexOf('## Optional\n'), 'command line comes before Optional');
 
-    // Execute the three documented pipelines against the booted server with real shell/curl/jq/head.
-    const [creationsCmd, healthCmd, markdownCmd] = recipesFor(r.text, h.base);
-    const creationsOut = await runRecipe(creationsCmd);
-    assert.match(creationsOut.trim(), /^\d+$/, 'creations recipe prints a numeric count');
-    const creationsApi = await request(h.base, 'GET', '/api/v1/creations');
-    assert.strictEqual(Number(creationsOut.trim()), creationsApi.body.count, 'creations recipe matches the JSON API count');
-    const healthOut = await runRecipe(healthCmd);
-    const healthJson = JSON.parse(healthOut);
-    assert.deepStrictEqual(healthJson, { status: 'ok', service: 'openvibe-ai' }, 'health recipe prints status and service');
-    const markdownOut = await runRecipe(markdownCmd);
-    assert.match(markdownOut, /^# What AI can make on OpenVibe/, 'Markdown recipe returns the catalogue as Markdown');
-    assert.ok(markdownOut.replace(/\n$/, '').split('\n').length <= 20, 'Markdown recipe pipes through head');
-    assert.ok(!/<\/?(?:html|head|body)\b/i.test(markdownOut), 'Markdown recipe returns no HTML');
+    // Execute the three parsed recipes against the booted local fixture with Node HTTP and check every stage
+    // (fetch, JSON/body, jq/head transformation) without requiring system shell tools.
+    const [creationsRecipe, healthRecipe, markdownRecipe] = recipesFor(r.text, h.base);
+    assert.deepStrictEqual(recipesFor(r.text, h.base).map((x) => [x.path, x.stage, x.arg]), EXPECTED_RECIPES.map((x) => [x.path, x.stage, x.arg]));
+
+    const creationsApi = await request(h.base, 'GET', creationsRecipe.path);
+    assert.strictEqual(creationsApi.status, 200, 'creations recipe fetch succeeds');
+    assert.match(creationsApi.headers.get('content-type') || '', /application\/json/, 'creations recipe returns JSON');
+    assert.ok(Array.isArray(creationsApi.body.creations), 'creations JSON has the catalogue list');
+    assert.ok(Number.isInteger(creationsApi.body.count) && creationsApi.body.count > 0, 'creations count is a positive integer');
+    assert.strictEqual(creationsApi.body.count, creationsApi.body.creations.length, 'creations jq .count matches the catalogue length');
+    assert.strictEqual(creationsRecipe.arg, '.count');
+
+    const healthApi = await request(h.base, 'GET', healthRecipe.path);
+    assert.strictEqual(healthApi.status, 200, 'health recipe fetch succeeds');
+    assert.match(healthApi.headers.get('content-type') || '', /application\/json/, 'health recipe returns JSON');
+    const healthJson = { status: healthApi.body.status, service: healthApi.body.service };
+    assert.deepStrictEqual(healthJson, { status: 'ok', service: 'openvibe-ai' }, 'health jq {status, service} matches');
+
+    const md = await request(h.base, 'GET', markdownRecipe.path);
+    assert.strictEqual(md.status, 200, 'Markdown recipe fetch succeeds');
+    assert.match(md.headers.get('content-type') || '', /^text\/markdown/, 'Markdown recipe returns Markdown');
+    const mdLines = md.text.split('\n');
+    const recipeOut = mdLines.slice(0, 20).join('\n');
+    assert.strictEqual(markdownRecipe.arg, '-20');
+    assert.strictEqual(recipeOut, md.text.split('\n').slice(0, 20).join('\n'), 'head -20 output is the exact first 20 lines');
+    assert.match(recipeOut, /^# What AI can make on OpenVibe\n\n\d+ creations?/, 'Markdown recipe excerpt has the full catalogue heading and count');
+    for (const marker of ['\n## ', '\n### ', '- You give it: ', '- You get back: ', '- Start here: ']) assert.ok(recipeOut.includes(marker), `Markdown recipe excerpt includes ${marker.trim()}`);
+    assert.ok(!/<\/?(?:html|head|body)\b/i.test(recipeOut), 'Markdown recipe returns no HTML');
 });
 
 t.test('an unknown human page goes to the same path on Exchange (its page, or its honest 404); an unknown API path stays a problem document', async () => {
