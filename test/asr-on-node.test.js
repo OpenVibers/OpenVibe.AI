@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // Parakeet on the shared node (server/providers/asr-run.js, plan §AD.21b item 6): with AI_ASR_RUN_* set, a VOD's audio
 // is cut into 10 s pieces and each goes to OpenVibe.Run as an openvibe-asr job, three at a time; the node's

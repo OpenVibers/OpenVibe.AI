@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // Community endpoints (the design's SDK gap): a standalone OpenAI-compatible server is registered by its own https
 // address, and AI reaches it only through the egress guard. The tests are the guard's own: https only, no IP literal

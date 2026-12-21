@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 /**
  * Memory M3: the guided cloud import. Synthetic exports only (test/fixtures/zip.js builds them in memory): the
