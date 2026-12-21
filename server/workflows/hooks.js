@@ -13,6 +13,7 @@
  * server/ai/media-analysis.js, server/recap/recap.js and server/internal/routes.js.
  */
 const { parseJsonLoose } = require('../util');
+const { sceneTags } = require('./scene-tags');
 const { heroActivitiesOf } = require('./hero-activities');
 
 // ── Live: shared bits ────────────────────────────────────
@@ -661,7 +662,7 @@ const POSTPROCESS = {
         const description = extractDescription(r.text, 400);
         if (!description) return null;
         const j = parseJsonLoose(r.text) || {};
-        return { description, tags: extractTags(r.text, 6), worthy: j.worthy === true, title: j.worthy === true ? String(j.title || '').replace(/^["'\s]+|["'\s]+$/g, '').slice(0, 80) : '' };
+        return { description, tags: extractTags(r.text, 6), worthy: j.worthy === true, title: j.worthy === true ? String(j.title || '').replace(/^["'\s]+|["'\s]+$/g, '').slice(0, 80) : '', ...sceneTags(r) };
     },
     'live.stream.summarize'(r) {
         if (!r.text) return null;
