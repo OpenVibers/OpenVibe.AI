@@ -32,6 +32,29 @@ const transcribe = async (fields = {}, file = { name: 'sample.wav', type: 'audio
 // deterministic stub is the network's stand-in, so it is the named free-tier source.
 t.test('boot', async () => { h = await boot({ env: { AI_FREE_PROVIDERS: 'stub' } }); });
 
+t.test('one scoped structured-output refusal leaves other workflows on the same model strict', async () => {
+    const requests = [];
+    const fetchImpl = async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        const format = body.response_format;
+        requests.push([format?.type, format?.json_schema?.strict ?? null]);
+        if (body.messages.at(-1).content === 'Scoped prompt' && format?.type === 'json_schema') {
+            return new Response(JSON.stringify({ error: { message: 'response_format refused' } }), { status: 400 });
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"answer":"ok"}' } }] }));
+    };
+    const provider = createOpenAiProvider({}, { apiKey: 'fixture', fetchImpl });
+    const req = { model: 'gpt-4o', maxTokens: 32, messages: [{ role: 'user', content: 'Ordinary prompt' }],
+        json: { name: 'result', strict: true, schema: { type: 'object', additionalProperties: false,
+            properties: { answer: { type: 'string' } }, required: ['answer'] } } };
+    const scoped = { ...req, messages: [{ role: 'user', content: 'Scoped prompt' }],
+        json: { ...req.json, fallbackScope: 'chat-global-sourced' } };
+    await provider.chat(scoped);
+    await provider.chat(req);
+    await provider.chat(scoped);
+    assert.deepStrictEqual(requests, [['json_schema', true], ['json_object', null], ['json_schema', true], ['json_object', null]]);
+});
+
 t.test('a plain chat answers the Chat Completions shape, with usage and the run it was', async () => {
     const r = await post({ model: 'openvibe', messages: [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'Say hello' }] });
     assert.strictEqual(r.status, 200, r.text);
