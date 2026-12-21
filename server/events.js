@@ -19,6 +19,7 @@
  *
  * Off unless EVENTS_URL and OV_OAUTH_CLIENT_SECRET are set (EVENTS_PUBLISH=off disables it).
  */
+const crypto = require('crypto');
 const { createServiceOutbox } = require('openvibe-sdk/events');
 
 let svc = null;     // openvibe-sdk/events createServiceOutbox (event_outbox) while publishing is on
@@ -119,8 +120,13 @@ async function runChanged(row) {
         // Network's consumer aggregates these internally into its cohort-floored summary.
         await svc.emitIn(dbRef, {
             event_type: 'ai.activity',
+            // Events enforces service-only metadata for ai.activity (Events#523 rollout): actor and subject
+            // are this service itself, never the run — a run id there would identify it in internal reads,
+            // replay and delivery. The preset trace_id keeps the row unlinkable to its ai.run.* sibling
+            // when the SDK stamps batch traces (Blog/Bot producers do the same).
             actor: { type: 'service', id: 'ai' },
-            subject: { type: 'run', id: row.id },
+            subject: { type: 'service', id: 'ai' },
+            trace_id: crypto.randomBytes(16).toString('hex'),
             visibility: 'internal',
             priority: 'low',
             payload: activity,

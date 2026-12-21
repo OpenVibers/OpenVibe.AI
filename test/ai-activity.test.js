@@ -72,6 +72,9 @@ t.test('the boot (stub) run queues no activity; an eligible runChanged queues on
     assert.strictEqual(evs.length, 1, 'exactly one activity event for the eligible run');
     const ev = evs[0];
     assert.strictEqual(ev.visibility, 'internal', 'raw events never publish publicly');
+    assert.deepStrictEqual(ev.actor, { type: 'service', id: 'ai' }, 'service-only actor (Events#523 ai.activity rule)');
+    assert.deepStrictEqual(ev.subject, { type: 'service', id: 'ai' }, 'service-only subject: never the run id');
+    assert.match(ev.trace_id || '', /^[0-9a-f]{32}$/, 'a preset trace independent of the run sibling');
     assert.strictEqual(ev.payload.kind, 'ai_run');
     assert.strictEqual(ev.payload.site, 'ai');
     assert.strictEqual(ev.payload.actor, null);
