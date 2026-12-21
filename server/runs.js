@@ -366,7 +366,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const contentPolicy = askedPolicy.policy;
         const input = body.input === undefined ? {} : body.input;
         const taskDefaults = choices ? (await choices.defaults())[body.task || wf.key] : null;
-        const effortPolicy = await effortDefaults.resolve(body, { ...wf, metadata: { ...wf.metadata, ...(taskDefaults?.effort ? { effort: taskDefaults.effort } : {}) } }, agentDefaults);
+        const taskEffort = taskDefaults?.effort || await choices?.taskQuality(body.task || wf.key, namedTask);
+        const effortPolicy = await effortDefaults.resolve(body, { ...wf, metadata: { ...wf.metadata, ...(taskEffort ? { effort: taskEffort } : {}) } }, agentDefaults);
         // AL3: the advisor is off unless this run asked for it. Parsed before the input hash, so a different
         // advisor policy is a different run and never replays another policy's answer.
         const advisorPolicy = advisor.policy(body, wf);

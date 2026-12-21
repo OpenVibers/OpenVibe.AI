@@ -167,7 +167,13 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // The weekly real-traffic share (stage B8): the public read stores the week; the housekeeping pass
     // publishes it even when nobody reads it, before the receipts it came from are pruned.
     const share = require('./exchange/share').createShare({ db, clock, log, k: config.trafficShare.k });
-    const choices = require('./choices').createChoices({ db, registry, preferences, credentials, machines, adultStatus, ratings: require('./choices/ratings').createRatings({ fetchImpl, clock }), clock, catalog: require('./exchange/catalog').createCatalog({ db, registry, pool, config, env, clock }) });
+    const { createRatings, createCategoryModel } = require('./choices/ratings');
+    const choicesCatalog = require('./exchange/catalog').createCatalog({ db, registry, pool, config, env, clock });
+    const choices = require('./choices').createChoices({
+        db, registry, preferences, credentials, machines, adultStatus, clock, catalog: choicesCatalog,
+        ratings: createRatings({ fetchImpl, clock }),
+        categoryModel: config.nodeEnv === 'test' ? undefined : createCategoryModel({ catalog: choicesCatalog, registry, fetchImpl, clock, benchUrl: config.bench?.url }),
+    });
     await choices.seed();
     const projectSecrets = require('./project-secrets').createProjectSecrets({ config, env, fetchImpl });
     ensureCredits();

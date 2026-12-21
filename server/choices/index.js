@@ -5,13 +5,30 @@
  * (OpenVibe's supply, the person's own key, or one of their machines through Link).
  *
  * Resolution, first match wins: the run's own choice, the person's saved choice for the task, their default for the
- * kind (ai.preferences.defaults), the owner's default for the task, and the network's built-in. The owner's defaults
+ * kind (ai.preferences.defaults), the owner's default for the task, the category default, and the network's built-in. The owner's defaults
  * are read through a 60-second cache and every change is audited with its before and after.
  */
 const { AiError, iso } = require('../util');
 const { PROVIDERS: ENGINES } = require('../research');
 
 const KINDS = ['text', 'code', 'vision', 'image', 'search'];
+const CATEGORIES = ['writing', 'coding', 'reasoning', 'chat', 'summarizing', 'translating', 'vision', 'image', 'search'];
+const QUALITY = ['low', 'medium', 'high', 'max'];
+const CATEGORIZED_KINDS = { code: 'coding', vision: 'vision', image: 'image', search: 'search' };
+const TAG_RE = /^[a-z][a-z0-9_-]{0,39}$/;
+
+function categoryFor(name, kind, tags = []) {
+    if (CATEGORIZED_KINDS[kind]) return CATEGORIZED_KINDS[kind];
+    if (/^(blog|content)\./.test(name) || /(?:^|\.)(write|draft|draft_post)(?:\.|$)/.test(name)) return 'writing';
+    if (/(?:^|\.)(code|coding|review|fix)(?:\.|$)/.test(name)) return 'coding';
+    if (/(?:^|\.)(summarize|summary)(?:\.|$)/.test(name)) return 'summarizing';
+    if (/(?:^|\.)(translate|translation)(?:\.|$)/.test(name)) return 'translating';
+    if (/^(decide|reasoning)\./.test(name)) return 'reasoning';
+    return tags.find((tag) => CATEGORIES.includes(tag) && !['vision', 'image', 'search'].includes(tag)) || 'chat';
+}
+
+const categoryQuality = (category) => category === 'writing' ? 'max' : null;
+
 const SOURCES = ['openvibe', 'keys', 'machines'];
 const GENERAL = ['ai.generate', 'ai.complete', 'ai.image', 'image.picture', 'research.gather'];
 const MAX_COST_USD = 1000;
@@ -22,6 +39,7 @@ const built = (model = 'openvibe/auto') => ({ model, source: 'openvibe' });
 // The tasks the plan names, seeded once. A service registers its own with POST /api/v1/tasks.
 const SEEDS = [
     ['blog.devblog.write', 'text', 'Write a named devblog from the team’s changes.', 'content.devblog'],
+    ['content.devblog', 'text', 'Write a devblog from project changes.', 'content.devblog'],
     ['blog.devblog.art', 'image', 'Draw title art for a devblog.', 'ai.image'],
     // 12-13 (images, adjustable): every image job is a task, so each has its own model order, preference and budget.
     ['live.rundown.cover', 'image', 'Draw the cover of a stream’s Rundown episode (the home page and The Rundown).', 'ai.image'],
@@ -164,8 +182,9 @@ function imagePolicyOf(name, owner) {
     };
 }
 
-function createChoices({ db, registry, preferences, credentials, machines, catalog, adultStatus, ratings = async () => [], clock = { now: () => Date.now() } }) {
-    let cached = null;
+function createChoices({ db, registry, preferences, credentials, machines, catalog, adultStatus, ratings = async () => [], categoryModel = async () => null, clock = { now: () => Date.now() } }) {
+    let cached = null, cachedCategories = null;
+    let categoriesAt = 0;
     // The catalogue for the model sheet, kept 30 s and served stale while one rebuild runs behind it (the Exchange API's
     // own memo). Every sheet rebuilt it (eight queries, a week of measurements): /api/v1/choices took 4.8 s at p95 and
     // the menu's Vibe waited on it (11-18).
@@ -179,7 +198,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     };
     let cachedAt = 0;
 
-    const decode = (r) => r && ({ name: r.name, service: r.service, kind: r.kind, sentence: r.sentence, default: JSON.parse(r.builtin), workflow: r.workflow });
+    const decode = (r) => r && ({ name: r.name, service: r.service, kind: r.kind, category: r.category || categoryFor(r.name, r.kind), tags: r.tags || [], sentence: r.sentence, default: JSON.parse(r.builtin), workflow: r.workflow });
     const task = async (name) => decode(await db.prepare('SELECT * FROM ai_tasks WHERE name = ?').get(name));
     const tasks = async () => (await db.prepare('SELECT * FROM ai_tasks ORDER BY name').all()).map(decode);
 
@@ -211,20 +230,35 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     }
 
     async function register(body, service) {
-        if (!body || !TASK_RE.test(body.name || '') || body.name.split('.')[0] !== service
+        if (!body || typeof body.name !== 'string' || !TASK_RE.test(body.name) || body.name.split('.')[0] !== service
             || !KINDS.includes(body.kind) || typeof body.sentence !== 'string' || !body.sentence.trim() || body.sentence.length > 300) {
             throw new AiError(422, 'task.invalid', 'register a named task in your service namespace with a kind and a sentence');
         }
         const c = choice(body.default);
         const workflow = body.workflow || body.name;
-        if (!workflow.startsWith(`${service}.`) && !GENERAL.includes(workflow)) {
+        if (typeof workflow !== 'string' || (!workflow.startsWith(`${service}.`) && !GENERAL.includes(workflow))) {
             throw new AiError(422, 'task.invalid', 'the workflow must belong to the service or be a general AI workflow');
         }
+        checkSearchChoice(body.kind, c);
+        const tags = body.tags === undefined ? null : body.tags;
+        if (tags !== null && (!Array.isArray(tags) || tags.length > 12 || tags.some((tag) => typeof tag !== 'string' || !TAG_RE.test(tag)) || new Set(tags).size !== tags.length)) {
+            throw new AiError(422, 'task.invalid', 'tags must be at most 12 distinct lower-case names');
+        }
+        const requiredCategory = CATEGORIZED_KINDS[body.kind];
+        if (body.category !== undefined && (!CATEGORIES.includes(body.category)
+            || (requiredCategory ? body.category !== requiredCategory : ['vision', 'image', 'search'].includes(body.category)))) {
+            throw new AiError(422, 'task.invalid', 'the category must be compatible with the task kind');
+        }
         await db.tx(async () => {
-            await db.prepare(`INSERT INTO ai_tasks (name, service, kind, sentence, builtin, workflow, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (name) DO UPDATE SET kind = excluded.kind, sentence = excluded.sentence, builtin = excluded.builtin, workflow = excluded.workflow, updated_at = excluded.updated_at`)
-                .run(body.name, service, body.kind, body.sentence, JSON.stringify(c), workflow, iso(clock.now()));
-            await registry.audit(service, 'task.register', 'task', body.name, { metadata: { kind: body.kind } });
+            const before = await task(body.name);
+            const nextTags = tags || before?.tags || [];
+            const category = body.category || (before?.kind === body.kind && tags === null ? before.category : categoryFor(body.name, body.kind, nextTags));
+            await db.prepare(`INSERT INTO ai_tasks (name, service, kind, category, tags, sentence, builtin, workflow, updated_at)
+                VALUES (?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET
+                kind = excluded.kind, category = excluded.category, tags = excluded.tags, sentence = excluded.sentence,
+                builtin = excluded.builtin, workflow = excluded.workflow, updated_at = excluded.updated_at`)
+                .run(body.name, service, body.kind, category, JSON.stringify(nextTags), body.sentence, JSON.stringify(c), workflow, iso(clock.now()));
+            await registry.audit(service, 'task.register', 'task', body.name, { metadata: { kind: body.kind, before, after: await task(body.name) } });
         });
         return task(body.name);
     }
@@ -235,6 +269,73 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
             cachedAt = clock.now();
         }
         return structuredClone(cached);
+    }
+
+    async function categoryDefaults() {
+        if (!cachedCategories || clock.now() - categoriesAt >= CACHE_MS) {
+            const rows = await db.prepare('SELECT category, model, quality FROM ai_category_defaults ORDER BY category').all();
+            cachedCategories = Object.fromEntries(rows.map(({ category, model, quality }) => [category, { model, quality }]));
+            categoriesAt = clock.now();
+        }
+        return structuredClone(cachedCategories);
+    }
+
+    async function putCategoryDefaults(body, actor) {
+        const values = body?.defaults;
+        if (!values || typeof values !== 'object' || Array.isArray(values)) {
+            throw new AiError(422, 'defaults.invalid', 'defaults must be an object keyed by category');
+        }
+        const entries = Object.entries(values).sort(([a], [b]) => a.localeCompare(b));
+        for (const [category, value] of entries) {
+            if (!CATEGORIES.includes(category) || !value || !QUALITY.includes(value.quality)
+                || typeof value.model !== 'string' || !MODEL_RE.test(value.model)
+                || Object.keys(value).some((key) => key !== 'model' && key !== 'quality')) {
+                throw new AiError(422, 'defaults.invalid', 'category defaults need a category, model and quality');
+            }
+            if (category === 'search') checkSearchChoice('search', built(value.model));
+            else if (value.model.startsWith('search/')) throw new AiError(422, 'defaults.invalid', 'search engines only serve search tasks');
+        }
+        await db.tx(async () => {
+            for (const [category, value] of entries) {
+                // Take the row lock even for a category being configured for the first time.
+                const inserted = await db.prepare(`INSERT INTO ai_category_defaults (category, model, quality, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?) ON CONFLICT (category) DO NOTHING RETURNING category`)
+                    .get(category, value.model, value.quality, actor, iso(clock.now()));
+                let before = null;
+                if (!inserted) {
+                    before = await db.prepare('SELECT model, quality FROM ai_category_defaults WHERE category = ? FOR UPDATE').get(category);
+                    await db.prepare('UPDATE ai_category_defaults SET model = ?, quality = ?, updated_by = ?, updated_at = ? WHERE category = ?')
+                        .run(value.model, value.quality, actor, iso(clock.now()), category);
+                }
+                if (before?.model !== value.model || before?.quality !== value.quality) {
+                    await registry.audit(actor, 'category.defaults', 'category', category, { metadata: { before, after: value } });
+                }
+            }
+        });
+        cachedCategories = null;
+        return categoryDefaults();
+    }
+
+    async function categories() {
+        const [settings, registered] = await Promise.all([categoryDefaults(), tasks()]);
+        return Promise.all(CATEGORIES.map(async (category) => {
+            const measured = await categoryModel(category);
+            const owner = settings[category];
+            return {
+                category,
+                model: measured?.model || owner?.model || (['image', 'search'].includes(category) ? null : 'openvibe/auto'),
+                quality: owner?.quality || categoryQuality(category),
+                source: measured ? 'measurement' : owner ? 'owner' : 'builtin',
+                measurement: measured,
+                tasks: registered.filter((t) => t.category === category).map((t) => t.name),
+            };
+        }));
+    }
+
+    async function taskQuality(name, knownTask) {
+        const t = knownTask || await task(name);
+        if (!t) return null;
+        return (await categoryDefaults())[t.category]?.quality || categoryQuality(t.category);
     }
 
     async function putDefaults(body, actor) {
@@ -288,25 +389,33 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
             // A workflow without a registered task resolves as one: the caller may use any workflow.
             const wf = await registry.activeWorkflow(name);
             if (!wf) throw new AiError(404, 'task.not_found', `unknown task ${name}`);
-            t = { name, kind: wf.steps.some((s) => s.kind === 'image') ? 'image' : 'text', sentence: wf.name, default: built(), workflow: name };
+            const kind = wf.steps.some((s) => s.kind === 'image') ? 'image' : 'text';
+            t = { name, kind, category: categoryFor(name, kind), tags: [], sentence: wf.name, default: built(), workflow: name };
         }
         const owner = (await defaults())[name] || null;
         const saved = subject ? await db.prepare('SELECT choice FROM ai_task_choices WHERE subject = ? AND task = ?').get(subject, name) : null;
         const prefs = subject && preferences ? await preferences.get(subject) : null;
         const perKind = prefs && prefs.defaults ? prefs.defaults[t.kind] : null;
         const fromOwner = (owner && (t.kind === 'image' && owner.image_model ? owner.image_model : subject ? owner.signed_in : owner.signed_out)) || null;
+        const category = (await categoryDefaults())[t.category];
+        const canUseCategory = !explicit && !saved && (!perKind || perKind === 'auto') && !fromOwner;
+        const measured = canUseCategory ? await categoryModel(t.category) : null;
+        const fromCategory = measured?.model || category?.model;
+        const categoryFallback = category?.model ? built(category.model) : t.default;
         const picked = explicit ? { value: choice(explicit), why: 'run' }
             : saved ? { value: JSON.parse(saved.choice), why: 'saved' }
                 : perKind && perKind !== 'auto' ? { value: built(perKind), why: 'kind' }
                     : fromOwner ? { value: fromOwner, why: 'owner' }
-                        : { value: t.default, why: 'builtin' };
+                        : canUseCategory && fromCategory ? { value: built(fromCategory), why: 'category' }
+                            : { value: t.default, why: 'builtin' };
         checkSearchChoice(t.kind, picked.value);
         if (picked.value.source !== 'openvibe' && !subject) throw new AiError(401, 'choice.sign_in', 'sign in to use your keys or machines');
         if (prefs && prefs.only_my_keys && picked.value.source === 'openvibe') throw new AiError(422, 'ai.needs_key', 'only_my_keys is on; choose one of your keys or machines');
         return {
-            task: t, choice: picked.value, why: picked.why, only_my_keys: Boolean(prefs && prefs.only_my_keys),
+            task: t, choice: picked.value, why: picked.why, quality: owner?.effort || category?.quality || categoryQuality(t.category),
+            category_source: picked.why === 'category' ? (measured ? 'measurement' : 'owner') : null, only_my_keys: Boolean(prefs && prefs.only_my_keys),
             // A fallback is the owner's list, so it applies only when the owner's default supplied the choice.
-            fallbacks: picked.why === 'owner' ? owner.fallbacks : [],
+            fallbacks: picked.why === 'owner' ? owner.fallbacks : measured && measured.model !== categoryFallback.model ? [categoryFallback] : [],
             max_cost_usd: owner ? owner.max_cost_usd : null,
             search_engines: owner ? owner.search_engines : [],
             // image.picture's two modes: the owner's model is the make switch (null = off), and the cap and
@@ -377,7 +486,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
             }
         }
         const owner = (await defaults())[name];
-        const recommended = owner ? (subject ? owner.signed_in : owner.signed_out) : resolved.task.default;
+        const recommended = owner ? (subject ? owner.signed_in : owner.signed_out) : resolved.why === 'category' ? resolved.choice : resolved.task.default;
         // A dynamic choice (openvibe/auto, openvibe/cheapest) shows the cheapest priced model it may use, so the chip
         // names a real model before it runs; the run itself still goes through the router.
         const priced = options.openvibe.filter((o) => o.price_estimate_usd != null && !o.adult).sort((a, b) => a.price_estimate_usd - b.price_estimate_usd);
@@ -387,7 +496,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         return { ...resolved, choice: concrete(resolved.choice), picked: resolved.choice, recommended: concrete(recommended), options, adult };
     }
 
-    return { seed, tasks, task, register, defaults, putDefaults, save, resolve, get };
+    return { seed, tasks, task, register, defaults, putDefaults, categoryDefaults, putCategoryDefaults, categories, taskQuality, save, resolve, get };
 }
 
-module.exports = { createChoices, choice, defaultValue, SEEDS, KINDS, SOURCES };
+module.exports = { createChoices, choice, defaultValue, SEEDS, KINDS, SOURCES, CATEGORIES };

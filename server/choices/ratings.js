@@ -5,14 +5,17 @@
 // too; past that the last rows answer at once while one read runs behind them; even the very first read is waited for
 // 300 ms at most, and a sheet without ratings is shown without them.
 const FIRST_WAIT_MS = 300;
-function createRatings({ fetchImpl = globalThis.fetch, clock = { now: () => Date.now() }, firstWaitMs = FIRST_WAIT_MS } = {}) {
+function createRatings({
+    fetchImpl = globalThis.fetch, clock = { now: () => Date.now() }, firstWaitMs = FIRST_WAIT_MS,
+    url = 'https://openvibe.report/api/v1/ai/leaderboard?limit=1000', select = (body) => body.rows, ttl = 120000,
+} = {}) {
     let rows = [], at = 0, pending = null;
     const refresh = () => {
         if (!pending) {
             pending = (async () => {
                 try {
-                    const res = await fetchImpl('https://openvibe.report/api/v1/ai/leaderboard?limit=1000', { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
-                    if (res.ok) { const body = await res.json(); rows = Array.isArray(body.rows) ? body.rows : rows; }
+                    const res = await fetchImpl(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
+                    if (res.ok) { const next = select(await res.json()); rows = Array.isArray(next) ? next : rows; }
                 } catch { /* measurements are optional */ }
                 at = clock.now();
                 return rows;
@@ -21,7 +24,7 @@ function createRatings({ fetchImpl = globalThis.fetch, clock = { now: () => Date
         return pending;
     };
     return async () => {
-        if (at && clock.now() - at < 120000) return rows;
+        if (at && clock.now() - at < ttl) return rows;
         const p = refresh();
         if (at) { p.catch(() => {}); return rows; }
         let timer;
@@ -29,4 +32,38 @@ function createRatings({ fetchImpl = globalThis.fetch, clock = { now: () => Date
         try { return await Promise.race([p, soon]); } finally { clearTimeout(timer); }
     };
 }
-module.exports = { createRatings };
+// Exchange uses the same arena boards and minimum game count. The row category must match the request;
+// a global rating or an empty category cannot substitute for measurement of the requested work.
+const ARENA_CATEGORIES = { writing: 'writing', coding: 'code', chat: 'chat', reasoning: 'reasoning', translating: 'translation' };
+
+function createCategoryModel({ catalog, registry, fetchImpl, clock, benchUrl = 'https://bench.openvibe.services' }) {
+    const { managedAccessAllowed } = require('../providers/model-catalog');
+    const { memo } = require('../api/exchange');
+    const managedModels = memo(async () => {
+        const [{ models }, providers] = await Promise.all([catalog.models({ kind: 'chat' }), registry.listProviders()]);
+        const allowed = new Set(providers.filter((p) => p.status === 'active' && managedAccessAllowed(p)).map((p) => p.key));
+        return new Set(models.filter((m) => !m.uncensored && m.offers.some((o) => allowed.has(o.provider))).map((m) => m.canonical));
+    }, 60000, clock);
+    const boards = new Map(Object.entries(ARENA_CATEGORIES).map(([category, arena]) => [
+        category, createRatings({
+            fetchImpl, clock, ttl: 60000,
+            url: `${benchUrl}/api/v1/boards/chat.arena?category=${arena}`,
+            select: ({ board }) => (board?.rows || []).slice(0, 1000)
+                .filter((row) => row?.category === arena && row.games >= 20 && Number.isFinite(row.elo) && typeof row.subject === 'string')
+                .sort((a, b) => b.elo - a.elo || a.subject.localeCompare(b.subject)),
+        }),
+    ]));
+    return async (category) => {
+        const rows = await boards.get(category)?.();
+        if (!rows?.length) return null;
+        try {
+            const managed = await managedModels();
+            const row = rows.find((entry) => managed?.has(entry.subject));
+            return row ? { model: row.subject, elo: row.elo, games: row.games } : null;
+        } catch {
+            return null;
+        }
+    };
+}
+
+module.exports = { createRatings, createCategoryModel };
