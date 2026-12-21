@@ -172,14 +172,16 @@ async function shutdown(code = 0) {
 
 function runExitFinalizers(code, run) {
     let diagnostics = '';
-    let finalCode = code;
+    let nestedCode = null;
     let exitRequested = false;
     const savedExit = process.exit;
+    process.exitCode = code;
     process.exit = function finalizerExit(requested) {
         exitRequested = true;
-        finalCode = requested === undefined
+        nestedCode = requested === undefined
             ? (Number.isInteger(process.exitCode) ? process.exitCode : 0)
             : (Number(requested) || 0);
+        process.exitCode = nestedCode;
         throw FINALIZER_EXIT;
     };
     const listeners = process.listeners('exit').slice();
@@ -187,7 +189,7 @@ function runExitFinalizers(code, run) {
         fileContext.run(run, () => {
             for (const listener of listeners) {
                 try {
-                    listener.call(process, finalCode);
+                    listener.call(process, code);
                 } catch (err) {
                     if (err === FINALIZER_EXIT) break;
                     diagnostics += `\n${err && err.stack ? err.stack : String(err)}\n`;
@@ -200,7 +202,16 @@ function runExitFinalizers(code, run) {
     for (const listener of listeners) {
         if (!persistentExitListeners.has(listener)) process.removeListener('exit', listener);
     }
-    return { diagnostics, code: finalCode, exitRequested };
+    const finalCode = exitRequested
+        ? nestedCode
+        : (Number.isInteger(process.exitCode) ? process.exitCode : code);
+    return { diagnostics, code: finalCode };
+}
+
+function removeFileBeforeExitListeners() {
+    for (const listener of process.listeners('beforeExit')) {
+        if (!persistentBeforeExitListeners.has(listener)) process.removeListener('beforeExit', listener);
+    }
 }
 
 function finish(code = null, extra = '') {
@@ -215,9 +226,10 @@ function finish(code = null, extra = '') {
     process.argv = realArgv.slice();
     cleanupResources();
     const finals = runExitFinalizers(exitCode, run);
+    removeFileBeforeExitListeners();
     if (finals.diagnostics) capture += finals.diagnostics;
-    if (finals.exitRequested) exitCode = finals.code;
-    else if (finals.diagnostics && natural && exitCode === 0) exitCode = 1;
+    exitCode = finals.code;
+    if (finals.diagnostics && natural && exitCode === 0) exitCode = 1;
     capture += captureDecoders[0].end() + captureDecoders[1].end();
     resetCaptureDecoders();
     const output = capture;
@@ -245,6 +257,11 @@ function hasPendingReferencedResources() {
             if (im._destroyed === true) continue;
             if (typeof im.hasRef !== 'function' || im.hasRef()) return true;
         } catch { /* already gone */ }
+    }
+    if (typeof process._getActiveRequests === 'function') {
+        for (const request of process._getActiveRequests()) {
+            if (request) return true;
+        }
     }
     if (typeof process._getActiveHandles === 'function') {
         for (const handle of process._getActiveHandles()) {
@@ -280,9 +297,11 @@ function scheduleBeforeExitCheck(run) {
     internalCheckHandle = handle;
 }
 
-process.on('beforeExit', () => {
+function onWorkerBeforeExit() {
     if (current) scheduleBeforeExitCheck(current);
-});
+}
+process.on('beforeExit', onWorkerBeforeExit);
+const persistentBeforeExitListeners = new Set(process.listeners('beforeExit'));
 
 function handledProcessError(reason, label) {
     const owner = fileContext.getStore();
