@@ -75,7 +75,9 @@ instead of flooding a queue. Operators disposition a case — `acknowledged`, `d
 with who, when and a note — at `POST /api/v1/admin/console/abuse-review/:id/disposition` (provider-manage
 cap, the same write cap as the rest of the console); `GET /api/v1/admin/console/abuse-review?status=`
 lists them under the usage-read cap, and the disposition itself lands in the audit log as
-`abuse.review_disposed`. A signal that recurs after disposition opens a fresh case. The cases hold the
+`abuse.review_disposed`. Only a signal with an event time strictly after disposition opens or updates a fresh case. A delayed event
+dated at or before the disposition still has its legacy audit entry; it cannot change the reviewed
+case or count against a successor. The cases hold the
 same ASN-and-counts facts as the audit row, never an address, device id or prompt.
 
 The review queue is best effort, separate from the throttle audit. PostgreSQL uses one bounded review worker and

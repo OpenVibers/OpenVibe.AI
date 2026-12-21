@@ -81,6 +81,7 @@ t.test('a throttle opens one case; repeats fold in; disposition closes it and is
     assert.strictEqual(review.cases[0].status, 'acknowledged');
     assert.deepStrictEqual(review.counts, { acknowledged: 1 });
 
+    now++; // This is a new observation after the recorded millisecond boundary.
     await throttleOnce(abuse, 'a');
     review = await abuse.reviewCases({});
     const open = review.cases.filter((c) => c.status === 'open');
@@ -153,7 +154,7 @@ t.test('the console routes list cases and record a disposition under the write c
     }
 });
 
-t.test('concurrent first events open exactly one case per signal (null ASN/tier included); disposition races stay consistent', async () => {
+t.test('concurrent first events open exactly one case per signal (null ASN/tier included)', async () => {
     await clear();
     const abuse = makeAbuse();
     const fire = () => abuse._test.audit('abuse.throttled', { reason: 'velocity', kind: 'asn', asn: null, tier: null, hosting: true, trace: 't1' });
@@ -168,28 +169,6 @@ t.test('concurrent first events open exactly one case per signal (null ASN/tier 
     assert.strictEqual(open.length, 1, 'exactly one open case for the null-ASN signal under concurrency');
     assert.strictEqual(open[0].events, 10, 'all ten concurrent events folded into the one case');
     assert.strictEqual(open[0].hosting, true, 'latest facts are kept on fold-in');
-    const caseId = open[0].id;
-    const [disp] = await Promise.allSettled([
-        abuse.disposeCase({ id: caseId, status: 'dismissed', by: 'usr_operator' }),
-        fire(),
-    ]);
-    // The racing event's case write is bounded (250 ms race in audit): poll until it lands. Two consistent
-    // outcomes exist: the event folds into the case before the disposition locks (closed case carries all
-    // 11 events, nothing open), or the disposition lands first and the event opens a fresh case. Either
-    // way: at most one open case, and no event is ever lost.
-    for (let i = 0; i < 100; i++) {
-        review = await abuse.reviewCases({});
-        const total = review.cases.reduce((n, c) => n + c.events, 0);
-        if (total >= 11) break;
-        await new Promise((r) => setTimeout(r, 25));
-    }
-    const openAfter = review.cases.filter((c) => c.status === 'open');
-    assert.ok(openAfter.length <= 1, 'at most one open case survives the disposition race');
-    assert.strictEqual(review.cases.reduce((n, c) => n + c.events, 0), 11, 'no event lost in the race');
-    const closed = review.cases.find((c) => c.id === caseId);
-    assert.ok(['dismissed', 'open'].includes(closed.status), 'the raced case is either disposed or still (only) open');
-    if (closed.status === 'dismissed' && openAfter.length) assert.notStrictEqual(openAfter[0].id, caseId, 'a post-disposition event opened a fresh case');
-    assert.strictEqual(disp.status, 'fulfilled', 'the disposition itself succeeds against the open case');
 });
 
 t.test('disposition: exact ids only, re-disposition conflicts, audit failure rolls back, retention prunes disposed cases', async () => {
@@ -329,7 +308,8 @@ t.test('the optional backlog is bounded and does not submit parallel work under 
     const began = pending(), release = pending(), warnings = [];
     let writes = 0;
     const reviewDb = { tx: (fn) => fn({ prepare: (sql) => ({ async get() {
-        if (sql.includes('set_config')) return null;
+        if (sql.includes('set_config') || sql.includes('pg_advisory_xact_lock') || sql.startsWith('SELECT 1 FROM abuse_review_cases')) return null;
+        assert.ok(sql.startsWith('INSERT INTO abuse_review_cases'), 'count actual writes, not optional guard queries');
         writes++; began.resolve();
         await release.promise;
         return { id: 1 };
@@ -351,12 +331,141 @@ t.test('the optional backlog is bounded and does not submit parallel work under 
     } finally { release.resolve(); await abuse.stopReview?.(); }
 });
 
+// Open-case selection may see either worker's queued write first. Hold the old observations
+// outside the real transaction, not inside the SQL result. A second process-shaped handle
+// provides the ordinary console disposition while the first worker's write is still pending.
+for (const mode of ['embedded', 'dedicated']) for (const successorFirst of [false, true]) {
+    t.test(mode + ' considers event time when delayed events write ' + (successorFirst ? 'after' : 'before') + ' a successor', async () => {
+        await clear();
+        const atStart = now, cutoff = atStart + 200, freshAt = cutoff + 50, newestAt = freshAt + 40;
+        const observe = (abuse, when, trace, accounts, flags = {}) => {
+            now = when;
+            return abuse._test.audit('abuse.throttled', { ...facts, ...flags, trace, accounts });
+        };
+        const original = makeAbuse();
+        const entered = pending(), release = pending(), drained = pending();
+        let completed = 0;
+        const reviewDb = mode === 'dedicated' ? {
+            async tx(fn, options) {
+                entered.resolve();
+                await release.promise;
+                try { return await tdb.db.tx(fn, options); }
+                finally { if (++completed === 2) drained.resolve(); }
+            },
+        } : null;
+        const delayed = makeAbuse({}, { reviewDb });
+        const listed = async () => (await original.reviewCases()).cases;
+        try {
+            await observe(original, atStart, 'original-first', 1, { hosting: true });
+            await observe(original, atStart + 35, 'original-last', 2, { shared: true });
+            const before = (await listed())[0];
+            assert.strictEqual(before.events, 2, 'the observed pre-disposition events fold before review');
+            assert.strictEqual(before.trace, 'original-last');
+            await observe(delayed, cutoff - 10, 'not-yet-written', 70, { hosting: true });
+            await observe(delayed, cutoff, 'same-millisecond', 80, { hosting: true });
+            if (reviewDb) await bounded(entered.promise, 'dedicated worker did not reach the hold');
+
+            now = cutoff;
+            const decision = await original.disposeCase({
+                id: before.id, status: 'dismissed', by: 'usr_operator', note: 'checked these facts', trace: 'decision-audit',
+            });
+            assert.strictEqual(decision.reviewed_at, new Date(cutoff).toISOString());
+
+            if (successorFirst) {
+                await observe(original, freshAt, 'fresh-trace', 3, { shared: true });
+            }
+            const beforeDelayed = await listed();
+            const savedReview = beforeDelayed.find((r) => r.id === before.id);
+            assert.deepStrictEqual(savedReview, {
+                ...before, status: 'dismissed', note: 'checked these facts', reviewed_by: 'usr_operator', reviewed_at: decision.reviewed_at,
+            }, 'the reviewed facts and decision form one snapshot');
+
+            release.resolve();
+            if (reviewDb) await bounded(drained.promise, 'dedicated worker did not finish both delayed events');
+            else await delayed.reviewCases();
+            assert.deepStrictEqual(await listed(), beforeDelayed, 'older and equal events change neither the reviewed case nor any successor');
+            if (!successorFirst) await observe(original, freshAt, 'fresh-trace', 3, { shared: true });
+            await observe(original, newestAt, null, 4, { hosting: true });
+            const [successor, reviewed] = await listed();
+            assert.notStrictEqual(successor.id, before.id);
+            assert.deepStrictEqual([successor.status, successor.events, successor.first_at, successor.last_at,
+                successor.hosting, successor.shared, successor.trace, successor.accounts],
+                ['open', 2, new Date(freshAt).toISOString(), new Date(newestAt).toISOString(), true, false, 'fresh-trace', 4],
+                'only genuinely newer observations enter the successor and keep per-field latest facts');
+            assert.deepStrictEqual(reviewed, savedReview);
+            assert.deepStrictEqual(audits.filter((a) => a[1] === 'abuse.throttled').map((a) => a[4].trace),
+                ['original-first', 'original-last', 'not-yet-written', 'same-millisecond', 'fresh-trace', null],
+                'all signals remain in the existing audit irrespective of review-write order');
+            assert.strictEqual(audits.filter((a) => a[1] === 'abuse.review_disposed' && a[4].trace === 'decision-audit').length, 1);
+        } finally {
+            release.resolve();
+            await delayed.stopReview?.();
+            await original.stopReview?.();
+            now = atStart;
+        }
+    });
+}
+
+t.test('a worker writing during a disposition decides against its committed boundary', async () => {
+    await clear();
+    const atStart = now;
+    const dispositionWriting = pending(), releaseDisposition = pending(), workerWriting = pending(), drained = pending();
+    const pg = process.env.AI_TEST_STORE === 'pg';
+    const operator = makeAbuse({}, { registry: { async audit(...args) {
+        if (args[1] === 'abuse.review_disposed') {
+            dispositionWriting.resolve();
+            await releaseDisposition.promise;
+        }
+        await registry.audit(...args);
+    } } });
+    // On native PostgreSQL, let the worker issue its first actual query while the disposition's
+    // transaction is open. The single-connection embedded fixture instead queues the transaction.
+    const reviewDb = { async tx(fn, options) {
+        if (!pg) workerWriting.resolve();
+        try {
+            return await tdb.db.tx((tx) => fn({ prepare(sql) {
+                const stmt = tx.prepare(sql);
+                if (!pg || sql.includes('set_config')) return stmt;
+                return { get(...args) {
+                    const result = stmt.get(...args);
+                    workerWriting.resolve();
+                    return result;
+                } };
+            } }), options);
+        } finally { drained.resolve(); }
+    } };
+    const worker = makeAbuse({}, { reviewDb });
+    let disposition;
+    try {
+        await operator._test.audit('abuse.throttled', { ...facts, trace: 'first' });
+        const open = (await operator.reviewCases()).cases[0];
+        now = atStart + 100;
+        disposition = operator.disposeCase({ id: open.id, status: 'acknowledged', by: 'usr_operator' });
+        await bounded(dispositionWriting.promise, 'disposition did not write inside its transaction');
+        await worker._test.audit('abuse.throttled', { ...facts, trace: 'during-disposition' });
+        await bounded(workerWriting.promise, 'worker did not reach its write while the decision was uncommitted');
+        releaseDisposition.resolve();
+        await bounded(disposition, 'disposition did not commit');
+        await bounded(drained.promise, 'worker did not finish after the decision committed');
+        const { cases, counts } = await operator.reviewCases();
+        assert.deepStrictEqual(counts, { acknowledged: 1 });
+        assert.deepStrictEqual([cases[0].id, cases[0].events, cases[0].trace], [open.id, 1, 'first']);
+        assert.ok(audits.some((a) => a[1] === 'abuse.throttled' && a[4].trace === 'during-disposition'));
+    } finally {
+        releaseDisposition.resolve();
+        if (disposition) await disposition.catch(() => {});
+        await worker.stopReview?.();
+        await operator.stopReview?.();
+        now = atStart;
+    }
+});
+
 t.test('ordinary overlapping upserts preserve earliest time, latest booleans and each latest known optional fact', async () => {
     await clear();
     const abuse = makeAbuse();
-    const write = (day, extra) => abuse._test.writeReviewCase(tdb.db, {
+    const write = (day, extra) => tdb.db.tx((tx) => abuse._test.writeReviewCase(tx, {
         ...facts, action: 'abuse.throttled', at: at(day), ...extra,
-    });
+    }));
     try {
         const latest = await write(8, { hosting: true, shared: true, trace: 'latest-known-trace', accounts: 8 });
         await Promise.all([

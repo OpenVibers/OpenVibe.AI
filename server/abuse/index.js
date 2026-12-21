@@ -440,8 +440,26 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
     /** The operator console page's read: recent events, today's counters and the current signal sizes. */
     const REVIEW_STATUSES = ['acknowledged', 'dismissed', 'escalated'];
 
+    // Per-signal DB transaction lock, shared by the worker and a console disposition. Check the
+    // committed cutoff only after taking it: an open-only upsert can see an event before the review
+    // commits, then insert a new open case after it. Keep the lock order signal, then case row.
+    async function lockReviewSignal(handle, signal) {
+        await handle.prepare("SELECT pg_advisory_xact_lock(hashtext('ai.abuse-review'), hashtext(?))").get(signal);
+    }
+
     /** The case key and event tally are atomic; arrival order is not the priority for facts. */
     async function writeReviewCase(handle, { action, reason, kind, asn, hosting, tier, shared, accounts, trace, at }) {
+        const reviewKind = String(kind || action);
+        const reviewAsn = asn == null ? null : Number(asn);
+        // Match the stored generated signal_key (0112) for all NULL and non-NULL buckets.
+        const signal = [reason, reviewKind, reviewAsn ?? -1, tier ?? ''].join('|');
+        await lockReviewSignal(handle, signal);
+        const reviewed = await handle.prepare(
+            'SELECT 1 FROM abuse_review_cases WHERE signal_key = ? AND folded_into IS NULL AND reviewed_at >= ? LIMIT 1'
+        ).get(signal, at);
+        // The legacy audit retains the event. It must not rewrite a reviewed snapshot or count
+        // against its successor. Equal millisecond timestamps cannot prove a recurrence.
+        if (reviewed) return null;
         const out = await handle.prepare(`INSERT INTO abuse_review_cases
             (kind, reason, asn, tier, hosting, shared, accounts, trace, status, events, first_at, last_at, accounts_at, trace_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?)
@@ -460,7 +478,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
                     THEN EXCLUDED.accounts ELSE abuse_review_cases.accounts END,
                 accounts_at = GREATEST(abuse_review_cases.accounts_at, EXCLUDED.accounts_at)
             RETURNING id`)
-            .get(String(kind || action), reason, asn == null ? null : Number(asn), tier, hosting ? 1 : 0, shared ? 1 : 0,
+            .get(reviewKind, reason, reviewAsn, tier, hosting ? 1 : 0, shared ? 1 : 0,
                 accounts == null ? null : Number(accounts), trace, at, at, accounts == null ? null : at, trace == null ? null : at);
         return out ? Number(out.id) : null;
     }
@@ -534,7 +552,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         if (!reviewWorker && reviewBacklog.length) {
             reviewWorker = (async () => {
                 for (let n = reviewBacklog.length; n > 0; n--) {
-                    await persistReview(reviewBacklog.shift(), (fn) => fn(db));
+                    await persistReview(reviewBacklog.shift(), (fn) => db.tx(fn));
                 }
             })().finally(() => { backlogFull = false; reviewWorker = null; });
         }
@@ -600,13 +618,15 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         // case can be disposed (a second disposition conflicts instead of silently rewriting history), and
         // an audit failure rolls the disposition back — no half-recorded review decision.
         await flushEmbeddedReview();
-        const result = await db.tx(async () => {
-            const row = await db.prepare('SELECT * FROM abuse_review_cases WHERE id = ? AND folded_into IS NULL FOR UPDATE').get(caseId);
+        const result = await db.tx(async (tx) => {
+            const target = await tx.prepare('SELECT signal_key FROM abuse_review_cases WHERE id = ? AND folded_into IS NULL').get(caseId);
+            if (target) await lockReviewSignal(tx, target.signal_key);
+            const row = target && await tx.prepare('SELECT status FROM abuse_review_cases WHERE id = ? AND folded_into IS NULL FOR UPDATE').get(caseId);
             if (!row) { const err = new Error('no such abuse review case'); err.status = 404; err.code = 'abuse.review_not_found'; throw err; }
             if (row.status !== 'open') { const err = new Error(`case ${caseId} is already ${row.status}`); err.status = 409; err.code = 'abuse.review_conflict'; throw err; }
             const at = iso(now());
             const cleanNote = note == null ? null : String(note).slice(0, 2000);
-            const updated = await db.prepare(`UPDATE abuse_review_cases SET status = ?, note = ?, reviewed_by = ?, reviewed_at = ?
+            const updated = await tx.prepare(`UPDATE abuse_review_cases SET status = ?, note = ?, reviewed_by = ?, reviewed_at = ?
                 WHERE id = ? AND status = 'open' RETURNING id, note`).get(status, cleanNote, by, at, caseId);
             if (!updated) { const err = new Error(`case ${caseId} is already disposed`); err.status = 409; err.code = 'abuse.review_conflict'; throw err; }
             if (registry && typeof registry.audit === 'function') {
