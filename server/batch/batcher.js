@@ -389,7 +389,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
 
     /** Claim one submitted provider batch: the claim is the database's, so two workers never share one. */
     async function claimJob() {
-        const until = new Date(clock.now() + Math.max(1000, Number(settings.claimTtlMs) || 0)).toISOString();
+        const until = new Date(clock.now() + Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString();
         const at = iso();
         const row = await db.prepare(`UPDATE provider_batches SET claimed_until = ?, claimed_by = ?, updated_at = ?
             WHERE id = (
@@ -415,7 +415,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             // provider batch (a re-route that was interrupted) goes back to 'queued', so the deadline
             // is looked at again instead of waiting for a job that does not exist.
             await db.prepare("UPDATE batch_queue SET status = CASE WHEN job_id IS NULL THEN 'queued' ELSE 'submitted' END, updated_at = ? WHERE status = 'settling' AND updated_at <= ?")
-                .run(iso(), new Date(clock.now() - Math.max(1000, Number(settings.claimTtlMs) || 0)).toISOString());
+                .run(iso(), new Date(clock.now() - Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString());
             const job = await claimJob();
             if (!job) return { skipped: 'no batch' };
             const adapter = await adapterFor(job.provider);
@@ -614,7 +614,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
 
     function start() {
         if (timer) return timer;
-        const every = Math.max(5000, Number(settings.pollMs) || 60000);
+        const every = Math.max(10, Number(settings.pollMs) || 60000);   // the production floor lives in config.js (batch.native.pollMs)
         timer = setInterval(() => { runOnce().catch(() => {}); }, every);
         timer.unref?.();
         return timer;
