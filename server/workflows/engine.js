@@ -38,6 +38,7 @@ const { buildBody, buildCompleteBody } = require('../providers/openai');
 const { PROVIDERS: ENGINES } = require('../research');
 const fileInputs = require('../file-inputs');
 const filesOut = require('../artifacts');
+const { isBlogDraft } = require('../choices/draft-policy');
 
 /** The last user message's text, for the queue's own record of what one item asks (never sent as-is). */
 function lastUserText(messages) {
@@ -166,13 +167,11 @@ function batchExec(b, result) {
     };
 }
 
-const LONG_DRAFT_WORKFLOWS = new Set(['blog.draft_post', 'content.devblog']);
-
 function llmOutputLimit(workflow, input, prepared, params, route, ctx) {
     const explicit = input.max_tokens;
     const preparedLimit = prepared.max_tokens;
     const fallback = params.max_tokens || route.max_output_tokens || 400;
-    if (LONG_DRAFT_WORKFLOWS.has(workflow) && ctx.effortPolicy?.effort_resolved === 'max'
+    if (isBlogDraft(workflow) && ctx.effortPolicy?.effort_resolved === 'max'
         && ctx.taskChoice?.quality === 'max' && !explicit && !preparedLimit) {
         return Math.max(16000, Math.round(fallback));
     }

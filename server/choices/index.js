@@ -10,6 +10,7 @@
  */
 const { AiError, iso } = require('../util');
 const { PROVIDERS: ENGINES } = require('../research');
+const { isBlogDraft } = require('./draft-policy');
 
 const KINDS = ['text', 'code', 'vision', 'image', 'search'];
 const CATEGORIES = ['writing', 'coding', 'reasoning', 'chat', 'summarizing', 'translating', 'vision', 'image', 'search'];
@@ -31,7 +32,7 @@ function categoryFor(name, kind, tags = []) {
     return tags.find((tag) => CATEGORIES.includes(tag) && !['vision', 'image', 'search'].includes(tag)) || 'chat';
 }
 
-const categoryQuality = (category) => category === 'writing' ? 'max' : null;
+const builtinTaskQuality = (workflow) => isBlogDraft(workflow) ? 'max' : null;
 
 const SOURCES = ['openvibe', 'keys', 'machines'];
 const GENERAL = ['ai.generate', 'ai.complete', 'ai.image', 'image.picture', 'research.gather'];
@@ -329,7 +330,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
             return {
                 category,
                 model: measured?.model || owner?.model || (['image', 'search'].includes(category) ? null : 'openvibe/auto'),
-                quality: owner?.quality || categoryQuality(category),
+                quality: owner?.quality || null,
                 source: measured ? 'measurement' : owner ? 'owner' : 'builtin',
                 measurement: measured,
                 tasks: registered.filter((t) => t.category === category).map((t) => t.name),
@@ -337,10 +338,10 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         }));
     }
 
-    async function taskQuality(name, knownTask) {
+    async function taskQuality(name, knownTask, workflow) {
         const t = knownTask || await task(name);
         if (!t) return null;
-        return (await categoryDefaults())[t.category]?.quality || categoryQuality(t.category);
+        return (await categoryDefaults())[t.category]?.quality || builtinTaskQuality(workflow || t.workflow);
     }
 
     async function putDefaults(body, actor) {
@@ -388,7 +389,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     }
 
     /** The resolved choice for a task: first match wins, and `why` says which step picked it. */
-    async function resolve(name, { subject = null, choice: explicit = null } = {}) {
+    async function resolve(name, { subject = null, choice: explicit = null, workflow = null } = {}) {
         let t = await task(name);
         if (!t) {
             // A workflow without a registered task resolves as one: the caller may use any workflow.
@@ -417,7 +418,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         if (picked.value.source !== 'openvibe' && !subject) throw new AiError(401, 'choice.sign_in', 'sign in to use your keys or machines');
         if (prefs && prefs.only_my_keys && picked.value.source === 'openvibe') throw new AiError(422, 'ai.needs_key', 'only_my_keys is on; choose one of your keys or machines');
         return {
-            task: t, choice: picked.value, why: picked.why, quality: owner?.effort || category?.quality || categoryQuality(t.category),
+            task: t, choice: picked.value, why: picked.why, quality: owner?.effort || category?.quality || builtinTaskQuality(workflow || t.workflow),
             category_source: picked.why === 'category' ? (measured ? 'measurement' : 'owner') : null, only_my_keys: Boolean(prefs && prefs.only_my_keys),
             // A fallback is the owner's list, so it applies only when the owner's default supplied the choice.
             fallbacks: picked.why === 'owner' ? owner.fallbacks : measured && measured.model !== categoryFallback.model ? [categoryFallback] : [],
