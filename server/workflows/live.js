@@ -23,18 +23,24 @@ const LANG = { type: 'string', pattern: '^(auto|[a-z]{2})$' };
 const STR = (n) => ({ type: 'string', maxLength: n });
 const CHAT_MESSAGE_ID = { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
 const CHAT_MOMENT_KINDS = ['clip', 'save', 'room', 'ai'];
-const CHAT_GLOBAL_OUTPUT = {
-    type: 'object', additionalProperties: false, required: ['recent_overview', 'memory', 'timeline'],
-    properties: {
-        recent_overview: { type: 'string' },
-        memory: { type: 'string' },
-        timeline: { type: 'array', items: {
-            type: 'object', additionalProperties: false, required: ['label', 'detail', 'mins_ago'],
-            properties: { label: { type: 'string' }, detail: { type: 'string' }, mins_ago: { type: 'integer' },
-                message_id: CHAT_MESSAGE_ID, kind: { enum: CHAT_MOMENT_KINDS } },
-        } },
-    },
-};
+function chatGlobalSchema(timeline, required = Object.keys(timeline)) {
+    return {
+        type: 'object', additionalProperties: false, required: ['recent_overview', 'memory', 'timeline'],
+        properties: {
+            recent_overview: { type: 'string' },
+            memory: { type: 'string' },
+            timeline: { type: 'array', items: { type: 'object', additionalProperties: false,
+                required, properties: timeline } },
+        },
+    };
+}
+
+const CHAT_MOMENT_TEXT = { label: { type: 'string' }, detail: { type: 'string' } };
+const CHAT_GLOBAL_LEGACY = chatGlobalSchema({ ...CHAT_MOMENT_TEXT, mins_ago: { type: 'integer' } });
+const CHAT_GLOBAL_SOURCED = chatGlobalSchema({ ...CHAT_MOMENT_TEXT, message_id: CHAT_MESSAGE_ID });
+const CHAT_GLOBAL_OUTPUT = chatGlobalSchema({ ...CHAT_MOMENT_TEXT, mins_ago: { type: 'integer' },
+    message_id: CHAT_MESSAGE_ID, kind: { type: 'string', enum: CHAT_MOMENT_KINDS } },
+    CHAT_GLOBAL_LEGACY.properties.timeline.items.required);
 
 // ── Templates ────────────────────────────────────────────
 const templates = [
@@ -181,7 +187,7 @@ const templates = [
         input_schema: { type: 'object' },
         output_schema: CHAT_GLOBAL_OUTPUT,
         system_prompt: "",
-        user_prompt: "You write the line a person reads when they arrive in this chat room (roughly the {{window_label}}). Work only from the RECENT chat below: never invent a topic, a person or an event. A room with nothing worth saying is quiet, and you say so by leaving the overview empty.\n\nReturn ONLY a JSON object, no prose, with exactly these keys:\n{\n  \"recent_overview\": \"TWO short sentences, plain prose, no label or preamble. The FIRST says the room's vibe in a few words and what it is about right now (for example: Playful and hyped: everyone is guessing what the robot does next.). The SECOND gives the specifics: who is driving the talk, and anything decided, asked or happening, in the room's own words. Never lead with how many messages, people or rooms there were: the page shows those. If there is nothing worth saying, leave it empty: the room is quiet; never invent a topic, a person or an event.\",\n  \"memory\": \"Condensed running notes about this community carried forward: recurring topics, regulars, running jokes, ongoing events/dramas. Update the PRIOR notes with anything new; keep it under ~1400 chars.\",\n  \"timeline\": [ {\"label\":\"short title\",\"detail\":\"one sentence\",\"mins_ago\": <integer: minutes before now this happened, read from the [Xm ago] markers on the messages>} ]  // 0-3 genuinely NOTABLE moments from THIS window (raids, milestones, big drama, memorable bits). Use [] if nothing stands out — do not invent.\n}\n\nPRIOR running notes (may be empty):\n\"\"\"{{prior_memory}}\"\"\"\n\nRecent timeline entries already recorded (avoid duplicating these):\n{{recent_labels}}{{#sourced}}\n\nFor each timeline item also return message_id (copy the exact number from its [message ID] marker) and kind (clip, save, room, or ai). Use only marked messages as the sources for timeline items.{{/sourced}}\n\nRECENT CHAT ({{count}} messages, oldest first):\n{{messages}}",
+        user_prompt: "You write the line a person reads when they arrive in this chat room (roughly the {{window_label}}). Work only from the RECENT chat below: never invent a topic, a person or an event. A room with nothing worth saying is quiet, and you say so by leaving the overview empty.\n\nReturn ONLY a JSON object, no prose, with exactly these keys:\n{\n  \"recent_overview\": \"TWO short sentences, plain prose, no label or preamble. The FIRST says the room's vibe in a few words and what it is about right now (for example: Playful and hyped: everyone is guessing what the robot does next.). The SECOND gives the specifics: who is driving the talk, and anything decided, asked or happening, in the room's own words. Never lead with how many messages, people or rooms there were: the page shows those. If there is nothing worth saying, leave it empty: the room is quiet; never invent a topic, a person or an event.\",\n  \"memory\": \"Condensed running notes about this community carried forward: recurring topics, regulars, running jokes, ongoing events/dramas. Update the PRIOR notes with anything new; keep it under ~1400 chars.\",\n  \"timeline\": [ {\"label\":\"short title\",\"detail\":\"one sentence\"{{#sourced}},\"message_id\": <integer from a [message ID] marker>{{/sourced}}{{^sourced}},\"mins_ago\": <integer: minutes before now this happened, read from the [Xm ago] markers on the messages>{{/sourced}} } ]  // 0-3 genuinely NOTABLE moments from THIS window (raids, milestones, big drama, memorable bits). Use [] if nothing stands out — do not invent.\n}\n\nPRIOR running notes (may be empty):\n\"\"\"{{prior_memory}}\"\"\"\n\nRecent timeline entries already recorded (avoid duplicating these):\n{{recent_labels}}{{#sourced}}\n\nFor each timeline item return message_id (copy the exact number from its [message ID] marker). Use only marked messages as sources, and use each source at most once.{{/sourced}}{{#no_sources}} Return [] for the timeline because there are no citable messages.{{/no_sources}}\n\nRECENT CHAT ({{count}} messages, oldest first):\n{{messages}}",
         default_route: 'live.legacy', owner: 'live', metadata: { json_name: 'chat_global' },
     },
     {
@@ -685,4 +691,4 @@ const CHAT_PERSON_MEMORY = {
     cache_mode: 'none',
 };
 
-module.exports = { templates, workflows: [...structured, ...CHAT_OWNED, CHAT_PERSON_MEMORY, ...passthrough], KIND_TO_WORKFLOW, ROLES, PASSTHROUGH_INPUT, PASSTHROUGH_OUTPUT };
+module.exports = { CHAT_GLOBAL_LEGACY, CHAT_GLOBAL_SOURCED, templates, workflows: [...structured, ...CHAT_OWNED, CHAT_PERSON_MEMORY, ...passthrough], KIND_TO_WORKFLOW, ROLES, PASSTHROUGH_INPUT, PASSTHROUGH_OUTPUT };
