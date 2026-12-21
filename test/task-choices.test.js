@@ -281,18 +281,28 @@ t.test('failed Bench refreshes cannot extend the useful life of a rating', async
  assert.equal((await model('writing')).model,'test/second','the next measured result restores routing');
 });
 
-t.test('max writes with the provider effort policy and a long output budget', async () => {
+t.test('max effort preserves Wiki and classifier caps while extending Blog draft defaults', async () => {
  const {wrapPool}=require('../server/effort/pool');
+ const {llmOutputLimit}=require('../server/workflows/engine');
  const sent=[];
  const pool=wrapPool({execute:async(route,operation,req)=>{sent.push(req);return {}; }});
  const store=createChoices({db:h.db,registry:h.registry});
  const classifier=await store.resolve('blog.changelog.tag');
  assert.equal(classifier.max_cost_usd,0.1);
  const context={taskChoice:{...(await store.resolve('blog.draft_post')),quality:'max'},effortPolicy:{effort_resolved:'max'}};
- await pool.execute({},'generate',{maxTokens:6000},context);
- await pool.execute({},'generate',{maxTokens:6000},{...context,effortPolicy:{effort_resolved:'low'}});
+ const wiki={...context,taskChoice:{...(await store.resolve('wiki.article.write')),quality:'max'}};
+ await pool.execute({},'generate',{maxTokens:64},wiki);
+ await pool.execute({},'generate',{maxTokens:800},wiki);
  await pool.execute({},'generate',{maxTokens:2200},{...context,taskChoice:{...classifier,quality:'max'}});
- assert.deepEqual(sent.map(({effort,maxTokens})=>[effort,maxTokens]),[['max',16000],['low',6000],['max',2200]]);
+ assert.deepEqual(sent.map(({effort,maxTokens})=>[effort,maxTokens]),[['max',64],['max',800],['max',2200]]);
+ const limit=(workflow,input={},prepared={},ctx=context)=>llmOutputLimit(workflow,input,prepared,{max_tokens:6000},{},ctx);
+ for(const workflow of ['blog.draft_post','content.devblog']){
+    assert.equal(limit(workflow),16000);
+    assert.equal(limit(workflow,{max_tokens:64}),64);
+    assert.equal(limit(workflow,{max_tokens:64},{max_tokens:500}),64);
+    assert.equal(limit(workflow,{},{max_tokens:500}),500);
+    assert.equal(limit(workflow,{},{},{...context,effortPolicy:{effort_resolved:'low'}}),6000);
+ }
  assert.equal(classifier.task.category,'chat');
 });
 

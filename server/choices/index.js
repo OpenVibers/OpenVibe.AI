@@ -504,4 +504,4 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     return { seed, tasks, task, register, defaults, putDefaults, categoryDefaults, putCategoryDefaults, categories, taskQuality, save, resolve, get };
 }
 
-module.exports = { createChoices, choice, defaultValue, SEEDS, KINDS, SOURCES, CATEGORIES, isWritingTask };
+module.exports = { createChoices, choice, defaultValue, SEEDS, KINDS, SOURCES, CATEGORIES };
