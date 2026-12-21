@@ -6,6 +6,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const { boot, request, suite } = require('./helpers');
+const { PRODUCT_NAMES } = require('../server/creations');
 
 const SITE = 'https://ai.openvibe.services';
 const EXCHANGE = 'https://openvibe.exchange';
@@ -102,29 +103,58 @@ t.test('/llms.txt stays on AI and carries the creation catalogue', async () => {
     const [creationsRecipe, healthRecipe, markdownRecipe] = recipesFor(r.text, h.base);
     assert.deepStrictEqual(recipesFor(r.text, h.base).map((x) => [x.path, x.stage, x.arg]), EXPECTED_RECIPES.map((x) => [x.path, x.stage, x.arg]));
 
-    const creationsApi = await request(h.base, 'GET', creationsRecipe.path);
-    assert.strictEqual(creationsApi.status, 200, 'creations recipe fetch succeeds');
+    const creationsApi = await request(h.base, 'GET', creationsRecipe.path, { redirect: 'manual' });
+    assert.strictEqual(creationsApi.status, 200, 'creations recipe fetch succeeds without redirect');
     assert.match(creationsApi.headers.get('content-type') || '', /application\/json/, 'creations recipe returns JSON');
     assert.ok(Array.isArray(creationsApi.body.creations), 'creations JSON has the catalogue list');
     assert.ok(Number.isInteger(creationsApi.body.count) && creationsApi.body.count > 0, 'creations count is a positive integer');
     assert.strictEqual(creationsApi.body.count, creationsApi.body.creations.length, 'creations jq .count matches the catalogue length');
     assert.strictEqual(creationsRecipe.arg, '.count');
 
-    const healthApi = await request(h.base, 'GET', healthRecipe.path);
-    assert.strictEqual(healthApi.status, 200, 'health recipe fetch succeeds');
+    const healthApi = await request(h.base, 'GET', healthRecipe.path, { redirect: 'manual' });
+    assert.strictEqual(healthApi.status, 200, 'health recipe fetch succeeds without redirect');
     assert.match(healthApi.headers.get('content-type') || '', /application\/json/, 'health recipe returns JSON');
     const healthJson = { status: healthApi.body.status, service: healthApi.body.service };
     assert.deepStrictEqual(healthJson, { status: 'ok', service: 'openvibe-ai' }, 'health jq {status, service} matches');
 
-    const md = await request(h.base, 'GET', markdownRecipe.path);
-    assert.strictEqual(md.status, 200, 'Markdown recipe fetch succeeds');
+    const md = await request(h.base, 'GET', markdownRecipe.path, { redirect: 'manual' });
+    assert.strictEqual(md.status, 200, 'Markdown recipe fetch succeeds without redirect');
     assert.match(md.headers.get('content-type') || '', /^text\/markdown/, 'Markdown recipe returns Markdown');
     const mdLines = md.text.split('\n');
-    const recipeOut = mdLines.slice(0, 20).join('\n');
     assert.strictEqual(markdownRecipe.arg, '-20');
-    assert.strictEqual(recipeOut, md.text.split('\n').slice(0, 20).join('\n'), 'head -20 output is the exact first 20 lines');
-    assert.match(recipeOut, /^# What AI can make on OpenVibe\n\n\d+ creations?/, 'Markdown recipe excerpt has the full catalogue heading and count');
-    for (const marker of ['\n## ', '\n### ', '- You give it: ', '- You get back: ', '- Start here: ']) assert.ok(recipeOut.includes(marker), `Markdown recipe excerpt includes ${marker.trim()}`);
+
+    // Build the independently expected Markdown from the JSON catalogue and a header whose count must equal the
+    // catalogue count; only the generated-at timestamp is read from the Markdown response, and then validated.
+    const header = /^(\d+) creations?, built from the workflows and tasks that are live now \(as of (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\)\.$/.exec(mdLines[2] || '');
+    assert.ok(header, 'Markdown header names the catalogue count and generation time');
+    assert.strictEqual(Number(header[1]), creationsApi.body.count, 'Markdown catalogue count equals the JSON catalogue count');
+    const expectedLines = [
+        '# What AI can make on OpenVibe', '',
+        `${creationsApi.body.count} creation${creationsApi.body.count === 1 ? '' : 's'}, built from the workflows and tasks that are live now (as of ${header[2]}).`, '',
+        'The same list as data: GET https://ai.openvibe.services/api/v1/creations (public, cached, CORS open) and its contract `ai.creation-list@1`.', '',
+    ];
+    const byProduct = new Map();
+    for (const c of creationsApi.body.creations) {
+        if (!byProduct.has(c.product)) byProduct.set(c.product, []);
+        byProduct.get(c.product).push(c);
+    }
+    const productName = (id) => PRODUCT_NAMES[id] || id;
+    for (const [product, list] of [...byProduct.entries()].sort((a, b) => productName(a[0]).localeCompare(productName(b[0])))) {
+        expectedLines.push(`## ${productName(product)}`, '');
+        for (const c of list.slice().sort((a, b) => a.name.localeCompare(b.name))) {
+            const who = c.access.guest && c.access.signed_in ? 'Anyone, signed in or not' : c.access.guest ? 'Anyone' : 'Signed in';
+            expectedLines.push(`### ${c.name}`, '',
+                `- You give it: ${c.gives}`,
+                `- You get back: ${c.returns}`,
+                `- Who: ${who}${c.access.floor_18 ? ', 18+ only' : ''}`,
+                `- Cost: ${c.costs_coins ? 'a run may use paid AI after your free allowance' : 'free'}`,
+                `- Start here: ${c.start_url}`,
+                `- Behind it: ${c.workflow ? `workflow \`${c.workflow}\`` : ''}${c.workflow && c.task ? ' · ' : ''}${c.task ? `task \`${c.task}\`` : ''}`, '');
+        }
+    }
+    assert.deepStrictEqual(mdLines.slice(0, 20), expectedLines.slice(0, 20), 'all 20 recipe lines match independently expected catalogue Markdown');
+    assert.deepStrictEqual(mdLines, expectedLines, 'the full Markdown response matches the JSON catalogue (not truncated)');
+    const recipeOut = mdLines.slice(0, 20).join('\n');
     assert.ok(!/<\/?(?:html|head|body)\b/i.test(recipeOut), 'Markdown recipe returns no HTML');
 });
 
