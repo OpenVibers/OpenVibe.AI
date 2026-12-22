@@ -15,20 +15,38 @@
  * provider's admin read or by OpenVibe's metering, server/providers/credit-grants.js); otherwise "no balance read". Each
  * row says its basis, so an estimate never passes for a read and an unknown never passes for a zero:
  *
- *   basis 'verified'   state 'read'                  the provider's own answer
+ *   basis 'verified'   state 'read'                  the provider's own answer, with its total
  *   basis 'estimate'   state 'estimated'             OpenVibe's measure; the words say so (note)
  *   basis 'none'       any other state               no number at all (balance, gift and paid are null)
+ *
+ * A read whose total is missing (null, '' or absent) is 'unavailable', never a verified $0; a real 0 stays a read. An
+ * estimate made before the account's key was linked again, older than two credit checks, or with recorded credits expired
+ * since it was made is 'stale' (no number). A read is kept only for the key it was made with, so a relink never shows the
+ * former account's balance. Only current linked accounts are listed: active, with a key, each key once.
  *
  * Read-only: nothing here tops up, buys or changes a setting.
  *
  *   GET /api/v1/admin/console/provider-balances   ai.config.manage   { providers: [{ provider, name, currency, balance,
  *                                                                      gift, paid, state, basis, note, checked_at }] }
  */
+const crypto = require('crypto');
 const { providerSecret } = require('../util');
 
 const KEEP_MS = 10 * 60 * 1000;
 const TIMEOUT_MS = 8000;
-const num = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n * 100) / 100 : null; };
+// An estimate is remade by the credit check every hour (AI_BALANCE_PROBE_INTERVAL_MS): one older than two checks is stale.
+const ESTIMATE_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+/** A number the provider (or the estimate) actually gave: a finite number or a numeric string. null, '', true or a missing
+ *  field is unknown, never 0 (Number(null) and Number('') are 0). */
+const val = (v) => {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+    if (typeof v === 'string' && /^\s*-?(\d+(\.\d*)?|\.\d+)\s*$/.test(v)) return Number(v);
+    return null;
+};
+const round = (n) => (n == null ? null : Math.round(n * 100) / 100);
+const num = (v) => round(val(v));
+/** Which key is in use, so a read is never kept across a relink. Held in this process only; never returned or logged. */
+const fingerprint = (secret) => crypto.createHash('sha256').update(String(secret)).digest('hex');
 
 const READERS = {
     deepseek: {
@@ -36,7 +54,7 @@ const READERS = {
         read(j) {
             const infos = Array.isArray(j && j.balance_infos) ? j.balance_infos : [];
             const b = infos.find((x) => x && x.currency === 'USD') || infos[0];
-            if (!b) return null;
+            if (!b || val(b.total_balance) == null) return null;
             return { currency: String(b.currency || 'USD').toUpperCase(), balance: num(b.total_balance), gift: num(b.granted_balance), paid: num(b.topped_up_balance),
                 note: j.is_available === false ? 'Not enough balance to make calls' : null };
         },
@@ -45,83 +63,128 @@ const READERS = {
         name: 'OpenRouter', url: 'https://openrouter.ai/api/v1/credits',
         read(j) {
             const d = j && j.data;
-            if (!d || !Number.isFinite(Number(d.total_credits))) return null;
-            return { currency: 'USD', balance: num(Number(d.total_credits) - Number(d.total_usage || 0)), gift: null, paid: num(d.total_credits), note: null };
+            const total = val(d && d.total_credits), used = val(d && d.total_usage);
+            if (total == null || used == null) return null;
+            return { currency: 'USD', balance: round(total - used), gift: null, paid: round(total), note: null };
         },
     },
     kimi: {
         name: 'Moonshot (Kimi)', url: 'https://api.moonshot.ai/v1/users/me/balance',
         read(j) {
             const d = j && j.data;
-            if (!d || !Number.isFinite(Number(d.available_balance))) return null;
+            if (!d || val(d.available_balance) == null) return null;
             return { currency: 'USD', balance: num(d.available_balance), gift: num(d.voucher_balance), paid: num(d.cash_balance), note: null };
         },
     },
 };
 
 const usd = (n) => '$' + (Math.round(n * 100) / 100).toFixed(2);
+const day = (ms) => new Date(ms).toISOString().slice(0, 10);
 
-/** One recorded-credit estimate (creditGrants.values()) as a row: a measure, never a read. */
-function estimateRow(provider, name, e) {
-    const gift = num(Math.max(0, Number(e.promotional) || 0));
-    const paid = num(Math.max(0, Number(e.purchased) || 0));
-    const at = Number.isFinite(Number(e.at)) ? new Date(Number(e.at)).toISOString() : null;
+/**
+ * One recorded-credit estimate (creditGrants.values()) as a row: a measure, never a read. It carries a number only while
+ * it is current: made after the account's key was linked, within two credit checks, and with no recorded credit expired
+ * since it was made; otherwise it is 'stale', with words and no number. An estimate without both amounts has no number.
+ */
+function estimateRow(provider, name, e, { now, linkedAt = 0, maxAgeMs = ESTIMATE_MAX_AGE_MS }) {
+    const atMs = val(e.at);
+    const at = atMs == null ? null : new Date(atMs).toISOString();
+    const none = { provider, name, currency: 'USD', balance: null, gift: null, paid: null, basis: 'none', checked_at: at };
+    const gift = val(e.promotional), paid = val(e.purchased);
+    if (gift == null || paid == null) return { ...none, state: 'unavailable', note: 'No estimate yet from your recorded credits' };
+    if (atMs == null) return { ...none, state: 'stale', note: 'The estimate is out of date' };
+    if (atMs < linkedAt) return { ...none, state: 'stale', note: 'Linked again since the last estimate: no estimate yet for this key' };
+    const expired = [...(Array.isArray(e.grants) ? e.grants : []), ...(Array.isArray(e.plans) ? e.plans : [])]
+        .some((g) => { const x = g && g.expires_at ? Date.parse(g.expires_at) : NaN; return Number.isFinite(x) && x > atMs && x <= now; });
+    if (expired) return { ...none, state: 'stale', note: `The estimate is out of date: recorded credits expired since it was made (${day(atMs)})` };
+    if (now - atMs > maxAgeMs) return { ...none, state: 'stale', note: `The estimate is out of date (last made ${day(atMs)})` };
+    const g = round(Math.max(0, gift)), p = round(Math.max(0, paid));
     const from = e.source === 'Admin API' ? 'the provider\'s spend report' : 'OpenVibe\'s metering';
-    return { provider, name, currency: 'USD', balance: num(gift + paid), gift, paid, state: 'estimated', basis: 'estimate',
-        note: `About ${usd(gift + paid)} left (estimated from your recorded credits and ${from})`, checked_at: at };
+    return { provider, name, currency: 'USD', balance: round(g + p), gift: g, paid: p, state: 'estimated', basis: 'estimate',
+        note: `About ${usd(g + p)} left (estimated from your recorded credits and ${from})`, checked_at: at };
 }
 
-function createProviderBalances({ registry, creditGrants = null, fetchImpl = globalThis.fetch, clock = { now: Date.now }, env = process.env, log = console } = {}) {
-    const kept = new Map();   // provider → { at, row }
+function createProviderBalances({ registry, creditGrants = null, vault = null, estimateMaxAgeMs = ESTIMATE_MAX_AGE_MS, fetchImpl = globalThis.fetch, clock = { now: Date.now }, env = process.env, log = console } = {}) {
+    const kept = new Map();    // provider → { at, fp, row }: a read is kept only for the key it was made with
+    const links = new Map();   // provider → { fp, since }: when this process first saw the key now in use
     async function readOne(key) {
         const reader = READERS[key];
-        const hit = kept.get(key);
-        if (hit && clock.now() - hit.at < KEEP_MS) return hit.row;
         const at = new Date(clock.now()).toISOString();
         const base = { provider: key, name: reader.name, currency: 'USD', balance: null, gift: null, paid: null, checked_at: at };
-        let row;
         const p = await registry.getProvider(key).catch(() => null);
         const secret = p ? providerSecret(p, env) : '';
-        if (!p) row = { ...base, state: 'not_set_up', note: 'Not set up here' };
-        else if (!secret) row = { ...base, state: 'no_key', note: 'No key yet: add it in Setup' };
-        else {
-            try {
-                const r = await fetchImpl(reader.url, { headers: { Authorization: `Bearer ${secret}`, Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS) });
-                if (r.status === 401 || r.status === 403) row = { ...base, state: 'key_refused', note: 'The provider refused the key' };
-                else if (!r.ok) row = { ...base, state: 'unavailable', note: `The provider answered ${r.status}` };
-                else {
-                    const got = reader.read(await r.json());
-                    row = got ? { ...base, ...got, state: 'read', note: got.note } : { ...base, state: 'unavailable', note: 'The provider sent no balance' };
-                }
-            } catch (err) {
-                log.warn && log.warn(`[balances] ${key}: ${String(err && err.message || err).slice(0, 80)}`);
-                row = { ...base, state: 'unavailable', note: 'The provider did not answer' };
+        // Unlinked: whatever was read with the former key is gone, so linking again never shows the former balance.
+        if (!p) { kept.delete(key); return { ...base, state: 'not_set_up', basis: 'none', note: 'Not set up here' }; }
+        if (!secret) { kept.delete(key); return { ...base, state: 'no_key', basis: 'none', note: 'No key yet: add it in Setup' }; }
+        const fp = fingerprint(secret);
+        const hit = kept.get(key);
+        if (hit && hit.fp === fp && clock.now() - hit.at < KEEP_MS) return hit.row;
+        let row;
+        try {
+            const r = await fetchImpl(reader.url, { headers: { Authorization: `Bearer ${secret}`, Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS) });
+            if (r.status === 401 || r.status === 403) row = { ...base, state: 'key_refused', note: 'The provider refused the key' };
+            else if (!r.ok) row = { ...base, state: 'unavailable', note: `The provider answered ${r.status}` };
+            else {
+                const got = reader.read(await r.json());
+                row = got ? { ...base, ...got, state: 'read', note: got.note } : { ...base, state: 'unavailable', note: 'The provider sent no balance' };
             }
+        } catch (err) {
+            log.warn && log.warn(`[balances] ${key}: ${String(err && err.message || err).slice(0, 80)}`);
+            row = { ...base, state: 'unavailable', note: 'The provider did not answer' };
         }
-        row.basis = row.state === 'read' ? 'verified' : 'none';
-        kept.set(key, { at: clock.now(), row });
+        row.basis = row.state === 'read' && row.balance != null ? 'verified' : 'none';
+        kept.set(key, { at: clock.now(), fp, row });
         return row;
     }
-    /** The linked accounts with no balance read: an estimate where credits were recorded, else words. One row an account. */
+    /** When the key now in use was linked: the vault's own record for a key kept there, or when this process saw it change. */
+    function track(p, fp) {
+        const seen = links.get(p.key);
+        if (!seen || seen.fp !== fp) links.set(p.key, { fp, since: seen ? clock.now() : 0 });
+    }
+    function linkedAt(p, hints) {
+        let since = links.has(p.key) ? links.get(p.key).since : 0;
+        const h = hints && require('../vault').get(p.key) ? hints.get(p.key) : null;
+        const set = h && h.updated_at ? Date.parse(h.updated_at) : NaN;
+        if (Number.isFinite(set)) since = Math.max(since, set);
+        return since;
+    }
+    /**
+     * The linked accounts with no balance read, one row an account: an active provider with a key, not one whose key a
+     * read provider already covers, and two provider rows on one key once. An estimate is shown only for such an account,
+     * so credits recorded for a disabled, unkeyed or removed provider never appear.
+     */
     async function others() {
         const providers = registry.listProviders ? await registry.listProviders().catch(() => []) : [];
         const estimates = new Map((creditGrants && creditGrants.values ? creditGrants.values() : []).filter((v) => v && v.provider).map((v) => [v.provider, v]));
-        const seen = new Set(Object.keys(READERS));
-        // Two provider rows on one key are one account: the read providers' keys are covered by their own row.
-        const refs = new Set(providers.filter((p) => p && READERS[p.key] && p.secret_ref).map((p) => p.secret_ref));
-        const at = new Date(clock.now()).toISOString();
-        const rows = [];
-        for (const p of providers) {
-            if (!p || seen.has(p.key) || p.status !== 'active' || p.auth_mode === 'none') continue;
-            const e = estimates.get(p.key);
-            if (!e && (!providerSecret(p, env) || (p.secret_ref && refs.has(p.secret_ref)))) continue;
-            seen.add(p.key);
-            if (p.secret_ref) refs.add(p.secret_ref);
-            const name = String(p.display_name || p.key);
-            rows.push(e ? estimateRow(p.key, name, e) : { provider: p.key, name, currency: 'USD', balance: null, gift: null, paid: null,
-                state: 'unsupported', basis: 'none', note: 'No balance read from this provider', checked_at: at });
+        const hints = vault && vault.hints ? await vault.hints().catch(() => null) : null;
+        const now = clock.now();
+        const covered = new Set();   // key fingerprints already listed: the read providers' first
+        for (const key of Object.keys(READERS)) {
+            const p = providers.find((x) => x && x.key === key);
+            const s = p ? providerSecret(p, env) : '';
+            if (s) covered.add(fingerprint(s));
         }
-        for (const [key, e] of estimates) if (!seen.has(key)) rows.push(estimateRow(key, key, e));
+        const accounts = new Map();  // key fingerprint → the account's provider rows, in the registry's order
+        for (const p of providers) {
+            if (!p || READERS[p.key] || p.status !== 'active' || p.auth_mode === 'none') continue;
+            const s = providerSecret(p, env);
+            if (!s) continue;
+            const fp = fingerprint(s);
+            track(p, fp);
+            if (covered.has(fp)) continue;
+            if (!accounts.has(fp)) accounts.set(fp, []);
+            accounts.get(fp).push(p);
+        }
+        const at = new Date(now).toISOString();
+        const rows = [];
+        for (const members of accounts.values()) {
+            const p = members.find((m) => estimates.has(m.key)) || members[0];
+            const name = String(p.display_name || p.key);
+            const e = estimates.get(p.key);
+            rows.push(e ? estimateRow(p.key, name, e, { now, linkedAt: linkedAt(p, hints), maxAgeMs: estimateMaxAgeMs })
+                : { provider: p.key, name, currency: 'USD', balance: null, gift: null, paid: null,
+                    state: 'unsupported', basis: 'none', note: 'No balance read from this provider', checked_at: at });
+        }
         return rows;
     }
     async function list() {
@@ -133,4 +196,4 @@ function createProviderBalances({ registry, creditGrants = null, fetchImpl = glo
     return { list, readers: Object.keys(READERS) };
 }
 
-module.exports = { createProviderBalances, READERS, KEEP_MS };
+module.exports = { createProviderBalances, READERS, KEEP_MS, ESTIMATE_MAX_AGE_MS };
