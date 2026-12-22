@@ -28,11 +28,17 @@ function fakeDb({ failRun = false, failReadOnce = false, interfere = null } = {}
                     if (rest.length === 4) {
                         if (!interfered && interfere) { interfered = true; interfere(rows, key); }
                         const cur = rows.get(key);
-                        const curPayload = cur ? (typeof cur.payload === 'string' ? JSON.parse(cur.payload) : cur.payload) : null;
+                        // Postgres INSERT ... ON CONFLICT: a missing row is inserted even when the
+                        // read it came from expected an existing one; the WHERE only checks a real conflict.
+                        if (!cur) {
+                            rows.set(key, { payload, updated_at: '2026-12-17T00:00:00Z', source_revision: rest[0] || null });
+                            return { changes: 1 };
+                        }
+                        const curPayload = typeof cur.payload === 'string' ? JSON.parse(cur.payload) : cur.payload;
                         const expPayload = typeof expectedPayload === 'string' ? JSON.parse(expectedPayload) : expectedPayload;
                         const match = expectedUpdatedAt === null
-                            ? !cur
-                            : Boolean(cur) && cur.updated_at === expectedUpdatedAt && JSON.stringify(curPayload) === JSON.stringify(expPayload) && ((cur.source_revision || null) === expectedStamp);
+                            ? false
+                            : cur.updated_at === expectedUpdatedAt && JSON.stringify(curPayload) === JSON.stringify(expPayload) && ((cur.source_revision || null) === expectedStamp);
                         if (!match) return { changes: 0 };
                         rows.set(key, { payload, updated_at: '2026-12-17T00:00:00Z', source_revision: rest[0] || null });
                         return { changes: 1 };
@@ -45,9 +51,15 @@ function fakeDb({ failRun = false, failReadOnce = false, interfere = null } = {}
                     return rows.get(`${objectId}|${lang}|${kind}`) || null;
                 },
                 async all(objectId, kind) {
+                    if (failReadOnce && !readFailed) { readFailed = true; throw new Error('read is down'); }
                     return [...rows.entries()]
                         .filter(([k]) => k.startsWith(`${objectId}|`) && k.endsWith(`|${kind}`))
-                        .map(([k, v]) => { const lang = k.split('|')[1]; const payload = typeof v.payload === 'string' ? JSON.parse(v.payload) : v.payload; return { lang, source_lang: (payload && payload.source_lang) || null }; })
+                        .map(([k, v]) => {
+                            const lang = k.split('|')[1];
+                            let payload = v.payload;
+                            try { payload = typeof payload === 'string' ? JSON.parse(payload) : payload; } catch { /* malformed JSON is checked by the route */ }
+                            return { ...v, lang, source_lang: payload && typeof payload === 'object' ? (payload.source_lang || null) : null };
+                        })
                         .sort((a, b) => a.lang.localeCompare(b.lang));
                 },
             };
@@ -743,6 +755,119 @@ async function startWorld({ failWorkflow = null, failStore = false, failReadOnce
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.body.runs.length, 0, 'legacy alias source_lang canonicalizes to the target language (no run)');
         assert.strictEqual(w.created.length, beforeAliasRuns);
+        await w.close();
+    }
+
+    // Advertised legacy aliases include 3-letter codes, old mixed/lowercase tags and grandfathered tags:
+    // every advertised tag is readable, raw source_lang tags canonicalize, and a canonical row wins over
+    // a mixed-version legacy duplicate.
+    {
+        const w = await startWorld({ withDb: true });
+        const seedRow = (lang, source_lang) => w.db.rows.set(`${OID}|${lang}|captions`, {
+            payload: JSON.stringify({ source_lang, segments: [{ from: 0, to: 1, text: 'hi', translation: 'hola' }] }),
+            updated_at: '2026-12-17T00:00:00Z', source_revision: null,
+        });
+        seedRow('deu', 'deu');
+        seedRow('iw', 'iw');
+        seedRow('PT-br', 'PT-br');
+        seedRow('zh-cmn', 'en');
+        for (const [oldName, canonical, source] of [['deu', 'de', 'de'], ['iw', 'he', 'he'], ['PT-br', 'pt-BR', 'pt-BR'], ['zh-cmn', 'zh', 'en']]) {
+            for (const ask of [oldName, canonical]) {
+                const r = await w.call('/v1/audio/captions', { object_id: OID, lang: ask });
+                assert.strictEqual(r.status, 200, `${oldName}/${canonical} as ${ask}: ${JSON.stringify(r.body)}`);
+                assert.strictEqual(r.body.found, true, `${oldName} track is readable by ${ask}`);
+                const entry = r.body.langs.find((e) => e.lang === canonical);
+                assert.ok(entry, `${canonical} is advertised (${JSON.stringify(r.body.langs)})`);
+                assert.strictEqual(entry.source_lang, source, `${canonical}'s raw source tag canonicalizes to ${source}`);
+            }
+        }
+        await w.close();
+
+        const dupe = await startWorld({ withDb: true });
+        dupe.db.rows.set(`${OID}|pt-br|captions`, {
+            payload: JSON.stringify({ source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hi', translation: 'viejo' }] }),
+            updated_at: '2026-12-17T00:00:00Z', source_revision: null,
+        });
+        dupe.db.rows.set(`${OID}|pt-BR|captions`, {
+            payload: JSON.stringify({ source_lang: 'en', segments: [{ from: 0, to: 1, text: 'hi', translation: 'nuevo' }] }),
+            updated_at: '2026-12-17T00:00:01Z', source_revision: null,
+        });
+        let r = await dupe.call('/v1/audio/captions', { object_id: OID, lang: 'pt-BR' });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.strictEqual(r.body.segments[0].translation, 'nuevo', 'the canonical row wins over an old lowercase duplicate');
+        assert.strictEqual(r.body.langs.filter((e) => e.lang === 'pt-BR').length, 1, 'mixed-version duplicates advertise one canonical language');
+        await dupe.close();
+    }
+
+    // A canonical-row insert must not bypass the CAS on a legacy row: a concurrent owner edit of
+    // that legacy row survives the pipeline sounds refresh and no duplicate canonical row hides it.
+    {
+        const VICTIM = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+        const svcP = { kind: 'service', subject: { type: 'service', id: 'ai' } };
+        const w = await startWorld({ withDb: true, principal: svcP, objectOwner: VICTIM,
+            interfere: (rows) => rows.set(`${OID}|iw|descriptions`, {
+                payload: JSON.stringify({ cues: [{ kind: 'scene', start: 2, end: 4, text: 'Owner edit during refresh.' }, { kind: 'sound', start: 1, end: 3, sound: 'laughter' }], scene: 'notes' }),
+                updated_at: '2026-12-17T01:00:00Z', source_revision: null,
+            }) });
+        w.db.rows.set(`${OID}|iw|descriptions`, {
+            payload: JSON.stringify({ cues: [{ kind: 'scene', start: 2, end: 4, text: 'Original scene.' }], scene: 'notes' }),
+            updated_at: '2026-12-17T00:00:00Z', source_revision: null,
+        });
+        let r = await w.call('/v1/audio/descriptions', { object_id: OID, lang: 'he', duration: 60, events: [{ start_sec: 20, end_sec: 22, label: 'Applause', confidence: 0.9 }] });
+        assert.strictEqual(r.status, 200, `sounds refresh lands on the legacy row: ${JSON.stringify(r.body)}`);
+        assert.ok(r.body.cues.some((c) => c.kind === 'scene' && c.text === 'Owner edit during refresh.'), 'the concurrent owner edit of the legacy row survived, not hidden behind a new canonical row');
+        assert.ok(!r.body.cues.some((c) => c.text === 'Original scene.'), 'the stale pre-edit scene was replaced');
+        assert.ok(r.body.cues.some((c) => c.kind === 'sound' && c.sound === 'applause'), 'the refreshed sound cue landed');
+        assert.ok(!w.db.rows.has(`${OID}|he|descriptions`), 'no canonical duplicate row was inserted over the legacy row');
+        const stored = JSON.parse(w.db.rows.get(`${OID}|iw|descriptions`).payload);
+        assert.ok(stored.cues.some((c) => c.kind === 'scene' && c.text === 'Owner edit during refresh.'), 'the legacy row itself holds the merged edit');
+        await w.close();
+    }
+
+    // A script or region change is a translation, never the source-language passthrough; an alias
+    // that canonicalizes to the exact same tag still round-trips with no run.
+    {
+        const w = await startWorld();
+        let r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'zh-Hans', source_lang: 'zh-Hant', segments: [{ from: 0, to: 1, text: '繁體中文' }] });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.strictEqual(r.body.runs.length, 1, 'zh-Hans from zh-Hant runs a translation');
+        assert.strictEqual(r.body.segments[0].translation, 'ES:繁體中文', 'the source text is not reused as its own translation');
+        assert.strictEqual(w.created[0].body.workflow, 'ai.translate');
+        assert.strictEqual(w.created[0].body.input.lang, 'zh-hans');
+        assert.strictEqual(w.created[0].body.input.source_lang, 'zh-hant');
+        const before = w.created.length;
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'sr-Cyrl', source_lang: 'sr-Latn', segments: [{ from: 0, to: 1, text: 'Здраво' }] });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.strictEqual(r.body.runs.length, 1, 'sr-Cyrl from sr-Latn runs a translation');
+        assert.strictEqual(w.created.length, before + 1);
+        r = await w.call('/v1/audio/translate', { object_id: OID, lang: 'he', source_lang: 'iw', segments: [{ from: 0, to: 1, text: 'שלום' }] });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.strictEqual(r.body.runs.length, 0, 'a legacy alias of the same language still round-trips');
+        assert.strictEqual(r.body.segments[0].translation, 'שלום');
+        assert.strictEqual(w.created.length, before + 1, 'no translation run for the same canonical language');
+        await w.close();
+    }
+
+    // Malformed stored entries never report found: every bad segment or cue is a retryable 503
+    // (track.read_failed), including empty segment arrays and malformed descriptions cues.
+    {
+        const w = await startWorld({ withDb: true });
+        const badRows = [
+            ['es', 'captions', { source_lang: 'en', segments: [null] }],
+            ['fr', 'captions', { source_lang: 'en', segments: [{ from: 0, to: 1 }] }],
+            ['de', 'captions', { source_lang: 'en', segments: [{ from: 2, to: 2, text: 'backwards' }] }],
+            ['it', 'captions', { source_lang: 'en', segments: [] }],
+            ['pt', 'descriptions', { cues: [{ kind: 'scene', start: 2, end: 4 }] }],
+            ['nl', 'descriptions', { cues: [{ kind: 'sound', start: 1, end: 2, sound: '   ' }] }],
+        ];
+        for (const [lang, kind, payload] of badRows) {
+            w.db.rows.set(`${OID}|${lang}|${kind}`, { payload: JSON.stringify(payload), updated_at: '2026-12-17T00:00:00Z', source_revision: null });
+        }
+        for (const [lang, kind] of badRows) {
+            const r = await w.call('/v1/audio/captions', { object_id: OID, lang, kind });
+            assert.strictEqual(r.status, 503, `${kind} ${lang} malformed entries are 503: ${JSON.stringify(r.body)}`);
+            assert.ok(JSON.stringify(r.body).includes('track.read_failed'), `${kind} ${lang} names the failed read`);
+        }
         await w.close();
     }
 

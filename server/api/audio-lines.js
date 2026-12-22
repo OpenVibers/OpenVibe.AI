@@ -58,10 +58,23 @@ const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
 const bad = (res, message) => openaiError(res, 400, message, 'input.invalid');
 // Canonical Media language form (Intl canonical case and legacy-alias mapping, e.g. iw -> he, pt-br -> pt-BR)
 // or null when the tag is invalid. Stored audio_tracks keys use this same form Media looks up.
+// A few grandfathered tags from the old lowercase-only validator are rejected by Intl itself; map them
+// to the valid tag they mean before canonicalizing so old stored rows stay readable and advertised.
+const GRANDFATHERED_LANGS = new Map([
+    ['zh-cmn', 'zh'], ['zh-cmn-hans', 'zh-hans'], ['zh-cmn-hant', 'zh-hant'],
+    ['zh-yue', 'yue'], ['zh-gan', 'gan'], ['zh-wuu', 'wuu'], ['zh-hakka', 'hak'],
+    ['zh-min-nan', 'nan'], ['zh-guoyu', 'zh'], ['zh-xiang', 'hsn'],
+    ['i-klingon', 'tlh'], ['i-lux', 'lb'], ['i-navajo', 'nv'], ['i-pwn', 'pwn'],
+    ['i-tao', 'tao'], ['i-tay', 'tay'], ['i-tsu', 'tsu'],
+    ['art-lojban', 'jbo'], ['cel-gaulish', 'xtg'], ['en-gb-oed', 'en-gb-oxendict'],
+    ['sgn-be-fr', 'sfb'], ['sgn-be-nl', 'vgt'], ['sgn-ch-de', 'sgg'],
+]);
 function canonicalTrackLang(v) {
     if (typeof v !== 'string' || !v || v.length > 20) return null;
     try {
-        const [canonical] = Intl.getCanonicalLocales(v);
+        const raw = v.trim();
+        const input = GRANDFATHERED_LANGS.get(raw.toLowerCase()) || raw;
+        const [canonical] = Intl.getCanonicalLocales(input);
         if (!canonical || canonical.length > 20) return null;
         return LANG_RE.test(canonical.toLowerCase()) ? canonical : null;
     } catch { return null; }
@@ -72,45 +85,6 @@ function cleanLang(v, dflt) {
     if (v.toLowerCase() === 'auto') return 'auto';
     const canonical = canonicalTrackLang(v);
     return canonical ? canonical.toLowerCase() : null;
-}
-// Reverse map of deprecated/legacy language aliases (iw->he, in->id, sh->sr-Latn, ...) so valid legacy-alias
-// audio_tracks rows stored under the old key remain readable when Media asks for the canonical tag.
-const LEGACY_LANG_ALIASES = new Map();
-let _aliasMapReady = false;
-function buildLegacyAliasMap() {
-    if (_aliasMapReady) return;
-    _aliasMapReady = true;
-    const add = (tag) => {
-        try {
-            const [canonical] = Intl.getCanonicalLocales(tag);
-            if (!canonical) return;
-            const target = canonical.toLowerCase();
-            if (target === tag.toLowerCase() || !LANG_RE.test(target)) return;
-            const list = LEGACY_LANG_ALIASES.get(target) || [];
-            if (!list.includes(tag)) list.push(tag);
-            LEGACY_LANG_ALIASES.set(target, list);
-        } catch { /* not a valid language tag */ }
-    };
-    for (let i = 0; i < 26; i++) for (let j = 0; j < 26; j++) add(String.fromCharCode(97 + i, 97 + j));
-    for (const tag of ['zh-cmn', 'zh-cmn-Hans', 'zh-cmn-Hant', 'zh-yue', 'zh-gan', 'zh-wuu', 'zh-hakka', 'zh-min-nan',
-        'zh-guoyu', 'zh-xiang', 'i-klingon', 'i-lux', 'i-navajo', 'i-pwn', 'i-tao', 'i-tay', 'i-tsu', 'tl', 'no', 'art-lojban',
-        'cel-gaulish', 'en-GB-oed', 'sgn-BE-FR', 'sgn-BE-NL', 'sgn-CH-DE']) add(tag);
-}
-function trackLangCandidates(lang) {
-    buildLegacyAliasMap();
-    const raw = String(lang || '');
-    const out = [];
-    const add = (key) => { if (typeof key === 'string' && key && !out.includes(key)) out.push(key); };
-    const canonical = canonicalTrackLang(raw);
-    if (canonical) add(canonical);
-    add(raw);
-    add(raw.toLowerCase());
-    if (canonical) add(canonical.toLowerCase());
-    for (const alias of LEGACY_LANG_ALIASES.get((canonical || raw).toLowerCase()) || []) {
-        add(alias);
-        add(alias.toLowerCase());
-    }
-    return out;
 }
 const storedTrackLang = (lang) => canonicalTrackLang(lang) || String(lang);
 const SOURCE_REVISION_RE = /^[0-9a-f]{64}$/;
@@ -125,6 +99,23 @@ function cleanSourceRevision(v) {
 }
 function cleanObjectId(v) {
     return typeof v === 'string' && OBJECT_ID_RE.test(v) ? v : null;
+}
+// Stored payload validation: a row marked found must carry usable entries, not an array of junk that
+// callers would silently render as an empty/missing track.
+function validCaptionSegments(segments) {
+    return Array.isArray(segments) && segments.length > 0 && segments.every((s) =>
+        isObj(s)
+        && Number.isFinite(s.from) && Number.isFinite(s.to) && s.from >= 0 && s.to > s.from
+        && (s.text === undefined || typeof s.text === 'string')
+        && (s.translation === undefined || typeof s.translation === 'string')
+        && ((typeof s.text === 'string' && s.text.trim()) || (typeof s.translation === 'string' && s.translation.trim())));
+}
+function validDescriptionCues(cues) {
+    return Array.isArray(cues) && cues.every((c) =>
+        isObj(c)
+        && Number.isFinite(c.start) && Number.isFinite(c.end) && c.start >= 0 && c.end >= c.start
+        && ((c.kind === 'sound' && typeof c.sound === 'string' && c.sound.trim())
+            || (c.kind === 'scene' && typeof c.text === 'string' && c.text.trim())));
 }
 
 function audioLinesRouter({ runs, auth, config, presets = null, receipts = null, db = null, mediaStore = null, log = console }) {
@@ -363,16 +354,30 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
     const storeFailed = (res) => openaiError(res, 503, 'the track could not be stored; retry the registration', 'track.store_failed');
     // Strict twin of readTrack for the pipeline sounds merge (AI #920) and caption reads: a DB error THROWS
     // instead of reading as "no row" (or missing content), so callers answer a retryable 503. Null still means
-    // no row stored yet. Lookup tries Media's canonical key plus legacy lowercase/alias keys so old rows stay readable.
+    // no row stored yet. Every row for this object/kind is matched by its canonical language tag so legacy
+    // aliases (2- or 3-letter, mixed case) and the canonical new key all address the same track.
     async function readTrackStrict(objectId, lang, kind) {
         if (!db) return null;
-        let row = null;
-        for (const key of trackLangCandidates(lang)) {
-            row = await db.prepare('SELECT payload, updated_at, source_revision FROM audio_tracks WHERE object_id = ? AND lang = ? AND kind = ?').get(objectId, key, kind);
-            if (row) break;
+        const rows = await db.prepare('SELECT lang, payload, updated_at, source_revision FROM audio_tracks WHERE object_id = ? AND kind = ?').all(objectId, kind);
+        const raw = String(lang || '');
+        const wantedCanonical = canonicalTrackLang(raw);
+        const wantedKey = (wantedCanonical || raw).toLowerCase();
+        const preferred = storedTrackLang(raw);
+        let best = null;
+        for (const row of rows || []) {
+            const stored = String(row.lang ?? '');
+            const storedCanonical = canonicalTrackLang(stored);
+            let rank = null;
+            if (stored === preferred) rank = 0;
+            else if (stored.toLowerCase() === raw.toLowerCase()) rank = 1;
+            else if (wantedCanonical && storedCanonical && storedCanonical.toLowerCase() === wantedKey) rank = 2;
+            else if (!wantedCanonical && stored === raw) rank = 3;
+            if (rank === null) continue;
+            if (!best || rank < best.rank || (rank === best.rank && stored.localeCompare(best.lang) < 0)) best = { row, lang: stored, rank };
         }
-        if (!row) return null;
-        return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at, source_revision: row.source_revision || null, stored_lang: row.lang || null };
+        if (!best) return null;
+        const row = best.row;
+        return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at, source_revision: row.source_revision || null, stored_lang: best.lang };
     }
     // Compare-and-swap store for that merge: the upsert lands only when the row still holds
     // the exact revision (updated_at + payload) the merge was computed from — an owner edit
@@ -387,24 +392,31 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         const existingStamp = expected ? (expected.source_revision || null) : null;
         const stamp = !expected || !retainScenes ? (sourceRevision || null)
             : (sourceRevision && existingStamp === sourceRevision ? existingStamp : null);
-        const key = storedTrackLang(lang);
+        // Update the exact row read (a legacy key included): inserting a fresh canonical row
+        // would bypass the CAS on an owner edit of that legacy row and hide it behind the new key.
+        const key = expected && expected.stored_lang ? String(expected.stored_lang) : storedTrackLang(lang);
         const r = await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at, source_revision) VALUES (?, ?, ?, ?, ?::timestamptz, ?) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at, source_revision = EXCLUDED.source_revision WHERE audio_tracks.updated_at = ? AND audio_tracks.payload = ?::jsonb AND audio_tracks.source_revision IS NOT DISTINCT FROM ?')
             .run(objectId, key, kind, JSON.stringify(payload), new Date().toISOString(), stamp,
                 expected ? String(expected.updated_at) : null, expected ? JSON.stringify(expected.payload) : null, existingStamp);
         return (r && r.changes) || 0;
     }
     // Every language with a stored track of this kind for the object (M31: Media probes this
-    // to know which caption tracks exist before advertising any). source_lang rides along so
-    // the source track can be marked default; null where the payload carries none. A DB error
-    // throws so the route answers retryable 503 rather than pretending the inventory is empty.
+    // to know which caption tracks exist before advertising any). Both the advertised language and
+    // its source are canonicalized so a legacy row and its raw source tag match the default track.
+    // A DB error throws so the route answers retryable 503 rather than pretending the inventory is empty.
     async function listTrackLangs(objectId, kind) {
         if (!db) return [];
         const rows = await db.prepare("SELECT lang, (payload::jsonb)->>'source_lang' AS source_lang FROM audio_tracks WHERE object_id = ? AND kind = ? ORDER BY lang ASC").all(objectId, kind);
         const byLang = new Map();
         for (const row of rows || []) {
-            const lang = canonicalTrackLang(String(row.lang)) || String(row.lang);
-            const entry = { lang, source_lang: row.source_lang ? String(row.source_lang) : null };
-            if (!byLang.has(lang) || (entry.source_lang && !byLang.get(lang).source_lang)) byLang.set(lang, entry);
+            const rawLang = String(row.lang);
+            const lang = canonicalTrackLang(rawLang);
+            if (!lang) continue;   // never advertise a row no request can read
+            const rawSource = row.source_lang ? String(row.source_lang) : null;
+            const entry = { lang, source_lang: rawSource ? (canonicalTrackLang(rawSource) || rawSource) : null };
+            const key = lang.toLowerCase();
+            const prev = byLang.get(key);
+            if (!prev || (entry.source_lang && !prev.source_lang)) byLang.set(key, entry);
         }
         return [...byLang.values()].sort((a, b) => a.lang.localeCompare(b.lang));
     }
@@ -563,10 +575,13 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         // Both paths store a track now (translated, or the source language itself below), so
         // both need write authority before anything is computed or stored. The source-language
         // registration may ride on the owning-app service's authority (M33); a translation may not.
-        const isSourceTrack = sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0];
+        // Only an exact canonical language tag is the same language: a script or region change
+        // (zh-Hant -> zh-Hans, en-GB -> en-US) must translate, never reuse the source text.
+        const sameSourceLang = sourceLang !== 'auto' && sourceLang === lang;
+        const isSourceTrack = sameSourceLang;
         if (!await ensureWritable(req, res, objectId, { pipelineTrack: isSourceTrack })) return;
 
-        if (sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0]) {
+        if (sameSourceLang) {
             // The source-language round trip (Review 5): registering the original captions IS
             // storing them, so this path writes the track (translation = the text itself) and
             // the language joins the object's caption inventory like any translation.
@@ -628,14 +643,14 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         }
         if (!found) return res.status(200).json({ object_id: objectId, lang, kind, found: false, segments: [], cues: [], langs });
         const payload = found.payload;
-        if (!payload || typeof payload !== 'object' || Array.isArray(payload)
-            || (kind === 'descriptions' ? !Array.isArray(payload.cues) : !Array.isArray(payload.segments))) {
+        const valid = isObj(payload) && (kind === 'descriptions' ? validDescriptionCues(payload.cues) : validCaptionSegments(payload.segments));
+        if (!valid) {
             log.warn(`[ai] audio captions malformed stored track ${objectId}/${lang}/${kind}`);
             return openaiError(res, 503, 'the stored caption track could not be read; retry', 'track.read_failed');
         }
         return res.status(200).json({
             object_id: objectId, lang, kind, found: true, updated_at: found.updated_at, source_revision: found.source_revision || null, langs,
-            ...(kind === 'descriptions' ? { cues: payload.cues, scene: payload.scene || 'none' } : { source_lang: payload.source_lang || 'auto', segments: payload.segments }),
+            ...(kind === 'descriptions' ? { cues: payload.cues, scene: payload.scene || 'none' } : { source_lang: cleanLang(payload.source_lang, 'auto') || 'auto', segments: payload.segments }),
         });
     });
 
