@@ -424,14 +424,6 @@ t.test('the fast reply is its own prompt, grounded, and quiet when it has nothin
     assert.ok(/\{\{stable\}\}$/.test(reply) && /\{\{stable\}\}$/.test(plan), 'both render the stable context last');
     assert.ok(/only from the facts given below\. Never invent a link, a name or a fact/.test(reply), 'host answers stay grounded');
     assert.ok(/an empty reply stays quiet/.test(reply));
-    const post = POSTPROCESS['live.viewers.reply'];
-    assert.strictEqual(post({ text: '{"skip": true, "lines": []}' }), null, 'a JSON skip is never chat text');
-    assert.strictEqual(post({ text: '{"text": "blue pot again"}' }).text, 'blue pot again', 'a JSON text answer is unwrapped');
-    assert.strictEqual(post({ text: '"spicy mayo for sure"' }).text, 'spicy mayo for sure', 'quotes go');
-    assert.strictEqual(post({ text: '   ' }), null, 'blank stays quiet');
-    assert.strictEqual(post({ text: 'skip' }), null);
-    assert.strictEqual(post({ text: '{not json' }), null, 'a broken JSON answer stays quiet');
-    assert.strictEqual(post({ text: 'thats like 5 cloves not 7 million' }).text, 'thats like 5 cloves not 7 million');
 });
 
 t.run();

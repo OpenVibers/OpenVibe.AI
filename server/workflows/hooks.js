@@ -33,6 +33,38 @@ function normalizeCategory(c) {
     return map[t] || null;
 }
 
+/** The empty text result is a valid decision to stay quiet. Null means the answer was unusable. */
+function viewerReply(raw) {
+    if (typeof raw !== 'string') return null;
+    let text = raw.trim();
+    const quotes = { '"': '"', "'": "'", '“': '”', '‘': '’', '`': '`' };
+    for (let depth = 0; depth < 8; depth++) {
+        if (text.startsWith('```')) {
+            const fence = /^```(?:(?:json|plaintext|text)\b)?\s*([\s\S]*?)```$/i.exec(text);
+            if (!fence || fence[1].includes('```')) return null;
+            text = fence[1].trim();
+        } else if (text.length >= 2 && quotes[text[0]] === text.at(-1)) {
+            // Decode JSON string escapes when present. Models also put literal quotes around an object.
+            let inside = text.slice(1, -1);
+            if (text[0] === '"') {
+                try { inside = JSON.parse(text); } catch { /* literal wrapper */ }
+            }
+            text = inside.trim();
+        } else if (/^[[{]/.test(text)) {
+            let object;
+            try { object = JSON.parse(text); } catch { return null; }
+            if (object.skip === true) return { text: '' };
+            if (typeof object.text !== 'string') return null;
+            text = object.text.trim();
+        } else {
+            if (!text || /^(skip|none|nothing|n\/a|\(?no reply\)?|\.{2,}|-)$/i.test(text)) return { text: '' };
+            if (/^["'“‘`]\s*[\[{`]|\r|\n|```/.test(text)) return null;
+            return { text: text.slice(0, 500) };
+        }
+    }
+    return null;
+}
+
 /** Live's _extractDescription: lift a description out of almost-JSON, never store a raw blob. */
 function extractDescription(text, maxLen) {
     if (!text) return '';
@@ -508,19 +540,7 @@ const POSTPROCESS = {
         }));
         return { skip: !!p.skip && !lines.length, notes: String(p.notes || '').slice(0, 200), lines, threads_close: Array.isArray(p.threads_close) ? p.threads_close.map(String).slice(0, 20) : [] };
     },
-    'live.viewers.reply'(r) {
-        // 12-20 (review of AI #964): the reply is one line of chat text. A JSON answer (the director's {"skip": true} shape,
-        // or {"text": …}) is never posted as text; a blank, "skip" or quoted answer stays quiet or loses its quotes.
-        let t = String(r.text || '').trim();
-        if (/^[[{]/.test(t)) {
-            const j = parseJsonLoose(t);
-            if (!j || typeof j !== 'object') return null;
-            t = typeof j.text === 'string' ? j.text.trim() : '';
-        }
-        t = t.replace(/^["'\u201c\u201d\u2018\u2019`]+|["'\u201c\u201d\u2018\u2019`]+$/g, '').trim();
-        if (!t || /^(skip|none|nothing|n\/a|\(?no reply\)?|\.{2,}|-)$/i.test(t)) return null;
-        return { text: t.slice(0, 500) };
-    },
+    'live.viewers.reply'(r) { return viewerReply(r.text); },
     'live.viewers.fold'(r) {
         const j = r.json || parseJsonLoose(r.text);
         if (!j || !Array.isArray(j.memories)) return null;

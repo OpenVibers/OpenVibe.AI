@@ -1,0 +1,98 @@
+Companion change for OpenVibe.Live, based on ec1d4299. Apply with git apply in Live.
+A successful live.viewers.reply with empty text consumes the question and carries its usage.
+
+diff --git a/server/ai/viewers/engine.js b/server/ai/viewers/engine.js
+index ec4ed4d1..f42b952a 100644
+--- a/server/ai/viewers/engine.js
++++ b/server/ai/viewers/engine.js
+@@ -525,6 +525,9 @@ class AiViewersEngineV3 {
+         const det = mention.detect(text, w.bots, { isStreamer });
+         if (isStreamer && (det.addressedChat || det.bots.length)) {
+-            this._pushIntent(w, { kind: 'streamer', text: `The streamer (${uname}) said: "${clip(text, 220)}"${det.bots.length ? ` — addressed to ${det.bots.join(', ')}` : ' — addressed to chat'}. A reply is REQUIRED.`, bots: det.bots, line: text, at: Date.now(), msgId: ev.msgId || null });
+-            this._fastPath(w, { line: text, bots: det.bots, replyTo: uname, msgId: ev.msgId || null }).catch(() => {});
++            const intent = { kind: 'streamer', text: `The streamer (${uname}) said: "${clip(text, 220)}"${det.bots.length ? ` — addressed to ${det.bots.join(', ')}` : ' — addressed to chat'}. A reply is REQUIRED.`, bots: det.bots, line: text, at: Date.now(), msgId: ev.msgId || null };
++            // The fast path owns this intent until it needs the director to take over.
++            const defer = () => { if (!w.stopped) this._pushIntent(w, intent); };
++            this._fastPath(w, { line: text, bots: det.bots, replyTo: uname, msgId: ev.msgId || null })
++                .then(handled => { if (!handled) defer(); }, defer);
+             return;
+         }
+@@ -876,13 +879,15 @@ class AiViewersEngineV3 {
+         if (!await allowed()) return;
+         const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed });
+-        if (!r || !r.text || !await allowed()) return;
++        if (!r || typeof r.text !== 'string') return;
++        w.stats.cost += r.cost || 0;
++        if (r.text === '') return true;
++        if (!await allowed()) return;
+         const text = poster.clean(r.text, s.max_words);
+         const mod = text ? poster.moderate(text) : { ok: false, reason: 'empty' };
+         if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); return; }
+-        w.stats.cost += r.cost || 0;
+-        w.intents = w.intents.filter(i => i.kind !== 'streamer');   // handled — the next pass must not double-reply
+         w.recentLines.push(norm(text)); if (w.recentLines.length > 30) w.recentLines.shift();
+         await poster.log(w, { event: 'mention', bot_username: bot.username, target: `streamer:${replyTo}`, text, reason: 'fast path — streamer addressed chat', tokens_in: r.usage.input, tokens_cached: r.usage.cached, tokens_out: r.usage.output, cost_usd: r.cost, model: r.model });
+         w.scheduler.enqueue([{ bot: bot.username, botRow: bot, text, target: 'streamer', replyTo, threadId: null, delay_ms: 0, reason: 'answering the streamer', replyToId: msgId || null }], { basePrio: 3 });
++        return true;
+     }
+
+diff --git a/test/ai-viewers-quiet-reply.test.js b/test/ai-viewers-quiet-reply.test.js
+new file mode 100644
+index 00000000..92dfd983
+--- /dev/null
++++ b/test/ai-viewers-quiet-reply.test.js
+@@ -0,0 +1,54 @@
++'use strict';
++
++const assert = require('node:assert/strict');
++const engine = require('../server/ai/viewers/engine');
++const service = require('../server/ai/ai-service');
++const llm = require('../server/ai/llm');
++const db = require('../server/db/database');
++const budget = require('../server/ai/viewers/budget');
++const context = require('../server/ai/context');
++
++(async () => {
++    const other = { kind: 'streamer', line: 'earlier question' };
++    const w = { userId: 42, settings: {}, bots: [{ username: 'goose' }], intents: [other], stats: { cost: 0 },
++        scheduler: { enqueue: () => assert.fail('silence must not enqueue a line') } };
++    engine.workers.set(1, w);
++    engine._maybeVision = async () => {};
++    engine._providerFor = async () => null;
++    engine._aiGuard = () => async () => true;
++    budget.status = async () => ({ active: true });
++    context.stablePrefix = context.heardBlock = context.seenBlock = async () => ({ text: '' });
++    service.enabled = () => true;
++    llm.isEnabled = llm.withinBudget = async () => true;
++    const rows = [];
++    db.recordAiUsage = async (row) => rows.push(row);
++    let pending;
++    const fastPath = engine._fastPath.bind(engine);
++    engine._fastPath = (...args) => { pending = fastPath(...args); return pending; };
++    const chat = (message) => {
++        assert.equal(engine.onChatEvent(1, { username: 'host', isStreamer: true, message }), undefined);
++        return pending;
++    };
++
++    let dispatched, finish;
++    const started = new Promise((resolve) => { dispatched = resolve; });
++    service.run = async () => {
++        dispatched();
++        return new Promise((resolve) => { finish = resolve; });
++    };
++    chat('goose, any thoughts?');
++    await started;
++    assert.deepEqual(w.intents, [other], 'the director cannot dispatch the same in-flight question');
++    finish({ status: 'succeeded', output: { text: '' }, usage: { tokens_in: 31, tokens_out: 2, cost_usd: 0.01 } });
++    await pending;
++    assert.deepEqual(w.intents, [other], 'quiet consumes only the answered question');
++    assert.equal(w.stats.cost, 0.01);
++    assert.deepEqual(rows.map(r => [r.owner_user_id, r.input_tokens, r.output_tokens, r.cost_usd]), [[42, 31, 2, 0.01]]);
++
++    service.run = async () => ({ status: 'failed', error: { code: 'provider.unavailable' } });
++    await chat('goose, how about now?');
++    assert.deepEqual(w.intents.map(i => i.line), [other.line, 'goose, how about now?']);
++    assert.equal(rows.length, 1);
++    assert.equal(w.stats.cost, 0.01);
++    console.log('ai-viewers-quiet-reply: quiet spend recorded once and only a failed intent goes to the director');
++})().catch(err => { console.error(err); process.exitCode = 1; });
