@@ -10,8 +10,9 @@ const poolSeed = require('../providers/pool-seed');
 const gpuCatalog = require('../gpu/catalog');
 const { tokenCosts } = require('../gpu/token-cost');
 const aliasPlan = require('../routing/alias-plan');
-const { capCoverage } = require('../budget/cap-coverage');
+const { capCoverage, countRoutes } = require('../budget/cap-coverage');
 const setupCaps = require('../setup/caps');
+const vaultKeys = require('../vault');
 
 /** Read-only JSON read models for Exchange's owner console. Every query is bounded and the query module redacts runs. */
 /** A provider key a credit record may name: Anthropic, OpenAI or any catalogued or registered provider (a lowercase key). */
@@ -172,13 +173,19 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
             // The spend each provider cap is checked against (owner-config spendFor, what capHit reads).
             const providerSpend = {};
             for (const c of providerCaps || []) providerSpend[c.provider_key] = await tryRead(() => ownerConfig.spendFor(c.provider_key));
-            // Names only: which providers keep their own key in the vault (it wins over secret_ref).
-            const ownKeys = vault && vault.hints ? await tryRead(async () => new Set((await vault.hints()).keys())) : null;
-            const ledger = await tryRead(() => setupCaps.ledgerInputs({ db, now: clock.now() }));
-            return capCoverage({ providers, providerCaps, providerSpend, ownKeys,
-                routeCaps: await tryRead(() => db.prepare('SELECT task_kind, monthly_cap_usd FROM task_kind_caps').all()),
-                routes: await tryRead(() => registry.listRoutes()),
-                routeSpend: ledger && ledger.routeSpend, aliasHistory: ledger && ledger.aliasHistory });
+            // The key each provider would really send, as the router finds it (util.providerSecret): its own vault entry
+            // when that is open in this process (a locked or missing one is not), else secret_ref. Yes/no only, never a value.
+            const credentials = providers ? await tryRead(async () => Object.fromEntries(providers.map((p) =>
+                [p.key, { own: Boolean(vaultKeys.get(p.key)), sent: Boolean(providerSecret(p, env)) }]))) : null;
+            const routeCaps = await tryRead(() => db.prepare('SELECT task_kind, monthly_cap_usd FROM task_kind_caps').all());
+            const routes = await tryRead(() => registry.listRoutes());
+            // Each Setup cap's count is read with check()'s own query, one route at a time, so one failure stays its own.
+            const now = clock.now();
+            const routeCounts = {};
+            for (const route of countRoutes({ routeCaps, routes })) routeCounts[route] = await tryRead(() => setupCaps.monthSpend({ db, routeKey: route, now }));
+            return capCoverage({ providers, providerCaps, providerSpend, credentials, routeCaps, routes, routeCounts,
+                routeSpend: await tryRead(() => setupCaps.spendByRouteKey({ db, now })),
+                aliasHistory: await tryRead(() => setupCaps.aliasPairs({ db })) });
         }
         if (section === 'owner-inference') {
             const providers = await registry.listProviders();

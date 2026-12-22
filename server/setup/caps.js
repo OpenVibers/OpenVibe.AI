@@ -40,6 +40,19 @@ function monthStart(now) {
 }
 
 /**
+ * What check() counts for a route this month: its own runs plus runs recorded under any key that ever was its
+ * direct alias (every route version, one hop), succeeded or cached. The one query check() and the coverage read
+ * (server/budget/cap-coverage.js) both use, so the amount shown is the amount refused by, unrounded. A failed read
+ * throws; it is never 0.
+ */
+async function monthSpend({ db, routeKey, now = Date.now() }) {
+    const spent = await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM runs
+        WHERE created_at >= ? AND status IN ('succeeded', 'cached')
+          AND (route_key = ? OR route_key IN (SELECT key FROM routes WHERE alias_of = ?))`).get(monthStart(now), routeKey, routeKey);
+    return Number(spent && spent.cost) || 0;
+}
+
+/**
  * Refuse a run when its task kind has spent its monthly cap. `routeKey` is the route the run will
  * use (after aliases), `db` the AI database, `now` the clock.
  */
@@ -49,10 +62,7 @@ async function check({ db, routeKey, now = Date.now() }) {
     const row = await db.prepare('SELECT monthly_cap_usd FROM task_kind_caps WHERE task_kind = ?').get(kind).catch(() => null);
     const cap = row ? Number(row.monthly_cap_usd) : 0;
     if (!(cap > 0)) return { kind, capped: false };
-    const spent = await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM runs
-        WHERE created_at >= ? AND status IN ('succeeded', 'cached')
-          AND (route_key = ? OR route_key IN (SELECT key FROM routes WHERE alias_of = ?))`).get(monthStart(now), routeKey, routeKey);
-    const cost = Number(spent && spent.cost) || 0;
+    const cost = await monthSpend({ db, routeKey, now });
     if (cost >= cap) {
         const retry = Math.max(60, Math.ceil((firstOfNextMonth(now) - now) / 1000));
         throw new AiError(429, 'cap.reached', `the ${kind} monthly cap of $${cap} is used ($${cost.toFixed(2)} this month); it resets on the first of next month`, { retry_after_seconds: retry });
@@ -61,19 +71,19 @@ async function check({ db, routeKey, now = Date.now() }) {
 }
 
 /**
- * The two inputs check() counts a route's month by, for a reader that must say the same thing (server/budget/
- * cap-coverage.js): this month's cost per recorded route key, over the same statuses and the same month, and every
- * (key, alias_of) pair any route version ever had, since check()'s alias subquery reads all versions, not the latest.
- * A failed read throws; it is never an empty month.
+ * This month's cost per recorded route key, over check()'s month and statuses, to name spend no count reads. A
+ * failed read throws; it is never an empty month.
  */
-async function ledgerInputs({ db, now = Date.now() }) {
-    const spend = await db.prepare(`SELECT route_key, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
+async function spendByRouteKey({ db, now = Date.now() }) {
+    const rows = await db.prepare(`SELECT route_key, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
         WHERE created_at >= ? AND status IN ('succeeded', 'cached') AND route_key IS NOT NULL GROUP BY route_key`).all(monthStart(now));
-    const aliases = await db.prepare('SELECT DISTINCT key, alias_of FROM routes WHERE alias_of IS NOT NULL').all();
-    return {
-        routeSpend: spend.map((r) => ({ route_key: r.route_key, cost_usd: Number(r.cost) || 0 })),
-        aliasHistory: aliases.map((r) => ({ key: r.key, alias_of: r.alias_of })),
-    };
+    return rows.map((r) => ({ route_key: r.route_key, cost_usd: Number(r.cost) || 0 }));
 }
 
-module.exports = { check, ledgerInputs, monthStart, kindOfRoute, KIND_BY_ROUTE, KIND_BY_ALIAS, firstOfNextMonth };
+/** Every (key, alias_of) pair any route version ever had: check()'s alias subquery reads all versions, not the latest. */
+async function aliasPairs({ db }) {
+    const rows = await db.prepare('SELECT DISTINCT key, alias_of FROM routes WHERE alias_of IS NOT NULL').all();
+    return rows.map((r) => ({ key: r.key, alias_of: r.alias_of }));
+}
+
+module.exports = { check, monthSpend, spendByRouteKey, aliasPairs, monthStart, kindOfRoute, KIND_BY_ROUTE, KIND_BY_ALIAS, firstOfNextMonth };
