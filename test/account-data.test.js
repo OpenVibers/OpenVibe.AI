@@ -18,6 +18,8 @@ const A = 'usr_01JZ0000000000000000000AAA';
 const B = 'usr_01JZ0000000000000000000BBB';
 const EXP = 'exp_01JZ0000000000000000000EXP';
 const DEL = 'del_01JZ0000000000000000000DEX';
+const EXP2 = 'exp_01JZ0000000000000000000EX2';
+const DEL2 = 'del_01JZ0000000000000000000DX2';
 
 async function startNetworkStub() {
     const calls = [];
@@ -35,20 +37,29 @@ async function startNetworkStub() {
     return { url: `http://127.0.0.1:${server.address().port}`, calls, close: () => new Promise((r) => server.close(r)) };
 }
 
+let sharedStub = null;
+let sharedH = null;
+async function getShared() {
+    if (!sharedH) {
+        sharedStub = await startNetworkStub();
+        sharedH = await boot({ env: { AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: sharedStub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' } });
+    }
+    sharedStub.calls.length = 0;
+    return { h: sharedH, stub: sharedStub };
+}
+
 const ev = (id, type, payload) => ({ event_id: id, event_type: type, source: 'network', version: 1, timestamp: new Date().toISOString(), payload });
 
 t.test('every table that names a person is covered or exempted with a reason', async () => {
-    const stub = await startNetworkStub();
-    const h = await boot({ env: { AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: stub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' } });
+    const { h, stub } = await getShared();
     try {
         const missing = await uncovered(h.db, { tables: TABLES, exempt: { ...EXEMPT, account_data_events: 'the ledger of requests itself: which export and deletion AI applied' } });
         assert.deepStrictEqual(missing, [], `a table with a person column is neither covered nor exempted: ${missing.join(', ')}`);
-    } finally { await h.stop(); await stub.close(); }
+    } finally { }
 });
 
 t.test('an export carries the person\'s sessions and credential hints, and a deletion erases them, keeps the ledger, and confirms once', async () => {
-    const stub = await startNetworkStub();
-    const h = await boot({ env: { AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: stub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' } });
+    const { h, stub } = await getShared();
     try {
         for (const [subject, name] of [[A, 'ada'], [B, 'bo']]) {
             await h.db.exec('INSERT INTO exchange_compat_presets(owner,name,definition) VALUES ($1,$2,$3)', [subject, 'writer-' + name, JSON.stringify({ name: 'writer-' + name, model: 'openvibe/auto', system: 'Prompt for ' + name })]);
@@ -110,12 +121,11 @@ t.test('an export carries the person\'s sessions and credential hints, and a del
         const confirmation = stub.calls.find((c) => c.url === `/internal/account-deletions/${DEL}/confirmations`);
         assert.ok(confirmation, 'the confirmation was sent');
         assert.ok(confirmation.body.erased.console_sessions >= 1);
-    } finally { await h.stop(); await stub.close(); }
+    } finally { }
 });
 
 t.test('their runs, quota and module marker go; the spend ledger and the audit trail stay', async () => {
-    const stub = await startNetworkStub();
-    const h = await boot({ env: { AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: stub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' } });
+    const { h, stub } = await getShared();
     try {
         for (const [subject, name] of [[A, 'ada'], [B, 'bo']]) {
             await h.db.exec(`INSERT INTO runs (id, workflow_key, workflow_version, status, requester_type, requester_id, on_behalf_of, input, input_hash, output, created_at)
@@ -136,15 +146,15 @@ t.test('their runs, quota and module marker go; the spend ledger and the audit t
             return { status: res.status, json: await res.json().catch(() => null) };
         };
 
-        const r = await deliver(ev('evt_01JZ0000000000000000000E02', 'network.account.export_requested', { export_id: EXP, subject: A }));
+        const r = await deliver(ev('evt_01JZ0000000000000000000E02', 'network.account.export_requested', { export_id: EXP2, subject: A }));
         assert.deepStrictEqual([r.status, r.json.outcome], [200, 'exported']);
-        const part = stub.calls.find((c) => c.url === `/internal/account-exports/${EXP}/parts`);
+        const part = stub.calls.find((c) => c.url === `/internal/account-exports/${EXP2}/parts`);
         const runs = part.body.files.find((f) => f.name === 'runs.json');
         assert.ok(runs, 'runs.json is in the part');
         assert.deepStrictEqual(runs.content.map((x) => x.id), ['run_ada']);
         assert.strictEqual(runs.content[0].input, 'hello ada');
 
-        const d = await deliver(ev('evt_01JZ0000000000000000000D02', 'network.account.deleted', { deletion_id: DEL, subject: A, aliases: [] }));
+        const d = await deliver(ev('evt_01JZ0000000000000000000D02', 'network.account.deleted', { deletion_id: DEL2, subject: A, aliases: [] }));
         assert.deepStrictEqual([d.status, d.json.outcome], [200, 'erased']);
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM runs WHERE id = $1', ['run_ada'])), 0, 'her run is gone');
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM requests WHERE run_id = $1', ['run_ada'])), 0, 'the request under it is gone');
@@ -155,16 +165,15 @@ t.test('their runs, quota and module marker go; the spend ledger and the audit t
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM usage_counters WHERE scope_id = $1', [`user:${A}`])), 1, 'the spend ledger stays');
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM audit_log WHERE actor = $1', [A])), 1, 'the audit trail stays');
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM runs WHERE id = $1', ['run_bo'])), 1, 'Bo\'s run stays');
-        const confirmation = stub.calls.find((c) => c.url === `/internal/account-deletions/${DEL}/confirmations`);
+        const confirmation = stub.calls.find((c) => c.url === `/internal/account-deletions/${DEL2}/confirmations`);
         assert.ok(confirmation, 'the confirmation was sent');
         assert.strictEqual(confirmation.body.erased.runs, 1);
         assert.ok(confirmation.body.retained.usage_counters >= 1, 'the kept ledger is counted as retained');
-    } finally { await h.stop(); await stub.close(); }
+    } finally { }
 });
 
 t.test('L36: the person\'s self credentials export without the key, and deletion erases them with their preferences', async () => {
-    const stub = await startNetworkStub();
-    const h = await boot({ env: { AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: stub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' } });
+    const { h, stub } = await getShared();
     try {
         const SECRET_KEY = 'sk-self-ada-0123456789LEAK';
         const sealed = `v2:${Buffer.alloc(12).toString('base64')}:${Buffer.alloc(16).toString('base64')}:${Buffer.from(SECRET_KEY).toString('base64')}`;
@@ -191,7 +200,8 @@ t.test('L36: the person\'s self credentials export without the key, and deletion
         assert.deepStrictEqual([d.status, d.json.outcome], [200, 'erased']);
         assert.strictEqual(Number(await h.db.value("SELECT count(*)::int FROM subject_credentials WHERE owner = 'self' AND subject = $1", [A])), 0, 'the self key is erased');
         assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM ai_person_preferences WHERE subject = $1', [A])), 0, 'the preferences are erased');
-    } finally { await h.stop(); await stub.close(); }
+    } finally { }
 });
 
+t.test('shutdown', async () => { if (sharedH) await sharedH.stop(); if (sharedStub) await sharedStub.close(); });
 t.run();

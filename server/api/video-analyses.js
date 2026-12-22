@@ -131,7 +131,7 @@ function videoAnalysesRouter({ config, runs, auth, videoAnalysis, store, mediaSt
             if (frame.media_id && mediaStore && typeof mediaStore.bytes === 'function') {
                 let got;
                 try { got = await mediaStore.bytes(frame.media_id, { owner: va.owner && va.owner.id }); }
-                catch (err) { throw new AiError(err.status === 404 ? 404 : 503, err.code || 'media.unavailable', err.message || 'Media could not read the frame'); }
+                catch (err) { throw new AiError(err.status === 404 ? 404 : err.status === 413 ? 413 : 503, err.code || 'media.unavailable', err.message || 'Media could not read the frame'); }
                 res.set({ 'Content-Type': got.mime || 'image/jpeg', 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex' });
                 res.send(got.buffer);
                 return;
