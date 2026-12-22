@@ -490,6 +490,7 @@ function clipTitleAnswer(r) {
     const withoutStop = (s) => s.trim().replace(/[.…。．｡۔।॥።։။]+$/u, '').trimEnd();
     const quotes = {
         '"': '"', "'": "'", '\x60': '\x60', '“': '”', '‘': '’', '«': '»', '‹': '›',
+        '»': '«', '›': '‹',
         '„': '“', '‚': '‘', '「': '」', '『': '』', '《': '》', '〈': '〉', '〝': '〞', '＂': '＂', '＇': '＇',
     };
     let text = withoutStop(j.title.replace(/\s+/g, ' '));
@@ -499,15 +500,17 @@ function clipTitleAnswer(r) {
     // isn't evidence of a refusal: it can introduce the rest of a real title.
     const lower = text.replace(/[‘’ʼ＇]/g, "'").toLowerCase();
     const speaker = /^(?:as an ai(?: language model| assistant)?|as a language model)(?:\s*[,.:;—–-]\s*|\s+|$)/;
-    const apology = /^(?:(?:(?:i'm|i am|we're|we are)\s+)?(?:sorry|apologies)|(?:i|we) apolog(?:ize|ise))(?:\s*[,.:;—–-]\s*|\s+|$)(?:but\s+)?/;
-    const refusal = lower.replace(speaker, '').replace(apology, '').replace(/[!?！？]+$/u, '').trimEnd();
-    const noContext = /^(?:i|we) (?:don't|do not) have (?:enough|any|the necessary) (?:context|information|details)(?:$| to (?:help|assist|answer|generate|provide|create|write|suggest|craft|title)\b)/;
+    const sep = String.raw`(?:\s*[,.:;—–-]\s*|\s+|$)`;
+    const opener = new RegExp('^(?:unfortunately|regrettably|sadly|(?:i\'m|i am|we\'re|we are) afraid(?: that)?)' + sep);
+    const apology = /^(?:(?:(?:i'm|i am|we're|we are)\s+)?(?:(?:very|so|really|truly|terribly|deeply|extremely|awfully|incredibly)\s+)?(?:sorry|apologies)|(?:i|we) apolog(?:ize|ise))(?:\s*[,.:;—–-]\s*|\s+|$)(?:but\s+)?/;
+    const refusal = lower.replace(speaker, '').replace(opener, '').replace(apology, '').replace(/[!?！？]+$/u, '').trimEnd();
+    const noContext = /^(?:i|we) (?:(?:don't|do not) have (?:enough|any|the necessary)|(?:need|require) (?:(?:some|a bit of|a little) )?(?:more|additional|further)) (?:context|information|details)(?:$| to (?:help|assist|answer|generate|provide|create|write|suggest|craft|title)\b)/;
     if ((!refusal && speaker.test(lower)) || noContext.test(refusal)) return null;
     const lead = /^(?:(?:(?:i|we) )?(?:cannot|can not|can't|won't|will not|couldn't|could not)|(?:(?:i'm|i am|we're|we are) )?(?:unable|not able|not allowed) to)\s+/;
     if (lead.test(refusal)) {
         const action = refusal.replace(lead, '');
         if (/^(?:help|assist|answer|comply)(?: you)?(?:$| (?:because|since|without)\b|[,.!?;]\s*(?:sorry|apologies|i apolog(?:ize|ise)|i (?:don't|do not) have)\b| (?:with |on )?(?:(?:this|that|it)$|(?:this|that|your|the) (?:request|prompt|question|task|clip|video|footage|title)\b))/.test(action)
-            || /^(?:generate|provide|create|write|suggest|improve|offer|return|produce|give|craft)(?: you)? (?:(?:a|an|the|this|that|your|another|any|one) )?(?:(?:suitable|appropriate|helpful|accurate|specific|proper|good|better|meaningful|new|valid|short|catchy) ){0,3}(?:clip )?(?:title|response|answer|suggestion)\b/.test(action)
+            || /^(?:generate|provide|create|write|suggest|improve|offer|return|produce|give|craft)(?: you)? (?:(?:a|an|the|this|that|your|another|any|one) )?(?:(?:suitable|appropriate|helpful|accurate|specific|proper|good|better|meaningful|new|valid|short|catchy) ){0,3}(?:clip )?(?:title|response|answer|suggestion)s?\b/.test(action)
             || /^(?:title|name) (?:it$|(?:this|that|your|the) (?:clip|video|footage)\b)/.test(action)
             || /^(?:do|complete|fulfill|handle|generate|provide) (?:(?:this|that)(?: for you)?$|(?:this|that|your|the) (?:request|prompt|task)\b)/.test(action)) return null;
     }
