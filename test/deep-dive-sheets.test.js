@@ -6,7 +6,9 @@
 //     the run's owner, with its sources; too few images or none drawable is a note, never a stop;
 //   - "any time" asks every engine; no engine at all is a note;
 //   - the adapters: Google Images (SerpAPI, Serper) take Google's own time range (tbs=qdr:w), SearchAPI its
-//     time_period, and SearXNG answers images with the instance's time range.
+//     time_period, and SearXNG answers images with the instance's time range;
+//   - through the default transport (the guarded fetch, plan 238), a thumbnail that declares more than 8 MiB is refused
+//     at its headers with no body read, an undeclared one stops near 8 MiB, and one that stalls ends on the deadline.
 const assert = require('assert');
 const sharp = require('sharp');
 const { createSheets } = require('../server/deep-dive/sheets');
@@ -84,5 +86,59 @@ const { createSheets } = require('../server/deep-dive/sheets');
     const prompt = require('../server/deep-dive/prompts').sheetPrompt({ question: 'A robot app', query: 'robot app', engine: 'SearXNG', recency: 'month', count: 38 });
     assert.match(prompt.user, /Each image has its number \(1 to 38\) in its top-left corner/);
     assert.match(prompt.user, /each starting with its number, e\.g\. "#14:/);
-    process.stdout.write('deep dive sheets: dated engines only (with the date), one JPEG grid per engine page, numbered, private to the owner, notes not stops, the person\'s own engines; Google/Serper/SearchAPI/SearXNG time ranges\n');
+
+    // ── The default transport (the guarded fetch) bounds a thumbnail's transfer, not only its size ──
+    // https.request is swapped for a canned answer, so the real guardedFetch -> readCapped path runs with no network.
+    const https = require('https');
+    const { Readable } = require('stream');
+    const MiB = 1024 * 1024;
+    const wire = [];
+    const realRequest = https.request;
+    /** answer(url) → { status, headers, read(stream, rec) }; rec counts the body chunks the transport pulled. */
+    const onWire = (answer) => {
+        https.request = (url) => {
+            const rec = { url: String(url), pulled: 0, destroyed: false };
+            wire.push(rec);
+            const req = Object.assign(new (require('events').EventEmitter)(), { write() {}, destroy() { rec.destroyed = true; } });
+            req.end = () => process.nextTick(() => {
+                const a = answer(String(url));
+                const res = new Readable({ read() { a.read(this, rec); } });
+                const destroy = res.destroy.bind(res);
+                res.destroy = (e) => { rec.destroyed = true; return destroy(e); };
+                Object.assign(res, { statusCode: a.status, headers: a.headers });
+                req.emit('response', res);
+            });
+            return req;
+        };
+    };
+    const mib = (rec) => { rec.pulled++; return Buffer.alloc(MiB, rec.pulled & 0xff); };
+    const thumbs = (...names) => names.map((n) => ({ thumbnail: `https://img.example/${n}.png` }));
+    let controller = null;
+    onWire((url) => {
+        if (/good/.test(url)) return { status: 200, headers: { 'content-type': 'image/png', 'content-length': String(png.length) }, read(st, rec) { if (rec.pulled++) st.push(null); else st.push(png); } };
+        // A "thumbnail" that declares a whole video: refused at its headers.
+        if (/declared/.test(url)) return { status: 200, headers: { 'content-type': 'image/png', 'content-length': String(200 * MiB) }, read(st, rec) { st.push(rec.pulled < 200 ? mib(rec) : null); } };
+        // No declared size and no end: the read stops just past 8 MiB.
+        if (/endless/.test(url)) return { status: 200, headers: { 'content-type': 'image/png' }, read(st, rec) { st.push(mib(rec)); } };
+        // One chunk, then nothing: the caller's deadline still ends the read.
+        if (/stall/.test(url)) return { status: 200, headers: { 'content-type': 'image/png' }, read(st, rec) { if (!rec.pulled) st.push(mib(rec)); else setImmediate(() => controller.abort()); } };
+        return { status: 404, headers: {}, read(st) { st.push(null); } };
+    });
+    try {
+        const real = createSheets({ search, mediaStore, llm: null, checkTarget: async () => {} });
+        const drawn = await real.compose(thumbs('good1', 'declared', 'good2', 'endless', 'good3', 'good4'), { cell: 40 });
+        assert.deepStrictEqual(drawn.used.map((im) => im.thumbnail), thumbs('good1', 'good2', 'good3', 'good4').map((im) => im.thumbnail), 'the four real thumbnails are drawn; the oversized ones are skipped');
+        const declared = wire.find((r) => /declared/.test(r.url));
+        assert.strictEqual(declared.pulled, 0, `a declared 200 MiB thumbnail is refused before its body is read (pulled ${declared.pulled} MiB)`);
+        assert.ok(declared.destroyed, 'and its connection is closed');
+        const endless = wire.find((r) => /endless/.test(r.url));
+        assert.ok(endless.pulled <= 10 && endless.destroyed, `an undeclared endless thumbnail stops near 8 MiB (pulled ${endless.pulled} MiB)`);
+
+        controller = new AbortController();
+        assert.strictEqual(await real.compose(thumbs('stall'), { cell: 40, signal: controller.signal }), null);
+        const stall = wire.find((r) => /stall/.test(r.url));
+        assert.ok(stall.destroyed, 'a body that stalls after its headers is cancelled when the deadline fires');
+    } finally { https.request = realRequest; }
+
+    process.stdout.write('deep dive sheets: dated engines only (with the date), one JPEG grid per engine page, numbered, private to the owner, notes not stops, the person\'s own engines; Google/Serper/SearchAPI/SearXNG time ranges; the guarded fetch refuses an oversized thumbnail at its headers and stops an undeclared one near 8 MiB\n');
 })().catch((err) => { console.error(err); process.exit(1); });
