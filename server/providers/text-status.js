@@ -2,13 +2,17 @@
 
 // Keep the terminal status when an adapter extracts prose from a provider envelope.
 // A viewer decision needs a complete reply even when the visible fragment is a valid control word.
+// A turn that ends by calling a tool is complete: the model finished, and its answer is the call.
+const OPENAI_COMPLETE = ['stop', 'tool_calls', 'function_call'];
+const ANTHROPIC_COMPLETE = ['end_turn', 'stop_sequence', 'tool_use'];
+
 function openAi(choice) {
-    return choice?.message?.refusal || (choice?.finish_reason && choice.finish_reason !== 'stop')
+    return choice?.message?.refusal || (choice?.finish_reason && !OPENAI_COMPLETE.includes(choice.finish_reason))
         ? { incomplete: true } : {};
 }
 
 function anthropic(message) {
-    return message?.stop_reason && !['end_turn', 'stop_sequence'].includes(message.stop_reason)
+    return message?.stop_reason && !ANTHROPIC_COMPLETE.includes(message.stop_reason)
         ? { incomplete: true } : {};
 }
 

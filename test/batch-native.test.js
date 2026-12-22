@@ -15,6 +15,9 @@ const os = require('os');
 const path = require('path');
 const { boot, request, token, suite, ALL, closeSharedDatabase, trimProviders, resetTables } = require('./helpers');
 const { createOpenAiCompatibleAdapter } = require('../server/batch/providers/openai-compatible');
+const { createAnthropicAdapter } = require('../server/batch/providers/anthropic');
+const { createBatcher } = require('../server/batch/batcher');
+const textStatus = require('../server/providers/text-status');
 
 const t = suite('batch-native');
 const MODEL = 'gpt-5-nano';
@@ -48,7 +51,10 @@ async function stubProvider() {
                 if (path === '/v1/batches' && req.method === 'POST') {
                     const id = `batch_${++state.seq}`;
                     state.batches.set(id, { input_file_id: body.input_file_id, status: 'in_progress', output_file_id: null, error_file_id: null });
-                    return send(200, { id, object: 'batch', status: 'in_progress' });
+                    // A test may act while the provider takes the batch, before it answers.
+                    const during = state.onBatch;
+                    state.onBatch = null;
+                    return Promise.resolve(during && during(id)).then(() => send(200, { id, object: 'batch', status: 'in_progress' }));
                 }
                 if (path.startsWith('/v1/batches/')) {
                     const id = path.split('/')[3];
@@ -412,7 +418,7 @@ t.test('a cancelled run whose settle failed for a moment is settled by the repla
         assert.strictEqual(billing.state.settlements.length, 0);
         // The batcher's replay: the item's settle claim and the batch's poll claim have expired.
         const old = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
-        await h.db.prepare("UPDATE batch_queue SET updated_at = ? WHERE status = 'settling'").run(old);
+        await h.db.prepare("UPDATE batch_queue SET claimed_until = ?, updated_at = ? WHERE status = 'settling'").run(old, old);
         await h.db.prepare('UPDATE provider_batches SET claimed_until = NULL').run();
         assert.strictEqual((await h.batcher.pollOnce()).status, 'completed');
         const cost = (100 * 1000 + 50 * 2000) / 2 / 1e9;
@@ -428,6 +434,170 @@ t.test('a cancelled run whose settle failed for a moment is settled by the repla
         assert.deepStrictEqual(await read(), run);
         assert.strictEqual(billing.state.settlements.length, 1);
         assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM requests WHERE run_id = ?').get(sent.runId)).n * 1, 1);
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+t.test('outcome-types: a turn that ends in a tool call is complete; a cut or refused one says why', async () => {
+    // The live adapters' status: a tool call is how the turn finished, not an early stop.
+    assert.deepStrictEqual(textStatus.openAi({ finish_reason: 'tool_calls', message: { tool_calls: [{ id: 'c1' }] } }), {});
+    assert.deepStrictEqual(textStatus.openAi({ finish_reason: 'function_call', message: {} }), {});
+    assert.deepStrictEqual(textStatus.anthropic({ stop_reason: 'tool_use' }), {});
+    assert.deepStrictEqual(textStatus.openAi({ finish_reason: 'length' }), { incomplete: true });
+    assert.deepStrictEqual(textStatus.openAi({ finish_reason: 'content_filter' }), { incomplete: true });
+    assert.deepStrictEqual(textStatus.anthropic({ stop_reason: 'max_tokens' }), { incomplete: true });
+    assert.deepStrictEqual(textStatus.anthropic({ stop_reason: 'refusal' }), { incomplete: true });
+    // The batch adapters' answers: a tool call carries no stop reason; a cut one does.
+    const openai = createOpenAiCompatibleAdapter({ baseUrl: 'http://x/v1', apiKey: 'k' });
+    const line = (id, finish) => JSON.stringify({ custom_id: id, response: { status_code: 200, body: { choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'f', arguments: '{}' } }] }, finish_reason: finish }], usage: { prompt_tokens: 3, completion_tokens: 2 } } }, error: null });
+    const [called, cut] = openai.parseResults([line('a', 'tool_calls'), line('b', 'length')].join('\n'));
+    assert.deepStrictEqual([called.ok, called.incomplete, called.stop_reason], [true, undefined, undefined]);
+    assert.deepStrictEqual([cut.incomplete, cut.stop_reason], [true, 'truncated (length)']);
+    const anthropic = createAnthropicAdapter({ baseUrl: 'http://x/v1', apiKey: 'k' });
+    const msg = (id, stop) => JSON.stringify({ custom_id: id, result: { type: 'succeeded', message: { content: [{ type: 'tool_use', id: 't1', name: 'f', input: {} }], stop_reason: stop, usage: { input_tokens: 3, output_tokens: 2 } } } });
+    const [used, capped] = anthropic.parseResults([msg('a', 'tool_use'), msg('b', 'max_tokens')].join('\n'));
+    assert.deepStrictEqual([used.ok, used.incomplete, used.stop_reason], [true, undefined, undefined]);
+    assert.deepStrictEqual([capped.incomplete, capped.stop_reason], [true, 'truncated (max_tokens)']);
+    // End to end: the item and its run say nothing about an early stop.
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const a = await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'shared', model: MODEL, prompt: 'call a tool' });
+        await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'shared', model: MODEL, prompt: 'call another' });
+        await h.batcher.submitOnce();
+        stub.answer(stub.state.batches.keys().next().value, { finish: 'tool_calls' });
+        await h.batcher.pollOnce();
+        const item = await h.db.prepare('SELECT status, error_code, error_detail FROM batch_queue WHERE id = ?').get(a.id);
+        assert.deepStrictEqual([item.status, item.error_code, item.error_detail], ['succeeded', null, null]);
+        const run = await h.db.prepare('SELECT status, output FROM runs WHERE id = ?').get(a.runId);
+        assert.strictEqual(run.status, 'succeeded');
+        assert.deepStrictEqual([JSON.parse(run.output).incomplete, JSON.parse(run.output).stop_reason], [undefined, undefined]);
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('ack-and-settlement-orders: a dispatch under a current claim is sent once, and a late acknowledgement never revives a released batch', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    // A second worker on the same database.
+    const other = createBatcher({ db: h.db, runs: h.runs, registry: h.registry, config: h.config, log: { warn() {}, log() {} } });
+    const old = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    const sends = () => stub.state.calls.filter((c) => c.path === '/v1/batches').length;
+    try {
+        // 1. A slow upload: while the provider takes the file, the dispatch's last write is long past (its worker
+        //    keeps the claim itself current), and the other worker looks for lost dispatches.
+        const a = await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'shared', model: MODEL, prompt: 'first' });
+        const b = await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'shared', model: MODEL, prompt: 'second' });
+        stub.state.onBatch = async () => {
+            await h.db.prepare("UPDATE provider_batches SET updated_at = ? WHERE status = 'submitting'").run(old);
+            await other.submitOnce();
+        };
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+        assert.strictEqual(sends(), 1, 'the items were sent to the provider once');
+        const jobs = await h.db.prepare('SELECT id, status FROM provider_batches').all();
+        assert.deepStrictEqual(jobs.map((j) => j.status), ['submitted']);
+        const owned = await h.db.prepare('SELECT status, job_id FROM batch_queue WHERE id IN (?, ?)').all(a.id, b.id);
+        assert.deepStrictEqual(owned.map((i) => [i.status, i.job_id]), [['submitted', jobs[0].id], ['submitted', jobs[0].id]]);
+        stub.answer([...stub.state.batches.keys()][0]);
+        await h.batcher.pollOnce();
+
+        // 2. A stalled worker: its claim really expired, the other worker released the items and sent them in its
+        //    own batch. The stalled worker's late acknowledgement leaves the released batch failed, says why and
+        //    keeps the provider's id; the items are the other batch's, and each run is settled once.
+        const c = await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'shared', model: MODEL, prompt: 'third' });
+        const d = await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'shared', model: MODEL, prompt: 'fourth' });
+        let late = null;
+        stub.state.onBatch = async (providerId) => {
+            late = providerId;
+            await h.db.prepare("UPDATE provider_batches SET claimed_until = ?, updated_at = ? WHERE status = 'submitting'").run(old, old);
+            assert.strictEqual((await other.submitOnce()).sent, 1);
+        };
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 0, 'the late acknowledgement is not a sent batch');
+        assert.strictEqual(sends(), 3);
+        const stalled = await h.db.prepare('SELECT status, error_code, provider_batch_id FROM provider_batches WHERE provider_batch_id = ?').get(late);
+        assert.deepStrictEqual([stalled.status, stalled.error_code], ['failed', 'batch.ack_lost']);
+        const live = await h.db.prepare("SELECT id FROM provider_batches WHERE status = 'submitted'").all();
+        assert.strictEqual(live.length, 1);
+        const items = await h.db.prepare('SELECT status, job_id FROM batch_queue WHERE id IN (?, ?)').all(c.id, d.id);
+        assert.deepStrictEqual(items.map((i) => [i.status, i.job_id]), [['submitted', live[0].id], ['submitted', live[0].id]]);
+        for (const id of [...stub.state.batches.keys()].slice(1)) stub.answer(id);
+        await h.batcher.pollOnce();
+        await h.batcher.pollOnce();
+        for (const it of [a, b, c, d]) {
+            const run = await h.db.prepare('SELECT status, tokens_in, tokens_out FROM runs WHERE id = ?').get(it.runId);
+            assert.deepStrictEqual([run.status, Number(run.tokens_in), Number(run.tokens_out)], ['succeeded', 100, 50]);
+            assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM requests WHERE run_id = ?').get(it.runId)).n * 1, 1);
+        }
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('ack-and-settlement-orders: a settle that stopped after its run started is finished from its receipt, once, with the provider\'s file gone', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, CREDIT_ENV(billing));
+    try {
+        const sent = await customerItemSent(h, stub);
+        stub.answer(sent.providerBatch);
+        // The worker stops after the run started and before its terminal status committed.
+        const prepare = h.db.prepare;
+        let refused = 0;
+        h.db.prepare = function (sql, ...rest) {
+            const stmt = prepare.call(this, sql, ...rest);
+            if (/UPDATE runs SET status = 'succeeded'/.test(sql) || /UPDATE runs SET status = \?, error_code = \?/.test(sql)) {
+                return { ...stmt, run: async () => { refused++; throw new Error('fixture: the worker stopped'); } };
+            }
+            return stmt;
+        };
+        try { await h.batcher.pollOnce(); } finally { h.db.prepare = prepare; }
+        assert.ok(refused >= 1, 'the settle reached the run\'s terminal write');
+        const read = async () => h.db.prepare('SELECT status, tokens_in, tokens_out, cost_usd, attempts FROM runs WHERE id = ?').get(sent.runId);
+        assert.strictEqual((await read()).status, 'running');
+        // Nothing of the stopped settle is counted: no request row, no Billing settle. The receipt is kept.
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM requests WHERE run_id = ?').get(sent.runId)).n * 1, 0);
+        assert.strictEqual(billing.state.settlements.length, 0);
+        const held = await h.db.prepare('SELECT status, receipt FROM batch_queue WHERE run_id = ?').get(sent.runId);
+        assert.strictEqual(held.status, 'settling');
+        assert.ok(held.receipt, 'the measured answer was written before the run was touched');
+        // The provider's file is gone by the time the claim expires.
+        const b = stub.state.batches.get(sent.providerBatch);
+        stub.state.files.set(b.output_file_id, '');
+        const old = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+        await h.db.prepare("UPDATE batch_queue SET claimed_until = ?, updated_at = ? WHERE status = 'settling'").run(old, old);
+        await h.db.prepare('UPDATE provider_batches SET claimed_until = NULL').run();
+        await h.batcher.pollOnce();
+        const cost = (100 * 1000 + 50 * 2000) / 2 / 1e9;
+        const run = await read();
+        assert.deepStrictEqual([run.status, Number(run.tokens_in), Number(run.tokens_out), Number(run.cost_usd)], ['succeeded', 100, 50, cost]);
+        const requests = await h.db.prepare('SELECT status, tokens_in, tokens_out, cost_usd FROM requests WHERE run_id = ?').all(sent.runId);
+        assert.deepStrictEqual(requests.map((r) => [r.status, Number(r.tokens_in), Number(r.tokens_out), Number(r.cost_usd)]), [['ok', 100, 50, cost]]);
+        assert.strictEqual(billing.state.settlements.length, 1, 'the customer is charged once');
+        const done = await h.db.prepare('SELECT status, claimed_by, cost_nano_usd FROM batch_queue WHERE run_id = ?').get(sent.runId);
+        assert.deepStrictEqual([done.status, done.claimed_by, Number(done.cost_nano_usd)], ['succeeded', null, 100000]);
+        const item = await h.db.prepare('SELECT status, charged_nano_usd FROM batch_items WHERE batch_id = ?').get(sent.batchId);
+        assert.deepStrictEqual([item.status, Number(item.charged_nano_usd)], ['succeeded', 100000]);
+        // Another pass and another replay of the same answer change nothing.
+        await h.batcher.pollOnce();
+        const queued = await h.db.prepare('SELECT * FROM batch_queue WHERE run_id = ?').get(sent.runId);
+        await h.runs.completeBatch(sent.runId, { ok: true, output: { text: 'again' }, usage: { input: 100, output: 50 }, cost, provider: 'shared', model: MODEL }, { plan: JSON.parse(queued.plan), replay: true });
+        assert.deepStrictEqual(await read(), run);
+        assert.strictEqual(billing.state.settlements.length, 1);
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM requests WHERE run_id = ?').get(sent.runId)).n * 1, 1);
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+t.test('ack-and-settlement-orders: a hold Billing refuses after the provider answered fails the run with its measured spend', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, CREDIT_ENV(billing));
+    try {
+        const sent = await customerItemSent(h, stub);
+        // The payer's Balance is gone by the time the provider answers.
+        billing.state.balance = 0n;
+        stub.answer(sent.providerBatch);
+        await h.batcher.pollOnce();
+        const cost = (100 * 1000 + 50 * 2000) / 2 / 1e9;
+        const run = await h.db.prepare('SELECT status, tokens_in, tokens_out, cost_usd FROM runs WHERE id = ?').get(sent.runId);
+        assert.deepStrictEqual([run.status, Number(run.tokens_in), Number(run.tokens_out), Number(run.cost_usd)], ['failed', 100, 50, cost]);
+        const requests = await h.db.prepare('SELECT status, tokens_in, tokens_out, cost_usd FROM requests WHERE run_id = ?').all(sent.runId);
+        assert.deepStrictEqual(requests.map((r) => [r.status, Number(r.tokens_in), Number(r.tokens_out), Number(r.cost_usd)]), [['ok', 100, 50, cost]]);
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 

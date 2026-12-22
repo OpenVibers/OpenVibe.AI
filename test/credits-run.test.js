@@ -685,7 +685,7 @@ t.test('the charge carries the provider\'s margin, and the supply cost is the pr
 
 // A Gemini call cut off before any answer is asked again with more room; when another model answers the second call, each
 // call is priced at its own model, and the supply cost Billing books is each one's own price, not the answering model's.
-t.test('a retry answered by another model settles each measured call at its own model\'s supply cost', async () => {
+t.test('receipt-parity: a retry answered by another model carries each call\'s own amount on the run, receipt and Report record, and settles each call at its own supply cost', async () => {
     const billing = await fakeBilling();
     const ran = 'gemini-3.8-flash';
     const cutOff = { modelVersion: ran, candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 0, thoughtsTokenCount: 4 } };
@@ -693,6 +693,10 @@ t.test('a retry answered by another model settles each measured call at its own 
         usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 5, thoughtsTokenCount: 2 } };
     const script = [cutOff, answer];
     const seam = await seamServer(() => script.shift() || { status: 500, body: { error: { message: 'unscripted' } } });
+    // The Report record is an outbox row only while publishing is on: an unreachable Events keeps it there.
+    const saved = { url: process.env.EVENTS_URL, secret: process.env.OV_OAUTH_CLIENT_SECRET };
+    process.env.EVENTS_URL = 'http://127.0.0.1:9';
+    process.env.OV_OAUTH_CLIENT_SECRET = 'test-secret';
     const h = await freshBootWith(billing);
     try {
         const made = await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
@@ -722,7 +726,28 @@ t.test('a retry answered by another model settles each measured call at its own 
         assert.strictEqual(settles.length, 1);
         // Supply: the cut-off call at its own $1/$2 (39,000 nano-USD) and the answer at $1/$2 (45,000), not the 201,000 charged.
         assert.ok(Math.abs(Number(settles[0].body.supply_cost_nano_usd) - 84000) <= 2, `supply ${settles[0].body.supply_cost_nano_usd}`);
-    } finally { await h.stop(); await seam.close(); await billing.close(); }
+        // The customer's amount is the same everywhere: the run, its receipt and the Report record (ai.call.recorded)
+        // carry each measured call at the price it was charged, 156,000 + 45,000 nano-USD, never the whole usage at
+        // the answering model's price (84,000) and never the supply cost.
+        const run = await h.db.prepare('SELECT cost_usd FROM runs WHERE id = ?').get(r.body.run.id);
+        assert.strictEqual(Math.round(Number(run.cost_usd) * 1e9), 201000);
+        const receipt = await h.db.prepare('SELECT body FROM ai_receipts WHERE run_id = ?').get(r.body.run.id);
+        assert.ok(receipt, 'the run has its receipt');
+        const body = typeof receipt.body === 'string' ? JSON.parse(receipt.body) : receipt.body;
+        assert.strictEqual(Math.round(Number(body.cost_usd) * 1e9), 201000);
+        const recorded = (await h.db.prepare("SELECT envelope FROM event_outbox WHERE envelope->>'event_type' = 'ai.call.recorded'").all())
+            .map((x) => (typeof x.envelope === 'string' ? JSON.parse(x.envelope) : x.envelope).payload)
+            .filter((x) => x.run_id === r.body.run.id);
+        assert.strictEqual(recorded.length, 1);
+        assert.deepStrictEqual([Math.round(recorded[0].list_cost_usd * 1e9), Math.round(recorded[0].charged_usd * 1e9)], [201000, 201000],
+            JSON.stringify(recorded[0]));
+        assert.deepStrictEqual([recorded[0].input, recorded[0].output, recorded[0].reasoning], [62, 5, 6]);
+    } finally {
+        await h.stop(); await seam.close(); await billing.close();
+        for (const [k, v] of [['EVENTS_URL', saved.url], ['OV_OAUTH_CLIENT_SECRET', saved.secret]]) {
+            if (v === undefined) delete process.env[k]; else process.env[k] = v;
+        }
+    }
 });
 
 t.test('a person whose price is locked lower is charged their locked margin (Billing\'s price book, 12-08)', async () => {

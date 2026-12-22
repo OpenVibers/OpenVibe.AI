@@ -360,6 +360,11 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
      * The items belong to the provider batch (job_id) before the provider is called, in the order they are
      * sent: a cancel while the provider takes the batch leaves its item there (the provider still answers
      * and charges it), and a keyless answer is still read at its own place (sentOrder).
+     *
+     * The dispatch is this worker's claim (claimed_by, claimed_until), renewed while the provider takes the
+     * file: another worker releases the items only once that claim has expired, so a slow upload is never
+     * sent twice. The provider's acknowledgement is written only under a current claim, with its items, in
+     * one transaction.
      */
     async function submitGroup(providerKey, modelKey) {
         const candidates = await db.prepare(`SELECT * FROM batch_queue WHERE provider = ? AND model = ? AND status = 'queued' AND job_id IS NULL
@@ -368,9 +373,9 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         const adapter = await adapterFor(providerKey);
         const cfg = batchProviderFor(providerKey, await registry.getProvider(providerKey), env);
         const jobId = `pb_${crypto.randomBytes(10).toString('hex')}`;
-        await db.prepare(`INSERT INTO provider_batches (id, provider, model, adapter, status, item_count, discount, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'submitting', ?, ?, ?, ?)`)
-            .run(jobId, providerKey, modelKey, cfg.adapter, candidates.length, cfg.discount, iso(), iso());
+        await db.prepare(`INSERT INTO provider_batches (id, provider, model, adapter, status, item_count, discount, claimed_until, claimed_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'submitting', ?, ?, ?, ?, ?, ?)`)
+            .run(jobId, providerKey, modelKey, cfg.adapter, candidates.length, cfg.discount, claimUntil(), who, iso(), iso());
         // Ownership first: only an item still waiting (not cancelled, not taken by another worker) is sent.
         const placeholders = candidates.map(() => '?').join(',');
         const owned = await db.prepare(`UPDATE batch_queue SET job_id = ?, updated_at = ? WHERE id IN (${placeholders}) AND status = 'queued' AND job_id IS NULL RETURNING id`)
@@ -384,22 +389,63 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         if (items.length !== candidates.length) await db.prepare('UPDATE provider_batches SET item_count = ? WHERE id = ?').run(items.length, jobId);
         const payload = items.map((i) => ({ customId: i.id, body: JSON.parse(i.request_body || '{}') }));
         let submitted;
+        const renew = keepClaim('provider_batches', jobId, "status = 'submitting'");
         try {
             submitted = await adapter.submit({ items: payload, metadata: { display_name: jobId } });
         } catch (err) {
             // The provider refused or could not be reached: the items go back to the queue and are tried
-            // again later. Nothing is charged and nothing is lost.
-            await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ? WHERE id = ?`)
-                .run(String((err && err.code) || 'batch.provider_error').slice(0, 80), String((err && err.message) || '').slice(0, 300), iso(), iso(), jobId);
-            await releaseDispatch(jobId);
+            // again later. Nothing is charged and nothing is lost. A dispatch already released (its claim
+            // expired) has had its items released by that worker.
+            const failed = await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL
+                WHERE id = ? AND status = 'submitting' AND claimed_by = ?`)
+                .run(String((err && err.code) || 'batch.provider_error').slice(0, 80), String((err && err.message) || '').slice(0, 300), iso(), iso(), jobId, who);
+            if (failed.changes) await releaseDispatch(jobId);
             log.warn(`[batch] the provider refused a batch: ${String((err && err.message) || err)}`);
             return null;
+        } finally {
+            renew.stop();
         }
-        await db.prepare(`UPDATE provider_batches SET status = 'submitted', provider_batch_id = ?, bytes = ?, completion_window = ?, submitted_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ?`)
-            .run(String(submitted.batchId), String(submitted.bytes || 0), adapter.completionWindow || '24h', iso(), iso(), jobId);
-        // Every item that was sent is the provider's now, a cancelled one included: its answer is charged.
-        await db.prepare(`UPDATE batch_queue SET status = 'submitted', updated_at = ? WHERE job_id = ? AND status = 'queued'`).run(iso(), jobId);
+        // The acknowledgement and its items commit together, and only under this worker's current claim: a
+        // crash between them can no longer leave a provider batch whose items nobody settles.
+        const acked = await db.tx(async () => {
+            const a = await db.prepare(`UPDATE provider_batches SET status = 'submitted', provider_batch_id = ?, bytes = ?, completion_window = ?, submitted_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL
+                WHERE id = ? AND status = 'submitting' AND claimed_by = ?`)
+                .run(String(submitted.batchId), String(submitted.bytes || 0), adapter.completionWindow || '24h', iso(), iso(), jobId, who);
+            if (!a.changes) return false;
+            // Every item that was sent is the provider's now, a cancelled one included: its answer is charged.
+            await db.prepare(`UPDATE batch_queue SET status = 'submitted', updated_at = ? WHERE job_id = ? AND status = 'queued'`).run(iso(), jobId);
+            return true;
+        });
+        if (!acked) {
+            // The claim expired while the provider took the file, and another worker released the items. The
+            // batch is never revived over that release: it keeps the provider's id, so the charge can be
+            // reconciled, and says why.
+            await db.prepare(`UPDATE provider_batches SET provider_batch_id = COALESCE(provider_batch_id, ?), error_code = 'batch.ack_lost',
+                error_detail = 'the provider took the batch after the claim of its worker had expired and its items were released', updated_at = ? WHERE id = ?`)
+                .run(String(submitted.batchId), iso(), jobId);
+            log.warn(`[batch] ${jobId}: the provider took the batch after its claim expired (${String(submitted.batchId)}); not acknowledged`);
+            return null;
+        }
         return { job: jobId, provider: providerKey, model: modelKey, items: items.length };
+    }
+
+    /** When a claim taken now expires. */
+    function claimUntil() {
+        return new Date(clock.now() + Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString();
+    }
+
+    /**
+     * Keep this worker's claim on one row current while it works (a provider upload, a run's completion):
+     * renewed at a third of its lifetime, only while this worker still holds it. A worker that stops
+     * renews nothing, and its claim expires.
+     */
+    function keepClaim(table, id, where) {
+        const every = Math.max(10, Math.floor((Number(settings.claimTtlMs) || 0) / 3));
+        const t = setInterval(() => {
+            db.prepare(`UPDATE ${table} SET claimed_until = ? WHERE id = ? AND claimed_by = ? AND ${where}`).run(claimUntil(), id, who).catch(() => {});
+        }, every);
+        t.unref?.();
+        return { stop: () => clearInterval(t) };
     }
 
     /**
@@ -414,15 +460,18 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
 
     /**
      * A worker that stopped while the provider took a batch never learnt the provider's batch id, so no
-     * answer can be read for it: once its claim would have expired, its items go back to the queue (as a
-     * refused batch's do) and the batch says why.
+     * answer can be read for it: once its claim has expired (a live worker keeps renewing it), its items go
+     * back to the queue (as a refused batch's do) and the batch says why. A dispatch from before claims
+     * were kept expires a claim lifetime after its last write.
      */
     async function releaseLostDispatches() {
+        const now = iso();
         const before = new Date(clock.now() - Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString();
-        const lost = await db.prepare(`SELECT id FROM provider_batches WHERE status = 'submitting' AND updated_at <= ?::timestamptz`).all(before).catch(() => []);
+        const expired = `status = 'submitting' AND (claimed_until <= ?::timestamptz OR (claimed_until IS NULL AND updated_at <= ?::timestamptz))`;
+        const lost = await db.prepare(`SELECT id FROM provider_batches WHERE ${expired}`).all(now, before).catch(() => []);
         for (const job of lost || []) {
             const marked = await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = 'batch.dispatch_lost', error_detail = 'the worker stopped before the provider named the batch',
-                finished_at = ?, updated_at = ? WHERE id = ? AND status = 'submitting'`).run(iso(), iso(), job.id);
+                finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ? AND ${expired}`).run(iso(), iso(), job.id, now, before);
             if (marked.changes) await releaseDispatch(job.id);
         }
     }
@@ -450,37 +499,63 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         if (running) return { skipped: 'running' };
         running = true;
         try {
-            // An item that was being settled when the service stopped goes back into the queue: the
-            // provider's answer is still there, and the run must not wait for ever. An item with no
-            // provider batch (a re-route that was interrupted) goes back to 'queued', so the deadline
+            // An item whose settle claim expired (the worker stopped while it settled) is finished from its
+            // receipt: the provider's measured answer was written before its run was touched, so the replay
+            // settles that same answer, even when the provider's file is gone. Without a receipt it goes back
+            // into the queue: the provider's answer is still there, and the run must not wait for ever. An item
+            // with no provider batch (a re-route that was interrupted) goes back to 'queued', so the deadline
             // is looked at again instead of waiting for a job that does not exist.
-            await db.prepare("UPDATE batch_queue SET status = CASE WHEN job_id IS NULL THEN 'queued' ELSE 'submitted' END, updated_at = ? WHERE status = 'settling' AND updated_at <= ?")
-                .run(iso(), new Date(clock.now() - Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString());
+            await replayExpiredSettles();
             const job = await claimJob();
             if (!job) return { skipped: 'no batch' };
-            const adapter = await adapterFor(job.provider);
-            const state = await adapter.poll({ batchId: job.provider_batch_id });
-            if (state.status === 'completed') {
-                await finishJob(job, adapter, state);
-                return { job: job.id, status: 'completed' };
-            }
-            if (state.status === 'failed' || state.status === 'expired' || state.status === 'cancelled') {
-                await failJob(job, state, adapter);
+            const renew = keepClaim('provider_batches', job.id, "status = 'submitted'");
+            try {
+                const adapter = await adapterFor(job.provider);
+                const state = await adapter.poll({ batchId: job.provider_batch_id });
+                if (state.status === 'completed') {
+                    await finishJob(job, adapter, state);
+                    return { job: job.id, status: 'completed' };
+                }
+                if (state.status === 'failed' || state.status === 'expired' || state.status === 'cancelled') {
+                    await failJob(job, state, adapter);
+                    return { job: job.id, status: state.status };
+                }
+                // The provider is still working. When the deadline of the items has passed, the provider cannot
+                // meet it: the items go back to the ordinary path, and say so.
+                if (await overdue(job)) {
+                    await rerouteJob(job, 'the provider could not meet the deadline');
+                    return { job: job.id, status: 'rerouted' };
+                }
+                await releaseJob(job);
                 return { job: job.id, status: state.status };
+            } finally {
+                renew.stop();
             }
-            // The provider is still working. When the deadline of the items has passed, the provider cannot
-            // meet it: the items go back to the ordinary path, and say so.
-            if (await overdue(job)) {
-                await rerouteJob(job, 'the provider could not meet the deadline');
-                return { job: job.id, status: 'rerouted' };
-            }
-            await releaseJob(job);
-            return { job: job.id, status: state.status };
         } catch (err) {
             log.warn('[batch] the poller stopped early: ' + String((err && err.message) || err));
             return { error: String((err && err.code) || 'error') };
         } finally {
             running = false;
+        }
+    }
+
+    /** An item settle claim that has expired: its worker stopped (a live one keeps renewing it). */
+    function settleExpired() {
+        const before = new Date(clock.now() - Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString();
+        return { sql: "status = 'settling' AND ((claimed_until IS NULL AND updated_at <= ?::timestamptz) OR claimed_until <= ?::timestamptz)", args: [before, iso()] };
+    }
+
+    async function replayExpiredSettles() {
+        // Without a receipt (or without a provider batch: an interrupted re-route) the item goes back.
+        const expired = settleExpired();
+        await db.prepare(`UPDATE batch_queue SET status = CASE WHEN job_id IS NULL THEN 'queued' ELSE 'submitted' END, claimed_until = NULL, claimed_by = NULL, updated_at = ?
+            WHERE ${expired.sql} AND (receipt IS NULL OR job_id IS NULL)`).run(iso(), ...expired.args);
+        // With one, the replay settles that receipt.
+        const again = settleExpired();
+        const rows = await db.prepare(`SELECT * FROM batch_queue WHERE ${again.sql} ORDER BY created_at, id`).all(...again.args);
+        for (const item of rows || []) {
+            try { await settleItem(item, null); }
+            catch (err) { log.warn(`[batch] ${item.id}: the replayed settle stopped early: ${String((err && err.message) || err)}`); }
         }
     }
 
@@ -550,54 +625,99 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
      *
      * The cost written on the run is the provider's BATCH price (its list price times its own batch
      * discount), because that is what the provider really charged for the tier it really ran on.
+     *
+     * The order is what makes a replay safe: the claim (this worker, until when; renewed while it works),
+     * then the receipt (the provider's measured answer and its price, written once: a replay reads the
+     * receipt, never a second answer), then the run's completion (idempotent on the run), and last the
+     * item's outcome, only while this worker still holds the claim.
      */
     async function settleItem(item, res) {
-        // Only an item that is still waiting is settled: two pollers can never settle the same one.
-        const claimed = await db.prepare(`UPDATE batch_queue SET status = 'settling', updated_at = ? WHERE id = ? AND status = 'submitted' RETURNING id`)
-            .get(iso(), item.id).catch(() => null);
+        // Only an item that is still waiting, or whose settle claim expired, is settled: two pollers can never
+        // settle the same one.
+        const expired = settleExpired();
+        const claimed = await db.prepare(`UPDATE batch_queue SET status = 'settling', claimed_by = ?, claimed_until = ?, updated_at = ?
+            WHERE id = ? AND (status = 'submitted' OR (${expired.sql})) RETURNING id, receipt`)
+            .get(who, claimUntil(), iso(), item.id, ...expired.args).catch(() => null);
         if (!claimed) return false;
+        const renew = keepClaim('batch_queue', item.id, "status = 'settling'");
+        try {
+            let receipt = claimed.receipt ? JSON.parse(claimed.receipt) : null;
+            const replay = Boolean(receipt);
+            if (!receipt) {
+                receipt = await receiptOf(item, res);
+                const wrote = await db.prepare('UPDATE batch_queue SET receipt = ? WHERE id = ? AND claimed_by = ? AND receipt IS NULL')
+                    .run(JSON.stringify(receipt), item.id, who);
+                if (!wrote.changes) return false;
+            }
+            // The plan the item was queued with: what a restarted service needs to finish this run.
+            const plan = item.plan ? JSON.parse(item.plan) : {};
+            if (receipt.ok) {
+                await runs.completeBatch(item.run_id, {
+                    ok: true,
+                    output: receipt.output || { text: '' },
+                    usage: receipt.usage,
+                    cost: Number(BigInt(receipt.nano)) / Number(NANO_PER_USD),
+                    provider: item.provider,
+                    model: item.model,
+                    holdRetail: receipt.holdRetail,
+                    access: receipt.access,
+                    explain: { objective: 'batch', reasons: [`answered by the provider's own batch API (${item.provider})`], selected: `batch:${item.provider}`, candidates: [], attempts: [] },
+                    serviceTier: 'batch',
+                    maxTokens: plan.maxTokens || 4096,
+                    // BA3: a run-level item resumes its own workflow step with this answer; a customer batch
+                    // item's run is the ai.complete run the batcher created, which the shortcut finishes.
+                    ...(receipt.incomplete ? { incomplete: true, stopReason: receipt.stopped } : {}),
+                    ...(plan.runLevel ? { resume: true, stepKind: plan.stepKind || null } : {}),
+                }, { plan, costCheck: await checkFor(item, plan), replay });
+                const done = await db.prepare(`UPDATE batch_queue SET status = 'succeeded', answer = ?, usage = ?, cost_nano_usd = ?, error_code = ?, error_detail = ?, claimed_by = NULL, claimed_until = NULL, updated_at = ?
+                    WHERE id = ? AND claimed_by = ? AND status = 'settling'`)
+                    .run(String((receipt.output && receipt.output.text) || '').slice(0, 20000), JSON.stringify(receipt.rawUsage), String(receipt.nano),
+                        receipt.incomplete ? 'batch.incomplete' : null, receipt.stopped, iso(), item.id, who);
+                if (!done.changes) return false;
+            } else {
+                const err = receipt.error;
+                await runs.completeBatch(item.run_id, { ok: false, error: err }, { plan, replay });
+                const done = await db.prepare(`UPDATE batch_queue SET status = 'failed', error_code = ?, error_detail = ?, claimed_by = NULL, claimed_until = NULL, updated_at = ?
+                    WHERE id = ? AND claimed_by = ? AND status = 'settling'`)
+                    .run(err.code, err.detail, iso(), item.id, who);
+                if (!done.changes) return false;
+            }
+        } finally {
+            renew.stop();
+        }
+        await writeBack(item);
+        return true;
+    }
+
+    /**
+     * The receipt of one answer: what the provider answered, its measured usage and the batch price of that
+     * usage. It is computed once, from the provider's answer, and kept on the item.
+     */
+    async function receiptOf(item, res) {
+        if (!(res && res.ok)) {
+            const err = (res && res.error) || { code: 'batch.no_answer', detail: 'the provider did not answer this request' };
+            return { ok: false, error: { code: String(err.code || 'batch.item_failed').slice(0, 80), detail: String(err.detail || '').slice(0, 400) } };
+        }
         const cards = await cardsFor(item.provider, item.model);
-        // The plan the item was queued with: what a restarted service needs to finish this run.
-        const plan = item.plan ? JSON.parse(item.plan) : {};
-        const usage = (res && res.ok && res.usage) || { input: 0, output: 0, cached: 0, cache_write: 0 };
+        const usage = res.usage || { input: 0, output: 0, cached: 0, cache_write: 0 };
         const net = Math.max(0, Number(usage.input || 0) - Number(usage.cached || 0) - Number(usage.cache_write || 0));
         const nano = cards && cards.batch
             ? retailChargeNano(cards.batch, { input: net, cached: Number(usage.cached || 0), cacheWrite: Number(usage.cache_write || 0), output: Number(usage.output || 0) })
             : 0n;
-        const costUsd = Number(nano) / Number(NANO_PER_USD);
-        if (res && res.ok) {
-            // A truncated or refused answer is still the provider's answer, and still charged: it says so on
-            // its run, its queue row and the customer's item, so nobody reads it as a finished one.
-            const incomplete = res.incomplete === true;
-            const stopped = incomplete ? `the provider stopped before the answer was complete: ${String(res.stop_reason || 'truncated or refused').slice(0, 80)}` : null;
-            await runs.completeBatch(item.run_id, {
-                ok: true,
-                output: res.output || { text: '' },
-                usage: { input: Number(usage.input || 0), output: Number(usage.output || 0), reasoning: Number(usage.reasoning || 0), cached: Number(usage.cached || 0), cache_write: Number(usage.cache_write || 0) },
-                cost: costUsd,
-                provider: item.provider,
-                model: item.model,
-                holdRetail: item.hold_card ? JSON.parse(item.hold_card) : (cards ? cards.retail : null),
-                access: cards ? cards.access : 'UNVERIFIED',
-                explain: { objective: 'batch', reasons: [`answered by the provider's own batch API (${item.provider})`], selected: `batch:${item.provider}`, candidates: [], attempts: [] },
-                serviceTier: 'batch',
-                maxTokens: plan.maxTokens || 4096,
-                // BA3: a run-level item resumes its own workflow step with this answer; a customer batch
-                // item's run is the ai.complete run the batcher created, which the shortcut finishes.
-                ...(incomplete ? { incomplete: true, stopReason: stopped } : {}),
-                ...(plan.runLevel ? { resume: true, stepKind: plan.stepKind || null } : {}),
-            }, { plan, costCheck: await checkFor(item, plan) });
-            await db.prepare(`UPDATE batch_queue SET status = 'succeeded', answer = ?, usage = ?, cost_nano_usd = ?, error_code = ?, error_detail = ?, updated_at = ? WHERE id = ?`)
-                .run(String((res.output && res.output.text) || '').slice(0, 20000), JSON.stringify(usage), String(nano),
-                    incomplete ? 'batch.incomplete' : null, stopped, iso(), item.id);
-        } else {
-            const err = (res && res.error) || { code: 'batch.no_answer', detail: 'the provider did not answer this request' };
-            await runs.completeBatch(item.run_id, { ok: false, error: { code: String(err.code || 'batch.item_failed').slice(0, 80), detail: String(err.detail || '').slice(0, 400) } }, { plan });
-            await db.prepare(`UPDATE batch_queue SET status = 'failed', error_code = ?, error_detail = ?, updated_at = ? WHERE id = ?`)
-                .run(String(err.code || 'batch.item_failed').slice(0, 80), String(err.detail || '').slice(0, 400), iso(), item.id);
-        }
-        await writeBack(item);
-        return true;
+        // A truncated or refused answer is still the provider's answer, and still charged: it says so on
+        // its run, its queue row and the customer's item, so nobody reads it as a finished one.
+        const incomplete = res.incomplete === true;
+        return {
+            ok: true,
+            output: res.output || { text: '' },
+            rawUsage: usage,
+            usage: { input: Number(usage.input || 0), output: Number(usage.output || 0), reasoning: Number(usage.reasoning || 0), cached: Number(usage.cached || 0), cache_write: Number(usage.cache_write || 0) },
+            nano: String(nano),
+            holdRetail: item.hold_card ? JSON.parse(item.hold_card) : (cards ? cards.retail : null),
+            access: cards ? cards.access : 'UNVERIFIED',
+            incomplete,
+            stopped: incomplete ? `the provider stopped before the answer was complete: ${String(res.stop_reason || 'truncated or refused').slice(0, 80)}` : null,
+        };
     }
 
     /**
@@ -608,20 +728,26 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
      */
     async function rerouteItem(item, reason, from = 'submitted') {
         // A queued item that is being sent belongs to its provider batch, not to the deadline.
-        const claimed = await db.prepare(`UPDATE batch_queue SET status = 'settling', updated_at = ? WHERE id = ? AND status = ?${from === 'queued' ? ' AND job_id IS NULL' : ''} RETURNING id`)
-            .get(iso(), item.id, from).catch(() => null);
+        const claimed = await db.prepare(`UPDATE batch_queue SET status = 'settling', claimed_by = ?, claimed_until = ?, updated_at = ? WHERE id = ? AND status = ?${from === 'queued' ? ' AND job_id IS NULL' : ''} RETURNING id`)
+            .get(who, claimUntil(), iso(), item.id, from).catch(() => null);
         if (!claimed) return false;
-        const plan = item.plan ? JSON.parse(item.plan) : {};
-        if (plan.runLevel && item.run_id) {
-            const row = await db.prepare('SELECT options FROM runs WHERE id = ?').get(item.run_id).catch(() => null);
-            const opts = row && row.options ? (JSON.parse(row.options) || {}) : {};
-            opts.latency_clamped = { asked: 'batch', used: 'background' };
-            await db.prepare("UPDATE runs SET latency_class = 'background', options = ? WHERE id = ?")
-                .run(JSON.stringify(opts), item.run_id).catch(() => null);
+        // The ordinary path calls a provider: the claim stays current while it does.
+        const renew = keepClaim('batch_queue', item.id, "status = 'settling'");
+        try {
+            const plan = item.plan ? JSON.parse(item.plan) : {};
+            if (plan.runLevel && item.run_id) {
+                const row = await db.prepare('SELECT options FROM runs WHERE id = ?').get(item.run_id).catch(() => null);
+                const opts = row && row.options ? (JSON.parse(row.options) || {}) : {};
+                opts.latency_clamped = { asked: 'batch', used: 'background' };
+                await db.prepare("UPDATE runs SET latency_class = 'background', options = ? WHERE id = ?")
+                    .run(JSON.stringify(opts), item.run_id).catch(() => null);
+            }
+            await runs.completeBatch(item.run_id, { reroute: true }, { plan });
+            await db.prepare(`UPDATE batch_queue SET status = 'rerouted', error_code = 'batch.rerouted', error_detail = ?, claimed_by = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?`)
+                .run(String(reason || '').slice(0, 300), iso(), item.id);
+        } finally {
+            renew.stop();
         }
-        await runs.completeBatch(item.run_id, { reroute: true }, { plan });
-        await db.prepare(`UPDATE batch_queue SET status = 'rerouted', error_code = 'batch.rerouted', error_detail = ?, updated_at = ? WHERE id = ?`)
-            .run(String(reason || '').slice(0, 300), iso(), item.id);
         await writeBack(item);
         return true;
     }
