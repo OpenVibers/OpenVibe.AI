@@ -39,6 +39,7 @@ const { buildBody, buildCompleteBody } = require('../providers/openai');
 const { PROVIDERS: ENGINES } = require('../research');
 const fileInputs = require('../file-inputs');
 const filesOut = require('../artifacts');
+const { isBlogDraft } = require('../choices/draft-policy');
 
 /** The last user message's text, for the queue's own record of what one item asks (never sent as-is). */
 function lastUserText(messages) {
@@ -167,6 +168,18 @@ function batchExec(b, result) {
     };
 }
 
+function llmOutputLimit(workflow, input, prepared, params, route, ctx) {
+    const explicit = input.max_tokens;
+    const preparedLimit = prepared.max_tokens;
+    const fallback = params.max_tokens || route.max_output_tokens || 400;
+    if (isBlogDraft(workflow) && ctx.effortPolicy?.effort_resolved === 'max'
+        && ctx.taskChoice?.quality === 'max' && !explicit && !preparedLimit) {
+        return Math.max(16000, Math.round(fallback));
+    }
+    const limit = explicit && preparedLimit ? Math.min(explicit, preparedLimit) : preparedLimit || explicit || fallback;
+    return Math.max(1, Math.round(limit));
+}
+
 function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spawnImpl, log = console, research = null, db = null, clock = { now: () => Date.now() }, mediaStore = null, deepDive = null, videoAnalysis = null }) {
     pool = require('../effort/pool').wrapPool(pool);
     // Turn attachments use only the host's local speech recognizer. Reading an audio file must never
@@ -246,7 +259,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             image,
             json: jsonSchema ? { name: (template.metadata && template.metadata.json_name) || 'result', schema: jsonSchema, strict: prep.jsonStrict ?? !prep.jsonSchema,
                 ...(prep.jsonFallbackScope ? { fallbackScope: prep.jsonFallbackScope } : {}) } : null,
-            maxTokens: Math.max(1, Math.round((prep.params && prep.params.max_tokens) || input.max_tokens || p.max_tokens || route.max_output_tokens || 400)),
+            maxTokens: llmOutputLimit(wf.key, input, prep.params || {}, p, route, ctx),
             temperature: input.temperature !== undefined ? input.temperature : (p.temperature !== undefined ? p.temperature : null),
             timeoutMs: p.timeout_ms || route.timeout_ms || 30000,
             cacheKey: `${wf.key}:${wf.version}`,
@@ -855,4 +868,4 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
     return { execute, prepareBatch, narrowCitations, research: () => megasource(), authorizeCachedInput };
 }
 
-module.exports = { createEngine, narrowCitations, collectCited, collectGaps, groundingOf };
+module.exports = { createEngine, llmOutputLimit, narrowCitations, collectCited, collectGaps, groundingOf };
