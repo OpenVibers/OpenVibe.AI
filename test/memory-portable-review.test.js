@@ -25,11 +25,29 @@ function userToken(subject) {
 }
 
 const STYLE = { path: '.claude/CLAUDE.md', heading: 'Style' };
+const OWNER = `user:${A}`;
+
+// One booted service for every test; each test starts with empty memory tables.
+let mainH = null;
+async function getMain() {
+    if (!mainH) {
+        mainH = await boot({ env: { AI_MEMORY_KEY: KEY } });
+        await trimProviders(mainH, ['shared', 'local', 'stub']);
+    }
+    for (const table of ['memory_items', 'memory_reads', 'memory_profiles']) await mainH.db.prepare(`DELETE FROM ${table}`).run();
+    return { ...mainH, stop: async () => {} };
+}
+const rowsOf = async (h, owner = OWNER) => await h.db.prepare('SELECT id, scope, source, source_own, status, conflict_with, merged_into FROM memory_items WHERE owner = ? ORDER BY id').all(owner);
+const profileScopes = async (h) => (await h.db.prepare('SELECT scope FROM memory_profiles WHERE owner = ? ORDER BY scope').all(OWNER)).map((r) => r.scope);
+async function seedProfile(h, scope) {
+    await h.db.prepare('INSERT INTO memory_profiles (owner, scope, text_enc, items_hash, built_at) VALUES (?, ?, ?, ?, ?)')
+        .run(OWNER, scope, 'cached', 'hash', new Date().toISOString());
+}
+const reviewed = (doc, pre, keep) => ({ ...doc, keep, file_hash: pre.body.file_hash, store_revision: pre.body.store_revision });
 const file = (items) => ({ format: 'openvibe.memory-export@1', version: 1, exported_at: '2026-12-22T00:00:00.000Z', items });
 
 t.test('a preview writes nothing and shows new, same, conflict and skip', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
-    await trimProviders(h, ['shared', 'local', 'stub']);
+    const h = await getMain();
     try {
         const seeded = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
             { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code', source_ref: STYLE },
@@ -48,6 +66,7 @@ t.test('a preview writes nothing and shows new, same, conflict and skip', async 
         assert.strictEqual(pre.headers.get('cache-control'), 'no-store');
         assert.strictEqual(pre.body.preview, true);
         assert.match(pre.body.file_hash, /^[0-9a-f]{64}$/);
+        assert.match(pre.body.store_revision, /^[0-9a-f]{64}$/);
         assert.deepStrictEqual(pre.body.counts, { new: 1, same: 1, conflict: 1, skip: 1 }, pre.text);
         assert.deepStrictEqual(pre.body.items.map((i) => i.change), ['same', 'conflict', 'new', 'skip']);
         const conflict = pre.body.items[1];
@@ -64,8 +83,7 @@ t.test('a preview writes nothing and shows new, same, conflict and skip', async 
 });
 
 t.test('a reviewed import keeps only the ticked items of the previewed file and marks a kept conflict', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
-    await trimProviders(h, ['shared', 'local', 'stub']);
+    const h = await getMain();
     try {
         const seeded = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
             { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code', source_ref: STYLE },
@@ -86,7 +104,9 @@ t.test('a reviewed import keeps only the ticked items of the previewed file and 
         assert.strictEqual(badKeep.status, 422, badKeep.text);
         assert.strictEqual((await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(A) })).body.items.length, 1);
 
-        const imp = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body: { ...doc, keep: [0, 1], file_hash: pre.body.file_hash } });
+        // A profile cached for that scope may hold the stored text: the conflict drops it in the same write.
+        await seedProfile(h, 'user');
+        const imp = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body: reviewed(doc, pre, [0, 1]) });
         assert.strictEqual(imp.status, 200, imp.text);
         assert.deepStrictEqual([imp.body.created, imp.body.left, imp.body.conflicts], [2, 1, 1], imp.text);
         const items = (await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(A) })).body.items;
@@ -96,6 +116,7 @@ t.test('a reviewed import keeps only the ticked items of the previewed file and 
         const old = items.find((i) => i.id === oldId);
         assert.deepStrictEqual([fresh.status, fresh.conflict_with], ['conflict', oldId]);
         assert.deepStrictEqual([old.status, old.conflict_with], ['conflict', fresh.id]);
+        assert.deepStrictEqual(await profileScopes(h), [], 'the profile of the scope with the conflict was dropped');
         const search = await request(h.base, 'GET', '/api/v1/memory/search?q=answers', { tok: userToken(A) });
         if (search.status === 200) assert.ok(!(search.body.items || []).some((i) => /answers/.test(i.text)), 'neither side of a conflict reaches a search');
         const settled = await request(h.base, 'POST', `/api/v1/memory/items/${fresh.id}/settle`, { tok: userToken(A), body: { keep: oldId } });
@@ -104,8 +125,7 @@ t.test('a reviewed import keeps only the ticked items of the previewed file and 
 });
 
 t.test('export and delete are precise by source and by project scope', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY } });
-    await trimProviders(h, ['shared', 'local', 'stub']);
+    const h = await getMain();
     try {
         await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
             { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code' },
@@ -127,6 +147,192 @@ t.test('export and delete are precise by source and by project scope', async () 
         assert.deepStrictEqual(left, ['Prefers short answers.', 'The site uses tokens only.']);
         const sourceInScope = await request(h.base, 'DELETE', '/api/v1/memory/items?scope=project:site&source=claude-code', { tok: userToken(A) });
         assert.strictEqual(sourceInScope.body.deleted, 0, 'both filters apply together');
+    } finally { await h.stop(); }
+});
+
+t.test('a stale preview is refused: the approval is bound to the store it compared, not only to the file', async () => {
+    const h = await getMain();
+    try {
+        const seeded = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
+            { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code', source_ref: STYLE },
+        ] } });
+        const oldId = seeded.body.items[0].id;
+        const doc = file([
+            { text: 'Prefers long, detailed answers.', kind: 'preference', scope: 'user', source: 'claude-code', source_ref: STYLE },
+            { text: 'Likes tabs over spaces.', kind: 'preference', scope: 'user', source: 'cursor' },
+        ]);
+        const pre = await request(h.base, 'POST', '/api/v1/memory/import:preview', { tok: userToken(A), body: doc });
+        assert.strictEqual(pre.body.items[0].change, 'conflict', pre.text);
+        // The store moves after the preview: the person edits the note the preview showed beside the file's.
+        const edited = await request(h.base, 'PATCH', `/api/v1/memory/items/${oldId}`, { tok: userToken(A), body: { text: 'Prefers medium answers.' } });
+        assert.strictEqual(edited.status, 200, edited.text);
+        const before = await rowsOf(h);
+        const stale = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body: reviewed(doc, pre, [0, 1]) });
+        assert.deepStrictEqual([stale.status, stale.body.code], [409, 'memory.store_changed'], stale.text);
+        const noRevision = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body: { ...doc, keep: [0, 1], file_hash: pre.body.file_hash } });
+        assert.deepStrictEqual([noRevision.status, noRevision.body.code], [409, 'memory.store_changed'], noRevision.text);
+        assert.deepStrictEqual(await rowsOf(h), before, 'a stale approval wrote nothing');
+        // A fresh preview of the same file is approved against the store as it is now.
+        const again = await request(h.base, 'POST', '/api/v1/memory/import:preview', { tok: userToken(A), body: doc });
+        assert.strictEqual(again.body.file_hash, pre.body.file_hash, 'the file is the same');
+        assert.notStrictEqual(again.body.store_revision, pre.body.store_revision, 'the store is not');
+        assert.strictEqual(again.body.items[0].existing.text, 'Prefers medium answers.');
+        const imp = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body: reviewed(doc, again, [0, 1]) });
+        assert.deepStrictEqual([imp.status, imp.body.created, imp.body.conflicts], [200, 2, 1], imp.text);
+    } finally { await h.stop(); }
+});
+
+t.test('alternatives in one file, and a conflict of more than two notes, are one conflict settled at once', async () => {
+    const h = await getMain();
+    try {
+        // Two texts for one file and heading in the file itself, and nothing stored: both are conflicts.
+        const alt = file([
+            { text: 'Indents with tabs.', kind: 'preference', scope: 'user', source: 'cursor', source_ref: STYLE },
+            { text: 'Indents with four spaces.', kind: 'preference', scope: 'user', source: 'cursor', source_ref: STYLE },
+        ]);
+        const pre = await request(h.base, 'POST', '/api/v1/memory/import:preview', { tok: userToken(A), body: alt });
+        assert.deepStrictEqual(pre.body.counts, { new: 0, same: 0, conflict: 2, skip: 0 }, pre.text);
+        assert.deepStrictEqual(pre.body.items.map((i) => i.alternatives), [[1], [0]]);
+        assert.strictEqual(pre.body.items[0].existing, null);
+        const imp = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body: reviewed(alt, pre, [0, 1]) });
+        assert.deepStrictEqual([imp.status, imp.body.created, imp.body.conflicts], [200, 2, 2], imp.text);
+        let rows = await rowsOf(h);
+        assert.ok(rows.every((r) => r.status === 'conflict'), 'neither alternative reaches an agent');
+        const [tabs, spaces] = (await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(A) })).body.items
+            .sort((a, b) => (a.text < b.text ? 1 : -1));
+        const s1 = await request(h.base, 'POST', `/api/v1/memory/items/${tabs.id}/settle`, { tok: userToken(A), body: { keep: spaces.id } });
+        assert.strictEqual(s1.status, 200, s1.text);
+        rows = await rowsOf(h);
+        assert.deepStrictEqual(rows.map((r) => r.status).sort(), ['active', 'archived']);
+
+        // Multiway: the store holds one text, the file offers two others for the same file and heading.
+        await h.db.prepare('DELETE FROM memory_items WHERE owner = ?').run(OWNER);
+        const seeded = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
+            { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code', source_ref: STYLE },
+        ] } });
+        const oldId = seeded.body.items[0].id;
+        const multi = file([
+            { text: 'Prefers long, detailed answers.', kind: 'preference', scope: 'user', source: 'claude-code', source_ref: STYLE },
+            { text: 'Prefers answers in bullet points.', kind: 'preference', scope: 'user', source: 'claude-code', source_ref: STYLE },
+        ]);
+        const pre2 = await request(h.base, 'POST', '/api/v1/memory/import:preview', { tok: userToken(A), body: multi });
+        assert.deepStrictEqual(pre2.body.items.map((i) => [i.change, i.existing.id, i.alternatives]), [['conflict', oldId, [1]], ['conflict', oldId, [0]]]);
+        const imp2 = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body: reviewed(multi, pre2, [0, 1]) });
+        assert.deepStrictEqual([imp2.status, imp2.body.conflicts], [200, 2], imp2.text);
+        rows = await rowsOf(h);
+        assert.strictEqual(rows.length, 3);
+        assert.ok(rows.every((r) => r.status === 'conflict'), 'all three are one conflict');
+        const newIds = rows.map((r) => r.id).filter((id) => id !== oldId);
+        const s2 = await request(h.base, 'POST', `/api/v1/memory/items/${newIds[0]}/settle`, { tok: userToken(A), body: { keep: oldId } });
+        assert.strictEqual(s2.status, 200, s2.text);
+        assert.deepStrictEqual(s2.body.archived_ids.slice().sort(), newIds.slice().sort());
+        rows = await rowsOf(h);
+        assert.ok(!rows.some((r) => r.status === 'conflict'), `no note is left marked against a settled one: ${JSON.stringify(rows)}`);
+        assert.deepStrictEqual(rows.find((r) => r.id === oldId).status, 'active');
+        assert.ok(rows.filter((r) => r.id !== oldId).every((r) => r.status === 'archived' && r.conflict_with === oldId));
+    } finally { await h.stop(); }
+});
+
+t.test('a failure late in a large file writes nothing, and the same approval succeeds when it is sent again', async () => {
+    const h = await getMain();
+    try {
+        const seeded = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
+            { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code', source_ref: STYLE },
+        ] } });
+        const oldId = seeded.body.items[0].id;
+        await seedProfile(h, 'user');
+        const bulk = Array.from({ length: 204 }, (_, n) => ({ text: `Bulk note number ${n}.`, kind: 'fact', scope: 'project:bulk', source: 'cursor' }));
+        bulk[203].machine = 'refused-host';
+        const doc = file([{ text: 'Prefers long, detailed answers.', kind: 'preference', scope: 'user', source: 'claude-code', source_ref: STYLE }, ...bulk]);
+        const pre = await request(h.base, 'POST', '/api/v1/memory/import:preview', { tok: userToken(A), body: doc });
+        assert.deepStrictEqual(pre.body.counts, { new: 204, same: 0, conflict: 1, skip: 0 }, pre.text);
+        const body = reviewed(doc, pre, doc.items.map((_, i) => i));
+        // The store refuses the last item (past the first 200), the way a storage error would.
+        await h.db.prepare("ALTER TABLE memory_items ADD CONSTRAINT memory_review_test_refuse CHECK (machine IS DISTINCT FROM 'refused-host') NOT VALID").run();
+        let failed;
+        try {
+            failed = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body });
+        } finally {
+            await h.db.prepare('ALTER TABLE memory_items DROP CONSTRAINT IF EXISTS memory_review_test_refuse').run();
+        }
+        assert.ok(failed.status >= 500, failed.text);
+        const after = await rowsOf(h);
+        assert.deepStrictEqual(after.map((r) => [r.id, r.status, r.conflict_with]), [[oldId, 'active', null]], 'nothing of the failed import was written or marked');
+        assert.deepStrictEqual(await profileScopes(h), ['user'], 'the failed import changed nothing, so the profile stands');
+        // The same approval, sent again, is still the store's current revision and goes through whole.
+        const retry = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body });
+        assert.deepStrictEqual([retry.status, retry.body.created, retry.body.conflicts], [200, 205, 1], retry.text);
+        const rows = await rowsOf(h);
+        assert.strictEqual(rows.length, 206);
+        assert.strictEqual(rows.find((r) => r.id === oldId).status, 'conflict');
+        assert.deepStrictEqual(await profileScopes(h), []);
+    } finally { await h.stop(); }
+});
+
+t.test('export and delete by source follow who said what, and every scope that changed drops its profile', async () => {
+    const h = await getMain();
+    try {
+        // One text said by two sources is one note with both.
+        await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
+            { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code' },
+            { text: 'Prefers short answers.', kind: 'preference', source: 'cursor' },
+            { text: 'A cursor only rule.', kind: 'project_rule', source: 'cursor', scope: 'project:openvibe' },
+            { text: 'Runs tests first.', kind: 'procedure', source: 'claude-code', scope: 'project:openvibe' },
+            { text: 'Always runs the tests before a push.', kind: 'procedure', source: 'cursor', scope: 'project:openvibe' },
+            { text: 'Keeps commits small.', kind: 'procedure', source: 'claude-code', scope: 'project:site' },
+            { text: 'Small commits, always.', kind: 'procedure', source: 'cursor', scope: 'project:site' },
+        ] } });
+        const all = await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(A) });
+        const idOf = (text) => all.body.items.find((i) => i.text === text).id;
+        assert.deepStrictEqual(all.body.items.find((i) => i.text === 'Prefers short answers.').sources, ['claude-code', 'cursor']);
+        // Two notes that said the same thing were merged (as the store's own merge leaves them): the cursor note is
+        // archived inside the claude-code one, which lists both sources but holds only its own words.
+        const merge = async (winner, loser, union, own) => {
+            await h.db.prepare('UPDATE memory_items SET source = ?, source_own = ? WHERE owner = ? AND id = ?').run(union, own, OWNER, winner);
+            await h.db.prepare("UPDATE memory_items SET status = 'archived', merged_into = ? WHERE owner = ? AND id = ?").run(winner, OWNER, loser);
+        };
+        await merge(idOf('Runs tests first.'), idOf('Always runs the tests before a push.'), 'claude-code,cursor', 'claude-code');
+        await merge(idOf('Keeps commits small.'), idOf('Small commits, always.'), 'claude-code,cursor', 'claude-code');
+
+        const byCursor = await request(h.base, 'GET', '/api/v1/memory/export?source=cursor', { tok: userToken(A) });
+        assert.strictEqual(byCursor.status, 200, byCursor.text);
+        assert.deepStrictEqual(byCursor.body.items.map((i) => [i.text, i.source]).sort(), [
+            ['A cursor only rule.', 'cursor'],
+            ['Always runs the tests before a push.', 'cursor'],
+            ['Prefers short answers.', 'cursor'],
+            ['Small commits, always.', 'cursor'],
+        ], 'every item is cursor’s own words, written under cursor');
+        const byClaude = await request(h.base, 'GET', '/api/v1/memory/export?source=claude-code&scope=project:openvibe', { tok: userToken(A) });
+        assert.deepStrictEqual(byClaude.body.items.map((i) => [i.text, i.source]), [['Runs tests first.', 'claude-code']]);
+
+        // The same words from a third source, on a merged note, count among its own: deleting claude-code keeps it.
+        await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
+            { text: 'Keeps commits small.', kind: 'procedure', source: 'link', scope: 'project:site' },
+        ] } });
+        for (const scope of ['user', 'project:openvibe', 'project:site']) await seedProfile(h, scope);
+
+        // claude-code goes from one project: its only note there is deleted and the cursor note it swallowed is back.
+        const one = await request(h.base, 'DELETE', '/api/v1/memory/items?source=claude-code&scope=project:openvibe', { tok: userToken(A) });
+        assert.deepStrictEqual([one.status, one.body.deleted, one.body.unlinked, one.body.restored], [200, 1, 0, 1], one.text);
+        let rows = await rowsOf(h);
+        const back = rows.find((r) => r.id === idOf('Always runs the tests before a push.'));
+        assert.deepStrictEqual([back.status, back.merged_into, back.source], ['active', null, 'cursor']);
+        assert.deepStrictEqual(await profileScopes(h), ['project:site', 'user'], 'only the scope that changed dropped its profile');
+
+        // claude-code goes everywhere else: notes another source also holds in its own words stay, without it.
+        const rest = await request(h.base, 'DELETE', '/api/v1/memory/items?source=claude-code', { tok: userToken(A) });
+        assert.deepStrictEqual([rest.status, rest.body.deleted, rest.body.unlinked, rest.body.restored], [200, 0, 2, 0], rest.text);
+        rows = await rowsOf(h);
+        assert.strictEqual(rows.find((r) => r.id === idOf('Prefers short answers.')).source, 'cursor');
+        const site = rows.find((r) => r.id === idOf('Keeps commits small.'));
+        assert.deepStrictEqual([site.source, site.source_own], ['cursor,link', 'link']);
+        assert.deepStrictEqual(await profileScopes(h), [], 'every scope that changed dropped its profile');
+
+        // cursor goes: what only cursor said is deleted, and nothing another source holds.
+        const cursor = await request(h.base, 'DELETE', '/api/v1/memory/items?source=cursor', { tok: userToken(A) });
+        assert.deepStrictEqual([cursor.status, cursor.body.deleted, cursor.body.unlinked], [200, 4, 1], cursor.text);
+        const left = (await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(A) })).body.items;
+        assert.deepStrictEqual(left.map((i) => [i.text, i.source]), [['Keeps commits small.', 'link']]);
     } finally { await h.stop(); }
 });
 

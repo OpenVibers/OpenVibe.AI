@@ -111,20 +111,37 @@ forwards the person's token, the method, the body and `If-Match` to AI, and keep
 A file from another tool can disagree with what the person already keeps, so the write can be reviewed first:
 
 1. `POST /api/v1/memory/import:preview` takes the same file and writes nothing. Each item comes back with its
-   `index` and one `change`: `new`; `same` (that text is already in that scope); `conflict` (the store holds a
-   different text from the same source, `source_ref.path` and `source_ref.heading`; `existing` shows that text
-   beside the file's); or `skip` (empty, or only a secret, whose text is not returned). The answer has `counts` and
-   a `file_hash`.
-2. `POST /api/v1/memory/import` with `keep: [indexes]` and that `file_hash` beside the file's own fields writes only
-   the ticked items. A different file, or a `keep` without the hash, is refused with 409 `memory.file_changed`, so
-   what is written is what the person saw. The answer adds `left` (not ticked) and `conflicts`.
-3. A kept `conflict` item is stored, and it and the item it disagrees with are both marked `conflict` with each
-   other. Neither reaches an agent until the person settles the pair (`POST /api/v1/memory/items/:id/settle`).
+   `index` and one `change`: `new`; `same` (that text is already in that scope); `conflict` (one source,
+   `source_ref.path` and `source_ref.heading` would hold more than one text: the store holds a different one,
+   shown in `existing` and every one in `stored`, or the file itself offers other texts for it, whose indexes are in
+   `alternatives`); or `skip` (empty, or only a secret, whose text is not returned). The answer has `counts`, a
+   `file_hash` and a `store_revision` (the part of the store the preview compared: every row it matched, with its
+   text MAC, status, sources and links).
+2. `POST /api/v1/memory/import` with `keep: [indexes]`, that `file_hash` and that `store_revision` beside the
+   file's own fields writes only the ticked items. A different file, or a `keep` without the hash, is refused with
+   409 `memory.file_changed`; a store that moved since the preview (an item edited, deleted, merged or settled) is
+   refused with 409 `memory.store_changed`. Either way nothing is written, so what is written is what the person
+   approved, against the store as it is. The answer adds `left` (not ticked) and `conflicts`.
+3. The whole file is written in one transaction, together with the conflict marks: a failure anywhere writes
+   nothing, and the same request can be sent again with the same preview.
+4. Kept items that conflict (with what the store holds for the same source, file and heading, or with each other)
+   are marked as one conflict. None reaches an agent until the person settles it
+   (`POST /api/v1/memory/items/:id/settle { keep }`): the kept item becomes active and every other item of that
+   conflict is archived (`archived_ids`), so none is left marked against an item that was already settled. A
+   profile of that scope is dropped when an item is marked.
 
-Without `keep`, the import works as before, so the Link's `memory import` is unchanged.
+Without `keep`, the import works as before (now in one transaction), so the Link's `memory import` is unchanged.
+
+`GET /api/v1/memory/export?source=` takes the notes that source holds in its own words and writes them under that
+source. A note that another source only reached through a merge is not attributed to it; the archived row that
+keeps the source's own words is.
 
 `DELETE /api/v1/memory/items` takes `source=`, `scope=` or both (naming neither is refused), so one project or one
-tool's notes can be removed without touching the rest. The tests are in `test/memory-portable-review.test.js`.
+tool's notes can be removed without touching the rest. A source is taken out of what it said, never out of what
+another source said too: a note that another source also holds in its own words stays, with that source removed
+(`unlinked`); only a note no other source holds is `deleted`; a note that was merged into a deleted one keeps its own
+words and comes back (`restored`). The profile of every scope that changed is dropped in the same transaction. The
+tests are in `test/memory-portable-review.test.js`.
 
 ## Tests
 
