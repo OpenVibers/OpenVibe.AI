@@ -112,34 +112,49 @@ function withinHours(offer, now = Date.now()) {
  *  who declared q8_0 served by a q4 machine is not serving the declared model. A suffix on only one side
  *  stays allowed (the server adds one, or reports the bare id) — unverifiable, never silently equal. */
 function fingerprintMatches(reported, declared) {
-    // Parse the whole trailing tag sequence (any order, ':' or '-' separated): format tags
-    // (gguf/awq/gptq/instruct/chat) are stripped, and at most one quantization token is kept,
-    // canonicalised without separators so q4_k_m, Q4KM and q4-k-m are the same claim. Compound
-    // labels (…-q4-instruct, …-gguf-q8_0) parse fully — a quant hiding behind a format tag still
-    // contradicts, and equivalent compound spellings of the same label still match.
-    const FORMAT_CLAIM = /^(gguf|awq|gptq)$/;   // a format claim: gguf vs awq is a contradiction
-    const SUFFIX = /^(instruct|chat)$/;          // a mere variant suffix: stripped, never compared
-    const parse = (raw) => {
-        let s = norm(raw);
-        if (!s) return null;
-        let quant = null, format = null;
-        for (;;) {
-            const m = s.match(/^(.*?)(?:[:.\-])([a-z0-9_]+)$/);  // '.' too: GGUF ids end .gguf
-            if (!m) break;
-            const tag = m[2];
-            if (SUFFIX.test(tag)) { s = m[1]; continue; }
-            if (FORMAT_CLAIM.test(tag) && !format) { format = tag; s = m[1]; continue; }
-            const q = tag.replace(/[_-]/g, '');
-            if (!quant && /^q[0-9][a-z0-9]*$/.test(q)) { quant = q; s = m[1]; continue; }
-            break;
-        }
-        return { base: s.replace(/[^a-z0-9]/g, ''), quant, format };  // separators are spelling, not identity
-    };
-    const a = parse(reported), b = parse(declared);
+    const a = fingerprintOf(reported), b = fingerprintOf(declared);
     if (!a || !b) return false;
     if (a.base !== b.base) return false;
     if (a.format && b.format && a.format !== b.format) return false;
     return !(a.quant && b.quant && a.quant !== b.quant);
+}
+
+// A format claim (gguf vs awq is a contradiction), a mere variant suffix (stripped, never compared), and
+// the pieces a GGUF quantization label is spelled with after its head (q4 _k _m, q8 _0, iq4 _xs).
+const FORMAT_CLAIM = /^(gguf|awq|gptq)$/;
+const VARIANT = /^(instruct|chat)$/;
+const QUANT_PIECE = /^(0|1|k|s|m|l|xs|xxs|xl|nl)$/;
+const QUANT_HEAD = /^i?q[1-8][a-z0-9]*$/;
+const FLOAT_TYPE = /^(fp|f|bf)(8|16|32)$/;
+
+/** One model id as a fingerprint: { base, quant, format }, or null for nothing. Every spelling a model
+ *  server or a GGUF file name uses for the same claim parses the same: a path or publisher prefix is
+ *  dropped (llama.cpp reports the file it loaded), a trailing .gguf is the format, any of ':' '.' '-' '_'
+ *  separates tags, and the quantization is canonicalised without separators, so q4_k_m, Q4_K_M, q4-k-m and
+ *  q4km are one claim, as are fp16 and f16. The base keeps only letters and digits: separators are
+ *  spelling, not identity. */
+function fingerprintOf(raw) {
+    let s = norm(raw);
+    if (!s) return null;
+    s = s.split(/[\\/]/).filter(Boolean).pop() || '';
+    const tokens = s.split(/[:._\-\s]+/).filter(Boolean);
+    let quant = null, format = null;
+    for (;;) {
+        const last = tokens[tokens.length - 1];
+        if (!last || tokens.length < 2) break;
+        if (VARIANT.test(last)) { tokens.pop(); continue; }
+        if (FORMAT_CLAIM.test(last) && !format) { format = last; tokens.pop(); continue; }
+        if (quant) break;
+        const fl = last.match(FLOAT_TYPE);
+        if (fl) { quant = `${fl[1] === 'bf' ? 'bf' : 'f'}${fl[2]}`; tokens.pop(); continue; }
+        // A quantization ends the id: its head (q4, iq4, q4km) then up to three pieces (_k _m, _0, _xs).
+        let head = tokens.length - 1;
+        while (head > 0 && tokens.length - 1 - head < 3 && QUANT_PIECE.test(tokens[head])) head--;
+        if (head > 0 && QUANT_HEAD.test(tokens[head])) { quant = tokens.splice(head).join(''); continue; }
+        break;
+    }
+    const base = tokens.join('').replace(/[^a-z0-9]/g, '');
+    return base ? { base, quant, format } : null;
 }
 
 /** The reputation latency penalty (0-10): how far an offer's measured average latency sits above the cohort
@@ -161,7 +176,7 @@ function similar(a, b) {
     return same / Math.max(x.size, y.size) >= 0.5;
 }
 
-function createCommunity({ db, config, env = process.env, machines = null, endpoints = null, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, tokens = null, random = Math.random }) {
+function createCommunity({ db, config, env = process.env, machines = null, endpoints = null, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, tokens = null, random = Math.random, defer = (fn) => setImmediate(fn) }) {
     const cfg = (config && config.community) || {};
     const network = String((config && config.networkInternalUrl) || '').replace(/\/+$/, '');
     const secret = env.OV_OAUTH_CLIENT_SECRET || '';
@@ -257,7 +272,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                             checks = community_offers.checks + 1, up_checks = community_offers.up_checks + excluded.up_checks, updated_at = excluded.updated_at`)
                         .run(key, offer.offer_id, offer.machine_id, offer.owner, model, JSON.stringify(offer.models), offer.price.in_per_million, offer.price.out_per_million,
                             offer.health === 'up' ? 1 : 0, nowIso(clock), nowIso(clock));
-                    await refreshReputation(key);
+                    scheduleReputation(key);   // the offers refresh is on the answer path: never wait on reputation here
                 } catch (err) { log.warn(`[community] health ${keyOf(offer, model)}: ${err.message}`); }
             }
         }
@@ -287,7 +302,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                     checks = community_offers.checks + 1, up_checks = community_offers.up_checks + excluded.up_checks, updated_at = excluded.updated_at`)
                 .run(key, offer.offer_id, offer.machine_id, offer.owner, model, JSON.stringify(offer.models), offer.price.in_per_million, offer.price.out_per_million,
                     ok ? 1 : 0, at, at);
-            void refreshReputation(key);   // bookkeeping after the health write: never delays the answer
+            scheduleReputation(key);   // bookkeeping after the health write: never delays the answer
         } catch (err) { log.warn(`[community] endpoint health ${key}: ${err.message}`); }
     }
 
@@ -296,7 +311,9 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
     }
 
     // The latency cohort is comparable dispatches only: the same model, recent (trailing window), verified,
-    // paid and not self-served. Stale, failed/free, self-served and other-model rows never enter it.
+    // paid and not self-served. Paid means the requester's own Balance was charged in that request (a
+    // charge id, spendable or capped credits above zero): a pending row nobody was charged for, a zero-credit
+    // volunteer row, and stale, free, self-served and other-model rows never enter it.
     const LATENCY_WINDOW_MS = 7 * 86400000;
     const LATENCY_MIN_SAMPLES = 3;
     async function latencyStats(model) {
@@ -304,7 +321,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         const rows = await db.prepare(`SELECT offer_key, AVG(latency_ms) AS avg_ms, COUNT(*)::int AS samples FROM (
             SELECT offer_key, latency_ms FROM community_usage
             WHERE latency_ms IS NOT NULL AND model = ? AND verified = true AND self_served = false
-              AND earning_status <> 'free' AND credits_micro > 0 AND created_at >= ?
+              AND earning_status IN ('spendable', 'capped') AND charge_id IS NOT NULL AND credits_micro > 0 AND created_at >= ?
             ORDER BY created_at DESC LIMIT 500
         ) grouped GROUP BY offer_key`).all(model, since);
         const byKey = new Map();
@@ -320,6 +337,30 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
             : avgs.length % 2 ? avgs[(avgs.length - 1) / 2]
             : (avgs[avgs.length / 2 - 1] + avgs[avgs.length / 2]) / 2;
         return { byKey, median };
+    }
+
+    // Reputation is bookkeeping, never part of an answer's or a canary round's wait: a change only queues its
+    // key, and one background drain per process (after the current work, through `defer`) recomputes each
+    // queued key once, so the latency cohort query never sits between a machine's answer and the caller.
+    const reputationQueue = new Set();
+    let reputationRun = null;
+    function scheduleReputation(key) {
+        if (key) reputationQueue.add(key);
+        if (reputationRun || !reputationQueue.size) return;
+        reputationRun = new Promise((resolve) => defer(resolve))
+            .then(async () => {
+                while (reputationQueue.size) {
+                    const [next] = reputationQueue;
+                    reputationQueue.delete(next);
+                    await refreshReputation(next);
+                }
+            })
+            .catch((err) => log.warn(`[community] reputation: ${err.message}`))
+            .finally(() => { reputationRun = null; scheduleReputation(null); });
+    }
+    /** Resolves when no reputation work is queued or running (tests; a clean shutdown). */
+    async function reputationIdle() {
+        while (reputationRun) await reputationRun;
     }
 
     /**
@@ -361,13 +402,15 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                 }
             }
             score = clamp(score, 0, 100);
-            // Optimistic guard: write only if the row is still the row we read. A canary/spot failure that
-            // landed meanwhile (status/reputation/updated_at moved) wins — a stale refresh never resurrects
-            // a failed offer's score.
-            const guard = s.updated_at ? ' AND updated_at = ? AND status = ?' : '';
-            await db.prepare(`UPDATE community_offers SET reputation = ?, latency_penalty = ?, latency_avg_ms = ?, latency_median_ms = ?, latency_samples = ?, updated_at = ? WHERE offer_key = ?${guard}`)
+            // Optimistic guard on every input of the score: write only if the status and each counter are still
+            // the ones read. A canary, spot or health write that landed meanwhile (even within the same
+            // millisecond, where updated_at cannot tell) makes this refresh stale, so it writes nothing; that
+            // write queued its own refresh, which reads the new counters.
+            await db.prepare(`UPDATE community_offers SET reputation = ?, latency_penalty = ?, latency_avg_ms = ?, latency_median_ms = ?, latency_samples = ?, updated_at = ?
+                WHERE offer_key = ? AND status = ? AND canary_passes = ? AND canary_failures = ? AND spot_runs = ? AND spot_failures = ? AND checks = ? AND up_checks = ?`)
                 .run(score, latUsed ? latUsed.penalty : null, latUsed ? latUsed.avg_ms : null, latUsed ? latUsed.median_ms : null, latUsed ? latUsed.samples : null,
-                    nowIso(clock), key, ...(guard ? [s.updated_at, s.status] : []));
+                    nowIso(clock), key, s.status, Number(s.canary_passes) || 0, Number(s.canary_failures) || 0, Number(s.spot_runs) || 0, Number(s.spot_failures) || 0,
+                    Number(s.checks) || 0, Number(s.up_checks) || 0);
         } catch (err) { log.warn(`[community] reputation ${key}: ${err.message}`); }
     }
 
@@ -378,10 +421,24 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
             await db.prepare(`UPDATE community_offers SET canary_passes = canary_passes + 1, last_canary_at = ?, first_verified_at = COALESCE(first_verified_at, ?),
                 status = CASE WHEN status = 'failed' THEN status ELSE 'verified' END, failure_reason = NULL, updated_at = ? WHERE offer_key = ?`).run(at, at, at, key);
         } else {
-            await db.prepare(`UPDATE community_offers SET canary_failures = canary_failures + 1, last_canary_at = ?, status = 'failed', reputation = 0, failure_reason = ?, updated_at = ?
+            // The score is reset here, so the latency factor it carried goes with it: a 0 never stands beside an
+            // old penalty on the dashboard.
+            await db.prepare(`UPDATE community_offers SET canary_failures = canary_failures + 1, last_canary_at = ?, status = 'failed', reputation = 0,
+                latency_penalty = NULL, latency_avg_ms = NULL, latency_median_ms = NULL, latency_samples = NULL, failure_reason = ?, updated_at = ?
                 WHERE offer_key = ?`).run(at, String(reason || 'canary_failed').slice(0, 300), at, key);
         }
-        await refreshReputation(key);
+        scheduleReputation(key);   // the canary round never waits on reputation
+    }
+
+    /** A canary round whose answers were right but carried no model the machine reported itself: nothing is proven
+     *  wrong, so the offer is not failed (it is tried again after canaryMaxAgeMs), but it is not verified either: it
+     *  is (back to) new, free tier only, and earns nothing until a round brings its own model evidence. */
+    const UNVERIFIED = 'unverified:';
+    async function markUnverified(key, reason) {
+        const at = nowIso(clock);
+        await db.prepare(`UPDATE community_offers SET last_canary_at = ?, status = CASE WHEN status = 'failed' THEN status ELSE 'new' END, failure_reason = ?, updated_at = ?
+            WHERE offer_key = ?`).run(at, `${UNVERIFIED} ${String(reason).slice(0, 280)}`, at, key);
+        scheduleReputation(key);
     }
 
     /** Low-level: one chat completion on the person's machine (through Bot), or on a registered endpoint (through the
@@ -419,7 +476,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         await db.prepare(`INSERT INTO community_offers (offer_key, offer_id, machine_id, owner_subject, model, models, price_in, price_out, status, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?) ON CONFLICT (offer_key) DO NOTHING`)
             .run(key, offer.offer_id, offer.machine_id, offer.owner, model, JSON.stringify(offer.models), offer.price.in_per_million, offer.price.out_per_million, nowIso(clock), nowIso(clock));
-        let reportedModel = null;
+        let missing = 0;
         for (const canary of CANARY_PROMPTS) {
             let answer;
             try {
@@ -431,22 +488,21 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                 await markCanary(key, { ok: false, reason: `canary_call: ${String(err && err.message || err).slice(0, 200)}` });
                 throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} failed its canary: ${String(err && err.message || err).slice(0, 200)}`);
             }
-            // Every canary answer's reported model must fingerprint-match — not only the last one's.
-            if (answer.model) {
-                reportedModel = answer.model;
-                if (!fingerprintMatches(answer.model, model)) {
-                    await markCanary(key, { ok: false, reason: `fingerprint: ${String(answer.model).slice(0, 100)} is not ${model}` });
-                    throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} answers as ${String(answer.model).slice(0, 100)}, not ${model}`);
-                }
+            // Every canary answer must carry the model its server reported itself (machines.js and endpoints.js never
+            // fill it from the request), and each must fingerprint-match — not only the last one's.
+            if (!answer.model) missing++;
+            else if (!fingerprintMatches(answer.model, model)) {
+                await markCanary(key, { ok: false, reason: `fingerprint: ${String(answer.model).slice(0, 100)} is not ${model}` });
+                throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} answers as ${String(answer.model).slice(0, 100)}, not ${model}`);
             }
             if (!norm(answer.text).includes(norm(canary.expect))) {
                 await markCanary(key, { ok: false, reason: `canary_answer: expected ${canary.expect}` });
                 throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} failed its canary prompt`);
             }
         }
-        if (!reportedModel) {
-            await markCanary(key, { ok: false, reason: 'fingerprint: the machine reported no model' });
-            throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} reported no model to verify`);
+        if (missing) {
+            await markUnverified(key, `fingerprint: ${missing} of ${CANARY_PROMPTS.length} canary answers carried no model reported by the machine's own server`);
+            throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} reported no model of its own to verify (an echo of the request is not evidence)`);
         }
         await markCanary(key, { ok: true });
         return true;
@@ -457,7 +513,13 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         const key = keyOf(offer, model);
         const s = await stateOf(key);
         if (s && s.status === 'failed') throw new AiError(503, 'community.verification_failed', `community machine ${offer.machine_id} failed verification: ${s.failure_reason || 'no reason recorded'}`);
-        if (s && s.status === 'verified' && s.last_canary_at && clock.now() - Date.parse(s.last_canary_at) < (cfg.canaryMaxAgeMs || 6 * 60 * 60 * 1000)) return;
+        const recent = s && s.last_canary_at && clock.now() - Date.parse(s.last_canary_at) < (cfg.canaryMaxAgeMs || 6 * 60 * 60 * 1000);
+        if (s && s.status === 'verified' && recent) return;
+        // A recent round without model evidence is not repeated by every request: the machine is asked again
+        // after canaryMaxAgeMs, as a verified one is.
+        if (recent && s.status === 'new' && String(s.failure_reason || '').startsWith(UNVERIFIED)) {
+            throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} is not verified: ${s.failure_reason}`);
+        }
         await verify(offer, model);
     }
 
@@ -567,47 +629,58 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
     }
 
     /** About 1%: the same prompt on a trusted machine with the same model, compared. No trusted peer, no spot.
-     *  The chosen offer's OWN reported model is checked on every answer (cheap, local, its own fault when
-     *  wrong). A peer disagreement — words or the peer's model — counts in the spot failure rate and drops
-     *  THIS answer, but never fails the offer outright: a wrong peer must not disable a correct machine;
-     *  repeated disagreements surface through refreshReputation's failure rate instead. */
+     *  The chosen offer's OWN reported model is required and checked on every answer (cheap, local, its own fault
+     *  when missing or wrong). A peer is evidence only when it answers with its own reported model matching the
+     *  chosen one: a peer that does not (no model, a wrong one) proves nothing about this answer, so it is never
+     *  held against the primary — the next eligible peer is asked instead (at most MAX_SPOT_PEERS). Only a peer
+     *  that passed its own check is compared, and its disagreement drops this answer and fails the offer, as a
+     *  wrong canary does (for a pool as for one machine; a failed pool then serves the free tier only): a
+     *  reputation of 0 alone would still leave it serving and earning on the 99% of answers never re-run. */
+    const MAX_SPOT_PEERS = 3;
     async function spotCheck(chosen, messages, answer) {
         const recordSpot = async (failed, reason) => {
             const at = nowIso(clock);
             if (failed) await db.prepare('UPDATE community_offers SET spot_runs = spot_runs + 1, spot_failures = spot_failures + 1, last_spot_at = ?, failure_reason = ?, updated_at = ? WHERE offer_key = ?')
                 .run(at, reason, at, chosen.key);
             else await db.prepare('UPDATE community_offers SET spot_runs = spot_runs + 1, last_spot_at = ?, updated_at = ? WHERE offer_key = ?').run(at, at, chosen.key);
-            void refreshReputation(chosen.key);
+            scheduleReputation(chosen.key);
         };
-        if (answer.model && !fingerprintMatches(answer.model, chosen.model)) {
-            await recordSpot(true, `spot fingerprint: ${String(answer.model).slice(0, 100)} is not ${chosen.model}`);
-            throw new AiError(502, 'community.verification_failed', `community machine ${chosen.offer.machine_id} answers as ${String(answer.model).slice(0, 100)}, not ${chosen.model}`);
+        if (!answer.model || !fingerprintMatches(answer.model, chosen.model)) {
+            const said = answer.model ? String(answer.model).slice(0, 100) : null;
+            await recordSpot(true, said ? `spot fingerprint: ${said} is not ${chosen.model}` : 'spot fingerprint: the answer carried no model reported by the machine');
+            throw new AiError(502, 'community.verification_failed', said ? `community machine ${chosen.offer.machine_id} answers as ${said}, not ${chosen.model}`
+                : `community machine ${chosen.offer.machine_id} answered without a model of its own to verify`);
         }
         if (!(cfg.spotRate > 0) || random() >= cfg.spotRate) return;
         const peers = (await offers()).filter((o) => o.offer_id !== chosen.offer.offer_id
             // A second registration of the same endpoint is not an independent machine.
             && !(o.endpoint && chosen.offer.endpoint && o.endpoint.base_url === chosen.offer.endpoint.base_url)
-            && o.health === 'up' && o.ready && o.models.includes(chosen.model));
-        const trusted = [];
+            && o.health === 'up' && o.ready && withinHours(o, clock.now()) && o.models.includes(chosen.model));
+        let asked = 0;
         for (const peer of peers) {
+            if (asked >= MAX_SPOT_PEERS) return;
             const s = await stateOf(keyOf(peer, chosen.model));
-            if (s && s.status === 'verified') trusted.push(peer);
+            if (!s || s.status !== 'verified') continue;
+            asked++;
+            let again;
+            try { again = await dispatch(peer, chosen.model, messages, { maxTokens: 512, temperature: 0, timeoutMs: cfg.canaryTimeoutMs || 30000, requestId: `spot-${chosen.key}-${clock.now()}` }); }
+            catch { return; }
+            // The peer failed its own verification on this run: not evidence either way; try another peer.
+            if (!again.model || !fingerprintMatches(again.model, chosen.model)) {
+                log.warn(`[community] spot peer ${peer.machine_id} for ${chosen.key}: ${again.model ? `answers as ${String(again.model).slice(0, 100)}` : 'reported no model'}, not ${chosen.model}; asking another`);
+                continue;
+            }
+            if (!similar(answer.text, again.text)) {
+                const at = nowIso(clock);
+                await db.prepare(`UPDATE community_offers SET spot_runs = spot_runs + 1, spot_failures = spot_failures + 1, last_spot_at = ?, status = 'failed', reputation = 0,
+                    latency_penalty = NULL, latency_avg_ms = NULL, latency_median_ms = NULL, latency_samples = NULL, failure_reason = ?, updated_at = ? WHERE offer_key = ?`)
+                    .run(at, `spot_mismatch against ${peer.machine_id}`, at, chosen.key);
+                scheduleReputation(chosen.key);
+                throw new AiError(502, 'community.verification_failed', `community machine ${chosen.offer.machine_id} disagreed with a trusted machine on the spot re-run`);
+            }
+            await recordSpot(false);
+            return;
         }
-        if (!trusted.length) return;
-        const peer = trusted[0];
-        let again;
-        try { again = await dispatch(peer, chosen.model, messages, { maxTokens: 512, temperature: 0, timeoutMs: cfg.canaryTimeoutMs || 30000, requestId: `spot-${chosen.key}-${clock.now()}` }); }
-        catch { return; }
-        const spotModelBad = again.model && !fingerprintMatches(again.model, chosen.model);
-        if (spotModelBad || !similar(answer.text, again.text)) {
-            // The peer may be the wrong one: count it, drop this answer, but do not fail the chosen offer.
-            const reason = spotModelBad
-                ? `spot peer model: ${String(again.model).slice(0, 100)} from ${peer.machine_id} is not ${chosen.model}`
-                : `spot_mismatch against ${peer.machine_id}`;
-            await recordSpot(true, reason);
-            throw new AiError(502, 'community.verification_failed', `community machine ${chosen.offer.machine_id} disagreed with a trusted machine on the spot re-run`);
-        }
-        await recordSpot(false);
     }
 
     /**
@@ -666,10 +739,9 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                 }
             });
         } catch (err) { log.warn(`[community] usage ${chosen.key}: ${err.message}`); }
-        // After the ledger commit, reputation is fire-and-forget bookkeeping: not awaited, so a slow
-        // reputation read can never delay (or abort) an answer already dispatched and ledgered.
-        // refreshReputation guards itself and logs; the promise is intentionally left floating.
-        if (latencyMs != null) { void refreshReputation(chosen.key); }
+        // After the ledger commit, reputation is queued bookkeeping (scheduleReputation): never awaited here,
+        // so a slow reputation read can never delay (or abort) an answer already dispatched and ledgered.
+        if (latencyMs != null) scheduleReputation(chosen.key);
         return { tokens_in: tin, tokens_out: tout, credits_micro: credits, earning_status: earning, self_served: selfServed, capped, kudos };
     }
 
@@ -717,12 +789,16 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         }
         const t0 = clock.now();
         let answer;
+        let latencyMs;
         try {
             answer = await dispatch(chosen.offer, chosen.model, messages, {
                 maxTokens: Math.max(1, Math.min(Number(req.maxTokens) || 1024, 32768)),
                 temperature: req.temperature == null ? null : Number(req.temperature),
                 tools, timeoutMs, requestId,
             });
+            // The machine's latency is its answer's arrival, measured before any of AI's own bookkeeping: the
+            // endpoint health write below and the spot re-run on a peer are never billed into its samples.
+            latencyMs = clock.now() - t0;
             await noteDispatch(chosen.offer, chosen.model, true);
         } catch (err) {
             if (err && (err.code === 'community.busy' || err.code === 'community.not_open')) return null;
@@ -730,9 +806,6 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
             throw err;
         }
         const usage = answer.usage || { input: 0, output: 0, cached: 0 };
-        // The chosen offer's latency is measured now, at ITS answer — the spot rerun below (a peer re-run)
-        // must never be billed into this offer's measurement.
-        const latencyMs = clock.now() - t0;
         await spotCheck(chosen, messages, answer);
         const recorded = await recordUsage(chosen, { requestId, usage, verified: chosen.status === 'verified', requester, projectId: ctx.projectId || null, latencyMs,
             chargeId: ctx.requesterChargeId || null });
@@ -890,7 +963,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         }));
     }
 
-    return { enabled, offers, choose, execute, verify, sell, publicOffers, kudosBenefits, kudosBonus, queuePriority, _test: { normalize, withinHours, refreshReputation, fingerprintMatches, latencyPenalty, latencyStats, similar, messagesOf, freeTier, spotCheck, recordUsage } };
+    return { enabled, offers, choose, execute, verify, sell, publicOffers, kudosBenefits, kudosBonus, queuePriority, _test: { normalize, withinHours, refreshReputation, reputationIdle, fingerprintMatches, latencyPenalty, latencyStats, similar, messagesOf, freeTier, spotCheck, recordUsage } };
 }
 
 module.exports = { createCommunity, CANARY_PROMPTS, withinHours, fingerprintMatches, latencyPenalty, similar, messagesOf };
