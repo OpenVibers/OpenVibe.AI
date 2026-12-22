@@ -997,7 +997,11 @@ The local model is one service shared by every app. `/metrics` counts each calle
 person's id). `AI_LOCAL_LLM_CALLER_BUDGETS` (empty: off) gives callers seconds per window
 (`AI_LOCAL_LLM_BUDGET_WINDOW_S`, an hour), e.g. `search=600,live=120,*=300`: a caller that has used its seconds is
 skipped on the local offer with `local_budget` (counted in `ai_local_model_budget_refused`) and the next offer
-answers; private work with no other private offer is refused until the window turns.
+answers; private work with no other private offer is refused until the window turns. The budget is decided when the
+slot is claimed, so work that waited for its turn is checked again when it is handed the slot, and a caller's use is
+its settled time plus what its calls still holding a lane have held so far. Windows are fixed (a hold across a boundary
+is split between them), budgeted callers' time is kept in `ai_local_model_usage` so a restart does not reset it, a
+retry on the local model stops once the budget is spent, and a call is counted each time a request is sent to the model.
 
 Local embeddings are off unless `AI_LOCAL_EMBED_MODEL` names an embedding model the server at `AI_LOCAL_LLM_URL`
 answers at `/embeddings`. Then `local` advertises `embed`, the model is registered as an `embedding` model, and
@@ -1030,7 +1034,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Tier budgets: enforced per subject and per project and reset per window, two concurrent runs never both take the last unit, the free allowance's numbers unchanged on the Valkey store, one reading per accounted run from govern's `onUsage`, Valkey unreachable (paid 503, free admitted), off by default | `test/govern-tiers.test.js` |
 | The cache never crosses requester, actor, target or attribution scope | `test/cache.test.js` |
 | Queue caps: one caller cannot fill the run queue (per-caller and global 429 `queue.full` + Retry-After) | `test/queue.test.js` |
-| The shared local model: each caller's time and calls on `/metrics`, a caller over `AI_LOCAL_LLM_CALLER_BUDGETS` skipped on it while others are served, a new window afresh, off by default | `test/local-share.test.js` |
+| The shared local model: each caller's time and calls on `/metrics`, a caller over `AI_LOCAL_LLM_CALLER_BUDGETS` skipped on it while others are served, decided at the claim (a queued hand-off in either order, a spare lane, a running sibling), windows split at their boundary, the ledger kept across a restart, calls counted per request sent (none for a refusal before sending, one per retry), off by default | `test/local-share.test.js` |
 | Idempotency, cancel (running and queued), retry, async polling, audit rows, restart recovery, no raw prompts or inline images kept | `test/runs.test.js` |
 | Media fetched only from allow-listed https OpenVibe hosts; DNS answers and every redirect hop re-checked (a public hop never reaches internal Media); size caps | `test/ssrf.test.js` |
 | The shared compiled-schema cache (caller-supplied schemas) is an LRU bounded by count and bytes, in Ajv too | `test/schemas.test.js` |
