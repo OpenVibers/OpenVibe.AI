@@ -32,6 +32,36 @@ t.test('the matrix names the open-PR gaps instead of claiming them on main', asy
     for (const row of doc.split('\n').filter((l) => l.startsWith('|'))) {
         if (/\b(3|7|8) \|/.test(row)) assert.ok(!/\| On main \|$/.test(row), `row stays open-PR: ${row.slice(0, 40)}`);
     }
+    // The matrix's "open PR" claims must stay true: every PR it cites as open must still be open.
+    // Query GitHub (public API; gh CLI fallback) so merging one of these PRs without updating the
+    // matrix fails this test instead of leaving the stale table green.
+    const refs = [...new Set([...doc.matchAll(/\b(Run|AI)#(\d+)\b/g)].map((m) => `${m[1]}#${m[2]}`))].sort();
+    assert.deepStrictEqual(refs, ['AI#959', 'AI#960', 'Run#491'], 'the open-PR gaps referenced by the matrix');
+    const stateOf = async (ref) => {
+        const [repoName, num] = ref.split('#');
+        const repo = repoName === 'AI' ? 'OpenVibe.AI' : `OpenVibe.${repoName}`;
+        const api = `repos/OpenVibers/${repo}/pulls/${num}`;
+        let state = null;
+        try {
+            const res = await fetch(`https://api.github.com/${api}`, {
+                headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'OpenVibe-stages-matrix-test' },
+                signal: AbortSignal.timeout(8000),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            state = (await res.json()).state;
+        } catch (err) {
+            try {
+                const { execFileSync } = require('child_process');
+                state = JSON.parse(execFileSync('gh', ['api', api], { encoding: 'utf8', timeout: 10000 })).state;
+            } catch (ghErr) {
+                assert.fail(`could not verify ${ref} is open (${err.message}; gh: ${ghErr.message})`);
+            }
+        }
+        return String(state || '').toLowerCase();
+    };
+    for (const ref of refs) {
+        assert.strictEqual(await stateOf(ref), 'open', `${ref} is still open; update docs/stages-matrix.md before merging it`);
+    }
 });
 
 t.run();
