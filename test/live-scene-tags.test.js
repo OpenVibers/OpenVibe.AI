@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { boot, request, token, seamServer, ALL, closeSharedDatabase } = require('./helpers');
 const { POSTPROCESS } = require('../server/workflows/hooks');
+const { createHttpSeamProvider } = require('../server/providers/http');
 
 const KEY = 'live.stream.describe_frame';
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==';
@@ -30,6 +31,8 @@ const fixtures = [
         status: 'malformed', scene: null, legacy: [] },
     { name: 'nested tags is not a top-level declaration', text: json({ tags: ['outer'], other: { tags: [] } }),
         status: 'valid', scene: ['outer'], legacy: ['outer'] },
+    { name: 'provider stopped mid-array', text: '{"description":"Synthetic frame observation.","tags":["first","half', finish: 'max_tokens',
+        status: 'truncated', scene: null, legacy: ['first', 'half'] },
     { name: 'provider stopped despite tidy JSON', text: json({ tags: [] }), finish: 'length', status: 'truncated', scene: null, legacy: [] },
 ];
 
@@ -52,7 +55,7 @@ async function run() {
         assert.equal(req.model, 'scene-test-model');
         assert.ok(JSON.stringify(req).includes('data:image/') || JSON.stringify(req).includes('base64'), 'inert image reached the real provider adapter');
         const text = next.text;
-        const cut = next.finish === 'length';
+        const cut = Boolean(next.finish);
         const usage = { prompt_tokens: 11, completion_tokens: 21, input_tokens: 11, output_tokens: 21 };
         if (mode === 'anthropic') {
             assert.match(http.url, /\/messages$/);
@@ -63,6 +66,12 @@ async function run() {
             return { status: 200, body: { status: cut ? 'incomplete' : 'completed', model: req.model,
                 ...(cut ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
                 output: [{ type: 'message', content: [{ type: 'output_text', text }] }], usage } };
+        }
+        if (mode === 'http') {
+            // The local HTTP seam: a reason under either name, or none at all from an older server.
+            assert.equal(http.url, '/v1');
+            const reason = next.legacySeam ? {} : next.finish === 'max_tokens' ? { stop_reason: next.finish } : { finish_reason: next.finish || 'stop' };
+            return { text, model: req.model, usage: { input: 11, output: 21 }, ...reason };
         }
         assert.match(http.url, /\/chat\/completions$/);
         return { status: 200, body: { model: req.model, choices: [{ message: { role: 'assistant', content: text }, finish_reason: cut ? 'length' : 'stop' }], usage } };
@@ -97,7 +106,22 @@ async function run() {
             assert.equal(polled.status, 200, polled.text);
             assert.deepEqual(polled.body.run.output, result.body.run.output, 'persisted form still includes scene provenance');
         }
-        for (mode of ['openai', 'anthropic', 'responses']) {
+        // An HTTP seam server older than the reason field: the adapter's result keeps its old shape.
+        mode = 'http';
+        next = { text: fixtures[0].text, legacySeam: true };
+        const seam = createHttpSeamProvider({ key: 'scene-seam', base_url: upstream.url + '/v1' });
+        const legacyReply = await seam.generate({ model: 'scene-test-model', image: { mediaType: 'image/png', base64: PNG.split(',')[1] } });
+        assert.deepEqual(Object.keys(legacyReply).sort(), ['json', 'model', 'synthetic', 'text', 'usage', 'vectors']);
+        next = { text: fixtures[0].text, finish: 'length' };
+        assert.equal((await seam.generate({ model: 'scene-test-model', image: { mediaType: 'image/png', base64: 'x' } })).finishReason, 'length');
+
+        const byName = (name) => fixtures.find((f) => f.name === name);
+        const seamCases = [
+            byName('full long and extra tags'), { ...byName('full long and extra tags'), legacySeam: true }, byName('explicit empty'),
+            byName('omitted'), byName('wrong container'), byName('legacy tag repair does not certify scene tags'),
+            byName('provider stopped despite tidy JSON'), byName('provider stopped mid-array'),
+        ];
+        for (mode of ['openai', 'anthropic', 'responses', 'http']) {
             const provider = 'scene-test-' + mode;
             const created = await request(h.base, 'POST', '/api/v1/providers', { tok: live, body: {
                 key: provider, kind: mode, base_url: upstream.url + '/v1', auth_mode: 'none', capabilities: ['chat', 'generate', 'vision'],
@@ -108,7 +132,7 @@ async function run() {
                 primary: { provider, model: 'scene-test-model' }, fallbacks: [],
             } });
             assert.equal(route.status, 201, route.text);
-            const cases = mode === 'openai' ? fixtures : [fixtures[0], fixtures.at(-1)];
+            const cases = mode === 'openai' ? fixtures : mode === 'http' ? seamCases : [fixtures[0], fixtures.at(-1)];
             const before = upstream.calls;
             for (const f of cases) await classify(f);
             assert.equal(upstream.calls - before, cases.length, 'exactly one fake provider call per run');
