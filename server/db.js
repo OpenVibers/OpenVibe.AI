@@ -42,4 +42,9 @@ async function openDb(config, { log = console, registry } = {}) {
     return createDb({ url: config.db.url, service: 'ai', registry, log });
 }
 
-module.exports = { openDb, MIGRATIONS };
+// Same serving role/schema, a separate one-connection pool for optional review work.
+function openReviewDb(config, { log = console } = {}) {
+    return config.db.url ? createDb({ url: config.db.url, service: 'ai-abuse-review', max: 1, queryTimeoutMs: 1500, log }) : null;
+}
+
+module.exports = { openDb, openReviewDb, MIGRATIONS };
