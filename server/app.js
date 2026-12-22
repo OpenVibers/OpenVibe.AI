@@ -407,11 +407,18 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // and no API path is ever redirected. The site's page list, price page, update log, legal pages and
     // crawl artifacts moved with it.
     const EXCHANGE = config.exchangeUrl;
-    const moved = (to) => (_req, res) => res.redirect(301, `${EXCHANGE}${to}`);
+    // A moved address keeps its query, and an old page asked for as Markdown (?format=markdown or Accept: text/markdown,
+    // the twin forms it answered before the move) goes to its Exchange twin, not to the HTML page.
+    const queryOf = (req) => (req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '');
+    const wantsTwin = (req) => req.query.format === 'markdown' || /text\/markdown/i.test(String(req.get('accept') || ''));
+    const moved = (to, twin) => (req, res) => {
+        if (twin) res.vary('Accept');
+        res.redirect(301, `${EXCHANGE}${twin && wantsTwin(req) ? twin : to}${queryOf(req)}`);
+    };
     app.get('/', (req, res) => {
         res.vary('Accept');
         const html = req.accepts(['text/plain', 'text/html']) === 'text/html';
-        const markdown = req.query.format === 'markdown' || /text\/markdown/i.test(String(req.get('accept') || ''));
+        const markdown = wantsTwin(req);
         if (html || markdown) {
             res.set('Cache-Control', 'public, max-age=300');
             return res.redirect(301, markdown ? `${EXCHANGE}/index.md` : `${EXCHANGE}/`);
@@ -443,8 +450,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
         ].join('\n'));
     });
     // The exact page map. A Markdown twin points at its Exchange twin, not at the HTML page.
-    app.get('/stats', moved('/models'));
-    app.get('/updates', moved('/status'));
+    app.get('/stats', moved('/models', '/models.md'));
+    app.get('/updates', moved('/status', '/status.md'));
     app.get('/index.md', moved('/index.md'));
     app.get('/stats.md', moved('/models.md'));
     app.get('/updates.md', moved('/status.md'));
@@ -459,10 +466,10 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // A browser asking for a page that is not here goes to the same path on Exchange: the human site moved, so a
     // stale link lands on the page of that name, and a page that never existed is Exchange's honest 404 (11-12: sending
     // every miss to the home was a soft 404 the release browser check failed on). An API or session path still answers
-    // as it did.
+    // as it did. HEAD is answered as GET is, so a link checker or crawler probing an old address sees the same move.
     const MACHINE_PATH = /^\/(?:api|v1|internal|metrics|shared|release\.json|release-metrics|auth|console|runs|favicon\.ico|robots\.txt)(?:\/|$)/;
     app.use((req, res) => {
-        if (req.method === 'GET' && !MACHINE_PATH.test(req.path) && req.accepts(['application/json', 'text/html']) === 'text/html') {
+        if ((req.method === 'GET' || req.method === 'HEAD') && !MACHINE_PATH.test(req.path) && req.accepts(['application/json', 'text/html']) === 'text/html') {
             return res.redirect(301, `${EXCHANGE}${req.originalUrl.startsWith('/') ? req.originalUrl : '/'}`);
         }
         return http.sendProblem(res, 404, 'ai.not_found', { detail: `no route ${req.method} ${req.path}`, ctx: req.ov });

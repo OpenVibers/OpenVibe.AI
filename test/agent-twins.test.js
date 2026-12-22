@@ -1,13 +1,15 @@
 'use strict';
 // SEO-1 moved with the public pages: ai.openvibe.services serves no Markdown twins any more. Each old twin path
 // answers 301 to its Exchange twin, and an Accept: text/markdown request for the home does the same. The API,
-// the console and the run receipt are not answered as Markdown.
+// the console and the run receipt are not answered as Markdown. The old ?format=markdown and Accept: text/markdown
+// forms of /stats and /updates reach the Exchange twin too, and HEAD on an old address moves as GET does.
 const assert = require('assert');
 const { boot, request, suite } = require('./helpers');
 
 const t = suite('agent-twins-moved');
 let h;
 const EXCHANGE = 'https://openvibe.exchange';
+const BROWSER = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
 const location = (r) => String(r.headers.get('location') || '');
 
 t.test('boot', async () => {
@@ -27,6 +29,31 @@ t.test('the home with Accept: text/markdown goes to the Exchange twin', async ()
     const r = await request(h.base, 'GET', '/', { headers: { accept: 'text/markdown' }, redirect: 'manual' });
     assert.strictEqual(r.status, 301);
     assert.strictEqual(location(r), `${EXCHANGE}/index.md`);
+});
+
+t.test('an old page asked for as Markdown goes to its Exchange twin, and keeps its query', async () => {
+    for (const [p, twin] of [['/stats', '/models.md'], ['/updates', '/status.md']]) {
+        const accept = await request(h.base, 'GET', p, { headers: { accept: 'text/markdown' }, redirect: 'manual' });
+        assert.strictEqual(accept.status, 301, p);
+        assert.strictEqual(location(accept), `${EXCHANGE}${twin}`, `${p} with Accept: text/markdown`);
+        assert.match(String(accept.headers.get('vary') || ''), /\bAccept\b/i, p);
+        const format = await request(h.base, 'GET', `${p}?format=markdown`, { redirect: 'manual' });
+        assert.strictEqual(location(format), `${EXCHANGE}${twin}?format=markdown`, `${p}?format=markdown`);
+    }
+    const page = await request(h.base, 'GET', '/stats?days=30', { headers: { accept: BROWSER }, redirect: 'manual' });
+    assert.strictEqual(location(page), `${EXCHANGE}/models?days=30`, 'a browser still gets the HTML page, query kept');
+});
+
+t.test('HEAD on an old address answers as GET does; private and API paths are not moved', async () => {
+    for (const [p, to] of [['/stats', '/models'], ['/updates.md', '/status.md'], ['/some-old-post', '/some-old-post']]) {
+        const r = await request(h.base, 'HEAD', p, { headers: { accept: BROWSER }, redirect: 'manual' });
+        assert.strictEqual(r.status, 301, `HEAD ${p}`);
+        assert.strictEqual(location(r), `${EXCHANGE}${to}`, `HEAD ${p}`);
+    }
+    for (const p of ['/runs/run_01J0000000000000000000000', '/api/v1/nope', '/auth/person/login']) {
+        const r = await request(h.base, 'HEAD', p, { headers: { accept: BROWSER }, redirect: 'manual' });
+        assert.ok(!location(r).startsWith(EXCHANGE), `HEAD ${p} stays on this origin (${r.status} ${location(r)})`);
+    }
 });
 
 t.test('nothing else is a twin now: the console, the API and the curl index are as they were', async () => {
