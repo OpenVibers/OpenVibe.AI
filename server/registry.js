@@ -182,6 +182,11 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         if (m) { m.set(lk, decoded.map(cloneRow)); for (const r of decoded) m.set(`model:${r.provider_key}\0${r.model_key}`, cloneRow(r)); }
         return decoded;
     }
+    /** How many models each provider has, counted in the database rather than by reading every model row. */
+    async function modelCounts() {
+        const rows = await db.prepare('SELECT provider_key, COUNT(*) AS n FROM models GROUP BY provider_key ORDER BY provider_key').all();
+        return (rows || []).map((r) => ({ provider_key: r.provider_key, count: Number(r.n) || 0 }));
+    }
     async function upsertModel(input, { actor = 'system', trace = null } = {}) {
         if (!await getProvider(input.provider_key)) throw new AiError(404, 'ai.not_found', `no provider ${input.provider_key}`);
         if (!input.model_key || String(input.model_key).length > 200) throw new AiError(422, 'ai.invalid', 'model_key required');
@@ -528,7 +533,7 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
     return {
         audit, listAudit,
         getProvider, listProviders, upsertProvider, publicProvider,
-        getModel, listModels, upsertModel,
+        getModel, listModels, modelCounts, upsertModel,
         createRouteVersion, getRoute, resolveRoute, listRoutes,
         createTemplateVersion, getTemplate, activeTemplate, listTemplates,
         createWorkflowVersion, getWorkflow, activeWorkflow, listWorkflows,

@@ -77,26 +77,62 @@ function routeOf({ provider = null, model = null, pending = 0, env = process.env
         model_status: model ? model.status : null,
         missing_since: model && model.metadata ? model.metadata.missing_since || null : null,
         price,
-        pending_prices: Number(pending) || 0,
+        // null: the waiting count could not be read completely, which is unknown, never "nothing waiting".
+        pending_prices: pending === null ? null : Number(pending) || 0,
     };
 }
 
 function createOfferRoutes({ registry, priceBook = null, env = process.env, clock = { now: () => Date.now() }, log = console } = {}) {
     const now = () => new Date(clock.now()).toISOString();
 
-    /** The pending change counts of a set of models, read once. */
-    async function pendingByModel() {
+    // A price book that can only hand back a capped list (an older one, or a test's) is read at most this far; a
+    // full list means the count past it is unknown.
+    const PENDING_SCAN = 500;
+    const unreadable = (err) => { log.warn(`[offers] the waiting prices could not be counted (${(err && err.code) || 'error'})`); return null; };
+
+    /**
+     * The waiting price changes per model (one provider's, or all), read once: complete, or null when they cannot
+     * be counted (the price book failed, or its capped list was full). null means unknown, never "nothing waiting".
+     */
+    async function pendingByModel({ provider = null } = {}) {
         const counts = new Map();
         if (!priceBook) return counts;
-        const rows = await priceBook.pending(500).catch(() => []);
-        for (const row of rows || []) {
-            const key = `${row.provider_key}\u0000${row.model_key}`;
-            counts.set(key, (counts.get(key) || 0) + 1);
-        }
-        return counts;
+        try {
+            if (typeof priceBook.pendingCounts === 'function') {
+                for (const row of (await priceBook.pendingCounts({ provider })) || []) {
+                    counts.set(`${row.provider_key}\u0000${row.model_key}`, Number(row.count) || 0);
+                }
+                return counts;
+            }
+            const rows = (await priceBook.pending(PENDING_SCAN)) || [];
+            if (rows.length >= PENDING_SCAN) return null;
+            for (const row of rows) {
+                if (provider && row.provider_key !== provider) continue;
+                const key = `${row.provider_key}\u0000${row.model_key}`;
+                counts.set(key, (counts.get(key) || 0) + 1);
+            }
+            return counts;
+        } catch (err) { return unreadable(err); }
     }
 
+    /** How many models of each provider have prices waiting: a Map, or null when that is unknown. */
+    async function pendingProviders() {
+        if (!priceBook) return new Map();
+        try {
+            if (typeof priceBook.pendingProviders === 'function') {
+                return new Map(((await priceBook.pendingProviders()) || []).map((r) => [r.provider_key, Number(r.models) || 0]));
+            }
+        } catch (err) { return unreadable(err); }
+        const counts = await pendingByModel();
+        if (!counts) return null;
+        const by = new Map();
+        for (const key of counts.keys()) { const p = key.split('\u0000')[0]; by.set(p, (by.get(p) || 0) + 1); }
+        return by;
+    }
+
+    /** One model's waiting count from pendingByModel's answer: null when that answer is unknown. */
     function pendingOf(counts, providerKey, modelKey) {
+        if (!counts) return null;
         return counts.get(`${providerKey}\u0000${modelKey}`) || 0;
     }
 
@@ -105,9 +141,7 @@ function createOfferRoutes({ registry, priceBook = null, env = process.env, cloc
         const [provider, model] = await Promise.all([registry.getProvider(providerKey), registry.getModel(providerKey, modelKey)]);
         if (!provider) throw new AiError(404, 'ai.not_found', 'no such provider');
         if (!model) throw new AiError(404, 'ai.not_found', 'no such model');
-        const pending = priceBook
-            ? (await priceBook.pending(500).catch(() => [])).filter((c) => c.provider_key === providerKey && c.model_key === modelKey).length
-            : 0;
+        const pending = pendingOf(await pendingByModel({ provider: providerKey }), providerKey, modelKey);
         return routeOf({ provider, model, pending, env });
     }
 
@@ -162,7 +196,11 @@ function createOfferRoutes({ registry, priceBook = null, env = process.env, cloc
             }, { actor, trace });
             fixedWritten = true;
         } else if (priceBook) {
-            const waiting = (await priceBook.pending(500)).filter((c) => c.provider_key === providerKey && c.model_key === modelKey);
+            // This model's own waiting changes, read by model: a catalogue-wide list cut at the newest N would leave
+            // an older change of this model unapproved while the route opened.
+            const waiting = typeof priceBook.changes === 'function'
+                ? (await priceBook.changes({ status: 'pending', provider: providerKey, model: modelKey, limit: PENDING_SCAN })) || []
+                : (await priceBook.pending(PENDING_SCAN)).filter((c) => c.provider_key === providerKey && c.model_key === modelKey);
             const failed = [];
             // One by one, never in parallel: each approval rewrites the model's cost from its own field.
             for (const change of waiting) {
@@ -201,7 +239,7 @@ function createOfferRoutes({ registry, priceBook = null, env = process.env, cloc
         return { ok: true, opened: true, already_live: route.live && !enabled.provider && !enabled.model && !fixedWritten && approved === 0, route };
     }
 
-    return { read, open, routeOf, priceOf, pendingByModel, pendingOf };
+    return { read, open, routeOf, priceOf, pendingByModel, pendingProviders, pendingOf };
 }
 
 module.exports = { createOfferRoutes, routeOf, priceOf };
