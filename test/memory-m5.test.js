@@ -12,6 +12,16 @@ const http = require('http');
 const { boot, request, suite, privateKey, ISSUER, trimProviders } = require('./helpers');
 
 const t = suite('memory-m5');
+let sharedM5H = null;
+let sharedM5Stub = null;
+async function sharedM5() {
+    if (!sharedM5H) {
+        sharedM5Stub = await startStub();
+        sharedM5H = await boot({ env: { AI_MEMORY_KEY: KEY, AI_CREDENTIALS_KEY: CRED, OV_OAUTH_CLIENT_SECRET: 'ai-secret', OV_NETWORK_INTERNAL_URL: sharedM5Stub.url, AI_EVENTS_URL: `${sharedM5Stub.url}/events`, AI_EVENTS_SUBSCRIBE: '0' } });
+        await trimProviders(sharedM5H, ['shared', 'local', 'stub']);
+    }
+    return sharedM5H;
+}
 const KEY = 'a'.repeat(64);
 const CRED = 'b'.repeat(64);
 const A = 'usr_01JZ0000000000000000000AAA';
@@ -250,8 +260,7 @@ t.test('a private or malformed base_url is refused at save and at sync, and the 
 });
 
 t.test('the portable file exports decrypted items, imports into another account, and round-trips', async () => {
-    const h = await boot({ env: { AI_MEMORY_KEY: KEY, AI_CREDENTIALS_KEY: CRED } });
-    await trimProviders(h, ['shared', 'local', 'stub']);
+    const h = await sharedM5();
     try {
         const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
             { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code', scope: 'user' },
@@ -283,16 +292,14 @@ t.test('the portable file exports decrypted items, imports into another account,
         // A file that is not the format is refused.
         const bad = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(B), body: { format: 'openvibe.memory-export@2', version: 2, items: [] } });
         assert.strictEqual(bad.status, 422, bad.text);
-    } finally { await h.stop(); }
+    } finally { }
 });
 
 t.test('a shared store is readable only by its members, and the answer is never shared-cacheable', async () => {
-    const stub = await startStub();
-    const h = await boot({
-        env: { AI_MEMORY_KEY: KEY, AI_CREDENTIALS_KEY: CRED, OV_OAUTH_CLIENT_SECRET: 'ai-secret', OV_NETWORK_INTERNAL_URL: stub.url, AI_EVENTS_URL: `${stub.url}/events`, AI_EVENTS_SUBSCRIBE: '0' },
-    });
-    await trimProviders(h, ['shared', 'local', 'stub']);
+    const h = await sharedM5();
     try {
+        const memTables = (await h.db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'memory%'").all()).map((r) => r.tablename);
+        for (const table of memTables) await h.db.prepare(`TRUNCATE TABLE "${table}" CASCADE`).run();
         assert.ok(h.memorySharing, 'sharing is wired when the Network client and Events are configured');
         await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [{ text: 'Team remembers the deploy order.', kind: 'procedure' }] } });
         const notYet = await request(h.base, 'GET', `/api/v1/memory/stores/${A}`, { tok: userToken(B) });
@@ -324,7 +331,10 @@ t.test('a shared store is readable only by its members, and the answer is never 
         await h.memorySharing.shares.setAudience({ subject: { type: 'user', id: A } }, h.memorySharing.refOf(A), 'private');
         const after = await request(h.base, 'GET', `/api/v1/memory/stores/${A}`, { tok: userToken(B) });
         assert.deepStrictEqual([after.status, after.body.code], [404, 'memory.not_found']);
-    } finally { await h.stop(); await stub.close(); }
+    } finally {
+        if (sharedM5H) { const x = sharedM5H; sharedM5H = null; await x.stop(); }
+        if (sharedM5Stub) { const s = sharedM5Stub; sharedM5Stub = null; await s.close(); }
+    }
 });
 
 t.test('the transport itself refuses a private DNS answer, and the URL rules are the ones the route uses', async () => {
