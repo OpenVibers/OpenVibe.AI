@@ -14,6 +14,7 @@ const { createCatalog } = require('../server/exchange/catalog');
 const fixtures = require('./fixtures/provider-failures.json');
 
 const t = suite('provider-circuits');
+let pairH = null;
 const admin = token('live', ALL);
 
 async function provider(h, body) {
@@ -171,6 +172,7 @@ t.test('rate limits and malformed requests never open a circuit; the class is lo
         return fx ? { status: fx.status, body: fx.body } : { text: 'ok', model: body.model, usage: { input: 1, output: 1 } };
     });
     const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '5' } });
+    pairH = h;
     await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         await provider(h, { key: 'seam', base_url: seam.url });
@@ -191,13 +193,16 @@ t.test('rate limits and malformed requests never open a circuit; the class is lo
         const counts = await h.db.prepare('SELECT failure_class, SUM(count)::bigint AS n FROM provider_failure_counts GROUP BY failure_class').all();
         const by = Object.fromEntries(counts.map((x) => [x.failure_class, Number(x.n)]));
         assert.ok(by.balance >= 2 && by.auth >= 2 && by.rate_limit >= 2 && by.request >= 2 && by.transient >= 1, JSON.stringify(by));
-    } finally { await h.stop(); await seam.close(); }
+    } finally { await seam.close(); }
 });
 
 t.test('the catalogue measures degraded from the last hour, never below 10 requests', async () => {
-    const h = await boot({ env: { AI_STUB_FALLBACK: 'false' } });
-    await trimProviders(h, ['shared', 'local', 'stub']);
+    const h = pairH;
+    pairH = null;
     try {
+        for (const table of ['provider_failure_counts', 'provider_health', 'provider_circuits', 'provider_route_state', 'provider_model_syncs', 'provider_model_health']) {
+            try { await h.db.prepare(`DELETE FROM ${table}`).run(); } catch {}
+        }
         await provider(h, { key: 'seam', base_url: 'http://127.0.0.1:1/x' });
         await model(h, 'seam', 'm');
         const catalog = createCatalog({ db: h.db, registry: h.registry, pool: h.pool, env: h.env, config: h.config });
