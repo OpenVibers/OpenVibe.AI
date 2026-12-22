@@ -32,6 +32,13 @@ function firstOfNextMonth(nowMs) {
     return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
 }
 
+/** The first instant of this month (UTC), as the ISO string the runs ledger is compared with. */
+function monthStart(now) {
+    const start = new Date(now);
+    start.setUTCDate(1); start.setUTCHours(0, 0, 0, 0);
+    return start.toISOString();
+}
+
 /**
  * Refuse a run when its task kind has spent its monthly cap. `routeKey` is the route the run will
  * use (after aliases), `db` the AI database, `now` the clock.
@@ -42,11 +49,9 @@ async function check({ db, routeKey, now = Date.now() }) {
     const row = await db.prepare('SELECT monthly_cap_usd FROM task_kind_caps WHERE task_kind = ?').get(kind).catch(() => null);
     const cap = row ? Number(row.monthly_cap_usd) : 0;
     if (!(cap > 0)) return { kind, capped: false };
-    const start = new Date(now);
-    start.setUTCDate(1); start.setUTCHours(0, 0, 0, 0);
     const spent = await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM runs
         WHERE created_at >= ? AND status IN ('succeeded', 'cached')
-          AND (route_key = ? OR route_key IN (SELECT key FROM routes WHERE alias_of = ?))`).get(start.toISOString(), routeKey, routeKey);
+          AND (route_key = ? OR route_key IN (SELECT key FROM routes WHERE alias_of = ?))`).get(monthStart(now), routeKey, routeKey);
     const cost = Number(spent && spent.cost) || 0;
     if (cost >= cap) {
         const retry = Math.max(60, Math.ceil((firstOfNextMonth(now) - now) / 1000));
@@ -55,4 +60,20 @@ async function check({ db, routeKey, now = Date.now() }) {
     return { kind, capped: false, cap, cost };
 }
 
-module.exports = { check, kindOfRoute, KIND_BY_ROUTE, KIND_BY_ALIAS, firstOfNextMonth };
+/**
+ * The two inputs check() counts a route's month by, for a reader that must say the same thing (server/budget/
+ * cap-coverage.js): this month's cost per recorded route key, over the same statuses and the same month, and every
+ * (key, alias_of) pair any route version ever had, since check()'s alias subquery reads all versions, not the latest.
+ * A failed read throws; it is never an empty month.
+ */
+async function ledgerInputs({ db, now = Date.now() }) {
+    const spend = await db.prepare(`SELECT route_key, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
+        WHERE created_at >= ? AND status IN ('succeeded', 'cached') AND route_key IS NOT NULL GROUP BY route_key`).all(monthStart(now));
+    const aliases = await db.prepare('SELECT DISTINCT key, alias_of FROM routes WHERE alias_of IS NOT NULL').all();
+    return {
+        routeSpend: spend.map((r) => ({ route_key: r.route_key, cost_usd: Number(r.cost) || 0 })),
+        aliasHistory: aliases.map((r) => ({ key: r.key, alias_of: r.alias_of })),
+    };
+}
+
+module.exports = { check, ledgerInputs, monthStart, kindOfRoute, KIND_BY_ROUTE, KIND_BY_ALIAS, firstOfNextMonth };
