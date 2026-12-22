@@ -83,6 +83,13 @@ function floorOnResult(operation, result) {
     }
     return answer;
 }
+// The provider parsers separate reasoning from visible output. The viewer owner meter has
+// one output count and must see all billed output even if the model never got past thinking.
+function attemptUsage(result, req) {
+    const usage = result?.usage || { input: 0, output: 0, cached: 0 };
+    if (req.retryEmpty === false && usage.reasoning) return { ...usage, output: (usage.output || 0) + usage.reasoning };
+    return usage;
+}
 const tier = require('../policy/tier');
 
 /** Is this offer allowed under the request's content policy? Standard never runs an uncensored offer; the adult tier runs nothing else. */
@@ -1826,7 +1833,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const t0 = Date.now();
             try {
                 const result = await call({ ...req, ...(onDelta ? { onDelta } : {}), model, signal: ctx.signal, timeoutMs });
-                const usage = result.usage || { input: 0, output: 0, cached: 0 };
+                const usage = attemptUsage(result, req);
                 const cost = rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: result.model || model, pricing: config.pricing, flat: false }), usage);
                 const latency = Date.now() - t0;
                 if (ctx.logRequest) {
@@ -2649,6 +2656,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 // OpenRouter's provider routing, from the offer's own settings (only/order/sort, max_price,
                 // data_collection, quantizations): the offer can pin one endpoint exactly.
                 if (attemptRow && attemptRow.metadata && attemptRow.metadata.routing) callReq = { ...callReq, routing: attemptRow.metadata.routing };
+                let rejectedUsage = null;
                 try {
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
@@ -2658,6 +2666,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
                     const attemptTimeout = flexCapped ? Math.max(1000, Math.min(timeoutMs, Number(ctx.flexBudgetMs))) : timeoutMs;
                     const result = await fn({ ...callReq, ...(onDelta ? { onDelta } : {}), model, signal: ctx.signal, timeoutMs: attemptTimeout });
+                    const usage = attemptUsage(result, req);
                     if (operation === 'embed' && (!Array.isArray(result.vectors) || result.vectors.length !== req.input.length
                         || result.vectors.some(v => !Array.isArray(v) || !v.length || v.some(n => typeof n !== 'number' || !Number.isFinite(n)))))
                         throw new ProviderError('embedding response has invalid vectors', { code: 'provider.output' });
@@ -2665,16 +2674,21 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     // arguments, a message's blocks): an answer that carries a breach never leaves this function.
                     if (floorGuard) floorGuard.finish();
                     const floorOut = floorOnResult(operation, result);
-                    if (floorOut) throw new AiError(403, 'policy.floor_refused', floorOut.detail, { rule: floorOut.rule, policy: contentPolicy });
                     // An answer with nothing in it is a failed attempt, not a success: the next offer answers instead, and
                     // the provider's record counts it (2026-11-10 to 11-13 a model answered "ok" with no text on most
                     // background calls, and every one of them was counted a success).
-                    if (EMPTY_CHECKED_OPS.has(operation) && isEmptyAnswer(result)) {
+                    if (floorOut || (EMPTY_CHECKED_OPS.has(operation) && isEmptyAnswer(result))) {
+                        if (req.retryEmpty === false) {
+                            const answeredModel = result?.model || model;
+                            const priced = await costOnTier({ providerKey: c.provider, model: answeredModel, usage, tier: tiers.tierOfAnswer(result, askedTier), p });
+                            rejectedUsage = { model_key: answeredModel, synthetic: Boolean(result?.synthetic || a.synthetic), tokens_in: usage.input, tokens_out: usage.output,
+                                tokens_cached: usage.cached, tokens_cache_write: usage.cache_write, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: priced.cost };
+                        }
+                        if (floorOut) throw new AiError(403, 'policy.floor_refused', floorOut.detail, { rule: floorOut.rule, policy: contentPolicy });
                         throw new ProviderError('the provider answered with nothing', { code: 'provider.empty' });
                     }
                     if (uncensored) { result.policy = 'uncensored'; result.label = tier.LABEL; }
                     const latency = Date.now() - t0;
-                    const usage = result.usage || { input: 0, output: 0, cached: 0 };
                     await recordEvidence({ provider: c.provider, model, ok: true, timeout: false, ttftMs, latencyMs: latency,
                         outputTokens: usage.output || 0, inputTokens: usage.input || 0, cachedTokens: usage.cached || 0 });
                     // An image is metered per image (usage.output = images). The image task (workflow image.picture)
@@ -2697,7 +2711,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     await recordSuccess(c.provider, model);
                     if (ctx.logRequest) {
                         ctx.logRequest({
-                            ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || result.vectors || result.segments || result.images || ''),
+                            ...base, model_key: result.model || model, status: 'ok', synthetic: Boolean(result.synthetic || a.synthetic), output_hash: sha256(result.json || result.text || result.vectors || result.segments || result.images || ''),
                             tokens_in: usage.input || 0, tokens_out: usage.output || 0, tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0,
                             cost_usd: cost, latency_ms: latency,
                             debug_prompt: ctx.debugRaw ? JSON.stringify({ system: req.system, messages: req.messages }).slice(0, 200000) : null,
@@ -2739,7 +2753,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     await recordEvidence({ provider: c.provider, model, ok: false, timeout: Boolean(err && err.code === 'provider.timeout'), latencyMs: Date.now() - t0 });
                     statFor(c.provider).failures++;
                     const failure = classifyFailure(err);
-                    if (ctx.logRequest) ctx.logRequest({ ...base, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : err && err.code === 'provider.timeout' ? 'timeout' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: failure ? failure.class : null });
+                    if (ctx.logRequest) ctx.logRequest({ ...base, ...rejectedUsage, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : err && err.code === 'provider.timeout' ? 'timeout' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: failure ? failure.class : null });
+                    if (rejectedUsage) {
+                        if (err instanceof AiError) throw err;
+                        await recordFailure(c.provider, model, err);
+                        throw new AiError(502, 'output.empty', 'the provider answered, but not with anything usable');
+                    }
                     // A stream that broke off still delivers what the upstream had already said (the guard's held tail
                     // included), unless that tail itself breaks the floor.
                     if (streamed && floorGuard) {

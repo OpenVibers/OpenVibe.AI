@@ -73,7 +73,7 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         const textOf = (x) => (((x.candidates && x.candidates[0] && x.candidates[0].content && x.candidates[0].content.parts) || [])
             .map((p) => p && p.text ? p.text : '').join('').trim());
         // Still cut off before any answer: once more with four times the room.
-        if (!textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
+        if (req.retryEmpty !== false && !textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
             body.generationConfig.maxOutputTokens *= 4;
             j = await postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
         }

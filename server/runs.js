@@ -1465,24 +1465,44 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // and the explain, never appended to that sentence.
             const extra = err instanceof AiError && err.extra && err.code !== 'ai.resting' ? JSON.stringify(err.extra).slice(0, 2000) : null;
             const explain = err instanceof AiError && err.extra && err.extra.explain ? JSON.stringify(err.extra.explain) : null;
-            await db.tx(async () => {
-                const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain), finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
-                    .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain, iso(clock.now()), id);
-                if (f.changes) await events.runChanged(await getRow(id));
-            });
-            const spent = await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
+            // logRequest captures each attempt before its asynchronous insert. The same snapshot backs
+            // the terminal run, receipt and accounting even when workflow validation rejected the answer.
+            const viewerReply = row.workflow_key === 'live.viewers.reply';
+            const usage = { input: 0, output: 0, cached: 0, cache_write: 0 };
+            let cost = 0;
+            for (const attempt of logged) {
+                if (attempt.status !== 'ok' && attempt.status !== 'error') continue;
+                if (viewerReply && (attempt.tokens_estimated || attempt.synthetic)) continue;
+                usage.input += Number(attempt.tokens_in) || 0;
+                usage.output += Number(attempt.tokens_out) || 0;
+                usage.cached += Number(attempt.tokens_cached) || 0;
+                usage.cache_write += Number(attempt.tokens_cache_write) || 0;
+                cost += Number(attempt.cost_usd) || 0;
+            }
+            const measured = usage.input > 0 || usage.output > 0 || cost > 0;
             const lastAttempt = logged.filter(e => e.status !== 'skipped').at(-1);
-            await writeReceipt({ row: { ...await getRow(id), cost_usd: Number(spent.c) || 0, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) } });
+            const provider = lastAttempt?.provider_key || null;
+            const model = lastAttempt?.model_key || null;
+            const finished = await db.tx(async () => {
+                const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain),
+                    tokens_in = ?, tokens_out = ?, cost_usd = ?, provider_key = ?, model_key = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
+                    .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain,
+                        usage.input, usage.output, cost, provider, model, iso(clock.now()), id);
+                const terminal = await getRow(id);
+                if (f.changes) await events.runChanged(terminal);
+                return terminal;
+            });
+            if (finished.status === 'succeeded') return;  // a later bookkeeping error must never settle a successful run again
+            await writeReceipt({ row: { ...finished, cost_usd: cost, provider_key: provider, model_key: model }, explain: parseJson(explain, null), usage });
             // Balance: nothing reached a provider (or it failed before the first token) releases the hold; an abort
             // or a failure after tokens streamed settles the partial usage it did produce.
             if (credit && credit.holdId) {
                 try {
                     const streamedOut = Math.ceil(credit.streamedChars / 4);
-                    const produced = Number(spent.ti) > 0 || Number(spent.tout) > 0 || streamedOut > 0 || logged.some((e) => e.status === 'ok');
-                    if (produced) {
+                    if (measured || streamedOut > 0 || (!viewerReply && logged.some(e => e.status === 'ok'))) {
                         await settleCredits(credit, {
-                            usage: { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: 0 },
-                            costUsd: Number(spent.c) || 0,
+                            usage: viewerReply ? usage : { ...usage, input: Math.max(usage.input, credit.inputTokens), output: Math.max(usage.output, streamedOut) },
+                            costUsd: cost,
                             explain: err instanceof AiError && err.extra && err.extra.explain ? err.extra.explain : null, logged,
                             startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),
                         });
@@ -1494,9 +1514,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 }
             }
             // A run that broke still spent: its record says what it cost and who paid (L40).
-            await publishUsage({ row: await getRow(id), outcome: cancelled ? 'cancelled' : 'failed',
-                usage: { input: Number(spent.ti) || 0, output: Number(spent.tout) || 0, cached: Number(spent.tc) || 0 },
-                provider: logged.length ? logged[logged.length - 1].provider_key : null, model: null, attempts,
+            await publishUsage({ row: finished, outcome: cancelled ? 'cancelled' : 'failed',
+                usage, provider, model, attempts,
                 streamed, firstDeltaAt, workflow: wf });
             // Account the spent tokens/cost as before, but always roll up the finished attempts (the failed
             // ones included) into provider_stats_daily/placement_state: a run that answered nothing still
@@ -1505,9 +1524,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // is not proof of no charge -- the hold settles at spent and stays reconcilable.
             // Confirmed non-dispatch never reaches here (all-skipped accounts nothing and
             // the finally above releases the hold).
-            if (reserved && logged.some((e) => e.status !== 'skipped')) await quotas.account(ctx, reserved, { provider: 'mixed', model: '', tokensIn: spent.ti, tokensOut: spent.tout, cost: spent.c, attempts: logged, writeUsage: Boolean(spent.ti || spent.tout), runId: id, traceId: row.trace_id, hold });
+            if (reserved && logged.some((e) => e.status !== 'skipped')) await quotas.account(ctx, reserved, { provider: 'mixed', model: '', tokensIn: usage.input, tokensOut: usage.output, tokensCached: usage.cached, cost, attempts: logged, writeUsage: measured, runId: id, traceId: row.trace_id, hold });
             // A run that broke still spent (a refused turn, a half-written answer): it goes on the budget too.
-            if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: Number(spent.ti) + Number(spent.tout), cost: Number(spent.c) });
+            if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: usage.input + usage.output, cost });
         } finally {
             inflight.delete(id);
         }

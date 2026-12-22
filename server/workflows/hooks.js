@@ -37,11 +37,17 @@ function normalizeCategory(c) {
 function viewerReply(raw) {
     if (typeof raw !== 'string') return null;
     let text = raw.trim();
+    let labeledProse = null;
     const quotes = { '"': '"', "'": "'", '“': '”', '‘': '’', '`': '`' };
     for (let depth = 0; depth < 8; depth++) {
-        if (text.startsWith('```')) {
+        const label = /^(?:(?:final|viewer|bot)\s+)?(?:result|reply|response|answer|output|decision|action|text)\s*:\s*/i.exec(text);
+        if (label) {
+            labeledProse ??= text;
+            text = text.slice(label[0].length).trim();
+        } else if (text.startsWith('```')) {
             const fence = /^```(?:(?:json|plaintext|text)\b)?\s*([\s\S]*?)```$/i.exec(text);
             if (!fence || fence[1].includes('```')) return null;
+            labeledProse = null;
             text = fence[1].trim();
         } else if (text.length >= 2 && quotes[text[0]] === text.at(-1)) {
             // Decode JSON string escapes when present. Models also put literal quotes around an object.
@@ -49,13 +55,13 @@ function viewerReply(raw) {
             if (text[0] === '"') {
                 try { inside = JSON.parse(text); } catch { /* literal wrapper */ }
             }
+            labeledProse = null;
             text = inside.trim();
-        } else if (text.includes('{') || text.startsWith('[') || /:\s*\[/.test(text)) {
-            // Some models introduce their JSON with a label. Parse the entire envelope
-            // after the prefix so a malformed control cannot fall through as chat.
+        } else if (/^[{\[]/.test(text) || /^[^{}\[\]\n]+(?:\{\s*"|:\s*[{\[])/.test(text)) {
             const start = text.search(/[\[{]/);
             let object;
             try { object = JSON.parse(text.slice(start)); } catch { return null; }
+            labeledProse = null;
             if (object.skip === true) return { text: '' };
             if (typeof object.text !== 'string') return null;
             text = object.text.trim();
@@ -63,7 +69,7 @@ function viewerReply(raw) {
             if (!text || /^(null|true|false)$/i.test(text)) return null;
             if (/^(skip|none|nothing|n\/a|\(?no reply\)?|\.{2,}|-)$/i.test(text)) return { text: '' };
             if (/^["'“‘`]\s*[\[{`]|\r|\n|```/.test(text)) return null;
-            return { text: text.slice(0, 500) };
+            return { text: (labeledProse ?? text).slice(0, 500) };
         }
     }
     return null;

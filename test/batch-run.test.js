@@ -210,6 +210,28 @@ t.test('a batch-class run is queued, answered by the provider\'s batch, and char
     } finally { await h.stop(); await stub.close(); }
 });
 
+t.test('a malformed batch viewer reply fails and retains its batch spend exactly once', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    try {
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body({
+            workflow: 'live.viewers.reply', input: { stable: 'roster', bot: 'goose', streamer_line: 'hey' },
+            attribution: { service: 'live', type: 'user', id: '42' },
+        }) });
+        assert.strictEqual(res.status, 202, res.text);
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+        stub.answer(stub.state.batches.keys().next().value, { text: 'Reply: NULL' });
+        await h.batcher.pollOnce();
+        await h.batcher.pollOnce();
+        const run = await h.runs.get(res.body.run.id);
+        assert.strictEqual(run.status, 'failed', JSON.stringify(run.output));
+        assert.strictEqual(run.output, null);
+        assert.deepStrictEqual([run.usage.tokens_in, run.usage.tokens_out, run.usage.cost_usd], [100, 50, 0.0001]);
+        assert.strictEqual(run.usage.attempts, 1);
+    } finally { await h.stop(); await stub.close(); }
+});
+
 t.test('an ai.complete run is answered by the provider\'s batch with its choices intact', async () => {
     const stub = await sharedStub();
     const h = await bootShared(stub);

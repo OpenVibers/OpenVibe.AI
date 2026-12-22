@@ -157,7 +157,7 @@ function createAnthropicProvider(record, { apiKey = '', fetchImpl = globalThis.f
         // Claude thinks before it answers, out of max_tokens (12-13: The Rundown's topic pages, max_tokens 400, came back
         // empty from Claude Opus 5.5 every time after ~4.4 s; its segments, 1400, answered). An answer cut off at the cap
         // with nothing in it is asked once more with room to think; only the tokens used are billed.
-        if (!text && !tool && j.stop_reason === 'max_tokens' && !req.thinkRoom) {
+        if (req.retryEmpty !== false && !text && !tool && j.stop_reason === 'max_tokens' && !req.thinkRoom) {
             return await chat({ ...req, maxTokens: Math.max(1, Number(req.maxTokens) || 1024) + CLAUDE_THINK_ROOM, thinkRoom: CLAUDE_THINK_ROOM });
         }
         if (tool && tool.input) { jsonOut = tool.input; if (!text) text = JSON.stringify(tool.input); }

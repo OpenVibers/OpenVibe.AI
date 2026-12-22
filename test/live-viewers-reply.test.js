@@ -31,10 +31,22 @@ t.test('fast replies unwrap quoted and fenced answers before classifying JSON', 
 t.test('prefixed controls and fenced JSON primitives never become chat', () => {
     assert.deepEqual(reply('Result: {"skip":true}'), { text: '' });
     assert.equal(reply('```json\nnull\n```'), null);
+    assert.deepEqual(reply('Here you go {"skip":true}'), { text: '' });
     assert.equal(reply('Result: {"skip":tr'), null);
     assert.equal(reply('Result: {"skip":true} trailing explanation'), null);
     assert.equal(reply('{"text":""}'), null);
-    assert.deepEqual(reply('skip the mayo?'), { text: 'skip the mayo?' });
+    for (const label of ['Result: ', 'Reply: ', 'Final response: ', 'Decision: ']) {
+        for (const wrap of [s => s, JSON.stringify, s => '```text\n' + s + '\n```', s => '“' + s + '”']) {
+            assert.deepEqual(reply(wrap(label + '"SKIP"')), { text: '' });
+            assert.deepEqual(reply(label + wrap('no reply')), { text: '' });
+            assert.equal(reply(wrap(label + 'NULL')), null);
+        }
+    }
+    assert.deepEqual(reply('Reply: ```text\nfive cloves?\n```'), { text: 'five cloves?' });
+    for (const text of ['skip the mayo?', 'Reply: skip the mayo?', 'Result: "SKIP" was the right call',
+        'the {blue} pot wins', 'Reply: no reply yet from chat']) {
+        assert.deepEqual(reply(text), { text });
+    }
 });
 
 t.test('viewer replies reject truncated or refused text from the native provider formats', async () => {
@@ -54,16 +66,32 @@ t.test('viewer replies reject truncated or refused text from the native provider
     }
 });
 
+t.test('a blank truncated viewer reply never buys an unmetered second generation', async () => {
+    const { createAnthropicProvider } = require('../server/providers/anthropic');
+    const { createGeminiProvider } = require('../server/providers/gemini');
+    for (const [adapter, model, wire] of [
+        [createAnthropicProvider, 'claude-opus-5', { content: [], stop_reason: 'max_tokens', usage: { input_tokens: 31, output_tokens: 2 } }],
+        [createGeminiProvider, 'gemini-3-flash', { candidates: [{ finishReason: 'MAX_TOKENS' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 2 } }],
+    ]) {
+        let calls = 0;
+        const fetchImpl = async () => { calls++; return new Response(JSON.stringify(wire)); };
+        const r = await adapter({ key: 'fixture' }, { fetchImpl }).generate({ model, messages: [], maxTokens: 10, retryEmpty: false });
+        assert.equal(calls, 1, model);
+        assert.deepEqual([r.incomplete, r.usage.input, r.usage.output], [true, 31, 2]);
+    }
+});
+
 t.test('the router meters an explicit quiet decision and rejects unusable upstream answers', async () => {
     let message = { content: 'SKIP' };
     let finish = 'stop';
+    let usage = { prompt_tokens: 31, completion_tokens: 2 };
     const seam = await seamServer(() => ({
         choices: [{ message, finish_reason: finish }],
-        usage: { prompt_tokens: 31, completion_tokens: 2 },
+        usage,
     }));
     const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
     try {
-        const model = 'viewer';
+        const model = 'gpt-5-nano';
         await h.registry.upsertProvider({ key: 'seam', kind: 'openai', status: 'active', base_url: seam.url,
             auth_mode: 'none', default_model: model, capabilities: ['chat', 'generate'] }, { actor: 'test' });
         await h.registry.upsertModel({ provider_key: 'seam', model_key: model, type: 'chat', status: 'active',
@@ -96,15 +124,32 @@ t.test('the router meters an explicit quiet decision and rejects unusable upstre
 
         for (const [content, reason, refusal] of [
             ['SKIP', 'length'], ['SKIP', 'content_filter'], ['SKIP', 'stop', 'refused'],
-            ['```json\nnull\n```', 'stop'], [' ', 'stop'],
+            ['```json\nnull\n```', 'stop'], [' ', 'stop'], ['', 'length'],
         ]) {
             const calls = seam.calls;
+            if (!content) usage = { ...usage, completion_tokens_details: { reasoning_tokens: 2 } };
             message = { content, refusal };
             finish = reason;
             const failed = await run();
             assert.equal(failed.status, 'failed', JSON.stringify({ content, reason, output: failed.output }));
             assert.equal(seam.calls, calls + 1);
+            assert.equal(failed.output, null);
+            assert.deepEqual(failed.attribution, attribution);
+            const entries = await h.db.prepare("SELECT tokens_in, tokens_out, cost_usd FROM requests WHERE run_id = ? AND status <> 'skipped'").all(failed.id);
+            assert.deepEqual(entries.map(e => [e.tokens_in, e.tokens_out, Math.round(e.cost_usd * 1e9)]), [[31, 2, 35000]]);
+            const read = await request(h.base, 'GET', '/api/v1/runs/' + failed.id, { tok });
+            for (const r of [failed, read.body.run]) {
+                assert.deepEqual([r.usage.tokens_in, r.usage.tokens_out, Math.round(r.usage.cost_usd * 1e9)], [31, 2, 35000]);
+            }
         }
+        const daily = await h.db.prepare('SELECT SUM(tokens_in) AS ti, SUM(tokens_out) AS tout, SUM(cost_usd) AS cost FROM usage_daily WHERE workflow_key = ?').get('live.viewers.reply');
+        assert.deepEqual([Number(daily.ti), Number(daily.tout), Math.round(daily.cost * 1e9)],
+            [seam.calls * 31, seam.calls * 2, seam.calls * 35000]);
+
+        seam.handler = () => ({ status: 400, body: { error: { message: 'fixture rejected before inference' } } });
+        const unspent = await run();
+        assert.equal(unspent.status, 'failed');
+        assert.deepEqual([unspent.usage.tokens_in, unspent.usage.tokens_out, unspent.usage.cost_usd], [0, 0, 0]);
     } finally {
         await h.stop();
         await seam.close();

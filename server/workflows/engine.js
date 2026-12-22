@@ -262,6 +262,8 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             temperature: input.temperature !== undefined ? input.temperature : (p.temperature !== undefined ? p.temperature : null),
             timeoutMs: p.timeout_ms || route.timeout_ms || 30000,
             cacheKey: `${wf.key}:${wf.version}`,
+            // Live hands an unusable fast reply back to its director. Do not buy a second answer here.
+            ...(step.postprocess === 'live.viewers.reply' ? { retryEmpty: false } : {}),
         };
         return { template, prep, vars, system, user, route, jsonSchema, image, req };
     }
@@ -276,6 +278,13 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         const exec = batch
             ? batchExec(batch, { text: batch.output?.text, incomplete: batch.incomplete })
             : await pool.execute(route, step.operation || 'chat', req, { ...ctx, routeKey: route.key, routeVersion: route.version, promptHash: sha256({ s: system, u: user, i: image ? image.base64.length : 0 }) });
+        // A resumed step has no live pool call to log. Its provider has already charged the batch rate,
+        // even if the workflow now rejects the answer.
+        if (batch && ctx.logRequest) {
+            await ctx.logRequest({ operation: step.operation || 'chat', provider_key: exec.provider, model_key: exec.model,
+                route_key: route.key, route_version: route.version, status: 'ok', cost_usd: exec.cost,
+                tokens_in: exec.usage.input, tokens_out: exec.usage.output, tokens_cached: exec.usage.cached, tokens_cache_write: batch.usage?.cache_write });
+        }
         // synthetic: the stub answered (no provider configured, or a test); a postprocess that checks an answer's
         // substance (a space needs a real index.html) lets a synthetic answer through in the right shape.
         const r = { incomplete: exec.result.incomplete, text: exec.result.text, json: exec.result.json || null, synthetic: Boolean(exec.synthetic) };

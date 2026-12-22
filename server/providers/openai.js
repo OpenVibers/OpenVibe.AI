@@ -196,7 +196,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 const msg = j.choices && j.choices[0] && j.choices[0].message;
                 const text = withoutThoughts(msg && typeof msg.content === 'string' ? msg.content : '').trim();
                 const finish = j.choices && j.choices[0] && j.choices[0].finish_reason;
-                if (!text && (isReasoningModel(req.model) || thinksInMaxTokens(req.model)) && !req.thinkRoom) {
+                if (req.retryEmpty !== false && !text && (isReasoningModel(req.model) || thinksInMaxTokens(req.model)) && !req.thinkRoom) {
                     // Nothing to show: say why once, then give the model room to finish its thinking and answer.
                     const reasoning = (j.usage && j.usage.completion_tokens_details && j.usage.completion_tokens_details.reasoning_tokens) || 0;
                     emptyLog(`[ai] ${req.model}: an empty answer (finish ${finish || '?'}, ${reasoning} reasoning of ${(j.usage && j.usage.completion_tokens) || 0} completion tokens); trying once with more room`);
