@@ -6,6 +6,10 @@
 // The review of 12-22: the upstream's words are redacted before they are cut to length (a key cut in half no longer
 // matched, so its first part was kept), every failure keeps its retry and failure class, and an error the adapter wrote
 // itself is never rewritten (the Gemini safety refusal, under a one-letter test key, read "bloc[redacted]ed").
+// The review of b60bd6f: what an error keeps of the upstream is a bounded typed summary, never the provider's body (a key
+// 25 levels deep, a masked key and an echoed prompt were kept); the failure class is read from the raw words, apart from
+// what is shown; and the last net fails closed on every field (a cause, a detail) while the app's own errors stay as
+// they were written.
 
 const assert = require('assert');
 const fs = require('fs');
@@ -13,6 +17,9 @@ const os = require('os');
 const path = require('path');
 const { suite } = require('./helpers');
 const { createOpenAiProvider } = require('../server/providers/openai');
+const { createResponsesProvider } = require('../server/providers/responses');
+const { createAnthropicProvider } = require('../server/providers/anthropic');
+const { AiError } = require('../server/util');
 const { ProviderError, insufficientBalance, scrubKey, retryable, postJson } = require('../server/providers/common');
 const { classifyFailure } = require('../server/providers/failure');
 
@@ -206,6 +213,114 @@ t.test('an error the adapter wrote itself comes out exactly as it was written', 
     assert.equal(scrubKey(own, 'mo'), own);
     assert.equal(own.message, 'image model is not configured');
     assert.equal(own.body, body, 'the body is the same object when nothing was in it');
+});
+
+/** A value nested this many levels deep, with the key at the bottom. */
+function nest(depth, leaf) { let v = { leak: leaf }; for (let i = 0; i < depth; i += 1) v = { n: v }; return v; }
+
+/** Every own field of an error (also cause, detail, extra and the stack), read through as text. */
+function everything(e) {
+    return Object.getOwnPropertyNames(e).map((n) => {
+        const v = e[n];
+        if (typeof v === 'string') return v;
+        try { return JSON.stringify(v, (k, x) => (x instanceof Error ? { message: x.message, stack: x.stack, cause: x.cause, ...x } : x)); } catch { return '<unreadable>'; }
+    }).join('\n');
+}
+
+t.test('canonical app refusals and typed upstream outcomes across adapters, fail-closed retention: typed upstream outcomes across adapters', async () => {
+    const masked = `sk-proj-****************${KEY.slice(-4)}`;
+    const loud = { error: {
+        message: `Incorrect API key provided: ${masked}. ${'More words. '.repeat(200)}`,
+        type: 'invalid_request_error', code: 'invalid_api_key', param: null,
+        key: KEY, prompt: 'the caller asked about their diagnosis', deep: nest(25, KEY),
+    } };
+    // 1. Typed upstream outcomes, across every adapter that reaches postJson (and the stream's own refusals).
+    const anth = (fetchImpl) => createAnthropicProvider({ key: 'anthropic', base_url: 'https://api.anthropic.com/v1' }, { apiKey: KEY, fetchImpl });
+    const calls = {
+        'openai chat': () => createOpenAiProvider({ key: 'o' }, { apiKey: KEY, fetchImpl: answer(401, loud) }).chat(req()),
+        'openai streamed': () => createOpenAiProvider({ key: 'o' }, { apiKey: KEY, fetchImpl: answer(401, loud) }).complete(req({ openai: {}, onDelta: () => {} })),
+        'openai stream event': () => createOpenAiProvider({ key: 'o' }, { apiKey: KEY, fetchImpl: streamOf([loud]) }).complete(req({ openai: {}, onDelta: () => {} })),
+        responses: () => createResponsesProvider({ key: 'r' }, { apiKey: KEY, fetchImpl: answer(401, loud) }).chat(req()),
+        anthropic: () => anth(answer(401, { type: 'error', ...loud })).chat(req({ model: 'claude-haiku-4-5' })),
+    };
+    for (const [label, call] of Object.entries(calls)) {
+        const e = await call().then(() => null, x => x);
+        assert.ok(e instanceof ProviderError, `${label}: ${e}`);
+        const all = everything(e);
+        for (const leak of [KEY, KEY.slice(0, 12), masked, 'diagnosis']) assert.ok(!all.includes(leak), `${label}: kept ${leak === KEY ? 'the key' : leak}`);
+        assert.ok(e.message.length <= 500, `${label}: message of ${e.message.length} characters`);
+        assert.match(e.message, /^Incorrect API key provided: \[redacted\]/, label);
+        assert.deepEqual(Object.keys(e.body), ['error'], label);
+        assert.deepEqual(Object.keys(e.body.error).sort(), ['code', 'message', 'type'], `${label}: only the typed summary is kept`);
+        assert.equal(e.body.error.code, 'invalid_api_key', label);
+        assert.equal(e.body.error.type, 'invalid_request_error', label);
+        assert.ok(e.body.error.message.length <= 500, label);
+        assert.equal(e.failureClass, 'auth', label);
+        assert.equal(classifyFailure(e).class, 'auth', label);
+        assert.equal(e.status, label === 'openai stream event' ? null : 401, label);
+    }
+});
+
+t.test('canonical app refusals and typed upstream outcomes across adapters, fail-closed retention: the class is read apart from what is shown', async () => {
+    // 2. The class is read from the provider's raw words, apart from what is shown: words past the 500-character cut
+    //    still say the model is gone, or the account is out of money.
+    const far = (words) => ({ error: { message: `${'Context. '.repeat(80)}${words} (key ${KEY})` } });
+    const gone = await createOpenAiProvider({ key: 'o' }, { apiKey: KEY, fetchImpl: answer(404, far('The model gpt-x does not exist')) }).chat(req()).then(() => null, x => x);
+    assert.ok(gone.message.length <= 500 && !/does not exist/.test(gone.message), 'the shown message is cut');
+    assert.equal(classifyFailure(gone).class, 'gone');
+    const broke = await createOpenAiProvider({ key: 'o' }, { apiKey: KEY, fetchImpl: answer(429, far('You exceeded your current quota')) }).chat(req()).then(() => null, x => x);
+    assert.ok(broke.message.length <= 500 && !/quota/.test(broke.message));
+    assert.ok(insufficientBalance(broke), 'still out of money');
+    assert.equal(classifyFailure(broke).class, 'balance');
+    // ... and a scrub of what is shown never changes it.
+    scrubKey(Object.assign(broke, { message: `${broke.message} ${KEY}` }), KEY);
+    assert.equal(classifyFailure(broke).class, 'balance');
+});
+
+t.test('canonical app refusals and typed upstream outcomes across adapters, fail-closed retention: canonical app refusals', async () => {
+    // 3. The app's own refusals come out exactly as written: the Gemini sentence keeps only Gemini's machine word, and an
+    //    AiError (a localized message, its code, status, detail and extra) passes through untouched, the same object.
+    const gemini = { key: 'gemini', kind: 'openai', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai' };
+    const odd = await createOpenAiProvider(gemini, { apiKey: KEY, fetchImpl: answer(200, { promptFeedback: { blockReason: `blocked for ${KEY}: see the console` }, candidates: [] }) })
+        .image({ model: 'gemini-2.5-flash-image', prompt: 'x' }).then(() => null, x => x);
+    assert.equal(odd.message, 'the picture was blocked by Gemini\'s safety rules');
+    assert.equal(odd.code, 'provider.refused');
+    const app = new AiError(422, 'input.invalid', 'Nommez le modèle comme votre ordinateur le liste', { field: 'model' });
+    const before = { message: app.message, stack: app.stack, status: app.status, code: app.code, detail: app.detail, extra: app.extra, name: app.name };
+    assert.equal(scrubKey(app, 'mod'), app);   // a short key inside its words (modèle) is not the key
+    assert.deepEqual({ message: app.message, stack: app.stack, status: app.status, code: app.code, detail: app.detail, extra: app.extra, name: app.name }, before);
+    const effort = await createOpenAiProvider({ key: 'o' }, { apiKey: 'k', fetchImpl: answer(200, {}) }).chat(req({ effort: 'bogus' })).then(() => null, x => x);
+    assert.ok(effort instanceof AiError, `${effort}`);
+    assert.equal(effort.status, 422);
+    assert.equal(effort.code, 'input.invalid');
+    assert.match(effort.message, /^effort must be /);
+});
+
+t.test('canonical app refusals and typed upstream outcomes across adapters, fail-closed retention: fail-closed retention', async () => {
+    // 4. The last net fails closed on every field it keeps: a body too deep to walk, one that cannot be read, a cause,
+    //    a detail. Status, code and class stay.
+    const deep = new ProviderError('upstream said no', { status: 400, code: 'provider.http', body: { error: { code: 'bad', message: 'no', deep: nest(25, KEY) } } });
+    scrubKey(deep, KEY);
+    assert.deepEqual(deep.body, { error: { code: 'bad', message: 'no' } });
+    assert.equal(deep.message, 'upstream said no');
+    const cyclic = { error: { message: `no ${KEY}` } };
+    cyclic.self = cyclic;
+    const loop = new ProviderError('no', { status: 502, body: cyclic });
+    scrubKey(loop, KEY);
+    assert.ok(!everything(loop).includes(KEY) && !everything(loop).includes('<unreadable>'));
+    assert.equal(loop.body.error.message, 'no [redacted]');
+    const caused = Object.assign(new Error('fetch failed', { cause: new Error(`connect refused https://x.invalid/?key=${KEY}`) }), { code: 'provider.unreachable', status: null });
+    scrubKey(caused, KEY);
+    assert.ok(!everything(caused).includes(KEY), 'cause');
+    assert.equal(caused.message, 'fetch failed');
+    assert.equal(caused.code, 'provider.unreachable');
+    const detailed = new AiError(502, 'provider.http', 'the provider refused', { raw: `Bearer ${KEY}` });
+    detailed.detail = `refused for ${KEY}`;
+    scrubKey(detailed, KEY);
+    assert.ok(!everything(detailed).includes(KEY), 'detail and extra');
+    assert.equal(detailed.status, 502);
+    assert.equal(detailed.code, 'provider.http');
+    assert.equal(detailed.message, 'the provider refused');
 });
 
 t.run();

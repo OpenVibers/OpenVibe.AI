@@ -18,7 +18,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction, scrubKey, redact, upstreamError } = require('./common');
+const { AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction, scrubKey, sanitize, token, upstreamError } = require('./common');
 const { sseEvents, createAccumulator } = require('./stream');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
@@ -237,11 +237,12 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         try {
             res = await fetchImpl(`${baseUrl}/audio/transcriptions`, { method: 'POST', headers: headers(), body: form, signal: deadline(req.signal, req.timeoutMs) });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${redact(err.message, apiKey)}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${sanitize(err && err.message, apiKey, 300) ?? '[redacted]'}`, { code: 'provider.unreachable' });
         }
         const raw = await res.text();
-        // The upstream's words are redacted before they are cut: a key cut at 300 characters would no longer match.
-        if (!res.ok) throw new ProviderError(`Transcribe HTTP ${res.status}: ${redact(raw, apiKey).slice(0, 300)}`, { status: res.status, code: 'provider.http' });
+        // The upstream's words are sanitized before they are cut (a key cut at 300 characters would no longer match), and
+        // withheld when they cannot be (common.js sanitize).
+        if (!res.ok) throw new ProviderError(`Transcribe HTTP ${res.status}: ${sanitize(raw, apiKey, 300) ?? '[redacted]'}`, { status: res.status, code: 'provider.http' });
         // verbose_json has segments; some providers still answer plain text.
         try {
             const j = JSON.parse(raw);
@@ -294,7 +295,9 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 if (d && d.data) out.push({ b64: d.data, url: null, revised_prompt: null });
             }
             const blocked = (j && j.promptFeedback && j.promptFeedback.blockReason) || (cand && /SAFETY|PROHIBITED|BLOCK/i.test(String(cand.finishReason || '')) ? cand.finishReason : null);
-            if (blocked) why = `the picture was blocked by Gemini's safety rules (${blocked})`;
+            // The sentence is ours; the reason in it is Gemini's, kept only as its short machine word (SAFETY, OTHER …).
+            const reason = blocked ? token(blocked, apiKey) : null;
+            if (blocked) why = `the picture was blocked by Gemini's safety rules${reason ? ` (${reason})` : ''}`;
         }
         if (!out.length) throw new ProviderError(why || 'image response has no picture', { code: why ? 'provider.refused' : 'provider.output' });
         return { images: out, model: name, usage: { input: 0, output: out.length, cached: 0 } };
@@ -347,7 +350,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 signal: deadline(req.signal, req.timeoutMs), stream: true,
             });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${redact(err.message, apiKey)}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${sanitize(err && err.message, apiKey, 300) ?? '[redacted]'}`, { code: 'provider.unreachable' });
         }
         // A refusal before the stream began: the same error (status, code, redacted message and body) as postJson's.
         if (!res.ok) throw upstreamError(res.status, await res.text().catch(() => ''), apiKey);
@@ -357,7 +360,9 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         let fingerprint = null;
         try {
             for await (const chunk of sseEvents(res.body)) {
-                if (chunk.error) throw new ProviderError(redact(String(chunk.error.message || chunk.error), apiKey).slice(0, 300), { code: 'provider.http' });
+                // An error event in the stream is the provider's refusal like any other: classed from its raw words,
+                // kept sanitized and typed (no HTTP status: the stream had already begun with 200).
+                if (chunk.error) throw upstreamError(null, JSON.stringify({ error: chunk.error }), apiKey);
                 if (chunk.model) model = chunk.model;
                 if (chunk.system_fingerprint) fingerprint = chunk.system_fingerprint;
                 if (chunk.usage) usage = chunk.usage;
@@ -368,7 +373,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             }
         } catch (err) {
             if (err instanceof ProviderError) throw err;
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`the stream broke: ${redact(err.message, apiKey)}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`the stream broke: ${sanitize(err && err.message, apiKey, 300) ?? '[redacted]'}`, { code: 'provider.unreachable' });
         }
         const choices = acc.result();
         if (!choices.length) throw new ProviderError('completion has no choices', { code: 'provider.output' });
@@ -385,8 +390,9 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         };
     }
 
-    // The upstream's words are redacted where they enter an error (postJson, transcribe, the stream). This is the last
-    // net for any operation, the same as the Responses adapter's: it changes nothing the adapter wrote itself.
+    // The upstream's words are sanitized where they enter an error (postJson, transcribe, the stream). This is the last
+    // net for any operation, the same as the Responses adapter's: an error that does not hold the key (everything the
+    // app writes itself) comes out as the very same object; one that does fails closed (common.js scrubKey).
     const keyless = (fn) => async (req) => {
         try { return await fn(req); } catch (e) { throw scrubKey(e, apiKey); }
     };

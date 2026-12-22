@@ -45,6 +45,10 @@ function classifyFailure(err) {
     // whisper.cpp), and the console and Compare said "the key was refused" over a key that worked.
     if (err.code === 'policy.floor_refused' || code === 'policy.floor_refused') return { class: 'request', code: 'policy.floor_refused', status, message };
 
+    // An upstream's refusal was classed from its raw words when it was made (common.js upstreamError): the message and
+    // body it keeps are redacted and cut for showing, and must never change what the failure means.
+    if (typeof err.failureClass === 'string' && CLASSES.includes(err.failureClass)) return { class: err.failureClass, code, status, message };
+
     // Balance first: several providers say it with a 403 or 429, which would otherwise read as auth or
     // ordinary capacity. The helper also knows DeepSeek's 402 and OpenAI's `insufficient_quota`.
     if (insufficientBalance(err)) return { class: 'balance', code, status, message };
