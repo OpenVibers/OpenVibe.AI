@@ -665,7 +665,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (abuse && requestAbuse) {
             let admission = null;
             try {
-                admission = await abuse.admit({ principal, ctx, request: requestAbuse, inputHash, free: freeUse, anonymous: freeUse && anonymousTryIt, selfKeys });
+                admission = await abuse.admit({ principal, ctx, request: requestAbuse, inputHash, free: freeUse, anonymous: freeUse && anonymousTryIt, selfKeys, noInference });
             } catch (err) {
                 // Their free allowance is spent and they said yes to this service: from here their Vibes pay (12-11).
                 if (!(err instanceof AiError && err.code === 'ai.allowance_spent' && spendConsent && freeUse)) throw err;

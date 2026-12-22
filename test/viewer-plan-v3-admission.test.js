@@ -14,6 +14,7 @@ const { createQuotas } = require('../server/quota');
 const { createCache } = require('../server/cache');
 const { createTiers } = require('../server/govern');
 const { createEngine } = require('../server/workflows/engine');
+const { createAbuse } = require('../server/abuse');
 const liveWorkflows = require('../server/workflows/live');
 const { KEY, scheduled, preview } = require('./fixtures/viewer-plan-v3');
 
@@ -21,6 +22,7 @@ const t = suite('viewer-plan-v3-admission');
 const live = token('live', ALL, { ns: ['live.*'] });
 const denied = token('fixture', ALL, { ns: ['blog.*'] });
 const withoutCreate = token('live', ['ai.run.read'], { ns: ['live.*'] });
+const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MN01';
 const quiet = { skip: true, notes: '', lines: [], threads_close: [] };
 const modeInput = (mode) => ({ ...scheduled, volatile: { ...scheduled.volatile, budget: { ...scheduled.volatile.budget, mode } } });
 
@@ -61,16 +63,21 @@ t.test('boot the actual run router, engine, quota and governor with no provider 
     const unexpected = (what) => () => { dispatched.push(what); throw new Error('unexpected provider traffic'); };
     const pool = { execute: (...args) => { providerChecks++; return unexpected('execute')(...args); }, offers: unexpected('offers') };
     const batch = { planRun: unexpected('batch plan'), enqueueRun: unexpected('batch queue') };
+    // The real abuse module and middleware, with the free allowance switched off (AI_FREE_DAILY_TOKENS=0)
+    // and a small per-device rate on a fixed clock, so the minute cannot roll over mid-test.
+    const abuseEnv = { ...env, AI_ABUSE_SALT: 'fixture-salt', AI_ABUSE_NETWORK: '0', AI_FREE_DAILY_TOKENS: '0', AI_ABUSE_RATE_PER_MIN: '3', AI_ABUSE_HOSTING_RATE_PER_MIN: '3' };
+    const abuse = createAbuse({ db, config: load(abuseEnv), env: abuseEnv, clock: { now: () => Date.UTC(2026, 11, 22, 12, 0, 0) }, log: silent, registry });
     const quotas = createQuotas(db, { registry });
     const engine = createEngine({ db, registry, pool, config, fetcher: {}, log: silent });
-    const runs = createRuns({ db, registry, engine, pool, batch, cache: createCache(db), quotas, tiers, config, log: silent });
+    const runs = createRuns({ db, registry, engine, pool, batch, cache: createCache(db), quotas, tiers, abuse, config, log: silent });
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => { req.ov = {}; next(); });
+    app.use(abuse.middleware());
     app.use(runsRouter({ runs, registry, config, auth: createAuth({ config, log: silent }), log: silent }));
     server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    h = { db, registry, quotas, tiers, runs, base: `http://127.0.0.1:${server.address().port}` };
+    h = { db, registry, quotas, tiers, runs, abuse, base: `http://127.0.0.1:${server.address().port}` };
 });
 
 t.test('restricted modes with a real moment and positive line limit return quiet without spend or batch', async () => {
@@ -122,6 +129,28 @@ t.test('live namespace and create capability still apply; standard modes and leg
     assert.equal(inconsistent.body.run.error.code, 'input.insufficient');
     const invalidBatch = await send(modeInput('replies_only'), { options: { latency: 'batch', deadline_hours: 100 } });
     assert.deepEqual([invalidBatch.status, invalidBatch.body.code], [422, 'input.invalid'], invalidBatch.text);
+    assert.deepEqual(dispatched, []);
+});
+
+t.test('Live on behalf of a person with the free allowance off: quiet modes skip only the allowance, not the abuse rate', async () => {
+    const onBehalf = { on_behalf_of: { type: 'user', id: PERSON } };
+    const before = { tiers: tierChecks, providers: providerChecks };
+    for (const mode of ['replies_only', 'streamer_only']) assertQuiet(await send(modeInput(mode), onBehalf));
+    // A pass that would call a model is still refused by the switched-off allowance, before any tier hold.
+    for (const mode of ['normal', 'economy']) {
+        const res = await send(modeInput(mode), onBehalf);
+        assert.deepEqual([res.status, res.body.code], [402, 'ai.allowance_spent'], res.text);
+    }
+    const legacy = await send({ stable: 'fixture roster', volatile: 'fixture moment' }, { workflow: 'live.viewers.plan', ...onBehalf });
+    assert.deepEqual([legacy.status, legacy.body.code], [402, 'ai.allowance_spent'], legacy.text);
+    // The ordinary free-run rate limit still holds for local plans from one device: three a minute, then 429.
+    const headers = { 'x-ov-device-id': h.abuse._test.signDevice('fixture-device-0001') };
+    const sendFrom = (mode) => request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: live, headers, body: { workflow: KEY, input: modeInput(mode), ...onBehalf } });
+    for (const mode of ['replies_only', 'streamer_only', 'replies_only']) assertQuiet(await sendFrom(mode));
+    const limited = await sendFrom('streamer_only');
+    assert.deepEqual([limited.status, limited.body.code], [429, 'ai.rate_limited'], limited.text);
+    assert.equal(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM abuse_daily_usage').get()).n), 0, 'a local plan uses no allowance tokens');
+    assert.deepEqual([tierChecks, providerChecks], [before.tiers, before.providers]);
     assert.deepEqual(dispatched, []);
 });
 
