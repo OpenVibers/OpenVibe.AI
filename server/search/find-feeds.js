@@ -87,6 +87,12 @@ function keyOf(feed, facts) {
 /**
  * One run's results into the feed's things and events. A field's value stays when any page this run still gives it (no
  * flapping between pages that disagree); otherwise the first page's value is taken. Returns { new, changed, ending }.
+ *
+ * Two runs of one feed can overlap (a run by hand while the schedule runs it). Each thing is one transaction: its record
+ * is read locked (FOR UPDATE), a new one is inserted ON CONFLICT DO NOTHING and read again when another run got there
+ * first, and its event is written with it, so a thing is never inserted twice nor its change told twice. An ending is
+ * claimed (ending_sent false → true) and told in one transaction: when its event cannot be written, the claim is undone
+ * with it and the next run tells it.
  */
 async function absorb(db, m, results, runId, at) {
     const feed = parse(m.feed);
@@ -101,40 +107,59 @@ async function absorb(db, m, results, runId, at) {
     const count = { new: 0, changed: 0, ending: 0 };
     const event = (thingId, type, changes, source) => db.prepare('INSERT INTO find_feed_events (id, monitor_id, thing_id, run_id, type, at, changes, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
         .run(`fevt_${ids.ulid()}`, m.id, thingId, runId, type, iso(at), changes ? JSON.stringify(changes) : null, source || null);
+    const locked = (key) => db.prepare('SELECT * FROM find_feed_things WHERE monitor_id = ? AND thing_key = ? FOR UPDATE').get(m.id, key);
     for (const [key, pages] of groups) {
-        const row = await db.prepare('SELECT * FROM find_feed_things WHERE monitor_id = ? AND thing_key = ?').get(m.id, key);
-        const old = row ? parse(row.facts) : {};
-        const facts = { ...old }, changes = {};
-        let source = null;
-        for (const name of Object.keys(feed.fields)) {
-            const said = pages.filter((p) => p.facts[name] !== undefined);
-            if (!said.length || said.some((p) => p.facts[name] === old[name])) continue;
-            facts[name] = said[0].facts[name];
-            if (row) { changes[name] = { from: old[name] === undefined ? null : old[name], to: facts[name] }; source = source || said[0].source.url; }
-        }
-        const urls = new Set(pages.map((p) => p.source.url));
-        const sources = [...pages.map((p) => p.source).filter((s, i, a) => a.findIndex((x) => x.url === s.url) === i), ...(row ? parse(row.sources) : []).filter((s) => !urls.has(s.url))].slice(0, MAX_SOURCES);
-        const endsAt = feed.ends && facts[feed.ends] ? iso(Date.parse(facts[feed.ends])) : null;
-        if (!row) {
-            const id = `fthg_${ids.ulid()}`;
-            await db.prepare('INSERT INTO find_feed_things (id, monitor_id, thing_key, facts, sources, version, ends_at, ending_sent, first_seen, last_seen, changed_at) VALUES (?, ?, ?, ?, ?, 1, ?, false, ?, ?, ?)')
-                .run(id, m.id, key, JSON.stringify(facts), JSON.stringify(sources), endsAt, iso(at), iso(at), iso(at));
-            await event(id, 'new', null, pages[0].source.url);
-            count.new++;
-            continue;
-        }
-        const changed = Object.keys(changes).length > 0;
-        const endsMoved = feed.ends && changes[feed.ends];
-        await db.prepare(`UPDATE find_feed_things SET facts = ?, sources = ?, last_seen = ?, version = version + ?, changed_at = ${changed ? '?' : 'changed_at'}, ends_at = ?, ending_sent = ${endsMoved ? 'false' : 'ending_sent'} WHERE id = ?`)
-            .run(...[JSON.stringify(facts), JSON.stringify(sources), iso(at), changed ? 1 : 0, ...(changed ? [iso(at)] : []), endsAt, row.id]);
-        if (changed) { await event(row.id, 'changed', changes, source); count.changed++; }
+        const told = await db.tx(async () => {
+            let row = await locked(key);
+            for (let attempt = 0; ; attempt++) {
+                const old = row ? parse(row.facts) : {};
+                const facts = { ...old }, changes = {};
+                let source = null;
+                for (const name of Object.keys(feed.fields)) {
+                    const said = pages.filter((p) => p.facts[name] !== undefined);
+                    if (!said.length || said.some((p) => p.facts[name] === old[name])) continue;
+                    facts[name] = said[0].facts[name];
+                    if (row) { changes[name] = { from: old[name] === undefined ? null : old[name], to: facts[name] }; source = source || said[0].source.url; }
+                }
+                const urls = new Set(pages.map((p) => p.source.url));
+                const sources = [...pages.map((p) => p.source).filter((s, i, a) => a.findIndex((x) => x.url === s.url) === i), ...(row ? parse(row.sources) : []).filter((s) => !urls.has(s.url))].slice(0, MAX_SOURCES);
+                const endsAt = feed.ends && facts[feed.ends] ? iso(Date.parse(facts[feed.ends])) : null;
+                if (!row) {
+                    const id = `fthg_${ids.ulid()}`;
+                    const made = await db.prepare(`INSERT INTO find_feed_things (id, monitor_id, thing_key, facts, sources, version, ends_at, ending_sent, first_seen, last_seen, changed_at)
+                        VALUES (?, ?, ?, ?, ?, 1, ?, false, ?, ?, ?) ON CONFLICT (monitor_id, thing_key) DO NOTHING RETURNING id`)
+                        .get(id, m.id, key, JSON.stringify(facts), JSON.stringify(sources), endsAt, iso(at), iso(at), iso(at));
+                    if (!made) {
+                        // Another run made it a moment ago: this run's pages are then a change to that record, or nothing.
+                        if (attempt) throw new Error(`thing ${key.slice(0, 40)} is neither new nor there`);
+                        row = await locked(key);
+                        continue;
+                    }
+                    await event(id, 'new', null, pages[0].source.url);
+                    return 'new';
+                }
+                const changed = Object.keys(changes).length > 0;
+                const endsMoved = feed.ends && changes[feed.ends];
+                await db.prepare(`UPDATE find_feed_things SET facts = ?, sources = ?, last_seen = ?, version = version + ?, changed_at = ${changed ? '?' : 'changed_at'}, ends_at = ?, ending_sent = ${endsMoved ? 'false' : 'ending_sent'} WHERE id = ?`)
+                    .run(...[JSON.stringify(facts), JSON.stringify(sources), iso(at), changed ? 1 : 0, ...(changed ? [iso(at)] : []), endsAt, row.id]);
+                if (!changed) return null;
+                await event(row.id, 'changed', changes, source);
+                return 'changed';
+            }
+        });
+        if (told) count[told]++;
     }
     if (feed.ends) {
         const soon = await db.prepare('SELECT id FROM find_feed_things WHERE monitor_id = ? AND ending_sent = false AND ends_at IS NOT NULL AND ends_at <= ? ORDER BY ends_at').all(m.id, iso(at + 1000 * Number(m.interval_s)));
         for (const t of soon) {
-            await db.prepare('UPDATE find_feed_things SET ending_sent = true WHERE id = ?').run(t.id);
-            await event(t.id, 'ending', null, null);
-            count.ending++;
+            const told = await db.tx(async () => {
+                // Claimed here, so an overlapping run that read the same list does not tell it again.
+                const claimed = await db.prepare('UPDATE find_feed_things SET ending_sent = true WHERE id = ? AND ending_sent = false RETURNING id').get(t.id);
+                if (!claimed) return false;
+                await event(t.id, 'ending', null, null);
+                return true;
+            });
+            if (told) count.ending++;
         }
     }
     return count;

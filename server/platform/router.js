@@ -25,7 +25,10 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     });
     // Search monitors (12-04, Exa's Monitors; server/search/monitors.js): searches on a schedule as their owner, billed to
     // the Exchange key that made them (or on free engines only), new results to the owner's webhooks.
-    const monitors = require('../search/monitors').createMonitors({ db, search, keys, webhooks, now: () => clock.now(), log, CHARGE });
+    // Find feeds (plan new 91; server/search/find-feeds.js) are off until reviewed: AI_FIND_FEEDS=1 mounts their routes, lets
+    // an Exchange key reach them, and lets a feed run (on its schedule or by hand). Off, a feed made earlier stays put.
+    const findFeeds = /^(1|true|on)$/i.test(String(env.AI_FIND_FEEDS || ''));
+    const monitors = require('../search/monitors').createMonitors({ db, search, keys, webhooks, now: () => clock.now(), log, CHARGE, feeds: findFeeds });
     // Search batches (12-04, Exa's Batch API; server/search/batches.js): many requests, answered later.
     const batches = require('../search/batches').createBatches({ db, search, keys, now: () => clock.now(), log, CHARGE });
     // Search lists (12-04, Exa's Websets; server/search/lists.js): a list found, each item checked against criteria.
@@ -272,7 +275,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     r.get('/v1/search/monitors/:id/runs', allow, wrap((req) => monitors.runs(monitorOwner(req), req.params.id, { limit: req.query.limit })));
     // Find feeds (plan new 91; server/search/find-feeds.js): a monitor that keeps one record per thing and new, changed and
     // ending events. Off until reviewed: only AI_FIND_FEEDS=1 mounts these routes.
-    if (/^(1|true|on)$/i.test(String(env.AI_FIND_FEEDS || ''))) {
+    if (findFeeds) {
         const feeds = require('../search/find-feeds').createFindFeeds({ db, monitors });
         r.post('/v1/find/feeds', allow, wrap((req, res) => feeds.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((f) => { res.status(201); return f; })));
         r.get('/v1/find/feeds', allow, wrap((req) => feeds.list(monitorOwner(req))));
@@ -380,7 +383,9 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             const monitorCall = /^\/v1\/search\/monitors(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|runs))?)?$/.test(req.path)
                 || /^\/v1\/search\/batches(\/sbat_[0-9A-HJKMNP-TV-Z]{26}(\/(results|cancel))?)?$/.test(req.path)
                 || /^\/v1\/search\/lists(\/slst_[0-9A-HJKMNP-TV-Z]{26}(\/(items\.csv|cancel))?)?$/.test(req.path)
-                || /^\/v1\/search\/research(\/sres_[0-9A-HJKMNP-TV-Z]{26}(\/(events|cancel))?)?$/.test(req.path);
+                || /^\/v1\/search\/research(\/sres_[0-9A-HJKMNP-TV-Z]{26}(\/(events|cancel))?)?$/.test(req.path)
+                // A Find feed is a monitor: the key that made it pays each run. Only while AI_FIND_FEEDS=1 mounts the routes.
+                || (findFeeds && /^\/v1\/find\/feeds(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|things|events)|\/things\/fthg_[0-9A-HJKMNP-TV-Z]{26})?)?$/.test(req.path));
             if (monitorCall || exaCall) {
                 const key = await keys.resolve(token);
                 if (!key) throw new AiError(401, 'token.invalid', 'Invalid, expired or revoked Exchange key');

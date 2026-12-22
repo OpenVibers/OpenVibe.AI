@@ -3,7 +3,9 @@
 // search that answers each page's typed facts (search v2's summary.schema): two pages about one shoe are one record;
 // pages that disagree do not flip it run to run; a real change updates the record and keeps from/to and the page; new,
 // changed and ending are separate events; only the feed's own fields are kept; a feed is its owner's alone; the plain
-// monitor webhook is not sent for feeds; the /v1/find/feeds routes exist only with AI_FIND_FEEDS=1.
+// monitor webhook is not sent for feeds; the /v1/find/feeds routes exist only with AI_FIND_FEEDS=1; switched off, a feed
+// made earlier never runs (tick or plain monitor run); runs that overlap neither insert a thing twice nor tell a change
+// twice; an ending whose event fails is told by the next run; an Exchange key reaches every feed route over HTTP.
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const express = require('express');
@@ -11,7 +13,8 @@ const { testDb } = require('./db');
 const { createKeys } = require('../server/platform/keys');
 const { CHARGE } = require('../server/search');
 const { createMonitors } = require('../server/search/monitors');
-const { createFindFeeds, feedOf, factsOf, keyOf } = require('../server/search/find-feeds');
+const { createFindFeeds, absorb, feedOf, factsOf, keyOf } = require('../server/search/find-feeds');
+const { boot, request } = require('./helpers');
 
 const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
 const OTHER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
@@ -47,7 +50,7 @@ const FEED = {
     let clock = Date.parse('2027-01-01T09:00:00Z');
     const keys = createKeys({ db: dbh.db });
     const made = await keys.create(OWNER, { name: 'Feeds', monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 600000).toISOString() });
-    const monitors = createMonitors({ db: dbh.db, search, keys, webhooks, now: () => clock, log: silent, CHARGE });
+    const monitors = createMonitors({ db: dbh.db, search, keys, webhooks, now: () => clock, log: silent, CHARGE, feeds: true });
     const feeds = createFindFeeds({ db: dbh.db, monitors });
     try {
         const f = await feeds.create(OWNER, FEED, { keyId: made.key.id });
@@ -125,6 +128,65 @@ const FEED = {
         await feeds.remove(OWNER, f.id);
         assert.equal((await dbh.db.prepare('SELECT count(*)::int AS n FROM find_feed_things').get()).n, 0, 'its things go with it');
         ok('a feed is its owner\'s alone; its search cannot be swapped; it goes with its things');
+
+        // Switched off (AI_FIND_FEEDS unset), a feed made earlier does not run: not on the tick, not by the plain monitor run.
+        const off = createMonitors({ db: dbh.db, search, keys, webhooks, now: () => clock, log: silent, CHARGE });
+        const sleeping = await feeds.create(OWNER, { ...FEED, name: 'Sleeping' }, { keyId: made.key.id });
+        await dbh.db.prepare('UPDATE search_monitors SET next_run_at = ?, status = ? WHERE id IN (?, ?)').run(new Date(clock - 1000).toISOString(), 'active', sleeping.id, plain.id);
+        asked.length = 0;
+        pages = [{ url: 'https://aurora.example/runner-3', title: 'Aurora Runner 3', summary: { model: 'Aurora Runner 3' } }];
+        assert.equal(await off.tick(), 1, 'only the plain monitor runs');
+        assert.equal(asked.length, 1);
+        assert.equal(asked[0].q, 'lanterns', 'the feed is not searched');
+        await assert.rejects(off.runNow(OWNER, sleeping.id), (e) => e.status === 409 && e.code === 'find.feeds_off');
+        assert.equal(asked.length, 1, 'nor run by hand: it spends nothing');
+        const still = await dbh.db.prepare('SELECT runs, next_run_at FROM search_monitors WHERE id = ?').get(sleeping.id);
+        assert.equal(Number(still.runs), 0);
+        assert.equal((await dbh.db.prepare('SELECT count(*)::int AS n FROM find_feed_events WHERE monitor_id = ?').get(sleeping.id)).n, 0, 'and writes no events');
+        assert.equal(await monitors.tick(), 1, 'switched on, the waiting feed runs');
+        assert.equal((await feeds.events(OWNER, sleeping.id, { type: 'new' })).data.length, 1);
+        ok('switched off, a feed made earlier neither runs on the tick nor by the plain monitor run');
+
+        // Two runs of one feed at once (by hand while the schedule runs it): one record, one new event, one change told.
+        const twice = await feeds.create(OWNER, { ...FEED, name: 'Twice' });
+        const row = await dbh.db.prepare('SELECT * FROM search_monitors WHERE id = ?').get(twice.id);
+        const page = (price) => [{ url: 'https://kicks.example/harbor', title: 'Harbor', summary: { model: 'Harbor Trail', price_usd: price } }];
+        // Both settle before anything is checked, so a run that failed is an assertion, never a database closed under the other.
+        const together = async (...runs) => {
+            const settled = await Promise.allSettled(runs);
+            assert.deepEqual(settled.map((x) => x.status === 'fulfilled' ? 'ok' : x.reason.message), ['ok', 'ok'], 'neither run fails');
+            return settled.map((x) => x.value);
+        };
+        const both = await together(absorb(dbh.db, row, page(90), 'monr_a', clock), absorb(dbh.db, row, page(90), 'monr_b', clock));
+        assert.equal(both[0].new + both[1].new, 1, JSON.stringify(both));
+        assert.equal((await feeds.things(OWNER, twice.id)).data.length, 1, 'one record');
+        const changedBoth = await together(absorb(dbh.db, row, page(95), 'monr_c', clock + 1), absorb(dbh.db, row, page(95), 'monr_d', clock + 1));
+        assert.equal(changedBoth[0].changed + changedBoth[1].changed, 1, JSON.stringify(changedBoth));
+        const harbor = (await feeds.things(OWNER, twice.id)).data[0];
+        assert.deepEqual([harbor.facts.price_usd, harbor.version], [95, 2]);
+        assert.deepEqual((await feeds.thing(OWNER, twice.id, harbor.id)).history.map((e) => e.type), ['new', 'changed'], 'each told once');
+        ok('runs that overlap neither insert a thing twice nor tell its change twice');
+
+        // An ending whose event cannot be written is not lost: the claim goes back with it and the next run tells it.
+        const ends = await feeds.create(OWNER, { ...FEED, name: 'Ends' });
+        const endsRow = await dbh.db.prepare('SELECT * FROM search_monitors WHERE id = ?').get(ends.id);
+        let failing = true;
+        const flaky = {
+            tx: (fn) => dbh.db.tx(fn),
+            prepare: (sql) => {
+                const st = dbh.db.prepare(sql);
+                if (!/INSERT INTO find_feed_events/.test(sql)) return st;
+                return { ...st, run: async (...a) => { if (failing && a[4] === 'ending') throw new Error('the disk is full'); return st.run(...a); } };
+            },
+        };
+        const closing = [{ url: 'https://kicks.example/tide', title: 'Tide raffle', summary: { model: 'Tide Low', raffle_ends: new Date(clock + DAY / 2).toISOString().slice(0, 10) } }];
+        await assert.rejects(absorb(flaky, endsRow, closing, 'monr_e', clock), /the disk is full/);
+        failing = false;
+        const retold = await absorb(flaky, endsRow, closing, 'monr_f', clock + 1);
+        assert.equal(retold.ending, 1, JSON.stringify(retold));
+        assert.equal((await feeds.events(OWNER, ends.id, { type: 'ending' })).data.length, 1);
+        assert.equal((await absorb(flaky, endsRow, closing, 'monr_g', clock + 2)).ending, 0, 'and only once');
+        ok('an ending whose event fails is told by the next run, once');
     } finally { await dbh.close(); }
 
     // The routes: off unless AI_FIND_FEEDS=1.
@@ -132,14 +194,23 @@ const FEED = {
     const auth = { personOrCap: () => (req, res, next) => next(), appOrCap: () => (req, res, next) => { req.principal = { kind: 'user', subject: { id: OWNER } }; next(); } };
     for (const on of [false, true]) {
         const db2 = await testDb();
-        const { router, monitors: m2 } = platform({ db: db2.db, auth, clock: { now: () => Date.now() }, log: silent, env: on ? { AI_FIND_FEEDS: '1' } : {} });
+        const searchFetch = async () => new Response('{}');
+        const { router, monitors: m2 } = platform({ db: db2.db, auth, clock: { now: () => Date.now() }, log: silent, searchFetch, env: on ? { AI_FIND_FEEDS: '1' } : {} });
         const app = express().use(express.json()).use(router);
         const server = http.createServer(app).listen(0);
         const base = `http://127.0.0.1:${server.address().port}`;
         try {
             const res = await fetch(`${base}/v1/find/feeds`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...FEED, max_cost_usd: undefined }) });
-            if (!on) assert.equal(res.status, 404, 'off by default');
-            else {
+            if (!on) {
+                assert.equal(res.status, 404, 'off by default');
+                // A feed made while it was on stays, but neither the plain monitor run nor the tick runs it.
+                const kept = await createFindFeeds({ db: db2.db, monitors: m2 }).create(OWNER, { ...FEED, max_cost_usd: undefined });
+                const run = await fetch(`${base}/v1/search/monitors/${kept.id}/run`, { method: 'POST' });
+                assert.equal(run.status, 409);
+                assert.equal((await run.json()).code, 'find.feeds_off');
+                assert.equal(await m2.tick(), 0, 'the tick leaves it');
+                assert.equal((await db2.db.prepare('SELECT count(*)::int AS n FROM search_monitor_runs').get()).n, 0);
+            } else {
                 assert.equal(res.status, 201, await res.clone().text());
                 const made2 = await res.json();
                 assert.equal(made2.billing, 'free_only', 'a person\'s own feed searches free engines only');
@@ -148,6 +219,31 @@ const FEED = {
             }
         } finally { m2.stop(); server.close(); await db2.close(); }
     }
-    ok('the /v1/find/feeds routes exist only with AI_FIND_FEEDS=1');
+    ok('the /v1/find/feeds routes exist only with AI_FIND_FEEDS=1, and off, the plain monitor routes do not run a feed');
+
+    // Over HTTP with the real key middleware (server/app.js): an Exchange key makes a feed (its runs billed to that key) and
+    // reaches every feed route; another person's key does not see it.
+    const h = await boot({ env: { AI_FIND_FEEDS: '1' }, searchFetch: async () => new Response(JSON.stringify({ results: [] })) });
+    try {
+        const keys = createKeys({ db: h.db });
+        const mine = await keys.create(OWNER, { name: 'Feeds', monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 600000).toISOString() });
+        const theirs = await keys.create(OTHER, { name: 'Other', monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 600000).toISOString() });
+        const res = await request(h.base, 'POST', '/v1/find/feeds', { tok: mine.secret, body: FEED });
+        assert.equal(res.status, 201, res.text);
+        assert.deepEqual([res.body.billing, res.body.max_cost_usd], ['key', 0.05], 'billed to the key that made it');
+        assert.equal((await h.db.prepare('SELECT key_id FROM search_monitors WHERE id = ?').get(res.body.id)).key_id, mine.key.id);
+        const id = res.body.id;
+        const thingId = `fthg_${require('openvibe-contracts').ids.ulid()}`;
+        for (const [method, path, want] of [['GET', '/v1/find/feeds', 200], ['GET', `/v1/find/feeds/${id}`, 200], ['PATCH', `/v1/find/feeds/${id}`, 200],
+            ['POST', `/v1/find/feeds/${id}/run`, 200], ['GET', `/v1/find/feeds/${id}/things`, 200], ['GET', `/v1/find/feeds/${id}/events`, 200],
+            ['GET', `/v1/find/feeds/${id}/things/${thingId}`, 404]]) {
+            const out = await request(h.base, method, path, { tok: mine.secret, ...(method === 'PATCH' ? { body: { name: 'Runner drops 2' } } : {}) });
+            assert.equal(out.status, want, `${method} ${path}: ${out.text}`);
+            if (want === 404) assert.equal(out.body.code, 'find.thing_not_found', 'the handler answered, not the key scope');
+        }
+        assert.equal((await request(h.base, 'GET', `/v1/find/feeds/${id}`, { tok: theirs.secret })).status, 404, 'another person\'s key never sees it');
+        assert.equal((await request(h.base, 'DELETE', `/v1/find/feeds/${id}`, { tok: mine.secret })).status, 200);
+    } finally { await h.stop(); }
+    ok('an Exchange key reaches every feed route over HTTP, and the feed it makes is billed to it');
     console.log(`find feeds: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -9,9 +9,12 @@
  * a run (the same hold and settle as a search with the key). One made with a person's own sign-in runs on free engines
  * only (search v2's free_only): it costs nothing.
  *
- *   createMonitors({ db, search, keys, webhooks, now, log, CHARGE })
+ *   createMonitors({ db, search, keys, webhooks, now, log, CHARGE, feeds })
  *     → { create, list, get, update, remove, runNow, runs, tick, start, stop }
  *   POST /v1/search/monitors { name, search: { …a /v1/search body }, every: 1h|6h|12h|1d|1w|30d, max_cost_usd?, status? }
+ *
+ * feeds: whether Find feeds (server/search/find-feeds.js, AI_FIND_FEEDS) are switched on. Off, a feed made earlier is never
+ * run, by the tick or by hand (POST /v1/search/monitors/:id/run says so): it spends nothing and writes no events.
  */
 const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
@@ -21,6 +24,7 @@ const { absorb } = require('./find-feeds');
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 const notFound = (id) => new AiError(404, 'search.monitor_not_found', `no monitor ${String(id).slice(0, 40)}`);
+const feedsOff = () => new AiError(409, 'find.feeds_off', 'This monitor is a Find feed, and Find feeds are switched off: it does not run');
 const EVERY = { '1h': 3600, '6h': 21600, '12h': 43200, '1d': 86400, '1w': 604800, '30d': 2592000 };
 const MAX_PER_OWNER = 20;
 const KEEP_NEW = 50;          // new results kept on a run, and sent
@@ -43,7 +47,7 @@ function searchOf(raw) {
     return body;
 }
 
-function createMonitors({ db, search, keys = null, webhooks = null, now = () => Date.now(), log = console, CHARGE }) {
+function createMonitors({ db, search, keys = null, webhooks = null, now = () => Date.now(), log = console, CHARGE, feeds = false }) {
     const view = (r, extra = {}) => ({
         id: r.id, name: r.name, search: typeof r.search === 'string' ? JSON.parse(r.search) : r.search,
         every: everyOf(Number(r.interval_s)), max_cost_usd: Number(r.max_cost_usd), status: r.status,
@@ -137,8 +141,10 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         return { data: rows.map(runView) };
     }
 
-    /** One run of a monitor: the search as its owner, what is new kept and sent. Never throws: the run says what failed. */
+    /** One run of a monitor: the search as its owner, what is new kept and sent. Once started it never throws: the run says
+     *  what failed. A Find feed while feeds are off is refused before anything starts (the tick never picks one). */
     async function runOne(m) {
+        if (m.feed && !feeds) throw feedsOff();
         const runId = `monr_${ids.ulid()}`;
         const started = now();
         await db.prepare("INSERT INTO search_monitor_runs (id, monitor_id, started_at, status) VALUES (?, ?, ?, 'running')").run(runId, m.id, iso(started));
@@ -203,7 +209,8 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         busy = true;
         let ran = 0;
         try {
-            const due = await db.prepare("SELECT * FROM search_monitors WHERE status = 'active' AND next_run_at <= ? ORDER BY next_run_at LIMIT ?").all(iso(now()), DUE_PER_TICK);
+            // A Find feed runs only while Find feeds are on; off, it waits (its next time unchanged) and spends nothing.
+            const due = await db.prepare(`SELECT * FROM search_monitors WHERE status = 'active' AND next_run_at <= ?${feeds ? '' : ' AND feed IS NULL'} ORDER BY next_run_at LIMIT ?`).all(iso(now()), DUE_PER_TICK);
             for (const m of due) {
                 const taken = await db.prepare('UPDATE search_monitors SET next_run_at = ? WHERE id = ? AND next_run_at = ? RETURNING id')
                     .get(iso(now() + 1000 * Number(m.interval_s)), m.id, m.next_run_at);
