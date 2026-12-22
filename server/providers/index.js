@@ -303,6 +303,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (holder.key) { probesInFlight.delete(holder.key); holder.key = null; }
     }
     let localActive = 0;
+    // Who held the shared local model, and (AI_LOCAL_LLM_CALLER_BUDGETS) how much each caller may (plan new 243).
+    const localShare = require('../budget/local-share').createLocalShare({ budgets: config.localLlm && config.localLlm.callerBudgets,
+        windowSeconds: config.localLlm && config.localLlm.budgetWindowSeconds, now: () => clock.now() });
     // Work only the local model may do waits its turn (2026-12-06): private data has nowhere else to go, and another model's vectors cannot be
     // compared with the stored ones. While Search embedded its backlog, every private request was refused within half a second.
     // First come, first served, a few at most; everything else still goes on to the next offer at once.
@@ -2536,6 +2539,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'unsupported' });
                 continue;
             }
+            const share = local ? localShare.admit(ctx) : null;
+            if (share && !share.ok) {
+                statFor(c.provider).skipped++;
+                tried.push({ provider: c.provider, skipped: 'local_budget' });
+                attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: share.why });
+                if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'local_budget' });
+                continue;
+            }
             let holdsLocal = false;
             if (local && localActive >= localLimit && attemptsMade < maxAttempts) {
                 const privateOnly = (!allowPrivateTraining && traits.isPrivateRequest(ctx)) || Boolean(route.constraints && route.constraints.provider_scope === 'local');
@@ -2563,6 +2574,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // Claim the local slot and the provider's concurrency slot synchronously, before any await, so two
             // requests cannot both pass the check.
             if (local && !holdsLocal) localActive++;
+            const localSince = Date.now();
             if (concurrencyCap != null) activeCalls.set(c.provider, (activeCalls.get(c.provider) || 0) + 1);
             let lastErr = null;
             try {
@@ -2772,7 +2784,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 }
             }
             } finally {
-                if (local) releaseLocal();
+                if (local) { releaseLocal(); localShare.record(ctx, Date.now() - localSince); }
                 if (concurrencyCap != null) activeCalls.set(c.provider, Math.max(0, (activeCalls.get(c.provider) || 1) - 1));
             }
             if (lastErr && lastErr.code === 'media.unreadable') unreadable = lastErr;
@@ -2817,7 +2829,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence, localShare: localShare.snapshot };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };
