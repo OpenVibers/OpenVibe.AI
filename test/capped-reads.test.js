@@ -1,7 +1,8 @@
 'use strict';
 // Plan 238: a capped read of a private Media object (a deep dive's screenshot, a VOD analysis frame) bounds the
 // transfer, not only the answer: a declared size past the cap is refused before any body byte is read, an
-// undeclared body stops being read once it passes the cap, and a normal read still returns every byte.
+// undeclared body stops being read once it passes the cap, a deadline stops a read in progress, and a normal read
+// still returns every byte.
 const assert = require('assert');
 const { createMediaStore } = require('../server/media-store');
 const { readCapped } = require('../server/capped-body');
@@ -79,5 +80,31 @@ function storeAnswering(answer) {
         await assert.rejects(() => readCapped(plain, 9), (e) => e.code === 'body.too_large' && e.observedBytes === 10);
     }
 
-    console.log('capped reads: normal Media reads intact; oversized screenshots and VOD frames refused without a full download');
+    // A deadline that fires while the body is being read stops the read: a stream cut short is not a whole body.
+    {
+        const ac = new AbortController();
+        let cancelled = false;
+        let sent = 0;
+        const stream = new ReadableStream({
+            pull(controller) {
+                if (sent++ === 0) return controller.enqueue(new Uint8Array(MiB));
+                // The second chunk waits; the deadline fires first, then the rest arrives (unless the read was cancelled).
+                return new Promise((resolve) => queueMicrotask(() => {
+                    ac.abort(Object.assign(new Error('the deadline passed'), { name: 'TimeoutError' }));
+                    if (!cancelled) { controller.enqueue(new Uint8Array(MiB)); controller.close(); }
+                    resolve();
+                }));
+            },
+            cancel() { cancelled = true; },
+        }, { highWaterMark: 0 });
+        await assert.rejects(() => readCapped(new Response(stream), 8 * MiB, { signal: ac.signal }), (e) => e.name === 'TimeoutError');
+        assert.strictEqual(cancelled, true, 'the body is cancelled on the deadline');
+        const late = new AbortController();
+        late.abort();
+        const { stream: unread, seen } = countedBody(3);
+        await assert.rejects(() => readCapped(new Response(unread), 8 * MiB, { signal: late.signal }), (e) => e.name === 'AbortError');
+        assert.strictEqual(seen.pulled, 0, 'an already-passed deadline reads nothing');
+    }
+
+    console.log('capped reads: normal Media reads intact; oversized screenshots and VOD frames refused without a full download; a deadline stops a read in progress');
 })().catch((e) => { console.error(e); process.exit(1); });
