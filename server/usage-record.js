@@ -155,7 +155,7 @@ function pricesOf(cards) {
  * organisation's key are never charged here (0): the money left their own pocket. The OpenVibe key and the
  * network's allowance pay the list cost; the OpenVibe key also carries the network's fee.
  */
-function moneyOf({ prices, tokens, paidBy, feeRate = 0 }) {
+function moneyOf({ prices, tokens, paidBy, feeRate = 0, confirmedCharge = null }) {
     const input = num(tokens.input);
     const output = num(tokens.output);
     const cacheRead = num(tokens.cache_read);
@@ -166,7 +166,7 @@ function moneyOf({ prices, tokens, paidBy, feeRate = 0 }) {
     const asPriced = money((cacheRead / 1e6) * prices.cache_read + (cacheWrite / 1e6) * prices.cache_write);
     const saved = money(Math.max(0, atInputPrice - asPriced));
     const pays = paidBy === 'openvibe_key' || paidBy === 'network_allowance';
-    const charged = pays ? list : 0;
+    const charged = confirmedCharge ?? (pays ? list : 0);
     const fee = paidBy === 'openvibe_key' ? money(charged * (Number(feeRate) || 0)) : 0;
     return { list_cost_usd: list, charged_usd: charged, fee_usd: fee, cache_saved_usd: saved };
 }

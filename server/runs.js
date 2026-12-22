@@ -1026,7 +1026,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             };
             const cards = provider ? await pool.rateCardsFor(provider, model) : null;
             const prices = usageRecord.pricesOf(cards);
-            const money = usageRecord.moneyOf({ prices, tokens, paidBy: payer.paid_by, feeRate: (config.usage && config.usage.feeRate) || 0 });
+            const money = usageRecord.moneyOf({ prices, tokens, paidBy: payer.paid_by, feeRate: (config.usage && config.usage.feeRate) || 0,
+                confirmedCharge: opts.strict_cost_cap_nano != null ? Number(row.cost_usd) : null });
             // The attempt log is where the operation, the failed attempts and the error class come from. A run
             // served from the cache has no attempts; its workflow still names the operation.
             const requests = await db.prepare('SELECT operation, status, error_class, error FROM requests WHERE run_id = ? ORDER BY seq').all(row.id).catch(() => []);
@@ -1428,7 +1429,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 await events.runChanged(await getRow(id));
                 return d;
             });
-            if (!done.changes) return;       // cancelled while finishing
+            if (!done.changes) {
+                if (physicalBudget) throw new AiError(409, 'run.cancelled', 'cancelled while finishing');
+                return;
+            }
             // One settle for the request, with the four token counts, the answering card, the supply cost and
             // every attempt. A failure never turns the answer into an error: Billing expires an unsettled hold.
             if (credit) await settleCredits(credit, { usage: r.usage, costUsd: r.cost, explain: r.explain, logged, startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()) });
@@ -1502,15 +1506,25 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const failureExplain = err instanceof AiError && err.extra?.explain ? err.extra.explain : null;
             const explain = physical ? JSON.stringify({ ...failureExplain, physical_cost: physical.disclosure })
                 : failureExplain ? JSON.stringify(failureExplain) : null;
-            await db.tx(async () => {
+            const finalized = await db.tx(async () => {
                 const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain), cost_usd = COALESCE(?, cost_usd), tokens_in = COALESCE(?, tokens_in), tokens_out = COALESCE(?, tokens_out), finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
                     .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain, physical?.cost ?? null, physical?.usage.input ?? null, physical?.usage.output ?? null, iso(clock.now()), id);
                 if (f.changes) await events.runChanged(await getRow(id));
+                else if (physical) {
+                    // A cancellation committed first. Preserve its error and completion time while
+                    // reconciling the run, receipt and quota accounting to the physical ledger.
+                    const reconciled = await db.prepare(`UPDATE runs SET attempts = ?, explain = ?, cost_usd = ?, tokens_in = ?, tokens_out = ?
+                        WHERE id = ? AND status = 'cancelled'`).run(attempts, explain, physical.cost, physical.usage.input, physical.usage.output, id);
+                    if (!reconciled.changes) return false;
+                }
+                return true;
             });
+            if (!finalized) return;
             const spent = physical ? { ti: physical.usage.input, tout: physical.usage.output, tc: physical.usage.cached, tw: 0, c: physical.cost }
                 : await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
             const lastAttempt = logged.filter(e => e.status !== 'skipped').at(-1);
-            await writeReceipt({ row: { ...await getRow(id), cost_usd: Number(spent.c) || 0, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) } });
+            const finishedRun = await getRow(id);
+            await writeReceipt({ row: { ...finishedRun, cost_usd: Number(spent.c) || 0, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) } });
             // Balance: nothing reached a provider (or it failed before the first token) releases the hold; an abort
             // or a failure after tokens streamed settles the partial usage it did produce.
             if (credit && credit.holdId) {
@@ -1532,9 +1546,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 }
             }
             // A run that broke still spent: its record says what it cost and who paid (L40).
-            await publishUsage({ row: await getRow(id), outcome: cancelled ? 'cancelled' : 'failed',
+            await publishUsage({ row: finishedRun, outcome: finishedRun.status === 'cancelled' ? 'cancelled' : 'failed',
                 usage: { input: Number(spent.ti) || 0, output: Number(spent.tout) || 0, cached: Number(spent.tc) || 0 },
-                provider: logged.length ? logged[logged.length - 1].provider_key : null, model: null, attempts,
+                provider: physical ? lastAttempt?.provider_key : logged.at(-1)?.provider_key, model: physical ? lastAttempt?.model_key : null, attempts,
                 streamed, firstDeltaAt, workflow: wf });
             // Account the spent tokens/cost as before, but always roll up the finished attempts (the failed
             // ones included) into provider_stats_daily/placement_state: a run that answered nothing still
@@ -1543,7 +1557,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // is not proof of no charge -- the hold settles at spent and stays reconcilable.
             // Confirmed non-dispatch never reaches here (all-skipped accounts nothing and
             // the finally above releases the hold).
-            if (reserved && logged.some((e) => e.status !== 'skipped')) await quotas.account(ctx, reserved, { provider: 'mixed', model: '', tokensIn: spent.ti, tokensOut: spent.tout, cost: spent.c, attempts: logged, writeUsage: Boolean(spent.ti || spent.tout), runId: id, traceId: row.trace_id, hold });
+            if (reserved && logged.some((e) => e.status !== 'skipped')) await quotas.account(ctx, reserved, { provider: 'mixed', model: '', tokensIn: spent.ti, tokensOut: spent.tout, tokensCached: spent.tc, cost: spent.c, attempts: logged, writeUsage: Boolean(spent.ti || spent.tout), runId: id, traceId: row.trace_id, hold });
             // A run that broke still spent (a refused turn, a half-written answer): it goes on the budget too.
             if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: Number(spent.ti) + Number(spent.tout), cost: Number(spent.c) });
         } finally {
@@ -1574,6 +1588,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (TERMINAL.has(row.status)) throw new AiError(409, 'run.terminal', `run is already ${row.status}`);
         const h = inflight.get(id);
         const r = await db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = 'cancelled by caller', finished_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(iso(clock.now()), id);
+        if (!r.changes && TERMINAL.has((await getRow(id))?.status))
+            throw new AiError(409, 'run.terminal', 'the run already finished');
         // BA3: a run that has not been handed to a provider yet leaves its batch queue, so the provider is
         // never given work for a run nobody will read; a submitted one finishes and is charged as it must.
         await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued'").run(id).catch(() => null);
@@ -1792,7 +1808,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             ...(advisorBlock ? { advisor: advisorBlock } : {}),
             ...(physical ? { physical_cost: physical.disclosure } : {}),
         };
-        return readings.length || advisorBlock || physical ? { ...run, explain } : run;
+        if (physical) {
+            const usage = { ...run.usage, cost_usd: physical.cost, tokens_in: physical.usage.input, tokens_out: physical.usage.output, attempts: physical.disclosure.attempts };
+            return { ...run, usage, explain };
+        }
+        return readings.length || advisorBlock ? { ...run, explain } : run;
     }
 
     async function requestsFor(runId) {

@@ -1,7 +1,6 @@
 'use strict';
 
 const { AiError, sha256 } = require('../util');
-const { openAiCompatibleUsage } = require('../providers/usage');
 
 const PER_MILLION = 1000000n;
 const POLICY = 'physical-attempts-v1';
@@ -84,7 +83,7 @@ function tariffFor({ provider, row, model, retail = null, useRetail = false }) {
 
 function wireLimits(body, tariff) {
     const output = body.max_completion_tokens ?? body.max_tokens;
-    const tier = canonicalTier(body.service_tier ?? 'standard');
+    const tier = body.service_tier === 'auto' ? 'standard' : canonicalTier(body.service_tier ?? 'standard');
     if (!finite(output) || output === 0 || !tier || !tariff.tiers[tier] || body.model !== tariff.model ||
         body.stream || body.provider || (body.n != null && body.n !== 1) ||
         !Array.isArray(body.messages) || body.messages.some(m => !m || typeof m !== 'object' ||
@@ -106,7 +105,7 @@ function wireLimits(body, tariff) {
 }
 
 function canonicalTier(s) {
-    if (s === 'default' || s === 'auto' || s === 'standard') return 'standard';
+    if (s === 'default' || s === 'standard') return 'standard';
     return s === 'flex' || s === 'priority' ? s : null;
 }
 
@@ -117,13 +116,16 @@ function usageOf(answer) {
         u.prompt_cache_hit_tokens, u.prompt_cache_miss_tokens].some(n => n != null && !finite(n))) return null;
     if ((u.prompt_tokens_details?.audio_tokens ?? 0) !== 0 || (u.completion_tokens_details?.audio_tokens ?? 0) !== 0 ||
         (u.cache_creation_input_tokens ?? 0) !== 0) return null;
-    if (u.prompt_cache_hit_tokens != null || u.prompt_cache_miss_tokens != null) {
+    const cached = u.prompt_tokens_details?.cached_tokens;
+    if (u.prompt_cache_hit_tokens !== undefined || u.prompt_cache_miss_tokens !== undefined) {
         if (!finite(u.prompt_cache_hit_tokens) || !finite(u.prompt_cache_miss_tokens) ||
-            u.prompt_cache_hit_tokens + u.prompt_cache_miss_tokens !== u.prompt_tokens) return null;
+            u.prompt_cache_hit_tokens + u.prompt_cache_miss_tokens !== u.prompt_tokens ||
+            (cached != null && cached !== u.prompt_cache_hit_tokens)) return null;
     }
-    const used = openAiCompatibleUsage(u);
-    if (used.cached > u.prompt_tokens || used.reasoning > u.completion_tokens) return null;
-    return { input: u.prompt_tokens, cached: used.cached, output: u.completion_tokens, reasoning: used.reasoning };
+    const reasoning = u.completion_tokens_details?.reasoning_tokens ?? 0;
+    if (cached > u.prompt_tokens || reasoning > u.completion_tokens ||
+        (u.total_tokens != null && u.total_tokens !== u.prompt_tokens + u.completion_tokens)) return null;
+    return { input: u.prompt_tokens, cached: cached ?? u.prompt_cache_hit_tokens ?? 0, output: u.completion_tokens, reasoning };
 }
 
 function costsOf(tariff, payload, usage) {
@@ -180,8 +182,8 @@ function makePhysicalBudget({ db, runId, capNano, fund = null, logRequest = null
                         }
                         signal?.throwIfAborted();
                         await db.tx(async () => {
-                            const row = await db.prepare('SELECT status FROM runs WHERE id = ? FOR UPDATE').get(runId);
-                            if (row?.status !== 'running') throw refused('run.cancelled', 'the run is no longer running', 409);
+                            const run = await db.prepare("UPDATE runs SET attempts = attempts + 1 WHERE id = ? AND status = 'running'").run(runId);
+                            if (!run.changes) throw refused('run.cancelled', 'the run is no longer running', 409);
                             if (!(await db.prepare(`UPDATE ai_physical_attempts SET state='dispatched'
                                 WHERE run_id = ? AND seq = ? AND state='reserved'`).run(runId, ticket.seq)).changes)
                                 throw refused('billing.physical_unavailable', 'could not record the dispatch', 503);
@@ -214,6 +216,10 @@ function makePhysicalBudget({ db, runId, capNano, fund = null, logRequest = null
                             supply_nano = ?,usage = ?,status_code = ?,finished_at = ? WHERE run_id = ? AND seq = ? AND state = 'dispatched'`)
                             .run(cost.tier, String(cost.actual), String(cost.supply), JSON.stringify(usage), status, now(), runId, ticket.seq);
                         if (!changed.changes) throw refused('billing.physical_unavailable', 'could not settle this physical attempt', 503);
+                        // Keep the receipt counters durable with the charge even if cancellation or a
+                        // restart wins before the worker can finish the run.
+                        await db.prepare(`UPDATE runs SET tokens_in = tokens_in + ?, tokens_out = tokens_out + ?,
+                            cost_usd = cost_usd + ? WHERE id = ?`).run(usage.input, usage.output, dollars(cost.actual), runId);
                         if (!ticket.funding) return null;
                         const retail = { version: tariff.version, nano_usd_per_m: tariff.tiers[cost.tier].charged, per_request_nano_usd: '0' };
                         return ticket.funding.queuePhysical({ usage, supplyCostNano: cost.supply, retail,

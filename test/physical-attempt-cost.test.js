@@ -24,6 +24,7 @@ async function main() {
     const offers = new Map(), holds = [], paid = [], providerCalls = [], releaseCalls = [];
     const snapshot = () => ({ held: holds.length, paid: paid.length, called: providerCalls.length, released: releaseCalls.length });
     let settlementUnavailable = false;
+    let onDebit;
     let modifiedOffer;
     let refuseBound = null;
     const commits = new Map();
@@ -48,6 +49,7 @@ async function main() {
                 const prior = commits.get(body.idempotency_key);
                 if (prior != null) assert.equal(prior, String(charge), 'a retry cannot change a committed charge');
                 commits.set(body.idempotency_key, String(charge));
+                if (onDebit) await onDebit(paid.at(-1).hold);
                 if (settlementUnavailable) return json(503, { code: 'billing.fixture_unavailable' });
                 return json(201, { charge_nano_usd: String(charge), released_nano_usd: '0', journal_id: 'fixture', shortfall_nano_usd: '0' });
             }
@@ -85,6 +87,8 @@ async function main() {
     const mode = { NODE_ENV: 'test', PORT: '0', OV_NETWORK_PUBLIC_KEY: publicKey, AI_QUOTA_SERVICE_RPM: '0',
         AI_QUOTA_SERVICE_RPD: '0', AI_MEDIA_ANALYSIS_DIR: path.join(tmpDir(), 'media'), ...env };
     try {
+        // Keep emitted usage events in the fixture outbox for inspection.
+        require('../server/events').init(fixture.db, { eventsUrl: billingUrl, networkUrl: billingUrl, clientSecret: 'fixture', fetchImpl, log: silent });
         h = await start({ config: load(mode), env: mode, db: fixture.db, fetchImpl, log: silent });
     } catch (err) {
         await fixture.close();
@@ -104,7 +108,7 @@ async function main() {
         assert.ok(a.status < 300, a.text);
         const b = await request(h.base, 'POST', '/api/v1/models', { tok: service, body: {
             provider_key: key, model_key: model, type: 'chat', context_window: options.context || 2048, cost: options.cost || price,
-            metadata: { rate_version: 'fixture-existing-table-v1', ...(options.attested !== false ? {
+            metadata: { rate_version: 'fixture-existing-table-v1', ...(options.retail ? { owner_override: { cost: options.retail } } : {}), ...(options.attested !== false ? {
                 physical_meter: { protocol: 'openai-text-v1', request_fee: false, tiers: options.tiers || ['standard'] },
             } : {}) },
         } });
@@ -222,6 +226,90 @@ async function main() {
             assert.equal(snapshot().held, prior.held);
             assert.deepEqual((await attempts(response)).map(r => [r.state, String(r.actual_nano)]), [['settled', '0']]);
         });
+        await check('zero supply with a retail override needs room and a funded hold before dispatch', async () => {
+            await pin(await define('zero-supply', { cost: { in_per_mtok: 0, out_per_mtok: 0, cached_per_mtok: 0 }, retail: price }));
+            const before = snapshot();
+            const refused = await post({ max_cost_usd: '0' });
+            assert.equal(refused.body.error?.code, 'billing.physical_cap');
+            assert.deepEqual(snapshot(), before);
+            const funded = await post({ max_cost_usd: '0.002064' });
+            assert.equal(funded.status, 200, funded.text);
+            const [row] = await attempts(funded);
+            assert.deepEqual([String(row.supply_nano), String(row.actual_nano)], ['0', '32000']);
+            assert.equal(holds.at(-1).max_nano_usd, '2064000');
+            assert.equal(commits.get(paid.at(-1).idempotency_key), '32000');
+            assert.equal(summary(funded).spent_nano_usd, '32000');
+        });
+        for (const [key, name, amend] of [
+            ['cache-unknown', 'conflicting cache counters', payload => Object.assign(payload.usage, {
+                prompt_tokens_details: { cached_tokens: 4 }, prompt_cache_hit_tokens: 18, prompt_cache_miss_tokens: 0,
+            })],
+            ['tier-unknown', 'an ambiguous returned tier', payload => { payload.service_tier = 'auto'; }],
+        ]) {
+            await check('hold the full liability for ' + name, async () => {
+                await pin(await define(key, {
+                    tiers: ['standard', 'priority'], tierRates: { priority: 2 },
+                    answer: req => { const payload = ok(req); amend(payload); return json(200, payload); },
+                }));
+                const before = snapshot();
+                const r = await post({ max_cost_usd: '0.004128' });
+                assert.equal(r.body.error?.code, 'billing.charge_unknown');
+                const [row] = await attempts(r);
+                assert.equal(row.state, 'unknown');
+                assert.equal(row.actual_nano, null);
+                assert.equal(summary(r).held_nano_usd, '4128000');
+                assert.deepEqual(snapshot(), { ...before, held: before.held + 1, called: before.called + 1 });
+            });
+        }
+        for (const local of [true, false]) {
+            await check('cancellation after debit reconciles usage with ' + (local ? 'local abort' : 'a concurrent database cancellation'), async () => {
+                await pin(await define(local ? 'cancel-local' : 'cancel-remote', {
+                    tiers: ['standard', 'priority'], tierRates: { priority: 2 },
+                    answer: req => {
+                        const payload = ok(req, { tier: 'priority' });
+                        payload.usage.prompt_tokens_details = { cached_tokens: 4 };
+                        payload.usage.prompt_cache_hit_tokens = 4;
+                        payload.usage.prompt_cache_miss_tokens = 14;
+                        return json(200, payload);
+                    },
+                }));
+                let cancelledRun;
+                onDebit = async holdId => {
+                    const { run_id: id } = await h.db.prepare('SELECT run_id FROM ai_physical_attempts WHERE billing_hold_id = ?').get(holdId);
+                    if (local) {
+                        const cancel = await request(h.base, 'POST', `/api/v1/runs/${id}/cancel`, { tok: service });
+                        assert.equal(cancel.status, 200, cancel.text);
+                    } else {
+                        // A second worker can commit cancellation without aborting this worker's controller.
+                        await h.db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', finished_at = ? WHERE id = ? AND status = 'running'")
+                            .run(new Date().toISOString(), id);
+                    }
+                    cancelledRun = await h.runs.get(id);
+                };
+                const before = snapshot();
+                let r;
+                try { r = await post({ max_cost_usd: '0.004128' }); } finally { onDebit = null; }
+                assert.equal(r.body.error?.code, 'run.cancelled');
+                const run = await h.runs.get(runId(r));
+                assert.equal(run.finished_at, cancelledRun.finished_at);
+                assert.equal(run.status, 'cancelled');
+                assert.equal(run.output, null);
+                assert.deepEqual([run.usage.cost_usd, run.usage.tokens_in, run.usage.tokens_out, run.usage.attempts], [0.000060, 18, 7, 1]);
+                assert.equal(cancelledRun.usage.cost_usd, run.usage.cost_usd, 'the debit is visible before finalization resumes');
+                assert.deepEqual(run.explain.physical_cost, summary(r));
+                assert.equal(summary(r).spent_nano_usd, '60000');
+                const receipt = await h.db.prepare('SELECT body FROM ai_receipts WHERE run_id = ?').get(run.id);
+                assert.equal(receipt.body.cost_usd, run.usage.cost_usd);
+                assert.equal(receipt.body.attempts, 1);
+                assert.equal(receipt.body.usage.tokens_in, 18);
+                assert.equal(receipt.body.usage.tokens_out, 7);
+                const { payload } = await h.db.prepare(`SELECT envelope->'payload' AS payload FROM event_outbox
+                    WHERE envelope->>'event_type' = 'ai.call.recorded' AND envelope->'subject'->>'id' = ?`).get(run.id);
+                assert.deepEqual([payload.outcome, payload.charged_usd, payload.input, payload.cache_read, payload.output, payload.attempts],
+                    ['cancelled', run.usage.cost_usd, 14, 4, 7, 1]);
+                assert.deepEqual(snapshot(), { ...before, held: before.held + 1, called: before.called + 1, paid: before.paid + 1 });
+            });
+        }
         await check('a time/response-uncertain first attempt holds its budget and cannot dispatch an over-cap fallback', async () => {
             const unsure = await define('unsure', { answer: () => json(503, { error: { message: 'outcome unknown' } }) });
             const backup = await define('backup');

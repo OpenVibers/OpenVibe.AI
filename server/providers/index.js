@@ -2583,20 +2583,19 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const row = model && sameProvider ? await registry.getModel(p.key, model) : null;
                     if (local || !sameProvider || row?.status !== 'active' || row.metadata?.missing_since || !modelCatalog.managedAccessAllowed(current))
                         throw new AiError(402, 'billing.physical_rate_unavailable', 'the exact provider offer is no longer available to cap');
-                    const bare = tariffFor({ provider: current, row, model });
-                    if (!bare) throw new AiError(402, 'billing.physical_rate_unavailable', 'the exact provider offer has no complete bounded tariff');
-                    const metered = Object.values(bare.tiers).some(t => Object.values(t.supply).some(rate => rate !== '0'));
-                    if (!metered) return { tariff: bare };
-                    if (isFreeProvider(current)) throw new AiError(402, 'billing.physical_rate_unavailable', 'this prepaid offer has no verified zero or bounded retail charge');
-                    if (!ctx.physicalBalance) {
-                        if (!ctx.physicalServiceBudgeted) throw new AiError(402, 'billing.payer_required', 'this priced offer needs a payer before dispatch');
-                        return { tariff: bare };
-                    }
                     const meta = { retail: modelCatalog.retailRate(row, current), retailFor: (m) => modelCatalog.retailRate(row, current, { maxMarkup: m }) };
-                    const retail = await ctx.physicalBalance.routeRate({ provider_access: modelCatalog.accessOf(current) }, meta);
+                    const retail = ctx.physicalBalance
+                        ? await ctx.physicalBalance.routeRate({ provider_access: modelCatalog.accessOf(current) }, meta)
+                        : meta.retail;
                     const tariff = tariffFor({ provider: current, row, model, retail, useRetail: true });
-                    if (!tariff) throw new AiError(402, 'billing.physical_rate_unavailable', 'the exact retail tariff is incomplete');
-                    return { tariff, needsFunding: true };
+                    if (!tariff) throw new AiError(402, 'billing.physical_rate_unavailable', 'the exact offer has no complete supply and retail tariff');
+                    // Each tier scales the same base rates by a positive multiplier.
+                    const { supply, charged } = tariff.tiers.standard;
+                    const priced = [...Object.values(supply), ...Object.values(charged)].some(rate => rate !== '0');
+                    if (priced && isFreeProvider(current)) throw new AiError(402, 'billing.physical_rate_unavailable', 'this prepaid offer has no verified zero or bounded retail charge');
+                    if (priced && !ctx.physicalBalance && !ctx.physicalServiceBudgeted)
+                        throw new AiError(402, 'billing.payer_required', 'this priced offer needs a payer before dispatch');
+                    return { tariff, needsFunding: Boolean(ctx.physicalBalance) };
                 } });
             }
             // An image generation outlasts the shared provider's chat timeout (AI_PROVIDER_TIMEOUT_MS): the route's wins. So does a
