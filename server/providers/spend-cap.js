@@ -30,12 +30,14 @@ function createSpendCap(maxUsd, { inputTokens = 0 } = {}) {
         capped: max != null,
         async onRoute(facts, meta) {
             if (max == null || !meta || meta.paid === false) { let_in++; return null; }
+            // hard: the provider is asked for no more than this, thinking included (providers/openai.js, anthropic.js, gemini.js
+            // add no room of their own on top, and ask nothing again with more).
             const card = retailOf(meta.retail && { ...meta.retail, version: meta.retail.version || 'cap' });
             if (!card) { skipped++; return { skip: 'over_budget' }; }   // a paid offer without a price cannot be kept inside a limit
             const asked = Math.max(1, Math.trunc(Number(meta.maxTokens) || 1024));
             try {
                 const { maxTokens } = affordable(card, { inputTokens, maxTokens: asked, maxCostNano: max - BigInt(Math.ceil(spent * 1e9)) });
-                if (maxTokens * 2 >= asked) { let_in++; return maxTokens < asked ? { maxTokens } : null; }
+                if (maxTokens * 2 >= asked) { let_in++; return { maxTokens: Math.min(maxTokens, asked), hard: true }; }
             } catch { /* not even one word */ }
             skipped++;
             return { skip: 'over_budget' };
@@ -43,14 +45,16 @@ function createSpendCap(maxUsd, { inputTokens = 0 } = {}) {
     };
 }
 
-/** Two hooks before an attempt as one: the first skip wins, else the smaller output limit. */
+/** Two hooks before an attempt as one: the first skip wins, else the smaller output limit, hard when either is. */
 function bothRoutes(first, second) {
     if (typeof first !== 'function') return second;
     return async (facts, meta) => {
         const a = await first(facts, meta);
         if (a && a.skip) return a;
         const b = await second(facts, a && a.maxTokens ? { ...meta, maxTokens: a.maxTokens } : meta);
-        return b || a;
+        if (!a || !b || b.skip) return b || a;
+        const limits = [a.maxTokens, b.maxTokens].filter((n) => Number.isSafeInteger(n) && n >= 1);
+        return { ...a, ...b, ...(limits.length ? { maxTokens: Math.min(...limits) } : {}), ...(a.hard || b.hard ? { hard: true } : {}) };
     };
 }
 

@@ -36,7 +36,7 @@ const { PROFILES, TYPES } = require('./find-profiles');
 const { agreeOn } = require('./find-agree');
 const { decodeImage } = require('./transport');
 const { downscale } = require('../fetcher');
-const { PRIVATE_CALL } = require('./terms');
+const { PRIVATE_CALL, PURPOSES, AI_PURPOSES } = require('./terms');
 
 const FIELDS = ['url', 'image', 'q', 'profile', 'fields', 'agree', 'official_domains', 'sources', 'max_things', 'depth', 'from', 'freshness',
     'include_domains', 'exclude_domains', 'free_only', 'language', 'region', 'max_cost_usd', 'purpose', 'private'];
@@ -59,7 +59,9 @@ function fieldsOf(raw, profile) {
     if (raw == null) return profile.fields;
     if (!Array.isArray(raw) || !raw.length || raw.length > 24) throw invalid('fields must be a list of 1–24 names or { name, type, about, many }');
     const own = raw.filter((x) => typeof x !== 'string').map((x) => {
-        if (!x || typeof x !== 'object' || Array.isArray(x) || !FIELD_NAME.test(String(x.name || ''))) throw invalid('a field needs a name of lower-case letters, digits and _');
+        if (!x || typeof x !== 'object' || Array.isArray(x) || typeof x.name !== 'string' || !FIELD_NAME.test(x.name)) throw invalid('a field needs a name of lower-case letters, digits and _');
+        for (const k of Object.keys(x)) if (!['name', 'type', 'about', 'many'].includes(k)) throw invalid(`"${line(k, 40)}" is not a field setting (name, type, about, many)`);
+        if (x.many != null && typeof x.many !== 'boolean') throw invalid('a field\'s many must be true or false');
         if (x.type != null && !TYPES.includes(x.type)) throw invalid(`a field's type must be one of ${TYPES.join(', ')}`);
         if (x.about != null && (typeof x.about !== 'string' || x.about.length > 200)) throw invalid('a field\'s about must be up to 200 characters');
         return { name: x.name, type: x.type || 'text', about: line(x.about || x.name.replace(/_/g, ' ')), ...(x.many === true ? { many: true } : {}) };
@@ -98,6 +100,9 @@ function inputOf(b) {
     if (b.language != null && !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(b.language)) throw invalid('language must be a code like en or pt-BR');
     if (b.region != null && !/^[A-Z]{2}$/.test(b.region)) throw invalid('region must be a two-letter country code like JP');
     if (b.max_cost_usd != null && (!Number.isFinite(b.max_cost_usd) || b.max_cost_usd < 0)) throw invalid('max_cost_usd must be nonnegative');
+    // What it is for and whether it is private decide which readers, engines and models may be used: never guessed.
+    if (b.purpose != null && !PURPOSES.includes(b.purpose)) throw invalid(`purpose must be one of ${PURPOSES.join(', ')}`);
+    if (b.private != null && typeof b.private !== 'boolean') throw invalid('private must be true or false');
     const pass = {};
     for (const k of ['from', 'freshness', 'include_domains', 'exclude_domains', 'purpose', 'private']) if (b[k] != null) pass[k] = b[k];
     return {
@@ -172,6 +177,9 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
     async function prepareFind(body, ctx = {}) {
         const v = inputOf(body);
         if (!baseLlm) throw new AiError(503, 'search.unavailable', 'find needs a model, and none is set up here');
+        // Every find runs a model over what it read. No model's terms here were reviewed for an AI-use purpose (evaluation,
+        // benchmarks, training), as no engine's were (terms.js): refused before anything is read or asked.
+        if (AI_PURPOSES.has(v.pass.purpose)) throw new AiError(422, 'search.terms', `No model's terms here allow ${v.pass.purpose}, and every find needs one`);
         const parts = [], blocked = {};
         /** A part nobody's terms allow is left out when there is something else to go by; else the refusal is the answer. */
         const part = async (kind, request, otherwise) => {
@@ -196,6 +204,8 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
         const limit = Math.min(plan.ceiling, budget == null ? Infinity : Number(budget));
         const ctx = { subject: plan.subject, caller: plan.caller };
         const steps = [], gaps = [], blocked = plan.blocked || {};
+        // What every model step is told: what the find is for, and, when it is private, that only an offer that keeps nothing may answer.
+        const modelCtx = { ...(v.pass.private === true ? PRIVATE_CALL : {}), purpose: v.pass.purpose || 'interactive_display' };
         let charged = 0;
         const room = () => limit - charged;
         const spare = () => Math.max(0, room() - STEP_USD.facts);   // everything before the facts leaves the facts paid for
@@ -211,7 +221,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             if (most + 1e-12 < STEP_USD[name]) { steps.push({ step: name, status: 'skipped', reason: 'budget' }); return null; }
             const t0 = now();
             try {
-                const r = await llm.call({ routeKey: 'default.json', schemaName: `find_${name}`, temperature: 0.1, ...(name === 'look' ? {} : { prefer: PREFER }), signal, maxCostUsd: most, ...(v.pass.private === true ? { ctx: PRIVATE_CALL } : {}), ...request });
+                const r = await llm.call({ routeKey: 'default.json', schemaName: `find_${name}`, temperature: 0.1, ...(name === 'look' ? {} : { prefer: PREFER }), signal, maxCostUsd: most, ctx: modelCtx, ...request });
                 charged += Number(r.cost_usd) || 0;
                 steps.push({ step: name, status: 'ok', model: r.model || null, cost_usd: usd(r.cost_usd), time_ms: now() - t0 });
                 return r.json;

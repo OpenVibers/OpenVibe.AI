@@ -130,10 +130,34 @@ function openAiCompatibleUsage(u = {}) {
     return openAiUsage(u);
 }
 
+/**
+ * Two answers of one attempt as one bill (an adapter that asks again with more room): every count added, so the first
+ * answer's tokens, which the provider charged too, are never lost. Either may be null.
+ */
+function addUsage(a, b) {
+    if (!a) return b || null;
+    if (!b) return a;
+    const out = { ...empty(), ...a, ...b };
+    for (const k of ['input', 'output', 'reasoning', 'cached', 'cache_write']) out[k] = num(a[k]) + num(b[k]);
+    out.cache_write_ttl = b.cache_write_ttl || a.cache_write_ttl || null;
+    if (a.estimated || b.estimated) out.estimated = true;
+    return out;
+}
+
+/** A second ask of one attempt: its answer (or its error, as usageSoFar) carries the first answer's tokens as well. */
+async function withFirst(first, again) {
+    let out;
+    try { out = await again(); } catch (e) {
+        if (e && typeof e === 'object') e.usageSoFar = addUsage(first, e.usageSoFar);
+        throw e;
+    }
+    return { ...out, usage: addUsage(first, out.usage) };
+}
+
 /** The uncached input of a usage shape: the whole prompt less the cache reads and the cache writes. */
 const uncachedInput = (usage = {}) => Math.max(0, num(usage.input) - num(usage.cached) - num(usage.cache_write));
 
 /** The cache tokens of a usage shape, read and written. */
 const cacheTokens = (usage = {}) => ({ read: num(usage.cached), write: num(usage.cache_write) });
 
-module.exports = { num, empty, anthropicUsage, openAiUsage, responsesUsage, deepSeekUsage, geminiUsage, openAiCompatibleUsage, uncachedInput, cacheTokens };
+module.exports = { num, empty, addUsage, withFirst, anthropicUsage, openAiUsage, responsesUsage, deepSeekUsage, geminiUsage, openAiCompatibleUsage, uncachedInput, cacheTokens };

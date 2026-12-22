@@ -8,7 +8,7 @@ const { createKeys } = require('../server/platform/keys');
 const { createSearch, CHARGE } = require('../server/search');
 const { inputOf, STEP_USD } = require('../server/search/find');
 const { PROFILES, TYPES } = require('../server/search/find-profiles');
-const { read, same, carries, voices, ownSite, agreeOn } = require('../server/search/find-agree');
+const { read, same, carries, support, voices, ownSite, agreeOn } = require('../server/search/find-agree');
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
 const PNG = `data:image/png;base64,${Buffer.alloc(400, 7).toString('base64')}`;
@@ -50,18 +50,47 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
     assert.ok(on('url', 'https://shop.example/raffle/sonic', 'Enter at shop.example/raffle/sonic/ now') && on('url', 'https://shop.example/a?id=2', 'https://www.shop.example/a?utm_source=x&id=2'));
     for (const page of ['See shop.example', 'https://shop.example/raffle/other', 'https://shop.example/raffle/sonic-2', 'https://notshop.example/raffle/sonic']) assert.ok(!on('url', 'https://shop.example/raffle/sonic', page), page);
     assert.ok(!on('url', 'https://shop.example/a?id=2', 'https://shop.example/a?id=3'));
-    for (const bad of ['2026-12-45', '2026-13-01', '2026-02-31T10:00', '9999-99-99', '2026-12-23T99:99']) assert.equal(read('date', bad), null, bad);
+    for (const bad of ['2026-12-45', '2026-13-01', '2026-02-31T10:00', '9999-99-99', '2026-12-23T99:99', '2026-12-21T24:00', '2026-12-21T10:60', '2026-12-21T10:00+15:00', '2026-12-21T10:00+09:07']) assert.equal(read('date', bad), null, bad);
     {
         const facts = (rows, sources, name, type) => agreeOn(rows.map((r) => ({ field: name, ...r })), { fields: [{ name, type, about: '' }], sources: sources.map((x, i) => ({ url: `https://s${i + 1}.com/x`, title: '', text: x })) });
         const money = facts([{ value: 'JPY 39600', cited: [1, 2] }, { value: 'USD 39600', cited: [3] }], ['¥39,600', 'costs 39,600', 'US$39,600'], 'price', 'money').facts[0];
         assert.deepEqual([money.value, money.status, money.others.map((o) => o.value)], [{ amount: 39600, currency: 'JPY' }, 'disputed', [{ amount: 39600, currency: 'USD' }]], 'two currencies are two prices; an amount without one settles neither and is no third');
-        const day = facts([{ value: '2026-12-21T10:00+09:00', cited: [1, 2] }], ['December 21, 2026, 10:00', 'on December 21, 2026'], 'opens', 'date').facts[0];
+        const day = facts([{ value: '2026-12-21T10:00+09:00', cited: [1, 2] }], ['December 21, 2026, 10:00 JST', 'on December 21, 2026'], 'opens', 'date').facts[0];
         assert.equal(day.value, '2026-12-21T10:00+09:00');
+        const noZone = facts([{ value: '2026-12-21T10:00+09:00', cited: [1, 2] }], ['December 21, 2026, 10:00', 'on December 21, 2026'], 'opens', 'date').facts[0];
+        assert.deepEqual([noZone.value, noZone.status], ['2026-12-21T10:00', 'reported'], 'a zone no page writes is the model\'s reading, not the answer');
         const odd = facts([{ value: '2026-12-45', cited: [1] }, { value: { a: 1 }, cited: [1] }, { value: '2026-12-21', cited: [1, 9, 'x'] }], ['December 21, 2026'], 'opens', 'date');
         assert.deepEqual([odd.facts.length, odd.dropped], [1, 2], 'a value nobody can read costs that value, never the answer');
     }
     assert.deepEqual([voices([1, 2], [{ url: 'https://a.com', text: 'Only 30 pairs.' }, { url: 'https://b.com', text: 'Only  30 pairs' }]), voices([1, 2], [{ url: 'https://a.com', text: 'Only 30 pairs.' }, { url: 'https://b.com', text: 'The shop says 30 pairs.' }])], [1, 2], 'the same short words on two sites are one voice');
     ok('a value counts whole: another currency, year, hour or address does not, and a bad one never breaks the answer');
+
+    // Every part of a value (the review of 3faab0dd): its sign, the currency beside it or named on its page, its hour beside its
+    // day and in its zone, a code whole; and only the pages that say all of it confirm it.
+    for (const [type, value, page] of [['number', '30', 'Change: -30 pairs'], ['number', '-30', 'Change: 30 pairs'], ['money', 'USD 30', 'Refund -$30'], ['money', 'USD 30', 'Boot $30 CAD'],
+        ['money', 'USD 30', 'Prices in CAD. Boot: $30'], ['money', 'USD 30', 'Boot CA$30'], ['code', 'TB0A2X', 'Style TB0A2XYZ'], ['code', 'TB0A2X', 'Style TB0A2X-001'], ['code', 'A2X', 'Style TB0A2X']])
+        assert.ok(!on(type, value, page), `${value} is not in "${page}"`);
+    for (const [type, value, page] of [['number', '-30', 'Change: -30 pairs'], ['number', '30', 'Model TB-30'], ['money', 'USD -30', 'Refund -$30'], ['money', 'CAD 30', 'Boot $30 CAD'], ['money', 'USD 30', 'Boot $30'], ['code', 'TB-0A2X', 'Style: TB 0A2X.']])
+        assert.ok(on(type, value, page), `${value} is in "${page}"`);
+    assert.deepEqual([read('number', '-30').value, read('money', '-$30').value, read('money', '$30 CAD').value, read('money', '¥30 USD')], [-30, { amount: -30, currency: 'USD' }, { amount: 30, currency: 'CAD' }, null]);
+    for (const bad of [{ a: 1 }, ['TB0A2X'], true]) assert.equal(read('text', bad), null, JSON.stringify(bad));
+    const at = (value, page) => support('date', read('date', value), { text: page }).value.value;
+    assert.deepEqual([at('2026-12-21T10:00+09:00', 'December 21, 2026, 10:00 JST'), at('2026-12-21T10:00+09:00', '2026年12月21日 10:00(日本時間)'), at('2026-12-21T10:00+09:00', 'December 21, 2026, 10:00 PST'),
+        at('2026-12-21T10:00+09:00', 'December 21, 2026, 10:00'), at('2026-12-21T10:00+09:00', 'December 21, 2026: doors. December 22, 2026 at 10:00 JST')],
+    ['2026-12-21T10:00+09:00', '2026-12-21T10:00+09:00', '2026-12-21', '2026-12-21T10:00', '2026-12-21'], 'the hour beside its day, in the zone the page writes');
+    {
+        const fact = (type, value, pages) => agreeOn([{ field: 'x', value, cited: pages.map((_, i) => i + 1) }], { fields: [{ name: 'x', type, about: '' }], sources: pages.map((text, i) => ({ url: `https://s${i + 1}.com/x`, title: '', text })) }).facts[0];
+        const status = (...a) => fact(...a) && fact(...a).status;
+        assert.equal(status('money', 'JPY 39600', ['¥39,600', 'costs 39,600']), 'reported', 'an amount without its currency is no second voice for the price');
+        assert.equal(status('money', 'JPY 39600', ['¥39,600', 'costs 39,600円']), 'confirmed');
+        assert.equal(status('date', '2026-12-21T10:00+09:00', ['December 21, 2026, 10:00 JST', 'December 21, 2026, 10:00 PST']), 'reported', 'another zone is no second voice');
+        assert.equal(status('date', '2026-12-21T10:00+09:00', ['December 21, 2026, 10:00 JST', '2026年12月21日 10:00(日本時間)']), 'confirmed');
+        assert.equal(status('number', '30', ['Change: -30 pairs', 'Down -30 pairs this week']), undefined, 'minus thirty is not thirty');
+        assert.equal(status('money', 'USD 30', ['Boot $30 CAD', 'Prices in CAD. Boot: $30']), undefined, 'Canadian dollars are not US dollars');
+        assert.equal(status('code', 'TB0A2X', ['Style TB0A2XYZ', 'TB0A2X-001']), undefined, 'a piece of a longer code is no code');
+        assert.equal(status('text', { name: 'x' }, ['x', 'x']), undefined, 'an object is no value');
+    }
+    ok('a sign, a named currency, an hour beside its day in its zone, a whole code: only pages that say all of it confirm it');
 
     assert.ok(ownSite('https://www.timberland.co.jp/x', [{ key: 'timberland', sites: ['drops-daily.com'] }]));
     for (const bad of ['https://timberland-outlet.shop/x', 'https://timberland.shop/x', 'https://timberland.example.com/x']) assert.ok(!ownSite(bad, [{ key: 'timberland', sites: ['drops-daily.com'] }]), bad);
@@ -77,7 +106,8 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
     ok('one site, or the same text on two sites, is one voice; two voices confirm; a named official site is enough');
 
     // ── The request ──
-    for (const [bad, why] of [[{}, /Give a url, an image or q/], [{ q: 'x', profile: 'constructor' }, /profile must be one of/], [{ q: 'x', depht: 'fast' }, /not a find setting/], [{ url: 'ftp://a.com' }, /https address/],
+    for (const [bad, why] of [[{ q: 'x', private: 'yes' }, /private must be true or false/], [{ q: 'x', private: 1 }, /private must be true or false/], [{ q: 'x', purpose: 'fun' }, /purpose must be one of/],
+        [{ q: 'x', fields: [{ name: 'size', kind: 'x' }] }, /not a field setting/], [{ q: 'x', fields: [{ name: 'size', many: 'yes' }] }, /many must be true or false/], [{}, /Give a url, an image or q/], [{ q: 'x', profile: 'constructor' }, /profile must be one of/], [{ q: 'x', depht: 'fast' }, /not a find setting/], [{ url: 'ftp://a.com' }, /https address/],
         [{ image: { url: 'https://a.com/x.jpg', data_url: PNG } }, /image must be/], [{ q: 'x', sources: 11 }, /sources must be/], [{ q: 'x', profile: 'deal', fields: ['pairs'] }, /no field "pairs"/],
         [{ q: 'x', fields: [{ name: 'Bad Name' }] }, /a field needs a name/], [{ q: 'x', region: 'Japan' }, /region/]]) assert.throws(() => inputOf(bad), why, JSON.stringify(bad));
     for (const [name, p] of Object.entries(PROFILES)) {
@@ -91,7 +121,7 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
 
     // ── The run ──
     const PAGES = {
-        'https://www.timberland.co.jp/news/sonic': ['Sonic × Timberland 6inch boot', `ソニック35周年 6インチブーツ。発売日 2026年12月23日(水)。価格 39,600円(税込)。限定150足。抽選 12月21日 10:00 から 12月23日 09:59 まで。日本国内在住の方のみ。${filler('j')}`],
+        'https://www.timberland.co.jp/news/sonic': ['Sonic × Timberland 6inch boot', `ソニック35周年 6インチブーツ。発売日 2026年12月23日(水)。価格 39,600円(税込)。限定150足。抽選 12月21日 10:00(日本時間) から 12月23日 09:59(日本時間) まで。日本国内在住の方のみ。${filler('j')}`],
         'https://drops-daily.com/sonic-boot': ['Sonic gets a Timberland boot', `Sonic turns 35 with a Timberland 6-inch boot. 150 pairs go on sale on December 23 for 39,600 yen by raffle, only for people living in Japan. ${filler('d')}`],
         'https://sole-report.com/sonic': ['Sonic x Timberland', `Only 30 pairs of the Sonic Timberland boot exist. They release December 23. ${filler('s')}`],
         'https://copy-blog.net/sonic': ['Sonic x Timberland (copy)', `Only 30 pairs of the Sonic Timberland boot exist. They release December 23. ${filler('s')}`],
@@ -225,7 +255,23 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
     await assert.rejects(watched.contents({ urls: ['https://a.com'], purpose: 'fun' }), /purpose must be one of/);
     await assert.rejects(watched.contents({ urls: ['https://a.com'], private: true, as_of: '2024-01-01' }), /Internet Archive/);
     assert.deepEqual(opened, [], 'nothing was opened for any of them');
+    // What it is for reaches every model step, and an AI-use purpose no model's terms here were reviewed for is refused
+    // before anything is read or asked (the review of 3faab0dd).
+    calls.length = 0;
+    await assert.rejects(watched.find({ image: { data_url: PNG }, purpose: 'model_evaluation' }), (e) => e.code === 'search.terms' && e.status === 422);
+    await assert.rejects(watched.find({ url: 'https://sole-report.com/sonic', sources: 0, private: 'yes' }), /private must be true or false/);
+    assert.deepEqual([calls.length, opened], [0, []], 'refused before any read or model step');
+    await watched.find({ image: { data_url: PNG }, purpose: 'product_match', sources: 0 });
+    assert.ok(calls.length && calls.every((c) => c.ctx && c.ctx.purpose === 'product_match'), 'every model step is told what it is for');
     ok('what it is for and that it is private reach every reader, engine and model; what is left out is said');
+
+    // A search answered from memory is the account's own: its results and the pages read for it never answer another one.
+    asked.length = 0;
+    const kept = [];
+    for (const subject of ['alice', 'alice', 'bob']) kept.push(Boolean((await s.search('web', { q: 'Sonic Timberland raffle', depth: 'fast' }, { subject })).receipt.cache));
+    assert.deepEqual(kept, [false, true, false], 'from memory for alice again, never for bob');
+    assert.equal(asked.filter((q) => q === 'Sonic Timberland raffle').length, 2, JSON.stringify(asked));
+    ok('a kept search never crosses accounts');
 
     // ── Over HTTP, on an Exchange key ──
     const h = await boot({ env: { SEARCH_BRAVE_KEY: 'k' }, searchFetch: fetchImpl });

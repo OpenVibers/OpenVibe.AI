@@ -180,18 +180,25 @@ or adds your own.
 
 - **Confirmed or reported.** A fact is `confirmed` by the maker's own site (its exact name, given by another site, or one
   of your `official_domains`) or by `agree` separate sites (2 unless you say). Pages of one site, and pages with the same
-  text, are one voice. Everything else is `reported`. A price without its currency, or a day without its year, stands for
-  only what the page says. When pages differ, `others` keeps every value with its pages, and two
-  values with the same standing are `disputed`.
+  text, are one voice. Everything else is `reported`. Only a page that says the whole value counts as a voice: a price
+  with its currency (named beside it, or the one currency its page names: `$30 CAD` is not USD), a number with its sign,
+  an hour beside its day and in the zone the page writes, a code whole (not a piece of a longer one). A page that says only
+  a part (a price without its currency, an hour without its zone) is listed among the sources and confirms nothing. When
+  pages differ, `others` keeps every value with its pages, and two values with the same standing are `disputed`.
 - **Decided in code.** A model reads the pages; `server/search/find-agree.js` decides. A number, price, day, code or
-  address that no cited page carries is dropped (`receipt.facts_dropped`).
+  address that no cited page carries, or a value that is none (an object, two currencies, `24:00`), is dropped
+  (`receipt.facts_dropped`). A field of your own takes only `name`, `type`, `about` and `many` (true or false).
 - **Photos** are read once, never kept, and never used to name a person. A photo that shows nothing with a name says so.
 - **Posts behind a sign-in** (many Instagram posts) can't be read: `gaps` asks for a photo or a few words.
 - **Money.** Held at each step's ceiling, at least $0.02 allowed; `sources: 0` reads only what you gave. Each model step has
-  a hard limit over every model it tries (`server/providers/spend-cap.js`): an offer that doesn't fit is passed over, and a
-  step no offer fits is skipped. A step that failed, or was left in the middle, is charged what it cost.
-- **`purpose` and `private`** reach every reader, engine and model. One whose terms don't allow it is left out and `gaps`
-  says so; when nothing is left to go by, the answer is `search.terms` (422). No engine or page reader here promises to
+  a hard limit over every model it tries (`server/providers/spend-cap.js`): an offer that doesn't fit is passed over, a
+  step no offer fits is skipped, and the provider is asked for no more tokens than the money left buys, its thinking
+  included, and never asked again with more room. A step that failed, was left in the middle or asked twice is charged
+  what it cost. A page read given up on for time is charged its ceiling, or what it did cost if it ends before the answer.
+- **`purpose` and `private`** reach every reader, engine and model, and anything else for them is a 422. One whose terms
+  don't allow it is left out and `gaps` says so; when nothing is left to go by, the answer is `search.terms` (422). No
+  model's terms here were reviewed for an AI-use purpose (`model_evaluation`, `model_training`, …), so a find for one is
+  `search.terms` before anything is read. No engine or page reader here promises to
   keep nothing today, so a private find works from a photo alone.
 
 A new kind of thing is a row in `server/search/find-profiles.js`. Agents have it as `exchange_find`.
@@ -208,7 +215,7 @@ already have, through the same readers as `/v1/fetch` (OpenVibe's free reader fi
 | `summary` | `true` or `{ "query", "schema" }`: a short summary of each page, or an object shaped by `schema` (one model step) |
 | `links`, `images` | how many of each page's links (`{ url, text }`) and pictures |
 | `subpages`, `subpage_target` | up to 10 more pages of the same site, followed from each page's links, those whose address or words have the target words first |
-| `max_age_hours` | `-1` only a read kept here (one process, the last 500), `0` read now, else a kept read younger than this (default 24) |
+| `max_age_hours` | `-1` only a read kept here (one process, the last 500), `0` read now, else a kept read younger than this (default 24). A kept read is the same account's, for the same purpose, and the readers' terms are asked again first |
 | `as_of` | a date or date-time: the Internet Archive's newest snapshot at or before it, read without its toolbar (`snapshot { url, at }`) |
 | `purpose`, `private` | as on `/v1/search`: only a reader whose terms allow it is used, else `search.terms` (422). A private read is never kept and never answered from a kept one |
 
@@ -351,8 +358,9 @@ How it runs:
   pages, 180,000 documents on 2026-11-21) is searched alongside every auto search at no cost, within 2 s, without taking
   an engine's place; its results stay only when they are on the question. Pages are read by OpenVibe's own reader first,
   free.
-- **Remembered answers:** an identical search within 10 minutes (5 with `freshness: day`) is answered from memory at no
-  cost (`receipt.cache: true`); private searches and searches on a person's own keys are never kept.
+- **Remembered answers:** an identical search by the same account within 10 minutes (5 with `freshness: day`) is answered
+  from memory at no cost (`receipt.cache: true`), never another account's; private searches and searches on a person's own
+  keys are never kept.
 - **What each depth costs:** `GET /api/v1/exchange/search/depths` (public): each depth's plan and the median and 90th
   percentile of the cost and time of its last 200 searches (`search_depth_samples`).
 

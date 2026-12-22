@@ -4,7 +4,7 @@
 // Archive kept it, and a read kept here answered again for free within max_age_hours. Over a fake web and a fake model.
 const assert = require('node:assert/strict');
 const { createSearch, CHARGE } = require('../server/search');
-const { inputOf } = require('../server/search/contents');
+const { inputOf, createContents } = require('../server/search/contents');
 
 const html = (title, body, extra = '') => `<html><head><title>${title}</title>${extra}</head><body>${body}</body></html>`;
 const PAGES = {
@@ -72,6 +72,45 @@ const PAGES = {
     const only = await s.contents({ urls: ['https://example.org/lisbon/shop'], max_age_hours: -1 }).catch((e) => e);
     assert.match(String(only.message), /None of the pages could be read/);
     ok('max_age_hours: a kept read is free; 0 reads now; -1 never reads');
+
+    // A kept read is the account's own, for its own purpose (the review of 3faab0dd: "cached reads cross accounts or purposes").
+    const first = reads;
+    await s.contents({ urls: ['https://www.example.com/porto'] }, { subject: 'alice' });
+    await s.contents({ urls: ['https://www.example.com/porto'] }, { subject: 'alice' });
+    assert.equal(reads, first + 1, 'kept for its own account');
+    await s.contents({ urls: ['https://www.example.com/porto'] }, { subject: 'bob' });
+    assert.equal(reads, first + 2, 'never another account\'s');
+    await s.contents({ urls: ['https://www.example.com/porto'], purpose: 'answer_grounding' }, { subject: 'alice' });
+    assert.equal(reads, first + 3, 'never another purpose\'s');
+    await assert.rejects(s.contents({ urls: ['https://www.example.com/porto'], summary: true, purpose: 'model_evaluation' }, { subject: 'alice' }), (e) => e.code === 'search.terms');
+    assert.equal(reads, first + 3, 'a summary for a purpose no model\'s terms allow is refused before any read');
+    ok('a kept read never answers another account or another purpose');
+
+    // A read given up on for time still runs and may still be charged (the review of 3faab0dd: "timed-out reads settled at zero
+    // despite later charges"): it costs its ceiling until it ends, and what it did cost when it ends before the answer.
+    {
+        const CH = Symbol('charge');
+        const priced = (x, usd) => Object.defineProperty(x, CH, { value: usd });
+        const near = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} is not ${b}`);
+        let finish = null;
+        const late = new Promise((done) => { finish = done; });
+        const execute = (sub) => (sub.b.url.endsWith('/slow') ? late : sub.b.url.endsWith('/stuck') ? new Promise(() => {}) : Promise.resolve(priced({ text: 'A page that answered.', title: 'Fast' }, 0.0002)));
+        const prepare = async (kind, b) => ({ candidates: [{ ceilingNano: 1000000n }], b });
+        const summaries = { call: async () => {
+            finish(priced({ text: 'late', title: 'Slow' }, 0.0004));   // the slow read ends while the summaries are written
+            await new Promise((next) => setImmediate(next));
+            return { json: { items: [] }, model: 'fake', cost_usd: 0.001 };
+        } };
+        const c = createContents({ prepare, execute, llm: summaries, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, readTimeoutMs: 1, log: { warn() {} } });
+        const ended = await c.executeContents(await c.prepareContents({ urls: ['https://a.example/slow', 'https://a.example/fast'], summary: true }));
+        near(ended[CH], 0.0002 + 0.0004 + 0.001, 'what the late read did cost');
+        const slow = ended.receipt.reads.find((r) => r.url.endsWith('/slow'));
+        assert.deepEqual([slow.reason, slow.cost_usd, Boolean(slow.unresolved)], ['timeout', 0.0004, false]);
+        const never = await c.executeContents(await c.prepareContents({ urls: ['https://a.example/stuck', 'https://a.example/fast-2'] }));
+        near(never[CH], 0.0002 + 0.001, 'a read still running when the answer is settled costs its ceiling');
+        assert.deepEqual(never.receipt.reads.filter((r) => r.unresolved).map((r) => [r.url, r.cost_usd]), [['https://a.example/stuck', 0.001]]);
+    }
+    ok('a read given up on for time is charged what it may cost, and what it did cost when it ends in time');
 
     const subs = await s.contents({ urls: ['https://example.org/lisbon'], subpages: 1, subpage_target: ['tour'], text: { max_characters: 400 }, max_age_hours: 0 });
     assert.deepEqual(subs.results[0].subpages.map((x) => [x.url, x.title]), [['https://example.org/lisbon/tours', 'Tours']], 'the same site\'s link that matches the target, not another site');

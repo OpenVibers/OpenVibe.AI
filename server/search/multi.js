@@ -45,6 +45,7 @@ const { AiError } = require('../util');
 const { fuse, excerpt: passageOf, highlights: passagesOf, siteOf, onTopic, decode } = require('./fusion');
 const extras = require('./extras');
 const floor = require('../policy/floor');
+const { within, whenSettled } = require('./late-read');
 
 /** Whether a text passes the hard floor (server/policy/floor.js), the same check a model call's prompt gets. */
 const floorOk = (text) => { try { return floor.check(String(text || '')).ok !== false; } catch { return true; } };
@@ -249,6 +250,8 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
         const shape = { q: v.queries, depth: v.depth, d: [v.d.variants, v.d.followUps, !!v.d.rerank], output: v.output, schema: v.schema, model: v.model,
             engines: plan.engines.map((c) => c.a.id), extra: (plan.extra || []).map((c) => c.a.id), include: v.include, exclude: v.exclude,
             from: v.from, reads: v.reads, limit: v.limit, single: v.single, free: v.free_only,
+            // Whose search it is: an answer with its engines' results and the pages read for it never answers another account.
+            subject: plan.subject || null,
             x: [v.category, v.highlights, v.text, v.summary, v.mustHave, v.mustNot, v.to, v.objective, v.similar, v.decisions] };
         return require('crypto').createHash('sha256').update(JSON.stringify(shape)).digest('hex');
     }
@@ -392,6 +395,22 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
         let held = 0n, charged = 0;
         const calls = [], steps = [], reads = [];
         const spentNano = () => BigInt(Math.round(charged * 1e9));
+        let settled = false;   // once the answer's charge is decided, work that ends later changes nothing
+        /**
+         * Paid work given up on for time still runs, and may still be charged: the most it may cost (its ceiling) is charged
+         * now, and what it did cost once it ends, when that is before the answer's charge is decided.
+         */
+        const owed = (err, ceiling, entry) => {
+            if (!err || !err.late) return chargeOf(err, CHARGE);
+            const worst = usdOf(ceiling) || 0;
+            if (entry && worst) Object.assign(entry, { cost_usd: usd(worst), unresolved: true });
+            whenSettled(err.late, CHARGE, (actual) => {
+                if (settled || actual === worst) return;
+                charged += actual - worst;
+                if (entry) { entry.cost_usd = usd(actual); delete entry.unresolved; }
+            });
+            return worst;
+        };
         const left = () => limitNano - spentNano() - held;
         /** One engine call within what is left: its ceiling is held while it runs, its charge counted after. */
         async function one(c, query, { timeoutMs = 0 } = {}) {
@@ -404,16 +423,18 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 const sub = await prepare('web', { ...v.single, q: query, engine: c.a.id, limit: Math.min(20, Math.max(5, v.limit)), ...(v.cache === false ? { cache: false } : {}) }, ctx);
                 // Free work stops with the search (and the own index has its own short limit); a paid call finishes.
                 let running = execute(sub, usdOf(ceiling));
-                if (timeoutMs) running = Promise.race([running, new Promise((_, no) => setTimeout(() => no(Object.assign(new Error('timed out'), { code: 'timeout' })), timeoutMs).unref())]);
+                if (timeoutMs) running = within(running, timeoutMs);
                 const out = await (ceiling === 0n ? untilStop(running) : running);
                 const cost = chargeOf(out, CHARGE);
                 charged += cost;
                 calls.push({ engine: c.a.id, query, status: 'ok', results: out.results.length, cost_usd: usd(cost), time_ms: now() - t0, ...(out.receipt && out.receipt.cache && out.receipt.cache.hit ? { cache: true } : {}) });
                 return { engine: c.a.id, query, results: out.results };
             } catch (err) {
-                const cost = chargeOf(err, CHARGE);
+                const entry = { engine: c.a.id, query, status: 'error', reason: (err && err.code) || 'upstream_error', results: 0, cost_usd: 0, time_ms: now() - t0 };
+                const cost = owed(err, ceiling, entry);
                 charged += cost;
-                calls.push({ engine: c.a.id, query, status: 'error', reason: (err && err.code) || 'upstream_error', results: 0, cost_usd: usd(cost), time_ms: now() - t0 });
+                entry.cost_usd = usd(cost);
+                calls.push(entry);
                 return null;
             } finally {
                 held -= ceiling;
@@ -457,15 +478,16 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 held += ceiling;
                 try {
                     const sub = await prepare('fetch', { url: v.similar, ...asksOf(v) }, ctx);
-                    const page = await Promise.race([execute(sub, usdOf(ceiling)), new Promise((_, no) => setTimeout(() => no(Object.assign(new Error('read timed out'), { code: 'timeout' })), READ_TIMEOUT_MS * 2).unref())]);
+                    const page = await within(execute(sub, usdOf(ceiling)), READ_TIMEOUT_MS * 2);
                     charged += chargeOf(page, CHARGE);
                     reads.push({ url: v.similar, status: 'ok', engine: page.receipt && page.receipt.engine, cost_usd: usd(chargeOf(page, CHARGE)), time_ms: now() - t0, for: 'similar_to' });
                     // The reader answers text, not always a title: the page's first line stands in.
                     const firstLine = String(page.text || '').split('\n').map((x) => x.replace(/^#+\s*/, '').trim()).find((x) => x.length >= 3) || '';
                     similar = { url: v.similar, title: String(page.title || firstLine).slice(0, 200), text: String(page.text || '').slice(0, 6000) };
                 } catch (err) {
-                    charged += chargeOf(err, CHARGE);
-                    reads.push({ url: v.similar, status: 'error', reason: (err && err.code) || 'read_failed', time_ms: now() - t0, for: 'similar_to' });
+                    const entry = { url: v.similar, status: 'error', reason: (err && err.code) || 'read_failed', time_ms: now() - t0, for: 'similar_to' };
+                    charged += owed(err, ceiling, entry);
+                    reads.push(entry);
                 } finally { held -= ceiling; }
             } else reads.push({ url: v.similar, status: 'skipped', reason: 'budget', for: 'similar_to' });
             if (similar) {
@@ -595,7 +617,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 try {
                     // An http:// result is read over https (the reader's own rule); the fetch request takes https only.
                     const sub = await prepare('fetch', { url: String(r.url).replace(/^http:\/\//i, 'https://'), ...asksOf(v) }, ctx);
-                    const reading = Promise.race([execute(sub, usdOf(ceiling)), new Promise((_, no) => setTimeout(() => no(Object.assign(new Error('read timed out'), { code: 'timeout' })), READ_TIMEOUT_MS).unref())]);
+                    const reading = within(execute(sub, usdOf(ceiling)), READ_TIMEOUT_MS);
                     const page = await (ceiling === 0n ? untilStop(reading) : reading);
                     charged += chargeOf(page, CHARGE);
                     const passage = passageOf(page.text, v.queries[0]);
@@ -606,8 +628,9 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                     if (v.text) r.text = String(page.text || '').slice(0, v.text.max);
                     reads.push({ url: r.url, status: 'ok', engine: page.receipt && page.receipt.engine, cost_usd: usd(chargeOf(page, CHARGE)), time_ms: now() - t0 });
                 } catch (err) {
-                    charged += chargeOf(err, CHARGE);
-                    reads.push({ url: r.url, status: 'error', reason: (err && err.code) || 'read_failed', time_ms: now() - t0 });
+                    const entry = { url: r.url, status: 'error', reason: (err && err.code) || 'read_failed', time_ms: now() - t0 };
+                    charged += owed(err, ceiling, entry);
+                    reads.push(entry);
                 } finally { held -= ceiling; }
             }));
             if (reads.some((x) => x.status === 'ok')) emit('results', { stage: 'read', results: results.map((r) => ({ ...r, engine: r.engines[0] })) });
@@ -691,6 +714,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             if (j) { decisions = extras.decisionsAnswers(v.decisions, j, pool); emit('decisions', { decisions }); }
         } else if (v.decisions && results.length && !pool.length && !halted()) steps.push({ step: 'decisions', status: 'skipped', reason: 'policy.floor' });
         const okCalls = calls.filter((c) => c.status === 'ok');
+        settled = true;
         if (!okCalls.length && !stopped) {
             throw Object.assign(new AiError(503, 'search.unavailable', 'No engine answered this search', { calls }), { [CHARGE]: usd(charged) });
         }

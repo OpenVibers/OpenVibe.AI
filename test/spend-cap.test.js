@@ -6,6 +6,7 @@ const assert = require('assert');
 const { boot, suite, seamServer } = require('./helpers');
 const { createLlm } = require('../server/deep-dive/llm');
 const { createSpendCap, bothRoutes, tokensAtMost } = require('../server/providers/spend-cap');
+const { buildBody, buildCompleteBody } = require('../server/providers/openai');
 
 const t = suite('spend-cap');
 const SCHEMA = { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } };
@@ -16,8 +17,8 @@ let h, dear, cheap, llm, say = {}, asked = [];
 t.test('the arithmetic: the output is cut to what the money buys, and an offer that could write under half of it is skipped', async () => {
     const meta = { paid: true, maxTokens: 1000, retail: { input_nano_usd_per_m: '1000000000', output_nano_usd_per_m: '10000000000' } };   // $1 and $10 a million
     const cap = (usd, inputTokens = 1000) => createSpendCap(usd, { inputTokens });
-    assert.strictEqual(await cap(1).onRoute({}, meta), null, 'enough for all of it');
-    assert.deepStrictEqual(await cap(0.009).onRoute({}, meta), { maxTokens: 800 }, '$0.001 of input leaves $0.008: 800 tokens');
+    assert.deepStrictEqual(await cap(1).onRoute({}, meta), { maxTokens: 1000, hard: true }, 'enough for all of it, and not one token more');
+    assert.deepStrictEqual(await cap(0.009).onRoute({}, meta), { maxTokens: 800, hard: true }, '$0.001 of input leaves $0.008: 800 tokens');
     const low = cap(0.004);
     assert.deepStrictEqual(await low.onRoute({}, meta), { skip: 'over_budget' });
     assert.strictEqual(low.refused(), true);
@@ -26,12 +27,21 @@ t.test('the arithmetic: the output is cut to what the money buys, and an offer t
     assert.deepStrictEqual(await cap(1).onRoute({}, { ...meta, retail: null }), { skip: 'over_budget' }, 'a paid offer without a price is never tried inside a limit');
     const later = cap(0.02);
     later.failed({ cost_usd: 0.012 });
-    assert.deepStrictEqual(await later.onRoute({}, meta), { maxTokens: 700 }, 'what a failed attempt cost is gone');
+    assert.deepStrictEqual(await later.onRoute({}, meta), { maxTokens: 700, hard: true }, 'what a failed attempt cost is gone');
     assert.strictEqual(await createSpendCap(null).onRoute({}, { ...meta, retail: null }), null, 'no limit asked, none kept');
     const both = bothRoutes(async () => ({ maxTokens: 500 }), cap(0.0045).onRoute);
-    assert.deepStrictEqual(await both({}, meta), { maxTokens: 350 }, 'the smaller of two limits');
+    assert.deepStrictEqual(await both({}, meta), { maxTokens: 350, hard: true }, 'the smaller of two limits');
     assert.deepStrictEqual(await bothRoutes(async () => ({ skip: 'x' }), cap(1).onRoute)({}, meta), { skip: 'x' });
     assert.ok(tokensAtMost('六インチブーツ') >= 7 && tokensAtMost('a'.repeat(300)) === 100, 'a letter of another script is a token or more');
+});
+
+t.test('a hard limit is all a model may write, its thinking included: no room on top', async () => {
+    const req = { model: 'gpt-5-mini', system: [], messages: [{ role: 'user', content: 'x' }], maxTokens: 700 };
+    assert.strictEqual(buildBody(req, null).max_completion_tokens, 700 + 4096, 'without a limit a reasoning model gets room to think');
+    assert.strictEqual(buildBody({ ...req, hardMaxTokens: 700 }, null).max_completion_tokens, 700);
+    assert.strictEqual(buildBody({ ...req, hardMaxTokens: 100 }, null).max_completion_tokens, 100, 'not even the usual floor of 256');
+    assert.strictEqual(buildBody({ ...req, model: 'deepseek-v4-flash', thinkRoom: 4096, hardMaxTokens: 700 }, null).max_tokens, 700);
+    assert.strictEqual(buildCompleteBody({ model: 'gpt-5-mini', openai: { messages: [] }, maxTokens: 700, hardMaxTokens: 700 }).max_completion_tokens, 700);
 });
 
 t.test('boot a dear offer and a cheap one', async () => {
@@ -84,5 +94,51 @@ t.test('a caller that leaves in the middle pays what the model had read; a provi
     await assert.rejects(call(), (e) => e.code !== 'ai.over_budget' && e.cost_usd === undefined);
 });
 
-t.test('close', async () => { await h.close(); await dear.close(); await cheap.close(); });
+// A reasoning model that bills every token it was allowed (12-21, the review of 3faab0dd: "simulated reasoning spend exceeded
+// the cap, retries lost the first charge"). What the provider bills is prompt and completion, the thinking included.
+let thinker = null, thoughts = [];
+const bill = ([prompt, completion]) => prompt * 1e-6 + completion * 10e-6;   // $1 and $10 a million
+t.test('a capped step on a reasoning model: the provider is allowed no more than the money buys, and asked once', async () => {
+    let empty = false;
+    thinker = await seamServer((body) => {
+        const allowed = Number(body.max_completion_tokens) || 0;
+        thoughts.push([1000, allowed]);
+        if (empty) return { model: body.model, choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'length' }], usage: { prompt_tokens: 1000, completion_tokens: allowed, total_tokens: 1000 + allowed, completion_tokens_details: { reasoning_tokens: allowed } } };
+        return { model: body.model, choices: [{ index: 0, message: { role: 'assistant', content: '{"ok":true}' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: allowed, total_tokens: 1000 + allowed, completion_tokens_details: { reasoning_tokens: allowed - 10 } } };
+    });
+    await h.registry.upsertProvider({ key: 'thinker', display_name: 'thinker', kind: 'openai', status: 'active', base_url: `${thinker.url}/v1`, auth_mode: 'none', capabilities: ['chat', 'generate', 'json'], default_model: 'gpt-5-mini', timeout_ms: 3000, priority: 9 }, { actor: 'test', origin: 'admin' });
+    await h.registry.upsertModel({ provider_key: 'thinker', model_key: 'gpt-5-mini', display_name: 'thinker', type: 'chat', supports: { json: true }, cost: { in_per_mtok: 1, out_per_mtok: 10 } }, { actor: 'test' });
+    await h.registry.createRouteVersion('test.thinker', { capability: 'chat', primary: { provider: 'thinker', model: 'gpt-5-mini' }, fallbacks: [], timeout_ms: 3000 }, { actor: 'test' });
+    const ask = (over = {}) => llm.call({ routeKey: 'test.thinker', system: 's', user: 'u'.repeat(3000), schema: SCHEMA, maxTokens: 1000, ...over });
+
+    thoughts = [];
+    const r = await ask({ maxCostUsd: 0.01 });
+    assert.strictEqual(r.json.ok, true);
+    assert.strictEqual(thoughts.length, 1);
+    assert.ok(thoughts[0][1] >= 500 && thoughts[0][1] <= 1000, `allowed ${thoughts[0][1]} tokens`);
+    assert.ok(bill(thoughts[0]) <= 0.01, `the provider billed ${bill(thoughts[0])}, over the 0.01 cap`);
+
+    empty = true;
+    thoughts = [];
+    await assert.rejects(ask({ maxCostUsd: 0.01 }), (e) => e.code !== 'ai.over_budget');
+    assert.strictEqual(thoughts.length, 1, 'an empty answer under a limit is not asked again with more room');
+    assert.ok(bill(thoughts[0]) <= 0.01);
+});
+
+t.test('without a limit, a second ask with more room keeps the first answer\'s charge', async () => {
+    let n = 0;
+    thinker.handler = (body) => {
+        const allowed = Number(body.max_completion_tokens) || 0;
+        thoughts.push([1000, allowed]);
+        if (n++ === 0) return { model: body.model, choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'length' }], usage: { prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500, completion_tokens_details: { reasoning_tokens: 500 } } };
+        return { model: body.model, choices: [{ index: 0, message: { role: 'assistant', content: '{"ok":true}' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 } };
+    };
+    thoughts = [];
+    const r = await llm.call({ routeKey: 'test.thinker', system: 's', user: 'u'.repeat(3000), schema: SCHEMA, maxTokens: 1000 });
+    assert.strictEqual(thoughts.length, 2, 'asked again with more room');
+    assert.strictEqual(r.tokens_in, 2000, 'both answers\' prompts are counted');
+    near(r.cost_usd, 2000 * 1e-6 + 100 * 10e-6, 'both answers');
+});
+
+t.test('close', async () => { await h.close(); await dear.close(); await cheap.close(); if (thinker) await thinker.close(); });
 t.run();

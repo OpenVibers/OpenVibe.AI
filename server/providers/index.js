@@ -57,6 +57,7 @@ const tiers = require('./tiers');
 const traits = require('./traits');
 const latency = require('../latency');
 const { tokensAtMost, IMAGE_TOKENS } = require('./spend-cap');
+const usageParser = require('./usage');
 const { detectTask, capabilitiesOf, hardNeeds, rank, reasonFor, workKind, leadingText, preferredTarget, preferMatches } = require('./task');
 const modelCatalog = require('./model-catalog');
 const { createWarmCache } = require('./warm-cache');
@@ -1097,12 +1098,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         try {
             if (!p || isFreeProvider(p)) return;
             const cut = Boolean(ctx.signal && ctx.signal.aborted) || (err && err.code === 'provider.timeout');
-            const usage = (answered && answered.usage) || (cut && (sent.messages || sent.system) ? {
+            // An adapter that had an answer billed and then asked again carries that answer's tokens on its error (usageSoFar).
+            const usage = (answered && answered.usage) || usageParser.addUsage(err && err.usageSoFar, cut && (sent.messages || sent.system) ? {
                 input: tokensAtMost(`${(sent.system || []).map((x) => x.text).join('')}${JSON.stringify(sent.messages || [])}`) + (sent.image ? IMAGE_TOKENS : 0), output: 0, cached: 0,
             } : null);
             if (!usage) return;
             const { cost } = await costOnTier({ providerKey: c.provider, model: (answered && answered.model) || model, usage, tier: 'standard', p });
-            if (cost > 0) ctx.onFailedSpend({ cost_usd: cost, estimated: !(answered && answered.usage), provider: c.provider, model });
+            if (cost > 0) ctx.onFailedSpend({ cost_usd: cost, estimated: !(answered && answered.usage) && !(err && err.usageSoFar), provider: c.provider, model });
         } catch (e) { log.warn(`[ai] what a failed attempt cost could not be told: ${e.message}`); }
     }
     async function costOnTier({ providerKey, model, usage, tier, p }) {
@@ -2663,6 +2665,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const localMax = Math.max(1, (config.localLlm && config.localLlm.maxTokens) || 512);
                     callReq = { ...callReq, maxTokens: Math.min(Number(callReq.maxTokens) || localMax, localMax) };
                 }
+                // A hard limit (a spend cap, providers/spend-cap.js): the provider is asked for no more tokens than were paid
+                // for, its thinking included, and the adapter adds no room of its own nor asks again with more.
+                if (routed && routed.hard && Number.isSafeInteger(Number(callReq.maxTokens)) && Number(callReq.maxTokens) >= 1) callReq = { ...callReq, hardMaxTokens: Number(callReq.maxTokens) };
                 // The service tier travels with the request (BA1): a Flex tier is slower and cheaper.
                 if (askedTier === 'flex') callReq = { ...callReq, serviceTier: 'flex' };
                 // OpenRouter's provider routing, from the offer's own settings (only/order/sort, max_price,
