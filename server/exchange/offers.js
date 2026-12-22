@@ -136,6 +136,21 @@ function createOfferRoutes({ registry, priceBook = null, env = process.env, cloc
         return counts.get(`${providerKey}\u0000${modelKey}`) || 0;
     }
 
+    /**
+     * One provider's page of models with their routes, ranked and cut in the database (registry.modelPage): waiting
+     * prices first, then models not routed, then live ones, ties in model_key order. Only the page's rows are read.
+     * `counted`: whether the waiting prices can be counted now (the caller just read them); when false a row's
+     * pending_prices is null (unknown) and the waiting rank is left out, never read as "nothing waiting".
+     */
+    async function page({ provider: providerKey, q = '', page: at = 1, perPage, counted = true } = {}) {
+        const provider = providerKey ? await registry.getProvider(providerKey) : null;
+        // The provider's own gates (off, no key, access) close every model alike; the model gates are ranked in SQL.
+        const open = routeOf({ provider, model: null, env }).reasons.every((r) => r === 'no_model');
+        const cut = await registry.modelPage({ provider: providerKey, q, page: at, perPage, open, kinds: KINDS, waiting: Boolean(priceBook) && counted });
+        const pendingOfRow = (row) => (!priceBook ? 0 : counted ? row.pending : null);
+        return { ...cut, provider, rows: cut.rows.map((row) => ({ model: row.model, pending: pendingOfRow(row), route: routeOf({ provider, model: row.model, pending: pendingOfRow(row), env }) })) };
+    }
+
     /** One model's route, with its waiting price changes. */
     async function read(providerKey, modelKey) {
         const [provider, model] = await Promise.all([registry.getProvider(providerKey), registry.getModel(providerKey, modelKey)]);
@@ -239,7 +254,7 @@ function createOfferRoutes({ registry, priceBook = null, env = process.env, cloc
         return { ok: true, opened: true, already_live: route.live && !enabled.provider && !enabled.model && !fixedWritten && approved === 0, route };
     }
 
-    return { read, open, routeOf, priceOf, pendingByModel, pendingProviders, pendingOf };
+    return { read, open, page, routeOf, priceOf, pendingByModel, pendingProviders, pendingOf };
 }
 
-module.exports = { createOfferRoutes, routeOf, priceOf };
+module.exports = { createOfferRoutes, routeOf, priceOf, KINDS };

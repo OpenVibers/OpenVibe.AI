@@ -3,22 +3,25 @@
 /**
  * One page of the owner console's Models read, cut here rather than in Exchange (config-agent 12-05: the whole
  * catalogue, every model with its route, made the Models read time out before Exchange could page it). Pure: the
- * caller reads one provider's rows and the counts; nothing here reads or writes the registry.
+ * request's size, provider and search, and the provider chips; the caller reads the page itself.
  *
- * Bounded: the caller reads only the chosen provider's models, and the provider chips come from counts made in the
- * database, so a page never reads the rest of the catalogue. A page size that is not a whole number is refused
- * rather than taken as "no page", which would answer the whole catalogue.
+ * Bounded: the page is ranked and cut in the database (registry.modelPage), so only its rows are read, however many
+ * models the chosen provider has, and the provider chips come from counts made in the database. A page size that is
+ * not a whole number is refused rather than taken as "no page", which would answer the whole catalogue.
  *
  * Order is the one Exchange shows: models with prices waiting for the owner first, then models not routed, then live
- * ones, each group in the registry's order. A name search narrows the provider's list before the page is cut.
- * Waiting counts are complete or unknown (null), never a capped list read as "nothing waiting".
+ * ones, ties in model_key order (stable from page to page). A name search narrows the provider's list before the page
+ * is cut. Waiting counts are complete or unknown (null), never a capped list read as "nothing waiting".
  */
 
 const { AiError } = require('../util');
 
 const PER_PAGE_MAX = 100;
 
-/** 0 waiting for the owner, 1 not routed, 2 live. An unknown waiting count (null) does not rank as waiting. */
+/**
+ * 0 waiting for the owner, 1 not routed, 2 live, from a route (offers.routeOf). An unknown waiting count (null) does
+ * not rank as waiting. registry.modelPage ranks the same way in SQL; this is the reference its test compares against.
+ */
 const rankOf = (route) => (route && (route.pending_prices || 0) > 0 ? 0 : route && !route.live ? 1 : 2);
 
 /**
@@ -54,23 +57,10 @@ function pickProvider(chips, asked) {
     return chip ? chip.key : null;
 }
 
-/**
- * rows: the chosen provider's models in registry order. routeOf(row) → its route (offers.routeOf).
- * → { models: [{ model, route }] of the page, total, found, page, pages, per_page, q }
- */
-function pageModels(rows, { q = '', page = 1, perPage, routeOf }) {
-    const words = String(typeof q === 'string' ? q : '').trim().slice(0, 80);
-    const needle = words.toLowerCase();
-    const found = rows
-        .filter((m) => !needle || [m.display_name, m.model_key].some((v) => String(v || '').toLowerCase().includes(needle)))
-        .map((m, i) => ({ model: m, route: routeOf(m), i }))
-        .sort((a, b) => rankOf(a.route) - rankOf(b.route) || a.i - b.i);
-    const pages = Math.max(1, Math.ceil(found.length / perPage));
-    const at = Math.min(pages, Math.max(1, parseInt(typeof page === 'string' ? page : '', 10) || 1));
-    return {
-        models: found.slice((at - 1) * perPage, at * perPage).map(({ model, route }) => ({ model, route })),
-        total: rows.length, found: found.length, page: at, pages, per_page: perPage, q: words,
-    };
-}
+/** The name search a page narrows by: trimmed, at most 80 characters, '' for none or for a non-string (a repeated q). */
+const searchOf = (q) => String(typeof q === 'string' ? q : '').trim().slice(0, 80);
 
-module.exports = { pageModels, perPageOf, providerChips, pickProvider, rankOf, PER_PAGE_MAX };
+/** The page asked for: a whole number from 1, else 1. The registry clamps it to the last page. */
+const pageOf = (page) => Math.max(1, parseInt(typeof page === 'string' ? page : '', 10) || 1);
+
+module.exports = { perPageOf, providerChips, pickProvider, searchOf, pageOf, rankOf, PER_PAGE_MAX };

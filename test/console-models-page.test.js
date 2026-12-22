@@ -2,34 +2,59 @@
 
 // The owner console's Models read pages on AI (config-agent 12-05: the whole catalogue timed out before Exchange
 // could page it). ?per_page= returns one provider's page, waiting prices first; without it the full list, as before.
-// A page reads only its provider's models, a malformed size is refused (never "the whole catalogue"), a registered
-// provider with no model is shown as asked, and waiting prices are counted completely or said to be unknown.
+// A page is ranked and cut in the database, so it reads only its own rows however many models the chosen provider has;
+// a malformed size is refused (never "the whole catalogue"), a registered provider with no model is shown as asked,
+// and waiting prices are counted completely or said to be unknown.
 const assert = require('assert');
 const express = require('express');
 const { createServer } = require('http');
 const { boot, suite, token, request } = require('./helpers');
 const { consoleDataRouter } = require('../server/api/console-data');
-const { pageModels, perPageOf } = require('../server/console/models-page');
+const { perPageOf, rankOf } = require('../server/console/models-page');
+const { routeOf } = require('../server/exchange/offers');
 
 const t = suite('console-models-page');
 const priced = { in_per_mtok: 1, out_per_mtok: 2 };
 const provider = (key) => ({ key, status: 'active', auth_mode: 'none', provider_access: 'RESELL_ALLOWED', metadata: {} });
 const model = (provider_key, model_key, extra = {}) => ({ provider_key, model_key, display_name: model_key, type: 'chat', status: 'active', cost: priced, metadata: {}, supports: {}, ...extra });
 
-/** The router over an in-memory registry that records what it was asked to read. */
+/** The router over an in-memory registry that records what it was asked to read. Its modelPage is the reference
+ * ranking (offers.routeOf + rankOf, ties in key order); the SQL one is checked against it in the database tests. */
 async function serve({ providers, models, priceBook }) {
-    const reads = { listModels: [], rows: 0, syncs: [] };
+    const reads = { listModels: [], rows: 0, syncs: [], pages: [] };
     const app = express();
     const auth = { requireCap: () => (req, _res, next) => { req.principal = { sub: 'svc:exchange' }; req.ov = { traceId: 'trace-test' }; next(); } };
+    const waitingOf = async (key) => {
+        if (priceBook.pendingCounts) return (await priceBook.pendingCounts({ provider: key })).filter((r) => r.provider_key === key);
+        return (await priceBook.pending(500)).filter((r) => r.provider_key === key).map((r) => ({ ...r, count: 1 }));
+    };
     app.use(consoleDataRouter({
         db: {}, auth, pool: {}, quotas: {}, cache: {}, runs: {}, ops: {},
         registry: {
             async listProviders() { return providers; },
+            async getProvider(key) { return providers.find((p) => p.key === key) || null; },
             async listModels({ provider: p } = {}) {
                 reads.listModels.push(p || '*');
                 const rows = models.filter((m) => !p || m.provider_key === p);
                 reads.rows += rows.length;
                 return rows;
+            },
+            async modelPage({ provider: p, q, page, perPage, open, waiting }) {
+                reads.pages.push({ provider: p, q, page, perPage, open, waiting });
+                const owner = providers.find((x) => x.key === p) || null;
+                const counts = new Map();
+                if (waiting) for (const r of await waitingOf(p)) counts.set(r.model_key, (counts.get(r.model_key) || 0) + Number(r.count));
+                const needle = String(q || '').toLowerCase();
+                const mine = models.filter((m) => m.provider_key === p);
+                const found = mine.filter((m) => !needle || [m.display_name, m.model_key].some((v) => String(v || '').toLowerCase().includes(needle)))
+                    .map((m) => ({ model: m, pending: waiting ? counts.get(m.model_key) || 0 : null }))
+                    .sort((a, b) => rankOf(routeOf({ provider: owner, model: a.model, pending: a.pending, env: {} })) - rankOf(routeOf({ provider: owner, model: b.model, pending: b.pending, env: {} }))
+                        || (a.model.model_key < b.model.model_key ? -1 : 1));
+                const pages = Math.max(1, Math.ceil(found.length / perPage));
+                const at = Math.min(pages, page);
+                const rows = found.slice((at - 1) * perPage, at * perPage);
+                reads.rows += rows.length;
+                return { rows, total: mine.length, found: found.length, page: at, pages };
             },
             async modelCounts() {
                 const by = new Map();
@@ -61,7 +86,6 @@ function catalogue() {
 t.test('normal paging, search, ranking and the unpaged read', async () => {
     assert.strictEqual(perPageOf(undefined), null);
     assert.strictEqual(perPageOf('500'), 100);
-    assert.deepStrictEqual(pageModels([], { perPage: 60, routeOf: () => null }).models, []);
     const s = await serve(catalogue());
     try {
         // Without per_page: the whole catalogue, unchanged for today's Exchange.
@@ -110,7 +134,8 @@ t.test('bounded-read-and-size: a 50-row page reads only its provider, and a malf
         const page = await s.get('?per_page=50&provider=small');
         assert.deepStrictEqual([page.provider, page.models.length, page.total], ['small', 50, 50]);
         assert.deepStrictEqual(page.providers, [{ key: 'bulk', count: 12000, waiting: false }, { key: 'small', count: 50, waiting: false }]);
-        assert.deepStrictEqual(s.reads.listModels, ['small'], 'only the chosen provider is read, never the whole catalogue');
+        assert.deepStrictEqual(s.reads.listModels, [], 'no model list is read, only the page');
+        assert.deepStrictEqual(s.reads.pages.map((x) => [x.provider, x.page, x.perPage]), [['small', 1, 50]]);
         assert.strictEqual(s.reads.rows, 50, 'the 12,000 rows of the other provider are not read');
 
         // A size that is not a whole number from 1 up is refused, never answered with the whole catalogue.
@@ -121,7 +146,7 @@ t.test('bounded-read-and-size: a 50-row page reads only its provider, and a malf
         }
         const twice = await s.raw('?per_page=10&per_page=20');
         assert.strictEqual(twice.status, 422, 'a repeated per_page is refused');
-        assert.deepStrictEqual(s.reads.listModels, ['small'], 'no refused request read a model');
+        assert.deepStrictEqual([s.reads.listModels, s.reads.pages.length], [[], 1], 'no refused request read a model');
     } finally { await s.close(); }
 });
 
@@ -231,6 +256,95 @@ t.test('waiting-over-cap-and-unavailable (database): counts past 500 waiting cha
         assert.strictEqual(opened.body.route.pending_prices, 0);
         assert.strictEqual((await h.priceBook.changes({ status: 'pending', provider: 'capped', limit: 10 })).length, 0);
     } finally { await h.stop(); }
+});
+
+t.test('large-selected-provider-first-later-search-ties (database): a 50-row page of a 12,000-model provider is ranked and cut in storage', async () => {
+    const READ = token('console', ['ai.usage.read']);
+    const h = await boot({ env: { TEST_HUGE_KEY: 'test-only-key' } });
+    const db = h.db;
+    const query = db.query;
+    try {
+        await h.registry.upsertProvider({ key: 'huge', display_name: 'Huge test', kind: 'openai', status: 'active', base_url: 'https://api.example.test/v1',
+            auth_mode: 'bearer', secret_ref: 'env:TEST_HUGE_KEY', capabilities: ['chat'], provider_access: 'UNVERIFIED' }, { actor: 'test' });
+        // 12,000 models; per thousand, one of each route gate: 003 switched off, 005 gone from the provider's list, 007 a
+        // kind not offered, 013 no in price, 021 a negative out price and 017 an owner override with no out price (not
+        // routed); 011 no in price but the owner's override supplies one and 019 an empty missing_since (both live).
+        await db.prepare(`INSERT INTO models (provider_key, model_key, display_name, type, status, cost_in_per_mtok, cost_out_per_mtok, metadata, created_at, updated_at)
+            SELECT 'huge', 'm-' || lpad(g::text, 5, '0'), 'Huge Model ' || g,
+                CASE WHEN g % 1000 = 7 THEN 'video' ELSE 'chat' END,
+                CASE WHEN g % 1000 = 3 THEN 'disabled' ELSE 'active' END,
+                CASE WHEN g % 1000 IN (11, 13) THEN NULL ELSE 1 END,
+                CASE WHEN g % 1000 = 21 THEN -1 ELSE 3 END,
+                CASE g % 1000 WHEN 5 THEN '{"missing_since":"2026-12-01T00:00:00Z","listed":false}'
+                    WHEN 11 THEN '{"owner_override":{"cost":{"in_per_mtok":2},"reason":"test"}}'
+                    WHEN 17 THEN '{"owner_override":{"cost":{"out_per_mtok":null},"reason":"test"}}'
+                    WHEN 19 THEN '{"missing_since":""}' ELSE '{}' END,
+                '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+            FROM generate_series(0, 11999) AS g`).run();
+        // Waiting prices: late in key order (m-11995), on a switched-off model (m-00003) and three on one model (m-05000).
+        await db.prepare(`INSERT INTO price_changes (id, provider_key, model_key, field, old_price, new_price, change_pct, source, checked_at, status, created_at)
+            SELECT 'pc_huge_' || i, 'huge', k, 'in_per_mtok', 1, 2, 1, 'https://api.example.test/pricing', '2026-12-01', 'pending', '2026-12-02T00:00:00Z'
+            FROM (VALUES (1, 'm-11995'), (2, 'm-00003'), (3, 'm-05000'), (4, 'm-05000'), (5, 'm-05000')) AS v(i, k)`).run();
+
+        // What every statement hands back while the pages are read: the most model rows (rows with a model_key), and
+        // the most rows of any kind (the provider list and the per-provider counts are small).
+        let modelRows = 0;
+        let anyRows = 0;
+        db.query = async function spied(...args) {
+            const r = await query.apply(this, args);
+            const rows = (r && r.rows) || [];
+            anyRows = Math.max(anyRows, rows.length);
+            if (rows.some((row) => row && Object.prototype.hasOwnProperty.call(row, 'model_key'))) modelRows = Math.max(modelRows, rows.length);
+            return r;
+        };
+        const get = async (qs) => {
+            const res = await request(h.base, 'GET', `/api/v1/admin/console/models?${qs}`, { tok: READ });
+            assert.strictEqual(res.status, 200, res.text);
+            return res.body;
+        };
+        const first = await get('per_page=50&provider=huge');
+        const third = await get('per_page=50&provider=huge&page=3');
+        const last = await get('per_page=50&provider=huge&page=999');
+        const search = [];
+        for (let at = 1; at <= 4; at++) search.push(await get(`per_page=4&provider=huge&q=${encodeURIComponent('HUGE model 1199')}&page=${at}`));
+        db.query = query;
+        assert.ok(modelRows > 0 && modelRows <= 50, `no statement read more models than the page (most ${modelRows})`);
+        assert.ok(anyRows < 1000, `no statement read the provider's 12,000 rows (most ${anyRows})`);
+
+        // The reference: every model's route (offers.routeOf), ranked (rankOf), ties in key order.
+        const owner = await h.registry.getProvider('huge');
+        const waiting = new Map([['m-11995', 1], ['m-00003', 1], ['m-05000', 3]]);
+        const ranked = (await h.registry.listModels({ provider: 'huge' }))
+            .map((m) => ({ key: m.model_key, name: m.display_name, rank: rankOf(routeOf({ provider: owner, model: m, pending: waiting.get(m.model_key) || 0, env: h.env })) }))
+            .sort((a, b) => a.rank - b.rank || (a.key < b.key ? -1 : 1));
+        assert.strictEqual(ranked.length, 12000);
+        const keys = (body) => body.models.map((m) => m.model_key);
+
+        // The first page: the waiting ones first (switched off or not), then the not-routed ones, in key order.
+        assert.deepStrictEqual([first.provider, first.total, first.found, first.page, first.pages, first.per_page, first.pending_known], ['huge', 12000, 12000, 1, 240, 50, true]);
+        assert.deepStrictEqual(keys(first), ranked.slice(0, 50).map((r) => r.key));
+        assert.deepStrictEqual(keys(first).slice(0, 3), ['m-00003', 'm-05000', 'm-11995']);
+        assert.deepStrictEqual(first.models.slice(0, 3).map((m) => m.route.pending_prices), [1, 3, 1]);
+        assert.ok(first.models.slice(3).every((m) => !m.route.live && m.route.pending_prices === 0), 'then the models not routed');
+        assert.deepStrictEqual(first.providers.find((p) => p.key === 'huge'), { key: 'huge', count: 12000, waiting: true });
+
+        // A later page and the last one continue the same order, with no row repeated or dropped.
+        assert.deepStrictEqual(keys(third), ranked.slice(100, 150).map((r) => r.key));
+        assert.ok(third.models.every((m) => m.route.live), 'past the not-routed ones, the live ones');
+        assert.deepStrictEqual([last.page, last.pages], [240, 240]);
+        assert.deepStrictEqual(keys(last), ranked.slice(11950).map((r) => r.key));
+
+        // A search (ASCII case-insensitive) narrows before the cut; its ties stay in key order across pages.
+        const matching = ranked.filter((r) => r.name.toLowerCase().includes('huge model 1199'));
+        assert.strictEqual(matching.length, 11);
+        assert.deepStrictEqual(search.map((b) => [b.total, b.found, b.page, b.pages, b.q]), [[12000, 11, 1, 3, 'HUGE model 1199'], [12000, 11, 2, 3, 'HUGE model 1199'], [12000, 11, 3, 3, 'HUGE model 1199'], [12000, 11, 3, 3, 'HUGE model 1199']]);
+        assert.deepStrictEqual(search.slice(0, 3).flatMap(keys), matching.map((r) => r.key));
+        assert.strictEqual(keys(search[0])[0], 'm-11995', 'the waiting one leads the search too');
+        assert.deepStrictEqual(keys(search[3]), keys(search[2]), 'a page past the end is the last page');
+    } finally {
+        db.query = query;
+        await h.stop();
+    }
 });
 
 t.run();
