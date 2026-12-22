@@ -123,7 +123,9 @@ const envelopeOf = (e) => (typeof e === 'string' ? JSON.parse(e) : e) || {};
 /**
  * A run's readings for its explain, in the order of `usageSampleIds` (the keys linked on the run):
  * [{ idempotency_key, state, attempts, queued_at, sent_at, rejected_at, next_attempt_at, last_error,
- * free_allowance_used? }]. A sent row the relay has pruned reads { state: 'sent', pruned: true }.
+ * free_allowance_used? }]. A key with no row reads { state: 'unknown', delivery: 'unknown', missing: true }: the
+ * relay prunes rows it sent, but expireUnsent() also removes readings Billing never took, so a missing row is no
+ * acknowledgement and is never read as sent (plan 260).
  */
 async function readingsFor(db, usageSampleIds) {
   const ids = (Array.isArray(usageSampleIds) ? usageSampleIds : usageSampleIds ? [usageSampleIds] : []).filter(Boolean);
@@ -132,7 +134,7 @@ async function readingsFor(db, usageSampleIds) {
   const byId = new Map(rows.map((r) => [r.event_id, r]));
   return ids.map((id) => {
     const r = byId.get(id);
-    if (!r) return { idempotency_key: id, state: 'sent', delivery: 'sent', pruned: true };
+    if (!r) return { idempotency_key: id, state: 'unknown', delivery: 'unknown', missing: true };
     const state = stateOf(r);
     const out = { idempotency_key: r.event_id, state, delivery: deliveryOf(r), attempts: Number(r.attempts), queued_at: isoOrNull(r.created_at), sent_at: isoOrNull(r.sent_at), rejected_at: isoOrNull(r.rejected_at),
       next_attempt_at: state === 'queued' ? isoOrNull(r.next_attempt_at) : null, last_error: r.last_error || null };

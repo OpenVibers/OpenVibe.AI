@@ -8,6 +8,14 @@ const { consoleDataRouter } = require('../server/api/console-data');
 const secret = 'sk-console-secret-not-in-json';
 const saved = [];
 const audit = [];
+const logged = [];
+// partial-usage-outage: the usage aggregate (quotas.usage) is healthy; db has no prepare(), so the Billing readings
+// panel fails, and the free allowance panel answers or fails as `freeDown` says.
+let freeDown = false;
+const quotas = {
+    async usage() { return [{ day: '2026-12-21', requester: 'service:live', workflow_key: 'ai.generate', provider_key: 'seam', model_key: 'm1', requests: 3, tokens_in: 30, tokens_out: 60, tokens_cached: 0, cost_usd: 0.25 }]; },
+    freeAllowance: { async current() { if (freeDown) throw new Error('free_allowance_usage read failed'); return []; } },
+};
 const app = express();
 const auth = { requireCap: () => (req, _res, next) => { req.principal = { sub: 'svc:exchange' }; req.ov = { traceId: 'trace-test' }; next(); } };
 app.use(consoleDataRouter({
@@ -16,7 +24,8 @@ app.use(consoleDataRouter({
         async listModels() { return []; },
         async getProvider(key) { return key === 'openai' ? { key, base_url: 'https://api.openai.com/v1' } : null; },
         async upsertProvider(provider) { return provider; }, async audit(...args) { audit.push(args); },
-    }, pool: {}, quotas: {}, cache: {}, runs: {}, auth,
+    }, pool: {}, quotas, cache: {}, runs: {}, auth,
+    log: { log() {}, info() {}, warn() {}, error(m) { logged.push(String(m)); } },
         ops: { async providerView(p) { return { key: p.key, credentials: 'configured', secret_ref: p.secret_ref }; } },
     vault: { async put(key, value) { saved.push([key, value]); } },
     settings: { providerKeys: { async setOrigin() {} } },
@@ -58,6 +67,21 @@ app.use(consoleDataRouter({
         assert.strictEqual(created.status, 200, createdText);
         assert.ok(!createdText.includes(secret));
         assert.deepStrictEqual(saved[1], ['custom-ai', secret]);
+        // partial-usage-outage: a failed supplemental panel never takes the usage totals down, and reads unavailable,
+        // which an empty panel (no free allowance used) never does.
+        let usage = await fetch(`${base}/api/v1/admin/console/usage`);
+        let data = await usage.json();
+        assert.strictEqual(usage.status, 200, JSON.stringify(data));
+        assert.deepStrictEqual([data.total.requests, data.total.tokens_out, data.total.cost_usd], [3, 60, 0.25], 'the aggregate survives');
+        assert.deepStrictEqual(data.panels, { billing_readings: 'unavailable', free_allowance: 'ok' });
+        assert.deepStrictEqual([data.billing_readings, data.free_allowance], [null, []], 'unavailable is null; an empty panel is []');
+        freeDown = true;
+        usage = await fetch(`${base}/api/v1/admin/console/usage`);
+        data = await usage.json();
+        assert.strictEqual(usage.status, 200, JSON.stringify(data));
+        assert.strictEqual(data.total.requests, 3);
+        assert.deepStrictEqual([data.panels.free_allowance, data.free_allowance], ['unavailable', null]);
+        assert.ok(logged.some((m) => m.includes('usage panel free_allowance failed')) && !logged.some((m) => m.includes('free_allowance_usage read failed')), JSON.stringify(logged));
     } finally { await new Promise((resolve) => server.close(resolve)); }
-    process.stdout.write('console-data: metadata reads and secret-safe key writes passed\n');
+    process.stdout.write('console-data: metadata reads, secret-safe key writes and partial-usage-outage passed\n');
 })().catch((err) => { process.stderr.write(`${err.stack || err}\n`); process.exitCode = 1; });

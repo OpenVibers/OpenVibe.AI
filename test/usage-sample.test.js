@@ -223,6 +223,22 @@ t.test('a reading Billing never took expires with its run; sent, refused and rec
     assert.strictEqual(await usageSamples.expireUnsent(h.db, { days: 0, now }), 0, 'no retention configured: nothing goes');
 });
 
+t.test('missing-vs-acknowledged: a reading with no outbox row is unknown, never sent; a sent row stays sent', async () => {
+    // A row Billing acknowledged (sent_at set) and one the retention removed unsent (the expire test above).
+    const [sent, gone] = await usageSamples.readingsFor(h.db, ['ai:run_old_sent:0:in', 'ai:run_old:0:in']);
+    assert.deepStrictEqual([sent.state, sent.delivery], ['sent', 'sent']);
+    assert.deepStrictEqual(gone, { idempotency_key: 'ai:run_old:0:in', state: 'unknown', delivery: 'unknown', missing: true });
+    // The same through a run's explain: Billing is down, the reading waits, then expires with its run unsent.
+    b.refuse = false; b.fail = true;
+    const r = await request(h.base, 'POST', '/api/v1/generate', { tok: live, body: { prompt: 'never acknowledged', options: { cache: false } } });
+    assert.strictEqual(r.status, 201, r.text);
+    assert.ok(await usageSamples.expireUnsent(h.db, { days: 1, now: Date.now() + 2 * 86400000 }) >= 3);
+    const us = (await request(h.base, 'GET', `/api/v1/runs/${r.body.run.id}`, { tok: live })).body.run.explain.usage_readings;
+    assert.strictEqual(us.length, 3);
+    assert.ok(us.every((u) => u.state === 'unknown' && u.delivery === 'unknown' && u.missing === true && !u.sent_at), JSON.stringify(us));
+    assert.ok(!b.got.some((s) => s.idempotency_key.startsWith(`ai:${r.body.run.id}:`)), 'Billing never took it');
+});
+
 t.test('shutdown', async () => { usageSamples._reset(); await h.stop(); await seam.close(); });
 
 t.run();

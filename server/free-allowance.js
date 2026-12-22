@@ -109,7 +109,15 @@ function createFreeAllowance(db, { cardsFor, clock = { now: () => Date.now() }, 
 
     /**
      * Free used and remaining in the current periods, for the staff console (never a public page: rows are per
-     * subject). Rows: { subject, provider, metric, period_start, period_end, free_used, free_allowance, remaining, resets }.
+     * subject). Rows: { subject, provider, metric, period_start, period_end, free_used, free_allowance, bonus,
+     * remaining, resets }, read on the card's terms as they stand, the way claim() would count the next tokens:
+     * - only the row of the card's current period: a row from earlier terms (the reset period or effective_from
+     *   changed) is no longer what claim() counts, so it is left out instead of shown under the new terms;
+     * - free_allowance is the effective cap: the card's allowance plus the kudos bonus on output (as claim()), with
+     *   the bonus apart in `bonus`;
+     * - unknown is said, never guessed: with no card for the row, free_allowance, bonus and remaining are null and
+     *   resets is 'unknown'; when the bonus cannot be read, bonus, free_allowance and remaining are null.
+     * resets is day, month or never (a 'none' card: a one-time allowance whose period_end is not a date).
      */
     async function current({ now = clock.now(), limit = 200 } = {}) {
         const rows = await db.prepare(`SELECT subject, provider, metric, period_start, period_end, free_used FROM free_allowance_usage
@@ -118,12 +126,22 @@ function createFreeAllowance(db, { cardsFor, clock = { now: () => Date.now() }, 
         const out = [];
         for (const r of rows) {
             const i = r.metric.indexOf(':');
-            const cards = await cardsFor(r.provider, i < 0 ? null : r.metric.slice(i + 1));
-            const c = cards && cards[byKind[i < 0 ? r.metric : r.metric.slice(0, i)]];
-            const cap = c ? Number(c.free_allowance) || 0 : 0;
-            // resets: day, month or never (a 'none' card: a one-time allowance whose period_end is NEVER, not a date).
-            const resets = c ? (c.reset_period === 'none' ? 'never' : c.reset_period || 'month') : (Number(r.period_end) >= NEVER ? 'never' : null);
-            out.push({ ...r, period_start: Number(r.period_start), period_end: Number(r.period_end), free_used: Number(r.free_used), free_allowance: cap, remaining: Math.max(0, cap - Number(r.free_used)), resets });
+            const kind = byKind[i < 0 ? r.metric : r.metric.slice(0, i)];
+            const used = Number(r.free_used);
+            const row = { ...r, period_start: Number(r.period_start), period_end: Number(r.period_end), free_used: used };
+            let cards = null;
+            try { cards = await cardsFor(r.provider, i < 0 ? null : r.metric.slice(i + 1)); } catch { cards = null; }
+            const c = cards && kind ? cards[kind] : null;
+            if (!c) { out.push({ ...row, free_allowance: null, bonus: null, remaining: null, resets: 'unknown' }); continue; }
+            const p = periodFor(c, now);
+            if (row.period_start !== p.start) continue;   // earlier terms: claim() counts another row now
+            let bonus = 0;
+            if (kind === 'out' && bonusFor) {
+                try { bonus = Math.max(0, Math.floor(Number(await bonusFor(r.subject)) || 0)); } catch { bonus = null; }
+            }
+            const cap = bonus == null ? null : Math.floor(Number(c.free_allowance) || 0) + bonus;
+            out.push({ ...row, period_end: p.end, free_allowance: cap, bonus, remaining: cap == null ? null : Math.max(0, cap - used),
+                resets: c.reset_period === 'none' ? 'never' : c.reset_period === 'day' ? 'day' : 'month' });
         }
         return out;
     }

@@ -140,9 +140,19 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         if (section === 'quotas') return { quotas: await quotas.list(), current: await quotas.counters() };
         if (section === 'usage') {
             const { filters, form, bad } = q.parseUsageFilters(req.query, clock.now());
+            const report = await q.usageReport(quotas, filters);
             // Billing readings by where they are (sending, held in AI, retrying, refused) and the free allowance with how it resets (plan 260).
-            return { ...await q.usageReport(quotas, filters), filters: form, invalid_filters: bad,
-                billing_readings: await usageSamples.deliveryReport(db), free_allowance: quotas.freeAllowance ? await quotas.freeAllowance.current({ now: clock.now() }) : [] };
+            // Each is a supplemental panel: one that fails never takes the usage totals down with it, and reads null with
+            // `panels.<name>` 'unavailable' (or 'off' when this host has no free allowance), never as an empty list.
+            const panels = {};
+            const panel = async (name, fn) => {
+                if (!fn) { panels[name] = 'off'; return null; }
+                try { const v = await fn(); panels[name] = 'ok'; return v; }
+                catch (err) { log.error(`[console-json] usage panel ${name} failed (${err && err.code || 'ai.internal'})`); panels[name] = 'unavailable'; return null; }
+            };
+            const billingReadings = await panel('billing_readings', () => usageSamples.deliveryReport(db));
+            const freeAllowance = await panel('free_allowance', quotas.freeAllowance ? () => quotas.freeAllowance.current({ now: clock.now() }) : null);
+            return { ...report, filters: form, invalid_filters: bad, billing_readings: billingReadings, free_allowance: freeAllowance, panels };
         }
         if (section === 'cache') return { cache: await cache.stats() };
         if (section === 'audit') {
