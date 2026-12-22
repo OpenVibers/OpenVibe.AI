@@ -190,6 +190,111 @@ t.test('recovery rechecks workflow access and refuses archived versions and orph
     await h.registry.upsertProvider({ key: 'private-local', metadata: { local: true, paid: false, billing_profile: 'free', delay_ms: 150 } }, { actor: 'test' });
 });
 
+// The tier holds (server/govern.js) live outside the database, so a rolled-back transaction cannot take them back.
+// Stand in for them: every hold names its run and the money context it was admitted with, until it is released.
+function watchHolds() {
+    const realAdmit = h.tiers.admit;
+    const realRelease = h.tiers.release;
+    const open = new Set();
+    const admitted = [];
+    h.tiers.admit = async (ctx, runId) => {
+        const hold = { ids: { 'ai-token': [], 'ai-usd': [] }, runId, maxCostNano: ctx.maxCostNano == null ? null : String(ctx.maxCostNano) };
+        open.add(hold);
+        admitted.push(hold);
+        return hold;
+    };
+    h.tiers.release = async (hold) => { if (hold) open.delete(hold); };
+    return { open, admitted, restore: () => { h.tiers.admit = realAdmit; h.tiers.release = realRelease; } };
+}
+const cancelledRun = async (body) => {
+    await h.registry.upsertProvider({ key: 'private-local', metadata: { local: true, paid: false, billing_profile: 'free', delay_ms: 2000 } }, { actor: 'test' });
+    try {
+        const first = await request(h.base, 'POST', '/api/v1/runs', { tok: CAP, body });
+        assert.strictEqual(first.status, 202, first.text);
+        assert.strictEqual((await request(h.base, 'POST', `/api/v1/runs/${first.body.run.id}/cancel`, { tok: CAP })).body.run.status, 'cancelled');
+        return first.body.run.id;
+    } finally {
+        await h.registry.upsertProvider({ key: 'private-local', metadata: { local: true, paid: false, billing_profile: 'free', delay_ms: 150 } }, { actor: 'test' });
+    }
+};
+
+// An earlier test made a retaining v2 the active version: the tests below name the no-retention v1.
+t.test('a recovery whose transaction rolls back leaves no tracked input, no tier hold and no used budget', async () => {
+    const input = { site: 'blog', url: 'https://openvibe.blog/p/rollback', revision: 'rev-rb1', title: 'Rollback', text: 'ROLLBACK PAGE TEXT WebRTC' };
+    const oldId = await cancelledRun({ workflow: 'network.term_discovery', version: 1, input, idempotency_key: 'term-discovery:rollback-1', data_policy: 'private' });
+    const holds = watchHolds();
+    // A deferred constraint trigger refuses the recovery row at COMMIT: create() has returned inside the transaction,
+    // and only then does the transaction roll back.
+    await h.db.exec(`CREATE FUNCTION ov_test_refuse_recovery() RETURNS trigger LANGUAGE plpgsql AS $f$
+        BEGIN IF NEW.retry_of = '${oldId}' THEN RAISE EXCEPTION 'test: recovery commit refused'; END IF; RETURN NEW; END $f$`);
+    await h.db.exec(`CREATE CONSTRAINT TRIGGER ov_test_refuse_recovery AFTER INSERT ON runs DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION ov_test_refuse_recovery()`);
+    try {
+        const refused = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input } });
+        assert.ok(refused.status >= 500, refused.text);
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs WHERE retry_of = ?').get(oldId)).n, 0, 'no recovery run committed');
+        for (const runId of h.runs.inflight.keys()) {
+            assert.ok(await h.db.prepare('SELECT 1 AS x FROM runs WHERE id = ?').get(runId), `run ${runId} is tracked in memory (with its input) but was never committed`);
+        }
+        const tried = holds.admitted.filter((x) => x.runId !== oldId);
+        assert.strictEqual(tried.length, 1, 'the recovery took one tier hold');
+        assert.ok(!holds.open.has(tried[0]), 'the rolled-back recovery gave its tier hold back');
+        assert.strictEqual(await h.db.prepare('SELECT used FROM run_recovery_budgets WHERE root_id = ?').get(oldId), undefined, 'the recovery budget is not used');
+    } finally {
+        await h.db.exec('DROP TRIGGER ov_test_refuse_recovery ON runs');
+        await h.db.exec('DROP FUNCTION ov_test_refuse_recovery()');
+        holds.restore();
+    }
+    const recovered = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input } });
+    assert.strictEqual(recovered.status, 201, recovered.text);
+    assert.strictEqual(recovered.body.run.status, 'succeeded', JSON.stringify(recovered.body.run.error));
+    assert.strictEqual((await h.db.prepare('SELECT used FROM run_recovery_budgets WHERE root_id = ?').get(oldId)).used, 1, 'the committed recovery used one');
+});
+
+t.test('a recovery keeps the caller\'s explicit cost ceiling', async () => {
+    const input = { site: 'blog', url: 'https://openvibe.blog/p/ceiling', revision: 'rev-cap1', title: 'Ceiling', text: 'Tailscale Funnel' };
+    const holds = watchHolds();
+    try {
+        const oldId = await cancelledRun({ workflow: 'network.term_discovery', version: 1, input, idempotency_key: 'term-discovery:ceiling-1', data_policy: 'private', max_cost_usd: '0.0004' });
+        assert.strictEqual(holds.admitted.find((x) => x.runId === oldId).maxCostNano, '400000', 'the first run is bound by the ceiling');
+        const recovered = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input } });
+        assert.strictEqual(recovered.status, 201, recovered.text);
+        const hold = holds.admitted.find((x) => x.runId === recovered.body.run.id);
+        assert.ok(hold, 'the recovery was admitted');
+        assert.strictEqual(hold.maxCostNano, '400000', 'the recovery is bound by the same ceiling');
+    } finally { holds.restore(); }
+});
+
+t.test('with both debug flags on, no-retention keeps no page text on the first run or the recovery', async () => {
+    h.config.debugRawLog = true;
+    try {
+        const input = { site: 'blog', url: 'https://openvibe.blog/p/debug', revision: 'rev-d1', title: 'Debug', text: 'DEBUG PAGE TEXT WebRTC' };
+        const body = { workflow: 'network.term_discovery', version: 1, input, idempotency_key: 'term-discovery:debug-1', data_policy: 'private', options: { debug: true } };
+        const keptNothing = async (runId) => {
+            const row = await h.db.prepare('SELECT input, options FROM runs WHERE id = ?').get(runId);
+            assert.ok(!row.input.includes('DEBUG PAGE TEXT'), 'the run keeps no page text');
+            assert.strictEqual(JSON.parse(row.options).input_retained, false);
+            assert.strictEqual(JSON.parse(row.options).debug, false);
+            const logged = await h.db.prepare('SELECT debug_prompt, debug_response FROM requests WHERE run_id = ?').all(runId);
+            assert.ok(logged.length > 0, 'the provider call was logged');
+            assert.ok(logged.every((r) => r.debug_prompt == null && r.debug_response == null), 'the request log keeps no raw prompt or answer');
+        };
+        const first = await request(h.base, 'POST', '/api/v1/runs?wait=10000', { tok: CAP, body });
+        assert.strictEqual(first.status, 201, first.text);
+        assert.strictEqual(first.body.run.status, 'succeeded', JSON.stringify(first.body.run.error));
+        await keptNothing(first.body.run.id);
+
+        const recoverInput = { ...input, revision: 'rev-d2' };
+        const oldId = await cancelledRun({ ...body, input: recoverInput, idempotency_key: 'term-discovery:debug-2' });
+        const cancelled = await h.db.prepare('SELECT input, options FROM runs WHERE id = ?').get(oldId);
+        assert.ok(!cancelled.input.includes('DEBUG PAGE TEXT'));
+        const recovered = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input: recoverInput } });
+        assert.strictEqual(recovered.status, 201, recovered.text);
+        assert.strictEqual(recovered.body.run.status, 'succeeded', JSON.stringify(recovered.body.run.error));
+        await keptNothing(recovered.body.run.id);
+    } finally { h.config.debugRawLog = false; }
+});
+
 t.test('cleanup', async () => { await h.stop(); });
 
 t.run();
