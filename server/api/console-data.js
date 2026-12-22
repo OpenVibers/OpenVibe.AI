@@ -10,6 +10,7 @@ const poolSeed = require('../providers/pool-seed');
 const gpuCatalog = require('../gpu/catalog');
 const { tokenCosts } = require('../gpu/token-cost');
 const aliasPlan = require('../routing/alias-plan');
+const { capCoverage } = require('../budget/cap-coverage');
 
 /** Read-only JSON read models for Exchange's owner console. Every query is bounded and the query module redacts runs. */
 /** A provider key a credit record may name: Anthropic, OpenAI or any catalogued or registered provider (a lowercase key). */
@@ -161,6 +162,9 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         // Plan credits (12-13): each provider's monthly plan credit, what it spent this cycle and today, and today's pace.
         if (section === 'credits') return { credits: await ownerConfig.creditStates(),
             providers: (await registry.listProviders()).filter((p) => p.status === 'active').map((p) => ({ key: p.key, display_name: p.display_name || p.key })) };
+        // What each spend cap really holds (plan item 36): read only, it never sets or raises a cap.
+        if (section === 'cap-coverage') return capCoverage({ providers: await registry.listProviders(), providerCaps: await ownerConfig.getCaps(),
+            routeCaps: await db.prepare('SELECT task_kind, monthly_cap_usd FROM task_kind_caps').all().catch(() => []), routes: await registry.listRoutes() });
         if (section === 'owner-inference') {
             const providers = await registry.listProviders();
             const caps = await ownerConfig.getCaps();

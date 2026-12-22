@@ -1012,6 +1012,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
+| A spend cap claims only what it holds: a provider cap holds its own provider (not another on the same key), keys of one company only "may" share a project, a Setup cap counts its route and aliases and names same-work routes it leaves out; the read writes nothing and never shows a key | `test/cap-coverage.test.js` |
 | 402/insufficient-quota opens the long exhausted circuit, never retries, fails over, then `ai.resting` | `test/provider-exhausted.test.js` |
 | Every provider error shape maps to balance/auth/rate_limit/transient/request; per-offer circuits, 30 s doubling backoff, persistence, key reset, catalogue status and the owner alert | `test/provider-circuits.test.js` |
 | An alias's routing plan (`GET /api/v1/admin/console/aliases/:alias/route`): the order and why, no provider request, no table changed (incumbents, metrics, circuits, request log, usage, runs), a dry-run evidence decision equal to the real one, the real call answering from the plan's first eligible offer, staff only | `test/explain-route.test.js` |
