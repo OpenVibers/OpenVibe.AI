@@ -395,6 +395,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // AL3: the advisor is off unless this run asked for it. Parsed before the input hash, so a different
         // advisor policy is a different run and never replays another policy's answer.
         const advisorPolicy = advisor.policy(body, wf);
+        // A capped run spends only through its own physical-attempt budget; an advisor call would be a separate paid
+        // ai.chat run outside max_cost_usd and outside the parent's physical_cost, so a capped run cannot ask for one.
+        if (strictCost && advisorPolicy.enabled) throw new AiError(422, 'input.invalid', 'capped completions cannot use the advisor: its calls would be charged outside max_cost_usd');
         const inputJson = stableStringify(input);
         if (Buffer.byteLength(inputJson) > config.runs.maxInputBytes) throw new AiError(413, 'input.too_large', `input is larger than ${config.runs.maxInputBytes} bytes`);
         const v = schemas.validate(wf.input_schema, input);
@@ -1646,6 +1649,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const opts = parseJson(row.options, {});
         const policy = opts.advisor_policy;
         if (!policy || !policy.enabled) throw new AiError(403, 'advisor.not_enabled', 'this run did not ask for an advisor; send advisor: true when it is created');
+        if (opts.strict_cost_cap_nano != null) throw new AiError(409, 'advisor.not_enabled', 'a capped run cannot buy advice outside its max_cost_usd');
         const transcript = advisor.transcript(body.transcript);
         const question = body.question == null ? '' : String(body.question).trim();
         if (question.length > 4000) throw new AiError(422, 'input.invalid', 'question is at most 4000 characters');

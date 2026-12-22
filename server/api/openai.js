@@ -164,9 +164,9 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         if (db && req.principal.kind === 'user') {
             try { b = await require('../exchange/compat-presets').createCompatPresets(db).expand(req.principal.subject.id, b, 'openai'); } catch (err) { return res.status(err.status || 400).json({ error: { message: err.message, code: err.code } }); }
         }
-        if (strictCost && (b.max_cost_usd == null || b.stream === true || b.files != null || b.output_file != null ||
+        if (strictCost && (b.max_cost_usd == null || b.stream === true || b.files != null || b.output_file != null || (b.advisor != null && b.advisor !== false) ||
             (Array.isArray(b.messages) && b.messages.some(m => Array.isArray(m?.content) && m.content.some(part => part?.type !== 'text'))))) {
-            return openaiError(res, 400, 'capped completions require max_cost_usd and non-streaming text without file processing', 'input.invalid');
+            return openaiError(res, 400, 'capped completions require max_cost_usd and non-streaming text without file processing or an advisor', 'input.invalid');
         }
         if (!Array.isArray(b.messages) || !b.messages.length) return openaiError(res, 400, 'messages must be a non-empty array', 'input.invalid');
         if (b.n != null && Number(b.n) !== 1) return openaiError(res, 400, 'n must be 1', 'input.invalid');

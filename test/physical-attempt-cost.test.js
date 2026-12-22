@@ -240,6 +240,29 @@ async function main() {
             assert.equal(summary(r).spent_nano_usd, '400');
             assert.equal((await usageEvent(runId(r))).charged_usd, 0.0000004);
         });
+        await check('a capped run cannot buy advisor calls outside max_cost_usd', async () => {
+            await pin({ provider: 'tiny', model: 'fixture-tiny' });
+            const before = snapshot();
+            const routed = await post({ max_cost_usd: '0.001', advisor: true });
+            assert.equal(routed.status, 400, routed.text);
+            assert.equal(routed.body.error.code, 'input.invalid');
+            await assert.rejects(h.runs.create({ workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'hi' }], max_cost_usd: '0.001' },
+                advisor: true }, { kind: 'service', sub: 'svc:actor', subject: { type: 'service', id: 'actor' }, ns: ['*'] }, { strictCost: true }),
+            err => err.status === 422 && err.code === 'input.invalid' && /advisor/.test(err.message));
+            assert.deepEqual(snapshot(), before, 'no hold and no provider request');
+            const r = await post({ max_cost_usd: '0.001' });
+            assert.equal(r.status, 200, r.text);
+            // A capped row that carries an advisor policy (written before this refusal existed) still cannot spend on advice.
+            const row = await h.db.prepare('SELECT options FROM runs WHERE id = ?').get(runId(r));
+            await h.db.prepare('UPDATE runs SET options = ? WHERE id = ?').run(JSON.stringify({ ...JSON.parse(row.options),
+                advisor_policy: { enabled: true, max_uses: 3, max_words: 100, effort: 'high' } }), runId(r));
+            const mid = snapshot();
+            const advice = await request(h.base, 'POST', `/api/v1/runs/${runId(r)}/advice`, { tok: app,
+                body: { transcript: [{ role: 'user', content: 'Write a polite greeting.' }], question: 'What next?' } });
+            assert.equal(advice.status, 409, advice.text);
+            assert.equal(advice.body.code, 'advisor.not_enabled');
+            assert.deepEqual(snapshot(), mid, 'advice sends nothing and holds nothing');
+        });
         for (const host of ['api.openvibe.exchange', 'ai.openvibe.services']) {
             await check(host + ' proxies the exact capped POST with the ordinary admission controls', async () => {
                 const conf = fs.readFileSync(path.join(__dirname, '../deploy/nginx', host + '.conf'), 'utf8');
