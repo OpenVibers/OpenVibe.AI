@@ -2,11 +2,13 @@
 /**
  * The guided setup API (OpenVibe.Network /admin/ai/setup): every step has a state, a price and a key
  * page; a key is written sealed and never echoed; a test call goes through the route's own placement;
- * route choices and monthly caps are stored; the recommended set fills the routes.
+ * route choices and monthly caps are stored; the recommended set fills the routes. A provider test names the saved
+ * revision it tested and refuses a saved key that does not open rather than test the settings file's key (plan 35).
  */
 const assert = require('assert');
 const crypto = require('crypto');
 const { boot, request, token, seamServer, suite } = require('./helpers');
+const { providerSecret } = require('../server/util');
 
 const t = suite('setup-api');
 const owner = token('network', ['ai.provider.manage']);
@@ -189,6 +191,72 @@ t.test('free AI by rank: shown, set by the owner, applied live, cleared back (20
 
     r = await request(h.base, 'PUT', '/api/v1/setup/allowances', { tok: owner, body: { streamer: null } });
     assert.strictEqual(Object.fromEntries(r.body.allowances.ranks.map((x) => [x.rank, x])).streamer.factor, 2, 'cleared back to its default');
+});
+
+t.test('a provider test names the saved revision it tested, and never lets the settings file key stand in for a saved key that does not open (plan 35)', async () => {
+    const FILE_KEY = 'made-up-file-key-FROM-THE-SETTINGS-FILE-77aa';
+    const GOOD_KEY = 'made-up-good-key-SAVED-IN-SETUP-5b31';
+    const BAD_KEY = 'made-up-bad-key-SAVED-IN-SETUP-c0d9';
+    const saved = await seamServer((body, req) => {
+        const auth = String(req.headers.authorization || '');
+        if (auth !== `Bearer ${FILE_KEY}` && auth !== `Bearer ${GOOD_KEY}`) return { status: 401, body: { error: { message: 'Incorrect API key provided' } } };
+        return { choices: [{ index: 0, message: { role: 'assistant', content: 'The AI setup is ready.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 9, completion_tokens: 6, total_tokens: 15 }, model: body.model };
+    });
+    const auths = [];
+    const handler = saved.handler;
+    saved.handler = (body, req) => { auths.push(String(req.headers.authorization || '')); return handler(body, req); };
+    h.env.SETUP_SAVED_KEY = FILE_KEY;
+    // Read the store each time: adding a provider's fields rebuilds it.
+    const revision = () => h.settings.providerKeys.store.revision();
+    const test = () => request(h.base, 'POST', '/api/v1/setup/providers/setup-saved/test', { tok: owner });
+    try {
+        await h.registry.upsertProvider({
+            key: 'setup-saved', display_name: 'Setup Saved', kind: 'openai', status: 'active', base_url: saved.url,
+            auth_mode: 'bearer', secret_ref: 'env:SETUP_SAVED_KEY', default_model: 'saved-model', capabilities: ['chat'],
+        }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'setup-saved', model_key: 'saved-model', type: 'chat', status: 'active' }, { actor: 'test' });
+
+        // The settings file's key alone: tested, and named as no saved revision.
+        let r = await test();
+        assert.strictEqual(r.status, 200, r.text);
+        assert.deepStrictEqual([r.body.tested, r.body.authorization, r.body.setup.current], [{ source: 'env', revision: null }, 'accepted', { revision: null, value: 'not_saved' }], r.text);
+
+        // A good key saved in Setup: that value is sent, and its revision is the one named.
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/setup-saved/key', { tok: owner, body: { key: GOOD_KEY } })).status, 200);
+        const goodAt = revision();
+        r = await test();
+        assert.strictEqual(r.status, 200, r.text);
+        assert.deepStrictEqual([r.body.tested, r.body.authorization, r.body.setup.current], [{ source: 'vault', revision: goodAt }, 'accepted', { revision: goodAt, value: 'in_use' }], `good at ${goodAt}: ${r.text}`);
+        assert.strictEqual(auths[auths.length - 1], `Bearer ${GOOD_KEY}`, 'the saved key reached the provider');
+
+        // A bad key saved in Setup: refused, tied to its own revision.
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/setup-saved/key', { tok: owner, body: { key: BAD_KEY } })).status, 200);
+        const badAt = revision();
+        assert.ok(badAt > goodAt);
+        r = await test();
+        assert.ok(r.status >= 400, r.text);
+        assert.strictEqual(r.body.code, 'setup.test_failed');
+        assert.deepStrictEqual([r.body.tested, r.body.authorization], [{ source: 'vault', revision: badAt }, 'refused'], `bad at ${badAt}: ${r.text}`);
+        assert.strictEqual(auths[auths.length - 1], `Bearer ${BAD_KEY}`);
+
+        // Moving the provider locks the saved bad key; the code would now send the file's good key. The test refuses
+        // instead of reporting the provider working, and sends nothing.
+        const moved = await request(h.base, 'PATCH', '/api/v1/providers/setup-saved', { tok: owner, body: { base_url: saved.url.replace('127.0.0.1', 'localhost') } });
+        assert.strictEqual(moved.status, 200, moved.text);
+        assert.strictEqual(providerSecret(await h.registry.getProvider('setup-saved'), h.env), FILE_KEY, 'the locked saved key falls back to the file key');
+        const sent = auths.length;
+        r = await test();
+        assert.strictEqual(r.status, 409, r.text);
+        assert.strictEqual(r.body.code, 'setup.key_locked');
+        assert.deepStrictEqual([r.body.tested, r.body.setup.current], [{ source: null, revision: null }, { revision: badAt, value: 'locked' }]);
+        assert.match(r.body.detail, new RegExp(`saved in Setup \\(revision ${badAt}\\) does not open, so nothing was tested and the server's settings file key was not tried in its place`));
+        assert.strictEqual(auths.length, sent, 'nothing was sent to the provider');
+        for (const k of [FILE_KEY, GOOD_KEY, BAD_KEY]) assert.ok(!r.text.includes(k), 'no key in the answer');
+    } finally {
+        delete h.env.SETUP_SAVED_KEY;
+        await h.registry.upsertProvider({ key: 'setup-saved', status: 'disabled' }, { actor: 'test' });
+        await saved.close();
+    }
 });
 
 t.run();
