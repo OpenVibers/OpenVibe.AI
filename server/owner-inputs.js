@@ -11,6 +11,9 @@
  *       back to and so is tested too). The value is read on the server, sent only to the provider it belongs to, and
  *       never appears in the answer, a log line or an error: a provider's own message is scrubbed of it and cut to one
  *       short line. It is mounted before the config routes, so a Shared upgrade's own hook never shadows it.
+ *       A provider key's answer also carries tested { source, revision } (the ai.provider_keys revision whose saved
+ *       value was sent), authorization (accepted | refused | unproven), availability { state, reason } and
+ *       setup { current: { revision, value }, staged }, and its message ends with the same in words.
  *
  * Every test makes one cheap authenticated read: the provider's model list, the GPU marketplace's account or
  * instance list. Nothing is created, rented or spent.
@@ -222,6 +225,66 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
     return { ok: false, message: refused(name, r) };
 }
 
+/**
+ * Where a provider key's test stands in the saved settings (plan 35; owner audit 12-08: a test passed on the server's
+ * settings file key while the key saved in Setup was refused). Read before the test runs, from the ai.provider_keys
+ * store, the vault's opened value and the pool:
+ *   revision      the active revision: the one whose saved value the test sends when the source is vault
+ *   saved         in_use (Setup holds a key and it opened) | locked (Setup holds a key that does not open, so the code
+ *                 and the test fall back to the settings file) | not_saved
+ *   staged        the newest proposed revision, not active yet, that changes this key or its address (never tested)
+ *   availability  whether routing may send work to the provider now, apart from its key: available | limited (some
+ *                 models paused) | unavailable, with the reason in plain words
+ */
+async function providerKeyState({ store, key, provider, own, pool = null }) {
+    const revision = store && store.revision ? store.revision() : null;
+    const marker = store ? await store.secretMarker(key).catch(() => null) : null;
+    const saved = own ? 'in_use' : marker ? 'locked' : 'not_saved';
+    let staged = null;
+    try {
+        const origin = key.replace(/\.key$/, '.origin');
+        for (const s of store ? await store.history({ limit: 20 }) : []) {
+            if (s.state !== 'proposed' || (revision != null && s.revision <= revision)) continue;
+            const changes = await store.changes(null, { revision: s.revision });
+            if (changes.includes(key) || changes.includes(origin)) { staged = { revision: s.revision }; break; }
+        }
+    } catch { staged = null; }
+    let availability = { state: 'available', reason: null };
+    if (provider.status !== 'active') availability = { state: 'unavailable', reason: `it is ${provider.status || 'off'} in the provider list` };
+    else if (pool && pool.health) {
+        const h = await pool.health(provider.key, undefined, { readOnly: true }).catch(() => null);
+        if (h && h.status === 'down') {
+            const some = Array.isArray(h.circuits) && h.circuits.some((c) => c.status === 'up');
+            availability = { state: some ? 'limited' : 'unavailable', reason: `${some ? 'some models are paused' : 'paused'}: ${h.status_reason || 'it failed recently'}` };
+        }
+    }
+    return { revision, saved, staged, availability };
+}
+
+/**
+ * The fields and the closing line a provider key's test answer carries beside the provider's own line: which saved
+ * value was tested, what the provider said to it (authorization), whether routing can use the provider (availability),
+ * and the current and staged revisions. A key saved in Setup that does not open is never reported as working, even
+ * when the settings file's key behind it is accepted: that one is named as what was tested instead.
+ */
+function providerKeyReport(name, { ok, unproven, source, state }) {
+    const authorization = !ok ? 'refused' : unproven ? 'unproven' : 'accepted';
+    const tested = { source, revision: source === 'vault' ? state.revision : null };
+    const lines = [];
+    if (source === 'vault' && state.revision != null) lines.push(`Tested the key saved in Setup (revision ${state.revision}).`);
+    if (state.saved === 'locked') lines.push(`The key saved in Setup${state.revision != null ? ` (revision ${state.revision})` : ''} does not open, so it was not tested and is not used; enter it again.`);
+    if (state.staged) lines.push(`Revision ${state.staged.revision} is staged, not in use and not tested.`);
+    if (state.availability.state !== 'available') lines.push(`Routing ${state.availability.state === 'limited' ? 'uses only part of' : 'skips'} ${name} now: ${state.availability.reason}.`);
+    return {
+        ok: ok && state.saved !== 'locked',
+        line: lines.join(' '),
+        fields: {
+            tested, authorization, availability: state.availability,
+            setup: { current: { revision: state.revision, value: state.saved }, staged: state.staged },
+        },
+    };
+}
+
 /** Test a GPU marketplace key: Vast.ai's current user, RunPod's pod list (both read-only, nothing is rented). */
 async function testGpuKey(marketplace, key, { fetchImpl, origin }) {
     if (marketplace === 'vast') {
@@ -371,16 +434,27 @@ function testRoute({ guard, basePath = '/internal/config', resolve, run, log = c
             if (!found.value) return res.status(409).type('application/problem+json').json({ type: 'about:blank', status: 409, code: 'config.not_set', detail: `${key} is not set, so there is nothing to test` });
             let out;
             try { out = await run(namespace, key, found.value, found); } catch (e) { out = { ok: false, message: `The test could not run: ${(e && e.message) || 'unknown error'}` }; }
-            const ok = Boolean(out && out.ok);
+            let ok = Boolean(out && out.ok);
             const from = found.source === 'env' && found.env ? ` (the value from the server's settings file, ${found.env})` : '';
-            const message = oneLine(`${(out && out.message) || (ok ? 'It works.' : 'It did not work.')}${from}`, [found.value, ...(found.secrets || [])]);
+            const secrets = [found.value, ...(found.secrets || [])];
+            let message = oneLine(`${(out && out.message) || (ok ? 'It works.' : 'It did not work.')}${from}`, secrets);
+            // A provider key also says which saved revision was tested, apart from availability and staged changes.
+            let extra = {};
+            if (found.keyState && found.name) {
+                const report = providerKeyReport(found.name, { ok, unproven: Boolean(out && out.unproven), source: found.source, state: found.keyState });
+                ok = report.ok;
+                extra = report.fields;
+                const tail = oneLine(report.line);
+                if (tail) message = `${message.length + tail.length + 1 > 300 ? `${message.slice(0, Math.max(40, 298 - tail.length))}…` : message} ${tail}`;
+            }
             (log.info || log.log).call(log, `[config] test ${namespace} ${key}: ${ok ? 'connected' : 'not working'}`);
-            return res.json({ ...base, ok, state: ok ? 'connected' : 'not_working', message });
+            return res.json({ ...base, ok, state: ok ? 'connected' : 'not_working', message, ...extra });
         });
     };
 }
 
 module.exports = {
     SETUP_GROUPS, KEY_HOW, keyPage, oneLine, probe, testProviderKey, testGpuKey, testHostKey, testAccountKey,
+    providerKeyState, providerKeyReport,
     testRoute, hostRow, accountRow, fillUrl, listOf, HOST_ROWS,
 };

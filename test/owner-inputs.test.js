@@ -4,7 +4,9 @@
  * the admin panel's Setup tab lists, with a key page, a line on what to pick there and a test; every field of every AI
  * namespace has a title and a 30+ character description; the code uses the key entered in the panel when there is
  * one and the server's settings file otherwise; the test hook answers in one line and never carries the key, not even
- * when the provider echoes it back; no log line carries a key.
+ * when the provider echoes it back; no log line carries a key. A provider key's answer names the saved revision it
+ * tested, the provider's authorization result, availability and a staged revision apart (plan 35): a key saved in
+ * Setup that does not open is never reported as working because the settings file's key behind it is accepted.
  */
 const assert = require('assert');
 const crypto = require('crypto');
@@ -34,7 +36,7 @@ async function fakeFetch(url, init = {}) {
     const auth = String(headers.Authorization || headers.authorization || headers['x-api-key'] || '');
     calls.push({ url: u, auth });
     const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
-    if (u.startsWith('https://keytest.example/v1/models')) {
+    if (u.startsWith('https://keytest.example/v1/models') || u.startsWith('https://keytest-moved.example/v1/models')) {
         if (auth.endsWith(ENV_KEY) || auth.endsWith(PANEL_KEY)) return json(200, { object: 'list', data: [{ id: 'm-1' }, { id: 'm-2' }] });
         return json(401, { error: { message: `Incorrect API key provided: ${auth.replace(/^Bearer /, '')}. You can find your key at the dashboard.` } });
     }
@@ -123,6 +125,12 @@ t.test('a key entered in the panel wins over the settings file at use time', asy
     const r = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key');
     assert.deepStrictEqual([r.body.ok, r.body.state, r.body.source], [true, 'connected', 'vault']);
     assert.ok(calls.some((c) => c.auth === `Bearer ${PANEL_KEY}`), 'the test used the panel key');
+    const revision = h.settings.providerKeys.store.revision();
+    assert.deepStrictEqual(r.body.tested, { source: 'vault', revision }, 'the answer names the saved revision it tested');
+    assert.strictEqual(r.body.authorization, 'accepted');
+    assert.deepStrictEqual(r.body.availability, { state: 'available', reason: null });
+    assert.deepStrictEqual(r.body.setup, { current: { revision, value: 'in_use' }, staged: null });
+    assert.ok(r.body.message.endsWith(`Tested the key saved in Setup (revision ${revision}).`), r.body.message);
 });
 
 t.test('a refused key is Not working in one line, and the echoed key never comes back', async () => {
@@ -134,12 +142,53 @@ t.test('a refused key is Not working in one line, and the echoed key never comes
     assert.match(r.body.message, /^Key Test refused the key \(401\): Incorrect API key provided: \[hidden\]/);
     assert.ok(r.body.message.length <= 200 && !r.body.message.includes('\n'));
     assert.ok(!r.text.includes(BAD_KEY) && !r.text.includes(BAD_KEY.slice(0, 12)), 'the answer never carries the key');
+    assert.deepStrictEqual([r.body.tested, r.body.authorization], [{ source: 'vault', revision: h.settings.providerKeys.store.revision() }, 'refused']);
+});
+
+t.test('a staged revision is named apart: the test still sends the active revision\'s saved key, not the staged one', async () => {
+    const store = h.settings.providerKeys.store;
+    const active = store.revision();
+    const staged = await store.propose({ 'keytest.key': PANEL_KEY }, { merge: true, actor: { type: 'user', id: OWNER }, reason: 'staged, not active' });
+    assert.ok(staged.revision > active);
+    const sent = calls.length;
+    const r = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key');
+    assert.deepStrictEqual([r.body.ok, r.body.authorization, r.body.tested], [false, 'refused', { source: 'vault', revision: active }]);
+    assert.deepStrictEqual(r.body.setup, { current: { revision: active, value: 'in_use' }, staged: { revision: staged.revision } });
+    assert.ok(calls.slice(sent).every((c) => !c.auth.includes(PANEL_KEY)), 'the staged key was never sent');
+    assert.match(r.body.message, new RegExp(`Tested the key saved in Setup \\(revision ${active}\\)\\. Revision ${staged.revision} is staged, not in use and not tested\\.$`));
+    assert.ok(!r.text.includes(BAD_KEY) && !r.text.includes(PANEL_KEY));
+});
+
+t.test('a saved key that does not open is not reported working because the settings file key behind it is accepted', async () => {
+    // The owner audit of 12-08: moving the provider locks the key saved in Setup; the code then sends the settings
+    // file's key, which the provider accepts, while the saved value itself is never tried.
+    const moved = await request(h.base, 'PATCH', '/api/v1/providers/keytest', { tok: opsTok, body: { base_url: 'https://keytest-moved.example/v1' } });
+    assert.strictEqual(moved.status, 200, moved.text);
+    assert.strictEqual(providerSecret(await h.registry.getProvider('keytest'), h.env), ENV_KEY, 'the locked Setup key is not used');
+    const revision = h.settings.providerKeys.store.revision();
+    const r = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key');
+    assert.strictEqual(r.status, 200, r.text);
+    assert.deepStrictEqual([r.body.ok, r.body.state, r.body.authorization], [false, 'not_working', 'accepted'], 'the provider accepted the file key, Setup\'s key was not tested');
+    assert.deepStrictEqual(r.body.tested, { source: 'env', revision: null });
+    assert.deepStrictEqual(r.body.setup.current, { revision, value: 'locked' });
+    assert.match(r.body.message, /settings file, KEYTEST_API_KEY\) The key saved in Setup \(revision \d+\) does not open, so it was not tested and is not used; enter it again\.$/);
+    assert.ok(calls.some((c) => c.url.startsWith('https://keytest-moved.example/') && c.auth === `Bearer ${ENV_KEY}`));
+    assert.ok(!calls.some((c) => c.url.startsWith('https://keytest-moved.example/') && (c.auth.includes(BAD_KEY) || c.auth.includes(PANEL_KEY))), 'no saved key went to the new address');
 });
 
 t.test('removing the panel key falls back to the settings file', async () => {
     const del = await cfg(h, 'DELETE', '/internal/config/ai.provider_keys/secrets/keytest.key', { reason: 'back to env' });
     assert.strictEqual(del.status, 200, del.text);
     assert.strictEqual(providerSecret(await h.registry.getProvider('keytest'), h.env), ENV_KEY);
+});
+
+t.test('availability is shown apart from the key: a turned-off provider whose key works is still skipped by routing', async () => {
+    await h.registry.upsertProvider({ key: 'keytest', status: 'disabled' }, { actor: 'service:test', origin: 'admin' });
+    const r = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key');
+    assert.deepStrictEqual([r.body.ok, r.body.authorization, r.body.setup.current.value], [true, 'accepted', 'not_saved']);
+    assert.deepStrictEqual(r.body.availability, { state: 'unavailable', reason: 'it is disabled in the provider list' });
+    assert.ok(r.body.message.endsWith('Routing skips Key Test now: it is disabled in the provider list.'), r.body.message);
+    await h.registry.upsertProvider({ key: 'keytest', status: 'active' }, { actor: 'service:test', origin: 'admin' });
 });
 
 t.test('a GPU key is tested with a read-only account call; an unset one is 409 config.not_set', async () => {
