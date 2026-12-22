@@ -205,7 +205,8 @@ or adds your own.
   charged what it cost. Work given up on (a page read past its time, a model step a stopped search no longer waits for)
   is booked at its ceiling and marked `unresolved` on the receipt; when it ends, also after the answer went out, the
   charge becomes what it did cost (nothing, for a refusal), and the key's hold settles then (at most a minute later; past
-  that, at the ceiling still booked).
+  that, at the ceiling still booked). An attempt whose line broke before the count stays booked at the most it could cost:
+  `unresolved_usd`, on its step, on the search around it and on the whole receipt, is that part of `cost_usd`.
 - **`purpose` and `private`** reach every reader, engine and model, and anything else for them is a 422. One whose terms
   don't allow it is left out and `gaps` says so; when nothing is left to go by, the answer is `search.terms` (422). No
   model's terms here were reviewed for an AI-use purpose (`model_evaluation`, `model_training`, …), so a find for one is

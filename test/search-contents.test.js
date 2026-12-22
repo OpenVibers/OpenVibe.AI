@@ -124,7 +124,8 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         const priced = (x, usd) => Object.defineProperty(x, CH, { value: usd });
         const near = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} is not ${b}`);
         const prepare = async (kind, b) => ({ candidates: [{ ceilingNano: 1000000n }], b });
-        for (const [ending, cost, why] of [[(ok) => ok(priced({ text: 'late', title: 'Late' }, 0.0003)), 0.0003, 'a late success'], [(_, no) => no(Object.assign(new Error('refused'), { status: 503 })), 0, 'a late refusal']]) {
+        for (const [ending, cost, why] of [[(ok) => ok(priced({ text: 'late', title: 'Late' }, 0.0003)), 0.0003, 'a late success'], [(_, no) => no(priced(Object.assign(new Error('refused'), { status: 503 }), 0)), 0, 'a late refusal'],
+            [(_, no) => no(new Error('the line broke')), 0.001, 'a late break with no count: its ceiling stays booked']]) {
             let ok = null, no = null;
             const execute = (sub) => (sub.b.url.endsWith('/late') ? new Promise((a, b) => { ok = a; no = b; }) : Promise.resolve(priced({ text: 'A page that answered.', title: 'Fast' }, 0.0002)));
             const c = createContents({ prepare, execute, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, readTimeoutMs: 1, log: { warn() {} } });

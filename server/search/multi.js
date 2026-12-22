@@ -45,7 +45,7 @@ const { AiError } = require('../util');
 const { fuse, excerpt: passageOf, highlights: passagesOf, siteOf, onTopic, decode } = require('./fusion');
 const extras = require('./extras');
 const floor = require('../policy/floor');
-const { costOfFailure, within, createLate, seal } = require('./late-read');
+const { costOfFailure, within, createLate, seal, openOf, mark } = require('./late-read');
 const { PRIVATE_CALL } = require('./terms');
 
 /** Whether a text passes the hard floor (server/policy/floor.js), the same check a model call's prompt gets. */
@@ -355,7 +355,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             const hit = remembered.get(cacheKey);
             if (hit && now() - hit.at < hit.ttl) {
                 const out = { ...hit.out, receipt: { ...hit.out.receipt, cost_usd: 0, time_ms: now() - started, cache: true, calls: [], cached_at: new Date(hit.at).toISOString() } };
-                delete out.receipt.reads; delete out.receipt.steps;
+                delete out.receipt.reads; delete out.receipt.steps; delete out.receipt.unresolved_usd;
                 if (onEvent) {
                     try { onEvent('results', { stage: 'merged', results: out.results, queries: { asked: out.queries.asked } }); } catch { /* a listener never fails it */ }
                     if (out.answer) try { onEvent('answer', { answer: out.answer }); } catch { /* */ }
@@ -407,7 +407,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
         const goal = v.objective ? `\nThe searcher's goal: ${v.objective}` : '';
         let limitNano = budget === Infinity ? plan.ceilingNano : BigInt(Math.max(0, Math.round(Number(budget) * 1e9)));
         if (plan.ceilingNano < limitNano) limitNano = plan.ceilingNano;
-        let held = 0n, charged = 0;
+        let held = 0n, charged = 0, open = 0;   // open: the part of the charge no provider confirmed
         const calls = [], steps = [], reads = [];
         const spentNano = () => BigInt(Math.round(charged * 1e9));
         const late = createLate();
@@ -416,14 +416,15 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
          * now, and what it did cost once it ends, also after the answer went out (late-read.js: the answer's charge follows).
          */
         const owed = (err, ceiling, entry) => {
-            if (!err || !err.late) return chargeOf(err, CHARGE);
+            if (!err || !err.late) { const cost = chargeOf(err, CHARGE); open += openOf(err); if (cost) mark(entry, usd, cost, openOf(err)); return cost; }
             const worst = usdOf(ceiling) || 0;
-            if (entry) Object.assign(entry, { cost_usd: usd(worst), unresolved: true });
+            open += worst;
+            mark(entry, usd, worst, worst);
             late.track(err.late, (x, e) => {
                 if (!x && (!e || e[CHARGE] == null)) return;   // it broke with no count: its ceiling stays booked
                 const actual = chargeOf(x || e, CHARGE);
-                charged += actual - worst;
-                if (entry) { entry.cost_usd = usd(actual); delete entry.unresolved; }
+                charged += actual - worst; open += openOf(x || e) - worst;
+                mark(entry, usd, actual, openOf(x || e));
             });
             return worst;
         };
@@ -447,9 +448,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 return { engine: c.a.id, query, results: out.results };
             } catch (err) {
                 const entry = { engine: c.a.id, query, status: 'error', reason: (err && err.code) || 'upstream_error', results: 0, cost_usd: 0, time_ms: now() - t0 };
-                const cost = owed(err, ceiling, entry);
-                charged += cost;
-                entry.cost_usd = usd(cost);
+                charged += owed(err, ceiling, entry);
                 calls.push(entry);
                 return null;
             } finally {
@@ -472,27 +471,25 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             try {
                 const work = Promise.resolve(fn(bounded(llm, policy, usdOf(ceiling))));
                 const r = await untilStop(work).catch((err) => { throw err && err.code === 'stopped' ? Object.assign(err, { late: work }) : err; });
-                charged += Number(r.cost_usd) || 0;
-                steps.push({ step: name, status: 'ok', model: r.model || null, cost_usd: usd(r.cost_usd), time_ms: now() - t0 });
+                charged += Number(r.cost_usd) || 0; open += openOf(r);
+                steps.push(mark({ step: name, status: 'ok', model: r.model || null, cost_usd: 0, time_ms: now() - t0 }, usd, r.cost_usd, openOf(r)));
                 return r.json;
             } catch (err) {
                 const entry = { step: name, status: 'error', reason: (err && err.code) || 'model_error', time_ms: now() - t0 };
                 if (err && err.late) {
                     const worst = usdOf(ceiling) || 0;
-                    charged += worst;
-                    Object.assign(entry, { cost_usd: usd(worst), unresolved: true });
+                    charged += worst; open += worst;
+                    mark(entry, usd, worst, worst);
                     late.track(err.late, (r, e) => {
                         const actual = costOfFailure(r || e);
                         if (actual == null) return;   // it broke with no count: its limit stays booked, unresolved
-                        charged += actual - worst;
-                        entry.cost_usd = usd(actual);
-                        delete entry.unresolved;
+                        charged += actual - worst; open += openOf(r || e) - worst;
+                        mark(entry, usd, actual, openOf(r || e));   // ended, but one of its attempts may never have been counted
                     });
                 } else {
-                    const told = costOfFailure(err), cost = told == null ? usdOf(ceiling) || 0 : told;
-                    charged += cost;
-                    if (cost) entry.cost_usd = usd(cost);
-                    if (told == null || (err && err.unresolved_usd)) entry.unresolved = true;
+                    const told = costOfFailure(err), cost = told == null ? usdOf(ceiling) || 0 : told, unsure = told == null ? cost : openOf(err);
+                    charged += cost; open += unsure;
+                    if (cost) mark(entry, usd, cost, unsure);
                 }
                 steps.push(entry);
                 return null;
@@ -606,7 +603,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             const texts = [`${v.queries.join(' | ')}${v.objective ? ` — ${v.objective}` : ''}`, ...top.map((r) => `${decode(r.title)}. ${decode(r.snippet || '').slice(0, 400)}`)];
             const vectors = await step('rerank', STEP_USD.rerank, async (m) => {
                 const e = await m.embed(texts, { signal: halt.signal });
-                return { json: e.vectors, cost_usd: e.cost_usd, model: e.model };
+                return { json: e.vectors, cost_usd: e.cost_usd, unresolved_usd: e.unresolved_usd, model: e.model };
             });
             if (!Array.isArray(vectors) || vectors.length !== texts.length) return rows;
             const sims = top.map((_, i) => cosine(vectors[0], vectors[i + 1]));
@@ -753,7 +750,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
         } else if (v.decisions && results.length && !pool.length && !halted()) steps.push({ step: 'decisions', status: 'skipped', reason: 'policy.floor' });
         const okCalls = calls.filter((c) => c.status === 'ok');
         if (!okCalls.length && !stopped) {
-            throw seal(new AiError(503, 'search.unavailable', 'No engine answered this search', { calls }), CHARGE, () => usd(charged), late);
+            throw seal(new AiError(503, 'search.unavailable', 'No engine answered this search', { calls }), CHARGE, () => usd(charged), late, () => usd(open));
         }
         const out = {
             results: results.map((r) => ({ ...r, engine: r.engines[0] })),
@@ -763,7 +760,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             ...(v.similar ? { similar_to: similar ? { url: similar.url, title: similar.title } : { url: v.similar, read: false } } : {}),
             queries: { asked: v.queries, variants, follow_ups: followUps, sites: siteBound, ...(cat ? { category: catBound, verticals: cat.verticals } : {}) },
             receipt: {
-                engine: 'multi', depth: v.depth, output: v.output, ...(v.category ? { category: v.category } : {}), cost_usd: usd(charged), time_ms: now() - started,
+                engine: 'multi', depth: v.depth, output: v.output, ...(v.category ? { category: v.category } : {}), cost_usd: usd(charged), ...(usd(open) > 0 ? { unresolved_usd: usd(open) } : {}), time_ms: now() - started,
                 engines: [...new Set(okCalls.map((c) => c.engine))], found: merged.total, duplicates_removed: merged.duplicates,
                 calls, ...(reads.length ? { reads } : {}), ...(steps.length ? { steps } : {}),
                 hold_usd: usd(usdOf(limitNano)),
@@ -771,7 +768,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             },
         };
         // What it costs once the work it gave up on has ended (late-read.js); until then, the ceilings booked for it.
-        seal(out, CHARGE, () => usd(charged), late);
+        seal(out, CHARGE, () => usd(charged), late, () => usd(open));
         if (cacheKey && !stopped && okCalls.length && results.length && (v.output === 'results' || answer || structured) && (!v.decisions || decisions)) {
             remembered.set(cacheKey, { at: now(), ttl: v.single.freshness === 'day' ? CACHE_DAY_MS : CACHE_MS, out });
             if (remembered.size > CACHE_MAX) remembered.delete(remembered.keys().next().value);

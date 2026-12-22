@@ -21,7 +21,7 @@ const { PURPOSES, AI_PURPOSES, PRIVATE_CALL, purposeOf } = require('./terms');
 const { AiError } = require('../util');
 const { highlights: passagesOf } = require('./fusion');
 const { requestFor, query: queryOf } = require('./transport');
-const { costOfFailure, within, createLate, seal } = require('./late-read');
+const { costOfFailure, within, createLate, seal, openOf, mark } = require('./late-read');
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 const MAX_URLS = 20;
@@ -156,7 +156,7 @@ function createContents({ prepare, execute, llm = null, now = () => Date.now(), 
         const ctx = { subject: plan.subject };
         let limitNano = budgetUsd === Infinity ? plan.ceilingNano : BigInt(Math.max(0, Math.round(Number(budgetUsd) * 1e9)));
         if (plan.ceilingNano < limitNano) limitNano = plan.ceilingNano;
-        let held = 0n, charged = 0;
+        let held = 0n, charged = 0, open = 0;   // open: the part of the charge no provider confirmed
         const spentNano = () => BigInt(Math.round(charged * 1e9));
         const reads = [], steps = [];
         const ceiling = plan.reader.own ? 0n : plan.reader.ceilingNano;
@@ -201,16 +201,19 @@ function createContents({ prepare, execute, llm = null, now = () => Date.now(), 
                 if (err && err.late) {
                     // Given up on, but still running: the most it may cost is charged now, what it did cost once it ends.
                     const worst = usdOf(ceiling) || 0;
-                    charged += worst;
-                    Object.assign(entry, { cost_usd: usd(worst), unresolved: true });
+                    charged += worst; open += worst;
+                    mark(entry, usd, worst, worst);
                     late.track(err.late, (x, e) => {
                         if (!x && (!e || e[CHARGE] == null)) return;   // it broke with no count: its ceiling stays booked
                         const actual = chargeOf(x || e, CHARGE);
-                        charged += actual - worst;
-                        entry.cost_usd = usd(actual);
-                        delete entry.unresolved;
+                        charged += actual - worst; open += openOf(x || e) - worst;
+                        mark(entry, usd, actual, openOf(x || e));
                     });
-                } else charged += chargeOf(err, CHARGE);
+                } else {
+                    const cost = chargeOf(err, CHARGE);
+                    charged += cost; open += openOf(err);
+                    if (cost) mark(entry, usd, cost, openOf(err));
+                }
                 reads.push(entry);
                 return { error: reason };
             } finally { held -= ceiling; }
@@ -287,8 +290,8 @@ function createContents({ prepare, execute, llm = null, now = () => Date.now(), 
                             user: `${v.summary.schema ? `Schema:\n${JSON.stringify(v.summary.schema)}\n\n` : ''}${about ? `Focus: ${about}\n\n` : ''}Pages:\n${all.map((x, i) => `[${i + 1}] ${x.title || ''}\n${x.url}\n${String(x._text || '').slice(0, 3000)}`).join('\n\n')}`,
                             schema: { type: 'object', required: ['items'], properties: { items: { type: 'array', maxItems: all.length, items: itemSchema } } },
                         });
-                        charged += Number(r.cost_usd) || 0;
-                        steps.push({ step: 'summaries', status: 'ok', model: r.model || null, cost_usd: usd(r.cost_usd), time_ms: now() - t0 });
+                        charged += Number(r.cost_usd) || 0; open += openOf(r);
+                        steps.push(mark({ step: 'summaries', status: 'ok', model: r.model || null, cost_usd: 0, time_ms: now() - t0 }, usd, r.cost_usd, openOf(r)));
                         for (const it of (r.json && Array.isArray(r.json.items) ? r.json.items : [])) {
                             const x = Number.isInteger(it && it.n) && all[it.n - 1];
                             if (!x) continue;
@@ -296,24 +299,25 @@ function createContents({ prepare, execute, llm = null, now = () => Date.now(), 
                             else if (!v.summary.schema && typeof it.summary === 'string' && it.summary.trim()) x.summary = it.summary.trim();
                         }
                     } catch (err) {
-                        const told = costOfFailure(err), cost = told == null ? most : told;
-                        charged += cost;
-                        steps.push({ step: 'summaries', status: 'error', reason: (err && err.code) || 'model_error', ...(cost ? { cost_usd: usd(cost) } : {}), ...(told == null || err.unresolved_usd ? { unresolved: true } : {}), time_ms: now() - t0 });
+                        const told = costOfFailure(err), cost = told == null ? most : told, unsure = told == null ? cost : openOf(err);
+                        charged += cost; open += unsure;
+                        const entry = { step: 'summaries', status: 'error', reason: (err && err.code) || 'model_error', time_ms: now() - t0 };
+                        steps.push(cost ? mark(entry, usd, cost, unsure) : entry);
                     }
                 }
             }
         }
         if (!results.length && statuses.every((s) => s.status === 'error') && reads.every((r) => r.status !== 'ok')) {
             const err = new AiError(502, 'search.unavailable', 'None of the pages could be read', { statuses });
-            seal(err, CHARGE, () => usd(charged), late);
+            seal(err, CHARGE, () => usd(charged), late, () => usd(open));
             throw err;
         }
         const out = {
             results, statuses,
-            receipt: { engine: 'contents', cost_usd: usd(charged), time_ms: now() - started, reads, ...(steps.length ? { steps } : {}), hold_usd: usd(usdOf(limitNano)) },
+            receipt: { engine: 'contents', cost_usd: usd(charged), ...(usd(open) > 0 ? { unresolved_usd: usd(open) } : {}), time_ms: now() - started, reads, ...(steps.length ? { steps } : {}), hold_usd: usd(usdOf(limitNano)) },
         };
         // What it costs once the reads it gave up on have ended (late-read.js); until then, their ceilings.
-        seal(out, CHARGE, () => usd(charged), late);
+        seal(out, CHARGE, () => usd(charged), late, () => usd(open));
         return out;
     }
 

@@ -38,7 +38,7 @@ const { agreeOn } = require('./find-agree');
 const { decodeImage } = require('./transport');
 const { downscale } = require('../fetcher');
 const { PRIVATE_CALL, PURPOSES, AI_PURPOSES } = require('./terms');
-const { createLate, seal, costOfFailure, LATE } = require('./late-read');
+const { createLate, seal, costOfFailure, chargeOf, openOf, mark, LATE } = require('./late-read');
 
 const FIELDS = ['url', 'image', 'q', 'profile', 'fields', 'agree', 'official_domains', 'sources', 'max_things', 'depth', 'from', 'freshness',
     'include_domains', 'exclude_domains', 'free_only', 'language', 'region', 'max_cost_usd', 'purpose', 'private'];
@@ -208,7 +208,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
         const steps = [], gaps = [], blocked = plan.blocked || {};
         // What every model step is told: what the find is for, and, when it is private, that only an offer that keeps nothing may answer.
         const modelCtx = { ...(v.pass.private === true ? PRIVATE_CALL : {}), purpose: v.pass.purpose || 'interactive_display' };
-        let charged = 0;
+        let charged = 0, open = 0;   // open: the part of the charge no provider confirmed
         // A search or a read that gave up on paid work still running: its charge moves when that work ends, and so does ours.
         const late = createLate();
         const room = () => limit - charged;
@@ -226,30 +226,34 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             const t0 = now();
             try {
                 const r = await llm.call({ routeKey: 'default.json', schemaName: `find_${name}`, temperature: 0.1, ...(name === 'look' ? {} : { prefer: PREFER }), signal, maxCostUsd: most, ...request, ctx: request.image ? { ...modelCtx, ...PRIVATE_CALL } : modelCtx });
-                charged += Number(r.cost_usd) || 0;
-                steps.push({ step: name, status: 'ok', model: r.model || null, cost_usd: usd(r.cost_usd), ...(r.unresolved_usd ? { unresolved: true } : {}), time_ms: now() - t0 });
+                charged += Number(r.cost_usd) || 0; open += openOf(r);
+                steps.push(mark({ step: name, status: 'ok', model: r.model || null, cost_usd: 0, time_ms: now() - t0 }, usd, r.cost_usd, openOf(r)));
                 return r.json;
             } catch (err) {
-                const told = costOfFailure(err), cost = told == null ? most : told;   // a line that broke with no count stays booked
-                charged += cost;
-                steps.push({ step: name, status: err && err.code === 'ai.over_budget' ? 'skipped' : 'error', reason: err && err.code === 'ai.over_budget' ? 'budget' : (err && err.code) || 'model_error', ...(cost ? { cost_usd: usd(cost) } : {}), ...(told == null || (err && err.unresolved_usd) ? { unresolved: true } : {}), time_ms: now() - t0 });
+                const told = costOfFailure(err), cost = told == null ? most : told, unsure = told == null ? cost : openOf(err);   // a line that broke with no count stays booked
+                charged += cost; open += unsure;
+                const poor = Boolean(err && err.code === 'ai.over_budget');
+                const entry = { step: name, status: poor ? 'skipped' : 'error', reason: poor ? 'budget' : (err && err.code) || 'model_error', time_ms: now() - t0 };
+                steps.push(cost ? mark(entry, usd, cost, unsure) : entry);
                 return null;
             }
+        }
+        /** The search or a read inside: its charge is this find's, the open part of it too, and both follow it once its late work ends. */
+        function account(x, entry) {
+            charged += chargeOf(x, CHARGE); open += openOf(x);
+            if (entry.status === 'ok' || chargeOf(x, CHARGE)) mark(entry, usd, chargeOf(x, CHARGE), openOf(x));
+            if (x && x[LATE]) entry.unresolved = true;   // still running, whatever it says is open
+            late.nested(x, CHARGE, (change, unsure) => { charged += change; open += unsure; mark(entry, usd, chargeOf(x, CHARGE), openOf(x)); });
+            steps.push(entry);
         }
         async function part(name, run) {
             const t0 = now();
             try {
                 const out = await run();
-                charged += Number(out[CHARGE]) || 0;
-                const entry = { step: name, status: 'ok', cost_usd: usd(out[CHARGE]), time_ms: now() - t0, ...(out[LATE] ? { unresolved: true } : {}) };
-                late.nested(out, CHARGE, (change) => { charged += change; });
-                if (entry.unresolved) late.track(out[LATE], () => { entry.cost_usd = usd(out[CHARGE]); delete entry.unresolved; });
-                steps.push(entry);
+                account(out, { step: name, status: 'ok', cost_usd: 0, time_ms: now() - t0 });
                 return out;
             } catch (err) {
-                charged += Number(err && err[CHARGE]) || 0;
-                late.nested(err, CHARGE, (change) => { charged += change; });
-                steps.push({ step: name, status: 'error', reason: (err && err.code) || 'failed', ...(err && err[CHARGE] ? { cost_usd: usd(err[CHARGE]) } : {}), time_ms: now() - t0 });
+                account(err, { step: name, status: 'error', reason: (err && err.code) || 'failed', time_ms: now() - t0 });
                 return null;
             }
         }
@@ -327,13 +331,13 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
                 things, ...(seen ? { seen } : {}),
                 sources: pool.map((s, i) => ({ n: i + 1, url: s.url, title: s.title, published: s.published, ...(s.given ? { given: true } : {}) })),
                 gaps,
-                receipt: { engine: 'find', profile: v.profile, queries, cost_usd: usd(charged), time_ms: now() - started, steps, ...(dropped ? { facts_dropped: dropped } : {}), hold_usd: usd(limit) },
+                receipt: { engine: 'find', profile: v.profile, queries, cost_usd: usd(charged), ...(usd(open) > 0 ? { unresolved_usd: usd(open) } : {}), time_ms: now() - started, steps, ...(dropped ? { facts_dropped: dropped } : {}), hold_usd: usd(limit) },
             };
             // What it costs once the work its search and reads gave up on has ended (late-read.js); until then, their ceilings.
-            seal(out, CHARGE, () => usd(charged), late);
+            seal(out, CHARGE, () => usd(charged), late, () => usd(open));
             return out;
         } catch (err) {
-            if (err && typeof err === 'object' && err[CHARGE] == null) seal(err, CHARGE, () => usd(charged), late);
+            if (err && typeof err === 'object' && err[CHARGE] == null) seal(err, CHARGE, () => usd(charged), late, () => usd(open));
             throw err;
         }
     }

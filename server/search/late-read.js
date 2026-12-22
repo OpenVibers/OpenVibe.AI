@@ -11,7 +11,9 @@
  *
  *   within(work, ms)               → what work answers; past ms, throws { code: 'timeout', late: work }
  *   createLate()                   → { track(work, fn), nested(x, CHARGE, fn), pending(), done() }
- *   seal(target, CHARGE, charge, late) → target with [CHARGE] read from charge() and, while work runs, [LATE]
+ *   seal(target, CHARGE, charge, late, open) → target with [CHARGE] read from charge(), its unconfirmed part from open()
+ *                                    and, while work runs, [LATE]
+ *   openOf(x), mark(line, usd, cost, open) → the unconfirmed part of a charge, and a receipt line that says so
  *   settledCharge(x, CHARGE, { waitMs }) → x's charge once its late work has ended (or waitMs passed)
  *   costOfFailure(err)             → what a failed model step cost, or null when nobody can say
  */
@@ -19,6 +21,17 @@ const TIMED_OUT = Symbol('timed out');
 /** On an answer or an error with work still running: resolves when it has all ended, its charge then final. */
 const LATE = Symbol.for('openvibe.search.late');
 const LATE_WAIT_MS = 60000;
+/** On an answer or an error: the part of its charge no provider confirmed (what a broken line may have cost), while it stands. */
+const OPEN = Symbol.for('openvibe.search.open');
+/** That part of an answer, an error or a model call's result (unresolved_usd there, deep-dive/llm.js). */
+const openOf = (x) => Math.max(0, Number(x && (x[OPEN] != null ? x[OPEN] : x.unresolved_usd)) || 0);
+/** A receipt line's money: what it cost and, beside it, the part nobody confirmed. A line with none carries neither mark. */
+function mark(line, usd, cost, open = 0) {
+    line.cost_usd = usd(cost);
+    delete line.unresolved; delete line.unresolved_usd;
+    if (usd(open) > 0) Object.assign(line, { unresolved: true, unresolved_usd: usd(open) });
+    return line;
+}
 
 function within(work, ms) {
     // The timer holds the process while it runs (it is cleared the moment the work ends): an unref'd one let a process with
@@ -42,11 +55,11 @@ function createLate() {
             const p = Promise.resolve(work).then((x) => fn(x, null), (e) => fn(null, e)).catch(() => {}).finally(() => running.delete(p));
             running.add(p);
         },
-        /** A nested answer (or error) with late work of its own: fn(change) when its charge moves from what was booked. */
+        /** A nested answer (or error) with late work of its own: once that ends, fn(how its charge moved, how its open part did). */
         nested(x, CHARGE, fn) {
             if (!x || !x[LATE]) return;
-            const booked = chargeOf(x, CHARGE);
-            late.track(x[LATE], () => { const change = chargeOf(x, CHARGE) - booked; if (change) fn(change); });
+            const booked = chargeOf(x, CHARGE), open = openOf(x);
+            late.track(x[LATE], () => fn(chargeOf(x, CHARGE) - booked, openOf(x) - open));
         },
         pending: () => running.size > 0,
         /** Resolves when every piece has ended, also the ones a piece added while it ran. */
@@ -55,9 +68,10 @@ function createLate() {
     return late;
 }
 
-/** target's charge is what charge() says when it is read; with work still running, target[LATE] waits for it. */
-function seal(target, CHARGE, charge, late) {
+/** target's charge is what charge() says when it is read, open() the part nobody confirmed; with work still running, target[LATE] waits for it. */
+function seal(target, CHARGE, charge, late, open = () => 0) {
     Object.defineProperty(target, CHARGE, { get: charge, configurable: true });
+    Object.defineProperty(target, OPEN, { get: open, configurable: true });
     if (late && late.pending()) Object.defineProperty(target, LATE, { value: late.done(), configurable: true });
     return target;
 }
@@ -85,4 +99,4 @@ function costOfFailure(err) {
     return err && UNASKED.has(err.code) ? 0 : null;
 }
 
-module.exports = { costOfFailure, within, createLate, seal, settledCharge, chargeOf, LATE, LATE_WAIT_MS };
+module.exports = { costOfFailure, within, createLate, seal, settledCharge, chargeOf, openOf, mark, LATE, LATE_WAIT_MS };

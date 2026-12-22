@@ -10,7 +10,7 @@ const { inputOf, STEP_USD, createFind } = require('../server/search/find');
 const { PROFILES, TYPES } = require('../server/search/find-profiles');
 const { read, same, carries, support, voices, ownSite, agreeOn } = require('../server/search/find-agree');
 const { createMulti } = require('../server/search/multi');
-const { LATE, createLate, seal } = require('../server/search/late-read');
+const { LATE, createLate, seal, openOf } = require('../server/search/late-read');
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
 const PNG = `data:image/png;base64,${Buffer.alloc(400, 7).toString('base64')}`;
@@ -374,6 +374,53 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         nearly(got[CH], 0.001 + 0.001 + 0.0002, 'the search\'s late read settled, and the find with it');
     }
     ok('a find settles when the work its search gave up on ends');
+
+    // One attempt's line broke before its count and the next one answered (the review of 99f45aa7): $0.00035 in all, $0.00020
+    // of it confirmed by nobody. Both numbers stay, on the step, on the search and on the find around it, whether the step
+    // answers in time, or ends well or badly after the search stopped waiting for it.
+    {
+        const CH = Symbol('charge');
+        const usdOf = (n) => Number(n) / 1e9, log = { warn() {} };
+        const priced = (x, usd) => Object.defineProperty(x, CH, { value: usd });
+        const both = (x, why) => assert.deepEqual([x && x.cost_usd, x && x.unresolved_usd, x && x.unresolved], [0.00035, 0.0002, true], `${why}: ${JSON.stringify(x)}`);
+        const part = { cost_usd: 0.00035, unresolved_usd: 0.0002 };
+        const prepare = async (kind, b) => ({ candidates: [{ a: { id: 'fake', label: 'Fake' }, provider: 'fake', ceilingNano: 0n, chargeNano: 0n, own: false }], b, kind });
+        const execute = async () => priced({ results: [1, 2, 3, 4, 5].map((n) => ({ url: `https://s${n}.example/boot`, title: `Sonic Timberland boot ${n}`, snippet: 'A boot.' })) }, 0);
+        const body = { q: 'Sonic Timberland boot', depth: 'standard', steps: { pages_read: 0, rewrites: 1, second_round: 0 } };
+        const searchWith = (llm, signal) => async () => {
+            const m = createMulti({ prepare, execute, llm, CHARGE: CH, usdOf, log });
+            return m.executeMulti(await m.prepareMulti('web', body), Infinity, signal ? { signal } : {});
+        };
+        const findWith = async (search) => {
+            const llm = { call: async (req) => ({ json: req.schemaName === 'find_plan' ? { queries: ['sonic boot'] } : { things: [] }, model: 'fake', cost_usd: 0 }) };
+            const f = createFind({ prepare: async () => ({ ceilingNano: 1000000n }), search, contents: async () => priced({ results: [] }, 0), llm, CHARGE: CH, usdOf, log });
+            return f.executeFind(await f.prepareFind({ q: 'Sonic Timberland boot', profile: 'shoe_release' }));
+        };
+        const quiet = { call: async () => ({ json: { queries: [] }, model: 'fake', cost_usd: 0 }) };
+
+        const ranks = { ...quiet, embed: async (texts) => ({ vectors: texts.map(() => [1, 0]), model: 'fake', ...part }) };
+        const ranked = await searchWith(ranks)();
+        both(ranked.receipt.steps.find((x) => x.step === 'rerank'), 'the ranking');
+        assert.deepEqual([ranked.receipt.cost_usd, ranked.receipt.unresolved_usd, openOf(ranked)], [0.00035, 0.0002, 0.0002], 'the search');
+        const found = await findWith(searchWith(ranks));
+        both(found.receipt.steps.find((x) => x.step === 'search'), 'the search inside a find');
+        assert.deepEqual([found.receipt.cost_usd, found.receipt.unresolved_usd, openOf(found)], [0.00035, 0.0002, 0.0002], 'the find');
+
+        for (const [why, ending] of [['a late success', (ok_) => ok_({ json: { queries: [] }, model: 'fake', ...part })],
+            ['a late failure', (_, fail) => fail(Object.assign(new Error('refused'), { code: 'provider.refused', ...part }))]]) {
+            let ok_ = null, fail = null, search = null;
+            const ac = new AbortController();
+            const slow = { call: () => { ac.abort('stopped'); return new Promise((a, b) => { ok_ = a; fail = b; }); } };
+            const got = await findWith(async () => { search = await searchWith(slow, ac.signal)(); return search; });
+            assert.ok(got[LATE] instanceof Promise && openOf(got) === 0.003 && got[CH] === 0.003, `${why}: its limit is booked, all of it open, while it runs`);
+            ending(ok_, fail);
+            await got[LATE];
+            both(search.receipt.steps.find((x) => x.step === 'variants'), `${why}: the step`);
+            both(got.receipt.steps.find((x) => x.step === 'search'), `${why}: the search inside a find`);
+            assert.deepEqual([got[CH], openOf(got)], [0.00035, 0.0002], `${why}: the find`);
+        }
+    }
+    ok('what a broken line may have cost stays marked as unconfirmed, in time, late, and through a find');
 
     // A search answered from memory is the account's own: its results and the pages read for it never answer another one.
     asked.length = 0;
