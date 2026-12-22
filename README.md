@@ -1041,6 +1041,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Capability proposals are valid contracts documents matching what is enforced | `test/proposals.test.js` |
 | The living price book: every listing read in its own shape, the guard refusing an IP literal, a change of 20% or less applied at once, one of more than 20% waiting for the owner and applied only on approval, the change log, the catalog's "price checked" date, the public changelog, the job off under a drill, the book due-based (a restart before the week does not run it, a restart after it does) and two instances at the same moment never both running | `test/price-book.test.js` |
 | Search rate cards: every engine's price in one versioned table, one active card per engine and unit, the hold at the ceiling and the settle at the price in exact nano-USD (never a float), a draft that is never used until the owner activates it, the receipt naming the card and the terms, a card older than ninety days saying so, and the owner's own routes (list, add a version, activate) | `test/search-rate-cards.test.js` |
+| A search answer whose write fails is written once more on another model, from the same read sources and inside the same hold (never after a floor refusal); with no answer, `no_answer` names the step that failed (search, sources or answer) and why | `test/search-answer-write-retry.test.js` |
 
 ## Security
 

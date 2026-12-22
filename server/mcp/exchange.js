@@ -345,6 +345,8 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
             }),
         };
         if (d.answer) out.answer = d.answer;
+        // No answer: the step that failed, so an agent does not take a bare list for the answer.
+        if (!d.answer && d.no_answer) out.no_answer = d.no_answer;
         if (d.structured !== undefined) out.structured = d.structured;
         const r = d.receipt || null;
         if (r) {
