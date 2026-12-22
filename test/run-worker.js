@@ -23,9 +23,13 @@ process._ovAiBaselineHooked = true;
 let helpersLoaded = false;
 const persistentExitListeners = new Set(process.listeners('exit'));
 const FINALIZER_EXIT = Symbol('finalizerExit');
+// Marks a promise with the file whose async context created it, so a rejection can be attributed to its file.
+const OWNER = Symbol('ovTestFileOwner');
+const noop = () => {};
 
+// Thrown by the patched process.exit to unwind the calling file; `run` is the file that asked to exit.
 class ExitSignal {
-    constructor(code) { this.code = code; }
+    constructor(run) { this.run = run; }
 }
 
 let capture = '';
@@ -34,8 +38,6 @@ let patchedExit = null;
 let shuttingDown = false;
 const fileContext = new AsyncLocalStorage();
 let finishShutdown = null;
-let internalAsyncCreate = false;
-let internalCheckHandle = null;
 let captureDecoders = [new StringDecoder('utf8'), new StringDecoder('utf8')];
 
 // Files that call suite().run() end in process.exit (intercepted below), so handles they leave behind
@@ -45,13 +47,78 @@ let captureDecoders = [new StringDecoder('utf8'), new StringDecoder('utf8')];
 const baselineHandles = new Set(typeof process._getActiveHandles === 'function' ? process._getActiveHandles() : []);
 const trackedTimeouts = new Set();
 const trackedImmediates = new Set();
+
+// A file's run moves through phases: 'running', then 'finalizing' while its exit listeners run, then 'ended'.
+// In its own process a file's exit listeners are the last code it runs: whatever they queue (timers,
+// immediates, ticks, promise jobs, I/O callbacks) never runs. Here it would run later, beside the next
+// file, so work owned by an ended file is neutralised or kept from touching the next file's result.
+function ended(run) {
+    return !!run && run.phase === 'ended';
+}
+
+// While callbacks of an ended file run (its ticks, promise jobs, I/O callbacks or those its exit listeners
+// queued), any process.exitCode they set is put back afterwards, so it cannot become the next file's exit
+// status. Enabled once the first file has ended (until then no callback can belong to an ended file).
+const staleExitCodes = new Map();
+const staleGuard = createHook({
+    before(asyncId) {
+        try {
+            if (ended(fileContext.getStore())) staleExitCodes.set(asyncId, process.exitCode);
+        } catch { /* never throw from a hook */ }
+    },
+    after(asyncId) {
+        if (!staleExitCodes.has(asyncId)) return;
+        const saved = staleExitCodes.get(asyncId);
+        staleExitCodes.delete(asyncId);
+        try { process.exitCode = saved; } catch { /* never throw from a hook */ }
+    },
+});
+let staleGuardEnabled = false;
+
 createHook({
     init(_asyncId, type, _triggerAsyncId, resource) {
-        if (!current || !resource || internalAsyncCreate) return;
+        if (!resource) return;
+        const owner = fileContext.getStore();
+        if (type === 'PROMISE') {
+            if (owner) {
+                try { resource[OWNER] = owner; } catch { /* frozen */ }
+            }
+        }
+        if (owner && owner.finalizer) {
+            // Queued by an exit listener: in the file's own process this never runs.
+            try {
+                if (type === 'Timeout') {
+                    resource._onTimeout = noop;
+                    resource._repeat = null;
+                    resource.unref();
+                } else if (type === 'Immediate') {
+                    resource._onImmediate = noop;
+                }
+            } catch { /* not a timer we know */ }
+            return;
+        }
+        if (!current) return;
         if (type === 'Timeout') trackedTimeouts.add(resource);
         else if (type === 'Immediate') trackedImmediates.add(resource);
     },
 }).enable();
+
+// A queueMicrotask callback that throws reaches uncaughtException after its async context was left, so
+// remember whose callback it was: its error must be attributed like any other callback's.
+let lastMicrotaskThrow = null;
+const nativeQueueMicrotask = globalThis.queueMicrotask;
+globalThis.queueMicrotask = function queueMicrotask(callback) {
+    const store = fileContext.getStore();
+    if (!store || typeof callback !== 'function') return nativeQueueMicrotask(callback);
+    return nativeQueueMicrotask(() => {
+        try {
+            callback();
+        } catch (err) {
+            lastMicrotaskThrow = { err, store };
+            throw err;
+        }
+    });
+};
 
 function cleanupResources() {
     for (const timer of trackedTimeouts) {
@@ -82,6 +149,10 @@ function resetCaptureDecoders() {
 
 function captureWrite(which, chunk, encoding, cb) {
     if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+    if (ended(fileContext.getStore())) {
+        if (typeof cb === 'function') process.nextTick(cb);
+        return true;
+    }
     try {
         const buf = typeof chunk === 'string' ? Buffer.from(chunk, encoding || 'utf8') : Buffer.from(chunk);
         capture += captureDecoders[which].write(buf);
@@ -95,10 +166,15 @@ process.stderr.write = (chunk, encoding, cb) => captureWrite(1, chunk, encoding,
 function patchExit() {
     if (!patchedExit) {
         patchedExit = function exit(code) {
-            const wanted = code === undefined ? (Number.isInteger(process.exitCode) ? process.exitCode : 0) : (Number(code) || 0);
-            if (!current) return realExit(wanted);
-            if (current.exitRequested === null) current.exitRequested = wanted;
-            throw new ExitSignal(current.exitRequested);
+            const owner = fileContext.getStore();
+            // A callback of a file that already ended never runs in that file's own process: unwind it
+            // without touching the running file.
+            if (ended(owner)) throw new ExitSignal(owner);
+            if (!current) return realExit.apply(process, arguments);
+            // As Node's process.exit: an argument becomes process.exitCode (validated by its setter).
+            if (arguments.length !== 0) process.exitCode = code;
+            current.exitRequested = true;
+            throw new ExitSignal(current);
         };
     }
     process.exit = patchedExit;
@@ -170,42 +246,57 @@ async function shutdown(code = 0) {
     } catch { exitNow(); }
 }
 
-function runExitFinalizers(code, run) {
-    let diagnostics = '';
-    let nestedCode = null;
-    let exitRequested = false;
+// Node's process exit, for a file: emit 'exit' to the listeners in order, with the same argument for all,
+// while process._exiting is set (process.nextTick is a no-op then). A listener that calls process.exit ends
+// it there with process.exitCode (an argument sets it); one that throws ends it too (later listeners never
+// run) and the status is process.exitCode if set, else 1. On a natural exit Node then runs the microtasks
+// the listeners left (and reports their rejections), where process.exit or a throw end it the same way;
+// on an explicit or error exit nothing they queued runs. `kind` is how the file ended: 'natural' (loop
+// drained), 'explicit' (process.exit) or 'error' (uncaught). The listeners run in their own async context,
+// so what they queue is known: anything Node would never run is neutralised or kept from the next file.
+function finalizerEnded(finalizer, outcome, err) {
+    if (err !== undefined && err !== FINALIZER_EXIT) finalizer.diagnostics += `\n${err && err.stack ? err.stack : String(err)}\n`;
+    if (finalizer.outcome) return;
+    finalizer.outcome = outcome;
+    finalizer.code = outcome === 'nested' ? (process.exitCode || 0) : (process.exitCode ?? 1);
+}
+
+function runExitFinalizers(kind, run) {
+    const fallback = kind === 'error' ? 1 : 0;
+    if (kind === 'error') process.exitCode = 1;
+    const arg = kind === 'explicit' ? (process.exitCode || 0) : (process.exitCode ?? fallback);
+    const finalizer = { run, finalizer: true, phase: 'finalizing', outcome: null, code: 0, diagnostics: '' };
     const savedExit = process.exit;
-    process.exitCode = code;
     process.exit = function finalizerExit(requested) {
-        exitRequested = true;
-        nestedCode = requested === undefined
-            ? (Number.isInteger(process.exitCode) ? process.exitCode : 0)
-            : (Number(requested) || 0);
-        process.exitCode = nestedCode;
+        if (!finalizer.outcome && arguments.length !== 0) process.exitCode = requested;
+        finalizerEnded(finalizer, 'nested');
         throw FINALIZER_EXIT;
     };
     const listeners = process.listeners('exit').slice();
+    try { process._exiting = true; } catch { /* older Node */ }
     try {
-        fileContext.run(run, () => {
+        fileContext.run(finalizer, () => {
             for (const listener of listeners) {
                 try {
-                    listener.call(process, code);
+                    listener.call(process, arg);
                 } catch (err) {
-                    if (err === FINALIZER_EXIT) break;
-                    diagnostics += `\n${err && err.stack ? err.stack : String(err)}\n`;
+                    finalizerEnded(finalizer, 'threw', err);
+                    break;
                 }
             }
+            if (kind === 'natural' && !finalizer.outcome && typeof process._tickCallback === 'function') process._tickCallback();
         });
     } finally {
         process.exit = savedExit;
+        try { process._exiting = false; } catch { /* older Node */ }
+        finalizer.phase = 'ended';
     }
     for (const listener of listeners) {
         if (!persistentExitListeners.has(listener)) process.removeListener('exit', listener);
     }
-    const finalCode = exitRequested
-        ? nestedCode
-        : (Number.isInteger(process.exitCode) ? process.exitCode : code);
-    return { diagnostics, code: finalCode };
+    let code = finalizer.code;
+    if (!finalizer.outcome) code = kind === 'explicit' ? (process.exitCode || 0) : (process.exitCode ?? fallback);
+    return { diagnostics: finalizer.diagnostics, code: Number(code) || 0 };
 }
 
 function removeFileBeforeExitListeners() {
@@ -214,34 +305,37 @@ function removeFileBeforeExitListeners() {
     }
 }
 
-function finish(code = null, extra = '') {
+function finish(kind, extra = '') {
     if (!current) return;
     const run = current;
+    // A file that caught the ExitSignal of its process.exit still ended by that call.
+    if (kind === 'natural' && run.exitRequested) kind = 'explicit';
+    run.phase = 'finalizing';
     current = null;
     if (extra) capture += extra;
-    const natural = code === null || code === undefined;
-    let exitCode = !natural
-        ? (Number(code) || 0)
-        : (run.exitRequested !== null ? run.exitRequested : (Number.isInteger(process.exitCode) ? process.exitCode : 0));
     process.argv = realArgv.slice();
+    const finals = runExitFinalizers(kind, run);
+    run.phase = 'ended';
+    if (!staleGuardEnabled) { staleGuardEnabled = true; staleGuard.enable(); }
     cleanupResources();
-    const finals = runExitFinalizers(exitCode, run);
     removeFileBeforeExitListeners();
     if (finals.diagnostics) capture += finals.diagnostics;
-    exitCode = finals.code;
-    if (finals.diagnostics && natural && exitCode === 0) exitCode = 1;
+    const exitCode = finals.code;
     capture += captureDecoders[0].end() + captureDecoders[1].end();
     resetCaptureDecoders();
     const output = capture;
     capture = '';
-    process.exitCode = 0;
+    process.exitCode = undefined;
     if (process.channel && typeof process.channel.ref === 'function') process.channel.ref();
     const usage = typeof process.resourceUsage === 'function' ? process.resourceUsage() : null;
     const rssBytes = process.memoryUsage().rss;
     const peakRssKb = usage && Number(usage.maxRSS) > 0 ? Number(usage.maxRSS) : Math.round(rssBytes / 1024);
-    send({ type: 'result', id: run.id, file: run.file, code: exitCode || 0, output, rssBytes, peakRssKb }, () => {
-        // A failed file retires its worker; the parent starts a fresh one for the remaining files.
-        if (exitCode !== 0) shutdown(1);
+    // The report and a retiring worker's teardown belong to no file: run them outside every file's context.
+    fileContext.exit(() => {
+        send({ type: 'result', id: run.id, file: run.file, code: exitCode, output, rssBytes, peakRssKb }, () => {
+            // A failed file retires its worker; the parent starts a fresh one for the remaining files.
+            if (exitCode !== 0) shutdown(1);
+        });
     });
 }
 
@@ -265,7 +359,7 @@ function hasPendingReferencedResources() {
     }
     if (typeof process._getActiveHandles === 'function') {
         for (const handle of process._getActiveHandles()) {
-            if (!handle || baselineHandles.has(handle) || handle === internalCheckHandle) continue;
+            if (!handle || baselineHandles.has(handle)) continue;
             if (handle === process.channel || handle === process.stdout || handle === process.stderr || handle === process.stdin) continue;
             try {
                 if (typeof handle.hasRef === 'function' && !handle.hasRef()) continue;
@@ -276,51 +370,50 @@ function hasPendingReferencedResources() {
     return false;
 }
 
-function scheduleBeforeExitCheck(run) {
-    if (run.beforeExitScheduled) return;
-    run.beforeExitScheduled = true;
-    internalAsyncCreate = true;
-    let handle;
-    try {
-        handle = setImmediate(() => {
-            if (internalCheckHandle === handle) internalCheckHandle = null;
-            run.beforeExitScheduled = false;
-            if (current !== run) return;
-            // Let a beforeExit listener's timer/immediate/handle run and fire beforeExit again; only finish
-            // when the loop is still empty after the listeners and their microtasks had their turn.
-            if (hasPendingReferencedResources()) return;
-            finish();
-        });
-    } finally {
-        internalAsyncCreate = false;
-    }
-    internalCheckHandle = handle;
-}
-
-function onWorkerBeforeExit() {
-    if (current) scheduleBeforeExitCheck(current);
-}
-process.on('beforeExit', onWorkerBeforeExit);
+// A file ends naturally where its own process would: Node emits beforeExit when the loop is empty, runs
+// the tick queue and microtasks the listeners left, and only then asks whether the loop is alive; if it
+// is (a timer, immediate, request or handle), it runs that work and emits beforeExit again when the loop
+// empties. Decide at exactly that point, inside the emit, before any of that work can run and finish
+// unseen: a later probe (an immediate) let fast work run first and skipped the next beforeExit.
+const nativeEmit = process.emit;
+process.emit = function emit(event) {
+    if (event !== 'beforeExit' || !current || shuttingDown) return nativeEmit.apply(this, arguments);
+    const run = current;
+    const result = nativeEmit.apply(this, arguments);
+    if (current === run && typeof process._tickCallback === 'function') process._tickCallback();
+    if (current === run && !hasPendingReferencedResources()) finish('natural');
+    return result;
+};
 const persistentBeforeExitListeners = new Set(process.listeners('beforeExit'));
 
-function handledProcessError(reason, label) {
-    const owner = fileContext.getStore();
+function handledProcessError(reason, label, promise) {
     if (reason instanceof ExitSignal) {
-        if (current && (!owner || owner === current)) finish(reason.code);
+        if (current && reason.run === current) finish('explicit');
         return;
     }
-    // An error whose async context belongs to an earlier (already finished) file must not fail the
-    // next file: in its own process that file would already have exited.
+    const marked = promise && typeof promise === 'object' ? promise[OWNER] : undefined;
+    const thrown = lastMicrotaskThrow && lastMicrotaskThrow.err === reason ? lastMicrotaskThrow.store : undefined;
+    lastMicrotaskThrow = null;
+    const store = marked || thrown || fileContext.getStore();
+    // A throw or rejection in the microtasks a natural exit's listeners left ends that exit, as in Node.
+    if (store && store.finalizer && store.phase === 'finalizing') {
+        finalizerEnded(store, 'threw', reason);
+        return;
+    }
+    if (reason === FINALIZER_EXIT) return;
+    const owner = store && store.finalizer ? store.run : store;
+    // An error whose async context belongs to an earlier (already finished) file, or to its exit
+    // listeners, must not fail the next file: in its own process that file would already have exited.
     if (owner && owner !== current) return;
     if (current) {
-        finish(1, `\n${reason && reason.stack ? reason.stack : String(reason)}\n`);
+        finish('error', `\n${reason && reason.stack ? reason.stack : String(reason)}\n`);
         return;
     }
     try { realStderrWrite(`${label} outside a test: ${reason && reason.stack ? reason.stack : String(reason)}\n`); } catch { /* ignore */ }
     realExit(1);
 }
 
-process.on('unhandledRejection', (reason) => handledProcessError(reason, 'unhandled rejection'));
+process.on('unhandledRejection', (reason, promise) => handledProcessError(reason, 'unhandled rejection', promise));
 process.on('uncaughtException', (err) => handledProcessError(err, 'uncaught exception'));
 
 process.on('message', (msg) => {
@@ -328,12 +421,13 @@ process.on('message', (msg) => {
     if (msg.type === 'teardown-ack') { if (finishShutdown) finishShutdown(); return; }
     if (msg.type === 'shutdown') { shutdown(0); return; }
     if (msg.type !== 'run') return;
-    if (current) { finish(1, '\n[worker] overlapping run request\n'); return; }
-    const run = { id: msg.id, file: msg.file, exitRequested: null, beforeExitScheduled: false };
+    if (current) { finish('error', '\n[worker] overlapping run request\n'); return; }
+    const run = { id: msg.id, file: msg.file, phase: 'running', exitRequested: false };
     current = run;
     capture = '';
     resetCaptureDecoders();
-    process.exitCode = 0;
+    // As in a fresh process, process.exitCode starts unset (an exit listener that throws then exits 1).
+    process.exitCode = undefined;
     process.argv = [process.execPath, path.join(__dirname, msg.file)];
     patchExit();
     if (process.channel && typeof process.channel.unref === 'function') process.channel.unref();
@@ -342,7 +436,10 @@ process.on('message', (msg) => {
         delete require.cache[file];
         fileContext.run(run, () => { require(file); });
     } catch (err) {
-        if (err instanceof ExitSignal) { finish(err.code); return; }
-        finish(1, `\n${err && err.stack ? err.stack : String(err)}\n`);
+        if (err instanceof ExitSignal) {
+            if (err.run === run) finish('explicit');
+            return;
+        }
+        finish('error', `\n${err && err.stack ? err.stack : String(err)}\n`);
     }
 });
