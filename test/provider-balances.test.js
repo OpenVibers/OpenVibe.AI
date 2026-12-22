@@ -185,8 +185,8 @@ t.test('a relink never shows the former balance; an expired estimate is stale', 
     env.AN_KEY = 'sk-an-new'; now += 1000;
     const relinked = await at('anthropic');
     assert.deepEqual([relinked.state, relinked.basis, relinked.balance], ['stale', 'none', null], 'an estimate made before the relink is not this account\'s');
-    estimate = { ...estimate, at: now + 1 }; now += 2;
-    assert.equal((await at('anthropic')).balance, 25, 'an estimate made after the relink shows');
+    estimate = { ...estimate, at: now + 1, recorded_at: new Date(now + 1).toISOString() }; now += 2;
+    assert.equal((await at('anthropic')).balance, 25, 'an estimate made after the relink, from credits recorded after it, shows');
     estimate = { ...estimate, grants: [{ kind: 'promotional', amount_usd: 20, expires_at: new Date(now + 5000).toISOString() }] };
     assert.equal((await at('anthropic')).balance, 25, 'a credit that has not yet expired still counts');
     now += 6000;
@@ -206,6 +206,128 @@ t.test('a relink never shows the former balance; an expired estimate is stale', 
         const r = (await v.list()).find((x) => x.provider === 'anthropic');
         assert.deepEqual([r.state, r.balance], ['stale', null], 'a key linked in the vault after the estimate: stale, even on a fresh process');
     } finally { vaultKeys.delete('anthropic'); }
+});
+
+t.test('relink-during-refresh: an answer or estimate is the current key\'s, or no number', async () => {
+    let now = Date.parse('2026-12-22T10:00:00Z');
+    const list = [
+        { key: 'deepseek', display_name: 'DeepSeek', status: 'active', auth_mode: 'bearer', secret_ref: 'env:DS_KEY' },
+        { key: 'anthropic', display_name: 'Anthropic', status: 'active', auth_mode: 'x-api-key', secret_ref: 'env:AN_KEY' },
+    ];
+    const registry = { getProvider: async (k) => list.find((p) => p.key === k) || null, listProviders: async () => list };
+    const env = { DS_KEY: 'sk-old-account', AN_KEY: 'sk-an-old' };
+    const balances = { 'Bearer sk-old-account': '50.00', 'Bearer sk-new-account': '1.25' };
+    const asked = [];
+    let hold = null;   // a promise the next DeepSeek answer waits on: the read is on its way while the key changes
+    const fetchImpl = async (url, opts) => {
+        asked.push(opts.headers.Authorization);
+        if (hold) await hold;
+        return { ok: true, status: 200, json: async () => ({ balance_infos: [{ currency: 'USD', total_balance: balances[opts.headers.Authorization] }] }) };
+    };
+    let estimate = { provider: 'anthropic', promotional: 20, purchased: 5, source: 'Admin API', at: now - 60000, recorded_at: new Date(now - 3600000).toISOString() };
+    const b = createProviderBalances({ registry, creditGrants: { values: () => [estimate] }, fetchImpl, clock: { now: () => now }, env, log: { warn() {} } });
+    const by = (rows, k) => rows.find((r) => r.provider === k);
+    assert.equal(by(await b.list(), 'anthropic').balance, 25, 'before the relink: the estimate shows');
+
+    // The read leaves with the old key; the owner links another account before the answer comes.
+    now += KEEP_MS + 1;
+    let release;
+    hold = new Promise((r) => { release = r; });
+    const late = b.list();
+    while (asked.length < 2) await new Promise((r) => setImmediate(r));
+    env.DS_KEY = 'sk-new-account';
+    release(); hold = null;
+    const ds = by(await late, 'deepseek');
+    assert.deepEqual([ds.state, ds.basis, ds.balance, ds.gift, ds.paid], ['stale', 'none', null, null, null], 'the former account\'s answer, come after the relink, has no number');
+    assert.match(ds.note, /Linked again/);
+    const next = by(await b.list(), 'deepseek');
+    assert.deepEqual([next.state, next.basis, next.balance, asked.at(-1)], ['read', 'verified', 1.25, 'Bearer sk-new-account'], 'the next look reads the new key; the late answer was not kept');
+
+    // Anthropic is linked to another account; the next credit check makes a new estimate, still from the former credits.
+    env.AN_KEY = 'sk-an-new'; now += 1000;
+    assert.equal(by(await b.list(), 'anthropic').state, 'stale', 'the relink is seen');
+    estimate = { ...estimate, at: now + 1 }; now += 2;
+    const former = by(await b.list(), 'anthropic');
+    assert.deepEqual([former.state, former.basis, former.balance, former.gift, former.paid], ['stale', 'none', null, null, null], 'a new estimate from credits recorded before the relink is not this account\'s');
+    assert.match(former.note, /record this account's credits/);
+    estimate = { ...estimate, recorded_at: null };
+    assert.equal(by(await b.list(), 'anthropic').balance, null, 'an estimate with no record time is not bound to this account either');
+    estimate = { ...estimate, at: now + 1, recorded_at: new Date(now).toISOString() }; now += 2;
+    const bound = by(await b.list(), 'anthropic');
+    assert.deepEqual([bound.state, bound.basis, bound.balance], ['estimated', 'estimate', 25], 'credits recorded after the relink: an estimate again');
+});
+
+t.test('relink-during-refresh: a credit check asked for while one runs gets its own, newer run', async () => {
+    const { createCreditGrants } = require('../server/providers/credit-grants');
+    let now = Date.parse('2026-12-22T10:00:00Z');
+    const grants = [{ id: 1, provider_key: 'groq', kind: 'purchased', amount_usd: 10, as_of: '2026-12-01T00:00:00Z', expires_at: null, applies_to: null, created_at: '2026-12-01T00:00:00Z' }];
+    const plans = [{ id: 7, provider_key: 'groq', active: 0, created_at: '2026-11-01T00:00:00Z' }];
+    let gate = null;
+    const db = { prepare(sql) {
+        return {
+            all: async (provider) => {
+                if (/FROM provider_credit_plans/.test(sql)) return plans.filter((p) => !provider || p.provider_key === provider);
+                if (/DISTINCT provider_key/.test(sql)) return [{ provider_key: 'groq' }];
+                return grants.filter((g) => g.provider_key === provider);
+            },
+            get: async () => { if (gate && /SUM\(cost_usd\)/.test(sql)) await gate; return /SUM/.test(sql) ? { spent: 0 } : null; },
+            run: async () => ({ changes: 0 }),
+        };
+    } };
+    const credits = createCreditGrants({ db, env: {}, clock: { now: () => now } });
+    let open;
+    gate = new Promise((r) => { open = r; });
+    const first = credits.poll();
+    await new Promise((r) => setImmediate(r));
+    // A credit recorded (and a refresh asked for) while the first check is still reading.
+    now += 1000;
+    grants.push({ id: 2, provider_key: 'groq', kind: 'promotional', amount_usd: 5, as_of: '2026-12-22T10:00:01Z', expires_at: null, applies_to: 'plan:7:2026-12-22', created_at: new Date(now).toISOString() });
+    const second = credits.poll();
+    gate = null; open();
+    const a = (await first).find((x) => x.provider === 'groq');
+    const b = (await second).find((x) => x.provider === 'groq');
+    assert.equal(a.purchased + a.promotional, 10, 'the running check read the credits before the new one');
+    assert.equal(b.purchased + b.promotional, 15, 'the refresh asked for during it counts the new credit');
+    assert.ok(b.at > a.at, 'and is newer');
+    assert.equal(b.recorded_at, '2026-11-01T00:00:00.000Z', 'a plan grant counts from when its plan was recorded, the earliest record still counting');
+    assert.equal(a.recorded_at, '2026-12-01T00:00:00.000Z', 'a grant counts from when it was recorded');
+    assert.equal(credits.values().find((x) => x.provider === 'groq').at, b.at, 'the newest check is the one kept');
+});
+
+t.test('active-aliases: one eligible account per key, shown by its best current evidence', async () => {
+    const now = Date.parse('2026-12-22T10:00:00Z');
+    const list = [
+        { key: 'deepseek', display_name: 'DeepSeek', status: 'disabled', auth_mode: 'bearer', secret_ref: 'env:DS_KEY' },
+        { key: 'deepseek-r', display_name: 'DeepSeek Reasoner', status: 'active', auth_mode: 'bearer', secret_ref: 'env:DS_KEY' },
+        { key: 'anthropic', display_name: 'Anthropic', status: 'active', auth_mode: 'x-api-key', secret_ref: 'env:AN_KEY' },
+        { key: 'anthropic-batch', display_name: 'Anthropic batch', status: 'active', auth_mode: 'x-api-key', secret_ref: 'env:AN_KEY' },
+        { key: 'anthropic-old', display_name: 'Anthropic old', status: 'disabled', auth_mode: 'x-api-key', secret_ref: 'env:AN_KEY' },
+        { key: 'openai', display_name: 'OpenAI', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OA_KEY' },
+        { key: 'openai-mini', display_name: 'OpenAI mini', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OA_KEY' },
+    ];
+    const registry = { getProvider: async (k) => list.find((p) => p.key === k) || null, listProviders: async () => list };
+    const recorded_at = new Date(now - 86400000).toISOString();
+    const e = (provider, usd, at) => ({ provider, promotional: 0, purchased: usd, source: 'Admin API', at, recorded_at });
+    const creditGrants = { values: () => [
+        e('anthropic', 10, now - 3 * ESTIMATE_MAX_AGE_MS),   // stale: older than two credit checks
+        e('anthropic-batch', 6, now - 60000),                // current
+        e('anthropic-old', 99, now - 1000),                  // a turned-off alias: never this account's evidence
+        e('openai', 4, now - 5 * ESTIMATE_MAX_AGE_MS),       // both stale: the newer one speaks
+        e('openai-mini', 3, now - 3 * ESTIMATE_MAX_AGE_MS),
+    ] };
+    const asked = [];
+    const fetchImpl = async (url) => { asked.push(url); return { ok: true, status: 200, json: async () => ({ balance_infos: [{ currency: 'USD', total_balance: '3.00' }] }) }; };
+    const b = createProviderBalances({ registry, creditGrants, fetchImpl, clock: { now: () => now }, env: { DS_KEY: 'sk-ds', AN_KEY: 'sk-an', OA_KEY: 'sk-oa' }, log: { warn() {} } });
+    const rows = await b.list();
+    const by = (k) => rows.find((r) => r.provider === k);
+    assert.deepEqual(asked, [], 'a turned-off DeepSeek is not read: its key is not sent');
+    assert.deepEqual([by('deepseek').state, by('deepseek').basis, by('deepseek').balance], ['disabled', 'none', null], 'a turned-off read provider has no number');
+    assert.deepEqual([by('deepseek-r').state, by('deepseek-r').basis, by('deepseek-r').balance], ['unsupported', 'none', null], 'its key\'s active alias is the one eligible account, listed once');
+    const an = rows.filter((r) => r.provider.startsWith('anthropic'));
+    assert.deepEqual(an.map((r) => [r.provider, r.state, r.basis, r.balance]), [['anthropic-batch', 'estimated', 'estimate', 6]], 'one Anthropic account, by its current estimate, not the stale one first in order nor the turned-off alias\'s');
+    const oa = rows.filter((r) => r.provider.startsWith('openai'));
+    assert.deepEqual(oa.map((r) => [r.provider, r.state, r.balance]), [['openai-mini', 'stale', null]], 'of two stale estimates the newer speaks, with no number');
+    assert.deepEqual(rows.map((r) => r.provider), ['deepseek', 'openrouter', 'kimi', 'deepseek-r', 'anthropic-batch', 'openai-mini']);
 });
 
 t.test('the route is the owner\'s (ai.config.manage)', async () => {
