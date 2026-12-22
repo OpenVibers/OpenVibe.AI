@@ -12,8 +12,11 @@
  *       never appears in the answer, a log line or an error: a provider's own message is scrubbed of it and cut to one
  *       short line. It is mounted before the config routes, so a Shared upgrade's own hook never shadows it.
  *       A provider key's answer also carries tested { source, revision } (the ai.provider_keys revision whose saved
- *       value was sent), authorization (accepted | refused | unproven), availability { state, reason } and
- *       setup { current: { revision, value }, staged }, and its message ends with the same in words.
+ *       value was sent), authorization (accepted | refused | unproven: a timeout or a 429 proves nothing),
+ *       availability { state: available | limited | unavailable | unknown, reason } and
+ *       setup { current: { revision, value }, staged }, and its message ends with the same in words, within the 300
+ *       characters Network's Setup keeps. A key saved in Setup that does not open, with no settings-file key behind it,
+ *       is answered 200 not_working with its revision, not 409 config.not_set.
  *
  * Every test makes one cheap authenticated read: the provider's model list, the GPU marketplace's account or
  * instance list. Nothing is created, rented or spent.
@@ -106,6 +109,17 @@ function refused(name, r) {
     return `${name} answered ${r.status}${says ? `: ${says}` : '.'}`;
 }
 
+/**
+ * What a provider's answer proves about the key (plan 35): refused only when it says so (401/403, or the answers its
+ * key check names); accepted when it let the key through (402 included: the key opened, the account is empty);
+ * unproven for no answer, a timeout, a 429 or a 5xx, which say nothing about the key.
+ */
+function authorizationOf(r, no = [401, 403]) {
+    if (no.includes(r.status)) return 'refused';
+    if (r.status > 0 && r.status < 500 && r.status !== 429) return 'accepted';
+    return 'unproven';
+}
+
 /** The voice each speech provider's key test speaks with (one of its own). */
 const SPEECH_TEST_VOICE = Object.freeze({ polly: 'pl_joanna_neural', 'google-tts': 'gc_neural_chad' });
 
@@ -117,10 +131,11 @@ async function testSpeechKey(provider, key, { fetchImpl, env, name }) {
         const sp = createSpeechProvider(provider, { apiKey: key, fetchImpl, env });
         const out = await sp.speak({ model: provider.key, voice: SPEECH_TEST_VOICE[provider.kind], text: 'OpenVibe is ready.', format: 'mp3', timeoutMs: TEST_TIMEOUT_MS });
         const bytes = out && out.audio ? out.audio.length : 0;
-        if (!bytes) return { ok: false, message: `${name} answered without audio.` };
-        return { ok: true, message: `${name} accepted the key and spoke a test line (${bytes} bytes of audio).` };
+        if (!bytes) return { ok: false, authorization: 'unproven', message: `${name} answered without audio.` };
+        return { ok: true, authorization: 'accepted', message: `${name} accepted the key and spoke a test line (${bytes} bytes of audio).` };
     } catch (err) {
-        return { ok: false, message: oneLine(`${name} refused the test line: ${(err && err.message) || err}`, secrets) };
+        const authorization = err && (err.status === 401 || err.status === 403) ? 'refused' : 'unproven';
+        return { ok: false, authorization, message: oneLine(`${name} ${authorization === 'refused' ? 'refused' : 'did not speak'} the test line: ${(err && err.message) || err}`, secrets) };
     }
 }
 
@@ -183,9 +198,9 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
         const no = Array.isArray(kc.refused) && kc.refused.length ? kc.refused : [401, 403];
         // refused_code: a provider that says 422 both to a bad key and to an incomplete question (Brave) names the reason in its answer
         const code = r.json && r.json.error && r.json.error.code;
-        if (kc.refused_code && code === kc.refused_code) return { ok: false, message: refused(name, { ...r, status: 401 }) };
-        if (r.status > 0 && r.status < 500 && r.status !== 429 && !no.includes(r.status)) return { ok: true, message: `${name} accepted the key.` };
-        return { ok: false, message: refused(name, r) };
+        if (kc.refused_code && code === kc.refused_code) return { ok: false, authorization: 'refused', message: refused(name, { ...r, status: 401 }) };
+        if (r.status > 0 && r.status < 500 && r.status !== 429 && !no.includes(r.status)) return { ok: true, authorization: 'accepted', message: `${name} accepted the key.` };
+        return { ok: false, authorization: authorizationOf(r, no), message: refused(name, r) };
     }
     let url = `${base}/models`;
     let headers = { Authorization: `Bearer ${key}` };
@@ -215,28 +230,30 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
             const fake = await probe(fetchImpl, url, { headers: headersFor(madeUpKey()) });
             if (fake.status >= 200 && fake.status < 300) {
                 const { verdict, r: asked } = await tellsApart({ fetchImpl, base, headersFor, key, models });
-                if (verdict === 'bad') return { ok: false, message: refused(name, asked) };
+                if (verdict === 'bad') return { ok: false, authorization: 'refused', message: refused(name, asked) };
                 if (verdict === 'unknown') return { ok: true, unproven: true, message: `${name} ${lists}, but to anyone: nothing free tells whether this key works.`, models };
                 if (asked.status === 402) return { ok: true, message: `${name} accepted the key and ${lists}. The account has no balance yet (402).`, models };
             }
         }
         return { ok: true, message: `${name} accepted the key and ${lists}.`, models };
     }
-    return { ok: false, message: refused(name, r) };
+    return { ok: false, authorization: authorizationOf(r), message: refused(name, r) };
 }
 
 /**
  * Where a provider key's test stands in the saved settings (plan 35; owner audit 12-08: a test passed on the server's
  * settings file key while the key saved in Setup was refused). Read before the test runs, from the ai.provider_keys
- * store, the vault's opened value and the pool:
+ * store, the vault's opened value, the catalogue and the pool:
  *   revision      the active revision: the one whose saved value the test sends when the source is vault
  *   saved         in_use (Setup holds a key and it opened) | locked (Setup holds a key that does not open, so the code
  *                 and the test fall back to the settings file) | not_saved
  *   staged        the newest proposed revision, not active yet, that changes this key or its address (never tested)
- *   availability  whether routing may send work to the provider now, apart from its key: available | limited (some
- *                 models paused) | unavailable, with the reason in plain words
+ *   availability  whether routing may send work to the provider now, apart from its key: available | limited (some of
+ *                 its eligible models are paused, the others still route) | unavailable | unknown (its health could
+ *                 not be read, so nothing is claimed), with the reason in plain words. A model's own open circuit
+ *                 pauses that model only, as routing reads it (providers/index.js health(key, model)).
  */
-async function providerKeyState({ store, key, provider, own, pool = null }) {
+async function providerKeyState({ store, key, provider, own, pool = null, registry = null }) {
     const revision = store && store.revision ? store.revision() : null;
     const marker = store ? await store.secretMarker(key).catch(() => null) : null;
     const saved = own ? 'in_use' : marker ? 'locked' : 'not_saved';
@@ -249,40 +266,91 @@ async function providerKeyState({ store, key, provider, own, pool = null }) {
             if (changes.includes(key) || changes.includes(origin)) { staged = { revision: s.revision }; break; }
         }
     } catch { staged = null; }
-    let availability = { state: 'available', reason: null };
-    if (provider.status !== 'active') availability = { state: 'unavailable', reason: `it is ${provider.status || 'off'} in the provider list` };
-    else if (pool && pool.health) {
-        const h = await pool.health(provider.key, undefined, { readOnly: true }).catch(() => null);
-        if (h && h.status === 'down') {
-            const some = Array.isArray(h.circuits) && h.circuits.some((c) => c.status === 'up');
-            availability = { state: some ? 'limited' : 'unavailable', reason: `${some ? 'some models are paused' : 'paused'}: ${h.status_reason || 'it failed recently'}` };
-        }
-    }
-    return { revision, saved, staged, availability };
+    return { revision, saved, staged, availability: await availabilityOf(provider, { pool, registry }) };
+}
+
+/** Whether routing can send work to the provider now, read the way routing reads it; unknown when it cannot be read. */
+async function availabilityOf(provider, { pool, registry }) {
+    if (provider.status !== 'active') return { state: 'unavailable', reason: `it is ${provider.status || 'off'} in the provider list` };
+    const unknown = { state: 'unknown', reason: 'its health could not be read' };
+    if (!pool || typeof pool.health !== 'function' || !registry || typeof registry.listModels !== 'function') return unknown;
+    let h;
+    let eligible;
+    try {
+        h = await pool.health(provider.key, undefined, { readOnly: true });
+        eligible = (await registry.listModels({ provider: provider.key }))
+            .filter((m) => m && m.status === 'active' && !(m.metadata && m.metadata.missing_since));
+    } catch { return unknown; }
+    if (!h || typeof h.state !== 'string' || !Array.isArray(eligible)) return unknown;
+    // Per-model circuits when the provider has them (a model with none has no failure of its own); else the legacy
+    // provider-wide row, which pauses every model. Half-open is a probe routing still sends, so not paused.
+    const circuits = Array.isArray(h.circuits) ? h.circuits : [];
+    const openRows = new Map(circuits.filter((c) => c && c.state === 'open').map((c) => [String(c.model_key || ''), c]));
+    const paused = !eligible.length ? [] : circuits.length ? eligible.filter((m) => openRows.has(m.model_key)) : h.state === 'open' ? eligible : [];
+    const why = (row) => String((row && row.status_reason) || 'it failed recently');
+    if (!eligible.length) return h.state === 'open' ? { state: 'unavailable', reason: `paused: ${why(h)}` } : { state: 'available', reason: null };
+    if (!paused.length) return { state: 'available', reason: null };
+    const first = openRows.get(paused[0].model_key) || h;
+    if (paused.length === eligible.length) return { state: 'unavailable', reason: `paused: ${why(first)}` };
+    const names = paused.slice(0, 3).map((m) => m.model_key).join(', ') + (paused.length > 3 ? ', …' : '');
+    return { state: 'limited', reason: `${paused.length} of ${eligible.length} models paused (${names}): ${why(first)}` };
 }
 
 /**
  * The fields and the closing line a provider key's test answer carries beside the provider's own line: which saved
  * value was tested, what the provider said to it (authorization), whether routing can use the provider (availability),
  * and the current and staged revisions. A key saved in Setup that does not open is never reported as working, even
- * when the settings file's key behind it is accepted: that one is named as what was tested instead.
+ * when the settings file's key behind it is accepted: that one is named as what was tested instead. authorization is
+ * the tester's own verdict when it gives one; refused only when the provider refused the key, never for a timeout,
+ * a 429 or no answer (unproven). `lines` are in the order they matter: the first (which value and revision were
+ * tested) is the one the Setup line must never lose.
  */
-function providerKeyReport(name, { ok, unproven, source, state }) {
-    const authorization = !ok ? 'refused' : unproven ? 'unproven' : 'accepted';
-    const tested = { source, revision: source === 'vault' ? state.revision : null };
+function providerKeyReport(name, { ok, unproven, authorization, source, state }) {
+    const said = ['accepted', 'refused', 'unproven'].includes(authorization) ? authorization : null;
+    const verdict = unproven ? 'unproven' : said || (ok ? 'accepted' : 'unproven');
+    const tested = { source: source || null, revision: source === 'vault' ? state.revision : null };
+    const rev = state.revision != null ? ` (revision ${state.revision})` : '';
     const lines = [];
-    if (source === 'vault' && state.revision != null) lines.push(`Tested the key saved in Setup (revision ${state.revision}).`);
-    if (state.saved === 'locked') lines.push(`The key saved in Setup${state.revision != null ? ` (revision ${state.revision})` : ''} does not open, so it was not tested and is not used; enter it again.`);
+    if (source === 'vault' && state.saved !== 'locked' && state.revision != null) lines.push(`Tested the key saved in Setup${rev}.`);
+    if (state.saved === 'locked') {
+        lines.push(source
+            ? `The key saved in Setup${rev} does not open, so it was not tested and is not used; enter it again.`
+            : `Nothing was tested: the key saved in Setup${rev} does not open and the server's settings file has no key behind it; enter it again.`);
+    }
+    if (source && !ok && verdict === 'unproven') lines.push('The key was neither accepted nor refused.');
     if (state.staged) lines.push(`Revision ${state.staged.revision} is staged, not in use and not tested.`);
-    if (state.availability.state !== 'available') lines.push(`Routing ${state.availability.state === 'limited' ? 'uses only part of' : 'skips'} ${name} now: ${state.availability.reason}.`);
+    const a = state.availability;
+    if (a.state === 'unknown') lines.push(`Whether routing can use ${name} now is unknown: ${a.reason}.`);
+    else if (a.state !== 'available') lines.push(`Routing ${a.state === 'limited' ? 'uses only part of' : 'skips'} ${name} now: ${a.reason}.`);
     return {
-        ok: ok && state.saved !== 'locked',
+        ok: Boolean(ok) && Boolean(source) && state.saved !== 'locked',
         line: lines.join(' '),
+        lines,
         fields: {
-            tested, authorization, availability: state.availability,
+            tested, authorization: source ? verdict : 'unproven', availability: a,
             setup: { current: { revision: state.revision, value: state.saved }, staged: state.staged },
         },
     };
+}
+
+// Network's Setup keeps the first 300 characters of a test's message (ai-config-proxy.js TEST_MESSAGE_MAX).
+const SETUP_LINE_MAX = 300;
+
+/**
+ * One Setup line from the provider's own line and what must survive whole: which value was tested (the settings
+ * file's name, or the saved revision) and the report's lines in order. The provider's line is shortened first; a
+ * report line that still does not fit is dropped from the end, never the first one.
+ */
+function fitLine(head, keep, max = SETUP_LINE_MAX) {
+    const parts = keep.map((x) => String(x || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const minHead = Math.min(head.length, 60);
+    while (parts.length > 1 && parts.join(' ').length + minHead + 1 > max) parts.pop();
+    const tail = parts.join(' ');
+    if (!tail) return head;
+    if (!head) return tail.slice(0, max);
+    const room = max - tail.length - 1;
+    if (room <= 0) return tail.slice(0, max);
+    return `${head.length > room ? `${head.slice(0, Math.max(0, room - 1))}…` : head} ${tail}`;
 }
 
 /** Test a GPU marketplace key: Vast.ai's current user, RunPod's pod list (both read-only, nothing is rented). */
@@ -430,22 +498,32 @@ function testRoute({ guard, basePath = '/internal/config', resolve, run, log = c
             if (!found) return res.status(404).json({ type: 'about:blank', status: 404, code: 'config.test_not_found', detail: `${namespace} has no test for ${key}` });
             const tested_at = new Date(now()).toISOString();
             const base = { namespace, key, source: found.source || null, tested_at };
+            // A provider key saved in Setup that does not open, with no settings-file key behind it: nothing to send,
+            // but it is set, so the answer names its revision instead of calling it not set.
+            if (!found.value && found.keyState && found.name && found.keyState.saved === 'locked') {
+                const report = providerKeyReport(found.name, { ok: false, source: null, state: found.keyState });
+                (log.info || log.log).call(log, `[config] test ${namespace} ${key}: not working`);
+                return res.json({ ...base, ok: false, state: 'not_working', message: fitLine('', report.lines), ...report.fields });
+            }
             // As openvibe-shared 4.125.0's hook: nothing to test is 409 config.not_set (neither entered nor in the settings file).
             if (!found.value) return res.status(409).type('application/problem+json').json({ type: 'about:blank', status: 409, code: 'config.not_set', detail: `${key} is not set, so there is nothing to test` });
             let out;
             try { out = await run(namespace, key, found.value, found); } catch (e) { out = { ok: false, message: `The test could not run: ${(e && e.message) || 'unknown error'}` }; }
             let ok = Boolean(out && out.ok);
-            const from = found.source === 'env' && found.env ? ` (the value from the server's settings file, ${found.env})` : '';
+            const from = found.source === 'env' && found.env ? `(the value from the server's settings file, ${found.env})` : '';
             const secrets = [found.value, ...(found.secrets || [])];
-            let message = oneLine(`${(out && out.message) || (ok ? 'It works.' : 'It did not work.')}${from}`, secrets);
-            // A provider key also says which saved revision was tested, apart from availability and staged changes.
+            const said = (out && out.message) || (ok ? 'It works.' : 'It did not work.');
+            let message = oneLine(`${said}${from ? ` ${from}` : ''}`, secrets);
+            // A provider key also says which value and saved revision were tested, apart from availability and staged
+            // changes. Which value was tested (the settings file's name, the revision) survives Setup's 300 characters
+            // whole: the provider's own words are what is shortened.
             let extra = {};
             if (found.keyState && found.name) {
-                const report = providerKeyReport(found.name, { ok, unproven: Boolean(out && out.unproven), source: found.source, state: found.keyState });
+                const report = providerKeyReport(found.name, { ok, unproven: Boolean(out && out.unproven), authorization: out && out.authorization, source: found.source, state: found.keyState });
                 ok = report.ok;
                 extra = report.fields;
-                const tail = oneLine(report.line);
-                if (tail) message = `${message.length + tail.length + 1 > 300 ? `${message.slice(0, Math.max(40, 298 - tail.length))}…` : message} ${tail}`;
+                const lines = report.lines.map((x) => oneLine(x, secrets));
+                message = fitLine(oneLine(said, secrets), from ? [`${from}${lines.length ? ` ${lines[0]}` : ''}`, ...lines.slice(1)] : lines);
             }
             (log.info || log.log).call(log, `[config] test ${namespace} ${key}: ${ok ? 'connected' : 'not working'}`);
             return res.json({ ...base, ok, state: ok ? 'connected' : 'not_working', message, ...extra });
@@ -455,6 +533,6 @@ function testRoute({ guard, basePath = '/internal/config', resolve, run, log = c
 
 module.exports = {
     SETUP_GROUPS, KEY_HOW, keyPage, oneLine, probe, testProviderKey, testGpuKey, testHostKey, testAccountKey,
-    providerKeyState, providerKeyReport,
+    providerKeyState, providerKeyReport, authorizationOf, fitLine,
     testRoute, hostRow, accountRow, fillUrl, listOf, HOST_ROWS,
 };
