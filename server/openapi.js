@@ -237,9 +237,9 @@ route('get', '/memory/items', {
     responses: { 200: json('The person’s items', memoryResult), 403: problem, 503: problem, ...errors([401]) },
 });
 route('delete', '/memory/items', {
-    operationId: 'deleteMemorySource', summary: 'Delete everything from one source', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. Delete means gone: the rows are removed and the profiles that used them are rebuilt.',
-    parameters: [{ ...query('source', str(), 'The adapter id or service to delete'), required: true }, query('on_behalf_of', str())],
+    operationId: 'deleteMemorySource', summary: 'Delete everything from one source, one scope, or both', tags: ['memory'], security: memorySecurity,
+    description: 'ai.memory.write. Name a source, a scope (user or project:<slug>), or both; naming neither is refused. Delete means gone: the rows are removed and the profiles that used them are rebuilt.',
+    parameters: [query('source', str(), 'The adapter id or service to delete'), query('scope', str(), 'user or project:<slug>'), query('on_behalf_of', str())],
     responses: { 200: json('How many rows were removed', memoryResult), 422: problem, 503: problem, ...errors([401, 403]) },
 });
 route('get', '/memory/items/{id}', {
@@ -312,12 +312,18 @@ route('post', '/memory/services/{provider}/sync', {
 route('get', '/memory/export', {
     operationId: 'exportMemory', summary: 'The one portable memory file (ai.memory-export@1)', tags: ['memory'], security: memorySecurity,
     description: 'ai.memory.read. The person’s own items decrypted for their own export, at most 10,000, with no id, owner, merge link or conflict pair. The body is the person’s plaintext: answer it no-store.',
-    parameters: [query('scope', str({ description: 'user or project:<slug>; empty for every scope' }))],
+    parameters: [query('scope', str({ description: 'user or project:<slug>; empty for every scope' })), query('source', str({ description: 'one source; empty for every source' }))],
     responses: { 200: json('The portable file', { type: 'object', additionalProperties: true }), 503: problem, ...errors([401, 403]) },
+});
+route('post', '/memory/import:preview', {
+    operationId: 'previewMemoryImport', summary: 'What a portable memory file would do to the store', tags: ['memory'], security: memorySecurity,
+    description: 'ai.memory.write, the person’s own token. Writes nothing. Each item is new, same (already kept), conflict (the store holds a different text from the same source, file and heading; the answer shows both) or skip (empty or only a secret). The file_hash names this file for a reviewed import.',
+    requestBody: body({ type: 'object', additionalProperties: true }),
+    responses: { 200: json('The preview', { type: 'object', additionalProperties: true }), 422: problem, 503: problem, ...errors([401, 403]) },
 });
 route('post', '/memory/import', {
     operationId: 'importMemory', summary: 'Import a portable memory file', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. The body must validate ai.memory-export@1. Each item is redacted again; a secret-only item is skipped and a conflict is imported as a suggestion. Dedupe is by text MAC within owner and scope.',
+    description: 'ai.memory.write. The body must validate ai.memory-export@1. Each item is redacted again; a secret-only item is skipped and a conflict is imported as a suggestion. Dedupe is by text MAC within owner and scope. With keep (indexes into items) and the preview’s file_hash beside the file, only the ticked items are written, a different file is refused with 409, and a kept item that conflicts with the store is marked as a conflict with it.',
     requestBody: body({ type: 'object', additionalProperties: true }),
     responses: { 200: json('What was imported', { type: 'object', additionalProperties: true }), 422: problem, 503: problem, ...errors([401, 403]) },
 });

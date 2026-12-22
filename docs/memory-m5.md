@@ -94,7 +94,8 @@ forwards the person's token, the method, the body and `If-Match` to AI, and keep
 }
 ```
 
-- `GET /api/v1/memory/export[?scope=]` writes it, decrypted for the person's own token, at most 10,000 items.
+- `GET /api/v1/memory/export[?scope=][&source=]` writes it, decrypted for the person's own token, at most 10,000
+  items: everything, one project (`scope=project:<slug>`), one source, or one source in one project.
 - `POST /api/v1/memory/import` reads the same document. It reads `format`, `version` and `items`; `exported_at` is
   informational. Each item is redacted again, a secret-only item is skipped, and a `conflict` item is imported as a
   suggestion because its pair did not travel. The store's own dedupe then merges a text that is already there.
@@ -104,6 +105,26 @@ forwards the person's token, the method, the body and `If-Match` to AI, and keep
   scope and source; importing the same file again changes nothing.
 - The Link writes and reads the same file (`openvibe-link memory export|import`); Codes offers a download and an
   import form. The format is the contract, not either client.
+
+### Review before it is written (plan item 240)
+
+A file from another tool can disagree with what the person already keeps, so the write can be reviewed first:
+
+1. `POST /api/v1/memory/import:preview` takes the same file and writes nothing. Each item comes back with its
+   `index` and one `change`: `new`; `same` (that text is already in that scope); `conflict` (the store holds a
+   different text from the same source, `source_ref.path` and `source_ref.heading`; `existing` shows that text
+   beside the file's); or `skip` (empty, or only a secret, whose text is not returned). The answer has `counts` and
+   a `file_hash`.
+2. `POST /api/v1/memory/import` with `keep: [indexes]` and that `file_hash` beside the file's own fields writes only
+   the ticked items. A different file, or a `keep` without the hash, is refused with 409 `memory.file_changed`, so
+   what is written is what the person saw. The answer adds `left` (not ticked) and `conflicts`.
+3. A kept `conflict` item is stored, and it and the item it disagrees with are both marked `conflict` with each
+   other. Neither reaches an agent until the person settles the pair (`POST /api/v1/memory/items/:id/settle`).
+
+Without `keep`, the import works as before, so the Link's `memory import` is unchanged.
+
+`DELETE /api/v1/memory/items` takes `source=`, `scope=` or both (naming neither is refused), so one project or one
+tool's notes can be removed without touching the rest. The tests are in `test/memory-portable-review.test.js`.
 
 ## Tests
 

@@ -14,7 +14,7 @@
  *   GET    /api/v1/memory/items/:id
  *   PATCH  /api/v1/memory/items/:id       text, kind, scope or status
  *   DELETE /api/v1/memory/items/:id
- *   DELETE /api/v1/memory/items?source=   everything from one source
+ *   DELETE /api/v1/memory/items?source=&scope=  everything from one source, in one scope (a project), or both
  *   POST   /api/v1/memory/items/:id/split   undo a merge: the item and the one it swallowed go apart again
  *   POST   /api/v1/memory/items/:id/settle  the person settles a conflict: { keep: <id> } keeps one and archives the other
  *   GET    /api/v1/memory/reads         the person's own read log: who read, for what, how many notes (never ids, never text)
@@ -31,8 +31,10 @@
  *   PUT    /api/v1/memory/services/:provider  store or replace mem0/Letta/Zep's key, sealed, then test it (M5)
  *   DELETE /api/v1/memory/services/:provider  forget the key (M5)
  *   POST   /api/v1/memory/services/:provider/sync  read the service and put its notes in the store (M5)
- *   GET    /api/v1/memory/export           the one portable file (ai.memory-export@1), decrypted for its owner (M5)
- *   POST   /api/v1/memory/import           import that same file, redacted and deduped again (M5)
+ *   GET    /api/v1/memory/export?scope=&source=  the one portable file (ai.memory-export@1), decrypted for its owner (M5)
+ *   POST   /api/v1/memory/import:preview   what that file would do to the store (new, same, conflict, skip); writes nothing
+ *   POST   /api/v1/memory/import           import that same file, redacted and deduped again (M5); with keep + file_hash,
+ *                                         only the items the person ticked in the preview they saw
  *   GET    /api/v1/memory/shared           the stores other people shared with this person (M5)
  *   GET    /api/v1/memory/stores/:owner    one shared store's active notes, after canView (M5)
  *   *      /api/v1/memory-store/:id/share  the uniform openvibe-sdk/share routes (M5, server/memory/sharing.js)
@@ -662,15 +664,24 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         return { deleted: 1 };
     }
 
+    /** Delete precisely: everything from one source, everything in one scope (a project), or both at once. */
     async function removeBySource(req, owner) {
         assertConfigured();
-        const source = validateSource(req.query.source);
-        const rows = await q("SELECT DISTINCT scope FROM memory_items WHERE owner = $1 AND string_to_array(source, ',') @> ARRAY[$2]::text[]").all(owner, source);
+        if (!req.query.source && !req.query.scope) throw new AiError(422, 'input.invalid', 'name a source, a scope, or both');
+        const args = [owner];
+        let filters = '';
+        if (req.query.source) { args.push(validateSource(req.query.source)); filters += ` AND string_to_array(source, ',') @> ARRAY[$${args.length}]::text[]`; }
+        if (req.query.scope) {
+            const scope = validateScope(req.query.scope);
+            requireScope(req, scope);
+            args.push(scope); filters += ` AND scope = $${args.length}`;
+        }
+        const rows = await q(`SELECT DISTINCT scope FROM memory_items WHERE owner = $1${filters}`).all(...args);
         const scopes = rows.map((r) => r.scope);
         let deleted = 0;
         await db.tx(async () => {
-            deleted = Number((await q("SELECT COUNT(*)::int AS n FROM memory_items WHERE owner = $1 AND string_to_array(source, ',') @> ARRAY[$2]::text[]").get(owner, source)).n) || 0;
-            await q("DELETE FROM memory_items WHERE owner = $1 AND string_to_array(source, ',') @> ARRAY[$2]::text[]").run(owner, source);
+            deleted = Number((await q(`SELECT COUNT(*)::int AS n FROM memory_items WHERE owner = $1${filters}`).get(...args)).n) || 0;
+            await q(`DELETE FROM memory_items WHERE owner = $1${filters}`).run(...args);
             if (scopes.length) await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = ANY($2::text[])').run(owner, scopes);
         });
         return { deleted };
@@ -904,9 +915,11 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
     async function portableExport(req, owner) {
         assertConfigured();
         const scope = req.query.scope ? validateScope(req.query.scope) : null;
+        const source = req.query.source ? validateSource(req.query.source) : null;
         const args = [owner];
         let sql = 'SELECT * FROM memory_items WHERE owner = $1';
         if (scope) { args.push(scope); sql += ` AND scope = $${args.length}`; }
+        if (source) { args.push(source); sql += ` AND string_to_array(source, ',') @> ARRAY[$${args.length}]::text[]`; }
         sql += ' ORDER BY created_at DESC LIMIT ' + PORTABLE_ITEMS;
         const items = [];
         for (const row of await q(sql).all(...args)) {
@@ -924,31 +937,26 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
     }
 
     /**
-     * Import the same document. The items go through the store's own batch in chunks, so every one is redacted,
-     * deduped by its text MAC and sealed under the importing person. A conflict cannot come alone (its pair did not
-     * travel), so it is imported as a suggestion.
+     * Read a portable file into rows: `{ index, item }` for an item the store would take, `{ index, skip }` for one it
+     * would not (empty, or only a secret). The review fields (`keep`, `file_hash`) travel beside the file, never inside
+     * it, so the file itself is still exactly ai.memory-export@1.
      */
-    async function importPortable(req, owner) {
-        assertConfigured();
-        const body = req.body && typeof req.body === 'object' ? req.body : {};
-        if (body.format !== PORTABLE_FORMAT || Number(body.version) !== 1) throw new AiError(422, 'input.invalid', `the file must be ${PORTABLE_FORMAT}, version 1`);
+    function readPortable(body) {
+        const { keep, file_hash: fileHash, ...file } = body && typeof body === 'object' ? body : {};
+        if (file.format !== PORTABLE_FORMAT || Number(file.version) !== 1) throw new AiError(422, 'input.invalid', `the file must be ${PORTABLE_FORMAT}, version 1`);
         // The contract is the rule, not this function: ai.memory-export@1 (Contracts 0.308.0).
-        const check = validate('ai.memory-export@1', body);
+        const check = validate('ai.memory-export@1', file);
         if (!check.valid) throw new AiError(422, 'input.invalid', 'that JSON is not an ai.memory-export@1 file', { errors: check.errors.slice(0, 5) });
-        const raw = body.items;
+        const raw = file.items;
         if (!Array.isArray(raw)) throw new AiError(422, 'input.invalid', 'items must be an array');
         if (raw.length > PORTABLE_ITEMS) throw new AiError(422, 'input.invalid', `a portable file holds at most ${PORTABLE_ITEMS} items`);
-        let skipped = 0;
-        let created = 0;
-        let deduped = 0;
-        const prepared = [];
-        for (const item of raw) {
-            if (!item || typeof item !== 'object') { skipped++; continue; }
+        const rows = raw.map((item, index) => {
+            if (!item || typeof item !== 'object') return { index, skip: 'empty' };
             const text = String(item.text == null ? '' : item.text);
-            if (!text.trim()) { skipped++; continue; }
+            if (!text.trim()) return { index, skip: 'empty' };
             const clean = redact(text).text;
-            if (!clean.trim() || onlySecret(clean)) { skipped++; continue; }
-            prepared.push({
+            if (!clean.trim() || onlySecret(clean)) return { index, skip: 'secret_only' };
+            return { index, item: {
                 text: clean.slice(0, 8000),
                 kind: validateKind(item.kind),
                 scope: validateScope(item.scope, 'user'),
@@ -958,17 +966,97 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
                 confidence: item.confidence == null ? 1 : Math.max(0, Math.min(1, Number(item.confidence) || 0)),
                 ...(item.machine != null ? { machine: String(item.machine).slice(0, 100) } : {}),
                 ...(item.seen_at != null ? { seen_at: validateTime(item.seen_at, null) } : {}),
-            });
+            } };
+        });
+        return { rows, keep, fileHash, hash: sha256(raw) };
+    }
+
+    /**
+     * Compare a file's rows with the person's store, without writing: `same` when the text is already in that scope,
+     * `conflict` when the store holds a different text from the same source, file and heading (the file would change
+     * what the person already keeps), otherwise `new`.
+     */
+    async function diffPortable(owner, rows) {
+        const scopes = [...new Set(rows.filter((r) => r.item).map((r) => r.item.scope))];
+        const existing = scopes.length
+            ? await q('SELECT * FROM memory_items WHERE owner = $1 AND scope = ANY($2::text[]) ORDER BY updated_at DESC LIMIT ' + PORTABLE_ITEMS).all(owner, scopes)
+            : [];
+        const refKey = (scope, source, ref) => JSON.stringify([scope, source, ref.path || '', ref.heading || '']);
+        const byMac = new Map();
+        const byRef = new Map();
+        for (const row of existing) {
+            byMac.set(`${row.scope}|${row.text_mac}`, row);
+            if (!row.source_ref_enc || row.status === 'archived') continue;
+            const v = itemView(row);
+            if (v.source_ref) for (const s of v.sources) if (!byRef.has(refKey(row.scope, s, v.source_ref))) byRef.set(refKey(row.scope, s, v.source_ref), v);
         }
-        for (let i = 0; i < prepared.length; i += MAX_BATCH) {
+        return rows.map((r) => {
+            if (!r.item) return { index: r.index, change: 'skip', reason: r.skip };
+            const it = r.item;
+            const view = { index: r.index, text: it.text, kind: it.kind, scope: it.scope, source: it.source, source_ref: it.source_ref || null, status: it.status };
+            const same = byMac.get(`${it.scope}|${macOf(it.text)}`);
+            if (same) return { ...view, change: 'same', existing: { id: same.id } };
+            const other = it.source_ref ? byRef.get(refKey(it.scope, it.source, it.source_ref)) : null;
+            if (other) return { ...view, change: 'conflict', existing: { id: other.id, text: other.text, kind: other.kind, status: other.status } };
+            return { ...view, change: 'new' };
+        });
+    }
+
+    /** The preview of an import: what each item would do to the store. Nothing is written and no text is logged. */
+    async function previewPortable(req, owner) {
+        assertConfigured();
+        const { rows, hash } = readPortable(req.body);
+        const items = await diffPortable(owner, rows);
+        const counts = { new: 0, same: 0, conflict: 0, skip: 0 };
+        for (const it of items) counts[it.change]++;
+        return { format: PORTABLE_FORMAT, version: 1, preview: true, file_hash: hash, counts, items };
+    }
+
+    /**
+     * Import the same document. The items go through the store's own batch in chunks, so every one is redacted,
+     * deduped by its text MAC and sealed under the importing person. A conflict cannot come alone (its pair did not
+     * travel), so it is imported as a suggestion.
+     *
+     * A reviewed import names the items the person ticked (`keep`, indexes into `items`) and the `file_hash` of the
+     * preview they saw: a different file is refused, an unticked item is never written, and a kept item that
+     * conflicts with what the store holds is marked as a conflict with it, so neither reaches an agent until the
+     * person settles the pair.
+     */
+    async function importPortable(req, owner) {
+        assertConfigured();
+        const { rows, keep, fileHash, hash } = readPortable(req.body);
+        let chosen = rows.filter((r) => r.item);
+        let skipped = rows.length - chosen.length;
+        let left = 0;
+        let conflictWith = new Map();
+        if (keep !== undefined) {
+            if (fileHash !== hash) throw new AiError(409, 'memory.file_changed', 'this is not the file that was previewed: preview it again');
+            if (!Array.isArray(keep) || keep.some((k) => !Number.isInteger(k) || k < 0 || k >= rows.length)) throw new AiError(422, 'input.invalid', 'keep must list indexes into items');
+            const ticked = new Set(keep);
+            left = chosen.filter((r) => !ticked.has(r.index)).length;
+            chosen = chosen.filter((r) => ticked.has(r.index));
+            conflictWith = new Map((await diffPortable(owner, chosen)).filter((d) => d.change === 'conflict').map((d) => [d.index, d.existing.id]));
+        }
+        let created = 0;
+        let deduped = 0;
+        let conflicts = 0;
+        for (let i = 0; i < chosen.length; i += MAX_BATCH) {
+            const part = chosen.slice(i, i + MAX_BATCH);
             const out = await batch({
                 principal: { kind: 'user', subject: { type: 'user', id: owner.slice('user:'.length) }, claims: {} },
-                body: { items: prepared.slice(i, i + MAX_BATCH) },
+                body: { items: part.map((r) => r.item) },
             }, owner);
             created += Number(out.created) || 0;
             deduped += Number(out.deduped) || 0;
+            for (let j = 0; j < part.length; j++) {
+                const other = conflictWith.get(part[j].index);
+                const made = out.items[j];
+                if (!other || !made || made.id === other || made.merged_into || made.status === 'archived') continue;
+                await markConflict(owner, made.id, other);
+                conflicts++;
+            }
         }
-        return { format: PORTABLE_FORMAT, version: 1, imported: created + deduped, created, deduped, skipped };
+        return { format: PORTABLE_FORMAT, version: 1, imported: created + deduped, created, deduped, skipped, ...(keep !== undefined ? { left, conflicts } : {}) };
     }
 
     /** Active items of a store another person shared with the viewer. The caller has already checked canView. */
@@ -1002,7 +1090,7 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         assertConfigured, batch, list, get, patch, remove, removeBySource, profile, search, exportFor, reads,
         split, settle, aadFor, macOf, seal, open,
         // M5: the one portable file, its import, and the read of a store somebody shared.
-        portableExport, importPortable, sharedList,
+        portableExport, importPortable, previewPortable, sharedList,
         // The store's own maintenance (server/memory/jobs.js) drives the store through these.
         ownersForJobs, scopesFor, embedMissing, reconcileScope, refreshProfile, profileFor,
     };
@@ -1116,6 +1204,7 @@ function memoryRouter({ memory, memoryImport = null, services = null, sharing = 
 
     // The one portable file. Person-only: it is the person's own plaintext, decrypted for their own export.
     r.get('/api/v1/memory/export', guard(READ_CAP), personOnly, run(async (req) => await memory.portableExport(req, ownerOf(req))));
+    r.post('/api/v1/memory/import\\:preview', guard(WRITE_CAP), personOnly, run(async (req) => await memory.previewPortable(req, ownerOf(req))));
     r.post('/api/v1/memory/import', guard(WRITE_CAP), personOnly, run(async (req) => await memory.importPortable(req, ownerOf(req))));
 
     // Team sharing: what is shared with the person, and one shared store's active notes (never through a search).
