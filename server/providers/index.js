@@ -2682,6 +2682,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 // data_collection, quantizations): the offer can pin one endpoint exactly.
                 if (attemptRow && attemptRow.metadata && attemptRow.metadata.routing) callReq = { ...callReq, routing: attemptRow.metadata.routing };
                 try {
+                    if (physicalOffer && (p.kind !== 'openai' || local || a.machine))
+                        throw new AiError(402, 'billing.physical_rate_unavailable', 'this transport has no bounded physical tariff');
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
                     if (!physicalOffer && p.kind !== 'stub') statFor(c.provider).calls++;   // stub counts its own calls

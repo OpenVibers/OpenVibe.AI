@@ -137,7 +137,7 @@ function costsOf(tariff, payload, usage) {
     return { tier, supply: spend(tariff.tiers[tier].supply), actual: spend(tariff.tiers[tier].charged) };
 }
 
-function makePhysicalBudget({ db, runId, capNano, fund = null, logRequest = null, clock = Date }) {
+function makePhysicalBudget({ db, runId, capNano, fund = null, recordConsentSpend = null, logRequest = null, clock = Date }) {
     const cap = BigInt(capNano);
     const now = () => new Date(clock.now()).toISOString();
 
@@ -220,6 +220,7 @@ function makePhysicalBudget({ db, runId, capNano, fund = null, logRequest = null
                         // restart wins before the worker can finish the run.
                         await db.prepare(`UPDATE runs SET tokens_in = tokens_in + ?, tokens_out = tokens_out + ?,
                             cost_usd = cost_usd + ? WHERE id = ?`).run(usage.input, usage.output, dollars(cost.actual), runId);
+                        if (recordConsentSpend) await recordConsentSpend(cost.actual);
                         if (!ticket.funding) return null;
                         const retail = { version: tariff.version, nano_usd_per_m: tariff.tiers[cost.tier].charged, per_request_nano_usd: '0' };
                         return ticket.funding.queuePhysical({ usage, supplyCostNano: cost.supply, retail,
@@ -241,7 +242,7 @@ function makePhysicalBudget({ db, runId, capNano, fund = null, logRequest = null
         async summary() {
             const rows = await db.prepare(`SELECT state, reserved_nano, actual_nano, supply_nano, usage
                 FROM ai_physical_attempts WHERE run_id = ? ORDER BY seq`).all(runId);
-            const out = { policy: POLICY, cap, spent: 0n, accounted: 0n, held: 0n, attempts: 0, unknown: 0, usage: { input: 0, output: 0, cached: 0, cache_write: 0 } };
+            const out = { policy: POLICY, cap, spent: 0n, accounted: 0n, held: 0n, attempts: 0, unknown: 0, usage: { input: 0, output: 0, reasoning: 0, cached: 0, cache_write: 0 } };
             for (const row of rows) {
                 if (row.state === 'released') continue;
                 if (row.state !== 'reserved') out.attempts += 1;
@@ -249,7 +250,7 @@ function makePhysicalBudget({ db, runId, capNano, fund = null, logRequest = null
                     out.spent += BigInt(row.actual_nano);
                     out.accounted += max(BigInt(row.actual_nano), BigInt(row.supply_nano));
                     const u = typeof row.usage === 'string' ? JSON.parse(row.usage) : row.usage;
-                    for (const k of ['input', 'output', 'cached']) out.usage[k] += u[k];
+                    for (const k of ['input', 'output', 'cached', 'reasoning']) out.usage[k] += u[k] ?? 0;
                 } else {
                     out.held += BigInt(row.reserved_nano);
                     out.unknown += 1;

@@ -125,7 +125,11 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
     async function addTaskSpend(jti, subject, service, costUsd) {
         const cost = Number(costUsd);
         if (!jti || !SUBJECT_RE.test(String(subject || '')) || !(cost > 0)) return;
-        const nano = BigInt(Math.ceil(cost * MARGIN * 1e9));
+        await addTaskSpendNano(jti, subject, service, BigInt(Math.ceil(cost * MARGIN * 1e9)));
+    }
+
+    async function addTaskSpendNano(jti, subject, service, nano) {
+        if (nano <= 0n) return;
         const now = new Date(clock.now()).toISOString();
         const ref = await taskRefOf(jti);
         await db.prepare(`INSERT INTO spend_task_spend (jti, subject, service, spent_nano, updated_at, task_ref) VALUES (?, ?, ?, ?, ?, ?)
@@ -147,7 +151,7 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
         return row ? BigInt(String(row.n)) : 0n;
     }
 
-    return { get, list, put, remove, taskSpent, addTaskSpend, daySpent };
+    return { get, list, put, remove, taskSpent, addTaskSpend, addTaskSpendNano, daySpent };
 }
 
 module.exports = { createSpendConsents, SERVICES, NANO_PER_VIBE, DEFAULT_CAP_VIBES, MAX_CAP_VIBES, MAX_DAY_CAP_VIBES };

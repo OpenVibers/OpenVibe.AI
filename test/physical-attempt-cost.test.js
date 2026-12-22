@@ -2,6 +2,9 @@
 // Mounted AI with its actual router, real databases, and fixed fixture-only providers/Billing.
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const fs = require('node:fs');
+const { randomBytes } = require('node:crypto');
+const person = 'usr_01JAB2C3D4E5F6G7H8J9K0MNP7';
 const { request, token, trimProviders, tmpDir, publicKey, silent, ALL } = require('./helpers');
 const { load } = require('../server/config');
 const { start } = require('../server');
@@ -77,7 +80,13 @@ async function main() {
         }
         return spec.answer(body, h);
     };
-    const env = { AI_PHYSICAL_ATTEMPT_CAP: '1', AI_CREDITS: '1', AI_MODEL_CATALOG: '1', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0',
+    let machineCalls = 0;
+    const machineModels = { chat: async () => {
+        machineCalls++;
+        return { text: 'machine answer', model: 'fixture-local', usage: { input: 1, output: 1 } };
+    } };
+    const env = { AI_CREDENTIALS_KEY: randomBytes(32).toString('hex'), AI_LOCAL_LLM_MACHINE: 'dev_01M78BBJ86HVWY7Y66DJ394GZC', AI_LOCAL_LLM_MACHINE_SUBJECT: person,
+        AI_LOCAL_LLM_MACHINE_MODEL: 'fixture-local', AI_PHYSICAL_ATTEMPT_CAP: '1', AI_CREDITS: '1', AI_MODEL_CATALOG: '1', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0',
         AI_GOVERN_TIERS: '1', AI_GOVERN_POLICY_JSON: JSON.stringify({ 'ai-token': { free: {} }, 'ai-usd': { free: {} } }),
         OV_BILLING_INTERNAL_URL: billingUrl, OV_NETWORK_INTERNAL_URL: billingUrl,
         OV_OAUTH_CLIENT_ID: 'ai', OV_OAUTH_CLIENT_SECRET: 'fixture', USAGE_SAMPLES: 'off' };
@@ -89,7 +98,8 @@ async function main() {
     try {
         // Keep emitted usage events in the fixture outbox for inspection.
         require('../server/events').init(fixture.db, { eventsUrl: billingUrl, networkUrl: billingUrl, clientSecret: 'fixture', fetchImpl, log: silent });
-        h = await start({ config: load(mode), env: mode, db: fixture.db, fetchImpl, log: silent });
+        h = await start({ config: load(mode), env: mode, db: fixture.db, machineModels, fetchImpl,
+            credentialFetch: async () => json(200, { data: [{ id: 'fixture-model' }] }), log: silent });
     } catch (err) {
         await fixture.close();
         throw err;
@@ -125,6 +135,8 @@ async function main() {
             max_tokens: 8, ...params } });
     const runId = r => r.headers.get('x-openvibe-run-id');
     const summary = r => JSON.parse(r.headers.get('x-openvibe-physical-cost'));
+    const usageEvent = async id => (await h.db.prepare(`SELECT envelope->'payload' AS payload FROM event_outbox
+        WHERE envelope->>'event_type' = 'ai.call.recorded' AND envelope->'subject'->>'id' = ?`).get(id)).payload;
     const attempts = (r) => h.db.prepare('SELECT * FROM ai_physical_attempts WHERE run_id = ? ORDER BY seq').all(runId(r));
     const check = async (name, cb) => {
         try { await cb(); console.log('PASS', name); }
@@ -153,6 +165,8 @@ async function main() {
             assert.equal((await post({ max_cost_usd: '0.060', max_tokens: 1 }, headers)).headers.get('x-openvibe-replayed'), '1');
             assert.equal(snapshot().called, before.called + 2, 'idempotency replay sends nothing');
             assert.equal((await post({ max_cost_usd: '0.060', max_tokens: 1 }, headers, '/v1/chat/completions')).status, 409, 'ordinary and capped requests cannot alias');
+            const event = await usageEvent(runId(r));
+            assert.deepEqual([event.output, event.reasoning], [6, 122]);
         });
         await check('a reasoning retry that grew at the wire is stopped without a second request', async () => {
             await pin({ provider: 'reason', model: 'gpt-5-mini' });
@@ -165,6 +179,76 @@ async function main() {
             assert.equal(snapshot().held, before.held + 1);
             assert.equal(summary(r).spent_nano_usd, '260000');
         });
+        await check('a failed paid retry debits the task and daily consent before another request', async () => {
+            const jti = JSON.parse(Buffer.from(service.split('.')[1], 'base64url')).jti;
+            await h.spendConsents.put(person, 'actor', { task_cap_vibes: 3, day_cap_vibes: 3 });
+            // Leave just enough for the first 21,504,000-nano hold. Its actual
+            // debit makes an identical hold too large for the next request.
+            await h.spendConsents.addTaskSpend(jti, person, 'actor', 0.008);
+            const prior = await h.spendConsents.taskSpent(jti, person);
+            const params = { max_cost_usd: '1', max_tokens: 1, x_openvibe: { on_behalf_of: { type: 'user', id: person } } };
+            const ask = () => post(params, { 'x-openvibe-pay': 'person' }, undefined, service);
+            const first = await ask();
+            assert.equal(first.body.error?.code, 'billing.physical_cap', first.text);
+            assert.equal(summary(first).spent_nano_usd, '260000');
+            assert.equal(await h.spendConsents.taskSpent(jti, person), prior + 260000n);
+            assert.equal(await h.spendConsents.daySpent(person, 'actor'), prior + 260000n);
+            const before = snapshot();
+            const next = await ask();
+            assert.equal(next.body.error?.code, 'billing.physical_cap', next.text);
+            assert.equal(summary(next).cap, String(30000000n - prior - 260000n));
+            assert.deepEqual(snapshot(), before);
+        });
+        await check('managed admission applies with a stored personal key', async () => {
+            const stored = await request(h.base, 'PUT', '/api/v1/me/credentials/openai', {
+                tok: token('person', ALL, { sub: person, actorType: 'user' }),
+                body: { provider: 'openai', key: randomBytes(24).toString('hex') },
+            });
+            assert.equal(stored.status, 200);
+            const quota = { scope_type: 'global', scope_id: '*', window: 'day', max_requests: 0 };
+            await h.quotas.upsert(quota);
+            const before = snapshot();
+            const admit = h.tiers.admit;
+            let admissions = 0;
+            h.tiers.admit = (...args) => { admissions++; return admit(...args); };
+            try {
+                const r = await post({ max_cost_usd: '0.03', on_behalf_of: { type: 'user', id: person } },
+                    { 'x-openvibe-pay': 'person' }, undefined, service);
+                assert.equal(r.status, 429, r.text);
+                assert.equal(r.body.error.code, 'quota.exceeded');
+                assert.equal(admissions, 1);
+                assert.deepEqual(snapshot(), before);
+            } finally {
+                h.tiers.admit = admit;
+                await h.quotas.upsert({ ...quota, status: 'disabled' });
+            }
+        });
+        await check('a configured Link adapter never receives a capped prompt', async () => {
+            await pin(await define('local'));
+            assert.ok((await h.pool.adapter('local')).adapter.machine);
+            const before = snapshot();
+            const r = await post({ max_cost_usd: '1' });
+            assert.equal(machineCalls, 0);
+            assert.equal(r.body.error?.code, 'billing.physical_rate_unavailable', r.text);
+            assert.deepEqual(snapshot(), before);
+        });
+        await check('a 400-nano charge survives usage event publication', async () => {
+            await pin(await define('tiny', { cost: { in_per_mtok: 0, cached_per_mtok: 0, out_per_mtok: 0.1 },
+                answer: req => json(200, ok(req, { output: 4 })) }));
+            const r = await post({ max_cost_usd: '0.001' });
+            assert.equal(r.status, 200, r.text);
+            assert.equal(summary(r).spent_nano_usd, '400');
+            assert.equal((await usageEvent(runId(r))).charged_usd, 0.0000004);
+        });
+        for (const host of ['api.openvibe.exchange', 'ai.openvibe.services']) {
+            await check(host + ' proxies the exact capped POST with the ordinary admission controls', async () => {
+                const conf = fs.readFileSync(path.join(__dirname, '../deploy/nginx', host + '.conf'), 'utf8');
+                const location = route => conf.split('location = ' + route + ' {')[1]?.split('\n    }')[0].trim();
+                const ordinary = location('/v1/chat/completions');
+                assert.match(ordinary, /limit_except POST/);
+                assert.equal(location('/v1/chat/completions/capped'), ordinary);
+            });
+        }
         await check('Flex refusal and standard fallback reserve separately at the highest possible tier', async () => {
             let sent = 0;
             await pin(await define('flex', { tiers: ['standard', 'flex', 'priority'], tierRates: { flex: 0.5, priority: 2 }, answer: req => {
@@ -302,11 +386,12 @@ async function main() {
                 assert.equal(receipt.body.cost_usd, run.usage.cost_usd);
                 assert.equal(receipt.body.attempts, 1);
                 assert.equal(receipt.body.usage.tokens_in, 18);
-                assert.equal(receipt.body.usage.tokens_out, 7);
+                assert.equal(receipt.body.usage.tokens_out, 6);
+                assert.equal(receipt.body.usage.tokens_reasoning, 1);
                 const { payload } = await h.db.prepare(`SELECT envelope->'payload' AS payload FROM event_outbox
                     WHERE envelope->>'event_type' = 'ai.call.recorded' AND envelope->'subject'->>'id' = ?`).get(run.id);
-                assert.deepEqual([payload.outcome, payload.charged_usd, payload.input, payload.cache_read, payload.output, payload.attempts],
-                    ['cancelled', run.usage.cost_usd, 14, 4, 7, 1]);
+                assert.deepEqual([payload.outcome, payload.charged_usd, payload.input, payload.cache_read, payload.output, payload.reasoning, payload.attempts],
+                    ['cancelled', run.usage.cost_usd, 14, 4, 6, 1, 1]);
                 assert.deepEqual(snapshot(), { ...before, held: before.held + 1, called: before.called + 1, paid: before.paid + 1 });
             });
         }

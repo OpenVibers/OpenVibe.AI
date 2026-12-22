@@ -553,7 +553,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // budget names the task (12-12, task_ref), else this run token (one per Codes attempt).
         let spendLeft = null;
         if (spendConsent) {
-            const taskSpent = principal.jti ? await spendConsents.taskSpent(principal.jti, runPerson).catch(() => 0n) : 0n;
+            const taskSpent = principal.jti ? await spendConsents.taskSpent(principal.jti, runPerson).catch(() => strictCost ? spendConsent.task_cap_nano : 0n) : 0n;
             spendLeft = spendConsent.task_cap_nano - taskSpent;
             // 12-13: and at most the yes's daily cap, every task of today counted.
             if (spendLeft > 0n && spendConsent.day_cap_nano != null && typeof spendConsents.daySpent === 'function') {
@@ -595,7 +595,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             && (Boolean(runPerson) || (anonymousTryIt && wf.key === 'ai.complete'));
         // The injected run record names the person a user runs for, so preferences and cache scope follow them.
         if (runPerson && !personSubject) body = { ...body, on_behalf_of: { type: 'user', id: runPerson } };
-        const selfKeys = taskChoice?.choice.source === 'machines' || Boolean((!taskChoice || taskChoice.choice.source !== 'openvibe') && credentials && runPerson && credentialSubject === null && !projectProvider && !pinned && await credentials.hasSelf(runPerson));
+        const selfKeys = !strictCost && (taskChoice?.choice.source === 'machines' || Boolean((!taskChoice || taskChoice.choice.source !== 'openvibe')
+            && credentials && runPerson && credentialSubject === null && !projectProvider && !pinned && await credentials.hasSelf(runPerson)));
         // The budget a Codes run token carries (Codes C3): a run that is over its budget is refused before
         // any provider call. The budget lives here, not in the token, so the holder of the token cannot raise it.
         if (runBudgets && principal.jti) {
@@ -694,7 +695,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             options: JSON.stringify({ effort_policy: effortPolicy, ...(strictCost ? { strict_cost_cap_nano: String(maxCostNano) } : {}), ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: !strictCost && options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: Boolean(options.debug), input_retained: kept.full,
                 ...(options.latency_clamped ? { latency_clamped: options.latency_clamped } : {}),
                 ...(credentialSubject !== null ? { credential_subject: credentialSubject } : {}), ...(credentialProvider !== null ? { credential_provider: credentialProvider } : {}),
-                ...((selfKeys || taskChoice && runPerson) ? { self_subject: runPerson } : {}),
+                ...((selfKeys || (strictCost || taskChoice) && runPerson) ? { self_subject: runPerson } : {}),
                 ...(runPerson ? { person_pays: personPays } : {}),
                 ...(wf.key === 'live.media.transcribe' ? { media_viewer: viewer } : {}),
                 ...(projectProvider ? { project_provider: projectProvider } : {}),
@@ -1026,7 +1027,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             };
             const cards = provider ? await pool.rateCardsFor(provider, model) : null;
             const prices = usageRecord.pricesOf(cards);
-            const money = usageRecord.moneyOf({ prices, tokens, paidBy: payer.paid_by, feeRate: (config.usage && config.usage.feeRate) || 0,
+            const money = usageRecord.moneyOf({ prices,
+                tokens: opts.strict_cost_cap_nano != null ? { ...tokens, output: tokens.output + tokens.reasoning } : tokens, paidBy: payer.paid_by, feeRate: (config.usage && config.usage.feeRate) || 0,
                 confirmedCharge: opts.strict_cost_cap_nano != null ? Number(row.cost_usd) : null });
             // The attempt log is where the operation, the failed attempts and the error class come from. A run
             // served from the cache has no attempts; its workflow still names the operation.
@@ -1279,6 +1281,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     personPayer: ctx.personPays !== false }) : null;
                 physicalBalance = begin(`${id}:physical:quote`);
                 physicalBudget = require('./budget/physical-attempts').makePhysicalBudget({ db, runId: id, capNano: opts.strict_cost_cap_nano, clock, logRequest,
+                    recordConsentSpend: spendConsents && ctx.paidBy === 'consent'
+                        ? nano => spendConsents.addTaskSpendNano(ctx.runJti || id, ctx.personSubject, ctx.spendService, nano) : null,
                     fund: physicalBalance ? async (ticket) => {
                         const session = begin(ticket.id);
                         if (!session) return null;
@@ -1327,7 +1331,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // L36 Y1/Y8: the person's own keys, and what their preferences say about the network fallback. A provider
             // refusing one (401/403) marks it failing and publishes ai.credential.failed, never the key.
             const selfSubject = opts.self_subject || null;
-            const selfCredentials = selfSubject && credentials ? await credentials.selfForAllRuns(selfSubject) : null;
+            const selfCredentials = !physicalBudget && selfSubject && credentials ? await credentials.selfForAllRuns(selfSubject) : null;
             const selfPreferences = selfSubject && personPreferences ? await personPreferences.get(selfSubject) : null;
             const onCredentialFailed = credentials ? async (failure) => {
                 if (!failure || !failure.owner || !failure.subject || !failure.provider) return;
@@ -1450,17 +1454,20 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const finishedRun = await getRow(id);
             const timing = { latencyMs: require('./exchange/timing').durationMs(finishedRun.started_at, finishedRun.finished_at),
                 ttftMs: firstDeltaAt === null ? null : Math.max(0, firstDeltaAt - startedAt) };
-            const published = await publishUsage({ row: finishedRun, outcome: 'succeeded', usage: r.usage, provider: r.provider, model: r.model, attempts, streamed, firstDeltaAt, workflow: wf, ...timing });
+            // Billing and the OpenAI response count reasoning in completion tokens. Events
+            // and receipts expose reasoning separately from ordinary output.
+            const reportUsage = physicalBudget ? { ...r.usage, output: r.usage.output - r.usage.reasoning } : r.usage;
+            const published = await publishUsage({ row: finishedRun, outcome: 'succeeded', usage: reportUsage, provider: r.provider, model: r.model, attempts, streamed, firstDeltaAt, workflow: wf, ...timing });
             // The receipt of the answer (server/exchange/receipts.js): the offer, the price, the tokens, the cache,
             // the latency, why the router chose it, the fallbacks it would have used, the payer and the privacy label.
             await writeReceipt({
-                row: finishedRun, explain: r.explain, usage: r.usage, provider: r.provider, model: r.model,
+                row: finishedRun, explain: r.explain, usage: reportUsage, provider: r.provider, model: r.model,
                 ...timing, money: published && published.money, payer: published && published.payer,
             });
             // What the run spent goes on the budget of its run token (Codes C3): the same tokens and cost the
             // quota accounting counts, so the next request of a run over its budget is refused.
             if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: r.usage.input + r.usage.output, cost: r.cost });
-            if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti) await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost).catch(() => {});
+            if (!physicalBudget && spendConsents && ctx.paidBy === 'consent' && ctx.runJti) await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost).catch(() => {});
             if (r.fallbackUsed) await registry.audit('system', 'run.fallback', 'run', id, { trace: row.trace_id, metadata: { workflow: row.workflow_key, provider: r.provider, route: r.route && r.route.key } });
             // Output shaped by someone's preferences, or kept for nobody (history off), is never cached for reuse.
             if (scope && row.cache_key && !r.synthetic && wf.cache_mode !== 'none' && preferences.history !== false && !preferenceLines(preferences)) {
@@ -1522,9 +1529,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (!finalized) return;
             const spent = physical ? { ti: physical.usage.input, tout: physical.usage.output, tc: physical.usage.cached, tw: 0, c: physical.cost }
                 : await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
+            const reportUsage = physical
+                ? { ...physical.usage, output: physical.usage.output - physical.usage.reasoning }
+                : { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) };
             const lastAttempt = logged.filter(e => e.status !== 'skipped').at(-1);
             const finishedRun = await getRow(id);
-            await writeReceipt({ row: { ...finishedRun, cost_usd: Number(spent.c) || 0, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) } });
+            await writeReceipt({ row: { ...finishedRun, cost_usd: Number(spent.c) || 0, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: reportUsage });
             // Balance: nothing reached a provider (or it failed before the first token) releases the hold; an abort
             // or a failure after tokens streamed settles the partial usage it did produce.
             if (credit && credit.holdId) {
@@ -1547,7 +1557,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             }
             // A run that broke still spent: its record says what it cost and who paid (L40).
             await publishUsage({ row: finishedRun, outcome: finishedRun.status === 'cancelled' ? 'cancelled' : 'failed',
-                usage: { input: Number(spent.ti) || 0, output: Number(spent.tout) || 0, cached: Number(spent.tc) || 0 },
+                usage: reportUsage,
                 provider: physical ? lastAttempt?.provider_key : logged.at(-1)?.provider_key, model: physical ? lastAttempt?.model_key : null, attempts,
                 streamed, firstDeltaAt, workflow: wf });
             // Account the spent tokens/cost as before, but always roll up the finished attempts (the failed
