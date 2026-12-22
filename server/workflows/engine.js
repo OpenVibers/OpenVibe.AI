@@ -33,11 +33,13 @@ const { render } = require('../templates');
 const { preferenceLines } = require('../user-modules');
 const schemas = require('../schemas');
 const { PREPARE, POSTPROCESS } = require('./hooks');
+const { SCENE_HOOK } = require('./scene-tags');
 const modelCatalog = require('../providers/model-catalog');
 const { buildBody, buildCompleteBody } = require('../providers/openai');
 const { PROVIDERS: ENGINES } = require('../research');
 const fileInputs = require('../file-inputs');
 const filesOut = require('../artifacts');
+const { isBlogDraft } = require('../choices/draft-policy');
 
 /** The last user message's text, for the queue's own record of what one item asks (never sent as-is). */
 function lastUserText(messages) {
@@ -166,6 +168,18 @@ function batchExec(b, result) {
     };
 }
 
+function llmOutputLimit(workflow, input, prepared, params, route, ctx) {
+    const explicit = input.max_tokens;
+    const preparedLimit = prepared.max_tokens;
+    const fallback = params.max_tokens || route.max_output_tokens || 400;
+    if (isBlogDraft(workflow) && ctx.effortPolicy?.effort_resolved === 'max'
+        && ctx.taskChoice?.quality === 'max' && !explicit && !preparedLimit) {
+        return Math.max(16000, Math.round(fallback));
+    }
+    const limit = explicit && preparedLimit ? Math.min(explicit, preparedLimit) : preparedLimit || explicit || fallback;
+    return Math.max(1, Math.round(limit));
+}
+
 function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spawnImpl, log = console, research = null, db = null, clock = { now: () => Date.now() }, mediaStore = null, deepDive = null, videoAnalysis = null }) {
     pool = require('../effort/pool').wrapPool(pool);
     // Turn attachments use only the host's local speech recognizer. Reading an audio file must never
@@ -243,8 +257,9 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             system: systemBlocks,
             messages: [{ role: 'user', content: user }],
             image,
-            json: jsonSchema ? { name: (template.metadata && template.metadata.json_name) || 'result', schema: jsonSchema, strict: !prep.jsonSchema } : null,
-            maxTokens: Math.max(1, Math.round((prep.params && prep.params.max_tokens) || input.max_tokens || p.max_tokens || route.max_output_tokens || 400)),
+            json: jsonSchema ? { name: (template.metadata && template.metadata.json_name) || 'result', schema: jsonSchema, strict: prep.jsonStrict ?? !prep.jsonSchema,
+                ...(prep.jsonFallbackScope ? { fallbackScope: prep.jsonFallbackScope } : {}) } : null,
+            maxTokens: llmOutputLimit(wf.key, input, prep.params || {}, p, route, ctx),
             temperature: input.temperature !== undefined ? input.temperature : (p.temperature !== undefined ? p.temperature : null),
             timeoutMs: p.timeout_ms || route.timeout_ms || 30000,
             cacheKey: `${wf.key}:${wf.version}`,
@@ -255,7 +270,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
     async function llmStep(step, input, wf, run, ctx) {
         const p = await prepareLlm(step, input, wf, run, ctx);
         if (p.output !== undefined) return { output: p.output, noProvider: true, template: p.template };
-        const { template, system, user, route, jsonSchema, image, req } = p;
+        const { template, prep, system, user, route, jsonSchema, image, req } = p;
         // BA3: the answer came from the provider's own batch API. The step shapes it as it shapes a live
         // answer (JSON parse, postprocess, citations); no provider is called again.
         const batch = batchAnswerFor(ctx, 'llm');
@@ -265,12 +280,16 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         // synthetic: the stub answered (no provider configured, or a test); a postprocess that checks an answer's
         // substance (a space needs a real index.html) lets a synthetic answer through in the right shape.
         const r = { text: exec.result.text || '', json: exec.result.json || null, synthetic: Boolean(exec.synthetic) };
+        if (step.postprocess === SCENE_HOOK) {
+            r.finishReason = exec.result.finishReason ?? exec.result.finish
+                ?? exec.result.completion?.choices?.[0]?.finish_reason ?? exec.result.message?.stop_reason;
+        }
         if (step.output === 'json' && !r.json) r.json = parseJsonLoose(r.text);
         let output;
         if (step.postprocess) {
             const post = POSTPROCESS[step.postprocess];
             if (!post) throw new AiError(500, 'workflow.broken', `postprocess hook ${step.postprocess} is missing`);
-            output = post(r, input);
+            output = post(r, input, prep);
         } else if (step.wrap) {
             const v = step.output === 'json' ? r.json : r.text;
             output = v == null || v === '' ? null : { [step.wrap]: v };
@@ -849,4 +868,4 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
     return { execute, prepareBatch, narrowCitations, research: () => megasource(), authorizeCachedInput };
 }
 
-module.exports = { createEngine, narrowCitations, collectCited, collectGaps, groundingOf };
+module.exports = { createEngine, llmOutputLimit, narrowCitations, collectCited, collectGaps, groundingOf };

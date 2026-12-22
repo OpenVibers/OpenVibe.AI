@@ -1,4 +1,5 @@
 'use strict';
+const { sceneTagOutputSchema } = require('./workflows/scene-tags');
 /**
  * Registry: providers, models, routing profiles, prompt templates and workflow definitions,
  * plus the audit log every change writes to.
@@ -391,10 +392,11 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
     // Workflows
     function decodeWorkflow(r) {
         if (!r) return null;
+        const steps = parseJson(r.steps, []);
         return {
             key: r.key, version: r.version, name: r.name, description: r.description, namespace: r.namespace,
-            input_schema: parseJson(r.input_schema, {}), output_schema: parseJson(r.output_schema, {}),
-            steps: parseJson(r.steps, []), default_route: r.default_route, cache_mode: r.cache_mode, cache_ttl_sec: r.cache_ttl_sec,
+            input_schema: parseJson(r.input_schema, {}), output_schema: sceneTagOutputSchema(r.key, steps, parseJson(r.output_schema, {})),
+            steps, default_route: r.default_route, cache_mode: r.cache_mode, cache_ttl_sec: r.cache_ttl_sec,
             status: r.status, metadata: parseJson(r.metadata, {}), created_by: r.created_by, created_at: r.created_at,
         };
     }

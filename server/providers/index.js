@@ -1112,17 +1112,29 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
 
     // ── Provider state: platform.provider-state@1 per provider, from usage_daily and the breaker ──
-    const getPeriodUsage = db.prepare(`SELECT day, model_key, SUM(tokens_in)::bigint AS tokens_in, SUM(tokens_out)::bigint AS tokens_out, SUM(tokens_cached)::bigint AS tokens_cached
-        FROM usage_daily WHERE provider_key = ? AND day >= ? GROUP BY day, model_key`);
+    // One read for every candidate per placement, each provider bounded in SQL by its own cards' first day (the
+    // keys and days are paired arrays), so a no-reset card's long window never widens a day or month candidate's
+    // scan; providerState then trims each metric to its own card's period, so sharing the read changes no total.
+    const getPeriodUsage = db.prepare(`SELECT u.provider_key, u.day, u.model_key, SUM(u.tokens_in)::bigint AS tokens_in, SUM(u.tokens_out)::bigint AS tokens_out, SUM(u.tokens_cached)::bigint AS tokens_cached
+        FROM unnest(?::text[], ?::text[]) AS b(provider_key, since)
+        JOIN usage_daily u ON u.provider_key = b.provider_key AND u.day >= b.since
+        GROUP BY u.provider_key, u.day, u.model_key`);
     /** One state per provider over the cards the plan uses (cards: { provider: [card, ...] }); each card counts its own period. */
     async function providerStates(cardsByProvider, { readOnly = false } = {}) {
         const now = clock.now();
+        const keys = Object.keys(cardsByProvider);
+        const rowsOf = new Map(keys.map(key => [key, []]));
+        if (keys.length) {
+            const since = keys.map(key => rates.usageSince(cardsByProvider[key], now));
+            for (const r of await getPeriodUsage.all(keys, since)) {
+                const list = rowsOf.get(r.provider_key);
+                if (list) list.push({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) });
+            }
+        }
         const out = [];
         for (const [key, cards] of Object.entries(cardsByProvider)) {
-            const usageRows = (await getPeriodUsage.all(key, rates.usageSince(cards, now)))
-                .map(r => ({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) }));
             const p = await registry.getProvider(key);
-            out.push(rates.providerState({ provider: key, cards, usageRows, breaker: (await health(key, undefined, { readOnly })).state, reserve: p && p.metadata ? p.metadata.reserve : null, now }));
+            out.push(rates.providerState({ provider: key, cards, usageRows: rowsOf.get(key), breaker: (await health(key, undefined, { readOnly })).state, reserve: p && p.metadata ? p.metadata.reserve : null, now }));
         }
         return out;
     }
@@ -1970,7 +1982,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             throw new AiError(400, 'input.invalid', 'a routing plan covers the network router only: not a personal key, own keys, a task choice or community capacity');
         if (ctx.compatRouting && (ctx.credential || ctx.byok || ctx.selfPreferences?.only_my_keys))
             throw new AiError(400, 'input.invalid', 'Provider routing cannot be combined with an explicit credential or only_my_keys');
-        if (ctx.taskChoice) return require('../choices/execute').executeChoice({ execute, registry, poolRates: rateCardsFor, maxAttempts: config.providerRetries + 1, route, operation, req, ctx });
+        if (ctx.taskChoice && !ctx.routePin) return require('../choices/execute').executeChoice({ execute, registry, poolRates: rateCardsFor, maxAttempts: config.providerRetries + 1, route, operation, req, ctx });
         const contentPolicy = ctx.contentPolicy || 'standard';
         const refuseFloor = (r) => new AiError(403, 'policy.floor_refused', r.detail, { rule: r.rule, policy: contentPolicy });
         if (ctx.credential) {
@@ -2038,7 +2050,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const selfAttempts = [];
         // The adult tier is network supply only: a person's own provider key is not an offer marked uncensored, and
         // only such an offer may answer an uncensored request. Their key is still used for every standard request.
-        const selfList = uncensored || ctx.compatRouting ? [] : (Array.isArray(ctx.selfCredentials) ? ctx.selfCredentials : []);
+        const selfList = uncensored || ctx.compatRouting || ctx.routePin ? [] : (Array.isArray(ctx.selfCredentials) ? ctx.selfCredentials : []);
         if (!uncensored && (selfList.length || (ctx.selfSubject && prefs.only_my_keys))) {
             const order = [...selfList].sort((a, b) => {
                 const rank = (x) => (x.status === 'failing' ? 2 : x.status === 'untested' ? 1 : 0);
@@ -2101,7 +2113,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // Community placement runs before the catalog pool. A preset with price, privacy, region, or quality
         // rules must use the catalog path so those rules are checked before any offer is called.
         const communityPresetSafe = !ctx.presetPolicy || Object.keys(ctx.presetPolicy).every((key) => key === 'community');
-        if (!ctx.compatRouting && community && ctx.communityOptIn && communityPresetSafe && !ctx.credential && !ctx.byok && !ctx.exact) {
+        if (!ctx.compatRouting && community && ctx.communityOptIn && communityPresetSafe && !ctx.credential && !ctx.byok && !ctx.exact && !ctx.routePin) {
             // Community capacity is a free-tier source only when the allowlist names it: without that, the
             // ordinary network answers and the skip is named in the explain, never silently used.
             if (freeSources && !allowsCommunity(freeSources)) {
@@ -2405,6 +2417,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const chosen = list.find((c) => c.provider === pin.provider && (pin.model == null || c.model === pin.model));
             if (!chosen) {
                 throw new AiError(422, 'route.not_offered', `route ${pin.model ? `${pin.provider}/${pin.model}` : pin.provider} is not offered for ${operation}; GET /api/v1/routes?operation=${operation} lists the offers`);
+            }
+            if (ctx.pinnedTaskCap != null) {
+                await require('../choices/execute').reserveTaskOffers({
+                    offers: [chosen], maxCost: ctx.pinnedTaskCap, budget: ctx.choiceBudget,
+                    req, registry, poolRates: rateCardsFor, maxAttempts: config.providerRetries + 1,
+                });
             }
             list = [chosen];
             explain.reasons = [`pinned to ${chosen.model ? `${chosen.provider}/${chosen.model}` : chosen.provider} for this run`, ...(explain.reasons || [])];

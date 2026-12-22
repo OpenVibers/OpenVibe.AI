@@ -13,6 +13,8 @@
  * server/ai/media-analysis.js, server/recap/recap.js and server/internal/routes.js.
  */
 const { parseJsonLoose } = require('../util');
+const { CHAT_GLOBAL_LEGACY, CHAT_GLOBAL_SOURCED } = require('./live');
+const { sceneTags } = require('./scene-tags');
 const { heroActivitiesOf } = require('./hero-activities');
 
 // ── Live: shared bits ────────────────────────────────────
@@ -111,15 +113,33 @@ function plainProse(text, max) {
     return lines.join(' ').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
-/** Chat messages as Live formatted them: "[Xm ago] [#channel] author: (kind) text", the freshest 9000 characters. */
-function chatLines(messages, withWhere) {
-    const out = (messages || []).map((m) => {
-        const when = Number.isInteger(m.mins_ago) ? `[${m.mins_ago}m ago] ` : '';
-        const where = withWhere && m.where ? `[${m.where}] ` : '';
-        const kind = m.kind && m.kind !== 'chat' ? `(${m.kind}) ` : '';
-        return `${when}${where}${m.author}: ${kind}${String(m.text || '').trim().slice(0, 220)}`;
-    }).join('\n');
-    return out.length > 9000 ? out.slice(out.length - 9000) : out;
+function chatLine(m, text, where = '', id = '') {
+    const when = Number.isInteger(m.mins_ago) ? `[${m.mins_ago}m ago] ` : '';
+    const kind = m.kind && m.kind !== 'chat' ? `(${m.kind}) ` : '';
+    return `${when}${where}${id}${m.author}: ${kind}${text}`;
+}
+
+function profileChatLines(messages = []) {
+    return messages.map(m => chatLine(m, String(m.text || '').trim().slice(0, 220))).join('\n').slice(-9000);
+}
+
+function globalChatWindow(messages = []) {
+    const sources = new Map();
+    const lines = [];
+    let remaining = 9000;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        const text = String(m.text || '').trim();
+        const id = m.message_id;
+        const eligible = Number.isSafeInteger(id) && id > 0 && text.length > 0 && text.length <= 220 &&
+            Number.isSafeInteger(m.mins_ago) && m.mins_ago >= 0 && !sources.has(id);
+        const line = chatLine(m, text.slice(0, 220), m.where ? `[${m.where}] ` : '', eligible ? `[message ${id}] ` : '');
+        remaining -= line.length + (lines.length ? 1 : 0);
+        if (remaining < 0) break;
+        lines.push(line);
+        if (eligible) sources.set(id, m);
+    }
+    return { lines: lines.reverse(), sources, wantsSources: messages.some(m => Object.hasOwn(m, 'message_id')) };
 }
 
 const PREPARE = {
@@ -180,11 +200,20 @@ const PREPARE = {
     },
     // Chat analysis (chat-ai.js): messages formatted as Live formatted them, freshest 9000 characters kept.
     'live.chat.global'(input) {
-        return { vars: {
-            window_label: input.window_label || 'past hour', prior_memory: String(input.prior_memory || '').slice(0, 1600),
-            recent_labels: (input.recent_labels || []).slice(-8).map((l) => `- ${l}`).join('\n') || '(none yet)',
-            count: (input.messages || []).length, messages: chatLines(input.messages, true),
-        } };
+        const window = globalChatWindow(input.messages);
+        const sourced = window.sources.size > 0;
+        return {
+            vars: {
+                window_label: input.window_label || 'past hour', prior_memory: String(input.prior_memory || '').slice(0, 1600),
+                recent_labels: (input.recent_labels || []).slice(-8).map((l) => `- ${l}`).join('\n') || '(none yet)',
+                count: window.lines.length, messages: window.lines.join('\n'), sourced,
+                no_sources: window.wantsSources && !sourced,
+            },
+            chatWindow: window,
+            jsonSchema: sourced ? CHAT_GLOBAL_SOURCED : CHAT_GLOBAL_LEGACY,
+            jsonStrict: true,
+            jsonFallbackScope: sourced ? 'chat-global-sourced' : 'chat-global-legacy',
+        };
     },
     'live.chat.profile'(input) {
         const name = String(input.name || '').slice(0, 120);
@@ -194,7 +223,7 @@ const PREPARE = {
         const header = input.recent_24h ? `MESSAGES FROM ${noun.toUpperCase()} IN THE LAST 24H` : `${noun.toUpperCase()}'S MOST RECENT MESSAGES`;
         return { vars: {
             subject, noun, recent: input.recent_24h === true, seen: input.subject_kind === 'user' && input.seen ? input.seen : 0,
-            prior_memory: String(input.prior_memory || '').slice(0, 1200), messages_header: header, messages: chatLines(input.messages, false),
+            prior_memory: String(input.prior_memory || '').slice(0, 1200), messages_header: header, messages: profileChatLines(input.messages),
         } };
     },
     'live.person.overview'(input) {
@@ -556,15 +585,32 @@ const POSTPROCESS = {
         return { clip: j.clip === true, title: String(j.title || '').replace(/\s+/g, ' ').trim().slice(0, 80), desc: String(j.desc || '').replace(/\s+/g, ' ').trim().slice(0, 400) };
     },
     // Global picture or one chatter's profile (the profile's input names its subject_kind); every key the schema asks for.
-    'live.chat.insight'(r, input) {
+    'live.chat.insight'(r, input, prep) {
         const j = r.json || parseJsonLoose(r.text);
         if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
         const keys = input.subject_kind ? ['overview_24h', 'overview_alltime', 'memory'] : ['recent_overview', 'memory'];
         if (!keys.some((k) => typeof j[k] === 'string' && j[k].trim())) return null;
         const out = {};
         for (const k of keys) out[k] = typeof j[k] === 'string' ? j[k].slice(0, 4000) : '';
-        out.timeline = (Array.isArray(j.timeline) ? j.timeline : []).filter((t) => t && t.label).slice(0, 5)
-            .map((t) => ({ label: String(t.label).slice(0, 120), detail: String(t.detail || '').slice(0, 400), mins_ago: Math.max(0, Math.round(Number(t.mins_ago) || 0)) }));
+        const window = input.subject_kind ? null : prep?.chatWindow ?? globalChatWindow(input.messages);
+        const seen = new Set();
+        out.timeline = [];
+        for (const t of Array.isArray(j.timeline) ? j.timeline : []) {
+            if (!t?.label) continue;
+            const moment = { label: String(t.label).slice(0, 120), detail: String(t.detail || '').slice(0, 400) };
+            if (window?.wantsSources) {
+                const source = window.sources.get(t.message_id);
+                if (!source || seen.has(t.message_id)) continue;
+                seen.add(t.message_id);
+                // Chat resolves links from this source ID and its own current Archive record.
+                const kind = source.kind === 'clip' ? 'clip' : source.where?.startsWith('#') ? 'room' : 'ai';
+                Object.assign(moment, { mins_ago: source.mins_ago, message_id: t.message_id, kind });
+            } else {
+                moment.mins_ago = Math.max(0, Math.round(Number(t.mins_ago) || 0));
+            }
+            out.timeline.push(moment);
+            if (out.timeline.length === 5) break;
+        }
         return out;
     },
     'live.person.overview'(r) {
@@ -661,7 +707,7 @@ const POSTPROCESS = {
         const description = extractDescription(r.text, 400);
         if (!description) return null;
         const j = parseJsonLoose(r.text) || {};
-        return { description, tags: extractTags(r.text, 6), worthy: j.worthy === true, title: j.worthy === true ? String(j.title || '').replace(/^["'\s]+|["'\s]+$/g, '').slice(0, 80) : '' };
+        return { description, tags: extractTags(r.text, 6), worthy: j.worthy === true, title: j.worthy === true ? String(j.title || '').replace(/^["'\s]+|["'\s]+$/g, '').slice(0, 80) : '', ...sceneTags(r) };
     },
     'live.stream.summarize'(r) {
         if (!r.text) return null;
