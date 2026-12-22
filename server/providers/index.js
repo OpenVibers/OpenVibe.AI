@@ -1112,17 +1112,29 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
 
     // ── Provider state: platform.provider-state@1 per provider, from usage_daily and the breaker ──
-    const getPeriodUsage = db.prepare(`SELECT day, model_key, SUM(tokens_in)::bigint AS tokens_in, SUM(tokens_out)::bigint AS tokens_out, SUM(tokens_cached)::bigint AS tokens_cached
-        FROM usage_daily WHERE provider_key = ? AND day >= ? GROUP BY day, model_key`);
+    // One read for every candidate per placement: the earliest period any card counts bounds the rows, and each
+    // provider keeps only the rows from its own cards' first day on (providerState then trims each metric to its
+    // own card's period), so sharing the read changes no total.
+    const getPeriodUsage = db.prepare(`SELECT provider_key, day, model_key, SUM(tokens_in)::bigint AS tokens_in, SUM(tokens_out)::bigint AS tokens_out, SUM(tokens_cached)::bigint AS tokens_cached
+        FROM usage_daily WHERE provider_key = ANY(?::text[]) AND day >= ? GROUP BY provider_key, day, model_key`);
     /** One state per provider over the cards the plan uses (cards: { provider: [card, ...] }); each card counts its own period. */
     async function providerStates(cardsByProvider, { readOnly = false } = {}) {
         const now = clock.now();
+        const since = Object.fromEntries(Object.entries(cardsByProvider).map(([key, cards]) => [key, rates.usageSince(cards, now)]));
+        const keys = Object.keys(since);
+        const rowsOf = new Map(keys.map(key => [key, []]));
+        if (keys.length) {
+            const earliest = keys.map(key => since[key]).sort()[0];
+            for (const r of await getPeriodUsage.all(keys, earliest)) {
+                const list = rowsOf.get(r.provider_key);
+                if (!list || String(r.day) < since[r.provider_key]) continue;
+                list.push({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) });
+            }
+        }
         const out = [];
         for (const [key, cards] of Object.entries(cardsByProvider)) {
-            const usageRows = (await getPeriodUsage.all(key, rates.usageSince(cards, now)))
-                .map(r => ({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) }));
             const p = await registry.getProvider(key);
-            out.push(rates.providerState({ provider: key, cards, usageRows, breaker: (await health(key, undefined, { readOnly })).state, reserve: p && p.metadata ? p.metadata.reserve : null, now }));
+            out.push(rates.providerState({ provider: key, cards, usageRows: rowsOf.get(key), breaker: (await health(key, undefined, { readOnly })).state, reserve: p && p.metadata ? p.metadata.reserve : null, now }));
         }
         return out;
     }
