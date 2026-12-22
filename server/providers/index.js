@@ -39,6 +39,7 @@ const { createStubProvider } = require('./stub');
 const { createOpenAiProvider } = require('./openai');
 const { createResponsesProvider } = require('./responses');
 const { createAnthropicProvider } = require('./anthropic');
+const { billedUsage } = require('./usage');
 const { createGeminiProvider } = require('./gemini');
 const { createHttpSeamProvider } = require('./http');
 const { createWhisperProvider } = require('./whisper');
@@ -82,13 +83,6 @@ function floorOnResult(operation, result) {
         return null;
     }
     return answer;
-}
-// The provider parsers separate reasoning from visible output. The viewer owner meter has
-// one output count and must see all billed output even if the model never got past thinking.
-function attemptUsage(result, req) {
-    const usage = result?.usage || { input: 0, output: 0, cached: 0 };
-    if (req.retryEmpty === false && usage.reasoning) return { ...usage, output: (usage.output || 0) + usage.reasoning };
-    return usage;
 }
 const tier = require('../policy/tier');
 
@@ -1833,14 +1827,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const t0 = Date.now();
             try {
                 const result = await call({ ...req, ...(onDelta ? { onDelta } : {}), model, signal: ctx.signal, timeoutMs });
-                const usage = attemptUsage(result, req);
+                const usage = billedUsage(result.usage);
                 const cost = rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: result.model || model, pricing: config.pricing, flat: false }), usage);
                 const latency = Date.now() - t0;
                 if (ctx.logRequest) {
-                    ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0,
+                    ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0, tokens_reasoning: usage.reasoning || 0,
                         tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: cost, latency_ms: latency });
                 }
-                return { result, provider: cred.providerKey, providerKind: cred.provider, model: result.model || model, fallbackUsed: false, usage, cost, latencyMs: latency, synthetic: false, tried: [],
+                return { result, provider: cred.providerKey, providerKind: cred.provider, model: result.model || model, fallbackUsed: false, usage: result.usage || usage, cost, latencyMs: latency, synthetic: false, tried: [],
                     startedAt: t0, explain: { ...explain, selected: `${cred.provider}/${result.model || model}`, openvibe: ownFacts } };
             } catch (err) {
                 lastErr = err;
@@ -2666,7 +2660,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
                     const attemptTimeout = flexCapped ? Math.max(1000, Math.min(timeoutMs, Number(ctx.flexBudgetMs))) : timeoutMs;
                     const result = await fn({ ...callReq, ...(onDelta ? { onDelta } : {}), model, signal: ctx.signal, timeoutMs: attemptTimeout });
-                    const usage = attemptUsage(result, req);
+                    const usage = billedUsage(result.usage);
                     if (operation === 'embed' && (!Array.isArray(result.vectors) || result.vectors.length !== req.input.length
                         || result.vectors.some(v => !Array.isArray(v) || !v.length || v.some(n => typeof n !== 'number' || !Number.isFinite(n)))))
                         throw new ProviderError('embedding response has invalid vectors', { code: 'provider.output' });
@@ -2681,7 +2675,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         if (req.retryEmpty === false) {
                             const answeredModel = result?.model || model;
                             const priced = await costOnTier({ providerKey: c.provider, model: answeredModel, usage, tier: tiers.tierOfAnswer(result, askedTier), p });
-                            rejectedUsage = { model_key: answeredModel, synthetic: Boolean(result?.synthetic || a.synthetic), tokens_in: usage.input, tokens_out: usage.output,
+                            rejectedUsage = { model_key: answeredModel, synthetic: Boolean(result?.synthetic || a.synthetic), tokens_in: usage.input, tokens_out: usage.output, tokens_reasoning: usage.reasoning,
                                 tokens_cached: usage.cached, tokens_cache_write: usage.cache_write, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: priced.cost };
                         }
                         if (floorOut) throw new AiError(403, 'policy.floor_refused', floorOut.detail, { rule: floorOut.rule, policy: contentPolicy });
@@ -2712,7 +2706,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (ctx.logRequest) {
                         ctx.logRequest({
                             ...base, model_key: result.model || model, status: 'ok', synthetic: Boolean(result.synthetic || a.synthetic), output_hash: sha256(result.json || result.text || result.vectors || result.segments || result.images || ''),
-                            tokens_in: usage.input || 0, tokens_out: usage.output || 0, tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0,
+                            tokens_in: usage.input || 0, tokens_out: usage.output || 0, tokens_reasoning: usage.reasoning || 0, tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0,
                             cost_usd: cost, latency_ms: latency,
                             debug_prompt: ctx.debugRaw ? JSON.stringify({ system: req.system, messages: req.messages }).slice(0, 200000) : null,
                             debug_response: ctx.debugRaw ? String(result.text || '').slice(0, 200000) : null,
@@ -2743,11 +2737,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     explain.service_tier = ranOn;
                     if (wantedTier !== 'standard') explain.requested_tier = wantedTier;
                     if (priced.saved > 0) explain.saved_usd = priced.saved;
-                    return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage, cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
+                    return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage: result.usage || usage, cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
                 } catch (err) {
                     lastErr = err;
                     if (ctx.signal && ctx.signal.aborted) {
-                        if (ctx.logRequest) ctx.logRequest({ ...base, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });
+                        if (ctx.logRequest) ctx.logRequest({ ...base, ...rejectedUsage, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });
                         throw new AiError(409, 'run.cancelled', 'run was cancelled');
                     }
                     await recordEvidence({ provider: c.provider, model, ok: false, timeout: Boolean(err && err.code === 'provider.timeout'), latencyMs: Date.now() - t0 });

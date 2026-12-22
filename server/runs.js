@@ -1013,7 +1013,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const payer = await payerOf({ row, providerKey: provider, opts });
             const tokens = {
                 input: Math.max(0, (usage.input || 0) - (usage.cached || 0) - (usage.cache_write || 0)),
-                output: usage.output || 0, reasoning: usage.reasoning || 0,
+                output: Math.max(0, (usage.output || 0) - (usage.reasoning || 0)), reasoning: usage.reasoning || 0,
                 cache_read: usage.cached || 0, cache_write: usage.cache_write || 0,
             };
             const cards = provider ? await pool.rateCardsFor(provider, model) : null;
@@ -1230,7 +1230,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const row = await getRow(id);
         if (!row || row.status !== 'queued') { inflight.delete(id); return; }
         const startedAt = clock.now();
-        await db.prepare("UPDATE runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'").run(iso(startedAt), id);
+        const started = await db.prepare("UPDATE runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'").run(iso(startedAt), id);
+        if (!started.changes) { inflight.delete(id); return; }
         const wf = await registry.getWorkflow(row.workflow_key, row.workflow_version);
         const opts = parseJson(row.options, {});
         if (row.workflow_key === 'live.media.transcribe') ctx.mediaViewer = rowMediaViewer(row);
@@ -1395,7 +1396,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 await events.runChanged(await getRow(id));
                 return d;
             });
-            if (!done.changes) return;       // cancelled while finishing
+            if (!done.changes) throw new AiError(409, 'run.cancelled', 'cancelled while finishing');
             // One settle for the request, with the four token counts, the answering card, the supply cost and
             // every attempt. A failure never turns the answer into an error: Billing expires an unsettled hold.
             if (credit) await settleCredits(credit, { usage: r.usage, costUsd: r.cost, explain: r.explain, logged, startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()) });
@@ -1468,13 +1469,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // logRequest captures each attempt before its asynchronous insert. The same snapshot backs
             // the terminal run, receipt and accounting even when workflow validation rejected the answer.
             const viewerReply = row.workflow_key === 'live.viewers.reply';
-            const usage = { input: 0, output: 0, cached: 0, cache_write: 0 };
+            const usage = { input: 0, output: 0, reasoning: 0, cached: 0, cache_write: 0 };
             let cost = 0;
             for (const attempt of logged) {
-                if (attempt.status !== 'ok' && attempt.status !== 'error') continue;
+                if (!['ok', 'error', 'cancelled'].includes(attempt.status)) continue;
                 if (viewerReply && (attempt.tokens_estimated || attempt.synthetic)) continue;
                 usage.input += Number(attempt.tokens_in) || 0;
                 usage.output += Number(attempt.tokens_out) || 0;
+                usage.reasoning += Number(attempt.tokens_reasoning) || 0;
                 usage.cached += Number(attempt.tokens_cached) || 0;
                 usage.cache_write += Number(attempt.tokens_cache_write) || 0;
                 cost += Number(attempt.cost_usd) || 0;
@@ -1488,12 +1490,16 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     tokens_in = ?, tokens_out = ?, cost_usd = ?, provider_key = ?, model_key = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
                     .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain,
                         usage.input, usage.output, cost, provider, model, iso(clock.now()), id);
+                if (!f.changes) {
+                    await db.prepare(`UPDATE runs SET attempts = ?, tokens_in = ?, tokens_out = ?, cost_usd = ?, provider_key = ?, model_key = ?
+                        WHERE id = ? AND status = 'cancelled'`).run(attempts, usage.input, usage.output, cost, provider, model, id);
+                }
                 const terminal = await getRow(id);
                 if (f.changes) await events.runChanged(terminal);
                 return terminal;
             });
             if (finished.status === 'succeeded') return;  // a later bookkeeping error must never settle a successful run again
-            await writeReceipt({ row: { ...finished, cost_usd: cost, provider_key: provider, model_key: model }, explain: parseJson(explain, null), usage });
+            await writeReceipt({ row: finished, explain: parseJson(explain, null), usage });
             // Balance: nothing reached a provider (or it failed before the first token) releases the hold; an abort
             // or a failure after tokens streamed settles the partial usage it did produce.
             if (credit && credit.holdId) {
@@ -1514,7 +1520,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 }
             }
             // A run that broke still spent: its record says what it cost and who paid (L40).
-            await publishUsage({ row: finished, outcome: cancelled ? 'cancelled' : 'failed',
+            await publishUsage({ row: finished, outcome: finished.status,
                 usage, provider, model, attempts,
                 streamed, firstDeltaAt, workflow: wf });
             // Account the spent tokens/cost as before, but always roll up the finished attempts (the failed
@@ -1554,6 +1560,17 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         assertOwner(row, principal, 'ai.workflow.manage', principalHas);
         if (TERMINAL.has(row.status)) throw new AiError(409, 'run.terminal', `run is already ${row.status}`);
         const h = inflight.get(id);
+        // The active worker owns the measured attempts. Let it commit the status and usage
+        // together before either the cancelling client or a poller sees the terminal result.
+        if (row.status === 'running' && h) {
+            if (h.controller.signal.aborted) throw new AiError(409, 'run.terminal', 'run cancellation is already in progress');
+            h.controller.abort();
+            await h.promise;
+            const finished = await get(id);
+            if (finished.status !== 'cancelled') throw new AiError(409, 'run.terminal', `run is already ${finished.status}`);
+            await registry.audit(principal.sub, 'run.cancel', 'run', id, { trace, metadata: { from: row.status, changed: 1 } });
+            return finished;
+        }
         const r = await db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = 'cancelled by caller', finished_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(iso(clock.now()), id);
         // BA3: a run that has not been handed to a provider yet leaves its batch queue, so the provider is
         // never given work for a run nobody will read; a submitted one finishes and is charged as it must.

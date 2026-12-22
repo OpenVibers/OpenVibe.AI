@@ -109,11 +109,12 @@ function geminiUsage(u = {}) {
     const details = Array.isArray(u.promptTokensDetails) ? u.promptTokensDetails[0] : null;
     const cached = num(u.cachedContentTokenCount) || num(details && details.cachedContentTokenCount);
     const reasoning = num(u.thoughtsTokenCount);
+    // Candidate tokens and thought tokens are separate counts in GenerateContentResponse.
     const output = num(u.candidatesTokenCount);
     return {
         ...empty(),
-        input: num(u.promptTokenCount),
-        output: Math.max(0, output - reasoning),
+        input: num(u.promptTokenCount) + num(u.toolUsePromptTokenCount),
+        output,
         reasoning,
         cached,
         cache_write: 0,
@@ -136,4 +137,11 @@ const uncachedInput = (usage = {}) => Math.max(0, num(usage.input) - num(usage.c
 /** The cache tokens of a usage shape, read and written. */
 const cacheTokens = (usage = {}) => ({ read: num(usage.cached), write: num(usage.cache_write) });
 
-module.exports = { num, empty, anthropicUsage, openAiUsage, responsesUsage, deepSeekUsage, geminiUsage, openAiCompatibleUsage, uncachedInput, cacheTokens };
+// Runs, requests and quota counters have one billed output count. Keep its reasoning subset
+// so receipts and telemetry can report the two disjoint counts.
+function billedUsage(usage) {
+    if (!usage) return empty();
+    return usage.reasoning ? { ...usage, output: num(usage.output) + num(usage.reasoning) } : usage;
+}
+
+module.exports = { billedUsage, num, empty, anthropicUsage, openAiUsage, responsesUsage, deepSeekUsage, geminiUsage, openAiCompatibleUsage, uncachedInput, cacheTokens };

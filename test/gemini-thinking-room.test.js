@@ -14,7 +14,7 @@ function fakeGemini({ thoughts = 600 } = {}) {
         sent.push({ url, body });
         const limit = (body.generationConfig && body.generationConfig.maxOutputTokens) || 8192;
         const left = limit - thoughts;
-        const parts = left > 5 ? [{ text: 'Four equal sides, vivid red.' }] : [];
+        const parts = left > 5 ? [{ thought: true, text: 'thinking' }, { text: 'Four equal sides, vivid red.' }] : [];
         const json = { candidates: [{ content: { parts }, finishReason: left > 5 ? 'STOP' : 'MAX_TOKENS' }],
             usageMetadata: { promptTokenCount: 9, candidatesTokenCount: left > 5 ? 7 : 0, thoughtsTokenCount: Math.min(thoughts, limit) }, modelVersion: 'gemini-3.8-flash' };
         return { ok: true, status: 200, headers: new Map(), text: async () => JSON.stringify(json), json: async () => json };
@@ -37,6 +37,7 @@ function fakeGemini({ thoughts = 600 } = {}) {
     const r2 = await big.chat({ messages: [{ role: 'user', content: 'Think hard.' }], maxTokens: 64 });
     assert.strictEqual(r2.text, 'Four equal sides, vivid red.');
     assert.strictEqual(sent.length, 2, 'asked once more');
+    assert.deepStrictEqual([r2.usage.input, r2.usage.output, r2.usage.reasoning], [18, 7, 1088 + 2000]);
     assert.strictEqual(sent[1].body.generationConfig.maxOutputTokens, (64 + 1024) * 4);
 
     // A 2.x model is left as it was (no added room).

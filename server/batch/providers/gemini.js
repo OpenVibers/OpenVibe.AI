@@ -20,6 +20,7 @@
  * batch carries at most 10 000 requests. Those numbers are what the registry records; the endpoint
  * itself is what could not be read.
  */
+const { geminiUsage, billedUsage } = require('../../providers/usage');
 const textStatus = require('../../providers/text-status');
 const BatchProviderError = require('./openai-compatible').BatchProviderError;
 
@@ -89,7 +90,7 @@ function createGeminiAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch, li
         buildFile(items) {
             if (!Array.isArray(items) || !items.length) throw new BatchProviderError('a batch needs at least one request');
             if (items.length > maxItems) throw new BatchProviderError(`this provider takes at most ${maxItems} requests in one batch`, { code: 'batch.too_many_items', status: 422 });
-            const requests = items.map((i) => ({ request: requestOf(i.body) }));
+            const requests = items.map((i) => ({ request: requestOf(i.body), metadata: { key: i.customId } }));
             const bytes = Buffer.byteLength(JSON.stringify(requests), 'utf8');
             if (bytes > maxBytes) throw new BatchProviderError(`this provider's limit is ${maxBytes} bytes and this batch is ${bytes}`, { code: 'batch.file_too_large', status: 422 });
             return { requests, bytes };
@@ -124,22 +125,22 @@ function createGeminiAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch, li
         parseResults(text, { raw = null } = {}) {
             const out = [];
             const inlined = (raw && raw.response && raw.response.inlinedResponses && raw.response.inlinedResponses.inlinedResponses) || [];
-            for (const row of inlined) {
-                const custom = (row.request && row.request.customId) || row.custom_id;
-                const candidate = (row.response && row.response.candidates && row.response.candidates[0]) || null;
-                const parts = (candidate && candidate.content && candidate.content.parts) || [];
-                out.push({
-                    custom_id: custom,
-                    ok: Boolean(candidate),
-                    ...textStatus.gemini(row.response), output: { text: parts.map((p) => p.text || '').join('') },
-                    usage: { input: 0, output: 0, cached: 0, cache_write: 0 },
-                });
-            }
+            const rows = [...inlined];
             for (const line of String(text || '').split('\n')) {
                 if (!line.trim()) continue;
-                let row;
-                try { row = JSON.parse(line); } catch { continue; }
-                out.push({ custom_id: row.custom_id, ok: Boolean(row.response), ...textStatus.gemini(row.response), output: { text: String((row.response && row.response.text) || '') }, usage: { input: 0, output: 0, cached: 0, cache_write: 0 } });
+                try { rows.push(JSON.parse(line)); } catch { /* ignore malformed rows */ }
+            }
+            for (const row of rows) {
+                const response = row?.response;
+                const candidate = response?.candidates?.[0];
+                const parts = candidate?.content?.parts || [];
+                const answer = parts.length ? parts.filter(p => !p.thought).map(p => p.text || '').join('') : String(response?.text || '');
+                out.push({
+                    custom_id: row?.metadata?.key || row?.request?.customId || row?.custom_id || row?.key,
+                    ok: Boolean((candidate || typeof response?.text === 'string' || response?.promptFeedback?.blockReason) && !row.error),
+                    ...textStatus.gemini(response), output: { text: answer },
+                    usage: billedUsage(geminiUsage(response?.usageMetadata)),
+                });
             }
             return out;
         },

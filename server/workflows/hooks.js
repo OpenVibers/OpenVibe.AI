@@ -38,12 +38,17 @@ function viewerReply(raw) {
     if (typeof raw !== 'string') return null;
     let text = raw.trim();
     let labeledProse = null;
+    let punctuatedProse = null;
     const quotes = { '"': '"', "'": "'", '“': '”', '‘': '’', '`': '`' };
     for (let depth = 0; depth < 8; depth++) {
-        const label = /^(?:(?:final|viewer|bot)\s+)?(?:result|reply|response|answer|output|decision|action|text)\s*:\s*/i.exec(text);
+        const label = /^(?:(?:final|viewer|bot)\s+)?(?:assistant|result|reply|response|answer|output|decision|action|text)\s*:\s*/i.exec(text);
         if (label) {
             labeledProse ??= text;
             text = text.slice(label[0].length).trim();
+        } else if (quotes[text[0]] && text.endsWith(quotes[text[0]] + '.')) {
+            // Punctuation outside a quoted decision belongs to its wrapper. Preserve ordinary prose.
+            punctuatedProse ??= labeledProse ?? text;
+            text = text.slice(0, -1);
         } else if (text.startsWith('```')) {
             const fence = /^```(?:(?:json|plaintext|text)\b)?\s*([\s\S]*?)```$/i.exec(text);
             if (!fence || fence[1].includes('```')) return null;
@@ -67,9 +72,9 @@ function viewerReply(raw) {
             text = object.text.trim();
         } else {
             if (!text || /^(null|true|false)$/i.test(text)) return null;
-            if (/^(skip|none|nothing|n\/a|\(?no reply\)?|\.{2,}|-)$/i.test(text)) return { text: '' };
+            if (/^(skip|none|nothing|n\/a|\(?no reply\)?|\.{2,}|-)[.!]?$/i.test(text)) return { text: '' };
             if (/^["'“‘`]\s*[\[{`]|\r|\n|```/.test(text)) return null;
-            return { text: (labeledProse ?? text).slice(0, 500) };
+            return { text: (punctuatedProse ?? labeledProse ?? text).slice(0, 500) };
         }
     }
     return null;

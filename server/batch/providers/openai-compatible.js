@@ -207,6 +207,7 @@ function createOpenAiCompatibleAdapter({ baseUrl, apiKey, fetchImpl = globalThis
                     usage: {
                         input: Number(usage.prompt_tokens || 0),
                         output: Number(usage.completion_tokens || 0),
+                        reasoning: Number(usage.completion_tokens_details?.reasoning_tokens || 0),
                         cached: Number(details.cached_tokens || 0),
                         cache_write: 0,
                     },

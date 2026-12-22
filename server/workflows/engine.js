@@ -161,7 +161,7 @@ function batchExec(b, result) {
     return {
         result,
         provider: b.provider || null, model: b.model || null,
-        usage: { input: Number(usage.input || 0), output: Number(usage.output || 0), cached: Number(usage.cached || 0) },
+        usage: { input: Number(usage.input || 0), output: Math.max(0, (usage.output || 0) - (usage.reasoning || 0)), reasoning: Number(usage.reasoning || 0), cache_write: Number(usage.cache_write || 0), cached: Number(usage.cached || 0) },
         cost: Number(b.cost) || 0, serviceTier: 'batch', savedUsd: 0,
         explain: b.explain || null, synthetic: false, fallbackUsed: false,
     };
@@ -283,7 +283,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         if (batch && ctx.logRequest) {
             await ctx.logRequest({ operation: step.operation || 'chat', provider_key: exec.provider, model_key: exec.model,
                 route_key: route.key, route_version: route.version, status: 'ok', cost_usd: exec.cost,
-                tokens_in: exec.usage.input, tokens_out: exec.usage.output, tokens_cached: exec.usage.cached, tokens_cache_write: batch.usage?.cache_write });
+                tokens_in: exec.usage.input, tokens_out: batch.usage?.output || 0, tokens_reasoning: exec.usage.reasoning, tokens_cached: exec.usage.cached, tokens_cache_write: exec.usage.cache_write });
         }
         // synthetic: the stub answered (no provider configured, or a test); a postprocess that checks an answer's
         // substance (a space needs a real index.html) lets a synthetic answer through in the right shape.
@@ -761,7 +761,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
     }
 
     async function devblogStep(step, input, wf, run, ctx) {
-        const usage = { input: 0, output: 0, cached: 0 };
+        const usage = { input: 0, output: 0, reasoning: 0, cache_write: 0, cached: 0 };
         let cost = 0, savedUsd = 0, last;
         const output = await require('./devblog').execute({ input, call: async (phase, payload) => {
             last = await llmStep({ kind: 'llm', template: `content.devblog.${phase}`, output: 'json', operation: 'generate', params: { max_tokens: 6000, temperature: 0.3 } }, { payload: JSON.stringify(payload) }, wf, run, ctx);
@@ -782,7 +782,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
      */
     async function execute(wf, run, input, ctx) {
         let last = null;
-        const usage = { input: 0, output: 0, cached: 0, characters: 0 };
+        const usage = { input: 0, output: 0, reasoning: 0, cache_write: 0, cached: 0, characters: 0 };
         let cost = 0;
         // BA1: what the wait earned, over every call the run made (a run may call a provider more than once).
         let saved = 0;
@@ -807,7 +807,9 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             if (last.exec) {
                 exec = last.exec;
                 usage.input += exec.usage.input || 0;
-                usage.output += exec.usage.output || 0;
+                usage.output += (exec.usage.output || 0) + (exec.usage.reasoning || 0);
+                usage.reasoning += exec.usage.reasoning || 0;
+                usage.cache_write += exec.usage.cache_write || 0;
                 usage.cached += exec.usage.cached || 0;
                 usage.characters += exec.usage.characters || 0;
                 cost += exec.cost || 0;

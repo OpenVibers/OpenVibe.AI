@@ -1,11 +1,57 @@
-Companion change for OpenVibe.Live, based on ec1d4299. Apply with git apply in Live.
-A successful live.viewers.reply with empty text consumes the question and carries its usage.
+Companion change for OpenVibe.Live, based on 58ff18fc. Apply with git apply in Live.
+The fast reply owns its pending question. Each measured attempt records its own owner usage.
 
+diff --git a/server/ai/ai-service.js b/server/ai/ai-service.js
+index bfc27a69..b3d44d32 100644
+--- a/server/ai/ai-service.js
++++ b/server/ai/ai-service.js
+@@ -157,7 +157,10 @@ let _recorder = null;
+ function setRecorder(fn) { _recorder = typeof fn === 'function' ? fn : null; }
+ /** Records the run (best-effort: never throws, never rejects); await it so the row is there before the caller goes on. */
+ async function meter(r, m) {
+-    if (!_recorder || !m || !r || r.status !== 'succeeded' || r.synthetic) return;
++    if (!_recorder || !m || !r || r.synthetic) return;
++    const measuredFailure = m.source === 'ai_viewers' && ['failed', 'cancelled'].includes(r.status)
++        && (r.usage?.cost_usd > 0 || r.usage?.tokens_in > 0 || r.usage?.tokens_out > 0);
++    if (r.status !== 'succeeded' && !measuredFailure) return;
+     try { await _recorder(r, m); } catch { /* metering is best-effort */ }
+ }
+
+diff --git a/server/ai/viewers/ai-run.js b/server/ai/viewers/ai-run.js
+index a767909a..e396f53e 100644
+--- a/server/ai/viewers/ai-run.js
++++ b/server/ai/viewers/ai-run.js
+@@ -24,7 +24,10 @@ async function viewerRun(workflow, input, { provider = null, ownerUserId = null,
+     const r = await aiService.run(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard });
+     await aiService.meter(r, { kind, role, ownerUserId, source: 'ai_viewers', provider: own ? 'byo' : 'openvibe-ai' });
+     const output = aiService.usable(r);
+-    if (!output) return null;
++    // Fast replies also report the cost of an unusable attempt to the worker.
++    const spentReply = workflow === 'live.viewers.reply' && !r?.synthetic
++        && ['failed', 'cancelled'].includes(r?.status) && r.usage?.cost_usd > 0;
++    if (!output && !spentReply) return null;
+     return {
+         output,
+         usage: { input: (r.usage && r.usage.tokens_in) || 0, output: (r.usage && r.usage.tokens_out) || 0, cached: 0 },
+diff --git a/server/ai/viewers/director.js b/server/ai/viewers/director.js
+index 6e9c0588..26550c66 100644
+--- a/server/ai/viewers/director.js
++++ b/server/ai/viewers/director.js
+@@ -35,7 +35,7 @@ async function quickReply({ stableText, situationText, bot, streamerLine, maxWor
+     const r = await viewerRun('live.viewers.reply', {
+         stable: clip(stableText, 40000), situation: clip(situationText, 20000), bot: clip(bot.username, 80), streamer_line: clip(streamerLine, 400), max_words: Math.max(1, Math.min(80, Math.round(maxWords) || 18)),
+     }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard });
+-    return r ? { text: r.output.text, usage: r.usage, model: r.model, cost: r.cost } : null;
++    return r ? { text: r.output?.text, usage: r.usage, model: r.model, cost: r.cost } : null;
+ }
+
+ module.exports = { plan, quickReply };
 diff --git a/server/ai/viewers/engine.js b/server/ai/viewers/engine.js
-index ec4ed4d1..f42b952a 100644
+index ec4ed4d1..b24feaba 100644
 --- a/server/ai/viewers/engine.js
 +++ b/server/ai/viewers/engine.js
-@@ -525,6 +525,9 @@ class AiViewersEngineV3 {
+@@ -524,8 +524,11 @@ class AiViewersEngineV3 {
+         w.lastRealInputAt = Date.now();
          const det = mention.detect(text, w.bots, { isStreamer });
          if (isStreamer && (det.addressedChat || det.bots.length)) {
 -            this._pushIntent(w, { kind: 'streamer', text: `The streamer (${uname}) said: "${clip(text, 220)}"${det.bots.length ? ` — addressed to ${det.bots.join(', ')}` : ' — addressed to chat'}. A reply is REQUIRED.`, bots: det.bots, line: text, at: Date.now(), msgId: ev.msgId || null });
@@ -17,12 +63,15 @@ index ec4ed4d1..f42b952a 100644
 +                .then(handled => { if (!handled) defer(); }, defer);
              return;
          }
-@@ -876,13 +879,15 @@ class AiViewersEngineV3 {
+         if (det.bots.length) {
+@@ -875,15 +878,18 @@ class AiViewersEngineV3 {
+         const provider = await this._providerFor(w);
          if (!await allowed()) return;
          const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed });
 -        if (!r || !r.text || !await allowed()) return;
-+        if (!r || typeof r.text !== 'string') return;
++        if (!r) return;
 +        w.stats.cost += r.cost || 0;
++        if (typeof r.text !== 'string') return;
 +        if (r.text === '') return true;
 +        if (!await allowed()) return;
          const text = poster.clean(r.text, s.max_words);
@@ -36,12 +85,13 @@ index ec4ed4d1..f42b952a 100644
 +        return true;
      }
 
+     // ── Vision policy ────────────────────────────────────────
 diff --git a/test/ai-viewers-quiet-reply.test.js b/test/ai-viewers-quiet-reply.test.js
 new file mode 100644
-index 00000000..92dfd983
+index 00000000..588dbc5a
 --- /dev/null
 +++ b/test/ai-viewers-quiet-reply.test.js
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,82 @@
 +'use strict';
 +
 +const assert = require('node:assert/strict');
@@ -54,9 +104,16 @@ index 00000000..92dfd983
 +
 +(async () => {
 +    const other = { kind: 'streamer', line: 'earlier question' };
-+    const w = { userId: 42, settings: {}, bots: [{ username: 'goose' }], intents: [other], stats: { cost: 0 },
-+        scheduler: { enqueue: () => assert.fail('silence must not enqueue a line') } };
++    const posts = [];
++    require('../server/ai/viewers/poster').log = async () => {};
++    const w = { userId: 42, streamId: 1, stream: { is_live: true }, settings: { lines_per_tick: 1 }, bots: [{ username: 'goose' }], intents: [other], recentLines: [], stats: { cost: 0, ticks: 0 },
++        scheduler: { botShare: () => 0, enqueue: lines => posts.push(...lines) } };
 +    engine.workers.set(1, w);
++    engine._scheduleTick = () => {};
++    engine._killActive = async () => false;
++    engine._stillOwned = async () => true;
++    db.getStreamById = async () => w.stream;
++    db.closeStaleAiViewerThreads = async () => {};
 +    engine._maybeVision = async () => {};
 +    engine._providerFor = async () => null;
 +    engine._aiGuard = () => async () => true;
@@ -74,25 +131,46 @@ index 00000000..92dfd983
 +        return pending;
 +    };
 +
-+    let dispatched, finish;
-+    const started = new Promise((resolve) => { dispatched = resolve; });
-+    service.run = async () => {
-+        dispatched();
-+        return new Promise((resolve) => { finish = resolve; });
-+    };
-+    chat('goose, any thoughts?');
-+    await started;
-+    assert.deepEqual(w.intents, [other], 'the director cannot dispatch the same in-flight question');
-+    finish({ status: 'succeeded', output: { text: '' }, usage: { tokens_in: 31, tokens_out: 2, cost_usd: 0.01 } });
-+    await pending;
-+    assert.deepEqual(w.intents, [other], 'quiet consumes only the answered question');
-+    assert.equal(w.stats.cost, 0.01);
-+    assert.deepEqual(rows.map(r => [r.owner_user_id, r.input_tokens, r.output_tokens, r.cost_usd]), [[42, 31, 2, 0.01]]);
-+
-+    service.run = async () => ({ status: 'failed', error: { code: 'provider.unavailable' } });
-+    await chat('goose, how about now?');
-+    assert.deepEqual(w.intents.map(i => i.line), [other.line, 'goose, how about now?']);
-+    assert.equal(rows.length, 1);
-+    assert.equal(w.stats.cost, 0.01);
-+    console.log('ai-viewers-quiet-reply: quiet spend recorded once and only a failed intent goes to the director');
++    const paid = { tokens_in: 31, tokens_out: 2, cost_usd: 0.01 };
++    const success = text => ({ status: 'succeeded', output: { text }, usage: paid });
++    for (const [line, result, handled, totalRows, totalPosts] of [
++        ['goose, anything?', success(''), true, 1, 0],
++        ['goose, how much?', success('five cloves'), true, 2, 1],
++        ['goose, keep going?', { status: 'failed', usage: paid }, false, 3, 1],
++        ['goose, can you hear?', { status: 'failed', usage: {} }, false, 4, 1],
++    ]) {
++        const prior = [...w.intents];
++        let finish;
++        const started = new Promise(resolve => {
++            service.run = () => { resolve(); return new Promise(done => { finish = done; }); };
++        });
++        const reply = chat(line);
++        await Promise.race([started, reply.then(() => assert.fail('reply finished before dispatch'))]);
++        assert.deepEqual(w.intents, prior, 'no second dispatch while the first is pending');
++        finish(result);
++        await reply;
++        assert.deepEqual(w.intents.map(i => i.line), handled ? prior.map(i => i.line) : [...prior.map(i => i.line), line]);
++        assert.equal(posts.length, totalPosts);
++        assert.equal(rows.length, totalRows);
++        assert.equal(Math.round(w.stats.cost * 100), totalRows);
++        if (!handled && result.usage.cost_usd) {
++            context.volatileTail = async ({ intents }) => {
++                assert.deepEqual(intents.map(i => i.line), [other.line, line]);
++                return { text: line, threads: [], delta: {}, chatMaxId: 0 };
++            };
++            service.run = async (workflow, input) => {
++                assert.equal(workflow, 'live.viewers.plan');
++                assert.equal(input.volatile, line);
++                return { status: 'succeeded', output: { skip: true, lines: [] }, usage: paid };
++            };
++            await engine._tick(w);
++            assert.deepEqual(w.intents, []);
++            assert.equal(w.stats.ticks, 1);
++            assert.equal(posts.length, totalPosts);
++            assert.equal(rows.length, totalRows + 1, 'both measured attempts have their own owner row');
++        }
++    }
++    assert.deepEqual(posts.map(p => p.text), ['five cloves']);
++    for (const r of rows) assert.deepEqual([r.owner_user_id, r.input_tokens, r.output_tokens, r.cost_usd], [42, 31, 2, 0.01]);
++    console.log('ai-viewers-quiet-reply: quiet, success, paid failure, unspent failure and retry');
 +})().catch(err => { console.error(err); process.exitCode = 1; });

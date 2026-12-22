@@ -509,7 +509,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             await runs.completeBatch(item.run_id, {
                 ok: true,
                 output: res.output || { text: '' },
-                usage: { input: Number(usage.input || 0), output: Number(usage.output || 0), cached: Number(usage.cached || 0), cache_write: Number(usage.cache_write || 0) },
+                usage: { input: Number(usage.input || 0), output: Number(usage.output || 0), reasoning: Number(usage.reasoning || 0), cached: Number(usage.cached || 0), cache_write: Number(usage.cache_write || 0) },
                 cost: costUsd,
                 provider: item.provider,
                 model: item.model,

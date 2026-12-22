@@ -69,16 +69,19 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         }
         const url = `${baseUrl}/models/${encodeURIComponent(model(req))}:generateContent`;
         const headers = apiKey ? { 'x-goog-api-key': apiKey } : {};
-        let j = await postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+        const call = () => postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+        let j = await call();
+        const u = usage.geminiUsage(j.usageMetadata || {});
         const textOf = (x) => (((x.candidates && x.candidates[0] && x.candidates[0].content && x.candidates[0].content.parts) || [])
-            .map((p) => p && p.text ? p.text : '').join('').trim());
+            .map((p) => p && !p.thought && p.text ? p.text : '').join('').trim());
         // Still cut off before any answer: once more with four times the room.
         if (req.retryEmpty !== false && !textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
             body.generationConfig.maxOutputTokens *= 4;
-            j = await postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+            j = await call();
+            const retry = usage.geminiUsage(j.usageMetadata || {});
+            for (const field of ['input', 'output', 'reasoning', 'cached']) u[field] += retry[field];
         }
         const text = textOf(j);
-        const u = usage.geminiUsage(j.usageMetadata || {});
         return { ...textStatus.gemini(j), text, json: null, model: j.modelVersion || model(req), usage: u };
     }
 

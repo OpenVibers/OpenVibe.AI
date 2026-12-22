@@ -49,6 +49,15 @@ t.test('prefixed controls and fenced JSON primitives never become chat', () => {
     }
 });
 
+t.test('whole assistant controls are quiet and sentences that mention them remain chat', () => {
+    for (const text of ['Assistant: "SKIP"', 'Assistant: “SKIP”.', 'No reply.', 'Assistant: “No reply.”', '{"text":"No reply."}']) {
+        assert.deepEqual(reply(text), { text: '' }, text);
+    }
+    for (const text of ['No reply. Guess we wait?', 'Assistant: "SKIP" was the right call.', 'No reply yet.', 'Assistant: "skip the mayo".']) {
+        assert.deepEqual(reply(text), { text }, text);
+    }
+});
+
 t.test('viewer replies reject truncated or refused text from the native provider formats', async () => {
     const { createAnthropicProvider } = require('../server/providers/anthropic');
     const { createGeminiProvider } = require('../server/providers/gemini');
@@ -81,26 +90,32 @@ t.test('a blank truncated viewer reply never buys an unmetered second generation
     }
 });
 
+async function viewerRoute(h, seam, tok, kind, model) {
+    await h.registry.upsertProvider({ key: 'seam', kind, status: 'active', base_url: seam.url,
+        auth_mode: 'none', default_model: model, capabilities: ['chat', 'generate'] }, { actor: 'test' });
+    await h.registry.upsertModel({ provider_key: 'seam', model_key: model, type: 'chat', status: 'active',
+        cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
+    const route = await request(h.base, 'POST', '/api/v1/routes/live.chat/versions', {
+        tok, body: { primary: { provider: 'seam', model }, fallbacks: [] },
+    });
+    assert.equal(route.status, 201, route.text);
+}
+
 t.test('the router meters an explicit quiet decision and rejects unusable upstream answers', async () => {
     let message = { content: 'SKIP' };
     let finish = 'stop';
-    let usage = { prompt_tokens: 31, completion_tokens: 2 };
+    let usage = { prompt_tokens: 31, completion_tokens: 2, completion_tokens_details: { reasoning_tokens: 1 } };
     const seam = await seamServer(() => ({
         choices: [{ message, finish_reason: finish }],
         usage,
     }));
     const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
     try {
+        const records = [];
+        h.webhooks.usage = async ({ record }) => records.push(record);
         const model = 'gpt-5-nano';
-        await h.registry.upsertProvider({ key: 'seam', kind: 'openai', status: 'active', base_url: seam.url,
-            auth_mode: 'none', default_model: model, capabilities: ['chat', 'generate'] }, { actor: 'test' });
-        await h.registry.upsertModel({ provider_key: 'seam', model_key: model, type: 'chat', status: 'active',
-            cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
         const tok = token('live', ALL);
-        const route = await request(h.base, 'POST', '/api/v1/routes/live.chat/versions', {
-            tok, body: { primary: { provider: 'seam', model }, fallbacks: [] },
-        });
-        assert.equal(route.status, 201, route.text);
+        await viewerRoute(h, seam, tok, 'openai', model);
         const attribution = { service: 'live', type: 'user', id: '42' };
         const input = { stable: 'roster', bot: 'goose', streamer_line: 'hi chat' };
         const run = async () => {
@@ -119,6 +134,7 @@ t.test('the router meters an explicit quiet decision and rejects unusable upstre
         assert.equal(quiet.usage.tokens_out, 2);
         assert.equal(Math.round(quiet.usage.cost_usd * 1e9), 35000);
         assert.equal(seam.calls, 1);
+        assert.deepEqual(records.map(r => [r.tokens_output, r.tokens_reasoning, r.list_cost_usd]), [[1, 1, 0.000035]]);
         const rows = await h.db.prepare("SELECT tokens_in, tokens_out, cost_usd FROM requests WHERE run_id = ? AND status = 'ok'").all(quiet.id);
         assert.deepEqual(rows.map(row => [row.tokens_in, row.tokens_out, Math.round(row.cost_usd * 1e9)]), [[31, 2, 35000]]);
 
@@ -134,6 +150,10 @@ t.test('the router meters an explicit quiet decision and rejects unusable upstre
             assert.equal(failed.status, 'failed', JSON.stringify({ content, reason, output: failed.output }));
             assert.equal(seam.calls, calls + 1);
             assert.equal(failed.output, null);
+            const reasoning = usage.completion_tokens_details.reasoning_tokens;
+            const record = records.at(-1);
+            assert.deepEqual([record.run_id, record.tokens_output, record.tokens_reasoning, record.list_cost_usd],
+                [failed.id, 2 - reasoning, reasoning, 0.000035]);
             assert.deepEqual(failed.attribution, attribution);
             const entries = await h.db.prepare("SELECT tokens_in, tokens_out, cost_usd FROM requests WHERE run_id = ? AND status <> 'skipped'").all(failed.id);
             assert.deepEqual(entries.map(e => [e.tokens_in, e.tokens_out, Math.round(e.cost_usd * 1e9)]), [[31, 2, 35000]]);
@@ -154,6 +174,50 @@ t.test('the router meters an explicit quiet decision and rejects unusable upstre
         await h.stop();
         await seam.close();
     }
+});
+
+t.test('cancelling after a measured response keeps one matching run, receipt and usage record', async () => {
+    const seam = await seamServer(() => ({
+        choices: [{ message: { content: 'five cloves?' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 31, completion_tokens: 5, completion_tokens_details: { reasoning_tokens: 2 } },
+    }));
+    const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    try {
+        const records = [];
+        h.webhooks.usage = async ({ record }) => records.push(record);
+        const tok = token('live', ALL);
+        await viewerRoute(h, seam, tok, 'openai', 'gpt-5-nano');
+        let measured;
+        const afterAttempt = new Promise(resolve => { measured = resolve; });
+        const execute = h.engine.execute;
+        h.engine.execute = async (wf, row, input, ctx) => {
+            const result = await execute(wf, row, input, ctx);
+            measured();
+            await new Promise(resolve => ctx.signal.addEventListener('abort', resolve, { once: true }));
+            return result;
+        };
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok,
+            body: { workflow: 'live.viewers.reply', input: { stable: 'roster', bot: 'goose', streamer_line: 'hi chat' } } });
+        assert.equal(res.status, 202, res.text);
+        const path = '/api/v1/runs/' + res.body.run.id;
+        const finished = h.runs.inflight.get(res.body.run.id).promise;
+        await Promise.race([afterAttempt, finished.then(() => assert.fail('run ended before the measured attempt'))]);
+        const cancel = await request(h.base, 'POST', path + '/cancel', { tok });
+        await finished;
+        const read = await request(h.base, 'GET', path, { tok });
+        for (const { body: { run } } of [cancel, read]) {
+            assert.deepEqual([run.status, run.output, run.usage.tokens_in, run.usage.tokens_out, run.usage.cost_usd],
+                ['cancelled', null, 31, 5, 0.000041]);
+        }
+        assert.equal((await request(h.base, 'POST', path + '/cancel', { tok })).status, 409);
+        assert.deepEqual(records.map(r => [r.outcome, r.tokens_input, r.tokens_output, r.tokens_reasoning, r.list_cost_usd]),
+            [['cancelled', 31, 3, 2, 0.000041]]);
+        const daily = await h.db.prepare('SELECT SUM(tokens_out) AS tokens, SUM(cost_usd) AS cost FROM usage_daily WHERE workflow_key = ?').get('live.viewers.reply');
+        assert.deepEqual([Number(daily.tokens), Number(daily.cost)], [5, 0.000041]);
+        const receipt = await require('../server/exchange/receipts').createReceipts({ db: h.db }).forRun(res.body.run.id);
+        assert.deepEqual([receipt.cost_usd, receipt.usage.tokens_out, receipt.usage.tokens_reasoning], [0.000041, 3, 2]);
+        assert.equal(seam.calls, 1);
+    } finally { await h.stop(); await seam.close(); }
 });
 
 t.run();
