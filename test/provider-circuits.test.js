@@ -197,8 +197,10 @@ t.test('rate limits and malformed requests never open a circuit; the class is lo
 });
 
 t.test('the catalogue measures degraded from the last hour, never below 10 requests', async () => {
-    const h = pairH;
+    const shared = pairH;
     pairH = null;
+    const h = shared || await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '5' } });
+    if (!shared) await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         for (const table of ['provider_failure_counts', 'provider_health', 'provider_circuits', 'provider_route_state', 'provider_model_syncs', 'provider_model_health']) {
             try { await h.db.prepare(`DELETE FROM ${table}`).run(); } catch {}
