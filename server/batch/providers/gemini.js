@@ -69,6 +69,41 @@ function inlinedOf(b) {
     return (inl && Array.isArray(inl.inlinedResponses)) ? inl.inlinedResponses : [];
 }
 
+/** The item id a row answers: the key it was sent with, when the provider echoes it. */
+function keyOf(row) {
+    const key = row?.metadata?.key ?? row?.request?.customId ?? row?.custom_id ?? row?.key;
+    return typeof key === 'string' || typeof key === 'number' ? String(key) : null;
+}
+
+/** One answer row -> one item result. A row that cannot be read fails its own item, uncharged. */
+function resultOf(row, custom) {
+    try {
+        const response = row?.response;
+        if (row?.error || !response || typeof response !== 'object') {
+            const err = (row?.error && typeof row.error === 'object') ? row.error : {};
+            return { custom_id: custom, ok: false, error: {
+                code: String(err.status || err.code || 'batch.item_failed').slice(0, 80),
+                detail: String(err.message || 'the provider failed this request').slice(0, 500),
+            } };
+        }
+        const candidate = response.candidates?.[0];
+        const parts = candidate?.content?.parts;
+        if (parts != null && (!Array.isArray(parts) || parts.some((p) => !p || typeof p !== 'object'))) throw new Error('unreadable parts');
+        const answer = Array.isArray(parts) && parts.length
+            ? parts.filter((p) => p && !p.thought).map((p) => (typeof p.text === 'string' ? p.text : '')).join('')
+            : String(response.text || '');
+        const status = textStatus.gemini(response);
+        return {
+            custom_id: custom,
+            ok: Boolean(candidate || typeof response.text === 'string' || response.promptFeedback?.blockReason),
+            ...status, ...(status.incomplete ? { stop_reason: textStatus.stopReason.gemini(response) } : {}), output: { text: answer },
+            usage: billedUsage(geminiUsage(response.usageMetadata || {})),
+        };
+    } catch {
+        return { custom_id: custom, ok: false, error: { code: 'batch.item_unreadable', detail: 'the provider\'s answer for this request could not be read' } };
+    }
+}
+
 function createGeminiAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch, limits = {}, timeoutMs = 60000 } = {}) {
     const base = String(baseUrl || '').replace(/\/+$/, '');
     const maxItems = Number(limits.maxItems) > 0 ? Number(limits.maxItems) : 10000;
@@ -156,36 +191,24 @@ function createGeminiAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch, li
             return call('GET', '', { raw: true, url: downloadUrl(fileId) });
         },
 
-        /** The answers, in the shape every adapter returns. */
-        parseResults(text, { raw = null } = {}) {
+        /**
+         * The answers, in the shape every adapter returns. Inline answers come back in the order of the
+         * requests (order: the item ids as they were sent), so an answer without its key is matched by its
+         * place; the responses file is matched by key only. One row that cannot be read fails its own item
+         * and never the rows beside it.
+         */
+        parseResults(text, { raw = null, order = null } = {}) {
             const out = [];
-            const rows = [...inlinedOf(raw)];
+            const inline = inlinedOf(raw);
+            const byPlace = Array.isArray(order) && order.length === inline.length;
+            inline.forEach((row, i) => out.push(resultOf(row, keyOf(row) ?? (byPlace && order[i] != null ? String(order[i]) : null))));
             for (const line of String(text || '').split('\n')) {
                 if (!line.trim()) continue;
-                try { rows.push(JSON.parse(line)); } catch { /* ignore malformed rows */ }
+                let row;
+                try { row = JSON.parse(line); } catch { continue; }
+                out.push(resultOf(row, keyOf(row)));
             }
-            for (const row of rows) {
-                const response = row?.response;
-                const candidate = response?.candidates?.[0];
-                const parts = candidate?.content?.parts || [];
-                const answer = parts.length ? parts.filter(p => !p.thought).map(p => p.text || '').join('') : String(response?.text || '');
-                const custom = row?.metadata?.key || row?.request?.customId || row?.custom_id || row?.key;
-                if (row?.error || !response) {
-                    const err = row?.error || {};
-                    out.push({ custom_id: custom, ok: false, error: {
-                        code: String(err.status || err.code || 'batch.item_failed').slice(0, 80),
-                        detail: String(err.message || 'the provider failed this request').slice(0, 500),
-                    } });
-                    continue;
-                }
-                out.push({
-                    custom_id: custom,
-                    ok: Boolean(candidate || typeof response?.text === 'string' || response?.promptFeedback?.blockReason),
-                    ...textStatus.gemini(response), output: { text: answer },
-                    usage: billedUsage(geminiUsage(response?.usageMetadata)),
-                });
-            }
-            return out;
+            return out.filter((r) => r.custom_id != null);
         },
     };
 }

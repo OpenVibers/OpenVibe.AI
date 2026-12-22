@@ -224,6 +224,47 @@ t.test('a failed Gemini retry after a measured cut-off answer keeps that spend o
     await seam.close();
 });
 
+t.test('each measured Gemini call is priced at the model that answered it, failed retry or not', async () => {
+    const ran = 'gemini-3.8-flash';
+    const cutOff = { modelVersion: ran, candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 0, thoughtsTokenCount: 4 } };
+    const answer = { modelVersion: 'gemini-3-flash', candidates: [{ content: { parts: [{ text: 'You type in lowercase.' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 5, thoughtsTokenCount: 2 } };
+    let script = [];
+    const seam = await seamServer(() => script.shift() || { status: 500, body: { error: { message: 'unscripted' } } });
+    const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    try {
+        const tok = token('live', ALL);
+        await viewerRoute(h, seam, tok, 'openai', 'gemini-3-flash');
+        // The model Google says answered the cut-off call costs four times the route's model.
+        await h.registry.upsertModel({ provider_key: 'seam', model_key: ran, type: 'chat', status: 'active',
+            cost: { in_per_mtok: 4, out_per_mtok: 8, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
+        await h.db.prepare("UPDATE providers SET kind = 'gemini' WHERE key = 'seam'").run();
+        const run = async () => {
+            const res = await request(h.base, 'POST', '/api/v1/runs?wait=30000', { tok,
+                body: { workflow: 'live.viewers.clone', input: { name: 'goose' }, attribution: { service: 'live', type: 'user', id: '42' } } });
+            assert.equal(res.status, 201, res.text);
+            const rows = await h.db.prepare("SELECT status, model_key, tokens_in, tokens_out, cost_usd FROM requests WHERE run_id = ? AND status <> 'skipped' ORDER BY seq").all(res.body.run.id);
+            return { run: res.body.run, rows: rows.map(r => [r.status, r.model_key, r.tokens_in, r.tokens_out, Math.round(r.cost_usd * 1e9)]) };
+        };
+        // 31 prompt tokens and 4 thought tokens at $4 and $8 per million: the model that ran, not the one asked for.
+        const cut = ['error', ran, 31, 4, 156000];
+
+        script = [cutOff, { status: 503, body: { error: { message: 'fixture overloaded' } } }];
+        const failed = await run();
+        assert.equal(failed.run.status, 'failed');
+        assert.deepEqual(failed.rows, [cut]);
+        assert.deepEqual([failed.run.usage.tokens_in, failed.run.usage.tokens_out, Math.round(failed.run.usage.cost_usd * 1e9)], [31, 4, 156000]);
+
+        // The retry is answered by the route's own model: each call has its own row at its own price.
+        script = [cutOff, answer];
+        const answered = await run();
+        assert.equal(answered.run.status, 'succeeded', JSON.stringify(answered.run.error));
+        assert.deepEqual(answered.rows, [cut, ['ok', 'gemini-3-flash', 31, 7, 45000]]);
+        assert.deepEqual([answered.run.usage.tokens_in, answered.run.usage.tokens_out, Math.round(answered.run.usage.cost_usd * 1e9)], [62, 11, 201000]);
+        assert.equal(script.length, 0);
+    } finally { await h.stop(); await seam.close(); }
+});
+
 t.test('cancelling after a measured response keeps one matching run, receipt and usage record', async () => {
     const seam = await seamServer(() => ({
         choices: [{ message: { content: 'five cloves?' }, finish_reason: 'stop' }],

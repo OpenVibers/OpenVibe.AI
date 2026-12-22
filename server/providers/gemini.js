@@ -71,23 +71,32 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         const headers = apiKey ? { 'x-goog-api-key': apiKey } : {};
         const call = () => postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
         let j = await call();
-        const u = usage.geminiUsage(j.usageMetadata || {});
+        let u = usage.geminiUsage(j.usageMetadata || {});
+        let measured = null;
         const textOf = (x) => (((x.candidates && x.candidates[0] && x.candidates[0].content && x.candidates[0].content.parts) || [])
             .map((p) => p && !p.thought && p.text ? p.text : '').join('').trim());
         // Still cut off before any answer: once more with four times the room.
         if (req.retryEmpty !== false && !textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
             body.generationConfig.maxOutputTokens *= 4;
-            // The first call was answered and billed. When the second one fails, the failure still stands
-            // and carries that measured spend, so the pool logs it on this attempt (and only there).
+            // The first call was answered and billed, by the model Google says answered it (the alias moves).
+            // When the second one fails, the failure still stands and carries that measured spend and its
+            // model, so the pool logs and prices it on this attempt (and only there).
+            const first = { ...u, model: j.modelVersion || model(req) };
             try { j = await call(); } catch (err) {
-                if (err && typeof err === 'object' && !err.measuredUsage) err.measuredUsage = { ...u };
+                if (err && typeof err === 'object' && !err.measuredUsage) err.measuredUsage = first;
                 throw err;
             }
             const retry = usage.geminiUsage(j.usageMetadata || {});
-            for (const field of ['input', 'output', 'reasoning', 'cached']) u[field] += retry[field];
+            if ((j.modelVersion || model(req)) === first.model) {
+                for (const field of ['input', 'output', 'reasoning', 'cached']) u[field] += retry[field];
+            } else {
+                // Another model answered the second call: each call is priced at its own model.
+                measured = first;
+                u = retry;
+            }
         }
         const text = textOf(j);
-        return { ...textStatus.gemini(j), text, json: null, model: j.modelVersion || model(req), usage: u };
+        return { ...textStatus.gemini(j), text, json: null, model: j.modelVersion || model(req), usage: u, ...(measured ? { measuredUsage: measured } : {}) };
     }
 
     const chat = async (req) => {

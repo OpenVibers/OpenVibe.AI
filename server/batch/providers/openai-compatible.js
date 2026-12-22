@@ -203,7 +203,7 @@ function createOpenAiCompatibleAdapter({ baseUrl, apiKey, fetchImpl = globalThis
                     ok: true,
                     // The raw answer's choices, so a complete run (ai.complete) keeps its tool calls and finish
                     // reason too; the text is what a chat/generate step shapes.
-                    ...textStatus.openAi(choice), output: { text, completion: { choices: body.choices || [], system_fingerprint: body.system_fingerprint || null } },
+                    ...textStatus.openAi(choice), ...(textStatus.openAi(choice).incomplete ? { stop_reason: textStatus.stopReason.openAi(choice) } : {}), output: { text, completion: { choices: body.choices || [], system_fingerprint: body.system_fingerprint || null } },
                     usage: {
                         input: Number(usage.prompt_tokens || 0),
                         output: Number(usage.completion_tokens || 0),

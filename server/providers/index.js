@@ -2654,6 +2654,18 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 // data_collection, quantizations): the offer can pin one endpoint exactly.
                 if (attemptRow && attemptRow.metadata && attemptRow.metadata.routing) callReq = { ...callReq, routing: attemptRow.metadata.routing };
                 let rejectedUsage = null;
+                // A provider call the adapter measured but did not answer with (its retry failed, or another model
+                // answered the retry): priced at the model that ran it, carried into the run's totals once, and
+                // returned as the fields of its own request row.
+                const measuredRow = async (raw) => {
+                    const spent = billedUsage(raw);
+                    const ran = typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : model;
+                    const priced = await costOnTier({ providerKey: c.provider, model: ran, usage: spent, tier: tiers.tierOfAnswer(null, askedTier), p });
+                    for (const field of ['input', 'output', 'reasoning', 'cached', 'cache_write']) carried[field] += num(raw[field]);
+                    carried.cost += Number(priced.cost) || 0;
+                    return { model_key: ran, synthetic: Boolean(a && a.synthetic), tokens_in: num(spent.input), tokens_out: num(spent.output), tokens_reasoning: num(spent.reasoning),
+                        tokens_cached: num(spent.cached), tokens_cache_write: num(spent.cache_write), tokens_estimated: spent.estimated ? 1 : 0, cost_usd: priced.cost };
+                };
                 try {
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
@@ -2706,6 +2718,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const cost = priced.cost;
                     statFor(c.provider).ok++;
                     await recordSuccess(c.provider, model);
+                    // The adapter's earlier call on another model (its retry answered): its own row, at its own price.
+                    if (result.measuredUsage) {
+                        const earlier = await measuredRow(result.measuredUsage);
+                        delete result.measuredUsage;
+                        if (ctx.logRequest) ctx.logRequest({ ...base, ...earlier, status: 'error', latency_ms: 0, error: 'cut off before any answer; asked again with more room' });
+                    }
                     if (ctx.logRequest) {
                         ctx.logRequest({
                             ...base, model_key: result.model || model, status: 'ok', synthetic: Boolean(result.synthetic || a.synthetic), output_hash: sha256(result.json || result.text || result.vectors || result.segments || result.images || ''),
@@ -2750,13 +2768,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     // The adapter's failure after a measured provider call keeps its own error (and the fallback it
                     // allows); only the spend rides along, on this attempt's row.
                     if (!rejectedUsage && err && err.measuredUsage) {
-                        const raw = err.measuredUsage;
-                        const spent = billedUsage(raw);
-                        const priced = await costOnTier({ providerKey: c.provider, model, usage: spent, tier: tiers.tierOfAnswer(null, askedTier), p });
-                        rejectedUsage = { model_key: model, synthetic: Boolean(a && a.synthetic), tokens_in: num(spent.input), tokens_out: num(spent.output), tokens_reasoning: num(spent.reasoning),
-                            tokens_cached: num(spent.cached), tokens_cache_write: num(spent.cache_write), tokens_estimated: spent.estimated ? 1 : 0, cost_usd: priced.cost };
-                        for (const field of ['input', 'output', 'reasoning', 'cached', 'cache_write']) carried[field] += num(raw[field]);
-                        carried.cost += Number(priced.cost) || 0;
+                        rejectedUsage = await measuredRow(err.measuredUsage);
                         delete err.measuredUsage;
                         err.measuredRetained = true;
                     }

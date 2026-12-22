@@ -23,4 +23,20 @@ function responses(response) {
     return refused || (response.status && response.status !== 'completed') ? { incomplete: true } : {};
 }
 
-module.exports = { openAi, anthropic, gemini, responses };
+// Why a batch answer stopped early, for the customer's item: truncated, refused or stopped for another reason.
+function stopOf(reason, { truncated = [], refused = [] } = {}) {
+    const why = String(reason || '').slice(0, 40);
+    if (!why) return 'truncated or refused';
+    if (truncated.includes(why)) return `truncated (${why})`;
+    if (refused.some(r => why.includes(r))) return `refused (${why})`;
+    return `stopped early (${why})`;
+}
+
+const stopReason = {
+    openAi: (choice) => (choice?.message?.refusal ? 'refused (refusal)' : stopOf(choice?.finish_reason, { truncated: ['length'], refused: ['content_filter'] })),
+    anthropic: (message) => stopOf(message?.stop_reason, { truncated: ['max_tokens'], refused: ['refusal'] }),
+    gemini: (response) => (response?.promptFeedback?.blockReason ? `refused (${String(response.promptFeedback.blockReason).slice(0, 40)})`
+        : stopOf(response?.candidates?.[0]?.finishReason, { truncated: ['MAX_TOKENS'], refused: ['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED', 'SPII'] })),
+};
+
+module.exports = { openAi, anthropic, gemini, responses, stopReason };

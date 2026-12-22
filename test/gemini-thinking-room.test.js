@@ -43,7 +43,7 @@ function fakeGemini({ thoughts = 600 } = {}) {
     // The retry after a measured, cut-off first call fails: the failure is the provider's own, and it carries the first
     // call's spend for the pool to log once.
     let calls = 0;
-    const cutOff = { candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 0, thoughtsTokenCount: 4 } };
+    const cutOff = { candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 0, thoughtsTokenCount: 4 }, modelVersion: 'gemini-3.8-flash-0412' };
     const broken = createGeminiProvider({ key: 'gemini' }, { apiKey: 'k', fetchImpl: async () => (++calls === 1
         ? { ok: true, status: 200, headers: new Map(), text: async () => JSON.stringify(cutOff), json: async () => cutOff }
         : { ok: false, status: 503, headers: new Map(), text: async () => '{"error":{"message":"overloaded"}}', json: async () => ({ error: { message: 'overloaded' } }) }) });
@@ -52,6 +52,20 @@ function fakeGemini({ thoughts = 600 } = {}) {
     assert.strictEqual(calls, 2);
     assert.strictEqual(failed.status, 503, 'the provider\'s own error, not a masked one');
     assert.deepStrictEqual([failed.measuredUsage.input, failed.measuredUsage.output, failed.measuredUsage.reasoning], [31, 0, 4]);
+    assert.strictEqual(failed.measuredUsage.model, 'gemini-3.8-flash-0412', 'the measured call keeps the model that answered it');
+
+    // Another model answers the second call (the alias moved): each call keeps its own usage and model, never one sum.
+    const moved = { candidates: [{ content: { parts: [{ text: 'Four equal sides.' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 5, thoughtsTokenCount: 2 }, modelVersion: 'gemini-3.9-flash' };
+    let turns = 0;
+    const hop = createGeminiProvider({ key: 'gemini' }, { apiKey: 'k', fetchImpl: async () => {
+        const json = ++turns === 1 ? cutOff : moved;
+        return { ok: true, status: 200, headers: new Map(), text: async () => JSON.stringify(json), json: async () => json };
+    } });
+    const both = await hop.chat({ messages: [{ role: 'user', content: 'Think hard.' }], maxTokens: 64 });
+    assert.strictEqual(turns, 2);
+    assert.deepStrictEqual([both.model, both.usage.input, both.usage.output, both.usage.reasoning], ['gemini-3.9-flash', 31, 5, 2]);
+    assert.deepStrictEqual([both.measuredUsage.model, both.measuredUsage.input, both.measuredUsage.output, both.measuredUsage.reasoning], ['gemini-3.8-flash-0412', 31, 0, 4]);
 
     // A 2.x model is left as it was (no added room).
     sent.length = 0;

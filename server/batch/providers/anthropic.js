@@ -145,7 +145,7 @@ function createAnthropicAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch,
                     out.push({
                         custom_id: row.custom_id,
                         ok: true,
-                        ...textStatus.anthropic(result.message), output: { text: answer },
+                        ...textStatus.anthropic(result.message), ...(textStatus.anthropic(result.message).incomplete ? { stop_reason: textStatus.stopReason.anthropic(result.message) } : {}), output: { text: answer },
                         usage: { input: (usage && usage.input_tokens) || 0, output: (usage && usage.output_tokens) || 0, cached: 0, cache_write: 0 },
                     });
                 } else {

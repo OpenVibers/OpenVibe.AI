@@ -356,7 +356,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     /** Send one group to the provider's own batch API, as one file and one batch. */
     async function submitGroup(providerKey, modelKey) {
         const items = await db.prepare(`SELECT * FROM batch_queue WHERE provider = ? AND model = ? AND status = 'queued'
-            AND deadline_at > ?::timestamptz ORDER BY created_at LIMIT ?`).all(providerKey, modelKey, iso(), Number(settings.maxItemsPerGroup));
+            AND deadline_at > ?::timestamptz ORDER BY created_at, id LIMIT ?`).all(providerKey, modelKey, iso(), Number(settings.maxItemsPerGroup));
         if (!items || !items.length) return null;
         const adapter = await adapterFor(providerKey);
         const cfg = batchProviderFor(providerKey, await registry.getProvider(providerKey), env);
@@ -454,7 +454,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     /** The provider answered: every item is written onto its run and the run finishes on the ordinary path. */
     async function finishJob(job, adapter, state) {
         const items = await db.prepare(`SELECT * FROM batch_queue WHERE job_id = ? AND status = 'submitted' ORDER BY created_at`).all(job.id);
-        const byId = await resultsOf(adapter, state);
+        const byId = await resultsOf(adapter, state, await sentOrder(job));
         for (const item of items || []) {
             const res = byId.get(String(item.id)) || null;
             await settleItem(item, res);
@@ -463,18 +463,27 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             .run(iso(), iso(), job.id);
     }
 
+    /**
+     * Every item of a provider batch, in the order it was sent (submitGroup's order), settled or not: an
+     * adapter whose inline answers carry no key matches them by this order.
+     */
+    async function sentOrder(job) {
+        const rows = await db.prepare('SELECT id FROM batch_queue WHERE job_id = ? ORDER BY created_at, id').all(job.id);
+        return (rows || []).map((r) => String(r.id));
+    }
+
     /** The provider's answers by item id: its output file (or inline answers) and its error file. */
-    async function resultsOf(adapter, state) {
+    async function resultsOf(adapter, state, order = null) {
         const results = [];
         if (state.outputFileId) {
             const text = await adapter.download({ fileId: state.outputFileId });
-            for (const row of adapter.parseResults(text, { raw: state.raw })) results.push(row);
+            for (const row of adapter.parseResults(text, { raw: state.raw, order })) results.push(row);
         }
         // The provider's error file: the requests it refused. A partial failure is a failure of that one
         // item only: the other answers are still written onto their runs.
         if (state.errorFileId) {
             const text = await adapter.download({ fileId: state.errorFileId });
-            for (const row of adapter.parseResults(text, { raw: state.raw })) results.push(row);
+            for (const row of adapter.parseResults(text, { order })) results.push(row);
         }
         const byId = new Map();
         for (const row of results) if (row && row.custom_id != null) byId.set(String(row.custom_id), row);
@@ -488,7 +497,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
      */
     async function failJob(job, state, adapter = null) {
         const items = await db.prepare(`SELECT * FROM batch_queue WHERE job_id = ? AND status = 'submitted' ORDER BY created_at`).all(job.id);
-        const byId = adapter && (state.outputFileId || state.errorFileId) ? await resultsOf(adapter, state) : new Map();
+        const byId = adapter && (state.outputFileId || state.errorFileId) ? await resultsOf(adapter, state, await sentOrder(job)) : new Map();
         for (const item of items || []) {
             await settleItem(item, byId.get(String(item.id)) || { ok: false, error: { code: 'batch.provider_failed', detail: 'the provider did not answer this request' } });
         }
@@ -517,6 +526,10 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             : 0n;
         const costUsd = Number(nano) / Number(NANO_PER_USD);
         if (res && res.ok) {
+            // A truncated or refused answer is still the provider's answer, and still charged: it says so on
+            // its run, its queue row and the customer's item, so nobody reads it as a finished one.
+            const incomplete = res.incomplete === true;
+            const stopped = incomplete ? `the provider stopped before the answer was complete: ${String(res.stop_reason || 'truncated or refused').slice(0, 80)}` : null;
             await runs.completeBatch(item.run_id, {
                 ok: true,
                 output: res.output || { text: '' },
@@ -531,10 +544,12 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                 maxTokens: plan.maxTokens || 4096,
                 // BA3: a run-level item resumes its own workflow step with this answer; a customer batch
                 // item's run is the ai.complete run the batcher created, which the shortcut finishes.
-                ...(plan.runLevel ? { resume: true, stepKind: plan.stepKind || null, incomplete: res.incomplete } : {}),
+                ...(incomplete ? { incomplete: true, stopReason: stopped } : {}),
+                ...(plan.runLevel ? { resume: true, stepKind: plan.stepKind || null } : {}),
             }, { plan, costCheck: await checkFor(item, plan) });
-            await db.prepare(`UPDATE batch_queue SET status = 'succeeded', answer = ?, usage = ?, cost_nano_usd = ?, updated_at = ? WHERE id = ?`)
-                .run(String((res.output && res.output.text) || '').slice(0, 20000), JSON.stringify(usage), String(nano), iso(), item.id);
+            await db.prepare(`UPDATE batch_queue SET status = 'succeeded', answer = ?, usage = ?, cost_nano_usd = ?, error_code = ?, error_detail = ?, updated_at = ? WHERE id = ?`)
+                .run(String((res.output && res.output.text) || '').slice(0, 20000), JSON.stringify(usage), String(nano),
+                    incomplete ? 'batch.incomplete' : null, stopped, iso(), item.id);
         } else {
             const err = (res && res.error) || { code: 'batch.no_answer', detail: 'the provider did not answer this request' };
             await runs.completeBatch(item.run_id, { ok: false, error: { code: String(err.code || 'batch.item_failed').slice(0, 80), detail: String(err.detail || '').slice(0, 400) } }, { plan });

@@ -74,7 +74,7 @@ async function stubProvider() {
         get state() { return stubState; },
         close: async () => {},
         /** The provider's answers for a batch: one line per request, plus the errors of the refused ones. */
-        answer(id, { text = null, error = null } = {}) {
+        answer(id, { text = null, error = null, finish = 'stop' } = {}) {
             const state = stubState;
             const b = state.batches.get(id);
             const file = state.files.get(b.input_file_id) || '';
@@ -88,7 +88,7 @@ async function stubProvider() {
                 }
                 out.push(JSON.stringify({
                     id: 'req_1', custom_id: line.custom_id,
-                    response: { status_code: 200, body: { id: 'cmpl_1', object: 'chat.completion', model: line.body.model, choices: [{ index: 0, message: { role: 'assistant', content: (text && text[line.custom_id]) || `answer for ${line.custom_id}` }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } } },
+                    response: { status_code: 200, body: { id: 'cmpl_1', object: 'chat.completion', model: line.body.model, choices: [{ index: 0, message: { role: 'assistant', content: (text && text[line.custom_id]) || `answer for ${line.custom_id}` }, finish_reason: finish }], usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } } },
                     error: null,
                 }));
             }
@@ -303,6 +303,84 @@ t.test('a customer batch runs on the native route and is settled at half the pri
         const item = await h.db.prepare('SELECT status, answer, charged_nano_usd FROM batch_items WHERE batch_id = ?').get(batchId);
         assert.strictEqual(item.status, 'succeeded');
         assert.strictEqual(String(item.charged_nano_usd), String(settle.body.supply_cost_nano_usd));
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+/** A customer batch of one prompt, put on the native route and sent to the provider; its run id and item. */
+async function customerItemSent(h, stub) {
+    const ULID = '01JAB2C3D4E5F6G7H8J9K0MNPQ';
+    const PRJ = `prj_${ULID}`;
+    const appTok = token('app', ['ai.app.run'], { sub: `app:app_${ULID}`, actorType: 'app', ns: [PRJ, `app.${PRJ}.*`], extra: { project_id: PRJ, env: 'production' } });
+    const res = await request(h.base, 'POST', '/api/v1/batches', { tok: appTok, body: { items: [{ prompt: 'a customer prompt' }], model: MODEL } });
+    assert.strictEqual(res.status, 201, res.text);
+    const queued = await h.batches.runOnce();
+    assert.strictEqual(queued.route, 'native-batch', JSON.stringify(queued));
+    await h.db.prepare("UPDATE batch_queue SET created_at = ? WHERE status = 'queued'").run(new Date(Date.now() - 60000).toISOString());
+    assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+    const item = await h.db.prepare('SELECT * FROM batch_items WHERE batch_id = ?').get(res.body.batch.id);
+    return { batchId: res.body.batch.id, runId: item.run_id, appTok, providerBatch: [...stub.state.batches.keys()].at(-1) };
+}
+
+const CREDIT_ENV = (billing) => ({
+    AI_CREDITS: '1', USAGE_SAMPLES: 'off',
+    OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+    OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai',
+});
+
+t.test('a customer item the provider truncated is charged, and its item and run both say it was truncated', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, CREDIT_ENV(billing));
+    try {
+        const sent = await customerItemSent(h, stub);
+        stub.answer(sent.providerBatch, { finish: 'length' });
+        await h.batcher.pollOnce();
+        const detail = 'the provider stopped before the answer was complete: truncated (length)';
+        const item = await h.db.prepare('SELECT status, error_code, error_detail, charged_nano_usd FROM batch_items WHERE batch_id = ?').get(sent.batchId);
+        assert.deepStrictEqual([item.status, item.error_code, item.error_detail], ['succeeded', 'batch.incomplete', detail]);
+        assert.ok(Number(item.charged_nano_usd) > 0, 'the truncated answer is still charged');
+        assert.strictEqual(billing.state.settlements.length, 1);
+        const run = await h.db.prepare('SELECT status, output FROM runs WHERE id = ?').get(sent.runId);
+        assert.strictEqual(run.status, 'succeeded');
+        const output = JSON.parse(run.output);
+        assert.deepStrictEqual([output.incomplete, output.stop_reason, output.completion.choices[0].finish_reason], [true, detail, 'length']);
+        // A whole answer carries no such mark.
+        const whole = await customerItemSent(h, stub);
+        stub.answer(whole.providerBatch);
+        await h.batcher.pollOnce();
+        const fine = await h.db.prepare('SELECT status, error_code, error_detail FROM batch_items WHERE batch_id = ?').get(whole.batchId);
+        assert.deepStrictEqual([fine.status, fine.error_code, fine.error_detail], ['succeeded', null, null]);
+        assert.strictEqual(JSON.parse((await h.db.prepare('SELECT output FROM runs WHERE id = ?').get(whole.runId)).output).incomplete, undefined);
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+t.test('a customer run cancelled after the provider took it settles the provider\'s answer once and stays cancelled', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, CREDIT_ENV(billing));
+    try {
+        const sent = await customerItemSent(h, stub);
+        const admin = { sub: 'svc:test', subject: { type: 'service', id: 'test' } };
+        const cancelled = await h.runs.cancel(sent.runId, admin, { principalHas: () => true });
+        assert.strictEqual(cancelled.status, 'cancelled');
+        assert.strictEqual(h.runs.inflight.has(sent.runId), false, 'nothing waits on the cancelled run any more');
+        stub.answer(sent.providerBatch);
+        await h.batcher.pollOnce();
+        // The batch price of 100 input and 50 output tokens at $1 and $2 per million.
+        const cost = (100 * 1000 + 50 * 2000) / 2 / 1e9;
+        const read = async () => h.db.prepare('SELECT status, output, tokens_in, tokens_out, cost_usd, attempts FROM runs WHERE id = ?').get(sent.runId);
+        const run = await read();
+        assert.deepStrictEqual([run.status, run.output, Number(run.tokens_in), Number(run.tokens_out), Number(run.cost_usd), Number(run.attempts)],
+            ['cancelled', null, 100, 50, cost, 1]);
+        assert.strictEqual(billing.state.settlements.length, 1, 'the provider\'s charge is settled');
+        const requests = await h.db.prepare("SELECT status, tokens_in, tokens_out, cost_usd FROM requests WHERE run_id = ?").all(sent.runId);
+        assert.deepStrictEqual(requests.map((r) => [r.status, Number(r.tokens_in), Number(r.tokens_out), Number(r.cost_usd)]), [['ok', 100, 50, cost]]);
+        // The same answer again (a second poller, a replay): nothing is settled twice and the run stays cancelled.
+        const queued = await h.db.prepare('SELECT * FROM batch_queue WHERE run_id = ?').get(sent.runId);
+        await h.runs.completeBatch(sent.runId, { ok: true, output: { text: 'again' }, usage: { input: 100, output: 50 }, cost, provider: 'shared', model: MODEL }, { plan: JSON.parse(queued.plan) });
+        assert.deepStrictEqual(await read(), run);
+        assert.strictEqual(billing.state.settlements.length, 1);
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM requests WHERE run_id = ?').get(sent.runId)).n * 1, 1);
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 

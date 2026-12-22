@@ -1228,10 +1228,20 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
 
     async function execute(id, { controller, reserved, scope, ctx, input, hold = null }) {
         const row = await getRow(id);
-        if (!row || row.status !== 'queued') { inflight.delete(id); return; }
+        // BA2: a batch run cancelled after the provider took it: the provider still answered and charged. That
+        // measured answer is settled on the cancelled run exactly once (the claim below), and the run is never
+        // started again.
+        let settleCancelled = false;
+        if (row && row.status === 'cancelled' && ctx.settleCancelled && ctx.batchAnswer) {
+            const claimed = await db.prepare("UPDATE runs SET attempts = 1 WHERE id = ? AND status = 'cancelled' AND attempts = 0").run(id);
+            settleCancelled = claimed.changes > 0;
+        }
+        if (!row || (row.status !== 'queued' && !settleCancelled)) { inflight.delete(id); return; }
         const startedAt = clock.now();
-        const started = await db.prepare("UPDATE runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'").run(iso(startedAt), id);
-        if (!started.changes) { inflight.delete(id); return; }
+        if (!settleCancelled) {
+            const started = await db.prepare("UPDATE runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'").run(iso(startedAt), id);
+            if (!started.changes) { inflight.delete(id); return; }
+        }
         const wf = await registry.getWorkflow(row.workflow_key, row.workflow_version);
         const opts = parseJson(row.options, {});
         if (row.workflow_key === 'live.media.transcribe') ctx.mediaViewer = rowMediaViewer(row);
@@ -1321,11 +1331,24 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (batchAnswer && batchAnswer.ok && credit && typeof credit.holdRoute === 'function') {
                 await credit.holdRoute({ card: batchAnswer.holdRetail || null, provider: batchAnswer.provider || null, model: batchAnswer.model || null, access: batchAnswer.access || null, maxTokens: batchAnswer.maxTokens || 4096 });
             }
+            // The provider's batch answer is this run's measured attempt: logged before anything can cancel the
+            // run, so a cancel while it finishes still settles what the provider charged. A resumed workflow
+            // step logs its own (engine.js); a cancelled run never resumes its workflow.
+            if (batchAnswer && batchAnswer.ok && (!batchAnswer.resume || settleCancelled)) {
+                const u = batchAnswer.usage || {};
+                await logRequest({ operation: batchAnswer.resume ? (batchAnswer.stepKind === 'complete' ? 'complete' : 'chat') : 'complete',
+                    provider_key: batchAnswer.provider || null, model_key: batchAnswer.model || null, status: 'ok', cost_usd: Number(batchAnswer.cost) || 0,
+                    tokens_in: Number(u.input) || 0, tokens_out: Number(u.output) || 0, tokens_reasoning: Number(u.reasoning) || 0,
+                    tokens_cached: Number(u.cached) || 0, tokens_cache_write: Number(u.cache_write) || 0 });
+            }
+            if (settleCancelled) throw new AiError(409, 'run.cancelled', 'cancelled before the provider\'s batch answer arrived');
             let r = null;
             // BA3: a run-level answer resumes the workflow's own step (engine.execute reads it); a customer
             // batch item's run is the ai.complete run the batcher created, finished by this shortcut.
             if (batchAnswer && batchAnswer.ok && !batchAnswer.resume) {
-                r = { output: batchAnswer.output || { text: '' }, usage: batchAnswer.usage || { input: 0, output: 0, cached: 0, cache_write: 0 }, cost: Number(batchAnswer.cost) || 0, provider: batchAnswer.provider || null, model: batchAnswer.model || null, citations: [], explain: batchAnswer.explain || null, grounding: null, synthetic: false, fallbackUsed: false };
+                // A truncated or refused answer keeps that status in the run's own output.
+                const answered = batchAnswer.output || { text: '' };
+                r = { output: batchAnswer.incomplete ? { ...answered, incomplete: true, stop_reason: String(batchAnswer.stopReason || 'the provider stopped before the answer was complete') } : answered, usage: batchAnswer.usage || { input: 0, output: 0, cached: 0, cache_write: 0 }, cost: Number(batchAnswer.cost) || 0, provider: batchAnswer.provider || null, model: batchAnswer.model || null, citations: [], explain: batchAnswer.explain || null, grounding: null, synthetic: false, fallbackUsed: false };
             }
             if (!r) r = await engine.execute(wf, row, input, { effortPolicy: opts.effort_policy, signal: controller.signal, logRequest, debugRaw: Boolean(config.debugRawLog && opts.debug), inputHash: row.input_hash, preferences,
                 // A developer app's run (ADR-014): the provider pool excludes a person's byok key, and the run is
@@ -1575,7 +1598,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // BA3: a run that has not been handed to a provider yet leaves its batch queue, so the provider is
         // never given work for a run nobody will read; a submitted one finishes and is charged as it must.
         await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued'").run(id).catch(() => null);
+        // Whoever waits on a batch run is released now, so a shutdown never waits for it; a submitted one
+        // is settled by completeBatch when the provider answers, and stays cancelled.
+        const waiting = deferred.get(id);
         deferred.delete(id);
+        if (waiting) { waiting.resolveDone(); inflight.delete(id); }
         if (h) {
             h.controller.abort();
             const i = queue.indexOf(id);
@@ -1866,7 +1893,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // A run-level run re-routed to the background path is charged at the ordinary price, not half.
                 if (d.runLevel) { const rest = { ...baseCtx }; delete rest.discount; baseCtx = rest; }
             }
-            const ctx = { ...baseCtx, batchAnswer: Promise.resolve(answer), ...(costCheck ? { costCheck } : {}) };
+            const ctx = { ...baseCtx, batchAnswer: Promise.resolve(answer), settleCancelled: Boolean(answer && answer.ok), ...(costCheck ? { costCheck } : {}) };
             try {
                 const reserved = await quotas.reserve(ctx).catch(() => null);
                 await execute(key, { controller: d.controller, reserved, scope: d.scope, ctx, input: d.input, hold: d.hold });
@@ -1880,11 +1907,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // database - the run row, the run's input and the plan the batcher stored with the item.
         const row = await getRow(key);
         if (!row) return null;
-        if (TERMINAL.has(row.status)) return null;                 // it already finished, or it was cancelled
+        // It already finished. A cancelled run whose answer the provider still returned settles that measured
+        // answer once (execute claims it) and stays cancelled; any other terminal run is left alone.
+        if (TERMINAL.has(row.status) && !(row.status === 'cancelled' && answer && answer.ok)) return null;
         // A run-level run re-routed to the background path is charged at the ordinary price, not half.
         const data = answer && answer.reroute && plan && plan.runLevel ? { ...plan, discount: null } : (plan || {});
         // The answer is the provider's own batch answer, exactly as in the fast path.
-        const ctx = { ...(await rebuildCtx(row, data, costCheck)), batchAnswer: Promise.resolve(answer) };
+        const ctx = { ...(await rebuildCtx(row, data, costCheck)), batchAnswer: Promise.resolve(answer), settleCancelled: Boolean(answer && answer.ok) };
         const input = data.input && typeof data.input === 'object' ? data.input : parseJson(row.input, {});
         const controller = new AbortController();
         let hold = null;
