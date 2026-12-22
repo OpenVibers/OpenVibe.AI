@@ -42,10 +42,14 @@ const { boot, token, ALL } = require('./helpers');
             { key: 'hidden-fixture', kind: 'openai', status: 'active', metadata: { hidden: true } },
             { key: 'restricted-fixture', kind: 'openai', status: 'active', provider_access: 'RESTRICTED' },
             { key: 'byok-fixture', kind: 'openai', status: 'active', provider_access: 'CUSTOMER_BYOK' },
+            // No verified access: an outside caller's run never dispatches here, so neither may its preview list it.
+            { key: 'unverified-fixture', kind: 'openai', status: 'active', metadata: {} },
         ];
         h.registry.listModels = async () => [
-            ...['public-fixture', 'hidden-fixture', 'restricted-fixture', 'byok-fixture'].map((provider_key) => ({ provider_key, model_key: provider_key + '-model', status: 'active', metadata: {}, cost: {} })),
-            ...[{ hidden: true }, { provider_access: 'RESTRICTED' }, { provider_access: 'CUSTOMER_BYOK' }].map((metadata, i) => ({ provider_key: 'public-fixture', model_key: 'private-model-' + i, status: 'active', metadata, cost: {} })),
+            ...['public-fixture', 'hidden-fixture', 'restricted-fixture', 'byok-fixture', 'unverified-fixture'].map((provider_key) => ({ provider_key, model_key: provider_key + '-model', type: 'chat', status: 'active', metadata: {}, cost: {} })),
+            ...[{ hidden: true }, { provider_access: 'RESTRICTED' }, { provider_access: 'CUSTOMER_BYOK' }].map((metadata, i) => ({ provider_key: 'public-fixture', model_key: 'private-model-' + i, type: 'chat', status: 'active', metadata, cost: {} })),
+            // A picture model: a chat run under Auto never dispatches to it.
+            { provider_key: 'public-fixture', model_key: 'picture-model', type: 'image', status: 'active', metadata: {}, cost: {} },
         ];
         try {
         const preview = await call('/v1/routing/preview', {
@@ -57,6 +61,20 @@ const { boot, token, ALL } = require('./helpers');
         assert.equal(visible.executable, false);
         assert.deepEqual(visible.candidates, [{ provider: 'public-fixture', model: 'public-fixture-model' }]);
         assert.deepEqual(visible.excluded, []);
+        // Auto stays a dynamic choice in the preview, and an empty list says why the run would refuse.
+        assert.deepEqual(visible.requested, { dynamic: true });
+        assert.equal(visible.empty_reason, null);
+        const previewOf = async (input) => (await call('/v1/routing/preview', input)).json();
+        const bare = await previewOf({ model: 'openvibe' });
+        assert.deepEqual([bare.requested, bare.candidates], [{ dynamic: true }, visible.candidates], 'the bare alias is Auto, as at dispatch');
+        const pinned = await previewOf({ model: 'public-fixture/public-fixture-model' });
+        assert.deepEqual([pinned.requested, pinned.candidates, pinned.empty_reason], [{ dynamic: false }, visible.candidates, null], 'a pin in the provider/model form previews as it dispatches');
+        for (const model of ['public-fixture/picture-model', 'unverified-fixture/unverified-fixture-model', 'nobody/none']) {
+            const none = await previewOf({ model });
+            assert.deepEqual([none.candidates, none.empty_reason], [[], 'model_not_found'], model);
+        }
+        const ignored = await previewOf({ model: 'openvibe/auto', provider: { ignore: ['public-fixture'] } });
+        assert.deepEqual([ignored.candidates, ignored.empty_reason], [[], 'provider_policy']);
         const sensitive = 'submitted-private-marker';
         for (const [path, input] of [
             ['/v1/routing/preview', { model: sensitive, provider: { only: [sensitive] } }],

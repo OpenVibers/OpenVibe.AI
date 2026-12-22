@@ -156,6 +156,36 @@ async function select(list, policy, facts) {
         excluded,
     };
 }
+const DYNAMIC = ['openvibe', 'openvibe/auto'];
+/**
+ * The registry rows one requested model may run on through the compatible routes. The run and its preview share this
+ * rule, so a preview never lists an offer the run would refuse (12-21: under Auto the preview listed image models and
+ * unverified providers that a chat run never dispatches to).
+ */
+function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstParty = false }) {
+    const { managedAccessAllowed } = require('../providers/model-catalog');
+    const { canonicalOf } = require('./catalog');
+    const dynamic = DYNAMIC.includes(model);
+    const out = [];
+    for (const row of rows) {
+        const provider = providers.get(row.provider_key);
+        if (!provider || row.status !== 'active' || provider.status !== 'active') continue;
+        if (row.type !== wantedType && !(wantedType === 'chat' && row.type === 'vision')) continue;
+        // OpenVibe's own services (Blog's covers, Live's pictures) use a provider inside our products: first-party use,
+        // not resale, as accessOffered says for the native routes (12-11: Blog's covers through this compatible route
+        // were refused every image offer, "No requested model is available"; Codex's terms review of the image hosts
+        // found them RESTRICTED: first-party use only). An outside caller still gets only what the network may resell.
+        if ((!firstParty && !managedAccessAllowed(provider)) || provider.metadata?.hidden || provider.metadata?.synthetic) continue;
+        // A listed id routes in every form the lists show it (12-07: /v1/models listed gemini/gemma-4-26b-a4b-it, the
+        // provider's own key and model, and asking for it answered 404 because only the canonical id matched).
+        if (!dynamic && ![canonicalOf(row, provider), row.metadata?.id, `${row.provider_key}/${row.model_key}`].includes(model)) continue;
+        if (row.metadata?.hidden || row.metadata?.synthetic || row.metadata?.restricted || row.metadata?.byok) continue;
+        const access = row.provider_access || row.metadata?.provider_access;
+        if (access === 'CUSTOMER_BYOK' || (access === 'RESTRICTED' && !firstParty)) continue;
+        out.push({ provider: row.provider_key, model: row.model_key, row });
+    }
+    return out;
+}
 // Validated once at admission, retained in the run input and never forwarded upstream.
 function request(body) {
     if (body.models !== undefined && (!Array.isArray(body.models) || !body.models.length || body.models.length > 8))
@@ -166,4 +196,4 @@ function request(body) {
     const policy = normalize(body.provider);
     return { entries, policy };
 }
-module.exports = { normalize, policyFor, modelName, select, request };
+module.exports = { normalize, policyFor, modelName, select, request, eligibleOffers, DYNAMIC };

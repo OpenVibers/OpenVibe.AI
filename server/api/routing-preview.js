@@ -1,8 +1,7 @@
 'use strict';
 const express = require('express');
 const { CAPS } = require('../auth');
-const { policyFor, select } = require('../exchange/compat-routing');
-const { canonicalOf } = require('../exchange/catalog');
+const { policyFor, select, eligibleOffers, DYNAMIC } = require('../exchange/compat-routing');
 const { sendError } = require('../util');
 function routingPreview({ auth, registry, log }) {
     const r = express.Router();
@@ -23,40 +22,14 @@ function routingPreview({ auth, registry, log }) {
                             },
                         });
                 const providers = new Map(
-                    (await registry.listProviders())
-                        .filter(
-                            (p) =>
-                                p.status === 'active' &&
-                                p.kind !== 'stub' &&
-                                p.metadata?.hidden !== true &&
-                                p.metadata?.synthetic !== true &&
-                                !['CUSTOMER_BYOK', 'RESTRICTED'].includes(
-                                    p.provider_access,
-                                ),
-                        )
-                        .map((p) => [p.key, p]),
+                    (await registry.listProviders()).map((p) => [p.key, p]),
                 );
-                const rows = (await registry.listModels()).filter(
-                    (m) =>
-                        m.status === 'active' && providers.has(m.provider_key),
-                ).filter(
-                    (m) => m.metadata?.hidden !== true && m.metadata?.synthetic !== true &&
-                        m.metadata?.restricted !== true && m.metadata?.byok !== true &&
-                        !['CUSTOMER_BYOK', 'RESTRICTED'].includes(m.provider_access || m.metadata?.provider_access),
-                );
-                const candidates = rows
-                    .filter(
-                        (m) =>
-                            model === 'openvibe/auto' ||
-                            canonicalOf(m, providers.get(m.provider_key)) ===
-                                model ||
-                            m.metadata?.id === model,
-                    )
-                    .map((m) => ({
-                        provider: m.provider_key,
-                        model: m.model_key,
-                        row: m,
-                    }));
+                // The same offers an outside caller's chat run may dispatch to (eligibleOffers), never the stub.
+                const candidates = eligibleOffers({
+                    rows: await registry.listModels(),
+                    providers,
+                    model,
+                }).filter((c) => providers.get(c.provider).kind !== 'stub');
                 const answer = await select(candidates, policy, async (c) => {
                     const p = providers.get(c.provider),
                         m = c.row;
@@ -73,7 +46,15 @@ function routingPreview({ auth, registry, log }) {
                     .set('Cache-Control', 'no-store')
                     .json({
                         executable: false,
-                        notice: 'Catalogue-only preview; live availability, account gates and budgets are checked at execution. Quality and speed are excluded when no measured evidence is supplied.',
+                        notice: 'Catalogue-only preview for an outside caller; live availability, account gates and budgets are checked at execution. Auto stays Auto: the router picks among the candidates per run, and only the run receipt names the model that answered. Quality and speed are excluded when no measured evidence is supplied.',
+                        // Never the submitted model id itself: a preview echoes nothing the caller sent.
+                        requested: { dynamic: DYNAMIC.includes(model) },
+                        // Why nothing could run: no eligible model is what the run itself answers as 404 ai.model_not_found.
+                        empty_reason: answer.allowed.length
+                            ? null
+                            : candidates.length
+                              ? 'provider_policy'
+                              : 'model_not_found',
                         candidates: answer.allowed.map((c) => ({
                             provider: c.provider,
                             model: c.model,
