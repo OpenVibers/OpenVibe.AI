@@ -170,6 +170,8 @@ async function bootWith(billing, clock) {
 let nowMs = Date.now();
 const sharedClock = { now: () => nowMs };
 let sharedH = null;
+let defaultH = null;
+async function getDefaultBoot() { if (!defaultH) defaultH = await boot(); return defaultH; }
 let sharedStop = null;
 async function bootShared(billing) {
     if (!sharedH) {
@@ -228,7 +230,7 @@ t.test('the rate is the refusals over the attempts, with the day, and unknown st
     assert.strictEqual(rateOf(0, 0), null, 'nothing asked is unknown, never zero');
     assert.strictEqual(rateOf(3, 4), 0.75, 'three of four probes refused');
     assert.strictEqual(rateOf(0, 4), 0, 'a model that refused nothing has a rate of zero');
-    const h = await boot();
+    const h = await getDefaultBoot();
     await trimProviders(h, ['shared', 'local', 'stub']);
     try {
         await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
@@ -248,7 +250,7 @@ t.test('the rate is the refusals over the attempts, with the day, and unknown st
         assert.strictEqual(Number(row.attempts), 4);
         assert.strictEqual(String(row.measured_on).slice(0, 10), new Date().toISOString().slice(0, 10), 'the rate carries the day it was measured');
         assert.ok(row.prompt_set, 'the rate says which probe set it was measured with');
-    } finally { await h.stop(); }
+    } finally { }
 });
 
 t.test('a community offer above half the retail price is not eligible', async () => {
@@ -366,7 +368,7 @@ t.test('the settle check refuses a route whose cost exceeds the charge', async (
 });
 
 t.test('a batch over the cap is refused, and nothing is stored', async () => {
-    const h = await boot();
+    const h = await getDefaultBoot();
     try {
         const items = Array.from({ length: 1001 }, (_, i) => ({ prompt: `prompt number ${i}` }));
         const r = await request(h.base, 'POST', '/api/v1/batches', { tok: producer, body: { items } });
@@ -374,12 +376,13 @@ t.test('a batch over the cap is refused, and nothing is stored', async () => {
         assert.strictEqual(r.body.code, 'batch.too_large', r.text);
         const rows = await h.db.prepare('SELECT COUNT(*)::int AS n FROM batches').get();
         assert.strictEqual(rows.n, 0, 'nothing was stored');
-    } finally { await h.stop(); }
+    } finally { }
 });
 
 // Strict cleanup: the shared boot and stub are stopped as a test, so a teardown failure fails
 // the file (the suite runner's own exit path then closes the shared database, also strictly).
 t.test('shutdown', async () => {
+    if (defaultH) { const stop = defaultH.stop.bind(defaultH); defaultH = null; await stop(); }
     if (sharedStop) { const stop = sharedStop; sharedStop = null; await stop(); }
     if (billingServer) await new Promise((r) => { billingServer.closeAllConnections?.(); billingServer.close(() => r()); });
 });
