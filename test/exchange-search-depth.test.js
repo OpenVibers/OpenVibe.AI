@@ -10,13 +10,28 @@ const json = (body) => new Response(JSON.stringify(body));
 
 (async () => {
     const hosts = [];
+    const gates = new Map();
+    const gateFor = (key) => {
+        if (!gates.has(key)) {
+            let release;
+            let open;
+            const promise = new Promise((resolve) => { release = resolve; });
+            const started = new Promise((resolve) => { open = resolve; });
+            gates.set(key, { promise, release, started, open });
+        }
+        return gates.get(key);
+    };
     const h = await boot({
         env: { SEARCH_BRAVE_KEY: 'shared-brave-fixture', SEARCH_SERPER_KEY: 'shared-serper-fixture', SEARCH_JINA_KEY: 'shared-jina-fixture' },
         searchFetch: async (url, init = {}) => {
             const host = new URL(url).hostname;
             hosts.push(host);
-            // "slow …" searches: Serper takes a while, so a stop or a hang-up lands while the search runs.
-            if (host === 'google.serper.dev' && /slow/.test(String(init.body || ''))) await new Promise((r) => setTimeout(r, 600));
+            // "slow …" searches park on an explicit gate; the test releases it only after the stop lands.
+            if (host === 'google.serper.dev' && /slow/.test(String(init.body || ''))) {
+                const gate = gateFor(/hang-up/.test(String(init.body || '')) ? 'hang' : 'stop');
+                gate.open();
+                await gate.promise;
+            }
             if (host === 'r.jina.ai') return json({ code: 200, data: { title: 'Lantern', url: 'https://www.example.org/article/', content: 'A new lantern in Lisbon for winter visitors to see.', usage: { tokens: 1000 } } });
             if (host === 'google.serper.dev') return json({ organic: [{ title: 'Lantern', link: 'https://www.example.org/article/', snippet: 'A new lantern in Lisbon for winter visitors to see' }, { title: 'Serper only', link: 'https://serper.example/1', snippet: 's' }] });
             return json(require('./fixtures/search/brave.json').response);
@@ -68,13 +83,15 @@ const json = (body) => new Response(JSON.stringify(body));
         const slow = { q: 'slow lantern', depth: 'fast', steps: { pages_read: 2 }, cache: false };
         // POST /v1/search/stop { id }: the search answers its caller with what it found, charged only what ran.
         const before2 = await month();
+        const stopGate = gateFor('stop');
         const streamed = fetch(`${h.base}/v1/search`, { method: 'POST', headers: { authorization: `Bearer ${made.secret}`, 'content-type': 'application/json' }, body: JSON.stringify({ ...slow, stream: true, search_id: 'stop-me-0001' }) }).then((x) => x.text());
-        await new Promise((r) => setTimeout(r, 300));
+        await stopGate.started;
         const other = await keys.create('usr_01JAB2C3D4E5F6G7H8J9K0MNPR', { name: 'Other', monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 60000).toISOString() });
         const notMine = await request(h.base, 'POST', '/v1/search/stop', { tok: other.secret, body: { id: 'stop-me-0001' } });
         assert.equal(notMine.status, 404, 'only whoever started a search may stop it');
         const stop = await request(h.base, 'POST', '/v1/search/stop', { tok: made.secret, body: { id: 'stop-me-0001' } });
         assert.equal(stop.status, 200, JSON.stringify(stop.body)); assert.equal(stop.body.stopped, true);
+        stopGate.release();
         const got = eventsOf(await streamed);
         assert.equal(got[0].data.id, 'stop-me-0001');
         const end = got[got.length - 1];
@@ -90,11 +107,13 @@ const json = (body) => new Response(JSON.stringify(body));
         // A client that hangs up stops the search too, and the hold settles at what ran (it used to settle at the hold).
         const before3 = await month();
         const ac = new AbortController();
+        const hangGate = gateFor('hang');
         const res3 = await fetch(`${h.base}/v1/search`, { method: 'POST', signal: ac.signal, headers: { authorization: `Bearer ${made.secret}`, 'content-type': 'application/json' }, body: JSON.stringify({ ...slow, q: 'slow lantern hang-up', stream: true }) });
         const reader = res3.body.getReader();
         const first = new TextDecoder().decode((await reader.read()).value);
         assert.match(first, /event: started/);
         ac.abort();
+        hangGate.release();
         let after3 = null;
         for (let i = 0; i < 150; i++) { after3 = await month(); if (Number(after3.reserved) === 0 && Number(after3.spent) > Number(before3.spent)) break; await new Promise((r) => setTimeout(r, 20)); }
         assert.equal(Number(after3.reserved), 0, 'the hold is released');
