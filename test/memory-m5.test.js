@@ -298,7 +298,7 @@ t.test('the portable file exports decrypted items, imports into another account,
 t.test('a shared store is readable only by its members, and the answer is never shared-cacheable', async () => {
     const h = await sharedM5();
     try {
-        const memTables = (await h.db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'memory%'").all()).map((r) => r.tablename);
+        const memTables = (await h.db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'memory%'").all()).map((r) => r.tablename);
         for (const table of memTables) await h.db.prepare(`TRUNCATE TABLE "${table}" CASCADE`).run();
         assert.ok(h.memorySharing, 'sharing is wired when the Network client and Events are configured');
         await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [{ text: 'Team remembers the deploy order.', kind: 'procedure' }] } });
