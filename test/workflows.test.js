@@ -139,7 +139,7 @@ const t = suite('workflows');
 const HAS_FFMPEG = require('child_process').spawnSync('ffprobe', ['-version']).status === 0;
 let h;
 let media;
-const tok = token('live', ALL);
+const requestToken = () => token('live', ALL);
 
 t.test('boot seeds every required workflow key', async () => {
     const fixture = require('fs').readFileSync(require('path').join(__dirname, 'fixtures', 'media-analysis.mp4'));
@@ -192,7 +192,7 @@ t.test('every workflow runs end to end on the stub and returns schema-valid outp
         if (w.key === 'research.deep_dive') { console.log('workflow research.deep_dive end to end: covered by test/deep-dive-research.test.js (no live page reads)'); continue; }
         // image.picture reads Commons/Openverse and writes Media: its own test brings a fake researcher and store.
         if (w.key === 'image.picture') { console.log('workflow image.picture end to end: covered by test/image-picture.test.js (no live fetch)'); continue; }
-        const r = await request(h.base, 'POST', '/api/v1/runs?wait=10000', { tok, body: { workflow: w.key, input: EXAMPLES[w.key] } });
+        const r = await request(h.base, 'POST', '/api/v1/runs?wait=10000', { tok: requestToken(), body: { workflow: w.key, input: EXAMPLES[w.key] } });
         assert.strictEqual(r.status, 201, `${w.key}: ${r.status} ${r.text.slice(0, 300)}`);
         const run = r.body.run;
         if (w.key === 'content.devblog') { assert.strictEqual(run.status, 'failed', 'synthetic prose fails the evidence gate'); continue; }
@@ -213,7 +213,7 @@ t.test('every workflow runs end to end on the stub and returns schema-valid outp
             const researches = w.steps.some((s) => s.kind === 'research');
             if (researches) assert.ok(run.citations_count >= EXAMPLES[w.key].sources.length, `${w.key} citations`);
             else assert.strictEqual(run.citations_count, EXAMPLES[w.key].sources.length, `${w.key} citations`);
-            const d = await request(h.base, 'GET', `/api/v1/runs/${run.id}`, { tok });
+            const d = await request(h.base, 'GET', `/api/v1/runs/${run.id}`, { tok: requestToken() });
             assert.ok(d.body.citations.length >= EXAMPLES[w.key].sources.length);
             assert.ok(d.body.citations.every(c => c.source_type && c.content_hash), 'citations carry type and content hash');
         }
@@ -231,24 +231,24 @@ t.test('grounding: cited sources, the output\'s own gaps, or a gap written for i
 });
 
 t.test('citations index only the provided sources', async () => {
-    const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok, body: { workflow: 'news.summarize_story', input: { sources: SRC(2) } } });
+    const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: requestToken(), body: { workflow: 'news.summarize_story', input: { sources: SRC(2) } } });
     assert.ok(Array.isArray(r.body.citations) && r.body.citations.length === 2, 'the run answer carries its numbered sources');
     const seen = JSON.stringify(r.body.run.output).match(/"citations":\[([0-9,]*)\]/g) || [];
     for (const m of seen) for (const n of m.replace(/\D+/g, ' ').trim().split(' ').filter(Boolean)) assert.ok(Number(n) < 2, `citation ${n} out of range`);
 });
 
 t.test('invalid input is refused with the schema errors; unknown workflows are 404', async () => {
-    let r = await request(h.base, 'POST', '/api/v1/runs', { tok, body: { workflow: 'news.summarize_story', input: { sources: [] } } });
+    let r = await request(h.base, 'POST', '/api/v1/runs', { tok: requestToken(), body: { workflow: 'news.summarize_story', input: { sources: [] } } });
     assert.strictEqual(r.status, 422);
     assert.strictEqual(r.body.code, 'input.invalid');
     assert.ok(Array.isArray(r.body.errors) && r.body.errors.length);
-    r = await request(h.base, 'POST', '/api/v1/runs', { tok, body: { workflow: 'nope.nothing', input: {} } });
+    r = await request(h.base, 'POST', '/api/v1/runs', { tok: requestToken(), body: { workflow: 'nope.nothing', input: {} } });
     assert.strictEqual(r.status, 404);
     assert.strictEqual(r.body.code, 'workflow.not_found');
 });
 
 t.test('a workflow with nothing to work from fails explicitly (no fabricated output)', async () => {
-    const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok, body: { workflow: 'live.media.overview', input: { frames: [] } } });
+    const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: requestToken(), body: { workflow: 'live.media.overview', input: { frames: [] } } });
     assert.strictEqual(r.body.run.status, 'failed');
     assert.strictEqual(r.body.run.error.code, 'input.insufficient');
     assert.strictEqual(r.body.run.output, null);
@@ -256,7 +256,7 @@ t.test('a workflow with nothing to work from fails explicitly (no fabricated out
 
 t.test('translation of non-text short-circuits without a provider call', async () => {
     const before = h.pool.stats.stub ? h.pool.stats.stub.calls : 0;
-    const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok, body: { workflow: 'live.translate', input: { text: ':kek: !sr', to: 'ja' } } });
+    const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: requestToken(), body: { workflow: 'live.translate', input: { text: ':kek: !sr', to: 'ja' } } });
     assert.strictEqual(r.body.run.status, 'succeeded');
     assert.strictEqual(r.body.run.output.reason, 'not_translatable');
     assert.strictEqual(r.body.run.provenance.provider, null);
@@ -358,14 +358,14 @@ t.test('V3 is used only on explicit scoped calls; quiet and rejected inputs do n
 });
 
 t.test('direct operations are runs of ai.<op>', async () => {
-    const r = await request(h.base, 'POST', '/api/v1/classify', { tok, body: { text: 'great', labels: ['good', 'bad'] } });
+    const r = await request(h.base, 'POST', '/api/v1/classify', { tok: requestToken(), body: { text: 'great', labels: ['good', 'bad'] } });
     assert.strictEqual(r.status, 201);
     assert.strictEqual(r.body.run.workflow.key, 'ai.classify');
     assert.ok(['good', 'bad'].includes(r.body.run.output.label));
-    const e = await request(h.base, 'POST', '/api/v1/embed', { tok, body: { input: 'x' } });
+    const e = await request(h.base, 'POST', '/api/v1/embed', { tok: requestToken(), body: { input: 'x' } });
     assert.strictEqual(e.body.run.output.vectors.length, 1);
     assert.strictEqual(e.body.run.output.dimensions, 64);
-    const again = await request(h.base, 'POST', '/api/v1/embed', { tok, body: { input: 'x' } });
+    const again = await request(h.base, 'POST', '/api/v1/embed', { tok: requestToken(), body: { input: 'x' } });
     assert.deepStrictEqual(again.body.run.output, e.body.run.output, 'stub is deterministic');
 });
 

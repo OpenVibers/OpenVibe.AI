@@ -3,9 +3,10 @@
  * Runs: create (idempotent), cache, quota, execute (sync with wait, or queued), cancel, retry.
  *
  * Order of a create, which is what the guarantees rest on:
- *   1. the workflow's newest ACTIVE version is resolved and the input validated against its schema
- *   2. idempotency: the same (requester, idempotency_key) returns the existing run; a different
- *      input under the same key is a 409 idempotency.conflict
+ *   1. resolve the workflow and validate input against the newest ACTIVE version, or the version
+ *      already bound to this requester's idempotency key
+ *   2. the same caller inputs replay the original run; changed inputs under that key are a
+ *      409 idempotency.conflict, regardless of subsequent default changes
  *   3. cache: a hit in THIS request's scope becomes a run with status 'cached' (no provider call)
  *   4. quota: every applicable quota is checked and counted — a refusal is a 429 before any
  *      provider is touched
@@ -338,12 +339,19 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
 
     async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false } = {}) {
         if (!body || typeof body !== 'object') throw new AiError(400, 'input.invalid', 'JSON body required');
+        const requester = principal.subject;
+        const idem = body.idempotency_key != null ? String(body.idempotency_key) : null;
+        if (idem !== null && !/^[A-Za-z0-9._:-]{8,128}$/.test(idem)) throw new AiError(422, 'input.invalid', 'idempotency_key must be 8-128 of [A-Za-z0-9._:-]');
+        const prev = idem ? await db.prepare('SELECT * FROM runs WHERE requester_type = ? AND requester_id = ? AND idempotency_key = ?').get(requester.type, requester.id, idem) : null;
+        const conflict = () => { throw new AiError(409, 'idempotency.conflict', 'this idempotency_key was used with a different workflow, input or route'); };
         const namedTask = choices && body.task ? await choices.task(String(body.task)) : null;
         if (body.task && !namedTask) throw new AiError(404, 'task.not_found', 'unknown task');
         const wfKey = String(body.workflow || namedTask?.workflow || '');
-        const wf = body.version ? await registry.getWorkflow(wfKey, Number(body.version)) : await registry.activeWorkflow(wfKey);
+        if (prev && (prev.workflow_key !== wfKey || (body.version && Number(body.version) !== Number(prev.workflow_version)))) conflict();
+        const wf = prev ? await registry.getWorkflow(wfKey, Number(prev.workflow_version))
+            : body.version ? await registry.getWorkflow(wfKey, Number(body.version)) : await registry.activeWorkflow(wfKey);
         if (!wf) throw new AiError(404, 'workflow.not_found', `no active workflow ${wfKey}${body.version ? ` v${body.version}` : ''}`);
-        if (body.version && !['active', 'deprecated'].includes(wf.status)) throw new AiError(409, 'workflow.inactive', `${wfKey} v${wf.version} is ${wf.status}`);
+        if (!prev && body.version && !['active', 'deprecated'].includes(wf.status)) throw new AiError(409, 'workflow.inactive', `${wfKey} v${wf.version} is ${wf.status}`);
         const viewer = wf.key === 'live.media.transcribe'
             ? (mediaViewer !== undefined ? normaliseMediaViewer(mediaViewer) : verifiedMediaViewer(principal))
             : null;
@@ -366,8 +374,21 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (askedPolicy.error) throw new AiError(422, askedPolicy.error, askedPolicy.detail);
         const contentPolicy = askedPolicy.policy;
         const input = body.input === undefined ? {} : body.input;
-        const taskDefaults = choices ? (await choices.defaults())[body.task || wf.key] : null;
-        const effortPolicy = await effortDefaults.resolve(body, { ...wf, metadata: { ...wf.metadata, ...(taskDefaults?.effort ? { effort: taskDefaults.effort } : {}) } }, agentDefaults);
+        const prevOptions = prev ? parseJson(prev.options, {}) : null;
+        // input_hash includes the resolved policy for cache/usage identity. For an idempotency
+        // comparison reuse the stored resolution after checking only the caller's effort controls.
+        const savedEffort = prevOptions?.effort_policy;
+        let effortPolicy;
+        let taskDefaults;
+        if (savedEffort) {
+            const asked = effortDefaults.requested(body);
+            if (['effort_requested', 'agent_role', 'ladder_id', 'effort_rung', 'kind'].some(key => asked[key] !== savedEffort[key])) conflict();
+            effortPolicy = savedEffort;
+        } else {
+            taskDefaults = choices ? (await choices.defaults())[body.task || wf.key] : null;
+            const taskEffort = taskDefaults?.effort || await choices?.taskQuality(body.task || wf.key, namedTask, wf.key);
+            effortPolicy = await effortDefaults.resolve(body, { ...wf, metadata: { ...wf.metadata, ...(taskEffort ? { effort: taskEffort } : {}) } }, agentDefaults);
+        }
         // AL3: the advisor is off unless this run asked for it. Parsed before the input hash, so a different
         // advisor policy is a different run and never replays another policy's answer.
         const advisorPolicy = advisor.policy(body, wf);
@@ -382,30 +403,21 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             throw new AiError(422, 'input.invalid', `input does not match ${wf.key} v${wf.version}${where}`, { errors: v.errors });
         }
         const inputHash = sha256({ input, effortPolicy, advisorPolicy, choice: body.choice || null, task: body.task || null });
-        const requester = principal.subject;
         // A developer app (ADR-014): the requester IS its project, the run is metered with the project's
         // id on every Billing reading, and a sandbox run may use free/local capacity only (server/providers).
         const app = principal.kind === 'app' ? { projectId: principal.projectId, sandbox: principal.env === 'sandbox' } : null;
-        const idem = body.idempotency_key != null ? String(body.idempotency_key) : null;
-        if (idem !== null && !/^[A-Za-z0-9._:-]{8,128}$/.test(idem)) throw new AiError(422, 'input.invalid', 'idempotency_key must be 8-128 of [A-Za-z0-9._:-]');
-
-        if (idem) {
-            const prev = await db.prepare('SELECT * FROM runs WHERE requester_type = ? AND requester_id = ? AND idempotency_key = ?').get(requester.type, requester.id, idem);
-            if (prev) {
-                const prevPin = parseJson(prev.options, {}).pinned_offer || null;
-                if (prev.input_hash !== inputHash || prev.workflow_key !== wf.key || stableStringify(prevPin) !== stableStringify(pinned)) {
-                    throw new AiError(409, 'idempotency.conflict', 'this idempotency_key was used with a different workflow, input or route');
-                }
-                if (prev.workflow_key === 'live.media.transcribe' && rowMediaViewer(prev) !== viewer) {
-                    throw new AiError(409, 'idempotency.conflict', 'this idempotency_key was used by another Media viewer');
-                }
-                if (typeof engine.authorizeCachedInput === 'function') {
-                    const replayPerson = principal.kind === 'user' ? String(principal.subject && principal.subject.id || '')
-                        : (body.on_behalf_of && body.on_behalf_of.type === 'user' && body.on_behalf_of.id ? String(body.on_behalf_of.id) : (principal.onBehalfOf || null));
-                    await engine.authorizeCachedInput(wf, input, { onBehalfOf: replayPerson || null, mediaViewer: viewer });
-                }
-                return { run: decode(prev), created: false, promise: inflight.get(prev.id) ? inflight.get(prev.id).promise : null };
+        if (prev) {
+            const prevPin = prevOptions?.pinned_offer || null;
+            if (prev.input_hash !== inputHash || stableStringify(prevPin) !== stableStringify(pinned)) conflict();
+            if (prev.workflow_key === 'live.media.transcribe' && rowMediaViewer(prev) !== viewer) {
+                throw new AiError(409, 'idempotency.conflict', 'this idempotency_key was used by another Media viewer');
             }
+            if (typeof engine.authorizeCachedInput === 'function') {
+                const replayPerson = principal.kind === 'user' ? String(principal.subject && principal.subject.id || '')
+                    : (body.on_behalf_of && body.on_behalf_of.type === 'user' && body.on_behalf_of.id ? String(body.on_behalf_of.id) : (principal.onBehalfOf || null));
+                await engine.authorizeCachedInput(wf, input, { onBehalfOf: replayPerson || null, mediaViewer: viewer });
+            }
+            return { run: decode(prev), created: false, promise: inflight.get(prev.id) ? inflight.get(prev.id).promise : null };
         }
 
         // A local V3 result (or input insufficiency) needs no estimate, but still goes through
@@ -559,8 +571,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         let personPays = Boolean(runPerson) && (personOwnToken || Boolean(spendConsent && askedPaid));
         if (body.choice && !choices) throw new AiError(503, 'choice.unavailable', 'task choices are unavailable');
         if (body.choice && (pinned || body.credential || projectProvider)) throw new AiError(422, 'choice.invalid', 'choice cannot be combined with another routing control');
-        const taskChoice = choices && (namedTask || body.choice || await choices.task(wf.key))
-            ? await choices.resolve(namedTask ? namedTask.name : wf.key, { subject: runPerson, choice: body.choice }) : null;
+        const registeredTask = namedTask || await choices?.task(wf.key);
+        if (pinned && runPerson && (await personPreferences?.get(runPerson))?.only_my_keys) {
+            throw new AiError(422, 'ai.needs_key', 'only_my_keys is on; a pinned route uses OpenVibe supply');
+        }
+        const taskChoice = choices && !pinned && (registeredTask || body.choice)
+            ? await choices.resolve(registeredTask?.name || wf.key, { subject: runPerson, choice: body.choice, workflow: wf.key }) : null;
         if (taskChoice && app && taskChoice.choice.source !== 'openvibe') throw new AiError(403, 'capability.denied', 'app runs use OpenVibe supply');
 
         // The calling service's own budget (a run token's registered budget): with it, a run for a named person may
@@ -591,7 +607,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // decimal into integer nano-USD, never through a float (0.000000001 is one nano, 0.0000000011 rounds up).
         const rawMaxCost = body.max_cost_usd != null ? body.max_cost_usd : options.max_cost_usd != null ? options.max_cost_usd : input.max_cost_usd;
         let maxCostNano = rawMaxCost == null ? null : parseCostUsd(rawMaxCost);
-        if (taskChoice?.max_cost_usd != null) { const cap = parseCostUsd(taskChoice.max_cost_usd); maxCostNano = maxCostNano == null || cap < maxCostNano ? cap : maxCostNano; }
+        const taskCostCap = taskChoice?.max_cost_usd ?? (pinned ? taskDefaults?.max_cost_usd : null);
+        if (taskCostCap != null) {
+            const cap = parseCostUsd(taskCostCap);
+            maxCostNano = maxCostNano == null || cap < maxCostNano ? cap : maxCostNano;
+        }
         // The person's cap a run binds whenever their yes may pay (12-11): never more than they said, whatever the caller asks.
         if (spendConsent && spendLeft > 0n) maxCostNano = maxCostNano == null || spendLeft < maxCostNano ? spendLeft : maxCostNano;
         const ctx = {
@@ -664,7 +684,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             source_service: requester.type === 'service' ? requester.id : null,
             target: body.target ? JSON.stringify(body.target) : null, target_key: ctx.targetKey,
             // The task the run is for (12-13): an image task's day budget is summed from its own runs.
-            task_key: taskChoice && taskChoice.task ? taskChoice.task.name : null,
+            task_key: taskChoice?.task.name || registeredTask?.name || null,
             input: null, input_hash: inputHash, idempotency_key: idem, trace_id: trace, request_id: requestId, retry_of: retryOf,
             latency_class: latencyClass,
             options: JSON.stringify({ effort_policy: effortPolicy, ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: Boolean(options.debug), input_retained: kept.full,
@@ -673,7 +693,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 ...((selfKeys || taskChoice && runPerson) ? { self_subject: runPerson } : {}),
                 ...(runPerson ? { person_pays: personPays } : {}),
                 ...(wf.key === 'live.media.transcribe' ? { media_viewer: viewer } : {}),
-                ...(projectProvider ? { project_provider: projectProvider } : {}), ...(pinned ? { pinned_offer: pinned } : {}),
+                ...(projectProvider ? { project_provider: projectProvider } : {}),
+                ...(pinned ? { pinned_offer: pinned, pinned_task_cap: taskCostCap } : {}),
                 ...(communityOptIn ? { community: true } : {}), ...(prefer ? { prefer } : {}),
                 ...(contentPolicy !== 'standard' ? { policy: contentPolicy } : {}),
                 ...(taskParent ? { task_parent: taskParent } : {}),
@@ -1027,7 +1048,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 operation, streamed: outcome === 'cached' ? false : Boolean(streamed),
                 tps: usageRecord.tpsOf({ output: tokens.output, streamed, firstDeltaAt, finishedAt }),
                 queue_ms: outcome === 'cached' ? null : require('./exchange/timing').durationMs(row.created_at, row.started_at),
-                task: opts.task_choice && opts.task_choice.task ? opts.task_choice.task.name : (row.workflow_key || null),
+                task: row.task_key || opts.task_choice?.task?.name || row.workflow_key || null,
                 task_id: taskId,
                 harness: 'openvibe',
                 place: await placeOf({ payer, provider: payer.provider || provider, explain }),
@@ -1324,7 +1345,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // Opted in to community capacity: the pool may place this run on a person's machine.
                 communityOptIn: Boolean(ctx.communityOptIn),
                 communityFree,
-                ...(ctx.routePin ? { routePin: ctx.routePin } : {}),
+                ...(ctx.routePin ? { routePin: ctx.routePin, pinnedTaskCap: opts.pinned_task_cap ?? opts.task_choice?.max_cost_usd } : {}),
                 // An exact model (2026-11-14: the decisions model): the run may only run on these own deployments,
                 // never on another model. The pool's exact path never re-ranks and never falls back to another offer.
                 ...(ctx.exact ? { exact: ctx.exact } : {}),
@@ -1540,11 +1561,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (!['failed', 'cancelled'].includes(row.status)) throw new AiError(409, 'run.not_retryable', `only failed or cancelled runs can be retried (this one is ${row.status})`);
         const opts = parseJson(row.options, {});
         if (opts.input_retained === false) throw new AiError(409, 'run.input_not_retained', 'this run did not keep its input (inline media or a passthrough prompt); submit it again');
+        const task = row.task_key || opts.task_choice?.task?.name;
         return await create({
             workflow: row.workflow_key, input: parseJson(row.input, {}), target: parseJson(row.target, null) || undefined,
             attribution: parseJson(row.attribution, null) || undefined, on_behalf_of: parseJson(row.on_behalf_of, null) || undefined,
             route: opts.pinned_offer || undefined,
-            ...(opts.task_choice ? { task: opts.task_choice.task.name, choice: opts.task_choice.choice } : {}),
+            ...(task ? { task } : {}),
+            ...(!opts.pinned_offer && opts.task_choice ? { choice: opts.task_choice.choice } : {}),
             options: { ...opts, cache: false },
         }, principal, { trace, requestId, retryOf: id, shadowIngress });
     }

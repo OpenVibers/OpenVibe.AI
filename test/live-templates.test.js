@@ -169,6 +169,78 @@ t.test('slogans, the daily secret and the star render as Live rendered them', ()
     assert.strictEqual(POSTPROCESS['live.home.star']({ json: { headline: 'x' } }), null);
 });
 
+t.test('Chat Global accepts, prompts for, and returns verified source IDs and kinds', () => {
+    const workflow = live.workflows.find(x => x.key === 'chat.global');
+    const template = live.templates.find(x => x.key === 'live.chat.global');
+    const input = { messages: [{ message_id: 42, mins_ago: 5, where: 'global', author: 'Ada', kind: 'clip', text: 'A cooking clip' }] };
+    assert.deepStrictEqual(schemas.validate(workflow.input_schema, input), { valid: true, errors: [] });
+    assert.equal(schemas.validate(workflow.input_schema, { messages: [{ ...input.messages[0], message_id: -1 }] }).valid, false);
+    const prompt = render(template.user_prompt, PREPARE[workflow.steps[0].prepare](input).vars);
+    assert.match(prompt, /return message_id/);
+    assert.ok(prompt.includes('[5m ago] [global] [message 42] Ada: (clip) A cooking clip'));
+    const output = POSTPROCESS[workflow.steps[0].postprocess]({ json: {
+        recent_overview: 'Cooking', memory: '', timeline: [
+            { label: 'The clip', detail: 'From Global', mins_ago: 0, message_id: 42, kind: 'ai' },
+            { label: 'Unverified reference', mins_ago: 1, message_id: 43, kind: 'clip' },
+            { label: 'Missing source', mins_ago: 1 },
+        ],
+    } }, input);
+    assert.deepStrictEqual(output.timeline, [{ label: 'The clip', detail: 'From Global', mins_ago: 5, message_id: 42, kind: 'clip' }]);
+    for (const schema of [workflow.output_schema, template.output_schema]) {
+        assert.deepStrictEqual(schemas.validate(schema, output), { valid: true, errors: [] });
+    }
+});
+
+t.test('Chat Global accepts only fully rendered sources, one card per source before the cap', () => {
+    const prepare = PREPARE['live.chat.global'];
+    const post = POSTPROCESS['live.chat.insight'];
+    const row = (message_id, data = {}) => ({ author: 'Ada', mins_ago: 96, text: 'Chat message', message_id, ...data });
+    const input = { messages: [
+        ...Array.from({ length: 100 }, (_, i) => row(i + 100, { text: 'x'.repeat(200) })),
+        row(1), row(2, { text: 'y'.repeat(221) }), row(3.5), row('3'), row(4, { mins_ago: null }),
+        { author: 'Legacy', text: 'No ID' }, row(5, { kind: 'clip', mins_ago: 0 }),
+        row(6, { where: '#ada' }), row(7), row(8), row(9),
+    ] };
+    const prep = prepare(input);
+    assert.ok(prep.vars.messages.length <= 9000 && prep.vars.messages.startsWith('[96m ago]'));
+    for (const id of [100, 2, 3, 3.5, 4]) assert.ok(!prep.vars.messages.includes(`[message ${id}]`));
+    for (const id of [1, 5, 6, 7, 8, 9]) assert.ok(prep.vars.messages.includes(`[message ${id}]`));
+    const answer = (ids) => ({ json: { recent_overview: 'A recap', timeline: ids.map((id, n) => ({
+        label: 'Card ' + n, ...(id === undefined ? {} : { message_id: id }), mins_ago: n, kind: 'clip',
+        href: 'https://example.invalid/invented',
+    })) } });
+    const out = post(answer([100, 2, 3.5, '3', 4, 999, undefined, 1, 1, 1, 1, 1, 5, 6, 7, 8, 9]), input, prep);
+    assert.deepStrictEqual(out.timeline.map(t => [t.message_id, t.mins_ago, t.kind]), [
+        [1, 96, 'ai'], [5, 0, 'clip'], [6, 96, 'room'], [7, 96, 'ai'], [8, 96, 'ai'],
+    ]);
+    assert.ok(out.timeline.every(t => !Object.hasOwn(t, 'href')));
+    const cut = { messages: [row(1), ...Array.from({ length: 70 }, () => ({ author: 'Legacy', text: 'x'.repeat(210) }))] };
+    assert.equal(prepare(cut).vars.no_sources, true);
+    assert.deepStrictEqual(post(answer([undefined, 1]), cut).timeline, []);
+    assert.deepStrictEqual(post(answer([undefined]), { messages: [{ author: 'Legacy', text: 'x' }] }).timeline,
+        [{ label: 'Card 0', detail: '', mins_ago: 0 }]);
+});
+
+t.test('each Chat Global provider schema requires every property and matches its prompt', () => {
+    const prepare = PREPARE['live.chat.global'];
+    const template = live.templates.find(x => x.key === 'live.chat.global');
+    for (const sourced of [false, true]) {
+        const prep = prepare({ messages: [{ author: 'Ada', text: 'Chat', mins_ago: 2, ...(sourced ? { message_id: 1 } : {}) }] });
+        const prompt = render(template.user_prompt, prep.vars);
+        const schema = prep.jsonSchema;
+        for (const shape of [schema, schema.properties.timeline.items]) {
+            assert.equal(shape.additionalProperties, false);
+            assert.deepStrictEqual(shape.required, Object.keys(shape.properties));
+        }
+        assert.equal(prep.jsonStrict, true);
+        assert.equal(prompt.includes('"message_id"'), sourced);
+        assert.equal(prompt.includes('"mins_ago"'), !sourced);
+        assert.equal(schemas.validate(schema, { recent_overview: 'Overview', memory: '', timeline: [
+            { label: 'Title', detail: 'Detail', ...(sourced ? { message_id: 1 } : { mins_ago: 2 }) },
+        ] }).valid, true);
+    }
+});
+
 t.test('chat analysis, person overviews, session titles and VOD ranking render as Live rendered them', () => {
     const tp = (k) => live.templates.find((x) => x.key === k).user_prompt;
     const g = render(tp('live.chat.global'), PREPARE['live.chat.global']({ window_label: 'past 3 hours', prior_memory: 'notes', recent_labels: ['a', 'b'], messages: [{ mins_ago: 12, where: 'global', author: 'goosely', text: ' hi ' }, { mins_ago: 3, where: '#ann', author: 'bob', kind: 'emote', text: 'waves' }] }).vars);
@@ -191,7 +263,7 @@ t.test('chat analysis, person overviews, session titles and VOD ranking render a
     assert.ok(!/messages seen previously/.test(anon));
     assert.match(p({ subject_kind: 'relay', name: 'KickFan', platform: 'kick', messages: [{ author: 'KickFan', text: 'z' }] }), /an external chatter \("KickFan", bridged in from kick\)/);
     const long = PREPARE['live.chat.global']({ messages: Array.from({ length: 300 }, (_, i) => ({ mins_ago: 300 - i, author: 'u', text: 'x'.repeat(200) + i })) }).vars.messages;
-    assert.ok(long.length === 9000 && long.endsWith('x299'), 'the freshest 9000 characters');
+    assert.ok(long.length <= 9000 && long.startsWith('[') && long.endsWith('x299'), 'only complete lines in the latest window');
     assert.match(render(tp('live.person.overview'), { as_streamer: 'S', as_chatter: 'C' }), /AS A STREAMER:\nS\n\nAS A CHATTER:\nC$/);
     assert.match(render(tp('live.stream.titles'), PREPARE['live.stream.titles']({ summaries: ['one  two', 'three'] }).vars), /\n\n0\. one two\n1\. three\n\n/);
     const rank = render(tp('live.moments.rank'), PREPARE['live.moments.rank']({ vods: [{ title: 'Rust', overview: '', views: 3, clips: 1, peak_viewers: 2 }], want: 8 }).vars);
