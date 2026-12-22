@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.485.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.487.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -1029,6 +1029,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Token and capability denial, namespaces, no secret values in any response, runs private to the requester | `test/auth.test.js` |
 | Developer apps: `ai.app.run` on the six direct operations and `GET /runs/:id`, 403 on every other route, project-scoped runs, readings and free allowance per project, govern tiers keyed by the project, sandbox and ungoverned runs free/local capacity only, a byok profile and `credential` never selected | `test/app-access.test.js` |
 | Operator console: owner-only pages and controls on Exchange; AI keeps JSON admin APIs and redirects the old paths | Exchange `test/console-merge.test.js`, AI `test/home.test.js` |
+| One placement reads this period's usage once for all its candidate providers, and each rate card still counts only its own period (a day card today, a month card this month), each provider bounded in that one read by its own period so a no-reset card never widens another candidate's scan; no provider's usage reaches another | `test/provider-state-usage.test.js` |
 | Public price/latency page: 200 without auth, rows from seeded stats and rate cards, the empty state, no caller ids, own-key providers, URLs or secrets | `test/stats-page.test.js` |
 | The OpenAI Responses adapter (`kind: responses`) with a stubbed fetch: request shape, output and usage parsing, `text.format`, error mapping, the key never in an error | `test/provider-responses.test.js` |
 | Setup's provider key Test names the `ai.provider_keys` revision that saved the key it sent (a later revision that leaves the key alone, or its address moved and back, does not move it), the provider's authorization result, availability and a staged revision apart; a saved key that does not open is never reported working because the settings file's key behind it is accepted, keeps its revision (200 not_working, not 409 not set) and keeps what was tested beside it within Setup's 300 characters; accepted, refused and unknown stay apart (a timeout, a 429 or a key any key opens is state unknown, ok false, never refused); one paused model leaves the provider limited, only turned-off or withdrawn models leave no route (unavailable), and health that cannot be read or reads a state routing does not name is unknown | `test/owner-inputs.test.js` |
@@ -1143,7 +1144,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.485.0
-- openvibe-sdk: v0.234.0
-- openvibe-shared: v4.487.0
+- openvibe-contracts: v0.487.0
+- openvibe-sdk: v0.236.0
+- openvibe-shared: v4.490.0
 <!-- versions:end -->
