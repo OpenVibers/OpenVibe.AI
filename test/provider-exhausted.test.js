@@ -10,22 +10,40 @@ const { AiError, sendError } = require('../server/util');
 const t = suite('provider-exhausted');
 const tok = token('live', ALL);
 
+let H = null, paid = null, local = null, clockNow = 1762400000000;
+const clock = { now: () => clockNow };
+async function sharedOnce() {
+    if (!H) {
+        paid = await seamServer(() => ({ status: 500, body: { error: { message: 'paid is down' } } }));
+        local = await seamServer(() => ({ choices: [{ message: { content: 'local' } }], model: 'local-model', usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+        H = await boot({ clock, env: {
+            AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '1', AI_BREAKER_FAILURES: '5', AI_BREAKER_EXHAUSTED_COOLDOWN_MS: '600000',
+            AI_PROVIDER: 'openai', AI_BASE_URL: `${paid.url}/v1`, AI_API_KEY: 'test-key', AI_MODEL: 'paid-model',
+            AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_LOCAL_LLM_TIMEOUT_MS: '5000',
+            AI_LOCAL_EMBED_MODEL: 'local-embed',
+        } });
+        await trimProviders(H, ['shared', 'local', 'stub']);
+    }
+    return { h: H, paid, local };
+}
+async function resetH(h) {
+    clockNow = 1762400000000;
+    await h.pool.resetHealth('shared');
+    await h.pool.resetHealth('local');
+    paid.calls = 0; local.calls = 0;
+    h.config.providerRetries = 1; h.config.breakerFailures = 5;
+    h.config.localLlm.maxTokens = undefined;
+}
+
 function fakeRes() {
     const headers = {};
     return { headers, statusCode: 0, body: null, headersSent: false, setHeader(k, v) { headers[k.toLowerCase()] = v; }, getHeader(k) { return headers[k.toLowerCase()]; }, end(s) { this.body = JSON.parse(s); this.headersSent = true; } };
 }
 
 t.test('402 Insufficient Balance opens the circuit at once, fails over, and never retries the same provider', async () => {
-    const paid = await seamServer(() => ({ status: 402, body: { error: { message: 'Insufficient Balance', type: 'unknown_error', param: null, code: 'invalid_request_error' } } }));
-    const local = await seamServer(() => ({ choices: [{ message: { content: 'a short local answer' } }], model: 'local-model', usage: { prompt_tokens: 4, completion_tokens: 3 } }));
-    let now = 1762400000000;
-    const clock = { now: () => now };
-    const h = await boot({ clock, env: {
-        AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '1', AI_BREAKER_FAILURES: '5', AI_BREAKER_EXHAUSTED_COOLDOWN_MS: '600000',
-        AI_PROVIDER: 'openai', AI_BASE_URL: `${paid.url}/v1`, AI_API_KEY: 'test-key', AI_MODEL: 'paid-model',
-        AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_LOCAL_LLM_TIMEOUT_MS: '5000',
-    } });
-    await trimProviders(h, ['shared', 'local', 'stub']);
+    const { h, paid, local } = await sharedOnce(); await resetH(h);
+    paid.handler = () => ({ status: 402, body: { error: { message: 'Insufficient Balance', type: 'unknown_error', param: null, code: 'invalid_request_error' } } });
+    local.handler = () => ({ choices: [{ message: { content: 'a short local answer' } }], model: 'local-model', usage: { prompt_tokens: 4, completion_tokens: 3 } });
     const route = await h.registry.resolveRoute('default.chat');
     const logs = [];
     const ask = (signal) => h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'summarise this' }], maxTokens: 60, timeoutMs: 3000 }, { routeKey: route.key, routeVersion: route.version, logRequest: (e) => logs.push(e) });
@@ -47,7 +65,7 @@ t.test('402 Insufficient Balance opens the circuit at once, fails over, and neve
     assert.strictEqual((await h.pool.health('shared')).state, 'open');
 
     // The fake clock passes the long cooldown: one half-open probe is allowed, and a second 402 opens it again.
-    now += 600001;
+    clockNow += 600001;
     assert.strictEqual((await h.pool.health('shared')).state, 'half_open');
     const third = await ask();
     assert.strictEqual(third.provider, 'local');
@@ -75,18 +93,12 @@ t.test('402 Insufficient Balance opens the circuit at once, fails over, and neve
     assert.strictEqual(run.body.run.status, 'failed', run.text);
     assert.strictEqual(run.body.run.error.code, 'ai.resting', run.text);
     assert.strictEqual(run.body.run.error.detail, 'AI is resting for a moment', run.text);
-    await h.stop(); await paid.close(); await local.close();
 });
 
 t.test('an OpenAI-style 429 insufficient_quota is exhausted too, not ordinary rate-limit capacity', async () => {
-    const paid = await seamServer(() => ({ status: 429, body: { error: { message: 'You exceeded your current quota', type: 'insufficient_quota', code: 'insufficient_quota' } } }));
-    const local = await seamServer(() => ({ choices: [{ message: { content: 'local' } }], model: 'local-model', usage: { prompt_tokens: 1, completion_tokens: 1 } }));
-    const h = await boot({ env: {
-        AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '1', AI_BREAKER_FAILURES: '5',
-        AI_PROVIDER: 'openai', AI_BASE_URL: `${paid.url}/v1`, AI_API_KEY: 'test-key', AI_MODEL: 'paid-model',
-        AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_LOCAL_LLM_TIMEOUT_MS: '5000',
-    } });
-    await trimProviders(h, ['shared', 'local', 'stub']);
+    const { h, paid, local } = await sharedOnce(); await resetH(h);
+    paid.handler = () => ({ status: 429, body: { error: { message: 'You exceeded your current quota', type: 'insufficient_quota', code: 'insufficient_quota' } } });
+    local.handler = () => ({ choices: [{ message: { content: 'local' } }], model: 'local-model', usage: { prompt_tokens: 1, completion_tokens: 1 } });
     const route = await h.registry.resolveRoute('default.chat');
     const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 30, timeoutMs: 3000 }, { routeKey: route.key });
     assert.strictEqual(out.provider, 'local');
@@ -94,24 +106,18 @@ t.test('an OpenAI-style 429 insufficient_quota is exhausted too, not ordinary ra
     const health = await h.pool.health('shared');
     assert.strictEqual(health.state, 'open');
     assert.ok(health.exhausted_at);
-    await h.stop(); await paid.close(); await local.close();
 });
 
 t.test('the local model is short text only, capped, and one request at a time', async () => {
-    const paid = await seamServer(() => ({ status: 500, body: { error: { message: 'paid is down' } } }));
+    const { h, paid, local } = await sharedOnce(); await resetH(h);
+    paid.handler = () => ({ status: 500, body: { error: { message: 'paid is down' } } });
     let localCalls = 0;
-    const local = await seamServer(async (body) => {
+    local.handler = async () => {
         localCalls++;
         await new Promise((r) => setTimeout(r, 250));
         return { choices: [{ message: { content: 'short' } }], model: 'local-model', usage: { prompt_tokens: 3, completion_tokens: 2 } };
-    });
-    const h = await boot({ env: {
-        AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '50',
-        AI_PROVIDER: 'openai', AI_BASE_URL: `${paid.url}/v1`, AI_API_KEY: 'test-key', AI_MODEL: 'paid-model',
-        AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_LOCAL_LLM_TIMEOUT_MS: '5000',
-        AI_LOCAL_LLM_MAX_TOKENS: '256', AI_LOCAL_LLM_CONCURRENCY: '1',
-    } });
-    await trimProviders(h, ['shared', 'local', 'stub']);
+    };
+    h.config.providerRetries = 0; h.config.breakerFailures = 50; h.config.localLlm.maxTokens = 256;
     const route = await h.registry.resolveRoute('default.chat');
     const req = { messages: [{ role: 'user', content: 'summarise' }], maxTokens: 600, timeoutMs: 3000 };
 
@@ -138,28 +144,24 @@ t.test('the local model is short text only, capped, and one request at a time', 
     try { await h.pool.execute(longRoute, 'chat', { ...req, maxTokens: 4000 }, { routeKey: route.key }); } catch (e) { longErr = e; }
     assert.ok(longErr, 'nothing served the long route');
     assert.strictEqual(localCalls, before, 'the local model was not offered a long answer');
-    await h.stop(); await paid.close(); await local.close();
 });
 
 // 2026-12-06: while Search embedded its backlog on the shared node, every private request was refused at once. It has nowhere else to go.
 t.test('work only the local model may do waits its turn: private data and embeddings, in order, and not for ever', async () => {
     const order = [];
     let active = 0; let most = 0; let held = null;
-    const paid = await seamServer((body) => (body.input ? { data: [{ index: 0, embedding: [1, 2, 3, 4] }], model: body.model, usage: { prompt_tokens: 1, total_tokens: 1 } }
-        : { choices: [{ message: { content: 'paid' } }], model: 'paid-model', usage: { prompt_tokens: 3, completion_tokens: 2 } }));
-    const local = await seamServer(async (body) => {
+    const { h, paid, local } = await sharedOnce(); await resetH(h);
+    paid.handler = (body) => (body.input ? { data: [{ index: 0, embedding: [1, 2, 3, 4] }], model: body.model, usage: { prompt_tokens: 1, total_tokens: 1 } }
+        : { choices: [{ message: { content: 'paid' } }], model: 'paid-model', usage: { prompt_tokens: 3, completion_tokens: 2 } });
+    local.handler = async (body) => {
         active++; most = Math.max(most, active);
         order.push(body.input ? `embed ${body.input[0]}` : body.messages.at(-1).content);
         await (held || new Promise((r) => setTimeout(r, 200)));
         active--;
         return body.input ? { data: [{ index: 0, embedding: [0.1, 0.2] }], model: body.model, usage: { prompt_tokens: 1, total_tokens: 1 } }
             : { choices: [{ message: { content: 'own' } }], model: 'local-model', usage: { prompt_tokens: 3, completion_tokens: 2 } };
-    });
-    const env = {
-        AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '50',
-        AI_PROVIDER: 'openai', AI_BASE_URL: `${paid.url}/v1`, AI_API_KEY: 'test-key', AI_MODEL: 'paid-model',
-        AI_LOCAL_LLM_URL: `${local.url}/v1`, AI_LOCAL_LLM_MODEL: 'local-model', AI_LOCAL_EMBED_MODEL: 'local-embed',
     };
+    h.config.providerRetries = 0; h.config.breakerFailures = 50;
     const run = async (h) => {
         const chat = await h.registry.resolveRoute('default.chat');
         const embedding = await h.registry.resolveRoute('default.embedding');
@@ -168,8 +170,6 @@ t.test('work only the local model may do waits its turn: private data and embedd
             embed: (text) => h.pool.execute(embedding, 'embed', { input: [text], timeoutMs: 20000 }, { routeKey: embedding.key }),
         };
     };
-    let h = await boot({ env });
-    await trimProviders(h, ['shared', 'local', 'stub']);
     let { ask, embed } = await run(h);
     const first = embed('page one');
     while (!active) await new Promise((r) => setTimeout(r, 5));
@@ -180,11 +180,7 @@ t.test('work only the local model may do waits its turn: private data and embedd
     assert.deepStrictEqual([...order].sort(), ['embed page one', 'embed page two', 'private A', 'private B']);
     assert.strictEqual(paid.calls, 0, 'the outside provider was never asked');
     assert.strictEqual((await ask('private C')).provider, 'local', 'the slot was given back');
-    await h.stop();
-
-    h = await boot({ env: { ...env, AI_LOCAL_LLM_WAIT_MS: '40' } });
-    await trimProviders(h, ['shared', 'local', 'stub']);
-    ({ ask, embed } = await run(h));
+    active = 0; most = 0; order.length = 0; held = null;
     let free; held = new Promise((r) => { free = r; });
     const busy = ask('private D');
     while (!active) await new Promise((r) => setTimeout(r, 5));
@@ -194,7 +190,12 @@ t.test('work only the local model may do waits its turn: private data and embedd
     assert.strictEqual((await ask('private F')).provider, 'local', 'one that gave up holds no slot');
     assert.ok(!order.includes('private E'));
     assert.strictEqual(paid.calls, 0, 'and it was not sent outside instead');
-    await h.stop(); await paid.close(); await local.close();
+});
+
+t.test('shutdown', async () => {
+    if (H) await H.stop();
+    if (paid) await paid.close();
+    if (local) await local.close();
 });
 
 t.run();

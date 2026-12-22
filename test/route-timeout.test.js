@@ -9,7 +9,7 @@ const t = suite('route-timeout');
 const ENV = { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '50', AI_PROVIDER: 'openai', AI_MODEL: 'gpt-4o-mini' };
 
 t.test('space.build outlasts the provider\'s 1 s chat timeout; a 1 s request timeout does not', async () => {
-    const up = await seamServer(async () => { await new Promise((r) => setTimeout(r, 1500)); return { choices: [{ message: { role: 'assistant', content: 'built' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }; });
+    const up = await seamServer(async () => { await new Promise((r) => setTimeout(r, 1100)); return { choices: [{ message: { role: 'assistant', content: 'built' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }; });
     const h = await boot({ env: { ...ENV, AI_BASE_URL: `${up.url}/v1`, AI_PROVIDER_TIMEOUT_MS: '1000' } });
     try {
         assert.strictEqual((await h.registry.getProvider('shared')).timeout_ms, 1000);
