@@ -68,6 +68,8 @@ function load(env = process.env) {
         credentialTestTimeoutMs: Math.max(50, Math.min(60000, int(env.AI_CREDENTIAL_TEST_TIMEOUT_MS, 10000))),
         // The person's memory (server/memory/): AES-256-GCM with a key of its own, so it can rotate apart from credentials.
         memoryKey: String(env.AI_MEMORY_KEY || '').trim(),
+        // Discovery is separate from parser support; leave the Grok card off until Codes preview navigation is deployed.
+        memoryImportGrokCard: bool(env.AI_MEMORY_IMPORT_GROK_CARD, false),
         // The store's own maintenance (server/memory/jobs.js): owner by owner, with a per-run cap. Off in test mode
         // (the way the JWKS client is) and off while a provider is in a drill, so a drill never spends the budget.
         // The AI ledger (L40): the fee the OpenVibe key carries, and the roll-up job (off in test mode, off while a
@@ -265,7 +267,9 @@ function load(env = process.env) {
             maxTokens: Math.max(1, int(env.AI_LOCAL_LLM_MAX_TOKENS, 512)),
             concurrency: Math.max(1, int(env.AI_LOCAL_LLM_CONCURRENCY, 1)),
             // How long work only the local model may do (private data, embeddings) waits for its turn; 0 refuses at once.
-            waitMs: Math.max(0, int(env.AI_LOCAL_LLM_WAIT_MS, 20000)),
+            // In tests the wait caps at 2 s, not 20 s: queued local work still gets its turn (holders in tests run
+            // hundreds of ms), but a stuck slot cannot stall a whole file for twenty seconds.
+            waitMs: Math.max(0, int(env.AI_LOCAL_LLM_WAIT_MS, nodeEnv === 'test' ? 2000 : 20000)),
             // The same model on a Link machine (plan §AD.23 step 2, server/providers/machine-backed.js): a Bot machine
             // (dev_…), its owner (usr_…) and the model's name there (an Ollama tag, e.g. qwen2.5:1.5b). Unset: the host.
             machine: String(env.AI_LOCAL_LLM_MACHINE || '').trim(),
@@ -564,16 +568,18 @@ function load(env = process.env) {
             // The owner's loss budget (ai.batches.loss_budget_usd_per_day): what the network may absorb
             // per UTC day by running a batch item on ordinary capacity at its deadline. Zero never.
             lossBudgetUsdPerDay: Math.max(0, Number(env.AI_BATCH_LOSS_BUDGET_USD_PER_DAY || 0) || 0),
-            tickMs: Math.max(5000, int(env.AI_BATCH_TICK_MS, 60 * 1000)),
-            claimTtlMs: Math.max(60000, int(env.AI_BATCH_CLAIM_TTL_MS, 15 * 60 * 1000)),
+            // Floors guard production polling; in tests an explicit small value is honoured (10 ms floor),
+            // so a test drives the batcher in milliseconds instead of waiting out production intervals.
+            tickMs: Math.max(nodeEnv === 'test' ? 10 : 5000, int(env.AI_BATCH_TICK_MS, 60 * 1000)),
+            claimTtlMs: Math.max(nodeEnv === 'test' ? 10 : 60000, int(env.AI_BATCH_CLAIM_TTL_MS, 15 * 60 * 1000)),
             // The native batcher (BA2): the providers' own batch APIs.
             native: {
                 // How many requests one provider batch carries.
                 maxItemsPerGroup: Math.max(1, int(env.AI_BATCH_NATIVE_MAX_ITEMS, 1000)),
                 // How long a group waits before it is submitted anyway (milliseconds).
-                maxAgeMs: Math.max(1000, int(env.AI_BATCH_NATIVE_MAX_AGE_MS, 5 * 60 * 1000)),
-                pollMs: Math.max(5000, int(env.AI_BATCH_NATIVE_POLL_MS, 60 * 1000)),
-                claimTtlMs: Math.max(60000, int(env.AI_BATCH_NATIVE_CLAIM_TTL_MS, 5 * 60 * 1000)),
+                maxAgeMs: Math.max(nodeEnv === 'test' ? 10 : 1000, int(env.AI_BATCH_NATIVE_MAX_AGE_MS, 5 * 60 * 1000)),
+                pollMs: Math.max(nodeEnv === 'test' ? 10 : 5000, int(env.AI_BATCH_NATIVE_POLL_MS, 60 * 1000)),
+                claimTtlMs: Math.max(nodeEnv === 'test' ? 10 : 60000, int(env.AI_BATCH_NATIVE_CLAIM_TTL_MS, 5 * 60 * 1000)),
             },
         },
         // ── The living price book (server/pricebook/) ──

@@ -452,6 +452,16 @@ function llmsTxt({ siteUrl, creations = [] }) {
         '',
         renderMarkdown(creations, { heading: false }),
         '',
+        '## Command line',
+        '',
+        'Public AI JSON and Markdown with curl and jq:',
+        '',
+        '```sh',
+        `curl -fsS "${siteUrl}/api/v1/creations" | jq '.count'`,
+        `curl -fsS "${siteUrl}/api/health" | jq '{status, service}'`,
+        `curl -fsS "${siteUrl}/api/v1/creations.md" | head -20`,
+        '```',
+        '',
         `## Optional\n${optional}`,
     ].join('\n');
 }
