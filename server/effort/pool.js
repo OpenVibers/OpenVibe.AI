@@ -18,7 +18,8 @@ function wrapPool(pool) {
                 if (!chosen) throw new AiError(503, 'role.model_unavailable', 'no model from this role default is offered by the route');
                 runCtx = { ...ctx, taskChoice: null, policy: 'exact', exact: { id: `${chosen.provider}/${chosen.model}`, offers: selected.map(o => ({ provider: o.provider, model: o.model })) } };
             }
-            const result = await pool.execute(route, operation, { ...request, ...(policy ? { effort: policy.effort_resolved } : {}) }, runCtx);
+            const effort = policy?.effort_resolved;
+            const result = await pool.execute(route, operation, { ...request, ...(effort ? { effort } : {}) }, runCtx);
             return { ...result, explain: { ...(result.explain || {}), effort_applied: result.result && result.result.effortApplied || null } };
         },
     });

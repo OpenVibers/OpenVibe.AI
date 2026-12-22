@@ -8,6 +8,34 @@ const { AiError } = require('../util');
 const { canonicalOf } = require('../exchange/catalog');
 const { pricesOf } = require('../providers/rate-cards');
 
+async function reserveTaskOffers({ offers, maxCost, budget, req, registry, poolRates, maxAttempts }) {
+    const remaining = maxCost - (budget.used || 0);
+    const inputTokens = Buffer.byteLength(JSON.stringify(req));
+    const outputTokens = Number(req.maxTokens || (req.openai && req.openai.max_tokens) || 4096);
+    // Reserve a conservative upper bound for this step, attempts included. An unrated paid model is refused
+    // rather than guessed at, and a local or stub provider costs nothing.
+    const rated = await Promise.all(offers.map(async (o) => {
+        const card = await poolRates(o.provider, o.model);
+        const prices = card ? pricesOf(card) : null;
+        const provider = prices ? null : await registry.getProvider(o.provider);
+        const cost = prices ? maxAttempts * (inputTokens * prices.in + outputTokens * prices.out) / 1e6
+            : provider && ['local', 'stub'].includes(provider.kind) ? 0 : Infinity;
+        return { ...o, cost };
+    }));
+    const admitted = rated.filter((o) => Number.isFinite(o.cost) && o.cost <= remaining);
+    if (!admitted.length) throw new AiError(402, 'choice.cost_ceiling', 'no selected model fits the remaining task cost ceiling');
+    // Every deployment of a pinned model can be attempted, so all of their bounds are reserved together.
+    const limited = [];
+    let reserved = 0;
+    for (const o of admitted) {
+        if (reserved + o.cost > remaining) continue;
+        limited.push(o);
+        reserved += o.cost;
+    }
+    budget.used = (budget.used || 0) + reserved;
+    return limited;
+}
+
 async function executeChoice({ execute, registry, poolRates, maxAttempts = 1, route, operation, req, ctx }) {
     const plan = ctx.taskChoice;
     const candidates = [plan.choice, ...plan.fallbacks];
@@ -81,30 +109,7 @@ async function executeChoice({ execute, registry, poolRates, maxAttempts = 1, ro
             // An image task's max_cost_usd is the most one picture may cost (12-13): the router's image step applies it to
             // each model's per-picture price, so it is not a token reservation here.
             if (plan.max_cost_usd != null && picked.source === 'openvibe' && operation !== 'image') {
-                const remaining = plan.max_cost_usd - (ctx.choiceBudget.used || 0);
-                const inputTokens = Buffer.byteLength(JSON.stringify(req));
-                const outputTokens = Number(req.maxTokens || (req.openai && req.openai.max_tokens) || 4096);
-                // Reserve a conservative upper bound for this step, attempts included. An unrated paid model is refused
-                // rather than guessed at, and a local or stub provider costs nothing.
-                const rated = await Promise.all(offers.map(async (o) => {
-                    const card = await poolRates(o.provider, o.model);
-                    const prices = card ? pricesOf(card) : null;
-                    const provider = prices ? null : await registry.getProvider(o.provider);
-                    const cost = prices ? maxAttempts * (inputTokens * prices.in + outputTokens * prices.out) / 1e6
-                        : provider && ['local', 'stub'].includes(provider.kind) ? 0 : Infinity;
-                    return { ...o, cost };
-                }));
-                const admitted = rated.filter((o) => Number.isFinite(o.cost) && o.cost <= remaining);
-                if (!admitted.length) throw new AiError(402, 'choice.cost_ceiling', 'no selected model fits the remaining task cost ceiling');
-                // Every deployment of a pinned model can be attempted, so all of their bounds are reserved together.
-                const limited = [];
-                let reserved = 0;
-                for (const o of admitted) {
-                    if (reserved + o.cost > remaining) continue;
-                    limited.push(o);
-                    reserved += o.cost;
-                }
-                ctx.choiceBudget.used = (ctx.choiceBudget.used || 0) + reserved;
+                const limited = await reserveTaskOffers({ offers, maxCost: plan.max_cost_usd, budget: ctx.choiceBudget, req, registry, poolRates, maxAttempts });
                 // Cheapest first, and the stub (cost 0) still after every real offer.
                 const last = (o) => (stubProviders.has(o.provider) ? 1 : 0);
                 next.exact = { id: picked.model, offers: limited.sort((a, b) => (last(a) - last(b)) || (a.cost - b.cost)).map(({ provider, model }) => ({ provider, model })) };
@@ -132,4 +137,4 @@ async function executeChoice({ execute, registry, poolRates, maxAttempts = 1, ro
     throw last || new AiError(503, 'choice.unavailable', 'no choice could answer');
 }
 
-module.exports = { executeChoice };
+module.exports = { executeChoice, reserveTaskOffers };
