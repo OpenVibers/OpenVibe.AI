@@ -16,7 +16,7 @@ const json = (body) => new Response(JSON.stringify(body));
             const host = new URL(url).hostname;
             hosts.push(host);
             // "slow …" searches: Serper takes a while, so a stop or a hang-up lands while the search runs.
-            if (host === 'google.serper.dev' && /slow/.test(String(init.body || ''))) await new Promise((r) => setTimeout(r, 1200));
+            if (host === 'google.serper.dev' && /slow/.test(String(init.body || ''))) await new Promise((r) => setTimeout(r, 600));
             if (host === 'r.jina.ai') return json({ code: 200, data: { title: 'Lantern', url: 'https://www.example.org/article/', content: 'A new lantern in Lisbon for winter visitors to see.', usage: { tokens: 1000 } } });
             if (host === 'google.serper.dev') return json({ organic: [{ title: 'Lantern', link: 'https://www.example.org/article/', snippet: 'A new lantern in Lisbon for winter visitors to see' }, { title: 'Serper only', link: 'https://serper.example/1', snippet: 's' }] });
             return json(require('./fixtures/search/brave.json').response);
