@@ -1112,23 +1112,23 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
 
     // ── Provider state: platform.provider-state@1 per provider, from usage_daily and the breaker ──
-    // One read for every candidate per placement: the earliest period any card counts bounds the rows, and each
-    // provider keeps only the rows from its own cards' first day on (providerState then trims each metric to its
-    // own card's period), so sharing the read changes no total.
-    const getPeriodUsage = db.prepare(`SELECT provider_key, day, model_key, SUM(tokens_in)::bigint AS tokens_in, SUM(tokens_out)::bigint AS tokens_out, SUM(tokens_cached)::bigint AS tokens_cached
-        FROM usage_daily WHERE provider_key = ANY(?::text[]) AND day >= ? GROUP BY provider_key, day, model_key`);
+    // One read for every candidate per placement, each provider bounded in SQL by its own cards' first day (the
+    // keys and days are paired arrays), so a no-reset card's long window never widens a day or month candidate's
+    // scan; providerState then trims each metric to its own card's period, so sharing the read changes no total.
+    const getPeriodUsage = db.prepare(`SELECT u.provider_key, u.day, u.model_key, SUM(u.tokens_in)::bigint AS tokens_in, SUM(u.tokens_out)::bigint AS tokens_out, SUM(u.tokens_cached)::bigint AS tokens_cached
+        FROM unnest(?::text[], ?::text[]) AS b(provider_key, since)
+        JOIN usage_daily u ON u.provider_key = b.provider_key AND u.day >= b.since
+        GROUP BY u.provider_key, u.day, u.model_key`);
     /** One state per provider over the cards the plan uses (cards: { provider: [card, ...] }); each card counts its own period. */
     async function providerStates(cardsByProvider, { readOnly = false } = {}) {
         const now = clock.now();
-        const since = Object.fromEntries(Object.entries(cardsByProvider).map(([key, cards]) => [key, rates.usageSince(cards, now)]));
-        const keys = Object.keys(since);
+        const keys = Object.keys(cardsByProvider);
         const rowsOf = new Map(keys.map(key => [key, []]));
         if (keys.length) {
-            const earliest = keys.map(key => since[key]).sort()[0];
-            for (const r of await getPeriodUsage.all(keys, earliest)) {
+            const since = keys.map(key => rates.usageSince(cardsByProvider[key], now));
+            for (const r of await getPeriodUsage.all(keys, since)) {
                 const list = rowsOf.get(r.provider_key);
-                if (!list || String(r.day) < since[r.provider_key]) continue;
-                list.push({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) });
+                if (list) list.push({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) });
             }
         }
         const out = [];
