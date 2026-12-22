@@ -629,12 +629,15 @@ reading whose outbox row is gone reads `state` and `delivery` `unknown` with `mi
 prunes rows it sent, but retention also removes readings Billing never took, so a missing row is no acknowledgement.
 The owner console's `GET /api/v1/admin/console/usage` adds `billing_readings` (`delivery` for the whole pipe: `on`,
 `held` or `off` with `USAGE_SAMPLES=off`; the counts; the latest rows with a send error) and `free_allowance`
-(per subject, provider and metric, on the card's terms as they stand: only the row of the card's current period, so
-a row from earlier terms — a changed reset period or `effective_from` — is left out; `free_allowance` is the effective
+(per subject, provider and metric, on the card's terms as they stand: the row of the card's current period, found by
+the period start `claim()` counts and not by the stored `period_end`, so a reset period changed on a calendar boundary
+still shows the counter `claim()` uses, and a row from earlier terms — a changed reset period or `effective_from` — is
+left out before the row limit, never filling it; `free_allowance` is the effective
 cap, the card's allowance plus the kudos `bonus` on output; `resets`: `day`, `month` or `never` for a one-time
 allowance; with no card `resets` is `unknown` and `free_allowance`, `bonus` and `remaining` are null, and an unreadable
-bonus makes those three null). Both are supplemental: `panels` names each one `ok`, `unavailable` (it failed; its
-value is null and the usage totals still answer) or `off` (no free allowance on this host; null).
+bonus makes those three null). Both are supplemental, read beside the usage totals, each on its own time bound:
+`panels` names each one `ok`, `unavailable` (it failed or stalled past the bound; its value is null, and the usage
+totals and the other panel still answer; a late result is dropped) or `off` (no free allowance on this host; null).
 
 **Balance (AI Exchange F; `AI_CREDITS`, off).** A request on a paid managed route — the model catalog's
 `provider_access` is `OWN_DEPLOYMENT` or `AUTHORIZED_WHOLESALE` and the offer is metered — reserves its
@@ -1032,7 +1035,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Hourly DeepSeek balance gauge, no key in logs, off under a drill | `test/provider-balance.test.js` |
 | Quotas refuse with 429 + Retry-After **before** any provider call; per-service, attribution, cost caps | `test/quota.test.js` |
 | Free allowance: free up to the card's allowance then fully priced, reset per day/month (never for `none`), per subject, never past the cap under concurrent claims, absent at 0 | `test/free-allowance.test.js` |
-| Billing reading delivery for staff: `held` with no relay, `retrying` after a failed send, `sent`, `unknown` (never `sent`) when the row is gone; the console usage data names the pipe and each allowance's `resets` (`never` for a one-time allowance), only the current terms' period, the cap with the kudos bonus, unknown as null/`unknown`; a failed panel is `unavailable` and the usage totals survive | `test/usage-sample.test.js`, `test/free-allowance.test.js`, `test/console-data.test.js` |
+| Billing reading delivery for staff: `held` with no relay, `retrying` after a failed send, `sent`, `unknown` (never `sent`) when the row is gone; the console usage data names the pipe and each allowance's `resets` (`never` for a one-time allowance), only the current terms' period (the counter `claim()` counts, even across a calendar switch; stale rows never fill the limit), the cap with the kudos bonus, unknown as null/`unknown`; a failed or stalled panel is `unavailable` on its own bound and the usage totals and the other panel survive | `test/usage-sample.test.js`, `test/free-allowance.test.js`, `test/console-data.test.js` |
 | Abuse prevention (plan E5): allowance by trust tier, kudos bonus, hosting override, `/24`–`/48` hashes, ASN table, signed device cookie, >3 accounts share one allowance, rate limit, per-minute velocity against the week's baseline, single-use proof of work, operator events and prune | `test/abuse-trust.test.js`, `test/abuse.test.js`, `test/abuse-pow.test.js` |
 | The run path refuses a spent daily allowance (402) and the anonymous Try it without/with a used proof of work (403) | `test/abuse-runs.test.js` |
 | Tier budgets: enforced per subject and per project and reset per window, two concurrent runs never both take the last unit, the free allowance's numbers unchanged on the Valkey store, one reading per accounted run from govern's `onUsage`, Valkey unreachable (paid 503, free admitted), off by default | `test/govern-tiers.test.js` |

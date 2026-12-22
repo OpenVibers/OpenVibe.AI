@@ -111,37 +111,50 @@ function createFreeAllowance(db, { cardsFor, clock = { now: () => Date.now() }, 
      * Free used and remaining in the current periods, for the staff console (never a public page: rows are per
      * subject). Rows: { subject, provider, metric, period_start, period_end, free_used, free_allowance, bonus,
      * remaining, resets }, read on the card's terms as they stand, the way claim() would count the next tokens:
-     * - only the row of the card's current period: a row from earlier terms (the reset period or effective_from
-     *   changed) is no longer what claim() counts, so it is left out instead of shown under the new terms;
+     * - for each provider and metric, the rows of the card's current period, found by the period_start claim()
+     *   locks, never by the stored period_end: a row written under earlier terms keeps its old period_end, and when
+     *   the reset period changes on a calendar boundary (day to month on the 15th, say) claim() still counts the
+     *   row of the 1st whose stored period_end has passed. A row from earlier terms that claim() no longer counts is
+     *   left out, and it is left out before the limit, so stale rows never crowd out current ones;
      * - free_allowance is the effective cap: the card's allowance plus the kudos bonus on output (as claim()), with
-     *   the bonus apart in `bonus`;
-     * - unknown is said, never guessed: with no card for the row, free_allowance, bonus and remaining are null and
-     *   resets is 'unknown'; when the bonus cannot be read, bonus, free_allowance and remaining are null.
+     *   the bonus apart in `bonus`; period_end is the current terms' end;
+     * - unknown is said, never guessed: with no card for the metric, the rows whose stored period holds `now` are
+     *   shown with free_allowance, bonus and remaining null and resets 'unknown'; when the bonus cannot be read,
+     *   bonus, free_allowance and remaining are null.
      * resets is day, month or never (a 'none' card: a one-time allowance whose period_end is not a date).
+     * Bounded: at most `limit` rows, and at most PAIRS provider/metric pairs are looked at.
      */
+    const PAIRS = 1000;
     async function current({ now = clock.now(), limit = 200 } = {}) {
-        const rows = await db.prepare(`SELECT subject, provider, metric, period_start, period_end, free_used FROM free_allowance_usage
-            WHERE period_start <= ? AND period_end > ? ORDER BY provider, metric, subject LIMIT ?`).all(now, now, limit);
+        const max = Math.max(0, Math.min(1000, Math.floor(Number(limit)) || 0));
+        const pairs = await db.prepare(`SELECT DISTINCT provider, metric FROM free_allowance_usage WHERE period_start <= ?
+            ORDER BY provider, metric LIMIT ?`).all(now, PAIRS);
+        const inPeriod = db.prepare(`SELECT subject, provider, metric, period_start, period_end, free_used FROM free_allowance_usage
+            WHERE provider = ? AND metric = ? AND period_start = ? ORDER BY subject LIMIT ?`);
+        const inWindow = db.prepare(`SELECT subject, provider, metric, period_start, period_end, free_used FROM free_allowance_usage
+            WHERE provider = ? AND metric = ? AND period_start <= ? AND period_end > ? ORDER BY subject, period_start LIMIT ?`);
         const byKind = { 'input-tokens': 'in', 'cached-input-tokens': 'cached', 'output-tokens': 'out' };
         const out = [];
-        for (const r of rows) {
-            const i = r.metric.indexOf(':');
-            const kind = byKind[i < 0 ? r.metric : r.metric.slice(0, i)];
-            const used = Number(r.free_used);
-            const row = { ...r, period_start: Number(r.period_start), period_end: Number(r.period_end), free_used: used };
+        for (const { provider, metric } of pairs) {
+            if (out.length >= max) break;
+            const i = metric.indexOf(':');
+            const kind = byKind[i < 0 ? metric : metric.slice(0, i)];
             let cards = null;
-            try { cards = await cardsFor(r.provider, i < 0 ? null : r.metric.slice(i + 1)); } catch { cards = null; }
+            try { cards = await cardsFor(provider, i < 0 ? null : metric.slice(i + 1)); } catch { cards = null; }
             const c = cards && kind ? cards[kind] : null;
-            if (!c) { out.push({ ...row, free_allowance: null, bonus: null, remaining: null, resets: 'unknown' }); continue; }
-            const p = periodFor(c, now);
-            if (row.period_start !== p.start) continue;   // earlier terms: claim() counts another row now
-            let bonus = 0;
-            if (kind === 'out' && bonusFor) {
-                try { bonus = Math.max(0, Math.floor(Number(await bonusFor(r.subject)) || 0)); } catch { bonus = null; }
+            const p = c ? periodFor(c, now) : null;
+            const rows = c ? await inPeriod.all(provider, metric, p.start, max - out.length) : await inWindow.all(provider, metric, now, now, max - out.length);
+            for (const r of rows) {
+                const row = { ...r, period_start: Number(r.period_start), period_end: Number(r.period_end), free_used: Number(r.free_used) };
+                if (!c) { out.push({ ...row, free_allowance: null, bonus: null, remaining: null, resets: 'unknown' }); continue; }
+                let bonus = 0;
+                if (kind === 'out' && bonusFor) {
+                    try { bonus = Math.max(0, Math.floor(Number(await bonusFor(r.subject)) || 0)); } catch { bonus = null; }
+                }
+                const cap = bonus == null ? null : Math.floor(Number(c.free_allowance) || 0) + bonus;
+                out.push({ ...row, period_end: p.end, free_allowance: cap, bonus, remaining: cap == null ? null : Math.max(0, cap - row.free_used),
+                    resets: c.reset_period === 'none' ? 'never' : c.reset_period === 'day' ? 'day' : 'month' });
             }
-            const cap = bonus == null ? null : Math.floor(Number(c.free_allowance) || 0) + bonus;
-            out.push({ ...row, period_end: p.end, free_allowance: cap, bonus, remaining: cap == null ? null : Math.max(0, cap - used),
-                resets: c.reset_period === 'none' ? 'never' : c.reset_period === 'day' ? 'day' : 'month' });
         }
         return out;
     }

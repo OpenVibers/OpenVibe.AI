@@ -20,7 +20,7 @@ function creditProviderOf(value) {
     return key;
 }
 
-function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, env = process.env, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, creditGrants = null, sessionCookies = null, vault = null, settings = null, config = {}, log = console, choices = null }) {
+function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, env = process.env, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, creditGrants = null, sessionCookies = null, vault = null, settings = null, config = {}, log = console, choices = null, usagePanelMs = 3000 }) {
     const r = express.Router();
     const providerOrder = require('../providers/order').createProviderOrder({ registry });
     const supplyManager = supply || require('../platform/supply').createSupply({ db, registry, clock });
@@ -140,18 +140,30 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         if (section === 'quotas') return { quotas: await quotas.list(), current: await quotas.counters() };
         if (section === 'usage') {
             const { filters, form, bad } = q.parseUsageFilters(req.query, clock.now());
-            const report = await q.usageReport(quotas, filters);
             // Billing readings by where they are (sending, held in AI, retrying, refused) and the free allowance with how it resets (plan 260).
-            // Each is a supplemental panel: one that fails never takes the usage totals down with it, and reads null with
-            // `panels.<name>` 'unavailable' (or 'off' when this host has no free allowance), never as an empty list.
+            // Each is a supplemental panel, read beside the usage totals and on its own time bound: one that fails or
+            // stalls never holds the totals or the other panel, and reads null with `panels.<name>` 'unavailable' (or
+            // 'off' when this host has no free allowance), never as an empty list. A result that comes after the bound
+            // is dropped, never merged into an answer already given.
             const panels = {};
-            const panel = async (name, fn) => {
-                if (!fn) { panels[name] = 'off'; return null; }
-                try { const v = await fn(); panels[name] = 'ok'; return v; }
-                catch (err) { log.error(`[console-json] usage panel ${name} failed (${err && err.code || 'ai.internal'})`); panels[name] = 'unavailable'; return null; }
+            const panel = (name, fn) => {
+                if (!fn) { panels[name] = 'off'; return Promise.resolve(null); }
+                return new Promise((resolve) => {
+                    let done = false;
+                    const finish = (state, value, why) => {
+                        if (done) return;
+                        done = true; clearTimeout(timer); panels[name] = state;
+                        if (why) log.error(`[console-json] usage panel ${name} ${why}`);
+                        resolve(value);
+                    };
+                    const timer = setTimeout(() => finish('unavailable', null, `timed out after ${usagePanelMs} ms`), usagePanelMs);
+                    if (timer.unref) timer.unref();
+                    Promise.resolve().then(fn).then((v) => finish('ok', v), (err) => finish('unavailable', null, `failed (${err && err.code || 'ai.internal'})`));
+                });
             };
-            const billingReadings = await panel('billing_readings', () => usageSamples.deliveryReport(db));
-            const freeAllowance = await panel('free_allowance', quotas.freeAllowance ? () => quotas.freeAllowance.current({ now: clock.now() }) : null);
+            const [report, billingReadings, freeAllowance] = await Promise.all([q.usageReport(quotas, filters),
+                panel('billing_readings', () => usageSamples.deliveryReport(db)),
+                panel('free_allowance', quotas.freeAllowance ? () => quotas.freeAllowance.current({ now: clock.now() }) : null)]);
             return { ...report, filters: form, invalid_filters: bad, billing_readings: billingReadings, free_allowance: freeAllowance, panels };
         }
         if (section === 'cache') return { cache: await cache.stats() };

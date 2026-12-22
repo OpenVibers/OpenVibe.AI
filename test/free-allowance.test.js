@@ -124,6 +124,34 @@ t.test('terms-change-bonus: staff read the current period and the effective cap;
     }
 });
 
+t.test('calendar-switch-and-stale-before-current: staff read the counter claim() counts, and stale rows never fill the limit', async () => {
+    await clear();
+    const daily = createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'day' }) });
+    const monthly = createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'month' }) });
+    // Day to month on the 15th: the row of the 1st (stored period_end the 2nd) is the month's counter claim() locks.
+    await daily.claim('s1', 'p', 'm', { in: 60 }, at(2026, 10, 1));
+    let [r] = await monthly.current({ now: at(2026, 10, 15) });
+    assert.ok(r, 'the counter claim() still counts is shown');
+    assert.deepStrictEqual([r.subject, r.period_start, r.period_end, r.free_used, r.free_allowance, r.remaining, r.resets],
+        ['s1', Date.UTC(2026, 9, 1), Date.UTC(2026, 10, 1), 60, 100, 40, 'month']);
+    assert.strictEqual((await monthly.claim('s1', 'p', 'm', { in: 60 }, at(2026, 10, 15))).tokens, 40, 'claim() counts the same 60');
+    [r] = await monthly.current({ now: at(2026, 10, 15, 13) });
+    assert.deepStrictEqual([r.free_used, r.remaining], [100, 0], 'the console matches the count claim() keeps');
+    // Month to day on the 1st: the month row is the day's counter (same start), read on the day's terms.
+    await clear();
+    await monthly.claim('s9', 'p', 'm', { in: 30 }, at(2026, 10, 1, 1));
+    [r] = await daily.current({ now: at(2026, 10, 1) });
+    assert.deepStrictEqual([r.free_used, r.remaining, r.period_end, r.resets], [30, 70, Date.UTC(2026, 9, 2), 'day']);
+    assert.strictEqual((await daily.claim('s9', 'p', 'm', { in: 100 }, at(2026, 10, 1))).tokens, 70);
+    // Stale rows (month terms, period_end still ahead) sort before the current ones; they never fill the limit.
+    await clear();
+    for (const s of ['a1', 'a2', 'a3']) await monthly.claim(s, 'p', 'm', { in: 10 }, at(2026, 10, 1));
+    for (const s of ['y', 'z']) await daily.claim(s, 'p', 'm', { in: 5 }, at(2026, 10, 4));
+    assert.deepStrictEqual((await daily.current({ now: at(2026, 10, 4), limit: 2 })).map((x) => [x.subject, x.free_used]), [['y', 5], ['z', 5]]);
+    assert.deepStrictEqual((await daily.current({ now: at(2026, 10, 4), limit: 1 })).map((x) => x.subject), ['y'], 'the limit counts current rows');
+    assert.deepStrictEqual((await monthly.current({ now: at(2026, 10, 4) })).map((x) => [x.subject, x.free_used]), [['a1', 10], ['a2', 10], ['a3', 10]]);
+});
+
 t.test('free_allowance 0 (the default) claims nothing and writes nothing', async () => {
     await clear();
     const fa = createFreeAllowance(tdb.db, { cardsFor: cardsWith({}) });
