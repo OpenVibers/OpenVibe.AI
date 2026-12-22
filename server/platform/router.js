@@ -270,6 +270,20 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     r.delete('/v1/search/monitors/:id', allow, wrap((req) => monitors.remove(monitorOwner(req), req.params.id)));
     r.post('/v1/search/monitors/:id/run', allow, searchLimit, wrap((req) => monitors.runNow(monitorOwner(req), req.params.id)));
     r.get('/v1/search/monitors/:id/runs', allow, wrap((req) => monitors.runs(monitorOwner(req), req.params.id, { limit: req.query.limit })));
+    // Find feeds (plan new 91; server/search/find-feeds.js): a monitor that keeps one record per thing and new, changed and
+    // ending events. Off until reviewed: only AI_FIND_FEEDS=1 mounts these routes.
+    if (/^(1|true|on)$/i.test(String(env.AI_FIND_FEEDS || ''))) {
+        const feeds = require('../search/find-feeds').createFindFeeds({ db, monitors });
+        r.post('/v1/find/feeds', allow, wrap((req, res) => feeds.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((f) => { res.status(201); return f; })));
+        r.get('/v1/find/feeds', allow, wrap((req) => feeds.list(monitorOwner(req))));
+        r.get('/v1/find/feeds/:id', allow, wrap((req) => feeds.get(monitorOwner(req), req.params.id)));
+        r.patch('/v1/find/feeds/:id', allow, wrap((req) => feeds.update(monitorOwner(req), req.params.id, req.body || {})));
+        r.delete('/v1/find/feeds/:id', allow, wrap((req) => feeds.remove(monitorOwner(req), req.params.id)));
+        r.post('/v1/find/feeds/:id/run', allow, searchLimit, wrap((req) => feeds.runNow(monitorOwner(req), req.params.id)));
+        r.get('/v1/find/feeds/:id/things', allow, wrap((req) => feeds.things(monitorOwner(req), req.params.id, { limit: req.query.limit })));
+        r.get('/v1/find/feeds/:id/things/:thing', allow, wrap((req) => feeds.thing(monitorOwner(req), req.params.id, req.params.thing)));
+        r.get('/v1/find/feeds/:id/events', allow, wrap((req) => feeds.events(monitorOwner(req), req.params.id, { type: req.query.type || null, since: req.query.since || null, limit: req.query.limit })));
+    }
     // Search batches: an Exchange key's batch is billed to that key item by item; a person's runs on free engines only.
     r.post('/v1/search/batches', allow, searchLimit, wrap((req, res) => batches.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((b) => { res.status(201); return b; })));
     r.get('/v1/search/batches', allow, wrap((req) => batches.list(monitorOwner(req))));
