@@ -13,8 +13,13 @@
  *   POST {base}/models/{model}:batchGenerateContent   the requests go in the body (inline) or in a
  *                                                      file the File API uploaded, and the answer names
  *                                                      the batch (batches/...).
- *   GET  {base}/{batch name}                          the state of the batch and, when it is done,
- *                                                      the inlined answers.
+ *   GET  {base}/{batch name}                          a long-running operation: its metadata.state
+ *                                                      (BATCH_STATE_*, the SDKs say JOB_STATE_*), done,
+ *                                                      error, and in response (or metadata.output)
+ *                                                      either the inlined answers or a responsesFile.
+ *   GET  {origin}/download{base path}/{file}:download?alt=media
+ *                                                      the responses file: JSONL, one { key, response |
+ *                                                      error } per request.
  *
  * The discount on the provider's own page is half the list price, the window is 24 hours, and one
  * batch carries at most 10 000 requests. Those numbers are what the registry records; the endpoint
@@ -52,19 +57,31 @@ function requestOf(body = {}) {
     };
 }
 
+/** Where an operation keeps its answers: response (done) or metadata.output (the batch resource). */
+function outputOf(b) {
+    return (b && b.response) || (b && b.metadata && b.metadata.output) || (b && b.output) || null;
+}
+
+/** The inlined answers, whether the API nests them ({ inlinedResponses: [...] }) or not. */
+function inlinedOf(b) {
+    const inl = outputOf(b) && outputOf(b).inlinedResponses;
+    if (Array.isArray(inl)) return inl;
+    return (inl && Array.isArray(inl.inlinedResponses)) ? inl.inlinedResponses : [];
+}
+
 function createGeminiAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch, limits = {}, timeoutMs = 60000 } = {}) {
     const base = String(baseUrl || '').replace(/\/+$/, '');
     const maxItems = Number(limits.maxItems) > 0 ? Number(limits.maxItems) : 10000;
     const maxBytes = Number(limits.maxBytes) > 0 ? Number(limits.maxBytes) : 100 * 1024 * 1024;
 
-    async function call(method, path, { body = null } = {}) {
+    async function call(method, path, { body = null, raw = false, url = null } = {}) {
         if (!base) throw new BatchProviderError('this provider has no base URL for its batch API');
-        const headers = { Accept: 'application/json' };
+        const headers = { Accept: raw ? '*/*' : 'application/json' };
         if (apiKey) headers['x-goog-api-key'] = apiKey;
         if (body !== null) headers['Content-Type'] = 'application/json';
         let res;
         try {
-            res = await fetchImpl(`${base}${path}`, {
+            res = await fetchImpl(url || `${base}${path}`, {
                 method, headers,
                 ...(body !== null ? { body: JSON.stringify(body) } : {}),
                 signal: AbortSignal.timeout(timeoutMs),
@@ -78,7 +95,15 @@ function createGeminiAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch, li
             try { const j = JSON.parse(text); detail = (j && j.error && j.error.message) || detail; } catch { /* keep the text */ }
             throw new BatchProviderError(`the provider's batch API refused the request (${res.status}): ${detail}`, { code: 'batch.provider_refused', status: 502 });
         }
+        if (raw) return text;
         try { return JSON.parse(text || '{}'); } catch { return {}; }
+    }
+
+    /** The file download host sits beside the API: https://host/v1beta -> https://host/download/v1beta. */
+    function downloadUrl(file) {
+        const u = new URL(base);
+        const name = String(file).replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/');
+        return `${u.origin}/download${u.pathname.replace(/\/+$/, '')}/${name}:download?alt=media`;
     }
 
     return {
@@ -110,22 +135,31 @@ function createGeminiAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch, li
 
         async poll({ batchId } = {}) {
             const b = await call('GET', `/${String(batchId || '').replace(/^\//, '')}`);
-            const state = String(b.state || 'BATCH_STATE_UNSPECIFIED');
-            const done = /SUCCEEDED/i.test(state);
-            const failed = /FAILED|CANCELLED|EXPIRED/i.test(state);
-            return { status: done ? 'completed' : (failed ? 'failed' : 'in_progress'), outputFileId: done ? 'inline' : null, errorFileId: null, raw: b };
+            const state = String((b.metadata && b.metadata.state) || b.state || 'BATCH_STATE_UNSPECIFIED').toUpperCase();
+            const output = outputOf(b);
+            const file = output && typeof output.responsesFile === 'string' && output.responsesFile ? output.responsesFile : null;
+            const answered = Boolean(file || inlinedOf(b).length);
+            // Every terminal state is terminal here too. A cancelled or failed batch may still carry the
+            // answers the provider finished (and charged for); the batcher settles those by item.
+            let status = 'in_progress';
+            if (/SUCCEEDED$/.test(state)) status = 'completed';
+            else if (/CANCELLED$/.test(state)) status = 'cancelled';
+            else if (/EXPIRED$/.test(state)) status = 'expired';
+            else if (/FAILED$/.test(state) || (b.done && b.error)) status = 'failed';
+            else if (b.done) status = 'completed';
+            return { status, outputFileId: file || (answered || status === 'completed' ? 'inline' : null), errorFileId: null, raw: b };
         },
 
         async download({ fileId } = {}) {
-            // The answers come inline in the batch's own answer, not in a separate file.
-            return fileId === 'inline' ? '' : '';
+            // Inline answers are read from the batch itself (parseResults' raw); a file is downloaded.
+            if (!fileId || fileId === 'inline') return '';
+            return call('GET', '', { raw: true, url: downloadUrl(fileId) });
         },
 
         /** The answers, in the shape every adapter returns. */
         parseResults(text, { raw = null } = {}) {
             const out = [];
-            const inlined = (raw && raw.response && raw.response.inlinedResponses && raw.response.inlinedResponses.inlinedResponses) || [];
-            const rows = [...inlined];
+            const rows = [...inlinedOf(raw)];
             for (const line of String(text || '').split('\n')) {
                 if (!line.trim()) continue;
                 try { rows.push(JSON.parse(line)); } catch { /* ignore malformed rows */ }
@@ -135,9 +169,18 @@ function createGeminiAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch, li
                 const candidate = response?.candidates?.[0];
                 const parts = candidate?.content?.parts || [];
                 const answer = parts.length ? parts.filter(p => !p.thought).map(p => p.text || '').join('') : String(response?.text || '');
+                const custom = row?.metadata?.key || row?.request?.customId || row?.custom_id || row?.key;
+                if (row?.error || !response) {
+                    const err = row?.error || {};
+                    out.push({ custom_id: custom, ok: false, error: {
+                        code: String(err.status || err.code || 'batch.item_failed').slice(0, 80),
+                        detail: String(err.message || 'the provider failed this request').slice(0, 500),
+                    } });
+                    continue;
+                }
                 out.push({
-                    custom_id: row?.metadata?.key || row?.request?.customId || row?.custom_id || row?.key,
-                    ok: Boolean((candidate || typeof response?.text === 'string' || response?.promptFeedback?.blockReason) && !row.error),
+                    custom_id: custom,
+                    ok: Boolean(candidate || typeof response?.text === 'string' || response?.promptFeedback?.blockReason),
                     ...textStatus.gemini(response), output: { text: answer },
                     usage: billedUsage(geminiUsage(response?.usageMetadata)),
                 });

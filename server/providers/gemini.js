@@ -77,7 +77,12 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         // Still cut off before any answer: once more with four times the room.
         if (req.retryEmpty !== false && !textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
             body.generationConfig.maxOutputTokens *= 4;
-            j = await call();
+            // The first call was answered and billed. When the second one fails, the failure still stands
+            // and carries that measured spend, so the pool logs it on this attempt (and only there).
+            try { j = await call(); } catch (err) {
+                if (err && typeof err === 'object' && !err.measuredUsage) err.measuredUsage = { ...u };
+                throw err;
+            }
             const retry = usage.geminiUsage(j.usageMetadata || {});
             for (const field of ['input', 'output', 'reasoning', 'cached']) u[field] += retry[field];
         }

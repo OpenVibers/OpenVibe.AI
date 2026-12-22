@@ -40,6 +40,19 @@ function fakeGemini({ thoughts = 600 } = {}) {
     assert.deepStrictEqual([r2.usage.input, r2.usage.output, r2.usage.reasoning], [18, 7, 1088 + 2000]);
     assert.strictEqual(sent[1].body.generationConfig.maxOutputTokens, (64 + 1024) * 4);
 
+    // The retry after a measured, cut-off first call fails: the failure is the provider's own, and it carries the first
+    // call's spend for the pool to log once.
+    let calls = 0;
+    const cutOff = { candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 0, thoughtsTokenCount: 4 } };
+    const broken = createGeminiProvider({ key: 'gemini' }, { apiKey: 'k', fetchImpl: async () => (++calls === 1
+        ? { ok: true, status: 200, headers: new Map(), text: async () => JSON.stringify(cutOff), json: async () => cutOff }
+        : { ok: false, status: 503, headers: new Map(), text: async () => '{"error":{"message":"overloaded"}}', json: async () => ({ error: { message: 'overloaded' } }) }) });
+    const failed = await broken.chat({ messages: [{ role: 'user', content: 'Think hard.' }], maxTokens: 64 }).then(() => null, (e) => e);
+    assert.ok(failed, 'the failed retry is still a failure');
+    assert.strictEqual(calls, 2);
+    assert.strictEqual(failed.status, 503, 'the provider\'s own error, not a masked one');
+    assert.deepStrictEqual([failed.measuredUsage.input, failed.measuredUsage.output, failed.measuredUsage.reasoning], [31, 0, 4]);
+
     // A 2.x model is left as it was (no added room).
     sent.length = 0;
     const old = createGeminiProvider({ key: 'gemini', default_model: 'gemini-2.0-flash' }, { apiKey: 'k', fetchImpl: fakeGemini({ thoughts: 0 }) });

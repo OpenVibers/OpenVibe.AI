@@ -425,7 +425,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                 return { job: job.id, status: 'completed' };
             }
             if (state.status === 'failed' || state.status === 'expired' || state.status === 'cancelled') {
-                await failJob(job, state);
+                await failJob(job, state, adapter);
                 return { job: job.id, status: state.status };
             }
             // The provider is still working. When the deadline of the items has passed, the provider cannot
@@ -454,6 +454,17 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     /** The provider answered: every item is written onto its run and the run finishes on the ordinary path. */
     async function finishJob(job, adapter, state) {
         const items = await db.prepare(`SELECT * FROM batch_queue WHERE job_id = ? AND status = 'submitted' ORDER BY created_at`).all(job.id);
+        const byId = await resultsOf(adapter, state);
+        for (const item of items || []) {
+            const res = byId.get(String(item.id)) || null;
+            await settleItem(item, res);
+        }
+        await db.prepare(`UPDATE provider_batches SET status = 'completed', finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ?`)
+            .run(iso(), iso(), job.id);
+    }
+
+    /** The provider's answers by item id: its output file (or inline answers) and its error file. */
+    async function resultsOf(adapter, state) {
         const results = [];
         if (state.outputFileId) {
             const text = await adapter.download({ fileId: state.outputFileId });
@@ -466,20 +477,20 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             for (const row of adapter.parseResults(text, { raw: state.raw })) results.push(row);
         }
         const byId = new Map();
-        for (const row of results) byId.set(String(row.custom_id), row);
-        for (const item of items || []) {
-            const res = byId.get(String(item.id)) || null;
-            await settleItem(item, res);
-        }
-        await db.prepare(`UPDATE provider_batches SET status = 'completed', finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ?`)
-            .run(iso(), iso(), job.id);
+        for (const row of results) if (row && row.custom_id != null) byId.set(String(row.custom_id), row);
+        return byId;
     }
 
-    /** The provider gave up on the batch: every item fails, and the customer is charged nothing. */
-    async function failJob(job, state) {
-        const items = await db.prepare(`SELECT * FROM batch_queue WHERE job_id = ? AND status = 'submitted'`).all(job.id);
+    /**
+     * The provider gave up on the batch (failed, cancelled, expired). An answer it still returned was
+     * charged by the provider, so it is settled on its own item at its measured usage; every other item
+     * fails, and is charged nothing.
+     */
+    async function failJob(job, state, adapter = null) {
+        const items = await db.prepare(`SELECT * FROM batch_queue WHERE job_id = ? AND status = 'submitted' ORDER BY created_at`).all(job.id);
+        const byId = adapter && (state.outputFileId || state.errorFileId) ? await resultsOf(adapter, state) : new Map();
         for (const item of items || []) {
-            await settleItem(item, { ok: false, error: { code: 'batch.provider_failed', detail: 'the provider did not answer this request' } });
+            await settleItem(item, byId.get(String(item.id)) || { ok: false, error: { code: 'batch.provider_failed', detail: 'the provider did not answer this request' } });
         }
         await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ?`)
             .run(String(state.status || 'failed').slice(0, 40), 'the provider did not finish the batch', iso(), iso(), job.id);

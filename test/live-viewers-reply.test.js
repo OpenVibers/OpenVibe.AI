@@ -176,6 +176,54 @@ t.test('the router meters an explicit quiet decision and rejects unusable upstre
     }
 });
 
+t.test('a failed Gemini retry after a measured cut-off answer keeps that spend once and its own failure', async () => {
+    const cutOff = { candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 0, thoughtsTokenCount: 4 } };
+    const answer = { candidates: [{ content: { parts: [{ thought: true, text: 'hm' }, { text: 'You type in lowercase.' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 5, thoughtsTokenCount: 2 } };
+    // Each adapter call asks twice when the first is cut off; the script answers in this order.
+    let script = [];
+    const seam = await seamServer(() => script.shift() || { status: 500, body: { error: { message: 'unscripted' } } });
+    const overloaded = { status: 503, body: { error: { message: 'fixture overloaded' } } };
+    for (const retries of ['0', '1']) {
+        const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: retries, AI_PROVIDER_RETRY_DELAY_MS: '0' } });
+        try {
+            const tok = token('live', ALL);
+            await viewerRoute(h, seam, tok, 'openai', 'gemini-3-flash');
+            // The registry's API does not offer the native kind; a stored row is how the pool builds that adapter.
+            await h.db.prepare("UPDATE providers SET kind = 'gemini' WHERE key = 'seam'").run();
+            script = retries === '0' ? [cutOff, overloaded] : [cutOff, overloaded, answer];
+            const calls = seam.calls;
+            const res = await request(h.base, 'POST', '/api/v1/runs?wait=30000', { tok,
+                body: { workflow: 'live.viewers.clone', input: { name: 'goose' }, attribution: { service: 'live', type: 'user', id: '42' } } });
+            assert.equal(res.status, 201, res.text);
+            const run = res.body.run;
+            assert.deepEqual([seam.calls - calls, script.length], [retries === '0' ? 2 : 3, 0]);
+            const rows = await h.db.prepare("SELECT status, tokens_in, tokens_out, cost_usd, error FROM requests WHERE run_id = ? AND status <> 'skipped' ORDER BY seq").all(run.id);
+            // The cut-off call: 31 prompt tokens and 4 thought tokens at $1 and $2 per million.
+            assert.deepEqual([rows[0].status, rows[0].tokens_in, rows[0].tokens_out, Math.round(rows[0].cost_usd * 1e9)], ['error', 31, 4, 39000]);
+            assert.match(rows[0].error, /fixture overloaded/, 'the row keeps the provider\'s own failure');
+            const read = (await request(h.base, 'GET', '/api/v1/runs/' + run.id, { tok })).body.run;
+            const daily = await h.db.prepare('SELECT SUM(tokens_in) AS ti, SUM(tokens_out) AS tout, SUM(cost_usd) AS cost FROM usage_daily WHERE workflow_key = ?').get('live.viewers.clone');
+            if (retries === '0') {
+                assert.equal(rows.length, 1);
+                assert.equal(run.status, 'failed');
+                assert.notEqual(run.error && run.error.code, 'output.empty', 'the failure is not masked as an empty answer');
+                assert.match(JSON.stringify(run.error), /fixture overloaded/);
+                for (const r of [run, read]) assert.deepEqual([r.usage.tokens_in, r.usage.tokens_out, Math.round(r.usage.cost_usd * 1e9)], [31, 4, 39000]);
+                assert.deepEqual([Number(daily.ti), Number(daily.tout), Math.round(daily.cost * 1e9)], [31, 4, 39000]);
+            } else {
+                // The pool's own retry answers: the run counts both attempts, each once, as their rows do.
+                assert.equal(run.status, 'succeeded', JSON.stringify(run.error));
+                assert.deepEqual(run.output, { text: 'You type in lowercase.' });
+                assert.deepEqual(rows.slice(1).map(r => [r.status, r.tokens_in, r.tokens_out, Math.round(r.cost_usd * 1e9)]), [['ok', 31, 7, 45000]]);
+                for (const r of [run, read]) assert.deepEqual([r.usage.tokens_in, r.usage.tokens_out, Math.round(r.usage.cost_usd * 1e9)], [62, 11, 84000]);
+                assert.deepEqual([Number(daily.ti), Number(daily.tout), Math.round(daily.cost * 1e9)], [62, 11, 84000]);
+            }
+        } finally { await h.stop(); }
+    }
+    await seam.close();
+});
+
 t.test('cancelling after a measured response keeps one matching run, receipt and usage record', async () => {
     const seam = await seamServer(() => ({
         choices: [{ message: { content: 'five cloves?' }, finish_reason: 'stop' }],

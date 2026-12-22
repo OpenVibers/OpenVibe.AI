@@ -1472,7 +1472,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const usage = { input: 0, output: 0, reasoning: 0, cached: 0, cache_write: 0 };
             let cost = 0;
             for (const attempt of logged) {
-                if (!['ok', 'error', 'cancelled'].includes(attempt.status)) continue;
+                if (!['ok', 'error', 'timeout', 'cancelled'].includes(attempt.status)) continue;
                 if (viewerReply && (attempt.tokens_estimated || attempt.synthetic)) continue;
                 usage.input += Number(attempt.tokens_in) || 0;
                 usage.output += Number(attempt.tokens_out) || 0;

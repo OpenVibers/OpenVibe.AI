@@ -39,7 +39,7 @@ const { createStubProvider } = require('./stub');
 const { createOpenAiProvider } = require('./openai');
 const { createResponsesProvider } = require('./responses');
 const { createAnthropicProvider } = require('./anthropic');
-const { billedUsage } = require('./usage');
+const { billedUsage, num } = require('./usage');
 const { createGeminiProvider } = require('./gemini');
 const { createHttpSeamProvider } = require('./http');
 const { createWhisperProvider } = require('./whisper');
@@ -2390,6 +2390,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         explain.content_policy = contentPolicy;
         if (uncensored) explain.label = tier.LABEL;
         const attempts = [...selfAttempts];
+        // A failed attempt the provider still billed (an adapter's measured call before its own retry broke) is
+        // logged on that attempt's row; an answer that comes later carries it too, so the run totals it once.
+        const carried = { input: 0, output: 0, reasoning: 0, cached: 0, cache_write: 0, cost: 0 };
         explain.paid_by = 'openvibe';
         if (ordered) {
             list = require('./order').orderedSubset(list, ownerOrder.choices);
@@ -2737,9 +2740,26 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     explain.service_tier = ranOn;
                     if (wantedTier !== 'standard') explain.requested_tier = wantedTier;
                     if (priced.saved > 0) explain.saved_usd = priced.saved;
-                    return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage: result.usage || usage, cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
+                    const answered = result.usage || usage;
+                    const carriedAny = carried.input || carried.output || carried.reasoning || carried.cost;
+                    const runUsage = carriedAny ? { ...answered, input: num(answered.input) + carried.input, output: num(answered.output) + carried.output,
+                        reasoning: num(answered.reasoning) + carried.reasoning, cached: num(answered.cached) + carried.cached, cache_write: num(answered.cache_write) + carried.cache_write } : answered;
+                    return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage: runUsage, cost: cost + carried.cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
                 } catch (err) {
                     lastErr = err;
+                    // The adapter's failure after a measured provider call keeps its own error (and the fallback it
+                    // allows); only the spend rides along, on this attempt's row.
+                    if (!rejectedUsage && err && err.measuredUsage) {
+                        const raw = err.measuredUsage;
+                        const spent = billedUsage(raw);
+                        const priced = await costOnTier({ providerKey: c.provider, model, usage: spent, tier: tiers.tierOfAnswer(null, askedTier), p });
+                        rejectedUsage = { model_key: model, synthetic: Boolean(a && a.synthetic), tokens_in: num(spent.input), tokens_out: num(spent.output), tokens_reasoning: num(spent.reasoning),
+                            tokens_cached: num(spent.cached), tokens_cache_write: num(spent.cache_write), tokens_estimated: spent.estimated ? 1 : 0, cost_usd: priced.cost };
+                        for (const field of ['input', 'output', 'reasoning', 'cached', 'cache_write']) carried[field] += num(raw[field]);
+                        carried.cost += Number(priced.cost) || 0;
+                        delete err.measuredUsage;
+                        err.measuredRetained = true;
+                    }
                     if (ctx.signal && ctx.signal.aborted) {
                         if (ctx.logRequest) ctx.logRequest({ ...base, ...rejectedUsage, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });
                         throw new AiError(409, 'run.cancelled', 'run was cancelled');
@@ -2748,7 +2768,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     statFor(c.provider).failures++;
                     const failure = classifyFailure(err);
                     if (ctx.logRequest) ctx.logRequest({ ...base, ...rejectedUsage, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : err && err.code === 'provider.timeout' ? 'timeout' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: failure ? failure.class : null });
-                    if (rejectedUsage) {
+                    if (rejectedUsage && !err.measuredRetained) {
                         if (err instanceof AiError) throw err;
                         await recordFailure(c.provider, model, err);
                         throw new AiError(502, 'output.empty', 'the provider answered, but not with anything usable');
