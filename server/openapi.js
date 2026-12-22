@@ -266,7 +266,7 @@ route('post', '/memory/items/{id}/split', {
 });
 route('post', '/memory/items/{id}/settle', {
     operationId: 'settleMemoryConflict', summary: 'Settle a conflict between two notes', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. The person’s own token only. keep names the item that stays (active again); the other one is archived. A conflict never reaches an agent until it is settled.',
+    description: 'ai.memory.write. The person’s own token only. keep names the item that stays (active again); every other item of the conflict both belong to now is archived (archived_ids). Both must be marked conflict and in the same conflict when it runs, or it is refused with 409 memory.not_conflict and changes nothing; the same settle sent again after it committed answers with its receipt and replayed: true. A conflict never reaches an agent until it is settled.',
     parameters: [path('id', str())],
     requestBody: body({ type: 'object', required: ['keep'], properties: { keep: str({ description: 'The id of the item that stays' }) } }),
     responses: { 200: json('The kept item and the archived one', memoryResult), 404: problem, 409: problem, 422: problem, 503: problem, ...errors([401, 403]) },
@@ -323,7 +323,7 @@ route('post', '/memory/import:preview', {
 });
 route('post', '/memory/import', {
     operationId: 'importMemory', summary: 'Import a portable memory file', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. The body must validate ai.memory-export@1. Each item is redacted again; a secret-only item is skipped and a conflict is imported as a suggestion. Dedupe is by text MAC within owner and scope. The whole file is written in one transaction. With keep (indexes into items) and the preview’s file_hash and store_revision beside the file, only the ticked items are written; a different file (409 memory.file_changed) or a store that moved since the preview (409 memory.store_changed) is refused, and kept items that conflict with the store or with each other are marked as one conflict.',
+    description: 'ai.memory.write. The body must validate ai.memory-export@1. Each item is redacted again; a secret-only item is skipped and a conflict is imported as a suggestion. Dedupe is by text MAC within owner and scope. The whole file is written in one transaction. With keep (indexes into items) and the preview’s file_hash and store_revision beside the file, only the ticked items are written; any one of the three makes it a reviewed import and all three are then required. A different file (409 memory.file_changed) or a store that moved since the preview (409 memory.store_changed) is refused, and kept items that conflict with the store or with each other are marked as one conflict. The same approval sent again after it committed answers with its receipt and replayed: true; nothing is written twice.',
     requestBody: body({ type: 'object', additionalProperties: true }),
     responses: { 200: json('What was imported', { type: 'object', additionalProperties: true }), 422: problem, 503: problem, ...errors([401, 403]) },
 });
