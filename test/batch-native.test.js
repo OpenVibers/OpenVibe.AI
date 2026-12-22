@@ -384,6 +384,53 @@ t.test('a customer run cancelled after the provider took it settles the provider
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
+t.test('a cancelled run whose settle failed for a moment is settled by the replay, once, and stays cancelled', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, CREDIT_ENV(billing));
+    try {
+        const sent = await customerItemSent(h, stub);
+        const admin = { sub: 'svc:test', subject: { type: 'service', id: 'test' } };
+        assert.strictEqual((await h.runs.cancel(sent.runId, admin, { principalHas: () => true })).status, 'cancelled');
+        stub.answer(sent.providerBatch);
+        // The database refuses the write of the cancelled run's usage once (a failover, a dropped connection).
+        const prepare = h.db.prepare;
+        let refused = 0;
+        h.db.prepare = function (sql, ...rest) {
+            const stmt = prepare.call(this, sql, ...rest);
+            if (!refused && /UPDATE runs SET attempts = \?, tokens_in = \?/.test(sql) && /status = 'cancelled'/.test(sql)) {
+                return { ...stmt, run: async () => { refused++; throw new Error('fixture: the database went away'); } };
+            }
+            return stmt;
+        };
+        try { await h.batcher.pollOnce(); } finally { h.db.prepare = prepare; }
+        assert.strictEqual(refused, 1, 'the settle reached the write and it failed');
+        const read = async () => h.db.prepare('SELECT status, output, tokens_in, tokens_out, cost_usd, attempts FROM runs WHERE id = ?').get(sent.runId);
+        const after = await read();
+        assert.deepStrictEqual([after.status, Number(after.tokens_in), Number(after.attempts)], ['cancelled', 0, 0], 'nothing was marked settled');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM requests WHERE run_id = ?').get(sent.runId)).n * 1, 0);
+        assert.strictEqual(billing.state.settlements.length, 0);
+        // The batcher's replay: the item's settle claim and the batch's poll claim have expired.
+        const old = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+        await h.db.prepare("UPDATE batch_queue SET updated_at = ? WHERE status = 'settling'").run(old);
+        await h.db.prepare('UPDATE provider_batches SET claimed_until = NULL').run();
+        assert.strictEqual((await h.batcher.pollOnce()).status, 'completed');
+        const cost = (100 * 1000 + 50 * 2000) / 2 / 1e9;
+        const run = await read();
+        assert.deepStrictEqual([run.status, run.output, Number(run.tokens_in), Number(run.tokens_out), Number(run.cost_usd), Number(run.attempts)],
+            ['cancelled', null, 100, 50, cost, 1]);
+        assert.strictEqual(billing.state.settlements.length, 1, 'the provider\'s charge is settled once');
+        const requests = await h.db.prepare('SELECT status, tokens_in, tokens_out, cost_usd FROM requests WHERE run_id = ?').all(sent.runId);
+        assert.deepStrictEqual(requests.map((r) => [r.status, Number(r.tokens_in), Number(r.tokens_out), Number(r.cost_usd)]), [['ok', 100, 50, cost]]);
+        // A later replay of the same answer settles nothing more.
+        const queued = await h.db.prepare('SELECT * FROM batch_queue WHERE run_id = ?').get(sent.runId);
+        await h.runs.completeBatch(sent.runId, { ok: true, output: { text: 'again' }, usage: { input: 100, output: 50 }, cost, provider: 'shared', model: MODEL }, { plan: JSON.parse(queued.plan) });
+        assert.deepStrictEqual(await read(), run);
+        assert.strictEqual(billing.state.settlements.length, 1);
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM requests WHERE run_id = ?').get(sent.runId)).n * 1, 1);
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
 /** A small fake Billing: the hold and the settle, and what they were told. */
 async function fakeBilling({ balance = 1000000000000n } = {}) {
     const state = { balance: BigInt(balance), held: 0n, holds: new Map(), settlements: [], seq: 0 };

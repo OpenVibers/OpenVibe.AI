@@ -262,6 +262,27 @@ t.test('each measured Gemini call is priced at the model that answered it, faile
         assert.deepEqual(answered.rows, [cut, ['ok', 'gemini-3-flash', 31, 7, 45000]]);
         assert.deepEqual([answered.run.usage.tokens_in, answered.run.usage.tokens_out, Math.round(answered.run.usage.cost_usd * 1e9)], [62, 11, 201000]);
         assert.equal(script.length, 0);
+
+        // The retry comes back blank too: still two billed calls, each on its own row at the model that ran it, and the
+        // attempt stays a blank answer (provider.empty), not a transport failure.
+        const blank = (version, thoughts) => ({ modelVersion: version, candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }],
+            usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 0, thoughtsTokenCount: thoughts } });
+        script = [cutOff, blank('gemini-3-flash', 6)];
+        const empty = await run();
+        assert.equal(empty.run.status, 'failed');
+        assert.equal(script.length, 0);
+        // 31 prompt tokens and 6 thought tokens at $1 and $2 per million.
+        assert.deepEqual(empty.rows, [cut, ['error', 'gemini-3-flash', 31, 6, 43000]]);
+        const emptyErrors = await h.db.prepare("SELECT error FROM requests WHERE run_id = ? AND status = 'error' ORDER BY seq").all(empty.run.id);
+        assert.match(emptyErrors[1].error, /answered with nothing/);
+        assert.deepEqual([empty.run.usage.tokens_in, empty.run.usage.tokens_out, Math.round(empty.run.usage.cost_usd * 1e9)], [62, 10, 199000]);
+
+        // Both blank calls by the route's own model: one row with both calls, at that model's price.
+        script = [{ ...cutOff, modelVersion: 'gemini-3-flash' }, blank('gemini-3-flash', 6)];
+        const same = await run();
+        assert.equal(same.run.status, 'failed');
+        assert.deepEqual(same.rows, [['error', 'gemini-3-flash', 62, 10, 82000]]);
+        assert.deepEqual([same.run.usage.tokens_in, same.run.usage.tokens_out, Math.round(same.run.usage.cost_usd * 1e9)], [62, 10, 82000]);
     } finally { await h.stop(); await seam.close(); }
 });
 

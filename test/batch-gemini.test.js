@@ -20,11 +20,12 @@ const answer = (text) => ({ candidates: [{ content: { parts: [{ thought: true, t
 const refused = { code: 13, message: 'fixture internal error' };
 
 function fakeGemini() {
-    const state = { batches: new Map(), files: new Map(), seq: 0, paths: [] };
+    // onSubmit: what happens while the provider takes a batch, before it answers with the batch's name.
+    const state = { batches: new Map(), files: new Map(), seq: 0, paths: [], onSubmit: null };
     const server = http.createServer((req, res) => {
         let raw = '';
         req.on('data', (c) => { raw += c; });
-        req.on('end', () => {
+        req.on('end', async () => {
             const p = new URL(req.url, 'http://x').pathname;
             state.paths.push(`${req.method} ${p}`);
             const send = (status, out, type) => {
@@ -36,6 +37,7 @@ function fakeGemini() {
                 const name = `batches/b${++state.seq}`;
                 const keys = body.batch.input_config.requests.requests.map((r) => r.metadata.key);
                 state.batches.set(name, { keys, op: { name, metadata: { state: 'BATCH_STATE_PENDING' }, done: false } });
+                if (state.onSubmit) await state.onSubmit(name);
                 return send(200, state.batches.get(name).op);
             }
             const download = p.match(/^\/download\/v1beta\/(files\/[^/]+):download$/);
@@ -209,6 +211,56 @@ t.test('keyless inline answers settle by their place, and an unreadable answer f
         assert.deepStrictEqual(await queueOf(cut.first), { status: 'succeeded', error_code: 'batch.incomplete', error_detail: 'the provider stopped before the answer was complete: truncated (MAX_TOKENS)' });
         assert.deepStrictEqual(await queueOf(cut.second), { status: 'succeeded', error_code: null, error_detail: null });
         assert.deepStrictEqual(JSON.parse((await runOf(cut.second)).output), { text: 'whole' });
+    } finally { await h.stop(); await fake.close(); }
+});
+
+t.test('a run cancelled while the provider takes its batch keeps its place, its charge and its healthy keyless sibling', async () => {
+    const fake = await fakeGemini();
+    const h = await boot({ env: { AI_BATCH_NATIVE_MAX_ITEMS: '2', AI_BATCH_NATIVE_MAX_AGE_MS: '60000' } });
+    try {
+        await trimProviders(h, ['gemini', 'local', 'stub']);
+        await h.registry.upsertProvider({ key: 'gemini', kind: 'openai', status: 'active', base_url: `${fake.url}/v1beta`, auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT' }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'gemini', model_key: MODEL, type: 'chat', status: 'active',
+            cost: { in_per_mtok: 1, cached_per_mtok: 0.5, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
+        const a = await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'gemini', model: MODEL, prompt: 'first' });
+        const b = await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'gemini', model: MODEL, prompt: 'second' });
+        const created = new Date(Date.now() - 1000).toISOString();
+        await h.db.prepare('UPDATE batch_queue SET created_at = ? WHERE id IN (?, ?)').run(created, a.id, b.id);
+        const owner = { sub: 'svc:test', subject: { type: 'service', id: 'test' } };
+        // The first sent item's run is cancelled after the provider accepted the batch, before the batcher hears its name.
+        let first = null;
+        fake.state.onSubmit = async (name) => {
+            first = fake.state.batches.get(name).keys[0] === a.id ? a : b;
+            assert.strictEqual((await h.runs.cancel(first.runId, owner, { principalHas: () => true })).status, 'cancelled');
+        };
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+        fake.state.onSubmit = null;
+        const second = first === a ? b : a;
+        const sent = await h.db.prepare('SELECT id, status, job_id FROM batch_queue WHERE id IN (?, ?) ORDER BY created_at, id').all(a.id, b.id);
+        assert.strictEqual(sent.length, 2, 'the cancelled item still belongs to the batch the provider took');
+        assert.deepStrictEqual(sent.map((r) => r.status), ['submitted', 'submitted']);
+        assert.strictEqual(sent[0].job_id, sent[1].job_id);
+        // Gemini answers both, inline and with no key: each is read at its place in the batch as it was sent.
+        const batch = [...fake.state.batches.values()].at(-1);
+        batch.op = { name: batch.op.name, metadata: { state: 'BATCH_STATE_SUCCEEDED' }, done: true,
+            response: { inlinedResponses: { inlinedResponses: [{ response: answer('for the cancelled run') }, { response: answer('for the healthy run') }] } } };
+        assert.strictEqual((await h.batcher.pollOnce()).status, 'completed');
+        const charged = (100 * 1000 + 20 * 500 + 40 * 2000) / 2 / 1e9;
+        const runOf = async (item) => h.db.prepare('SELECT status, output, tokens_in, tokens_out, cost_usd FROM runs WHERE id = ?').get(item.runId);
+        const cancelled = await runOf(first);
+        assert.deepStrictEqual([cancelled.status, cancelled.output, Number(cancelled.tokens_in), Number(cancelled.tokens_out), Number(cancelled.cost_usd)],
+            ['cancelled', null, 120, 40, charged], 'the provider charged the cancelled run\'s answer, and it is kept');
+        const healthy = await runOf(second);
+        assert.strictEqual(healthy.status, 'succeeded', JSON.stringify(healthy));
+        assert.strictEqual(JSON.parse(healthy.output).text, 'for the healthy run');
+        assert.deepStrictEqual([Number(healthy.tokens_in), Number(healthy.tokens_out), Number(healthy.cost_usd)], [120, 40, charged]);
+        const requests = await h.db.prepare("SELECT run_id, COUNT(*) AS n FROM requests WHERE run_id IN (?, ?) AND status = 'ok' GROUP BY run_id").all(a.runId, b.runId);
+        assert.deepStrictEqual(requests.map((r) => Number(r.n)), [1, 1], 'each answer is one request row');
+
+        // A cancel before anything is sent still takes the item out of the queue: the provider never sees it.
+        const early = await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'gemini', model: MODEL, prompt: 'never sent' });
+        await h.runs.cancel(early.runId, owner, { principalHas: () => true });
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM batch_queue WHERE id = ?').get(early.id)).n * 1, 0);
     } finally { await h.stop(); await fake.close(); }
 });
 

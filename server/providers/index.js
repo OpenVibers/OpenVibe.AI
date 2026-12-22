@@ -2654,17 +2654,26 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 // data_collection, quantizations): the offer can pin one endpoint exactly.
                 if (attemptRow && attemptRow.metadata && attemptRow.metadata.routing) callReq = { ...callReq, routing: attemptRow.metadata.routing };
                 let rejectedUsage = null;
+                let stopOnEmpty = false;
                 // A provider call the adapter measured but did not answer with (its retry failed, or another model
                 // answered the retry): priced at the model that ran it, carried into the run's totals once, and
                 // returned as the fields of its own request row.
-                const measuredRow = async (raw) => {
+                const measuredRow = async (raw, { answer = null } = {}) => {
                     const spent = billedUsage(raw);
                     const ran = typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : model;
-                    const priced = await costOnTier({ providerKey: c.provider, model: ran, usage: spent, tier: tiers.tierOfAnswer(null, askedTier), p });
+                    const priced = await costOnTier({ providerKey: c.provider, model: ran, usage: spent, tier: tiers.tierOfAnswer(answer, askedTier), p });
                     for (const field of ['input', 'output', 'reasoning', 'cached', 'cache_write']) carried[field] += num(raw[field]);
                     carried.cost += Number(priced.cost) || 0;
-                    return { model_key: ran, synthetic: Boolean(a && a.synthetic), tokens_in: num(spent.input), tokens_out: num(spent.output), tokens_reasoning: num(spent.reasoning),
+                    return { model_key: ran, synthetic: Boolean((answer && answer.synthetic) || (a && a.synthetic)), tokens_in: num(spent.input), tokens_out: num(spent.output), tokens_reasoning: num(spent.reasoning),
                         tokens_cached: num(spent.cached), tokens_cache_write: num(spent.cache_write), tokens_estimated: spent.estimated ? 1 : 0, cost_usd: priced.cost };
+                };
+                // The adapter's earlier call on another model (it asked again with more room): its own row, at its own
+                // price, whatever the answer that followed turns out to be.
+                const logEarlier = async (result) => {
+                    if (!result || !result.measuredUsage) return;
+                    const earlier = await measuredRow(result.measuredUsage);
+                    delete result.measuredUsage;
+                    if (ctx.logRequest) ctx.logRequest({ ...base, ...earlier, status: 'error', latency_ms: 0, error: 'cut off before any answer; asked again with more room' });
                 };
                 try {
                     const fn = a[operation];
@@ -2687,12 +2696,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     // the provider's record counts it (2026-11-10 to 11-13 a model answered "ok" with no text on most
                     // background calls, and every one of them was counted a success).
                     if (floorOut || (EMPTY_CHECKED_OPS.has(operation) && isEmptyAnswer(result))) {
-                        if (req.retryEmpty === false) {
-                            const answeredModel = result?.model || model;
-                            const priced = await costOnTier({ providerKey: c.provider, model: answeredModel, usage, tier: tiers.tierOfAnswer(result, askedTier), p });
-                            rejectedUsage = { model_key: answeredModel, synthetic: Boolean(result?.synthetic || a.synthetic), tokens_in: usage.input, tokens_out: usage.output, tokens_reasoning: usage.reasoning,
-                                tokens_cached: usage.cached, tokens_cache_write: usage.cache_write, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: priced.cost };
-                        }
+                        // A blank or refused answer was still measured and billed, by the model that ran it: both of the
+                        // adapter's calls keep their spend (each at its own model), on this attempt's rows, and in the
+                        // run's totals when a later offer answers. The outcome stays what it was: the next offer is
+                        // tried, or (retryEmpty false) the run ends as output.empty.
+                        await logEarlier(result);
+                        rejectedUsage = await measuredRow({ ...(result.usage || {}), model: result.model || model }, { answer: result });
+                        stopOnEmpty = req.retryEmpty === false;
                         if (floorOut) throw new AiError(403, 'policy.floor_refused', floorOut.detail, { rule: floorOut.rule, policy: contentPolicy });
                         throw new ProviderError('the provider answered with nothing', { code: 'provider.empty' });
                     }
@@ -2719,11 +2729,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     statFor(c.provider).ok++;
                     await recordSuccess(c.provider, model);
                     // The adapter's earlier call on another model (its retry answered): its own row, at its own price.
-                    if (result.measuredUsage) {
-                        const earlier = await measuredRow(result.measuredUsage);
-                        delete result.measuredUsage;
-                        if (ctx.logRequest) ctx.logRequest({ ...base, ...earlier, status: 'error', latency_ms: 0, error: 'cut off before any answer; asked again with more room' });
-                    }
+                    await logEarlier(result);
                     if (ctx.logRequest) {
                         ctx.logRequest({
                             ...base, model_key: result.model || model, status: 'ok', synthetic: Boolean(result.synthetic || a.synthetic), output_hash: sha256(result.json || result.text || result.vectors || result.segments || result.images || ''),
@@ -2780,7 +2786,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     statFor(c.provider).failures++;
                     const failure = classifyFailure(err);
                     if (ctx.logRequest) ctx.logRequest({ ...base, ...rejectedUsage, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : err && err.code === 'provider.timeout' ? 'timeout' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: failure ? failure.class : null });
-                    if (rejectedUsage && !err.measuredRetained) {
+                    if (rejectedUsage && stopOnEmpty && !err.measuredRetained) {
                         if (err instanceof AiError) throw err;
                         await recordFailure(c.provider, model, err);
                         throw new AiError(502, 'output.empty', 'the provider answered, but not with anything usable');

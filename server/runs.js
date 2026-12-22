@@ -1210,9 +1210,25 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // the margin or the owner's override (12-08: it was the marked-up price, the charge the bare one).
             let supplyCostUsd = costUsd;
             const answered = credit.answered;
-            // The run's cost keeps whatever it was priced at (a batch at half); only the margin and the override come off:
-            // cost × (the provider's own price ÷ the priced one) for the same usage.
-            if (pool && answered && answered.provider && Number(costUsd) > 0) {
+            // Measured attempts on more than one model (an adapter asked again and another model answered, or a
+            // blank answer before the next offer): each attempt's cost comes off at the model that ran it.
+            const spent = (logged || []).filter((e) => e && e.provider_key && Number(e.cost_usd) > 0 && ['ok', 'error', 'timeout', 'cancelled'].includes(e.status));
+            const spentCost = spent.reduce((sum, e) => sum + Number(e.cost_usd), 0);
+            const models = new Set(spent.map((e) => `${e.provider_key}\u0000${e.model_key || ''}`));
+            if (pool && models.size > 1 && Math.abs(spentCost - Number(costUsd)) <= 1e-12 + 1e-9 * Number(costUsd)) {
+                try {
+                    let supply = 0;
+                    for (const e of spent) {
+                        const u = { input: Number(e.tokens_in) || 0, output: Number(e.tokens_out) || 0, cached: Number(e.tokens_cached) || 0, cache_write: Number(e.tokens_cache_write) || 0 };
+                        const own = await pool.costOf(e.provider_key, e.model_key || null, u, { supply: true });
+                        const priced = await pool.costOf(e.provider_key, e.model_key || null, u);
+                        supply += Number(priced) > 0 && Number.isFinite(Number(own)) ? Number(e.cost_usd) * (Number(own) / Number(priced)) : Number(e.cost_usd);
+                    }
+                    supplyCostUsd = supply;
+                } catch { supplyCostUsd = costUsd; }
+            } else if (pool && answered && answered.provider && Number(costUsd) > 0) {
+                // The run's cost keeps whatever it was priced at (a batch at half); only the margin and the override come
+                // off: cost × (the provider's own price ÷ the priced one) for the same usage.
                 try {
                     const own = await pool.costOf(answered.provider, answered.model, usage, { supply: true });
                     const priced = await pool.costOf(answered.provider, answered.model, usage);
@@ -1229,13 +1245,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     async function execute(id, { controller, reserved, scope, ctx, input, hold = null }) {
         const row = await getRow(id);
         // BA2: a batch run cancelled after the provider took it: the provider still answered and charged. That
-        // measured answer is settled on the cancelled run exactly once (the claim below), and the run is never
-        // started again.
-        let settleCancelled = false;
-        if (row && row.status === 'cancelled' && ctx.settleCancelled && ctx.batchAnswer) {
-            const claimed = await db.prepare("UPDATE runs SET attempts = 1 WHERE id = ? AND status = 'cancelled' AND attempts = 0").run(id);
-            settleCancelled = claimed.changes > 0;
-        }
+        // measured answer is settled on the cancelled run exactly once, and the run is never started again. The
+        // claim (attempts 0 -> n) is written in the same transaction as the run's usage and its request rows
+        // (below), so a failure before that commit leaves the answer to be settled again by the batcher's replay.
+        const settleCancelled = Boolean(row && row.status === 'cancelled' && ctx.settleCancelled && ctx.batchAnswer && Number(row.attempts) === 0);
         if (!row || (row.status !== 'queued' && !settleCancelled)) { inflight.delete(id); return; }
         const startedAt = clock.now();
         if (!settleCancelled) {
@@ -1248,17 +1261,21 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         let seq = 0;
         let attempts = 0;
         const logged = [];      // every attempt entry, for the provider rollup in quotas.account()
+        // A cancelled run's settle writes its request rows with its claim, in one transaction.
+        const pendingRequests = settleCancelled ? [] : null;
         const logRequest = async (e) => {
             if (e.status !== 'skipped') attempts++;
             logged.push(e);
-            await insReq.run({
+            const request = {
                 run_id: id, seq: seq++, operation: e.operation, provider_key: e.provider_key, model_key: e.model_key || null, route_key: e.route_key || null, route_version: e.route_version || null,
                 status: e.status, skip_reason: e.skip_reason || null, fallback: e.fallback || 0, prompt_hash: e.prompt_hash || null, input_hash: row.input_hash, output_hash: e.output_hash || null,
                 tokens_in: e.tokens_in || 0, tokens_out: e.tokens_out || 0, tokens_cached: e.tokens_cached || 0, tokens_cache_write: e.tokens_cache_write || 0, tokens_estimated: e.tokens_estimated || 0, cost_usd: e.cost_usd || 0,
                 latency_ms: e.latency_ms == null ? null : e.latency_ms, error: e.error || null, error_class: e.error_class || null,
                 debug_prompt: config.debugRawLog && opts.debug ? e.debug_prompt || null : null, debug_response: config.debugRawLog && opts.debug ? e.debug_response || null : null,
                 created_at: iso(clock.now()),
-            });
+            };
+            if (pendingRequests) pendingRequests.push(request);
+            else await insReq.run(request);
         };
         let credit = null;
         let creditsOn = false;
@@ -1328,19 +1345,22 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (batchAnswer && batchAnswer.ok === false) {
                 throw new AiError(502, String((batchAnswer.error && batchAnswer.error.code) || 'batch.item_failed'), String((batchAnswer.error && batchAnswer.error.detail) || 'the provider did not answer this request'));
             }
-            if (batchAnswer && batchAnswer.ok && credit && typeof credit.holdRoute === 'function') {
-                await credit.holdRoute({ card: batchAnswer.holdRetail || null, provider: batchAnswer.provider || null, model: batchAnswer.model || null, access: batchAnswer.access || null, maxTokens: batchAnswer.maxTokens || 4096 });
-            }
             // The provider's batch answer is this run's measured attempt: logged before anything can cancel the
             // run, so a cancel while it finishes still settles what the provider charged. A resumed workflow
-            // step logs its own (engine.js); a cancelled run never resumes its workflow.
-            if (batchAnswer && batchAnswer.ok && (!batchAnswer.resume || settleCancelled)) {
+            // step logs its own (engine.js); a cancelled run never resumes its workflow. A cancelled run's answer
+            // is logged before its hold, so a refused hold still leaves the spend on the run.
+            const logBatchAnswer = async () => {
                 const u = batchAnswer.usage || {};
                 await logRequest({ operation: batchAnswer.resume ? (batchAnswer.stepKind === 'complete' ? 'complete' : 'chat') : 'complete',
                     provider_key: batchAnswer.provider || null, model_key: batchAnswer.model || null, status: 'ok', cost_usd: Number(batchAnswer.cost) || 0,
                     tokens_in: Number(u.input) || 0, tokens_out: Number(u.output) || 0, tokens_reasoning: Number(u.reasoning) || 0,
                     tokens_cached: Number(u.cached) || 0, tokens_cache_write: Number(u.cache_write) || 0 });
+            };
+            if (settleCancelled && batchAnswer && batchAnswer.ok) await logBatchAnswer();
+            if (batchAnswer && batchAnswer.ok && credit && typeof credit.holdRoute === 'function') {
+                await credit.holdRoute({ card: batchAnswer.holdRetail || null, provider: batchAnswer.provider || null, model: batchAnswer.model || null, access: batchAnswer.access || null, maxTokens: batchAnswer.maxTokens || 4096 });
             }
+            if (!settleCancelled && batchAnswer && batchAnswer.ok && !batchAnswer.resume) await logBatchAnswer();
             if (settleCancelled) throw new AiError(409, 'run.cancelled', 'cancelled before the provider\'s batch answer arrived');
             let r = null;
             // BA3: a run-level answer resumes the workflow's own step (engine.execute reads it); a customer
@@ -1508,7 +1528,23 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const lastAttempt = logged.filter(e => e.status !== 'skipped').at(-1);
             const provider = lastAttempt?.provider_key || null;
             const model = lastAttempt?.model_key || null;
+            if (settleCancelled) {
+                // A failure that may pass (Billing or the database unavailable) commits nothing: the batcher
+                // settles the same answer again on its replay. A refusal (a 4xx) settles what was measured.
+                if (!(err instanceof AiError && err.status < 500)) throw err;
+                // The claim, the usage and the request rows commit together, or not at all. Another settle that
+                // committed first leaves this one with nothing to write and nothing to charge.
+                const claimed = await db.tx(async () => {
+                    const c = await db.prepare(`UPDATE runs SET attempts = ?, tokens_in = ?, tokens_out = ?, cost_usd = ?, provider_key = ?, model_key = ?
+                        WHERE id = ? AND status = 'cancelled' AND attempts = 0`).run(Math.max(1, attempts), usage.input, usage.output, cost, provider, model, id);
+                    if (!c.changes) return false;
+                    for (const r of pendingRequests) await insReq.run(r);
+                    return true;
+                });
+                if (!claimed) return;
+            }
             const finished = await db.tx(async () => {
+                if (settleCancelled) return await getRow(id);
                 const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain),
                     tokens_in = ?, tokens_out = ?, cost_usd = ?, provider_key = ?, model_key = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
                     .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain,
@@ -1597,7 +1633,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const r = await db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = 'cancelled by caller', finished_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(iso(clock.now()), id);
         // BA3: a run that has not been handed to a provider yet leaves its batch queue, so the provider is
         // never given work for a run nobody will read; a submitted one finishes and is charged as it must.
-        await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued'").run(id).catch(() => null);
+        // An item that is being sent (it has its provider batch already) stays: the provider may take it.
+        await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL").run(id).catch(() => null);
         // Whoever waits on a batch run is released now, so a shutdown never waits for it; a submitted one
         // is settled by completeBatch when the provider answers, and stays cancelled.
         const waiting = deferred.get(id);

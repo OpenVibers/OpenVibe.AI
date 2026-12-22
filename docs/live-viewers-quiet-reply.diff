@@ -1,4 +1,4 @@
-Companion change for OpenVibe.Live, based on 58ff18fc; still applies cleanly to Live main 441805b1 (checked 2026-12-21 with git apply --check). Apply with git apply in Live.
+Companion change for OpenVibe.Live, based on 58ff18fc; still applies cleanly to Live main 7f696576 (checked 2026-12-21 with git apply --check). Apply with git apply in Live.
 The fast reply owns its pending question. Each measured attempt records its own owner usage.
 
 diff --git a/server/ai/ai-service.js b/server/ai/ai-service.js
