@@ -17,6 +17,7 @@
  */
 const { guardedFetch } = require('../providers/guarded-fetch');
 const { publicTarget } = require('../search/transport');
+const { readCapped } = require('../capped-body');
 
 const RECENCY_DAYS = { day: 1, week: 7, month: 31, year: 366 };
 const ENGINE_NAMES = {
@@ -38,8 +39,9 @@ function createSheets({ search, mediaStore, fetcher = null, llm, log = console, 
             await checkTarget(url);
             const res = await fetchImpl(url, { redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000), headers: { accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8', 'user-agent': 'OpenVibeDeepDive/1.0 (+https://openvibe.design/deep-dive)' } });
             if (!res.ok) return null;
-            const buf = Buffer.from(await res.arrayBuffer());
-            if (!buf.length || buf.length > 8 * 1024 * 1024) return null;
+            // A thumbnail past 8 MiB is skipped without downloading the rest of it.
+            const buf = await readCapped(res, 8 * 1024 * 1024);
+            if (!buf.length) return null;
             return await sharp(buf, { failOn: 'none', animated: false }).rotate().resize(size, size, { fit: 'cover', position: 'attention' }).jpeg({ quality: 82 }).toBuffer();
         } catch { return null; }
     }
