@@ -114,6 +114,11 @@ async function select(list, policy, facts) {
                 ? f.priceIn + f.priceOut
                 : null;
         let score = 0;
+        // A dynamic alias's own policy when the caller set no sort (model-catalog ALIASES, evidence.js policyOrder):
+        // Fast leads with the quickest measured offer, Economy with the cheapest billed one. Unlike an explicit sort it
+        // excludes nothing: an offer without the measurement follows, in the router's order.
+        if (!policy.sort && policy.rank === 'fastest') score = finite(f.latency) ? f.latency : Infinity;
+        if (!policy.sort && policy.rank === 'cheapest') score = cost ?? Infinity;
         if (policy.sort === 'price') score = cost ?? Infinity;
         if (policy.sort === 'latency') {
             if (!finite(f.latency)) reason = 'provider.latency_unavailable';
@@ -200,25 +205,49 @@ function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstPart
  * own variant's policy, its allowed offers after the group before it. The pool's dispatch and the preview both use it.
  * `list` is the offers in the router's order; `offers` carry { provider, model, group, variant }.
  */
+const offerKey = (c) => c.provider + '\u0000' + c.model;
+/** The policy an alias routes by (model-catalog ALIASES: cheapest, fastest, balanced, private, auto), or null. */
+const aliasRank = (model) => {
+    const alias = require('../providers/model-catalog').ALIASES.find((a) => a.id === model);
+    return alias && ['fastest', 'cheapest'].includes(alias.policy) ? alias.policy : null;
+};
+/**
+ * Groups overlap (openvibe/auto holds every offer a named model holds, and one model may be named under two variants):
+ * an offer is tried once, at the first place a group allows it, and is excluded only when no group allows it (12-22:
+ * models [m, m:free, m:floor, n] listed m nine times, and three failed attempts on it used up the run's fallback
+ * chain before n was ever tried). Offers carry `model`, the requested id of their group, for its alias's policy.
+ */
 async function selectGroups(list, offers, policy, facts) {
     const allowed = [],
         excluded = [];
+    const seen = new Set();
+    const unique = list.filter((c) => !seen.has(offerKey(c)) && seen.add(offerKey(c)));
+    const taken = new Set();
     for (const group of [...new Set(offers.map((o) => o.group))]) {
         const own = offers.filter((o) => o.group === group);
         const variant = own[0]?.variant;
         const { policy: groupPolicy } = policyFor({ model: 'openvibe/auto' + (variant ? ':' + variant : ''), provider: policy });
-        const groupList = list.filter((c) => own.some((o) => o.provider === c.provider && o.model === c.model));
+        const rank = aliasRank(own[0]?.requested);
+        if (rank) groupPolicy.rank = rank;
+        const groupList = unique.filter((c) => !taken.has(offerKey(c)) && own.some((o) => o.provider === c.provider && o.model === c.model));
         const result = await select(groupList, groupPolicy, facts);
+        for (const c of result.allowed) taken.add(offerKey(c));
         allowed.push(...result.allowed);
         excluded.push(...result.excluded);
     }
-    return { allowed, excluded };
+    const reported = new Set();
+    return {
+        allowed,
+        excluded: excluded.filter((x) => !taken.has(offerKey(x)) && !reported.has(offerKey(x)) && reported.add(offerKey(x))),
+    };
 }
 // Validated once at admission, retained in the run input and never forwarded upstream.
 function request(body) {
     if (body.models !== undefined && (!Array.isArray(body.models) || !body.models.length || body.models.length > 8))
         bad('models must contain one to eight model ids');
-    const names = [...new Set([...(body.model ? [body.model] : []), ...(body.models || [])])];
+    // A model that is present is the run's to validate (openai.js: a non-string or empty model is its 400), never a
+    // silent Auto (12-22: { model: "" } previewed Auto). An absent or null model is Auto, as at the endpoints.
+    const names = [...new Set([...(body.model !== undefined && body.model !== null ? [body.model] : []), ...(body.models || [])])];
     if (names.length > 8) bad('At most eight distinct models are supported');
     const entries = (names.length ? names : ['openvibe/auto']).map(modelName);
     const policy = normalize(body.provider);

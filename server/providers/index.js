@@ -89,6 +89,11 @@ const tier = require('../policy/tier');
 async function policyAllows(registry, provider, modelId, policy = 'standard') {
     if (!provider) return false;
     const row = modelId ? await registry.getModel(provider.key, modelId) : null;
+    return offerPolicyAllows(provider, row, policy);
+}
+/** policyAllows for a model row the caller already has. */
+function offerPolicyAllows(provider, row, policy = 'standard') {
+    if (!provider) return false;
     const offerUncensored = tier.offerIsUncensored(provider, row);
     return policy === 'uncensored' ? offerUncensored : !offerUncensored;
 }
@@ -1578,7 +1583,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     /**
      * The facts a compatible run's provider policy is judged on, for one route and operation: the catalogue's prices,
      * the provider's declared data policy, the measured latency and throughput (createProviderMetrics) and, for the
-     * quality and value sorts, Bench's event-fed rating. → async (candidate, known?) => facts. Dispatch and the routing
+     * quality and value sorts, Bench's event-fed rating. The prices are the billed ones: the retail card a Balance
+     * charge is settled on (modelCatalog.retailRate: the owner's override and the provider's margin), never the supply
+     * cost, so a max_price ceiling holds against what the caller pays (12-22: a $1.50/M ceiling admitted an offer billed
+     * at $2/M on $1/M supply). An offer with no card has no known price. → async (candidate, known?) => facts. Dispatch and the routing
      * preview both call it, so a preview judges a sort on the same stored evidence a run does (12-22: the preview had
      * no measurements and excluded every offer under latency, quality or value). `known` ({ row, record }) skips the
      * registry read when the caller already has the rows. Reads only.
@@ -1606,7 +1614,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     ...c, model: require('../exchange/catalog').canonicalOf(d.row, d.record),
                 })
             ));
-            return { priceIn: d.row?.cost?.in_per_mtok ?? null, priceOut: d.row?.cost?.out_per_mtok ?? null, training: privacy.training,
+            const card = d.row ? modelCatalog.retailRate(d.row, d.record) : null;
+            const usd = (nano) => (nano == null ? null : Number(nano) / 1e9);
+            return { priceIn: usd(card?.input_nano_usd_per_m), priceOut: usd(card?.output_nano_usd_per_m), training: privacy.training,
                 retention: privacy.retention, latency: metrics?.ttft_ms, throughput: metrics?.decode_tps,
                 quality: rating ? Number(rating.rating) : null };
         };
@@ -1741,6 +1751,21 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (row && row.status !== 'active') return 'model_disabled';
         if (p.auth_mode !== 'none' && !credentialNotRequired(p) && !providerSecret(p, env)) return 'no_credentials';
         return null;
+    }
+
+    /**
+     * Why a compatible run would skip an offer before any live state is read, for the caller ctx describes: the gates
+     * the run's offer loop applies on the records (appOffered, the content policy, accessOffered), then
+     * recordSkipReason. The routing preview drops what it names, so its empty list and the run's refusal agree (12-22:
+     * the preview listed an uncensored offer a standard run always skips, and called "unavailable" what the run answers
+     * 400 ai.model_unavailable). The payer and free-use gates depend on who pays and stay with the run.
+     */
+    function compatRecordSkip(p, row, ctx = {}) {
+        if (!p) return 'unknown_provider';
+        if (!appOffered(ctx, p)) return 'app_provider_not_allowed';
+        if (!offerPolicyAllows(p, row, ctx.contentPolicy || 'standard')) return 'content_policy';
+        if (!accessOffered(p, ctx)) return 'provider_access';
+        return recordSkipReason(p, row);
     }
 
     async function skipReason(p, a, features, model = undefined, { readOnly = false, probeHolder = null } = {}) {
@@ -2847,7 +2872,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence, compatFacts, recordSkipReason };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

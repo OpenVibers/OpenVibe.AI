@@ -129,6 +129,44 @@ const { boot, token, ALL } = require('./helpers');
             const rated = await previewOf({ provider: { sort } });
             assert.deepEqual([rated.candidates, rated.empty_reason], [[auto[0]], null], sort + ' reads Bench\'s ratings');
         }
+        // (4) The run's own policy, prices and skips (review of 12-22).
+        h.registry.listProviders = async () => [
+            // A 100 % margin: $1/M supply is billed at $2/M.
+            { key: 'margin-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: { markup_percent: 100 } },
+            // Uncensored capacity: a standard run always skips it (content_policy).
+            { key: 'adult-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: { uncensored: true } },
+        ];
+        h.registry.listModels = async () => [
+            chat('margin-fixture', 'slow-model', { cost: { in_per_mtok: 1, out_per_mtok: 1 } }),
+            chat('margin-fixture', 'quick-model', { cost: { in_per_mtok: 1, out_per_mtok: 1 } }),
+            chat('adult-fixture', 'adult-model', { cost: { in_per_mtok: 0, out_per_mtok: 0 } }),
+        ];
+        const slow = { provider: 'margin-fixture', model: 'slow-model' };
+        const quick = { provider: 'margin-fixture', model: 'quick-model' };
+        await metrics.record({ provider: 'margin-fixture', model: 'slow-model', ok: true, ttftMs: 700, latencyMs: 900, outputTokens: 40 });
+        await metrics.record({ provider: 'margin-fixture', model: 'quick-model', ok: true, ttftMs: 70, latencyMs: 300, outputTokens: 40 });
+        // Overlapping groups list an offer once, at its first allowed place; one excluded there but allowed later is not "excluded".
+        const overlap = await previewOf({ models: ['margin-fixture/slow-model', 'openvibe/auto'] });
+        assert.deepEqual(overlap.candidates, [slow, quick], 'the offer Auto shares with the primary is listed once');
+        const later = await previewOf({ models: ['margin-fixture/slow-model:free', 'openvibe/auto'] });
+        assert.deepEqual([later.candidates, later.excluded], [[slow, quick], []], 'allowed by a later group, so not excluded');
+        // Fast is the quickest measured offer first, Auto the router's order.
+        const quickest = await previewOf({ model: 'openvibe/fast' });
+        assert.deepEqual([quickest.candidates, quickest.requested.dynamic], [[quick, slow], true], 'Fast ranks 70 ms ahead of 700 ms');
+        assert.deepEqual((await previewOf({ model: 'openvibe/auto' })).candidates, [slow, quick]);
+        // A model that is present but invalid is the run's 400, never Auto.
+        for (const model of ['', 0, false]) {
+            const refused = await call('/v1/routing/preview', { model, provider: {} });
+            assert.equal(refused.status, 400, JSON.stringify(model) + ' is the run\'s 400, not a preview of Auto');
+        }
+        // An offer a standard run skips on its records is never a candidate, and alone it is the run's refusal.
+        const adult = await previewOf({ model: 'adult-fixture/adult-model' });
+        assert.deepEqual([adult.candidates, adult.empty_reason, adult.requested.models], [[], 'unavailable', [{ dynamic: false, found: true }]]);
+        // max_price holds against the billed rate ($2/M), not the supply cost ($1/M).
+        const ceiling = await previewOf({ model: 'margin-fixture/slow-model', provider: { max_price: { prompt: 1.5 } } });
+        assert.deepEqual([ceiling.candidates, ceiling.empty_reason, ceiling.excluded], [[], 'provider_policy', [{ ...slow, reason: 'provider.max_price' }]], 'a $1.50/M ceiling refuses an offer billed at $2/M');
+        const billed = await previewOf({ model: 'margin-fixture/slow-model', provider: { max_price: { prompt: 2, completion: 2 } } });
+        assert.deepEqual(billed.candidates, [slow], 'a ceiling at the billed rate admits it');
         const sensitive = 'submitted-private-marker';
         for (const [path, input] of [
             ['/v1/routing/preview', { model: sensitive, provider: { only: [sensitive] } }],

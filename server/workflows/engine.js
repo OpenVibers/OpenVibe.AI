@@ -351,7 +351,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             const wantedType = base.capability === 'embed' ? 'embedding' : base.capability === 'image' ? 'image' : 'chat';
             for (const [group, entry] of entries.entries()) {
                 for (const o of routing.eligibleOffers({ rows, providers, model: entry.model, wantedType, firstParty }))
-                    offers.push({ provider: o.provider, model: o.model, group, variant: entry.variant });
+                    offers.push({ provider: o.provider, model: o.model, group, variant: entry.variant, requested: entry.model });
             }
             if (!offers.length) throw new AiError(404, 'ai.model_not_found', 'No requested model is available');
             return { route: base, selection: { kind: 'compat', offers, policy } };

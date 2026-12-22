@@ -36,12 +36,14 @@ function routingPreview({ auth, registry, pool, log }) {
                     for (const o of eligibleOffers({ rows, providers, model: entry.model }))
                         if (providers.get(o.provider).kind !== 'stub') {
                             found[group] = true;
-                            offers.push({ ...o, group, variant: entry.variant });
+                            offers.push({ ...o, group, variant: entry.variant, requested: entry.model });
                         }
-                // What dispatch skips on the records alone (a model a sync marked gone, a provider with no key): the run
-                // never tries it, so neither does its preview. Which one and why stays private.
+                // What the run skips on the records alone (an uncensored offer under the standard policy, a model a sync
+                // marked gone, a provider with no key; the pool's compatRecordSkip, for this caller): the run never tries
+                // it, so neither does its preview. Which one and why stays private.
+                const caller = { appRun: Boolean(req.principal && req.principal.kind === 'app'), contentPolicy: 'standard' };
                 const dispatchable = offers.filter(
-                    (o) => !pool.recordSkipReason(providers.get(o.provider), o.row),
+                    (o) => !pool.compatRecordSkip(providers.get(o.provider), o.row, caller),
                 );
                 const list = [...new Map(dispatchable.map((o) => [key(o), o])).values()];
                 // Judged on the evidence a run of ai.complete (route default.chat) reads: measurements and Bench ratings.
@@ -55,7 +57,7 @@ function routingPreview({ auth, registry, pool, log }) {
                     .set('Cache-Control', 'no-store')
                     .json({
                         executable: false,
-                        notice: 'Catalogue-only preview for an outside caller; live availability, account gates and budgets are checked at execution. Requested models are tried in order, each under its own variant. Auto and the other openvibe aliases stay dynamic: the router picks among the candidates per run, and only the run receipt names the model that answered. Sorts are judged on the same stored measurements and ratings a run reads; an offer without them is excluded, as at dispatch.',
+                        notice: 'Catalogue-only preview for an outside caller; live availability, account gates and budgets are checked at execution. Requested models are tried in order, each under its own variant, and an offer two of them share once, at its first place. Auto and the other openvibe aliases stay dynamic: the router picks among the candidates per run (Fast leads with the quickest measured offer, Economy with the cheapest), and only the run receipt names the model that answered. Prices are the billed rates. Sorts are judged on the same stored measurements and ratings a run reads; an offer without them is excluded, as at dispatch.',
                         // Never the submitted model ids themselves: a preview echoes nothing the caller sent.
                         requested: {
                             dynamic: DYNAMIC.includes(entries[0].model),
@@ -65,7 +67,8 @@ function routingPreview({ auth, registry, pool, log }) {
                             })),
                         },
                         // Why nothing could run: no eligible model is the run's 404 ai.model_not_found; offers the run
-                        // would skip, or a provider policy that leaves none, are its 503 ai.routing_unavailable.
+                        // would all skip are its 400 ai.model_unavailable; a provider policy that leaves none is its 503
+                        // ai.routing_unavailable.
                         empty_reason: answer.allowed.length
                             ? null
                             : !offers.length
