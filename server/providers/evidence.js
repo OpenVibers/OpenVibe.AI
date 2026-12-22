@@ -415,12 +415,23 @@ function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now(
             };
         });
         const evidenceMap = {};
-        for (const p of prepared) if (p.evidence.evidence) evidenceMap[p.id] = p.evidence.evidence;
+        for (const p of prepared) {
+            const measured = p.evidence.samples >= minSamples && p.evidence.p_success != null && p.evidence.evidence;
+            if (measured) {
+                evidenceMap[p.id] = p.evidence.evidence;
+            } else {
+                // Sparse candidates carry the same penalized prior the local order uses into the authoritative
+                // planner, instead of letting its sparse branch overwrite it with the unpenalized scalar prior.
+                const eff = Math.max(1e-9, Math.min(1, prior * (p.penalty ? p.penalty.multiplier : 1)));
+                evidenceMap[p.id] = { p_success: eff, confidence: 1, samples: 0,
+                    source: p.penalty && p.penalty.multiplier < 1 ? 'prior_penalty' : 'prior' };
+            }
+        }
         const planned = prepared.length ? placement.planAi(
             { objective, capabilities: [], paid_managed: false },
             candidates,
             { enabled: true, now: clock.now(), current: incumbentId, minGain, usage: { input_tokens: promptTokens, output_tokens: outputTokens },
-                evidence: evidenceMap, rates: plannerRates, pFloor: floor, prior, sparseSampleFloor: minSamples },
+                evidence: evidenceMap, rates: plannerRates, pFloor: floor, prior, sparseSampleFloor: 0 },
         ) : { chosen: null, explain: { candidates: [] } };
         let chosenId = planned.chosen || (sorted[0] && sorted[0].id) || null;
         const decision = await incumbents.apply(decisionKey, chosenId, inPool, { write: !dryRun });
@@ -463,8 +474,8 @@ function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now(
                 p_success: Number((plannerCand ? plannerCand.p_success : p.pSuccess).toFixed(6)),
                 penalty: p.penalty ? { multiplier: p.penalty.multiplier, truncation: p.penalty.truncation, quant: p.penalty.quant, overage_ratio: p.penalty.overageRatio } : null,
                 samples: p.evidence.samples,
-                sparse_evidence: plannerCand ? Boolean(plannerCand.sparse_evidence) : p.evidence.sparse,
-                evidence_source: plannerCand ? plannerCand.evidence_source : p.evidence.source,
+                sparse_evidence: Boolean(p.evidence.sparse),
+                evidence_source: p.evidence.source,
                 cache_hit_ratio: p.cache.ratio,
                 cache_evidence: p.cache.source,
                 cache_samples: p.metric ? p.metric.cache_samples : 0,

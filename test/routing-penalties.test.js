@@ -73,7 +73,37 @@ t.test('evidence prepare scales measured p_success exactly once; choose does not
     assert.ok(full.penalty && full.penalty.multiplier > 0.95, `q8 full-context barely penalized: ${JSON.stringify(full.penalty)}`);
     // 0.9 measured * penalty once — not squared: p_success in the view is the planner's (may equal measured penalized).
     assert.ok(small.p_success < full.p_success, `penalized candidate scores lower (${small.p_success} < ${full.p_success})`);
+    assert.ok(Math.abs(small.p_success - small.measured_success_rate * small.penalty.multiplier) < 1e-5, `measured p_success scaled by penalty once (${small.p_success} vs ${small.measured_success_rate} * ${small.penalty.multiplier})`);
     assert.strictEqual(view.chosen, 'full:m', `the unpenalized identical-price candidate wins: chosen=${view.chosen}`);
+});
+
+t.test('sparse offers apply the penalty in the authoritative planner ranking below minSamples', async () => {
+    await tdb.db.prepare('DELETE FROM provider_metrics').run();
+    const retail = { input_nano_usd_per_m: '1000000', cached_read_nano_usd_per_m: '1000000', cache_write_nano_usd_per_m: '0', output_nano_usd_per_m: '2000000', per_request_nano_usd: '0' };
+    const offer = (id, extra) => ({ id: `${id}:m`, provider: id, model: 'm', exactId: null, free: false, retail, cards: null, ...extra });
+    const offers = new Map([
+        ['penalized', offer('penalized', { quant: 'q4_k_m', contextWindow: 100000 })],
+        ['plain', offer('plain', { quant: null, contextWindow: 100000 })],
+    ]);
+    const ev = createRoutingEvidence({
+        db: tdb.db, clock: { now: () => Date.parse('2026-11-04T00:00:00Z') }, log: silent,
+        config: { routingEvidence: { enabled: true, alpha: 0.5, minSamples: 20, prior: 0.9, successFloor: 0.1 }, placement: {} },
+        resolveOffer: async (c) => offers.get(c.provider) || null,
+    });
+    const decision = await ev.choose({
+        list: [{ provider: 'penalized', model: 'm' }, { provider: 'plain', model: 'm' }],
+        policy: 'cheapest', ctx: {}, req: { messages: [{ role: 'user', content: 'hello' }], maxTokens: 100 }, dryRun: true,
+    }).catch((err) => ({ error: err }));
+    assert.ok(decision && !decision.error, decision && decision.error && decision.error.stack);
+    const view = decision.view || decision;
+    const byProvider = new Map(view.candidates.map((c) => [c.provider, c]));
+    const pen = byProvider.get('penalized');
+    const plain = byProvider.get('plain');
+    assert.ok(pen && plain);
+    assert.strictEqual(pen.sparse_evidence, true, 'below minSamples stays sparse');
+    assert.ok(Math.abs(pen.p_success - 0.9 * pen.penalty.multiplier) < 1e-6, `penalized sparse prior (${pen.p_success} vs ${pen.penalty.multiplier})`);
+    assert.ok(Math.abs(plain.p_success - 0.9) < 1e-6, `unpenalized sparse prior (${plain.p_success})`);
+    assert.strictEqual(view.chosen, 'plain:m', `penalty flips the otherwise tied authoritative choice, got ${view.chosen}`);
 });
 
 t.test('matched curves join fidelity to receipt-backed costs and count the unmatched', async () => {

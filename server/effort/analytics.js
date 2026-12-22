@@ -4,7 +4,7 @@ const { checkEffort } = require('./providers');
 const round = v => v == null ? null : Math.round(Number(v) * 1e8) / 1e8;
 function createAnalytics({ db, catalog, registry = null, pool = null, clock = { now: () => Date.now() }, fidelity = null }) {
     const cache = new Map();
-    async function estimate(query) {
+    async function estimate(query, catalogData = null) {
         const model = query.model;
         if (typeof model !== 'string' || !model || model.length > 256) throw new AiError(422, 'input.invalid', 'model is required');
         const effort = checkEffort(query.effort || 'medium');
@@ -16,7 +16,7 @@ function createAnalytics({ db, catalog, registry = null, pool = null, clock = { 
         const key = JSON.stringify([model, effort, kind, input]);
         const hit = cache.get(key);
         if (hit && hit.until > clock.now()) return hit.value;
-        const data = await catalog.models({ days: 7 });
+        const data = catalogData || await catalog.models({ days: 7 });
         const prices = [];
         for (const m of data.models || []) for (const o of m.offers || []) {
             if (![m.slug, m.canonical, o.model, `${o.provider}/${o.model}`].includes(model) || !o.price) continue;
@@ -85,26 +85,34 @@ function createAnalytics({ db, catalog, registry = null, pool = null, clock = { 
         if (fidelity && typeof fidelity.read === 'function') {
             try { fidelityMap = await fidelity.read() || new Map(); } catch { fidelityMap = new Map(); }
         }
-        const byModel = new Map();
+        const byOffer = new Map();
         for (const [key, v] of fidelityMap) {
-            const model = String(key).split('\0')[1] || String(key);
-            if (!model || !v || v.score == null) continue;
-            const cur = byModel.get(model);
-            if (!cur || (v.n || 0) > cur.n) byModel.set(model, { score: v.score, n: v.n || 0 });
+            const raw = String(key);
+            const sep = raw.indexOf('\0');
+            const provider = sep >= 0 ? raw.slice(0, sep).trim().toLowerCase() : '';
+            const model = sep >= 0 ? raw.slice(sep + 1).trim().toLowerCase() : raw.trim().toLowerCase();
+            if (!provider || !model || !v || v.score == null) continue;
+            const pairKey = `${provider}\0${model}`;
+            const cur = byOffer.get(pairKey);
+            if (!cur || (v.n || 0) > cur.n) byOffer.set(pairKey, { provider, model, score: v.score, n: v.n || 0 });
         }
-        const models = [...byModel.keys()].sort().slice(0, 25);
+        const offers = [...byOffer.values()].sort((a, b) => a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model)).slice(0, 25);
+        const catalogData = await catalog.models({ days: 7 });
         const points = [];
         let unmatched = 0;
-        for (const model of models) {
+        for (const pair of offers) {
             for (const effort of ['low', 'medium', 'high', 'max']) {
-                const est = await estimate({ model, effort }).catch(() => null);
+                // Constrain both the provider and endpoint through the cost join: a score and a cost from
+                // different providers for the same bare model are not one measurement.
+                const est = await estimate({ model: `${pair.provider}/${pair.model}`, effort }, catalogData).catch(() => null);
                 if (!est || est.low_usd == null) { unmatched++; continue; }
-                points.push({ model, effort, quality_score: byModel.get(model).score, fidelity_n: byModel.get(model).n,
+                points.push({ provider: pair.provider, model: pair.model, effort,
+                    quality_score: pair.score, fidelity_n: pair.n,
                     cost_low_usd: est.low_usd, cost_high_usd: est.high_usd, receipts_n: est.n });
             }
         }
-        return { points, basis: { window_days: 30, fidelity_models: byModel.size, models_considered: models.length,
-            unmatched_points: unmatched, note: 'a point needs both a Bench fidelity score and >=20 receipts in 30 days' } };
+        return { points, basis: { window_days: 30, fidelity_models: byOffer.size, models_considered: offers.length,
+            unmatched_points: unmatched, note: 'a point needs both a Bench fidelity score and >=20 receipts for the same provider and model in 30 days' } };
     }
 
     return { estimate, ladder, curves };
