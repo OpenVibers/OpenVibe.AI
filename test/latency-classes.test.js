@@ -212,7 +212,7 @@ t.test('a caller that waits gets its answer inside the wait: a Flex tier slower 
     const seen = [];
     upHandler(async (body) => {
         seen.push(body.service_tier || null);
-        if (body.service_tier === 'flex') await new Promise((r) => setTimeout(r, 13000));   // slower than the Flex budget
+        if (body.service_tier === 'flex') await new Promise((r) => setTimeout(r, 1600));   // slower than the Flex budget
         return body.messages ? { choices: [{ message: { role: 'assistant', content: '{"title":"Konami","code":["up","down","left","right","a"],"clues":["one","two","three"]}' }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 100 } } : {};
     });
     const all = token('all', ALL);
@@ -356,8 +356,8 @@ const INTERACTIVE = ['chat.global', 'chat.member.reply', 'chat.member.turn', 'ch
     'games.generate_lore', 'space.app.ask', 'space.app.build', 'wiki.generate_page', 'news.compare_perspectives'];
 
 t.test('the workflows that wait in the background are the ones the plan names', async () => {
-    const h = await boot({ env: { AI_STUB_FALLBACK: 'false' } });
-    try {
+    const { h } = await flexHarness();
+    {
         const templates = new Map((await h.registry.listTemplates()).map((x) => [x.key, x]));
         const classOf = async (wf) => {
             const llm = (wf.steps || []).find((s) => s.kind === 'llm');
@@ -392,7 +392,7 @@ t.test('the workflows that wait in the background are the ones the plan names', 
                 }
             }
         }
-    } finally { await h.stop(); }
+    }
 });
 
 t.run();
