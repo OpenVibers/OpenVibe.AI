@@ -9,7 +9,7 @@ const subject='usr_01ARZ3NDEKTSV4RRFFQ69G5FAV';
 const user=role=>token('person',[],{actorType:'user',sub:subject,extra:{subject_id:subject,role}});
 const c=model=>({model,source:'openvibe'});
 t.test('catalogue, personal isolation and admin role gate',async()=>{
- h=await boot({dir:tmpDir()});
+ h=await boot({dir:tmpDir(),fetchImpl:async()=>({ok:false})});
  let r=await request(h.base,'GET','/api/v1/tasks');assert.equal(r.status,200,r.text);assert(r.body.tasks.some(t=>t.name==='design.icon'));assert(r.body.tasks.some(t=>t.name==='design.name_effect'&&t.kind==='code'),'the name effect maker has its task');
  const changelogTask=r.body.tasks.find(t=>t.name==='blog.changelog.tag');assert.equal(changelogTask.workflow,'blog.changelog.tag');
  // 12-13: a member's blog draft runs on the model they choose (Blog plan B4).
@@ -152,5 +152,159 @@ t.test('a Report that never answers in time holds no sheet up: 300 ms at most on
  const ok=createRatings({clock:{now:()=>now},firstWaitMs:300,fetchImpl:async()=>({ok:true,json:async()=>({rows:[{id:'a/b'}]})})});
  assert.deepEqual((await ok()).map((r)=>r.id),['a/b'],'a quick Report is used at once');
 });
+t.test('writing categories route from measured evidence, owner settings, then task built-ins', async () => {
+ let measured = 'test/measured-writing';
+ let now = 100000;
+ let prefs = null;
+ const owner = user('owner'), route = '/api/v1/admin/category-defaults';
+ for (const [tok, status] of [[undefined,401],[user('user'),403],[svc,403]]) {
+  const denied = await request(h.base,'PUT',route,{tok,headers:{'Sec-Fetch-Site':'same-origin'},body:{defaults:{writing:{model:'test/owner',quality:'max'}}}});
+  assert.equal(denied.status,status,denied.text);
+ }
+ const saved = await request(h.base,'PUT',route,{tok:owner,body:{defaults:{writing:{model:'test/owner',quality:'max'}}}});
+ assert.equal(saved.status,200,saved.text);
+ const own = await request(h.base,'GET',route,{tok:owner});
+ assert.equal(own.body.defaults.writing.model,'test/owner');
+ const publicBoard=await request(h.base,'GET','/api/v1/task-categories');
+ const writing=publicBoard.body.categories.find((row)=>row.category==='writing');
+ assert.deepEqual([writing.model,writing.quality,writing.source],['test/owner','max','owner']);
+ assert(writing.tasks.includes('blog.draft_post'));
+ assert(!Object.hasOwn(writing,'updated_by'));
+ const store = createChoices({
+  db:h.db, registry:h.registry, preferences:{get:async()=>prefs}, clock:{now:()=>now},
+  categoryModel:async(category)=>category==='writing' && measured?{model:measured,elo:1600,games:20}:null,
+ });
+ const name = 'blog.draft_post';
+ const r = await store.resolve(name);
+ assert.deepEqual([r.task.category,r.why,r.choice.model,r.quality],['writing','category','test/measured-writing','max']);
+ assert.equal((await store.resolve('blog.devblog.write')).task.category,'writing');
+ assert.equal((await store.resolve('content.devblog')).task.category,'writing');
+ measured = null;
+ assert.equal((await store.resolve(name)).choice.model,'test/owner');
+ assert.equal((await store.resolve(name,{choice:c('run/model')})).why,'run');
+ await store.save(subject,name,c('personal/model'));
+ assert.equal((await store.resolve(name,{subject})).choice.model,'personal/model');
+ const next = await request(h.base,'PUT',route,{tok:owner,body:{defaults:{writing:{model:'test/new',quality:'high'}}}});
+ assert.equal(next.status,200,next.text);
+ assert.equal((await store.resolve(name)).choice.model,'test/owner');
+ now += 60000;
+ assert.equal((await store.resolve(name)).choice.model,'test/new');
+ const row = await h.db.prepare("SELECT metadata FROM audit_log WHERE action = 'category.defaults' AND target_id = 'writing' ORDER BY id DESC LIMIT 1").get();
+ const {before,after} = typeof row.metadata==='string'?JSON.parse(row.metadata):row.metadata;
+ assert.deepEqual([before.model,after.model],['test/owner','test/new']);
+ const updated = await request(h.base,'POST','/api/v1/tasks',{tok:svc,body:{name:'design.review',kind:'code',category:'coding',tags:['review'],sentence:'Review a code diff.',default:c('openvibe/auto')}});
+ assert.deepEqual([updated.body.task.category,updated.body.task.tags],['coding',['review']]);
+ const ownerTask={signed_in:c('task/owner'),signed_out:c('task/guest')};
+ await store.putDefaults({defaults:[{task:name,value:ownerTask}]},subject);
+ const second='usr_01ARZ3NDEKTSV4RRFFQ69G5FAW';
+ assert.equal((await store.resolve(name,{subject:second})).choice.model,'task/owner');
+ prefs={defaults:{text:'personal/kind'}};
+ assert.equal((await store.resolve(name,{subject:second})).choice.model,'personal/kind');
+ assert.equal((await store.resolve(name,{subject})).choice.model,'personal/model');
+});
+t.test('category ratings require category evidence and an eligible managed deployment', async () => {
+ const {createCategoryModel}=require('../server/choices/ratings');
+ const asked=[];
+ const model=createCategoryModel({
+  clock:{now:()=>100000},
+  registry:{listProviders:async()=>[{key:'managed',status:'active',provider_access:'AUTHORIZED_WHOLESALE',metadata:{}}]},
+  catalog:{models:async()=>({models:[
+   {canonical:'test/writer',offers:[{provider:'managed'}]},
+   {canonical:'test/coder',offers:[{provider:'managed'}]},
+  ]})},
+  fetchImpl:async(url)=>{
+   const category=new URL(url).searchParams.get('category');asked.push(category);
+   return {ok:true,json:async()=>({board:{rows:[
+    {category:'all',subject:'test/writer',games:100,elo:2200},
+    {category,subject:'test/unavailable',games:100,elo:2100},
+    {category,subject:'test/writer',games:8,elo:2050},
+    {category,subject:category==='writing'?'test/writer':'test/coder',games:20,elo:1600},
+   ]}})};
+  },
+ });
+ assert.deepEqual(await model('writing'),{model:'test/writer',elo:1600,games:20});
+ assert.deepEqual(await model('writing'),{model:'test/writer',elo:1600,games:20});
+ assert.deepEqual(await model('coding'),{model:'test/coder',elo:1600,games:20});
+ assert.equal(await model('image'),null);
+ assert.deepEqual(asked,['writing','code']);
+});
+t.test('tag-only registration retains an explicit category until the caller changes it', async () => {
+ const route='/api/v1/tasks';
+ const spec={name:'design.color_notes',kind:'text',sentence:'Describe the selected colors.',default:c('openvibe/auto')};
+ const created=await request(h.base,'POST',route,{tok:svc,body:{...spec,category:'reasoning',tags:['initial']}});
+ assert.equal(created.status,200,created.text);
+ const updated=await request(h.base,'POST',route,{tok:svc,body:{...spec,tags:['accessible']}});
+ assert.equal(updated.status,200,updated.text);
+ assert.deepEqual([updated.body.task.category,updated.body.task.tags],['reasoning',['accessible']]);
+ const recategorized=await request(h.base,'POST',route,{tok:svc,body:{...spec,category:'chat'}});
+ assert.equal(recategorized.status,200,recategorized.text);
+ assert.deepEqual([recategorized.body.task.category,recategorized.body.task.tags],['chat',['accessible']]);
+ const inferred={...spec,name:'design.inferred_notes'};
+ const inferredCreate=await request(h.base,'POST',route,{tok:svc,body:{...inferred,tags:['chat']}});
+ assert.equal(inferredCreate.body.task.category,'chat');
+ const inferredUpdate=await request(h.base,'POST',route,{tok:svc,body:{...inferred,tags:['reasoning']}});
+ assert.equal(inferredUpdate.body.task.category,'reasoning');
+});
+t.test('failed Bench refreshes cannot extend the useful life of a rating', async () => {
+ const {createCategoryModel}=require('../server/choices/ratings');
+ let now=100000, state='first', reads=0;
+ const model=createCategoryModel({
+  clock:{now:()=>now},
+  registry:{listProviders:async()=>[{key:'managed',status:'active',provider_access:'AUTHORIZED_WHOLESALE',metadata:{}}]},
+  catalog:{models:async()=>({models:['first','second'].map(id=>({canonical:'test/'+id,offers:[{provider:'managed'}]}))})},
+  fetchImpl:async()=>{
+   reads++;
+   if (state==='offline') throw new Error('Bench is unavailable');
+   if (state==='malformed') return {ok:true,json:async()=>({board:{rows:null}})};
+   return {ok:true,json:async()=>({board:{rows:[{category:'writing',subject:'test/'+state,games:40,elo:1600}]}})};
+  },
+ });
+ const flush=()=>new Promise(resolve=>setImmediate(resolve));
+ assert.equal((await model('writing')).model,'test/first');
+ state='offline';
+ for (let i=0;i<14;i++) {
+  now+=60000;
+  assert.equal((await model('writing')).model,'test/first','a recent measurement survives a transient outage');
+  await flush();
+ }
+ state='malformed';
+ now+=60000;
+ assert.equal(await model('writing'),null,'the last successful measurement has expired');
+ await flush();
+ assert.equal(await model('writing'),null,'malformed success does not extend the age');
+ await model('writing');
+ assert.equal(reads,16,'an unavailable board still backs off between reads');
+ state='second';
+ now+=60000;
+ assert.equal(await model('writing'),null,'a refresh does not serve stale measurements while it runs');
+ await flush();
+ assert.equal((await model('writing')).model,'test/second','the next measured result restores routing');
+});
+
+t.test('max effort preserves Wiki and classifier caps while extending Blog draft defaults', async () => {
+ const {wrapPool}=require('../server/effort/pool');
+ const {llmOutputLimit}=require('../server/workflows/engine');
+ const sent=[];
+ const pool=wrapPool({execute:async(route,operation,req)=>{sent.push(req);return {}; }});
+ const store=createChoices({db:h.db,registry:h.registry});
+ const classifier=await store.resolve('blog.changelog.tag');
+ assert.equal(classifier.max_cost_usd,0.1);
+ const context={taskChoice:{...(await store.resolve('blog.draft_post')),quality:'max'},effortPolicy:{effort_resolved:'max'}};
+ const wiki={...context,taskChoice:{...(await store.resolve('wiki.article.write')),quality:'max'}};
+ await pool.execute({},'generate',{maxTokens:64},wiki);
+ await pool.execute({},'generate',{maxTokens:800},wiki);
+ await pool.execute({},'generate',{maxTokens:2200},{...context,taskChoice:{...classifier,quality:'max'}});
+ assert.deepEqual(sent.map(({effort,maxTokens})=>[effort,maxTokens]),[['max',64],['max',800],['max',2200]]);
+ const limit=(workflow,input={},prepared={},ctx=context)=>llmOutputLimit(workflow,input,prepared,{max_tokens:6000},{},ctx);
+ for(const workflow of ['blog.draft_post','content.devblog']){
+    assert.equal(limit(workflow),16000);
+    assert.equal(limit(workflow,{max_tokens:64}),64);
+    assert.equal(limit(workflow,{max_tokens:64},{max_tokens:500}),64);
+    assert.equal(limit(workflow,{},{max_tokens:500}),500);
+    assert.equal(limit(workflow,{},{},{...context,effortPolicy:{effort_resolved:'low'}}),6000);
+ }
+ assert.equal(classifier.task.category,'chat');
+});
+
 t.test('finish',async()=>h.stop());
 t.run();
