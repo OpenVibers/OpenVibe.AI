@@ -20,53 +20,73 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
     }
 
     /**
-     * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx })
-     * -> { json, provider, model, tokens_in, tokens_out, cost_usd, ms, route, synthetic }
+     * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx, retry, prefer, exclude })
+     * -> { json, provider, model, tokens_in, tokens_out, cost_usd, ms, route, synthetic, offers }
+     *
+     * cost_usd and the token counts cover every attempt of the call, the unusable first answer included, and so does a
+     * thrown error: err.cost_usd is what the call spent before it failed, err.offers ('provider:model') the offers that
+     * wrote for it. A caller that owns its own retry passes retry: false and names those offers in exclude
+     * (ctx.excludeOffers): the pool never asks them again, or fails provider.no_other_offer before spending anything.
      */
-    async function call({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null }) {
+    async function call({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null, exclude = null }) {
         const route = await routeFor(routeKey);
-        const req = {
-            system: system ? [{ text: system, cache: true }] : [],
-            messages: [{ role: 'user', content: user }],
-            image,
-            json: schema ? { name: schemaName, schema, strict: false } : null,
-            maxTokens: Math.max(64, Math.min(8000, maxTokens)),
-            temperature,
-            // A soft preference for one offer (provider/model): the pool honours it when it is healthy, within the
-            // price ceiling and able to do the job, and says so; otherwise it picks as usual (providers/task.js).
-            ...(prefer ? { prefer } : {}),
-            timeoutMs: route.timeout_ms || 90000,
-            cacheKey: null,
-        };
+        const spent = { cost: 0, tokensIn: 0, tokensOut: 0, offers: [] };
+        const excludeOffers = [...(Array.isArray(ctx.excludeOffers) ? ctx.excludeOffers : []), ...(Array.isArray(exclude) ? exclude : [])].map(String);
         const t0 = clock.now();
-        const exec = await pool.execute(route, 'chat', req, {
-            ...ctx, routeKey: route.key, routeVersion: route.version, promptHash: sha256({ s: system, u: user, i: image ? 1 : 0 }),
-            ...(signal ? { signal } : {}),
-        });
-        const text = exec.result.text || '';
-        let json = exec.result.json || null;
-        if (!json) json = parseJsonLoose(text);
-        let valid = json && (!schema || schemas.validate(schema, json).valid);
-        if (!valid && retry) {
-            const problem = json ? schemas.validate(schema, json).errors.map((e) => `${e.path} ${e.message}`).join('; ') : 'the answer was not JSON';
-            // Asked again with what was wrong, and by another model first: the same model tended to repeat the same
-            // mistake (12-05: 3 of 11 deep dives failed output.invalid after its own retry).
-            const avoidOffers = [...(ctx.avoidOffers || []), ...(exec.provider ? [`${exec.provider}:${exec.model || ''}`] : [])];
-            const again = await call({
-                routeKey, system, user: `${user}\n\nYour previous answer was not valid (${problem.slice(0, 400)}). Answer again with only the JSON object the instructions name, nothing before or after it.`,
-                image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx: { ...ctx, avoidOffers }, retry: false, prefer,
-            });
-            return again;
-        }
-        if (!valid) {
+        let ask = user, temp = temperature, avoidOffers = Array.isArray(ctx.avoidOffers) ? ctx.avoidOffers : [];
+        for (let attempt = 1; ; attempt++) {
+            const req = {
+                system: system ? [{ text: system, cache: true }] : [],
+                messages: [{ role: 'user', content: ask }],
+                image,
+                json: schema ? { name: schemaName, schema, strict: false } : null,
+                maxTokens: Math.max(64, Math.min(8000, maxTokens)),
+                temperature: temp,
+                // A soft preference for one offer (provider/model): the pool honours it when it is healthy, within the
+                // price ceiling and able to do the job, and says so; otherwise it picks as usual (providers/task.js).
+                ...(prefer ? { prefer } : {}),
+                timeoutMs: route.timeout_ms || 90000,
+                cacheKey: null,
+            };
+            let exec;
+            try {
+                exec = await pool.execute(route, 'chat', req, {
+                    ...ctx, ...(avoidOffers.length ? { avoidOffers } : {}), ...(excludeOffers.length ? { excludeOffers } : {}),
+                    routeKey: route.key, routeVersion: route.version, promptHash: sha256({ s: system, u: ask, i: image ? 1 : 0 }),
+                    ...(signal ? { signal } : {}),
+                });
+            } catch (err) {
+                throw withSpend(err, spent, offersTried(err));
+            }
+            const offer = exec.provider ? `${exec.provider}:${exec.model || ''}` : null;
+            spent.cost += Number(exec.cost) || 0;
+            spent.tokensIn += (exec.usage && exec.usage.input) || 0;
+            spent.tokensOut += (exec.usage && exec.usage.output) || 0;
+            if (offer && !spent.offers.includes(offer)) spent.offers.push(offer);
+            const text = exec.result.text || '';
+            let json = exec.result.json || null;
+            if (!json) json = parseJsonLoose(text);
+            const valid = json && (!schema || schemas.validate(schema, json).valid);
+            if (valid) {
+                return {
+                    json, provider: exec.provider || null, model: exec.model || null,
+                    tokens_in: spent.tokensIn, tokens_out: spent.tokensOut,
+                    cost_usd: spent.cost, ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic), offers: [...spent.offers],
+                };
+            }
+            if (attempt === 1 && retry) {
+                const problem = json ? schemas.validate(schema, json).errors.map((e) => `${e.path} ${e.message}`).join('; ') : 'the answer was not JSON';
+                // Asked again with what was wrong, and by another model first: the same model tended to repeat the same
+                // mistake (12-05: 3 of 11 deep dives failed output.invalid after its own retry). The first answer's cost
+                // stays on this call.
+                ask = `${user}\n\nYour previous answer was not valid (${problem.slice(0, 400)}). Answer again with only the JSON object the instructions name, nothing before or after it.`;
+                temp = 0.1;
+                if (offer) avoidOffers = [...avoidOffers, offer];
+                continue;
+            }
             const errors = json ? schemas.validate(schema, json).errors : [{ path: '/', message: 'not JSON' }];
-            throw new AiError(502, 'output.invalid', `the model answered a shape the deep dive cannot use: ${errors.map((e) => `${e.path} ${e.message}`).slice(0, 4).join('; ')}`);
+            throw withSpend(new AiError(502, 'output.invalid', `the model answered a shape the deep dive cannot use: ${errors.map((e) => `${e.path} ${e.message}`).slice(0, 4).join('; ')}`), spent, []);
         }
-        return {
-            json, provider: exec.provider || null, model: exec.model || null,
-            tokens_in: (exec.usage && exec.usage.input) || 0, tokens_out: (exec.usage && exec.usage.output) || 0,
-            cost_usd: Number(exec.cost) || 0, ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic),
-        };
     }
 
     /**
@@ -84,6 +104,23 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
     }
 
     return { call, embed, routeFor };
+}
+
+/** The offers that wrote for a failed pool request (not the ones it skipped), as 'provider:model'. */
+function offersTried(err) {
+    const attempts = err && err.extra && err.extra.explain && Array.isArray(err.extra.explain.attempts) ? err.extra.explain.attempts : [];
+    return attempts.filter((a) => a && a.provider && a.status && a.status !== 'skipped').map((a) => `${a.provider}:${a.model || ''}`);
+}
+
+/** The error, carrying what the call spent before it (err.cost_usd) and the offers that wrote for it (err.offers). */
+function withSpend(err, spent, more) {
+    const e = err instanceof Error ? err : new Error(String(err));
+    const offers = [...new Set([...spent.offers, ...more])];
+    try {
+        e.cost_usd = spent.cost;
+        e.offers = offers;
+    } catch { /* a frozen error keeps its own fields */ }
+    return e;
 }
 
 module.exports = { createLlm };

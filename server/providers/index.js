@@ -1970,6 +1970,15 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             throw new AiError(400, 'input.invalid', 'a routing plan covers the network router only: not a personal key, own keys, a task choice or community capacity');
         if (ctx.compatRouting && (ctx.credential || ctx.byok || ctx.selfPreferences?.only_my_keys))
             throw new AiError(400, 'input.invalid', 'Provider routing cannot be combined with an explicit credential or only_my_keys');
+        // A caller retrying on another writer names the offers that already wrote for it (ctx.excludeOffers,
+        // 'provider:model', or 'provider:' for every model of a provider). Unlike avoidOffers they are never asked
+        // again: the request goes to another eligible offer or fails with provider.no_other_offer before anything is
+        // spent. A named key or a task choice is a single writer, so it has no other one.
+        const excluded = new Set(Array.isArray(ctx.excludeOffers) ? ctx.excludeOffers.map(String).filter((x) => x.includes(':')) : []);
+        const isExcluded = (provider, ...models) => excluded.size > 0 && (excluded.has(`${provider}:`) || models.some((m) => m && excluded.has(`${provider}:${m}`)));
+        const noOtherOffer = (extra) => new AiError(503, 'provider.no_other_offer', 'no other eligible offer can answer this request', extra);
+        if (excluded.size && !ctx.planOnly && (ctx.credential || (ctx.taskChoice && !ctx.routePin))) throw noOtherOffer();
+        let excludedSkipped = 0;
         if (ctx.taskChoice && !ctx.routePin) return require('../choices/execute').executeChoice({ execute, registry, poolRates: rateCardsFor, maxAttempts: config.providerRetries + 1, route, operation, req, ctx });
         const contentPolicy = ctx.contentPolicy || 'standard';
         const refuseFloor = (r) => new AiError(403, 'policy.floor_refused', r.detail, { rule: r.rule, policy: contentPolicy });
@@ -2060,6 +2069,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     } else {
                         pick = { model: prefer.model, why: 'your own ' + cred.provider + ' key, with the model you asked for' };
                     }
+                }
+                if (isExcluded(cred.provider, pick.model)) {
+                    excludedSkipped += 1;
+                    selfAttempts.push({ key: paidByOf(cred), provider: cred.provider, model: pick.model, why: 'your own key', status: 'skipped', error: 'excluded' });
+                    continue;
                 }
                 const key = paidByOf(cred);
                 try {
@@ -2447,6 +2461,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // The provider's own traits, checked before the call: a class it does not offer, a person's
             // private data it would train on or retain, or a concurrency cap already reached. Each is a
             // skip with its reason, never an error: the next offer answers.
+            if (isExcluded(c.provider, c.model, model)) {
+                excludedSkipped += 1;
+                tried.push({ provider: c.provider, skipped: 'excluded' });
+                attempts.push({ key: 'openvibe', provider: c.provider, model, why: 'it already wrote for this request', status: 'skipped', error: 'excluded' });
+                continue;
+            }
             const traitRow = p && model ? await registry.getModel(p.key, model) : null;
             if (p && !traits.latencyAllows(p, traitRow, latencyClass, 'standard', { allowLimitedInteractive, allowFlexInteractive })) {
                 statFor(c.provider).skipped++;
@@ -2812,6 +2832,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 ? `this run has no payer, so its free allowance may use only ${allowed}${cap}; the model it needs is outside that. Use your own key, or run with your own token so your Balance pays.`
                 : `this run has no payer, so its free allowance may use models up to $${freeCeiling} per 1M output tokens; the model it needs is dearer. Use your own key, or run with your own token so your Balance pays.`;
             throw new AiError(402, 'billing.payer_required', detail, { tried, explain });
+        }
+        if (attemptsMade === 0 && excludedSkipped) {
+            explain.reasons = [...(explain.reasons || []), 'every eligible offer already wrote for this request'];
+            throw noOtherOffer({ tried, explain });
         }
         explain.reasons = [...(explain.reasons || []), 'no provider on this route could answer'];
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
