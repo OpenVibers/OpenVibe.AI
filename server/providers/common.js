@@ -93,6 +93,30 @@ function insufficientBalance(err) {
     return BALANCE_RE.test(`${code} ${message}`);
 }
 
+/**
+ * An upstream that echoes the key back (in its error text, or in the body it answered) never gets it into a thrown
+ * error: the message, the stack and the saved body each have the key replaced with [redacted]. The body is kept, so
+ * a balance or quota answer is still recognised. Used by every adapter that sends a key it was given.
+ */
+function scrubKey(err, apiKey) {
+    const key = apiKey ? String(apiKey) : '';
+    if (!key || !err || typeof err !== 'object') return err;
+    const mark = '[redacted]';
+    const clean = (s) => s.split(key).join(mark);
+    if (typeof err.message === 'string' && err.message.includes(key)) err.message = clean(err.message);
+    if (typeof err.stack === 'string' && err.stack.includes(key)) err.stack = clean(err.stack);
+    if (err.body != null) {
+        let text;
+        try { text = JSON.stringify(err.body); } catch { text = null; }
+        const inJson = JSON.stringify(key).slice(1, -1);
+        if (text == null) err.body = null;
+        else if (text.includes(inJson)) {
+            try { err.body = JSON.parse(text.split(inJson).join(mark)); } catch { err.body = null; }
+        }
+    }
+    return err;
+}
+
 /** Transient failures get one more try on the same provider (Live's rule). */
 function retryable(e) {
     if (!e) return false;
@@ -132,4 +156,4 @@ function schemaInstruction(json) {
 
 module.exports = {
     AGENT,
-    schemaInstruction, ProviderError, deadline, describeAbort, postJson, getJson, retryable, approxTokens, estimateUsage, sleep, insufficientBalance };
+    schemaInstruction, ProviderError, scrubKey, deadline, describeAbort, postJson, getJson, retryable, approxTokens, estimateUsage, sleep, insufficientBalance };

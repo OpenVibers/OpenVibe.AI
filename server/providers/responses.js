@@ -12,7 +12,7 @@
  * step-down json_schema -> json_object -> prose for gateways that lack it. No embeddings or
  * transcription: those stay with the `openai` kind.
  */
-const { ProviderError, postJson, schemaInstruction } = require('./common');
+const { ProviderError, postJson, schemaInstruction, scrubKey } = require('./common');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
 const { toStrict } = require('./strict-schema');
@@ -70,15 +70,6 @@ function outputText(j) {
     }
     if (!parts.length && typeof j.output_text === 'string') parts.push(j.output_text);
     return parts.join('').trim();
-}
-
-/** An upstream that echoes the bearer key back in its error body never gets it into a thrown error. */
-function scrubKey(err, apiKey) {
-    if (!apiKey || !(err instanceof ProviderError)) return err;
-    if (err.message.includes(apiKey)) err.message = err.message.split(apiKey).join('[redacted]');
-    if (typeof err.stack === 'string' && err.stack.includes(apiKey)) err.stack = err.stack.split(apiKey).join('[redacted]');
-    if (err.body && JSON.stringify(err.body).includes(apiKey)) err.body = null;
-    return err;
 }
 
 function createResponsesProvider(record, { apiKey = '', fetchImpl = globalThis.fetch } = {}) {

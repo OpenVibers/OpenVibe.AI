@@ -18,7 +18,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction } = require('./common');
+const { AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction, scrubKey } = require('./common');
 const { sseEvents, createAccumulator } = require('./stream');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
@@ -389,18 +389,23 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         };
     }
 
+    // An upstream that echoes the key back (an "Incorrect API key provided: sk-…" refusal, a gateway's raw error page)
+    // never gets it into a thrown error, from any operation: the same scrub as the Responses adapter.
+    const keyless = (fn) => async (req) => {
+        try { return await fn(req); } catch (e) { throw scrubKey(e, apiKey); }
+    };
     const adapter = {
         key: record.key,
         kind: 'openai',
         // complete is the chat endpoint as the caller wrote it: any upstream that chats completes; tools are declared.
         supports: (feature) => caps.has(feature) || (feature === 'complete' && caps.has('chat')),
-        chat,
-        complete,
-        embed,
-        transcribe,
-        image: images,
+        chat: keyless(chat),
+        complete: keyless(complete),
+        embed: keyless(embed),
+        transcribe: keyless(transcribe),
+        image: keyless(images),
     };
-    for (const op of TEXT_OPS) if (op !== 'chat') adapter[op] = chat;   // the engine shapes the prompt per operation
+    for (const op of TEXT_OPS) if (op !== 'chat') adapter[op] = adapter.chat;   // the engine shapes the prompt per operation
     return effortPolicy.wrapAdapter(adapter, { ...record, base_url: baseUrl });
 }
 
