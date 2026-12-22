@@ -20,17 +20,22 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
     }
 
     /**
-     * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx, retry, prefer, exclude })
+     * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx, retry, prefer, exclude, maxCostUsd })
      * -> { json, provider, model, tokens_in, tokens_out, cost_usd, ms, route, synthetic, offers }
      *
      * cost_usd and the token counts cover every attempt of the call, the unusable first answer included, and so does a
-     * thrown error: err.cost_usd is what the call spent before it failed, err.offers ('provider:model') the offers that
-     * wrote for it. A caller that owns its own retry passes retry: false and names those offers in exclude
-     * (ctx.excludeOffers): the pool never asks them again, or fails provider.no_other_offer before spending anything.
+     * thrown error: err.cost_usd is what the call is known to have spent before it failed (the pool's failed attempts
+     * included), err.spend_unresolved that an attempt may have been billed with no known cost, and err.offers the
+     * offers that wrote for it, as the pool's stable 'provider:model' (never the name a provider answered with). A
+     * caller that owns its own retry passes retry: false, which is then one provider call (no pool retry or fallback
+     * behind its back), and names those offers in exclude (ctx.excludeOffers): the pool never asks them again, or fails
+     * provider.no_other_offer before spending anything. maxCostUsd is what the call may spend in all: each attempt is
+     * capped by what is left of it, and after an unresolved attempt nothing more is asked.
      */
-    async function call({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null, exclude = null }) {
-        const route = await routeFor(routeKey);
-        const spent = { cost: 0, tokensIn: 0, tokensOut: 0, offers: [] };
+    async function call({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null, exclude = null, maxCostUsd = null }) {
+        const spent = { cost: 0, tokensIn: 0, tokensOut: 0, offers: [], unresolved: false };
+        const route = await routeFor(routeKey).catch((err) => { throw withSpend(err, spent, []); });   // nothing spent yet
+        const ceiling = maxCostUsd != null && Number.isFinite(Number(maxCostUsd)) ? Math.max(0, Number(maxCostUsd)) : null;
         const excludeOffers = [...(Array.isArray(ctx.excludeOffers) ? ctx.excludeOffers : []), ...(Array.isArray(exclude) ? exclude : [])].map(String);
         const t0 = clock.now();
         let ask = user, temp = temperature, avoidOffers = Array.isArray(ctx.avoidOffers) ? ctx.avoidOffers : [];
@@ -49,16 +54,25 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
                 cacheKey: null,
             };
             let exec;
+            const sink = { failed_usd: 0, unresolved: false };
             try {
                 exec = await pool.execute(route, 'chat', req, {
                     ...ctx, ...(avoidOffers.length ? { avoidOffers } : {}), ...(excludeOffers.length ? { excludeOffers } : {}),
+                    ...(retry === false ? { singleAttempt: true } : {}),
+                    ...(ceiling != null ? { attemptCeilingUsd: Math.max(0, ceiling - spent.cost) } : {}),
+                    spendSink: sink,
                     routeKey: route.key, routeVersion: route.version, promptHash: sha256({ s: system, u: ask, i: image ? 1 : 0 }),
                     ...(signal ? { signal } : {}),
                 });
             } catch (err) {
+                spent.cost += Number(sink.failed_usd) || 0;
+                if (sink.unresolved || timedOut(err)) spent.unresolved = true;
                 throw withSpend(err, spent, offersTried(err));
             }
-            const offer = exec.provider ? `${exec.provider}:${exec.model || ''}` : null;
+            // The pool's attempts that failed before this answer spent too.
+            spent.cost += Number(sink.failed_usd) || 0;
+            if (sink.unresolved) spent.unresolved = true;
+            const offer = exec.offer || (exec.provider ? `${exec.provider}:${exec.model || ''}` : null);
             spent.cost += Number(exec.cost) || 0;
             spent.tokensIn += (exec.usage && exec.usage.input) || 0;
             spent.tokensOut += (exec.usage && exec.usage.output) || 0;
@@ -74,7 +88,8 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
                     cost_usd: spent.cost, ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic), offers: [...spent.offers],
                 };
             }
-            if (attempt === 1 && retry) {
+            // A retry needs room under the ceiling and no attempt of unknown cost.
+            if (attempt === 1 && retry && !spent.unresolved && (ceiling == null || spent.cost < ceiling)) {
                 const problem = json ? schemas.validate(schema, json).errors.map((e) => `${e.path} ${e.message}`).join('; ') : 'the answer was not JSON';
                 // Asked again with what was wrong, and by another model first: the same model tended to repeat the same
                 // mistake (12-05: 3 of 11 deep dives failed output.invalid after its own retry). The first answer's cost
@@ -106,18 +121,30 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
     return { call, embed, routeFor };
 }
 
-/** The offers that wrote for a failed pool request (not the ones it skipped), as 'provider:model'. */
-function offersTried(err) {
-    const attempts = err && err.extra && err.extra.explain && Array.isArray(err.extra.explain.attempts) ? err.extra.explain.attempts : [];
-    return attempts.filter((a) => a && a.provider && a.status && a.status !== 'skipped').map((a) => `${a.provider}:${a.model || ''}`);
+function attemptsOf(err) {
+    return err && err.extra && err.extra.explain && Array.isArray(err.extra.explain.attempts) ? err.extra.explain.attempts : [];
 }
 
-/** The error, carrying what the call spent before it (err.cost_usd) and the offers that wrote for it (err.offers). */
+/** The offers that wrote for a failed pool request (not the ones it skipped), as the pool's stable 'provider:model'. */
+function offersTried(err) {
+    return attemptsOf(err).filter((a) => a && a.provider && a.status && a.status !== 'skipped').map((a) => a.offer || `${a.provider}:${a.model || ''}`);
+}
+
+/** A pool request with an attempt that timed out: it may have been billed with no known cost. */
+function timedOut(err) {
+    return attemptsOf(err).some((a) => a && a.status === 'timeout');
+}
+
+/**
+ * The error, carrying what the call is known to have spent before it (err.cost_usd), whether some of it is unknown
+ * (err.spend_unresolved) and the offers that wrote for it (err.offers).
+ */
 function withSpend(err, spent, more) {
     const e = err instanceof Error ? err : new Error(String(err));
     const offers = [...new Set([...spent.offers, ...more])];
     try {
         e.cost_usd = spent.cost;
+        e.spend_unresolved = Boolean(spent.unresolved);
         e.offers = offers;
     } catch { /* a frozen error keeps its own fields */ }
     return e;

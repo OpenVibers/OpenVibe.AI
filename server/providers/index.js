@@ -1991,6 +1991,42 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const noOtherOffer = (extra) => new AiError(503, 'provider.no_other_offer', 'no other eligible offer can answer this request', extra);
         if (excluded.size && !ctx.planOnly && (ctx.credential || (ctx.taskChoice && !ctx.routePin))) throw noOtherOffer();
         let excludedSkipped = 0;
+        // A caller that owns its own retry and its own budget (Standard Search's answer) may ask for one provider call
+        // (ctx.singleAttempt: no provider retry, no fallback offer, no second key) within what it has left
+        // (ctx.attemptCeilingUsd). Before each attempt the output cap is cut so the attempt's worst case, priced on the
+        // offer's own card with every request byte counted as an input token, fits what is left after the attempts that
+        // already failed; an offer it cannot buy is skipped, and after an attempt whose spend is unknown nothing more is
+        // tried. ctx.spendSink hears what failed attempts spent: failed_usd (an answer came back and was then refused:
+        // the floor, an empty answer, bad vectors) and unresolved (a call that may have been billed with no known cost:
+        // a timeout, a cancellation, a broken stream, a failure with no provider status). All off unless set.
+        const singleAttempt = ctx.singleAttempt === true;
+        const ceilingUsd = ctx.attemptCeilingUsd != null && Number.isFinite(Number(ctx.attemptCeilingUsd)) ? Math.max(0, Number(ctx.attemptCeilingUsd)) : null;
+        const spendSink = ctx.spendSink && typeof ctx.spendSink === 'object' ? ctx.spendSink : null;
+        const failedSpend = { usd: 0, unresolved: false };
+        const noteSpend = (usd, unresolved) => {
+            if (usd > 0) failedSpend.usd += usd;
+            if (unresolved) failedSpend.unresolved = true;
+            if (spendSink) { spendSink.failed_usd = failedSpend.usd; spendSink.unresolved = failedSpend.unresolved; }
+        };
+        let ceilingSkipped = 0;
+        /** The most output tokens an attempt on this offer may ask for within ctx.attemptCeilingUsd: Infinity without one. */
+        async function affordableOutput(provider, model) {
+            if (ceilingUsd == null) return Infinity;
+            const left = ceilingUsd - failedSpend.usd;
+            if (failedSpend.unresolved || !(left > 0) || operation === 'image') return 0;   // an image is priced per image
+            try {
+                const cards = await rateCardsFor(provider, model);
+                if (!cards) return Infinity;   // no card: the attempt is priced at 0 (costOnTier)
+                const input = Buffer.byteLength(JSON.stringify(req) || '');
+                const base = await costOf(provider, model, { input, output: 0 });
+                const perMillion = (await costOf(provider, model, { input, output: 1e6 })) - base;
+                if (!(base < left)) return 0;
+                if (!(perMillion > 0)) return Infinity;
+                return Math.floor(((left - base) * 1e6) / perMillion);
+            } catch { return 0; }   // an offer that cannot be priced is not bought on a ceiling
+        }
+        /** The stable id of an offer, 'provider:model' as the router lists it (never the name a provider answers with). */
+        const offerOf = (provider, model) => `${provider}:${model || ''}`;
         if (ctx.taskChoice && !ctx.routePin) return require('../choices/execute').executeChoice({ execute, registry, poolRates: rateCardsFor, maxAttempts: config.providerRetries + 1, route, operation, req, ctx });
         const contentPolicy = ctx.contentPolicy || 'standard';
         const refuseFloor = (r) => new AiError(403, 'policy.floor_refused', r.detail, { rule: r.rule, policy: contentPolicy });
@@ -2092,7 +2128,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const out = await executeWithCredential(cred, operation, req, { ...ctx, defaultModel: pick.model });
                     const answer = floorOnResult(operation, out.result);
                     if (answer) throw refuseFloor(answer);
-                    const attempts = [...selfAttempts, { key, provider: cred.provider, model: pick.model, why: pick.why, status: 'ok', error: null }];
+                    const attempts = [...selfAttempts, { key, provider: cred.provider, model: pick.model, offer: offerOf(cred.provider, pick.model), why: pick.why, status: 'ok', error: null }];
                     // L37: the preference was honoured when their own key for that provider answered.
                     if (preferState && prefer.provider && String(cred.provider) === prefer.provider) {
                         preferState.honoured = true;
@@ -2101,7 +2137,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         preferState.why = 'your ' + cred.provider + ' key answered instead: you have no key for the one you asked for';
                     }
                     return {
-                        ...out, fallbackUsed: false,
+                        ...out, offer: offerOf(cred.provider, pick.model), fallbackUsed: false,
                         explain: {
                             objective: 'own-keys', reasons: ['your own keys are tried before the network\'s providers'],
                             paid_by: key, selected: `${cred.provider}/${pick.model}`, candidates: [], attempts,
@@ -2112,7 +2148,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     // A breach is the request's, not the key's: never fall back to another provider to get it answered.
                     if (err && err.code === 'policy.floor_refused') throw err;
                     const detail = String(err && (err.detail || err.message) || err).slice(0, 300);
-                    selfAttempts.push({ key, provider: cred.provider, model: pick.model, why: pick.why, status: 'failed', error: detail });
+                    selfAttempts.push({ key, provider: cred.provider, model: pick.model, offer: offerOf(cred.provider, pick.model), why: pick.why, status: 'failed', error: detail });
+                    // One attempt for a caller that owns the retry: the failure goes back to it, never to another key.
+                    if (singleAttempt) throw new AiError(503, 'provider.unavailable', 'the one attempt asked for did not answer', { tried, explain: { objective: 'own-keys', reasons: ['one attempt: the caller retries'], paid_by: key, selected: null, candidates: [], attempts: selfAttempts } });
                 }
             }
             if (prefs.only_my_keys) {
@@ -2127,7 +2165,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // Community placement runs before the catalog pool. A preset with price, privacy, region, or quality
         // rules must use the catalog path so those rules are checked before any offer is called.
         const communityPresetSafe = !ctx.presetPolicy || Object.keys(ctx.presetPolicy).every((key) => key === 'community');
-        if (!ctx.compatRouting && community && ctx.communityOptIn && communityPresetSafe && !ctx.credential && !ctx.byok && !ctx.exact && !ctx.routePin) {
+        if (!ctx.compatRouting && community && ctx.communityOptIn && communityPresetSafe && !ctx.credential && !ctx.byok && !ctx.exact && !ctx.routePin
+            && !excluded.size && ceilingUsd == null && !singleAttempt) {
             // Community capacity is a free-tier source only when the allowlist names it: without that, the
             // ordinary network answers and the skip is named in the explain, never silently used.
             if (freeSources && !allowsCommunity(freeSources)) {
@@ -2442,7 +2481,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             explain.reasons = [`pinned to ${chosen.model ? `${chosen.provider}/${chosen.model}` : chosen.provider} for this run`, ...(explain.reasons || [])];
         }
         // L36 Y7: the fallback chain stops after three providers.
-        const maxAttempts = ordered ? ownerOrder.choices.length : (config.routing && config.routing.maxAttempts) || DEFAULT_MAX_ATTEMPTS;
+        const maxAttempts = singleAttempt ? 1 : ordered ? ownerOrder.choices.length : (config.routing && config.routing.maxAttempts) || DEFAULT_MAX_ATTEMPTS;
         let attemptsMade = 0;
         // BA1: a run that may wait (the 'background' class) looks for capacity that is cheap because it may
         // take minutes: the host's own idle model first, when the route's quality allows it. The provider
@@ -2476,7 +2515,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             if (isExcluded(c.provider, c.model, model)) {
                 excludedSkipped += 1;
                 tried.push({ provider: c.provider, skipped: 'excluded' });
-                attempts.push({ key: 'openvibe', provider: c.provider, model, why: 'it already wrote for this request', status: 'skipped', error: 'excluded' });
+                attempts.push({ key: 'openvibe', provider: c.provider, model, offer: offerOf(c.provider, model), why: 'it already wrote for this request', status: 'skipped', error: 'excluded' });
                 continue;
             }
             const traitRow = p && model ? await registry.getModel(p.key, model) : null;
@@ -2588,6 +2627,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'busy' });
                 continue;
             }
+            // The caller's ceiling (ctx.attemptCeilingUsd): an offer whose worst case does not fit what is left is skipped
+            // before it is claimed, so it never uses up the caller's one attempt.
+            if (ceilingUsd != null && await affordableOutput(c.provider, model) < (Number(req.maxTokens) ? Math.min(64, Number(req.maxTokens)) : 1)) {
+                statFor(c.provider).skipped++;
+                ceilingSkipped += 1;
+                tried.push({ provider: c.provider, skipped: 'over_cost_ceiling' });
+                attempts.push({ key: 'openvibe', provider: c.provider, model, offer: offerOf(c.provider, model), why: chosen || 'the router chose it', status: 'skipped', error: 'over_cost_ceiling' });
+                if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'over_cost_ceiling' });
+                continue;
+            }
             // L36 Y7: the fallback chain stops after three providers.
             if (attemptsMade >= maxAttempts) break;
             attemptsMade += 1;
@@ -2609,7 +2658,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const room = waiting ? Math.max(latency.timeoutMs(latencyClass), Number(route.timeout_ms) || 0) : 0;
             const cap = (outlast || waiting) ? Math.max(own, Number(route.timeout_ms) || 0, room, operation === 'image' ? 600000 : 0) : (own || 600000);
             const timeoutMs = Math.max(1000, Math.min(req.timeoutMs || route.timeout_ms || own || DEFAULT_PROVIDER_TIMEOUT_MS, cap));
-            const retries = ordered ? 0 : config.providerRetries;
+            const retries = (ordered || singleAttempt) ? 0 : config.providerRetries;
             // BA1: the tier this candidate runs on. A background run asks for the cheaper tier the
             // provider sells. A refusal of that tier (a Flex tier with no capacity, or a model that does
             // not serve it) sends the same run once more on the standard tier: the refusal is counted and
@@ -2681,6 +2730,18 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 // OpenRouter's provider routing, from the offer's own settings (only/order/sort, max_price,
                 // data_collection, quantizations): the offer can pin one endpoint exactly.
                 if (attemptRow && attemptRow.metadata && attemptRow.metadata.routing) callReq = { ...callReq, routing: attemptRow.metadata.routing };
+                // The caller's ceiling, before each attempt: what is left after the failed attempts buys this one's output.
+                if (ceilingUsd != null) {
+                    const can = await affordableOutput(c.provider, model);
+                    const asked = Number(callReq.maxTokens) || 0;
+                    if (can < (asked ? Math.min(64, asked) : 1)) {
+                        // A retry of this offer after a failed attempt that spent: nothing more is asked of it.
+                        if (!lastErr) lastErr = new AiError(402, 'budget.ceiling', 'what is left of this request\'s cost ceiling does not cover this attempt');
+                        break;
+                    }
+                    if (operation !== 'embed' && Number.isFinite(can) && (!asked || can < asked)) callReq = { ...callReq, maxTokens: can };
+                }
+                let calling = false, answered = null;
                 try {
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
@@ -2689,7 +2750,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     // too-slow tier gives way to the standard one in time (ctx.flexBudgetMs, server/runs.js).
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
                     const attemptTimeout = flexCapped ? Math.max(1000, Math.min(timeoutMs, Number(ctx.flexBudgetMs))) : timeoutMs;
+                    calling = true;
                     const result = await fn({ ...callReq, ...(onDelta ? { onDelta } : {}), model, signal: ctx.signal, timeoutMs: attemptTimeout });
+                    answered = result;
                     if (operation === 'embed' && (!Array.isArray(result.vectors) || result.vectors.length !== req.input.length
                         || result.vectors.some(v => !Array.isArray(v) || !v.length || v.some(n => typeof n !== 'number' || !Number.isFinite(n)))))
                         throw new ProviderError('embedding response has invalid vectors', { code: 'provider.output' });
@@ -2743,7 +2806,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         preferState.honoured = true;
                         preferState.why = 'the ' + c.provider + ' offer answered, as you asked';
                     }
-                    attempts.push({ key: 'openvibe', provider: c.provider, model: result.model || model, why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: 'ok', error: null });
+                    attempts.push({ key: 'openvibe', provider: c.provider, model: result.model || model, offer: offerOf(c.provider, model), why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: 'ok', error: null });
                     warm.remember(warmSubject(ctx, route), leadingText(req), c.provider, model);
                     explain.attempts = attempts;
                     // The receipt names the model that answered (12-07: local2 was asked for deepseek-flash, a name it has no
@@ -2761,9 +2824,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     explain.service_tier = ranOn;
                     if (wantedTier !== 'standard') explain.requested_tier = wantedTier;
                     if (priced.saved > 0) explain.saved_usd = priced.saved;
-                    return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage, cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
+                    return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, offer: offerOf(c.provider, model), fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage, cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
                 } catch (err) {
                     lastErr = err;
+                    // What this failed attempt spent: an answer that came back is priced on its own usage; a call that
+                    // may have been billed with no answer (no provider status, a gateway timeout, a cancelled or broken
+                    // call) is unresolved. A provider's own error status, or a failure before the call, spent nothing.
+                    if (answered && operation !== 'image') {
+                        const priced = await costOnTier({ providerKey: c.provider, model: answered.model || model, usage: answered.usage || {}, tier: tiers.tierOfAnswer(answered, askedTier), p }).catch(() => null);
+                        if (priced) noteSpend(Number(priced.cost) || 0, false); else noteSpend(0, true);
+                    } else if (answered || (calling && (streamed || (ctx.signal && ctx.signal.aborted)
+                        || !Number.isInteger(err && err.status) || [408, 504, 524].includes(err.status)))) noteSpend(0, true);
                     if (ctx.signal && ctx.signal.aborted) {
                         if (ctx.logRequest) ctx.logRequest({ ...base, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });
                         throw new AiError(409, 'run.cancelled', 'run was cancelled');
@@ -2812,7 +2883,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // failures opens for a doubling backoff, a 429 or a malformed request never opens a circuit.
             const failedAs = await recordFailure(c.provider, model, lastErr);
             tried.push({ provider: c.provider, error: String(lastErr && lastErr.message || lastErr).slice(0, 200), error_class: failedAs && failedAs.class });
-            attempts.push({ key: 'openvibe', provider: c.provider, model: lastErr && lastErr.model || model, why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: lastErr && lastErr.code === 'provider.timeout' ? 'timeout' : 'failed', error: String(lastErr && lastErr.message || lastErr).slice(0, 300), error_class: failedAs && failedAs.class });
+            attempts.push({ key: 'openvibe', provider: c.provider, model: lastErr && lastErr.model || model, offer: offerOf(c.provider, model), why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: lastErr && lastErr.code === 'provider.timeout' ? 'timeout' : 'failed', error: String(lastErr && lastErr.message || lastErr).slice(0, 300), error_class: failedAs && failedAs.class });
             log.warn(`[ai] ${operation} via ${c.provider}/${model || '-'} failed: ${lastErr && lastErr.message}`);
             } finally { releaseProbe(probeHolder); }
         }
@@ -2844,6 +2915,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 ? `this run has no payer, so its free allowance may use only ${allowed}${cap}; the model it needs is outside that. Use your own key, or run with your own token so your Balance pays.`
                 : `this run has no payer, so its free allowance may use models up to $${freeCeiling} per 1M output tokens; the model it needs is dearer. Use your own key, or run with your own token so your Balance pays.`;
             throw new AiError(402, 'billing.payer_required', detail, { tried, explain });
+        }
+        if (ceilingSkipped && !attempts.some((x) => x.key === 'openvibe' && x.status !== 'skipped')) {
+            explain.reasons = [...(explain.reasons || []), 'what is left of the caller\'s cost ceiling buys no eligible offer'];
+            throw new AiError(402, 'budget.ceiling', 'what is left of this request\'s cost ceiling buys no eligible offer', { tried, explain });
         }
         if (attemptsMade === 0 && excludedSkipped) {
             explain.reasons = [...(explain.reasons || []), 'every eligible offer already wrote for this request'];

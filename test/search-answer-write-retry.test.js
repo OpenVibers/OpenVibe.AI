@@ -7,6 +7,8 @@ const assert = require('node:assert/strict');
 const { createSearch } = require('../server/search');
 const { createLlm } = require('../server/deep-dive/llm');
 const { AiError } = require('../server/util');
+const { createProviderPool } = require('../server/providers');
+const { load } = require('../server/config');
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
 const ok = (name) => console.log(`  ✓ ${name}`);
@@ -32,7 +34,7 @@ const fail = (code) => Object.assign(new Error(code), { code });
     const llm = { call: async (req) => {
         if (req.schemaName === 'search_variants') throw fail('upstream_error');
         if (req.schemaName === 'search_answer') {
-            writes.push({ prefer: req.prefer || null, user: req.user, retry: req.retry, exclude: req.exclude || [] });
+            writes.push({ prefer: req.prefer || null, user: req.user, retry: req.retry, exclude: req.exclude || [], maxCostUsd: req.maxCostUsd });
             return behaviour(writes.length, req);
         }
         throw new Error('unexpected step ' + req.schemaName);
@@ -43,7 +45,7 @@ const fail = (code) => Object.assign(new Error(code), { code });
 
     // The rewrite fails, the preferred writer answers a shape nobody can use, the router's own pick writes the answer.
     behaviour = (n) => {
-        if (n === 1) throw fail('output.invalid');
+        if (n === 1) throw Object.assign(fail('output.invalid'), { cost_usd: 0 });
         return { json: { answer: 'The oldest lantern maker in Lisbon has worked since 1932 [1].', cited: [1] }, model: 'fake/other', cost_usd: 0.001 };
     };
     const saved = await ask();
@@ -62,7 +64,7 @@ const fail = (code) => Object.assign(new Error(code), { code });
 
     // Both writes fail: no answer, the results are still there, and no_answer names the step and the reason.
     writes = [];
-    behaviour = () => { throw fail('provider.unavailable'); };
+    behaviour = () => { throw Object.assign(fail('provider.unavailable'), { cost_usd: 0 }); };
     const lost = await ask();
     assert.equal(lost.answer, null);
     assert.ok(lost.results.length >= 1, 'the sources are still returned');
@@ -148,6 +150,101 @@ const fail = (code) => Object.assign(new Error(code), { code });
     assert.ok(paid.receipt.cost_usd + 1e-9 >= spent, 'the search\'s charge includes every write');
     assert.deepEqual(answerSteps.map((x) => [x.status, x.cost_usd]), [['error', 0.004], ['ok', 0.004]]);
     ok('every write is charged and reported, and together they stay inside the answer hold');
+
+    // budget-nested-failure-stop (review of fb363d7c, point 1): each write is given what is left of the hold before it
+    // starts, and spend that is not known stops the retry and stays held.
+    writes = [];
+    behaviour = (n) => {
+        if (n === 1) throw Object.assign(fail('output.invalid'), { cost_usd: 0.004, offers: ['pa:pa-model'] });
+        return { json: { answer: 'The oldest has worked since 1932 [1].', cited: [1] }, provider: 'pb', model: 'pb-model', offers: ['pb:pb-model'], cost_usd: 0.005 };
+    };
+    await ask();
+    assert.deepEqual(writes.map((w) => w.maxCostUsd), [0.01, 0.006], 'each write is capped by what is left of the $0.010 hold');
+    writes = [];
+    behaviour = () => { throw fail('provider.unavailable'); };   // an error that does not say what it spent
+    const unknown = await ask();
+    assert.equal(writes.length, 1, 'a write of unknown spend is not written again');
+    const unknownStep = unknown.receipt.steps.find((x) => x.step === 'answer');
+    assert.deepEqual([unknownStep.status, unknownStep.spend, unknownStep.held_usd], ['error', 'unresolved', 0.01]);
+    ok('budget-nested-failure-stop: each write gets the remaining ceiling; unknown spend is held and not retried');
+
+    {
+        // The real model call and the real provider pool, on two metered offers at $0.1/$10 per 1M tokens. The first
+        // writer is billed 400 output tokens ($0.004) and answers nothing; the second would write 700 ($0.007). Before:
+        // the pool fell over to the second inside the first write (a retry inside the search's retry), $0.011 was spent
+        // on the $0.010 hold and $0.007 was reported. Now: one provider call per write, the $0.004 is charged, and the
+        // second write gets only what is left.
+        const seen = [];
+        let mode = 'nested';
+        const ctl = { current: null };
+        const offers = new Map();
+        const epoch = '2026-12-22T10:00:00.000Z';
+        for (const key of ['pa', 'pb']) {
+            offers.set(key, { key, status: 'active', kind: 'http', auth_mode: 'none', capabilities: ['chat', 'json'], default_model: `${key}-model`,
+                billing_profile: 'metered', timeout_ms: 8000, base_url: `https://provider.fixture.invalid/${key}`, updated_at: epoch, metadata: {} });
+        }
+        const route = { key: 'default.json', version: 1, timeout_ms: 8000, primary: { provider: 'pa', model: 'pa-model' }, fallbacks: [{ provider: 'pb', model: 'pb-model' }] };
+        const registry = {
+            async getProvider(key) { return offers.get(key); },
+            async getModel(provider, model) { return { provider_key: provider, model_key: model, status: 'active', type: 'chat', metadata: {}, cost: { in_per_mtok: 0.1, out_per_mtok: 10 } }; },
+            async listProviders() { return [...offers.values()]; },
+            async getRoute() { return null; },
+            async resolveRoute() { return route; },
+            async audit() {},
+        };
+        const penv = { NODE_ENV: 'test', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_PROVIDER_RETRY_DELAY_MS: '0' };
+        const answer = (body, usage) => new Response(JSON.stringify({ text: JSON.stringify({ answer: 'The oldest has worked since 1932 [1].', cited: [1] }), model: body.model, usage }), { status: 200 });
+        const pool = createProviderPool({
+            db: { prepare() { return { async get() { return undefined; }, async all() { return []; }, async run() { return { changes: 1 }; } }; } },
+            registry, env: penv, config: load(penv), clock: { now: () => Date.parse(epoch) }, log: { warn() {}, error() {} },
+            async fetchImpl(url, init) {
+                const who = new URL(url).pathname.slice(1);
+                const body = JSON.parse(init.body);
+                if (!body.json || body.json.name !== 'search_answer') return new Response(JSON.stringify({ error: 'no' }), { status: 503 });
+                seen.push({ who, max: body.max_tokens });
+                if (mode === 'nested') {
+                    // Billed and empty, then a writer that would spend $0.007 and is held to its max_tokens.
+                    if (who === 'pa') return new Response(JSON.stringify({ text: '', model: body.model, usage: { input: 100, output: 400 } }), { status: 200 });
+                    return answer(body, { input: 100, output: Math.min(700, body.max_tokens) });
+                }
+                // The search is stopped while the write runs: the provider either stops (no receipt) or answers late.
+                ctl.current.abort('stopped');
+                await new Promise((r) => (init.signal.aborted ? r() : init.signal.addEventListener('abort', r, { once: true })));
+                if (mode === 'late') return answer(body, { input: 100, output: 300 });
+                throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+            },
+        });
+        const real = createSearch({ env, fetchImpl, llm: createLlm({ registry, pool }), log: { warn() {}, log() {}, error() {} } });
+        const go = (signal) => real.search('web', { q: 'lantern makers Lisbon', depth: 'standard', output: 'answer', cache: false }, signal ? { signal } : {});
+        const priced = (u) => (u.input * 0.1 + u.output * 10) / 1e6;
+
+        const nested = await go();
+        const steps = nested.receipt.steps.filter((x) => x.step === 'answer');
+        assert.deepEqual(seen.map((x) => x.who), ['pa', 'pb'], 'one provider call per write: the pool does not fall over inside the first write');
+        const spent = priced({ input: 100, output: 400 }) + priced({ input: 100, output: Math.min(700, seen[1].max) });
+        assert.ok(seen[1].max < 700, `the second write is cut to what is left of the hold: max_tokens ${seen[1].max}`);
+        assert.ok(spent <= 0.010 + 1e-9, `every write together stays inside the $0.010 hold: ${spent}`);
+        const reported = steps.reduce((n, x) => n + (Number(x.cost_usd) || 0), 0);
+        assert.ok(Math.abs(reported - spent) < 2e-6, `the billed empty answer is charged too: ${reported} of ${spent}`);
+        assert.deepEqual(steps.map((x) => [x.status, x.attempt || 1]), [['error', 1], ['ok', 2]]);
+        assert.ok(nested.answer && /1932/.test(nested.answer.text));
+
+        // Stopped mid-write, the provider stops with no receipt: the spend is unresolved, nothing more is written.
+        seen.length = 0; mode = 'stop'; ctl.current = new AbortController();
+        const stopped = await go(ctl.current.signal);
+        assert.equal(seen.length, 1, 'no second write after a stop');
+        const stopStep = stopped.receipt.steps.find((x) => x.step === 'answer');
+        assert.deepEqual([stopStep.status, stopStep.reason, stopStep.spend], ['error', 'stopped', 'unresolved'], JSON.stringify(stopStep));
+
+        // Stopped mid-write, the provider answers anyway: the search waits for that receipt and charges it.
+        seen.length = 0; mode = 'late'; ctl.current = new AbortController();
+        const late = await go(ctl.current.signal);
+        const lateStep = late.receipt.steps.find((x) => x.step === 'answer');
+        assert.equal(seen.length, 1);
+        assert.ok(lateStep && Math.abs(lateStep.cost_usd - priced({ input: 100, output: 300 })) < 2e-6, `the late receipt is charged: ${JSON.stringify(lateStep)}`);
+        assert.ok(late.receipt.cost_usd + 1e-9 >= priced({ input: 100, output: 300 }), 'the search\'s charge includes the late write');
+        ok('budget-nested-failure-stop: one call per write within the remaining hold; a stop waits for the receipt or holds the unknown');
+    }
 
     // A results search is unchanged: no no_answer field at all.
     const plain = await s.search('web', { q: 'lantern makers Lisbon', depth: 'fast', cache: false });

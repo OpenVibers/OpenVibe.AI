@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const { createProviderPool } = require('../server/providers');
 const { load } = require('../server/config');
 
-function fixture() {
+function fixture({ answeredAs = (m) => m, failing = [] } = {}) {
     const offers = new Map(), calls = new Map();
     const epoch = '2026-11-13T10:00:30.000Z';
     const db = { prepare() { return { async get() { return undefined; }, async all() { return []; }, async run() { return { changes: 1 }; } }; } };
@@ -15,6 +15,7 @@ function fixture() {
         async getModel(provider, model) { return { provider_key: provider, model_key: model, status: 'active', type: 'chat', metadata: {} }; },
         async listProviders() { return [...offers.values()]; },
         async getRoute() { return null; },
+        async resolveRoute() { return route; },
         async audit() {},
     };
     const env = { NODE_ENV: 'test', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_PROVIDER_RETRY_DELAY_MS: '0' };
@@ -24,7 +25,9 @@ function fixture() {
             const key = new URL(url).pathname.slice(1);
             assert.equal(new URL(url).origin, 'https://provider.fixture.invalid');
             calls.set(key, (calls.get(key) || 0) + 1);
-            return new Response(JSON.stringify({ text: 'fictional answer from ' + key, model: JSON.parse(init.body).model }), { status: 200 });
+            if (failing.includes(key)) return new Response(JSON.stringify({ error: { message: 'fictional outage' } }), { status: 503 });
+            // The provider may answer with its own name for the model (an alias resolved to a dated release).
+            return new Response(JSON.stringify({ text: 'fictional answer from ' + key, model: answeredAs(JSON.parse(init.body).model) }), { status: 200 });
         },
     });
     for (const key of ['first', 'second']) {
@@ -32,7 +35,7 @@ function fixture() {
             billing_profile: 'free', timeout_ms: 8000, base_url: 'https://provider.fixture.invalid/' + key, updated_at: epoch, metadata: {} });
     }
     const route = { key: 'test.exclude-offers', primary: { provider: 'first', model: 'first-model' }, fallbacks: [{ provider: 'second', model: 'second-model' }] };
-    return { calls, run: (ctx = {}) => pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'fictional request' }] }, ctx) };
+    return { calls, registry, pool, run: (ctx = {}) => pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'fictional request' }] }, ctx) };
 }
 
 (async () => {
@@ -66,6 +69,36 @@ function fixture() {
         assert.equal(err && err.code, 'provider.no_other_offer', 'a named key is one writer: there is no other');
         assert.equal(f.calls.get('first') || 0, 0);
         console.log('  ✓ a request on one named key has no other writer');
+    }
+    {
+        // canonical-attempts (review of fb363d7c, point 2): the provider answers with its own name for the model
+        // (first-model resolved to first-model-2026-12-01). The offer that wrote is the router's stable
+        // 'provider:model', on the answer, on every attempt and on the model call's error, so excluding it reaches the
+        // same offer: the next write goes to a distinct eligible one, or to none.
+        const f = fixture({ answeredAs: (m) => `${m}-2026-12-01` });
+        const out = await f.run();
+        assert.equal(out.model, 'first-model-2026-12-01', 'the receipt keeps the name the provider answered with');
+        assert.equal(out.offer, 'first:first-model', 'the offer is the router\'s own id');
+        assert.equal(out.explain.attempts.find((a) => a.status === 'ok').offer, 'first:first-model');
+        const { createLlm } = require('../server/deep-dive/llm');
+        const llm = createLlm({ registry: f.registry, pool: f.pool });
+        // Not JSON, so each write is unusable and the error names the offer that wrote it.
+        const one = await llm.call({ system: 's', user: 'fictional request', retry: false }).then(() => null, (e) => e);
+        assert.deepEqual([one && one.code, one.offers], ['output.invalid', ['first:first-model']]);
+        const two = await llm.call({ system: 's', user: 'fictional request', retry: false, exclude: one.offers }).then(() => null, (e) => e);
+        assert.deepEqual(two.offers, ['second:second-model'], 'the second write is a distinct offer');
+        assert.deepEqual([f.calls.get('first'), f.calls.get('second')], [2, 1], 'the excluded alias-resolved offer is never asked again');
+        const three = await llm.call({ system: 's', user: 'fictional request', retry: false, exclude: [...one.offers, ...two.offers] }).then(() => null, (e) => e);
+        assert.equal(three.code, 'provider.no_other_offer', 'with both excluded there is none');
+        assert.deepEqual([f.calls.get('first'), f.calls.get('second')], [2, 1], 'and nobody is called');
+
+        // A failed attempt is named the same way, and a caller that owns its retry gets one provider call.
+        const g = fixture({ answeredAs: (m) => `${m}-2026-12-01`, failing: ['first'] });
+        const down = await createLlm({ registry: g.registry, pool: g.pool }).call({ system: 's', user: 'fictional request', retry: false }).then(() => null, (e) => e);
+        assert.equal(down && down.code, 'provider.unavailable');
+        assert.deepEqual(down.offers, ['first:first-model']);
+        assert.equal(g.calls.get('second') || 0, 0, 'retry: false is one provider call: the pool does not fall over behind the caller');
+        console.log('  ✓ canonical-attempts: the stable offer id is excluded, so the retry is a distinct offer or none');
     }
     console.log('provider-exclude-offers: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });
