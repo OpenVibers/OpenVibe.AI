@@ -13,6 +13,7 @@
  * server/ai/media-analysis.js, server/recap/recap.js and server/internal/routes.js.
  */
 const { parseJsonLoose } = require('../util');
+const { CHAT_GLOBAL_LEGACY, CHAT_GLOBAL_SOURCED } = require('./live');
 const { heroActivitiesOf } = require('./hero-activities');
 
 // ── Live: shared bits ────────────────────────────────────
@@ -111,15 +112,33 @@ function plainProse(text, max) {
     return lines.join(' ').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
-/** Chat messages as Live formatted them: "[Xm ago] [#channel] author: (kind) text", the freshest 9000 characters. */
-function chatLines(messages, withWhere) {
-    const out = (messages || []).map((m) => {
-        const when = Number.isInteger(m.mins_ago) ? `[${m.mins_ago}m ago] ` : '';
-        const where = withWhere && m.where ? `[${m.where}] ` : '';
-        const kind = m.kind && m.kind !== 'chat' ? `(${m.kind}) ` : '';
-        return `${when}${where}${m.author}: ${kind}${String(m.text || '').trim().slice(0, 220)}`;
-    }).join('\n');
-    return out.length > 9000 ? out.slice(out.length - 9000) : out;
+function chatLine(m, text, where = '', id = '') {
+    const when = Number.isInteger(m.mins_ago) ? `[${m.mins_ago}m ago] ` : '';
+    const kind = m.kind && m.kind !== 'chat' ? `(${m.kind}) ` : '';
+    return `${when}${where}${id}${m.author}: ${kind}${text}`;
+}
+
+function profileChatLines(messages = []) {
+    return messages.map(m => chatLine(m, String(m.text || '').trim().slice(0, 220))).join('\n').slice(-9000);
+}
+
+function globalChatWindow(messages = []) {
+    const sources = new Map();
+    const lines = [];
+    let remaining = 9000;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        const text = String(m.text || '').trim();
+        const id = m.message_id;
+        const eligible = Number.isSafeInteger(id) && id > 0 && text.length > 0 && text.length <= 220 &&
+            Number.isSafeInteger(m.mins_ago) && m.mins_ago >= 0 && !sources.has(id);
+        const line = chatLine(m, text.slice(0, 220), m.where ? `[${m.where}] ` : '', eligible ? `[message ${id}] ` : '');
+        remaining -= line.length + (lines.length ? 1 : 0);
+        if (remaining < 0) break;
+        lines.push(line);
+        if (eligible) sources.set(id, m);
+    }
+    return { lines: lines.reverse(), sources, wantsSources: messages.some(m => Object.hasOwn(m, 'message_id')) };
 }
 
 const PREPARE = {
@@ -180,11 +199,20 @@ const PREPARE = {
     },
     // Chat analysis (chat-ai.js): messages formatted as Live formatted them, freshest 9000 characters kept.
     'live.chat.global'(input) {
-        return { vars: {
-            window_label: input.window_label || 'past hour', prior_memory: String(input.prior_memory || '').slice(0, 1600),
-            recent_labels: (input.recent_labels || []).slice(-8).map((l) => `- ${l}`).join('\n') || '(none yet)',
-            count: (input.messages || []).length, messages: chatLines(input.messages, true),
-        } };
+        const window = globalChatWindow(input.messages);
+        const sourced = window.sources.size > 0;
+        return {
+            vars: {
+                window_label: input.window_label || 'past hour', prior_memory: String(input.prior_memory || '').slice(0, 1600),
+                recent_labels: (input.recent_labels || []).slice(-8).map((l) => `- ${l}`).join('\n') || '(none yet)',
+                count: window.lines.length, messages: window.lines.join('\n'), sourced,
+                no_sources: window.wantsSources && !sourced,
+            },
+            chatWindow: window,
+            jsonSchema: sourced ? CHAT_GLOBAL_SOURCED : CHAT_GLOBAL_LEGACY,
+            jsonStrict: true,
+            jsonFallbackScope: sourced ? 'chat-global-sourced' : 'chat-global-legacy',
+        };
     },
     'live.chat.profile'(input) {
         const name = String(input.name || '').slice(0, 120);
@@ -194,7 +222,7 @@ const PREPARE = {
         const header = input.recent_24h ? `MESSAGES FROM ${noun.toUpperCase()} IN THE LAST 24H` : `${noun.toUpperCase()}'S MOST RECENT MESSAGES`;
         return { vars: {
             subject, noun, recent: input.recent_24h === true, seen: input.subject_kind === 'user' && input.seen ? input.seen : 0,
-            prior_memory: String(input.prior_memory || '').slice(0, 1200), messages_header: header, messages: chatLines(input.messages, false),
+            prior_memory: String(input.prior_memory || '').slice(0, 1200), messages_header: header, messages: profileChatLines(input.messages),
         } };
     },
     'live.person.overview'(input) {
@@ -445,6 +473,56 @@ const PREPARE = {
     },
 };
 
+// This title can replace someone's draft, so never trust the engine's repaired r.json.
+function clipTitleAnswer(r) {
+    if (typeof r.text !== 'string') return null;
+    const reply = r.text.trim();
+    const fenced = /^(\x60{3}|~{3})(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n\1$/i.exec(reply);
+    const wire = (fenced ? fenced[2] : reply).trim();
+    // Require one string member on the wire too: JSON.parse alone discards duplicate keys.
+    if (!/^\{\s*"(?:[^"\\]|\\.)*"\s*:\s*"(?:[^"\\]|\\.)*"\s*\}$/s.test(wire)) return null;
+    let j;
+    try { j = JSON.parse(wire); } catch { return null; }
+    if (!Object.hasOwn(j, 'title')) return null;
+
+    const unperiod = (s) => s.trim().replace(/\.+$/, '').trimEnd();
+    const quotes = { '"': '"', "'": "'", '\x60': '\x60', '“': '”', '‘': '’' };
+    let text = unperiod(j.title.replace(/\s+/g, ' '));
+    while (text.length >= 2 && quotes[text[0]] === text.at(-1)) text = unperiod(text.slice(1, -1));
+
+    // Match refusal language about the task, not a first-person title such as “I Can't Stop Laughing”.
+    const lower = text.replace(/[‘’]/g, "'").toLowerCase();
+    const speaker = /^(?:as an ai(?: language model| assistant)?|as a language model)(?:[,.:—-]?\s+|$)/;
+    const refusal = lower.replace(speaker, '')
+        .replace(/^(?:(?:i'm|i am|we're|we are)\s+)?(?:sorry|apologies)[,.:—-]?\s+(?:but\s+)?/, '');
+    if ((!refusal && speaker.test(lower))
+        || /^(?:i|we) (?:don't|do not) have (?:enough|any|the necessary) (?:context|information|details)$/.test(refusal)) return null;
+    const lead = /^(?:(?:(?:i|we) )?(?:cannot|can not|can't|won't|will not|couldn't|could not)|(?:(?:i'm|i am|we're|we are) )?(?:unable|not able|not allowed) to)\s+/;
+    if (lead.test(refusal)) {
+        const action = refusal.replace(lead, '');
+        if (/^(?:help|assist|answer|comply)(?: you)?(?:$|[,.!?]| (?:with |on )?(?:(?:this|that)$|(?:this|that|your|the) (?:request|prompt|question|task)\b))/.test(action)
+            || /^(?:generate|provide|create|write|suggest|improve|offer|return|produce|give)(?: you)? (?:(?:a|an|the|this|that|your|another|any|one) )?(?:clip )?(?:title|response|answer|suggestion)\b/.test(action)
+            || /^(?:do|complete|fulfill|handle|generate|provide) (?:(?:this|that)(?: for you)?$|(?:this|that|your|the) (?:request|prompt|task)\b)/.test(action)) return null;
+    }
+
+    const tokens = text.split(' ');
+    const word = (s) => /[\p{L}\p{N}]/u.test(s);
+    // Real answers must already have the requested word count. The deterministic stub need only return its shape.
+    const words = tokens.filter(word).length;
+    if (words < 3 || (words > 8 && !r.synthetic)) return null;
+    const kept = [];
+    let size = 0;
+    let count = 0;
+    for (const token of tokens) {
+        const nextSize = size + (kept.length ? 1 : 0) + token.length;
+        if (nextSize > 80 || (word(token) && count === 8)) break;
+        kept.push(token);
+        size = nextSize;
+        if (word(token)) count++;
+    }
+    return count >= 3 ? { title: unperiod(kept.join(' ')) } : null;
+}
+
 const POSTPROCESS = {
     // The segment translation must come back one-for-one; anything else would misalign the cues,
     // so the run fails and the caller retries whole (the service cache makes unchanged chunks free).
@@ -562,15 +640,32 @@ const POSTPROCESS = {
         return { clip: j.clip === true, title: String(j.title || '').replace(/\s+/g, ' ').trim().slice(0, 80), desc: String(j.desc || '').replace(/\s+/g, ' ').trim().slice(0, 400) };
     },
     // Global picture or one chatter's profile (the profile's input names its subject_kind); every key the schema asks for.
-    'live.chat.insight'(r, input) {
+    'live.chat.insight'(r, input, prep) {
         const j = r.json || parseJsonLoose(r.text);
         if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
         const keys = input.subject_kind ? ['overview_24h', 'overview_alltime', 'memory'] : ['recent_overview', 'memory'];
         if (!keys.some((k) => typeof j[k] === 'string' && j[k].trim())) return null;
         const out = {};
         for (const k of keys) out[k] = typeof j[k] === 'string' ? j[k].slice(0, 4000) : '';
-        out.timeline = (Array.isArray(j.timeline) ? j.timeline : []).filter((t) => t && t.label).slice(0, 5)
-            .map((t) => ({ label: String(t.label).slice(0, 120), detail: String(t.detail || '').slice(0, 400), mins_ago: Math.max(0, Math.round(Number(t.mins_ago) || 0)) }));
+        const window = input.subject_kind ? null : prep?.chatWindow ?? globalChatWindow(input.messages);
+        const seen = new Set();
+        out.timeline = [];
+        for (const t of Array.isArray(j.timeline) ? j.timeline : []) {
+            if (!t?.label) continue;
+            const moment = { label: String(t.label).slice(0, 120), detail: String(t.detail || '').slice(0, 400) };
+            if (window?.wantsSources) {
+                const source = window.sources.get(t.message_id);
+                if (!source || seen.has(t.message_id)) continue;
+                seen.add(t.message_id);
+                // Chat resolves links from this source ID and its own current Archive record.
+                const kind = source.kind === 'clip' ? 'clip' : source.where?.startsWith('#') ? 'room' : 'ai';
+                Object.assign(moment, { mins_ago: source.mins_ago, message_id: t.message_id, kind });
+            } else {
+                moment.mins_ago = Math.max(0, Math.round(Number(t.mins_ago) || 0));
+            }
+            out.timeline.push(moment);
+            if (out.timeline.length === 5) break;
+        }
         return out;
     },
     'live.person.overview'(r) {
@@ -585,25 +680,7 @@ const POSTPROCESS = {
             .map((x) => ({ index: Number(x.index), title: String(x.title).replace(/^["'\s]+|["'\s]+$/g, '').slice(0, 80) }));
         return { titles };
     },
-    'live.clip.title'(r) {
-        // Only a parsed JSON answer with a string title counts: malformed JSON, a wrong shape and
-        // bare prose are not titles (the run fails and Live keeps the person's draft untouched).
-        const j = r.json || parseJsonLoose(r.text);
-        if (!j || Array.isArray(j) || typeof j.title !== 'string') return null;
-        const t = j.title.replace(/^\s*["'`]+/, '').replace(/["'`.\s]+$/, '').replace(/\s+/g, ' ').trim();
-        if (/^(sorry|apologies)\b[,.:\u2014-]?\s+(i\b|we\b|but\b|that\b|this\b)|^i(?:'m| am)?\s+(sorry|unable|cannot|can't|can\u2019t|won't|will not|apologize)|^(?:unable|cannot|can't|can\u2019t|not able) to (?:help|comply|assist|generate|provide|create)|^as an ai\b/i.test(t)) return null;
-        let words = t.split(' ').filter(Boolean);
-        if (words.length < 3) return null;
-        if (words.length > 8) {
-            // A synthetic stub answer is let through in the right shape (see the engine); a real
-            // provider's over-long reply is not a 3-8 word title.
-            if (!r.synthetic) return null;
-            words = words.slice(0, 8);
-        }
-        const title = words.join(' ').slice(0, 80);
-        const kept = title.split(' ').filter(Boolean);
-        return kept.length >= 3 && kept.length <= 8 ? { title } : null;
-    },
+    'live.clip.title': clipTitleAnswer,
     'live.moments.rank'(r, input) {
         const j = r.json || parseJsonLoose(r.text);
         const arr = Array.isArray(j) ? j : j && Array.isArray(j.ranked) ? j.ranked : null;

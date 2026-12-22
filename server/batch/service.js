@@ -269,7 +269,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
      * dies does not block the item for ever (the claim expires).
      */
     async function claimNext() {
-        const until = new Date(clock.now() + Math.max(1000, Number(settings.claimTtlMs) || 0)).toISOString();
+        const until = new Date(clock.now() + Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString();
         const at = iso();
         const row = await db.prepare(`UPDATE batch_items SET claimed_until = ?, claimed_by = ?, updated_at = ?
             WHERE (batch_id, idx) = (
@@ -551,7 +551,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
     /** The worker looks for the next item every tick; the queue itself is in the database. */
     function start() {
         if (timer) return timer;
-        const every = Math.max(5000, Number(settings.tickMs) || 60000);
+        const every = Math.max(10, Number(settings.tickMs) || 60000);   // production floor lives in config.js (batches.tickMs)
         timer = setInterval(() => { runOnce().catch(() => {}); }, every);
         timer.unref?.();
         return timer;
@@ -561,7 +561,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
         if (timer) { clearInterval(timer); timer = null; }
     }
 
-    return { submit, get, list, cancel, runOnce, start, stop, settings, maxItems, EXPIRED_REASON, CANCELLED_REASON, SENT_REASON, resolveModel, finishBatch, settleCheckFor };
+    return { submit, get, list, cancel, runOnce, claimNext, start, stop, settings, maxItems, EXPIRED_REASON, CANCELLED_REASON, SENT_REASON, resolveModel, finishBatch, settleCheckFor };
 }
 
 module.exports = { createBatchService, DEFAULT_MAX_ITEMS, EXPIRED_REASON, CANCELLED_REASON, SENT_REASON };
