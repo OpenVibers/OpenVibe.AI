@@ -10,6 +10,7 @@
  */
 const { AiError, parseJsonLoose, sha256 } = require('../util');
 const schemas = require('../schemas');
+const { createSpendCap, bothRoutes, tokensAtMost, IMAGE_TOKENS } = require('../providers/spend-cap');
 
 function createLlm({ registry, pool, config = {}, log = console, clock = { now: () => Date.now() } }) {
     async function routeFor(key) {
@@ -20,10 +21,14 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
     }
 
     /**
-     * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx })
+     * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx, maxCostUsd })
      * -> { json, provider, model, tokens_in, tokens_out, cost_usd, ms, route, synthetic }
+     * maxCostUsd is a hard limit over every attempt of the call (providers/spend-cap.js): 402 ai.over_budget when no offer
+     * fits it. cost_usd is everything the call cost, its failed attempts included; an error carries it too.
      */
-    async function call({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null }) {
+    async function call({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null, maxCostUsd = null, money = null }) {
+        money = money || createSpendCap(maxCostUsd, { inputTokens: tokensAtMost(`${system || ''}${user || ''}`) + (schema ? tokensAtMost(JSON.stringify(schema)) : 0) + (image ? IMAGE_TOKENS : 0) + 300 });   // and the words that ask again
+        const withCost = (err) => { if (err && typeof err === 'object' && money.spent() > 0) err.cost_usd = money.spent(); return err; };
         const route = await routeFor(routeKey);
         const req = {
             system: system ? [{ text: system, cache: true }] : [],
@@ -39,10 +44,19 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
             cacheKey: null,
         };
         const t0 = clock.now();
-        const exec = await pool.execute(route, 'chat', req, {
-            ...ctx, routeKey: route.key, routeVersion: route.version, promptHash: sha256({ s: system, u: user, i: image ? 1 : 0 }),
-            ...(signal ? { signal } : {}),
-        });
+        let exec;
+        try {
+            exec = await pool.execute(route, 'chat', req, {
+                ...ctx, routeKey: route.key, routeVersion: route.version, promptHash: sha256({ s: system, u: user, i: image ? 1 : 0 }),
+                ...(signal ? { signal } : {}),
+                ...(money.capped ? { onRoute: bothRoutes(ctx.onRoute, money.onRoute) } : {}),
+                onFailedSpend: (x) => { money.failed(x); if (typeof ctx.onFailedSpend === 'function') ctx.onFailedSpend(x); },
+            });
+        } catch (err) {
+            if (money.refused() && !(signal && signal.aborted)) throw withCost(new AiError(402, 'ai.over_budget', 'no model can do this step for the money left'));
+            throw withCost(err);
+        }
+        money.failed({ cost_usd: exec.cost });   // spent, whether or not the answer can be used
         const text = exec.result.text || '';
         let json = exec.result.json || null;
         if (!json) json = parseJsonLoose(text);
@@ -54,18 +68,18 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
             const avoidOffers = [...(ctx.avoidOffers || []), ...(exec.provider ? [`${exec.provider}:${exec.model || ''}`] : [])];
             const again = await call({
                 routeKey, system, user: `${user}\n\nYour previous answer was not valid (${problem.slice(0, 400)}). Answer again with only the JSON object the instructions name, nothing before or after it.`,
-                image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx: { ...ctx, avoidOffers }, retry: false, prefer,
+                image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx: { ...ctx, avoidOffers }, retry: false, prefer, money,
             });
             return again;
         }
         if (!valid) {
             const errors = json ? schemas.validate(schema, json).errors : [{ path: '/', message: 'not JSON' }];
-            throw new AiError(502, 'output.invalid', `the model answered a shape the deep dive cannot use: ${errors.map((e) => `${e.path} ${e.message}`).slice(0, 4).join('; ')}`);
+            throw withCost(new AiError(502, 'output.invalid', `the model answered a shape the deep dive cannot use: ${errors.map((e) => `${e.path} ${e.message}`).slice(0, 4).join('; ')}`));
         }
         return {
             json, provider: exec.provider || null, model: exec.model || null,
             tokens_in: (exec.usage && exec.usage.input) || 0, tokens_out: (exec.usage && exec.usage.output) || 0,
-            cost_usd: Number(exec.cost) || 0, ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic),
+            cost_usd: money.spent(), ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic),
         };
     }
 

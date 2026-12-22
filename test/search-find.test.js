@@ -42,6 +42,27 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
     assert.ok(on('code', 'TB-0A2X', 'Style: TB 0A2X') && !on('code', 'TB-0A2X', 'Style: TB 0A3X'));
     ok('a page counts for a number, price, day or code only when its own words have it');
 
+    // The whole value: its currency, its year, its hour, its address.
+    for (const page of ['$39,600', 'US$39,600.00', '39,600 euros', 'price 39,600 € incl. tax']) assert.ok(!on('money', 'JPY 39600', page), page);
+    for (const page of ['¥39,600', '39,600円(税込)', '39600 JPY', 'All prices in yen. Boot 39,600']) assert.ok(on('money', 'JPY 39600', page), page);
+    for (const page of ['December 23, 2025', '2025年12月23日', '23/12/2024', '2025-12-23', 'Dec 23rd 2027']) assert.ok(!on('date', '2026-12-23', page), page);
+    assert.ok(!carries('date', read('date', '2026-12-23'), { text: 'On December 23 the shop opens.', published: '2024-11-01' }), 'the December 23 of a page two years old');
+    assert.ok(on('url', 'https://shop.example/raffle/sonic', 'Enter at shop.example/raffle/sonic/ now') && on('url', 'https://shop.example/a?id=2', 'https://www.shop.example/a?utm_source=x&id=2'));
+    for (const page of ['See shop.example', 'https://shop.example/raffle/other', 'https://shop.example/raffle/sonic-2', 'https://notshop.example/raffle/sonic']) assert.ok(!on('url', 'https://shop.example/raffle/sonic', page), page);
+    assert.ok(!on('url', 'https://shop.example/a?id=2', 'https://shop.example/a?id=3'));
+    for (const bad of ['2026-12-45', '2026-13-01', '2026-02-31T10:00', '9999-99-99', '2026-12-23T99:99']) assert.equal(read('date', bad), null, bad);
+    {
+        const facts = (rows, sources, name, type) => agreeOn(rows.map((r) => ({ field: name, ...r })), { fields: [{ name, type, about: '' }], sources: sources.map((x, i) => ({ url: `https://s${i + 1}.com/x`, title: '', text: x })) });
+        const money = facts([{ value: 'JPY 39600', cited: [1, 2] }, { value: 'USD 39600', cited: [3] }], ['¥39,600', 'costs 39,600', 'US$39,600'], 'price', 'money').facts[0];
+        assert.deepEqual([money.value, money.status, money.others.map((o) => o.value)], [{ amount: 39600, currency: 'JPY' }, 'disputed', [{ amount: 39600, currency: 'USD' }]], 'two currencies are two prices; an amount without one settles neither and is no third');
+        const day = facts([{ value: '2026-12-21T10:00+09:00', cited: [1, 2] }], ['December 21, 2026, 10:00', 'on December 21, 2026'], 'opens', 'date').facts[0];
+        assert.equal(day.value, '2026-12-21T10:00+09:00');
+        const odd = facts([{ value: '2026-12-45', cited: [1] }, { value: { a: 1 }, cited: [1] }, { value: '2026-12-21', cited: [1, 9, 'x'] }], ['December 21, 2026'], 'opens', 'date');
+        assert.deepEqual([odd.facts.length, odd.dropped], [1, 2], 'a value nobody can read costs that value, never the answer');
+    }
+    assert.deepEqual([voices([1, 2], [{ url: 'https://a.com', text: 'Only 30 pairs.' }, { url: 'https://b.com', text: 'Only  30 pairs' }]), voices([1, 2], [{ url: 'https://a.com', text: 'Only 30 pairs.' }, { url: 'https://b.com', text: 'The shop says 30 pairs.' }])], [1, 2], 'the same short words on two sites are one voice');
+    ok('a value counts whole: another currency, year, hour or address does not, and a bad one never breaks the answer');
+
     assert.ok(ownSite('https://www.timberland.co.jp/x', [{ key: 'timberland', sites: ['drops-daily.com'] }]));
     for (const bad of ['https://timberland-outlet.shop/x', 'https://timberland.shop/x', 'https://timberland.example.com/x']) assert.ok(!ownSite(bad, [{ key: 'timberland', sites: ['drops-daily.com'] }]), bad);
     assert.ok(!ownSite('https://besthype.com/x', [{ key: 'besthype', sites: ['besthype.com'] }]), 'a page can\'t name itself the maker');
@@ -166,6 +187,45 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
     const given = await s.find({ url: 'https://drops-daily.com/sonic-boot', sources: 0, profile: 'shoe_release' });
     assert.deepEqual([given.sources.length, given.things[0].facts.every((f) => f.status === 'reported')], [1, true], 'one page alone confirms nothing');
     ok('it never spends more than allowed, stops when its caller leaves, and one page alone confirms nothing');
+
+    // Every model step has a hard limit, and what a failed one cost is charged.
+    calls.length = 0;
+    const failing = createSearch({ fetchImpl, targetGuard: async () => {}, env: { SEARCH_BRAVE_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, llm: { call: async (req) => {
+        calls.push(req);
+        if (req.schemaName === 'find_facts') throw Object.assign(new Error('the answer broke off'), { code: 'output.invalid', cost_usd: 0.004 });
+        if (req.schemaName === 'find_plan') throw Object.assign(new Error('too dear'), { code: 'ai.over_budget' });
+        return llm.call(req);
+    } } });
+    const broke = await failing.find({ q: 'Sonic Timberland boot', profile: 'shoe_release', max_cost_usd: 0.05 });
+    const did = (name) => broke.receipt.steps.find((x) => x.step === name);
+    assert.deepEqual([did('plan').status, did('plan').reason, did('facts').status, did('facts').cost_usd], ['skipped', 'budget', 'error', 0.004]);
+    assert.ok(broke[CHARGE] >= 0.004 && broke.things.length === 0 && /could not be read just now/.test(broke.gaps.join(' ')));
+    for (const c of calls) assert.ok(c.maxCostUsd > 0 && c.maxCostUsd <= 0.05, `${c.schemaName}: ${c.maxCostUsd}`);
+    assert.ok(calls.find((c) => c.schemaName === 'find_plan').maxCostUsd <= 0.05 - STEP_USD.facts, 'the plan can never eat what the facts need');
+    const gone = new AbortController();
+    const left = createSearch({ fetchImpl, targetGuard: async () => {}, env: { SEARCH_BRAVE_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, llm: { call: async () => { gone.abort('cancelled'); throw Object.assign(new Error('cancelled'), { code: 'run.cancelled', cost_usd: 0.0011 }); } } });
+    await assert.rejects(left.find({ q: 'Sonic Timberland boot' }, { signal: gone.signal }), (e) => e.code === 'search.cancelled' && e[CHARGE] === 0.0011, 'who leaves pays what ran');
+    ok('a hard limit on every model step; a failed or abandoned one is charged what it cost');
+
+    // ── What it is for, and private ──
+    calls.length = 0; asked.length = 0;
+    const opened = [];
+    const watched = createSearch({ fetchImpl: (u, init) => { opened.push(String(u)); return fetchImpl(u, init); }, llm, targetGuard: async () => {}, env: { SEARCH_BRAVE_KEY: 'k' }, log: { warn() {}, log() {}, error() {} } });
+    looks = { recognised: true, name: 'Sonic boot', confidence: 'high' };
+    const alone = await watched.find({ url: 'https://sole-report.com/sonic', image: { data_url: PNG }, private: true });
+    assert.deepEqual([alone.sources, asked, opened], [[], [], []], 'no reader and no engine here promises privacy, so nothing leaves');
+    assert.match(alone.gaps.join(' '), /link was not opened.*nothing was searched/);
+    assert.equal(alone.seen.name, 'Sonic boot', 'the photo is still looked at');
+    assert.ok(calls.length && calls.every((c) => c.ctx && c.ctx.private === true && c.ctx.presetPolicy.data_policy === 'private'), 'by a model that keeps nothing');
+    for (const only of [{ url: 'https://sole-report.com/sonic' }, { q: 'Sonic boot' }]) await assert.rejects(watched.find({ ...only, private: true }), (e) => e.code === 'search.terms' && e.status === 422, JSON.stringify(only));
+    await assert.rejects(watched.contents({ urls: ['https://sole-report.com/sonic'], private: true }), (e) => e.code === 'search.terms');
+    await assert.rejects(watched.contents({ urls: ['https://sole-report.com/sonic'], purpose: 'model_training' }), (e) => e.code === 'search.terms', 'a purpose no reader\'s terms allow');
+    await assert.rejects(watched.find({ url: 'https://sole-report.com/sonic', purpose: 'model_training' }), (e) => e.code === 'search.terms');
+    await assert.rejects(watched.contents({ urls: ['https://a.com'], private: 'yes' }), /private must be true or false/);
+    await assert.rejects(watched.contents({ urls: ['https://a.com'], purpose: 'fun' }), /purpose must be one of/);
+    await assert.rejects(watched.contents({ urls: ['https://a.com'], private: true, as_of: '2024-01-01' }), /Internet Archive/);
+    assert.deepEqual(opened, [], 'nothing was opened for any of them');
+    ok('what it is for and that it is private reach every reader, engine and model; what is left out is said');
 
     // ── Over HTTP, on an Exchange key ──
     const h = await boot({ env: { SEARCH_BRAVE_KEY: 'k' }, searchFetch: fetchImpl });

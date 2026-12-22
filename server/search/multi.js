@@ -225,6 +225,8 @@ const chargeOf = (x, CHARGE) => (x && x[CHARGE] != null ? Number(x[CHARGE]) || 0
  *   prepareMulti(kind, body, { subject }) → plan (multi: true, ceiling, candidates for the key's minimum check)
  *   executeMulti(plan, budget)            → { results, answer, structured, queries, receipt } with [CHARGE]
  */
+/** What a page reader is told of the request: what it is for, and that it is private (its own terms then decide). */
+const asksOf = (v) => ({ ...(v.single.purpose ? { purpose: v.single.purpose } : {}), ...(v.single.private === true ? { private: true } : {}) });
 /** The model, with who asked added to each call's context (the resale gate in server/providers reads it). */
 function withCaller(llm, caller) {
     if (!llm || !caller || !caller.requesterType) return llm;
@@ -301,7 +303,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
         let reader = null;
         if (v.reads || v.similar) {
             try {
-                const r = await prepare('fetch', { url: 'https://example.com/' }, ctx);
+                const r = await prepare('fetch', { url: 'https://example.com/', ...asksOf(v) }, ctx);
                 const runnable = r.candidates.filter((c) => !c.skipReason && (!v.free_only || c.own || c.ceilingNano === 0n));
                 if (runnable.length) reader = { own: runnable.every((c) => c.own), ceilingNano: runnable.reduce((n, c) => (c.own || c.ceilingNano <= n ? n : c.ceilingNano), 0n) };
             } catch { reader = null; }
@@ -432,6 +434,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 steps.push({ step: name, status: 'ok', model: r.model || null, cost_usd: usd(r.cost_usd), time_ms: now() - t0 });
                 return r.json;
             } catch (err) {
+                charged += Number(err && err.cost_usd) || 0;
                 steps.push({ step: name, status: 'error', reason: (err && err.code) || 'model_error', time_ms: now() - t0 });
                 return null;
             } finally {
@@ -453,7 +456,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             if (spentNano() + held + ceiling <= limitNano) {
                 held += ceiling;
                 try {
-                    const sub = await prepare('fetch', { url: v.similar }, ctx);
+                    const sub = await prepare('fetch', { url: v.similar, ...asksOf(v) }, ctx);
                     const page = await Promise.race([execute(sub, usdOf(ceiling)), new Promise((_, no) => setTimeout(() => no(Object.assign(new Error('read timed out'), { code: 'timeout' })), READ_TIMEOUT_MS * 2).unref())]);
                     charged += chargeOf(page, CHARGE);
                     reads.push({ url: v.similar, status: 'ok', engine: page.receipt && page.receipt.engine, cost_usd: usd(chargeOf(page, CHARGE)), time_ms: now() - t0, for: 'similar_to' });
@@ -591,7 +594,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 const t0 = now();
                 try {
                     // An http:// result is read over https (the reader's own rule); the fetch request takes https only.
-                    const sub = await prepare('fetch', { url: String(r.url).replace(/^http:\/\//i, 'https://') }, ctx);
+                    const sub = await prepare('fetch', { url: String(r.url).replace(/^http:\/\//i, 'https://'), ...asksOf(v) }, ctx);
                     const reading = Promise.race([execute(sub, usdOf(ceiling)), new Promise((_, no) => setTimeout(() => no(Object.assign(new Error('read timed out'), { code: 'timeout' })), READ_TIMEOUT_MS).unref())]);
                     const page = await (ceiling === 0n ? untilStop(reading) : reading);
                     charged += chargeOf(page, CHARGE);

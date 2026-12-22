@@ -56,6 +56,7 @@ const rates = require('./rate-cards');
 const tiers = require('./tiers');
 const traits = require('./traits');
 const latency = require('../latency');
+const { tokensAtMost, IMAGE_TOKENS } = require('./spend-cap');
 const { detectTask, capabilitiesOf, hardNeeds, rank, reasonFor, workKind, leadingText, preferredTarget, preferMatches } = require('./task');
 const modelCatalog = require('./model-catalog');
 const { createWarmCache } = require('./warm-cache');
@@ -1087,6 +1088,23 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * A tier nobody priced is priced at the standard rate. The network never claims a saving it cannot
      * see: a provider that does not say which tier it served is priced at the list price.
      */
+    /**
+     * What an attempt that gave no usable answer still cost, told to ctx.onFailedSpend({ cost_usd, estimated, provider,
+     * model }): the provider's own count when it had answered (nothing in it, a refused answer), and what it had read when
+     * it was cut off (the caller left, or it took too long). A refusal or an error of the provider's costs nothing.
+     */
+    async function failedSpend(ctx, { p, c, model, sent, answered, err }) {
+        try {
+            if (!p || isFreeProvider(p)) return;
+            const cut = Boolean(ctx.signal && ctx.signal.aborted) || (err && err.code === 'provider.timeout');
+            const usage = (answered && answered.usage) || (cut && (sent.messages || sent.system) ? {
+                input: tokensAtMost(`${(sent.system || []).map((x) => x.text).join('')}${JSON.stringify(sent.messages || [])}`) + (sent.image ? IMAGE_TOKENS : 0), output: 0, cached: 0,
+            } : null);
+            if (!usage) return;
+            const { cost } = await costOnTier({ providerKey: c.provider, model: (answered && answered.model) || model, usage, tier: 'standard', p });
+            if (cost > 0) ctx.onFailedSpend({ cost_usd: cost, estimated: !(answered && answered.usage), provider: c.provider, model });
+        } catch (e) { log.warn(`[ai] what a failed attempt cost could not be told: ${e.message}`); }
+    }
     async function costOnTier({ providerKey, model, usage, tier, p }) {
         const cards = await rateCardsFor(providerKey, model);
         if (!cards) return { cost: 0, standard: 0, saved: 0 };
@@ -2597,6 +2615,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const started = clock.now();
                 const t0 = Date.now();
                 attemptStart = t0;
+                let sent = null, answered = null;   // for what a failed attempt cost (ctx.onFailedSpend)
                 // The disclosure is known before the call starts, so a streamed answer can carry it as its first
                 // SSE comment without waiting for the run to finish (server/api/{openai,messages}.js).
                 const attemptFacts = await modelCatalog.facts({
@@ -2657,7 +2676,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     // too-slow tier gives way to the standard one in time (ctx.flexBudgetMs, server/runs.js).
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
                     const attemptTimeout = flexCapped ? Math.max(1000, Math.min(timeoutMs, Number(ctx.flexBudgetMs))) : timeoutMs;
+                    sent = callReq;
                     const result = await fn({ ...callReq, ...(onDelta ? { onDelta } : {}), model, signal: ctx.signal, timeoutMs: attemptTimeout });
+                    answered = result;
                     if (operation === 'embed' && (!Array.isArray(result.vectors) || result.vectors.length !== req.input.length
                         || result.vectors.some(v => !Array.isArray(v) || !v.length || v.some(n => typeof n !== 'number' || !Number.isFinite(n)))))
                         throw new ProviderError('embedding response has invalid vectors', { code: 'provider.output' });
@@ -2732,6 +2753,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage, cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
                 } catch (err) {
                     lastErr = err;
+                    if (sent && typeof ctx.onFailedSpend === 'function') await failedSpend(ctx, { p, c, model, sent, answered, err });
                     if (ctx.signal && ctx.signal.aborted) {
                         if (ctx.logRequest) ctx.logRequest({ ...base, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });
                         throw new AiError(409, 'run.cancelled', 'run was cancelled');

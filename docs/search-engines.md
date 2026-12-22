@@ -180,13 +180,19 @@ or adds your own.
 
 - **Confirmed or reported.** A fact is `confirmed` by the maker's own site (its exact name, given by another site, or one
   of your `official_domains`) or by `agree` separate sites (2 unless you say). Pages of one site, and pages with the same
-  text, are one voice. Everything else is `reported`. When pages differ, `others` keeps every value with its pages, and two
+  text, are one voice. Everything else is `reported`. A price without its currency, or a day without its year, stands for
+  only what the page says. When pages differ, `others` keeps every value with its pages, and two
   values with the same standing are `disputed`.
 - **Decided in code.** A model reads the pages; `server/search/find-agree.js` decides. A number, price, day, code or
   address that no cited page carries is dropped (`receipt.facts_dropped`).
 - **Photos** are read once, never kept, and never used to name a person. A photo that shows nothing with a name says so.
 - **Posts behind a sign-in** (many Instagram posts) can't be read: `gaps` asks for a photo or a few words.
-- **Money.** Held at each step's ceiling, charged what ran, at least $0.02 allowed; `sources: 0` reads only what you gave.
+- **Money.** Held at each step's ceiling, at least $0.02 allowed; `sources: 0` reads only what you gave. Each model step has
+  a hard limit over every model it tries (`server/providers/spend-cap.js`): an offer that doesn't fit is passed over, and a
+  step no offer fits is skipped. A step that failed, or was left in the middle, is charged what it cost.
+- **`purpose` and `private`** reach every reader, engine and model. One whose terms don't allow it is left out and `gaps`
+  says so; when nothing is left to go by, the answer is `search.terms` (422). No engine or page reader here promises to
+  keep nothing today, so a private find works from a photo alone.
 
 A new kind of thing is a row in `server/search/find-profiles.js`. Agents have it as `exchange_find`.
 
@@ -204,6 +210,7 @@ already have, through the same readers as `/v1/fetch` (OpenVibe's free reader fi
 | `subpages`, `subpage_target` | up to 10 more pages of the same site, followed from each page's links, those whose address or words have the target words first |
 | `max_age_hours` | `-1` only a read kept here (one process, the last 500), `0` read now, else a kept read younger than this (default 24) |
 | `as_of` | a date or date-time: the Internet Archive's newest snapshot at or before it, read without its toolbar (`snapshot { url, at }`) |
+| `purpose`, `private` | as on `/v1/search`: only a reader whose terms allow it is used, else `search.terms` (422). A private read is never kept and never answered from a kept one |
 
 Each answer has `title`, `published` (from the page's own metadata), `statuses` for every address (`not_kept`,
 `no_snapshot`, `archive_unavailable`, `budget`, `timeout`, `page_refused`) and a receipt with every read. A read now
