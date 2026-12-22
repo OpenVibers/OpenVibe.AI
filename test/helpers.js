@@ -46,6 +46,7 @@ function tmpDir() {
 const restartable = new Map();
 
 const ident = (name) => `"${String(name).replace(/"/g, '""')}"`;
+const literal = (text) => `'${String(text).replace(/'/g, "''")}'`;
 
 async function schemaSignature(db) {
     // One round trip, hashed server-side: the signature only has to match itself within this process.
@@ -81,12 +82,15 @@ async function prepareBaseline(db) {
     // restart on restore even though its table is empty at both ends and so is not truncated (insert/delete
     // and nextval-only both leak it), and a preset first value (is_called false) must survive as preset.
     // Read from the sequence relation itself: pg_sequences.last_value is not the pending value when the
-    // sequence was never called, and unscoped names can resolve to another schema's sequence.
+    // sequence was never called, and unscoped names can resolve to another schema's sequence. The value is
+    // read as text: a bigint beyond 2^53 is legal, and the SDK's int8 parser refuses it as a number.
     const seqNames = (await db.prepare("SELECT sequencename FROM pg_sequences WHERE schemaname = 'public' ORDER BY 1").all()).map((r) => r.sequencename);
     const seqs = [];
     for (const sequencename of seqNames) {
-        const row = await db.prepare(`SELECT last_value, is_called FROM public.${ident(sequencename)}`).get();
-        seqs.push({ sequencename, last_value: row ? row.last_value : null, is_called: row ? !!row.is_called : false });
+        const row = await db.prepare(`SELECT last_value::text AS last_value, is_called FROM public.${ident(sequencename)}`).get();
+        const value = row ? String(row.last_value) : '';
+        if (!/^-?[0-9]+$/.test(value)) throw new Error(`shared baseline: sequence public.${ident(sequencename)} has no readable value`);
+        seqs.push({ sequencename, last_value: value, is_called: !!row.is_called });
     }
     await db.prepare('CREATE SCHEMA IF NOT EXISTS _ov_baseline').run();
     if (nonempty.length) await db.exec(nonempty.map((t) => `CREATE TABLE _ov_baseline.${ident(t)} AS TABLE public.${ident(t)}`).join(';\n'));
@@ -104,7 +108,9 @@ async function restoreBaseline(db, backup) {
         "SET session_replication_role = 'replica'",
         ...(truncate.length ? [`TRUNCATE TABLE ${truncate.map((t) => `public.${ident(t)}`).join(', ')} RESTART IDENTITY CASCADE`] : []),
         ...backup.nonempty.map((t) => `INSERT INTO public.${ident(t)} OVERRIDING SYSTEM VALUE SELECT * FROM _ov_baseline.${ident(t)}`),
-        ...backup.seqs.map((s) => `SELECT setval('public.${ident(s.sequencename)}', ${Number(s.last_value)}, ${s.is_called})`),
+        // The qualified name is a string literal (a quote in the name is doubled), the value stays exact text cast
+        // to bigint, and the result is text too, so the SDK's int8 parser never sees a value beyond 2^53.
+        ...backup.seqs.map((s) => `SELECT setval(${literal(`public.${ident(s.sequencename)}`)}::regclass, ${literal(s.last_value)}::bigint, ${s.is_called ? 'true' : 'false'})::text`),
         "SET session_replication_role = 'origin'",
     ].join(';\n') + ';';
     await db.exec(statement);

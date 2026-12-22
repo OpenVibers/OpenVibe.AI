@@ -6,7 +6,10 @@
  * - every public sequence returns to its exact pending state on restore: an unused identity sequence
  *   restarts even though its table is empty at both ends (insert/delete and nextval-only leaked it),
  *   a preset first value survives as preset, and a same-named sequence in another schema is neither
- *   resolved nor reset.
+ *   resolved nor reset;
+ * - the restore keeps the exact name, value and called flag (review of 3157a78): a quote in a
+ *   sequence name is doubled inside setval's name literal, and a bigint beyond 2^53 (which the
+ *   pinned SDK refuses to read as a number) is saved and restored as exact text.
  * This regression drives the PGlite reset operations themselves (prepare/restoreBaseline), so it
  * selects PGlite explicitly; ordinary suites keep the environment's store (the hosted PostgreSQL
  * lane's DML-only fixture cannot run these schema operations, and does not use this reset path).
@@ -46,6 +49,54 @@ t.test('sequences restore to their exact pending state, scoped to public', async
     assert.strictEqual(Number((await db.prepare(`SELECT nextval('public."${preset}"') AS v`).get()).v), 41, 'preset first value preserved');
     assert.strictEqual(Number((await db.prepare(`SELECT nextval('public."${plain}"') AS v`).get()).v), plainStart, 'unused sequence restarted at its start');
     assert.strictEqual(Number((await db.prepare(`SELECT last_value FROM ov_other."${preset}"`).get()).last_value), 999, 'the other schema\'s sequence is untouched');
+});
+
+// A fresh snapshot for one case: prepareBaseline creates its private copies without IF NOT EXISTS.
+const freshBaseline = async () => { await db.exec('DROP SCHEMA IF EXISTS _ov_baseline CASCADE'); return prepareBaseline(db); };
+const q = (n) => `"${String(n).replace(/"/g, '""')}"`;
+const lit = (v) => `'${String(v).replace(/'/g, "''")}'`;
+const exactState = async (schema, name) => {
+    const r = await db.prepare(`SELECT last_value::text AS v, is_called FROM ${q(schema)}.${q(name)}`).get();
+    return `${r.v}/${!!r.is_called}`;
+};
+// Used, unused, preset and a same-named sequence in another schema, all moved after the snapshot.
+async function roundTrip(cases) {
+    await db.exec('CREATE SCHEMA IF NOT EXISTS ov_other');
+    for (const c of cases) {
+        await db.exec(`CREATE SEQUENCE public.${q(c.name)} ${c.create || ''}; CREATE SEQUENCE ov_other.${q(c.name)}`);
+        if (c.setval) await db.prepare(`SELECT setval(${lit(`public.${q(c.name)}`)}, ${c.setval[0]}::bigint, ${c.setval[1]})::text AS v`).get();
+        await db.prepare(`SELECT setval(${lit(`ov_other.${q(c.name)}`)}, 999, true)::text AS v`).get();
+    }
+    const before = {};
+    for (const c of cases) before[c.name] = await exactState('public', c.name);
+    const snap = await freshBaseline();
+    for (const c of cases) {
+        await db.prepare(`SELECT nextval(${lit(`public.${q(c.name)}`)})::text AS v`).get();
+        await db.prepare(`SELECT nextval(${lit(`public.${q(c.name)}`)})::text AS v`).get();
+    }
+    await restoreBaseline(db, snap);
+    for (const c of cases) {
+        assert.strictEqual(await exactState('public', c.name), c.expect, `${c.name}: restored exactly`);
+        assert.strictEqual(await exactState('public', c.name), before[c.name], `${c.name}: as snapshotted`);
+        assert.strictEqual(await exactState('ov_other', c.name), '999/true', `${c.name}: the other schema's sequence is untouched`);
+    }
+}
+
+t.test('a quote in a sequence name survives the restore', async () => {
+    await roundTrip([
+        { name: "ov'used \"q\"", setval: [7, true], expect: '7/true' },
+        { name: "ov'unused", expect: '1/false' },
+        { name: "ov'preset", setval: [41, false], expect: '41/false' },
+    ]);
+});
+
+t.test('a sequence value beyond 2^53 is saved and restored exactly', async () => {
+    await roundTrip([
+        { name: 'ov_big_used', setval: ['9007199254740993', true], expect: '9007199254740993/true' },
+        { name: 'ov_big_unused', create: 'START WITH 9007199254740995', expect: '9007199254740995/false' },
+        { name: 'ov_big_preset', setval: ['9223372036854775000', false], expect: '9223372036854775000/false' },
+        { name: 'ov_big_negative', create: 'INCREMENT BY -1 MINVALUE -9223372036854775808 MAXVALUE -1 START WITH -1', setval: ['-9007199254740997', true], expect: '-9007199254740997/true' },
+    ]);
 });
 
 t.test('a column reorder is rejected by the schema guard', async () => {
