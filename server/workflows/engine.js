@@ -33,6 +33,7 @@ const { render } = require('../templates');
 const { preferenceLines } = require('../user-modules');
 const schemas = require('../schemas');
 const { PREPARE, POSTPROCESS } = require('./hooks');
+const { SCENE_HOOK } = require('./scene-tags');
 const modelCatalog = require('../providers/model-catalog');
 const { buildBody, buildCompleteBody } = require('../providers/openai');
 const { PROVIDERS: ENGINES } = require('../research');
@@ -288,6 +289,10 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         // synthetic: the stub answered (no provider configured, or a test); a postprocess that checks an answer's
         // substance (a space needs a real index.html) lets a synthetic answer through in the right shape.
         const r = { incomplete: exec.result.incomplete, text: exec.result.text, json: exec.result.json || null, synthetic: Boolean(exec.synthetic) };
+        if (step.postprocess === SCENE_HOOK) {
+            r.finishReason = exec.result.finishReason ?? exec.result.finish
+                ?? exec.result.completion?.choices?.[0]?.finish_reason ?? exec.result.message?.stop_reason;
+        }
         if (step.output === 'json' && !r.json) r.json = parseJsonLoose(r.text);
         let output;
         if (step.postprocess) {
