@@ -1564,6 +1564,43 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
 
     /**
+     * The facts a compatible run's provider policy is judged on, for one route and operation: the catalogue's prices,
+     * the provider's declared data policy, the measured latency and throughput (createProviderMetrics) and, for the
+     * quality and value sorts, Bench's event-fed rating. → async (candidate, known?) => facts. Dispatch and the routing
+     * preview both call it, so a preview judges a sort on the same stored evidence a run does (12-22: the preview had
+     * no measurements and excluded every offer under latency, quality or value). `known` ({ row, record }) skips the
+     * registry read when the caller already has the rows. Reads only.
+     */
+    async function compatFacts({ route, operation, sort }) {
+        const ratingEvidence = require('../bench/evidence');
+        let ratings = [];
+        if (bench && ['quality', 'value'].includes(sort)) {
+            // Messages shares completion ratings; this is a provider method, not a public capability.
+            const ratingOperation = operation === 'messages' ? 'complete' : operation;
+            const ratingRoute = operation === 'messages' ? { ...route, capability: ratingOperation } : route;
+            for (const kind of bench.kindCandidates(ratingRoute, ratingOperation)) {
+                ratings = await bench.list(kind, bench.categoryFor(route));
+                if (ratings.length) break;
+            }
+        }
+        const metricsStore = createProviderMetrics({ db, clock });
+        return async (c, known = null) => {
+            const d = known ? { row: known.row || null, record: known.record || null } : await describeCandidate(c);
+            const privacy = exchangePrivacy.dataPolicyOf(d.record) || {};
+            const metrics = await metricsStore.get(c.provider, c.model);
+            // Report's board pages read Bench. Use the same event-fed ratings, never a declared tier.
+            const rating = ratings.find(row => ratingEvidence.usable(row) && (
+                ratingEvidence.matchesOffer(row, c) || ratingEvidence.matchesOffer(row, {
+                    ...c, model: require('../exchange/catalog').canonicalOf(d.row, d.record),
+                })
+            ));
+            return { priceIn: d.row?.cost?.in_per_mtok ?? null, priceOut: d.row?.cost?.out_per_mtok ?? null, training: privacy.training,
+                retention: privacy.retention, latency: metrics?.ttft_ms, throughput: metrics?.decode_tps,
+                quality: rating ? Number(rating.rating) : null };
+        };
+    }
+
+    /**
      * The provider's own timeout for one model (L36 Y7): the catalogue's model row first, then the
      * provider's preset. It is the ceiling: a person can never set a longer one.
      */
@@ -1681,15 +1718,27 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return 'circuit_open';
     }
 
+    /**
+     * Why an offer cannot be dispatched from what the records say alone (no health, rate or probe state). skipReason
+     * starts with it, and the routing preview drops the offers it names (12-22: the preview listed a model sync had
+     * marked gone, which every run skips).
+     */
+    function recordSkipReason(p, row) {
+        if (p.status !== 'active') return 'disabled';
+        if (row?.metadata?.missing_since) return 'model_gone';
+        if (row && row.status !== 'active') return 'model_disabled';
+        if (p.auth_mode !== 'none' && !credentialNotRequired(p) && !providerSecret(p, env)) return 'no_credentials';
+        return null;
+    }
+
     async function skipReason(p, a, features, model = undefined, { readOnly = false, probeHolder = null } = {}) {
         if (!p || !a) return 'unknown_provider';
         if (p.status !== 'active') return 'disabled';
         // Read the current model state even on pinned/default routes: a sync retirement or owner switch
         // must take effect before the next attempt, without requiring the route to be rebuilt.
         const row = model ? await registry.getModel(p.key, model) : null;
-        if (row?.metadata?.missing_since) return 'model_gone';
-        if (row && row.status !== 'active') return 'model_disabled';
-        if (p.auth_mode !== 'none' && !credentialNotRequired(p) && !providerSecret(p, env)) return 'no_credentials';
+        const recorded = recordSkipReason(p, row);
+        if (recorded) return recorded;
         if (features.some(f => !a.supports(f))) return 'unsupported';
         // Its published limit for this minute is used up (Altare's 60 a minute, 30 for each flagship): the next offer.
         if (rateGate.full(p, model)) return 'rate_limited';
@@ -2341,41 +2390,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             }
         }
         if (ctx.compatRouting) {
-            const { select, policyFor } = require('../exchange/compat-routing');
-            const ordered = [];
-            const ratingEvidence = require('../bench/evidence');
-            let ratings = [];
-            if (bench && ['quality', 'value'].includes(ctx.compatRouting.policy.sort)) {
-                // Messages shares completion ratings; this is a provider method, not a public capability.
-                const ratingOperation = operation === 'messages' ? 'complete' : operation;
-                const ratingRoute = operation === 'messages' ? { ...route, capability: ratingOperation } : route;
-                for (const kind of bench.kindCandidates(ratingRoute, ratingOperation)) {
-                    ratings = await bench.list(kind, bench.categoryFor(route));
-                    if (ratings.length) break;
-                }
-            }
-            for (const group of [...new Set(ctx.compatRouting.offers.map(o => o.group))]) {
-                const offers = ctx.compatRouting.offers.filter(o => o.group === group);
-                const variant = offers[0]?.variant;
-                const { policy: requestedPolicy } = policyFor({ model: 'openvibe/auto' + (variant ? ':' + variant : ''), provider: ctx.compatRouting.policy });
-                const groupList = list.filter(c => offers.some(o => o.provider === c.provider && o.model === c.model));
-                const result = await select(groupList, requestedPolicy, async c => {
-                    const d = await describeCandidate(c);
-                    const privacy = exchangePrivacy.dataPolicyOf(d.record) || {};
-                    const metrics = await createProviderMetrics({ db, clock }).get(c.provider, c.model);
-                    // Report's board pages read Bench. Use the same event-fed ratings, never a declared tier.
-                    const rating = ratings.find(row => ratingEvidence.usable(row) && (
-                        ratingEvidence.matchesOffer(row, c) || ratingEvidence.matchesOffer(row, {
-                            ...c, model: require('../exchange/catalog').canonicalOf(d.row, d.record),
-                        })
-                    ));
-                    return { priceIn: d.row?.cost?.in_per_mtok ?? null, priceOut: d.row?.cost?.out_per_mtok ?? null, training: privacy.training,
-                        retention: privacy.retention, latency: metrics?.ttft_ms, throughput: metrics?.decode_tps,
-                        quality: rating ? Number(rating.rating) : null };
-                });
-                ordered.push(...result.allowed);
-                for (const x of result.excluded) explain.candidates.push({ ...x, eligible: false, excluded_reason: x.reason });
-            }
+            const facts = await compatFacts({ route, operation, sort: ctx.compatRouting.policy.sort });
+            const result = await require('../exchange/compat-routing').selectGroups(list, ctx.compatRouting.offers, ctx.compatRouting.policy, facts);
+            const ordered = result.allowed;
+            for (const x of result.excluded) explain.candidates.push({ ...x, eligible: false, excluded_reason: x.reason });
             list = ordered;
             if (!list.length) throw new AiError(503, 'ai.routing_unavailable', 'No provider satisfies the requested routing policy', { explain });
         }
@@ -2817,7 +2835,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence, compatFacts, recordSkipReason };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

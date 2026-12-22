@@ -1,17 +1,20 @@
 'use strict';
 const express = require('express');
 const { CAPS } = require('../auth');
-const { policyFor, select, eligibleOffers, DYNAMIC } = require('../exchange/compat-routing');
+const { request, selectGroups, eligibleOffers, DYNAMIC } = require('../exchange/compat-routing');
 const { sendError } = require('../util');
-function routingPreview({ auth, registry, log }) {
+const key = (c) => c.provider + '\u0000' + c.model;
+function routingPreview({ auth, registry, pool, log }) {
     const r = express.Router();
     r.post(
         '/v1/routing/preview',
         auth.appOrCap(CAPS.appRun, CAPS.runCreate),
         async (req, res) => {
             try {
-                const { model, variant, policy } = policyFor(req.body || {});
-                if (variant === 'online')
+                // The run's own admission (openai.js, messages.js): model and models, one to eight, each with its variant;
+                // a malformed or empty list is the run's 400, never a preview of Auto (12-22).
+                const { entries, policy } = request(req.body || {});
+                if (entries.some((e) => e.variant === 'online'))
                     return res
                         .status(400)
                         .json({
@@ -24,37 +27,52 @@ function routingPreview({ auth, registry, log }) {
                 const providers = new Map(
                     (await registry.listProviders()).map((p) => [p.key, p]),
                 );
-                // The same offers an outside caller's chat run may dispatch to (eligibleOffers), never the stub.
-                const candidates = eligibleOffers({
-                    rows: await registry.listModels(),
-                    providers,
-                    model,
-                }).filter((c) => providers.get(c.provider).kind !== 'stub');
-                const answer = await select(candidates, policy, async (c) => {
-                    const p = providers.get(c.provider),
-                        m = c.row;
-                    const privacy = p.metadata?.data_policy || {};
-                    return {
-                        priceIn: m.cost?.in_per_mtok,
-                        priceOut: m.cost?.out_per_mtok,
-                        training: privacy.training,
-                        retention: privacy.retention,
-                    };
-                });
+                const rows = await registry.listModels();
+                // Each requested model is a fallback group, as the engine builds it (selectedRoute): the same offers an
+                // outside caller's chat run may dispatch to (eligibleOffers), never the stub.
+                const offers = [];
+                const found = entries.map(() => false);
+                for (const [group, entry] of entries.entries())
+                    for (const o of eligibleOffers({ rows, providers, model: entry.model }))
+                        if (providers.get(o.provider).kind !== 'stub') {
+                            found[group] = true;
+                            offers.push({ ...o, group, variant: entry.variant });
+                        }
+                // What dispatch skips on the records alone (a model a sync marked gone, a provider with no key): the run
+                // never tries it, so neither does its preview. Which one and why stays private.
+                const dispatchable = offers.filter(
+                    (o) => !pool.recordSkipReason(providers.get(o.provider), o.row),
+                );
+                const list = [...new Map(dispatchable.map((o) => [key(o), o])).values()];
+                // Judged on the evidence a run of ai.complete (route default.chat) reads: measurements and Bench ratings.
+                const route = await registry.resolveRoute('default.chat');
+                const facts = await pool.compatFacts({ route, operation: 'complete', sort: policy.sort });
+                const answer = await selectGroups(list, dispatchable, policy, (c) =>
+                    facts(c, { row: c.row, record: providers.get(c.provider) }),
+                );
                 // No prompt, credential, balance hold or upstream request is needed for this diagnostic.
                 return res
                     .set('Cache-Control', 'no-store')
                     .json({
                         executable: false,
-                        notice: 'Catalogue-only preview for an outside caller; live availability, account gates and budgets are checked at execution. Auto stays Auto: the router picks among the candidates per run, and only the run receipt names the model that answered. Quality and speed are excluded when no measured evidence is supplied.',
-                        // Never the submitted model id itself: a preview echoes nothing the caller sent.
-                        requested: { dynamic: DYNAMIC.includes(model) },
-                        // Why nothing could run: no eligible model is what the run itself answers as 404 ai.model_not_found.
+                        notice: 'Catalogue-only preview for an outside caller; live availability, account gates and budgets are checked at execution. Requested models are tried in order, each under its own variant. Auto and the other openvibe aliases stay dynamic: the router picks among the candidates per run, and only the run receipt names the model that answered. Sorts are judged on the same stored measurements and ratings a run reads; an offer without them is excluded, as at dispatch.',
+                        // Never the submitted model ids themselves: a preview echoes nothing the caller sent.
+                        requested: {
+                            dynamic: DYNAMIC.includes(entries[0].model),
+                            models: entries.map((e, i) => ({
+                                dynamic: DYNAMIC.includes(e.model),
+                                found: found[i],
+                            })),
+                        },
+                        // Why nothing could run: no eligible model is the run's 404 ai.model_not_found; offers the run
+                        // would skip, or a provider policy that leaves none, are its 503 ai.routing_unavailable.
                         empty_reason: answer.allowed.length
                             ? null
-                            : candidates.length
-                              ? 'provider_policy'
-                              : 'model_not_found',
+                            : !offers.length
+                              ? 'model_not_found'
+                              : !dispatchable.length
+                                ? 'unavailable'
+                                : 'provider_policy',
                         candidates: answer.allowed.map((c) => ({
                             provider: c.provider,
                             model: c.model,

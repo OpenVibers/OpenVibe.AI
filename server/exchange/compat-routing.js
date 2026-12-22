@@ -156,7 +156,15 @@ async function select(list, policy, facts) {
         excluded,
     };
 }
-const DYNAMIC = ['openvibe', 'openvibe/auto'];
+/**
+ * The dynamic aliases (server/providers/model-catalog.js ALIASES): every one of them routes, never only Auto (12-22: the
+ * preview called openvibe/fast a pin and "model_not_found", and a run naming it beside a provider object answered 404).
+ * openvibe/private keeps its promise here too: only OpenVibe-run or local capacity, never an external provider.
+ */
+const DYNAMIC = require('../providers/model-catalog').ALIASES.map((a) => a.id);
+const isPrivateAlias = (model) => model === 'openvibe/private';
+/** The pool's isLocalProvider: the host's own models (metadata.local) and its local speech-to-text. */
+const isLocalProvider = (p) => p.kind === 'whisper' || Boolean(p.metadata && p.metadata.local);
 /**
  * The registry rows one requested model may run on through the compatible routes. The run and its preview share this
  * rule, so a preview never lists an offer the run would refuse (12-21: under Auto the preview listed image models and
@@ -176,6 +184,7 @@ function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstPart
         // were refused every image offer, "No requested model is available"; Codex's terms review of the image hosts
         // found them RESTRICTED: first-party use only). An outside caller still gets only what the network may resell.
         if ((!firstParty && !managedAccessAllowed(provider)) || provider.metadata?.hidden || provider.metadata?.synthetic) continue;
+        if (isPrivateAlias(model) && !isLocalProvider(provider)) continue;
         // A listed id routes in every form the lists show it (12-07: /v1/models listed gemini/gemma-4-26b-a4b-it, the
         // provider's own key and model, and asking for it answered 404 because only the canonical id matched).
         if (!dynamic && ![canonicalOf(row, provider), row.metadata?.id, `${row.provider_key}/${row.model_key}`].includes(model)) continue;
@@ -185,6 +194,25 @@ function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstPart
         out.push({ provider: row.provider_key, model: row.model_key, row });
     }
     return out;
+}
+/**
+ * The fallback order of a compatible run: each requested model (a group, in the order the request named them) under its
+ * own variant's policy, its allowed offers after the group before it. The pool's dispatch and the preview both use it.
+ * `list` is the offers in the router's order; `offers` carry { provider, model, group, variant }.
+ */
+async function selectGroups(list, offers, policy, facts) {
+    const allowed = [],
+        excluded = [];
+    for (const group of [...new Set(offers.map((o) => o.group))]) {
+        const own = offers.filter((o) => o.group === group);
+        const variant = own[0]?.variant;
+        const { policy: groupPolicy } = policyFor({ model: 'openvibe/auto' + (variant ? ':' + variant : ''), provider: policy });
+        const groupList = list.filter((c) => own.some((o) => o.provider === c.provider && o.model === c.model));
+        const result = await select(groupList, groupPolicy, facts);
+        allowed.push(...result.allowed);
+        excluded.push(...result.excluded);
+    }
+    return { allowed, excluded };
 }
 // Validated once at admission, retained in the run input and never forwarded upstream.
 function request(body) {
@@ -196,4 +224,4 @@ function request(body) {
     const policy = normalize(body.provider);
     return { entries, policy };
 }
-module.exports = { normalize, policyFor, modelName, select, request, eligibleOffers, DYNAMIC };
+module.exports = { normalize, policyFor, modelName, select, selectGroups, request, eligibleOffers, DYNAMIC };

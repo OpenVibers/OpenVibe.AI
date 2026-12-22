@@ -135,6 +135,18 @@ const { createKeys } = require('../server/platform/keys');
         assert.equal(rows.length, 10, 'fallback and replay share one hold; other calls each have one');
         assert.ok(rows.every(row => row.status === 'settled'));
         assert.equal((await h.db.prepare('SELECT reserved FROM exchange_key_months WHERE key_id = ?').get(key.key.id)).reserved, 0);
+        // Every supported alias routes beside a provider object, as the preview lists it (12-22: openvibe/fast answered 404
+        // ai.model_not_found); openvibe/private never leaves the host's own capacity, and these fixtures have none.
+        const aliasKey = await keys.create(owner, { name: 'alias', monthly_cap_usd: 1, allowed_models: [] });
+        const fast = await request(h.base, 'POST', '/v1/chat/completions', { tok: aliasKey.secret,
+            body: { model: 'openvibe/fast', provider: { only: ['fixture'] }, messages: body.messages } });
+        assert.equal(fast.status, 200, fast.text);
+        assert.equal(fast.body.model, 'good', 'the broken offer fails over to the good one');
+        const beforePrivate = seen.length;
+        const own = await request(h.base, 'POST', '/v1/chat/completions', { tok: aliasKey.secret,
+            body: { model: 'openvibe/private', provider: {}, messages: body.messages } });
+        assert.equal(own.status, 404, own.text);
+        assert.equal(seen.length, beforePrivate, 'openvibe/private never reaches an external provider');
         console.log('exchange-c2-execution: ok');
     } finally { await h.close(); upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve)); }
 })().catch(err => { console.error(err); process.exitCode = 1; });

@@ -38,18 +38,28 @@ const { boot, token, ALL } = require('./helpers');
         };
         h.runs.create = () => { modelCalls++; throw new Error('Preview attempted inference'); };
         h.registry.listProviders = async () => [
-            { key: 'public-fixture', kind: 'openai', status: 'active', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
+            { key: 'public-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
             { key: 'hidden-fixture', kind: 'openai', status: 'active', metadata: { hidden: true } },
             { key: 'restricted-fixture', kind: 'openai', status: 'active', provider_access: 'RESTRICTED' },
             { key: 'byok-fixture', kind: 'openai', status: 'active', provider_access: 'CUSTOMER_BYOK' },
             // No verified access: an outside caller's run never dispatches here, so neither may its preview list it.
             { key: 'unverified-fixture', kind: 'openai', status: 'active', metadata: {} },
+            // The host's own model: openvibe/private's only capacity.
+            { key: 'local-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: { local: true } },
+            // Resellable, but no key is configured: dispatch skips it (no_credentials).
+            { key: 'nokey-fixture', kind: 'openai', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_PREVIEW_TEST_ABSENT_KEY', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
         ];
+        const chat = (provider_key, model_key, extra = {}) => ({ provider_key, model_key, type: 'chat', status: 'active', metadata: {}, cost: {}, ...extra });
         h.registry.listModels = async () => [
-            ...['public-fixture', 'hidden-fixture', 'restricted-fixture', 'byok-fixture', 'unverified-fixture'].map((provider_key) => ({ provider_key, model_key: provider_key + '-model', type: 'chat', status: 'active', metadata: {}, cost: {} })),
-            ...[{ hidden: true }, { provider_access: 'RESTRICTED' }, { provider_access: 'CUSTOMER_BYOK' }].map((metadata, i) => ({ provider_key: 'public-fixture', model_key: 'private-model-' + i, type: 'chat', status: 'active', metadata, cost: {} })),
+            ...['public-fixture', 'hidden-fixture', 'restricted-fixture', 'byok-fixture', 'unverified-fixture'].map((p) => chat(p, p + '-model', { cost: { in_per_mtok: 1, out_per_mtok: 2 } })),
+            ...[{ hidden: true }, { provider_access: 'RESTRICTED' }, { provider_access: 'CUSTOMER_BYOK' }].map((metadata, i) => chat('public-fixture', 'private-model-' + i, { metadata })),
             // A picture model: a chat run under Auto never dispatches to it.
             { provider_key: 'public-fixture', model_key: 'picture-model', type: 'image', status: 'active', metadata: {}, cost: {} },
+            chat('public-fixture', 'second-model', { cost: { in_per_mtok: 0, out_per_mtok: 0 } }),
+            chat('local-fixture', 'local-model', { cost: { in_per_mtok: 0, out_per_mtok: 0 } }),
+            // A model sync marked gone: every run skips it (model_gone), so the preview may not advertise it.
+            chat('public-fixture', 'gone-model', { metadata: { missing_since: '2026-12-01T00:00:00.000Z' } }),
+            chat('nokey-fixture', 'nokey-model'),
         ];
         try {
         const preview = await call('/v1/routing/preview', {
@@ -59,22 +69,66 @@ const { boot, token, ALL } = require('./helpers');
         assert.equal(preview.status, 200);
         const visible = await preview.json();
         assert.equal(visible.executable, false);
-        assert.deepEqual(visible.candidates, [{ provider: 'public-fixture', model: 'public-fixture-model' }]);
+        const auto = [
+            { provider: 'public-fixture', model: 'public-fixture-model' },
+            { provider: 'public-fixture', model: 'second-model' },
+            { provider: 'local-fixture', model: 'local-model' },
+        ];
+        assert.deepEqual(visible.candidates, auto, 'Auto: neither the gone model nor the keyless provider');
         assert.deepEqual(visible.excluded, []);
         // Auto stays a dynamic choice in the preview, and an empty list says why the run would refuse.
-        assert.deepEqual(visible.requested, { dynamic: true });
+        assert.deepEqual(visible.requested, { dynamic: true, models: [{ dynamic: true, found: true }] });
         assert.equal(visible.empty_reason, null);
         const previewOf = async (input) => (await call('/v1/routing/preview', input)).json();
         const bare = await previewOf({ model: 'openvibe' });
-        assert.deepEqual([bare.requested, bare.candidates], [{ dynamic: true }, visible.candidates], 'the bare alias is Auto, as at dispatch');
+        assert.deepEqual([bare.requested.dynamic, bare.candidates], [true, auto], 'the bare alias is Auto, as at dispatch');
         const pinned = await previewOf({ model: 'public-fixture/public-fixture-model' });
-        assert.deepEqual([pinned.requested, pinned.candidates, pinned.empty_reason], [{ dynamic: false }, visible.candidates, null], 'a pin in the provider/model form previews as it dispatches');
+        assert.deepEqual([pinned.requested, pinned.candidates, pinned.empty_reason], [{ dynamic: false, models: [{ dynamic: false, found: true }] }, [auto[0]], null], 'a pin in the provider/model form previews as it dispatches');
         for (const model of ['public-fixture/picture-model', 'unverified-fixture/unverified-fixture-model', 'nobody/none']) {
             const none = await previewOf({ model });
             assert.deepEqual([none.candidates, none.empty_reason], [[], 'model_not_found'], model);
         }
-        const ignored = await previewOf({ model: 'openvibe/auto', provider: { ignore: ['public-fixture'] } });
+        const ignored = await previewOf({ model: 'openvibe/auto', provider: { ignore: ['public-fixture', 'local-fixture'] } });
         assert.deepEqual([ignored.candidates, ignored.empty_reason], [[], 'provider_policy']);
+
+        // (1) The run's own parsing: an explicit models list, each model a fallback group under its own variant, in order.
+        const listed = await previewOf({ models: ['public-fixture/second-model', 'public-fixture/public-fixture-model'] });
+        assert.deepEqual([listed.candidates, listed.requested.dynamic], [[auto[1], auto[0]], false], 'models is the fallback order, not Auto');
+        const fallback = await previewOf({ model: 'nobody/none', models: ['public-fixture/second-model'] });
+        assert.deepEqual([fallback.candidates, fallback.empty_reason, fallback.requested.models], [[auto[1]], null, [{ dynamic: false, found: false }, { dynamic: false, found: true }]], 'a missing primary falls back');
+        const perModel = await previewOf({ models: ['public-fixture/public-fixture-model:free', 'public-fixture/second-model'] });
+        assert.deepEqual([perModel.candidates, perModel.excluded], [[auto[1]], [{ provider: 'public-fixture', model: 'public-fixture-model', reason: 'provider.max_price' }]], 'a primary its own :free refuses falls back to the next model');
+        for (const models of [[], 'public-fixture/second-model', [7], Array(9).fill('openvibe/auto')]) {
+            const refused = await call('/v1/routing/preview', { models });
+            assert.equal(refused.status, 400, JSON.stringify(models) + ' is the run\'s 400, not a preview of Auto');
+        }
+
+        // (2) Every supported alias is dynamic; openvibe/private keeps to local capacity. A known-unavailable offer is never listed.
+        const fast = await previewOf({ model: 'openvibe/fast', provider: {} });
+        assert.deepEqual([fast.requested.dynamic, fast.candidates, fast.empty_reason], [true, auto, null], 'openvibe/fast is an alias, not a missing pin');
+        const own = await previewOf({ model: 'openvibe/private' });
+        assert.deepEqual([own.requested.dynamic, own.candidates], [true, [auto[2]]], 'openvibe/private: only the host\'s own capacity');
+        for (const model of ['public-fixture/gone-model', 'nokey-fixture/nokey-model']) {
+            const skipped = await previewOf({ model });
+            assert.deepEqual([skipped.candidates, skipped.empty_reason, JSON.stringify(skipped).includes('nokey') || JSON.stringify(skipped).includes('gone')], [[], 'unavailable', false], model);
+        }
+
+        // (3) Sorts read the run's stored evidence: a measured or rated offer is a candidate, the rest are excluded as at dispatch.
+        const unmeasured = await previewOf({ provider: { sort: 'latency' } });
+        assert.deepEqual([unmeasured.candidates, unmeasured.empty_reason], [[], 'provider_policy']);
+        const metrics = require('../server/providers/metrics').createProviderMetrics({ db: h.db });
+        await metrics.record({ provider: 'public-fixture', model: 'second-model', ok: true, ttftMs: 120, latencyMs: 600, outputTokens: 40 });
+        for (const sort of ['latency', 'throughput']) {
+            const measured = await previewOf({ provider: { sort } });
+            assert.deepEqual([measured.candidates, measured.empty_reason], [[auto[1]], null], sort + ' reads provider_metrics');
+            assert.deepEqual(measured.excluded.map((x) => x.reason), [`provider.${sort}_unavailable`, `provider.${sort}_unavailable`]);
+        }
+        await h.db.prepare(`INSERT INTO bench_evidence(kind_id,category,model,provider,rating,ci_lower,ci_upper,games,provisional,updated_at)
+            VALUES('chat.reply','all','public-fixture-model','public-fixture',1400,1350,1450,20,0,?)`).run(new Date().toISOString());
+        for (const sort of ['quality', 'value']) {
+            const rated = await previewOf({ provider: { sort } });
+            assert.deepEqual([rated.candidates, rated.empty_reason], [[auto[0]], null], sort + ' reads Bench\'s ratings');
+        }
         const sensitive = 'submitted-private-marker';
         for (const [path, input] of [
             ['/v1/routing/preview', { model: sensitive, provider: { only: [sensitive] } }],
