@@ -56,12 +56,37 @@ const CHUNK_CHARS = 12000;
 
 const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
 const bad = (res, message) => openaiError(res, 400, message, 'input.invalid');
+// Canonical Media language form (Intl canonical case and legacy-alias mapping, e.g. iw -> he, pt-br -> pt-BR)
+// or null when the tag is invalid. Stored audio_tracks keys use this same form Media looks up.
+// A few grandfathered tags from the old lowercase-only validator are rejected by Intl itself; map them
+// to the valid tag they mean before canonicalizing so old stored rows stay readable and advertised.
+const GRANDFATHERED_LANGS = new Map([
+    ['zh-cmn', 'zh'], ['zh-cmn-hans', 'zh-hans'], ['zh-cmn-hant', 'zh-hant'],
+    ['zh-yue', 'yue'], ['zh-gan', 'gan'], ['zh-wuu', 'wuu'], ['zh-hakka', 'hak'],
+    ['zh-min-nan', 'nan'], ['zh-guoyu', 'zh'], ['zh-xiang', 'hsn'],
+    ['i-klingon', 'tlh'], ['i-lux', 'lb'], ['i-navajo', 'nv'], ['i-pwn', 'pwn'],
+    ['i-tao', 'tao'], ['i-tay', 'tay'], ['i-tsu', 'tsu'],
+    ['art-lojban', 'jbo'], ['cel-gaulish', 'xtg'], ['en-gb-oed', 'en-gb-oxendict'],
+    ['sgn-be-fr', 'sfb'], ['sgn-be-nl', 'vgt'], ['sgn-ch-de', 'sgg'],
+]);
+function canonicalTrackLang(v) {
+    if (typeof v !== 'string' || !v || v.length > 20) return null;
+    try {
+        const raw = v.trim();
+        const input = GRANDFATHERED_LANGS.get(raw.toLowerCase()) || raw;
+        const [canonical] = Intl.getCanonicalLocales(input);
+        if (!canonical || canonical.length > 20) return null;
+        return LANG_RE.test(canonical.toLowerCase()) ? canonical : null;
+    } catch { return null; }
+}
 function cleanLang(v, dflt) {
     if (v == null || v === '') return dflt;
     if (typeof v !== 'string' || v.length > 20) return null;
-    const l = v.toLowerCase();
-    return l === 'auto' || LANG_RE.test(l) ? l : null;
+    if (v.toLowerCase() === 'auto') return 'auto';
+    const canonical = canonicalTrackLang(v);
+    return canonical ? canonical.toLowerCase() : null;
 }
+const storedTrackLang = (lang) => canonicalTrackLang(lang) || String(lang);
 const SOURCE_REVISION_RE = /^[0-9a-f]{64}$/;
 // The Live source revision a track was generated from (MediaHub #692 contract): the caller
 // captures it from the same Live detail snapshot its segments came from and passes it here;
@@ -74,6 +99,23 @@ function cleanSourceRevision(v) {
 }
 function cleanObjectId(v) {
     return typeof v === 'string' && OBJECT_ID_RE.test(v) ? v : null;
+}
+// Stored payload validation: a row marked found must carry usable entries, not an array of junk that
+// callers would silently render as an empty/missing track.
+function validCaptionSegments(segments) {
+    return Array.isArray(segments) && segments.length > 0 && segments.every((s) =>
+        isObj(s)
+        && Number.isFinite(s.from) && Number.isFinite(s.to) && s.from >= 0 && s.to > s.from
+        && (s.text === undefined || typeof s.text === 'string')
+        && (s.translation === undefined || typeof s.translation === 'string')
+        && ((typeof s.text === 'string' && s.text.trim()) || (typeof s.translation === 'string' && s.translation.trim())));
+}
+function validDescriptionCues(cues) {
+    return Array.isArray(cues) && cues.every((c) =>
+        isObj(c)
+        && Number.isFinite(c.start) && Number.isFinite(c.end) && c.start >= 0 && c.end >= c.start
+        && ((c.kind === 'sound' && typeof c.sound === 'string' && c.sound.trim())
+            || (c.kind === 'scene' && typeof c.text === 'string' && c.text.trim())));
 }
 
 function audioLinesRouter({ runs, auth, config, presets = null, receipts = null, db = null, mediaStore = null, log = console }) {
@@ -215,7 +257,10 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
             }
             return true;
         } catch (e) {
-            const status = (e && e.status) === 503 ? 503 : 404;
+            // Only Media's confirmed not-readable/not-found/invalid answers are 404; an operational or storage
+            // failure (no status, 5xx, generic error) is a retryable 503.
+            const confirmedAbsent = e && [403, 404, 422].includes(e.status);
+            const status = confirmedAbsent ? 404 : 503;
             if (status === 503) log.warn(`[ai] audio-lines media check ${objectId}: ${e && e.message}`);
             openaiError(res, status, status === 503 ? 'OpenVibe.Media is unavailable' : 'OpenVibe.Media does not have that object, or the requester may not read it', (e && e.code) || 'media.not_readable');
             return false;
@@ -265,7 +310,9 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         try {
             obj = await mediaStore.object(objectId, { owner });
         } catch (e) {
-            const status = (e && e.status) === 503 ? 503 : 404;
+            // Only a confirmed missing/not-readable/invalid object is 404; an operational or storage failure is 503.
+            const confirmedAbsent = e && [403, 404, 422].includes(e.status);
+            const status = confirmedAbsent ? 404 : 503;
             if (status === 503) log.warn(`[ai] audio-lines media check ${objectId}: ${e && e.message}`);
             openaiError(res, status, status === 503 ? 'OpenVibe.Media is unavailable' : 'OpenVibe.Media does not have that object, or the requester may not write to it', (e && e.code) || 'media.not_writable');
             return false;
@@ -298,20 +345,39 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         try {
             // A regeneration without a stamp clears the old one with the payload: new bytes
             // whose source is unstated must never inherit the previous track's proof.
+            const key = storedTrackLang(lang);
             await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at, source_revision) VALUES (?, ?, ?, ?, ?::timestamptz, ?) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at, source_revision = EXCLUDED.source_revision')
-                .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString(), sourceRevision);
+                .run(objectId, key, kind, JSON.stringify(payload), new Date().toISOString(), sourceRevision);
             return true;
         } catch (e) { log.warn(`[ai] audio track store ${objectId}/${lang}/${kind}: ${e && e.message}`); return false; }
     }
     const storeFailed = (res) => openaiError(res, 503, 'the track could not be stored; retry the registration', 'track.store_failed');
-    // Strict twin of readTrack for the pipeline sounds merge (AI #920): a DB error THROWS
-    // instead of reading as "no row", so a failed read refuses the write (503, retryable)
-    // rather than overwriting the owner's scenes blind. Null still means no row stored yet.
+    // Strict twin of readTrack for the pipeline sounds merge (AI #920) and caption reads: a DB error THROWS
+    // instead of reading as "no row" (or missing content), so callers answer a retryable 503. Null still means
+    // no row stored yet. Every row for this object/kind is matched by its canonical language tag so legacy
+    // aliases (2- or 3-letter, mixed case) and the canonical new key all address the same track.
     async function readTrackStrict(objectId, lang, kind) {
         if (!db) return null;
-        const row = await db.prepare('SELECT payload, updated_at, source_revision FROM audio_tracks WHERE object_id = ? AND lang = ? AND kind = ?').get(objectId, lang, kind);
-        if (!row) return null;
-        return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at, source_revision: row.source_revision || null };
+        const rows = await db.prepare('SELECT lang, payload, updated_at, source_revision FROM audio_tracks WHERE object_id = ? AND kind = ?').all(objectId, kind);
+        const raw = String(lang || '');
+        const wantedCanonical = canonicalTrackLang(raw);
+        const wantedKey = (wantedCanonical || raw).toLowerCase();
+        const preferred = storedTrackLang(raw);
+        let best = null;
+        for (const row of rows || []) {
+            const stored = String(row.lang ?? '');
+            const storedCanonical = canonicalTrackLang(stored);
+            let rank = null;
+            if (stored === preferred) rank = 0;
+            else if (stored.toLowerCase() === raw.toLowerCase()) rank = 1;
+            else if (wantedCanonical && storedCanonical && storedCanonical.toLowerCase() === wantedKey) rank = 2;
+            else if (!wantedCanonical && stored === raw) rank = 3;
+            if (rank === null) continue;
+            if (!best || rank < best.rank || (rank === best.rank && stored.localeCompare(best.lang) < 0)) best = { row, lang: stored, rank };
+        }
+        if (!best) return null;
+        const row = best.row;
+        return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at, source_revision: row.source_revision || null, stored_lang: best.lang };
     }
     // Compare-and-swap store for that merge: the upsert lands only when the row still holds
     // the exact revision (updated_at + payload) the merge was computed from — an owner edit
@@ -326,30 +392,34 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         const existingStamp = expected ? (expected.source_revision || null) : null;
         const stamp = !expected || !retainScenes ? (sourceRevision || null)
             : (sourceRevision && existingStamp === sourceRevision ? existingStamp : null);
+        // Update the exact row read (a legacy key included): inserting a fresh canonical row
+        // would bypass the CAS on an owner edit of that legacy row and hide it behind the new key.
+        const key = expected && expected.stored_lang ? String(expected.stored_lang) : storedTrackLang(lang);
         const r = await db.prepare('INSERT INTO audio_tracks (object_id, lang, kind, payload, updated_at, source_revision) VALUES (?, ?, ?, ?, ?::timestamptz, ?) ON CONFLICT (object_id, lang, kind) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at, source_revision = EXCLUDED.source_revision WHERE audio_tracks.updated_at = ? AND audio_tracks.payload = ?::jsonb AND audio_tracks.source_revision IS NOT DISTINCT FROM ?')
-            .run(objectId, lang, kind, JSON.stringify(payload), new Date().toISOString(), stamp,
+            .run(objectId, key, kind, JSON.stringify(payload), new Date().toISOString(), stamp,
                 expected ? String(expected.updated_at) : null, expected ? JSON.stringify(expected.payload) : null, existingStamp);
         return (r && r.changes) || 0;
     }
     // Every language with a stored track of this kind for the object (M31: Media probes this
-    // to know which caption tracks exist before advertising any). source_lang rides along so
-    // the source track can be marked default; null where the payload carries none.
+    // to know which caption tracks exist before advertising any). Both the advertised language and
+    // its source are canonicalized so a legacy row and its raw source tag match the default track.
+    // A DB error throws so the route answers retryable 503 rather than pretending the inventory is empty.
     async function listTrackLangs(objectId, kind) {
         if (!db) return [];
-        try {
-            const rows = await db.prepare("SELECT lang, (payload::jsonb)->>'source_lang' AS source_lang FROM audio_tracks WHERE object_id = ? AND kind = ? ORDER BY lang ASC").all(objectId, kind);
-            return (rows || []).map((r) => ({ lang: String(r.lang), source_lang: r.source_lang ? String(r.source_lang) : null }));
-        } catch (e) { log.warn(`[ai] audio track langs ${objectId}/${kind}: ${e && e.message}`); return []; }
+        const rows = await db.prepare("SELECT lang, (payload::jsonb)->>'source_lang' AS source_lang FROM audio_tracks WHERE object_id = ? AND kind = ? ORDER BY lang ASC").all(objectId, kind);
+        const byLang = new Map();
+        for (const row of rows || []) {
+            const rawLang = String(row.lang);
+            const lang = canonicalTrackLang(rawLang);
+            if (!lang) continue;   // never advertise a row no request can read
+            const rawSource = row.source_lang ? String(row.source_lang) : null;
+            const entry = { lang, source_lang: rawSource ? (canonicalTrackLang(rawSource) || rawSource) : null };
+            const key = lang.toLowerCase();
+            const prev = byLang.get(key);
+            if (!prev || (entry.source_lang && !prev.source_lang)) byLang.set(key, entry);
+        }
+        return [...byLang.values()].sort((a, b) => a.lang.localeCompare(b.lang));
     }
-    async function readTrack(objectId, lang, kind) {
-        if (!db) return null;
-        try {
-            const row = await db.prepare('SELECT payload, updated_at, source_revision FROM audio_tracks WHERE object_id = ? AND lang = ? AND kind = ?').get(objectId, lang, kind);
-            if (!row) return null;
-            return { payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload, updated_at: row.updated_at, source_revision: row.source_revision || null };
-        } catch (e) { log.warn(`[ai] audio track read ${objectId}/${lang}/${kind}: ${e && e.message}`); return null; }
-    }
-
     r.post('/v1/audio/transcribe', allow, async (req, res) => {
         const b = isObj(req.body) ? req.body : {};
         const objectId = cleanObjectId(b.object_id);
@@ -505,10 +575,13 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         // Both paths store a track now (translated, or the source language itself below), so
         // both need write authority before anything is computed or stored. The source-language
         // registration may ride on the owning-app service's authority (M33); a translation may not.
-        const isSourceTrack = sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0];
+        // Only an exact canonical language tag is the same language: a script or region change
+        // (zh-Hant -> zh-Hans, en-GB -> en-US) must translate, never reuse the source text.
+        const sameSourceLang = sourceLang !== 'auto' && sourceLang === lang;
+        const isSourceTrack = sameSourceLang;
         if (!await ensureWritable(req, res, objectId, { pipelineTrack: isSourceTrack })) return;
 
-        if (sourceLang !== 'auto' && sourceLang.split('-')[0] === lang.split('-')[0]) {
+        if (sameSourceLang) {
             // The source-language round trip (Review 5): registering the original captions IS
             // storing them, so this path writes the track (translation = the text itself) and
             // the language joins the object's caption inventory like any translation.
@@ -560,13 +633,24 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         const mediaRead = mediaAuthorizedRead(req, objectId);
         if (mediaRead.error) return openaiError(res, mediaRead.error[0], mediaRead.error[1], mediaRead.error[2]);
         if (mediaRead.internal !== true && !await ensureReadable(req, res, objectId)) return;
-        const langs = await listTrackLangs(objectId, kind);
-        const found = await readTrack(objectId, lang, kind);
+        let langs, found;
+        try {
+            langs = await listTrackLangs(objectId, kind);
+            found = await readTrackStrict(objectId, lang, kind);
+        } catch (e) {
+            log.warn(`[ai] audio captions read ${objectId}/${lang}/${kind}: ${e && e.message}`);
+            return openaiError(res, 503, 'the stored caption track could not be read; retry', 'track.read_failed');
+        }
         if (!found) return res.status(200).json({ object_id: objectId, lang, kind, found: false, segments: [], cues: [], langs });
-        const payload = found.payload || {};
+        const payload = found.payload;
+        const valid = isObj(payload) && (kind === 'descriptions' ? validDescriptionCues(payload.cues) : validCaptionSegments(payload.segments));
+        if (!valid) {
+            log.warn(`[ai] audio captions malformed stored track ${objectId}/${lang}/${kind}`);
+            return openaiError(res, 503, 'the stored caption track could not be read; retry', 'track.read_failed');
+        }
         return res.status(200).json({
             object_id: objectId, lang, kind, found: true, updated_at: found.updated_at, source_revision: found.source_revision || null, langs,
-            ...(kind === 'descriptions' ? { cues: payload.cues || [], scene: payload.scene || 'none' } : { source_lang: payload.source_lang || 'auto', segments: payload.segments || [] }),
+            ...(kind === 'descriptions' ? { cues: payload.cues, scene: payload.scene || 'none' } : { source_lang: cleanLang(payload.source_lang, 'auto') || 'auto', segments: payload.segments }),
         });
     });
 
