@@ -520,7 +520,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                 maxTokens: plan.maxTokens || 4096,
                 // BA3: a run-level item resumes its own workflow step with this answer; a customer batch
                 // item's run is the ai.complete run the batcher created, which the shortcut finishes.
-                ...(plan.runLevel ? { resume: true, stepKind: plan.stepKind || null } : {}),
+                ...(plan.runLevel ? { resume: true, stepKind: plan.stepKind || null, incomplete: res.incomplete } : {}),
             }, { plan, costCheck: await checkFor(item, plan) });
             await db.prepare(`UPDATE batch_queue SET status = 'succeeded', answer = ?, usage = ?, cost_nano_usd = ?, updated_at = ? WHERE id = ?`)
                 .run(String((res.output && res.output.text) || '').slice(0, 20000), JSON.stringify(usage), String(nano), iso(), item.id);

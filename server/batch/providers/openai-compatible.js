@@ -18,6 +18,7 @@
  * (server/batch/batcher.js). Nothing here touches the database or the money: the adapter only moves
  * bytes and says what its tier costs.
  */
+const textStatus = require('../../providers/text-status');
 
 /** The endpoint the batch posts to: the OpenAI-compatible chat completions path. */
 const CHAT_ENDPOINT = '/v1/chat/completions';
@@ -202,7 +203,7 @@ function createOpenAiCompatibleAdapter({ baseUrl, apiKey, fetchImpl = globalThis
                     ok: true,
                     // The raw answer's choices, so a complete run (ai.complete) keeps its tool calls and finish
                     // reason too; the text is what a chat/generate step shapes.
-                    output: { text, completion: { choices: body.choices || [], system_fingerprint: body.system_fingerprint || null } },
+                    ...textStatus.openAi(choice), output: { text, completion: { choices: body.choices || [], system_fingerprint: body.system_fingerprint || null } },
                     usage: {
                         input: Number(usage.prompt_tokens || 0),
                         output: Number(usage.completion_tokens || 0),

@@ -1,4 +1,5 @@
 'use strict';
+const textStatus = require('./text-status');
 // The model a Gemini call uses when nothing names one: Google's own alias for its newest Flash (12-05 it answers as
 // Gemini 3.8 Flash). A fixed name went stale: Google refuses gemini-2.5-flash to new accounts, and a new key answered
 // 404 on every vision call. The alias moves with Google's releases, so a default never has to be edited again.
@@ -78,7 +79,7 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         }
         const text = textOf(j);
         const u = usage.geminiUsage(j.usageMetadata || {});
-        return { text, json: null, model: j.modelVersion || model(req), usage: u };
+        return { ...textStatus.gemini(j), text, json: null, model: j.modelVersion || model(req), usage: u };
     }
 
     const chat = async (req) => {

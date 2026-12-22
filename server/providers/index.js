@@ -1760,7 +1760,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const message = result.message || { role: 'assistant', content: result.text };
             const out = completing
                 ? { completion: { choices: [{ index: 0, message, finish_reason: result.finish || (message.tool_calls ? 'tool_calls' : 'stop') }], system_fingerprint: null }, text: result.text, json: null, model: result.model, usage }
-                : { text: result.text, json: null, model: result.model, usage };
+                : { incomplete: result.incomplete, text: result.text, json: null, model: result.model, usage };
             return { result: out, provider: cred.providerKey, providerKind: 'link', model: result.model, fallbackUsed: false, usage, cost: 0, latencyMs: latency, synthetic: false, tried: [], startedAt: t0,
                 explain: { objective: 'own-machine', reasons: [cred.machine === 'any' ? 'the fastest of the person\'s own machines that answered, by their choice' : 'the person\'s own machine, by their choice'],
                     paid_by: 'your machine',

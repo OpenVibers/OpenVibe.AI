@@ -50,14 +50,18 @@ function viewerReply(raw) {
                 try { inside = JSON.parse(text); } catch { /* literal wrapper */ }
             }
             text = inside.trim();
-        } else if (/^[[{]/.test(text)) {
+        } else if (text.includes('{') || text.startsWith('[') || /:\s*\[/.test(text)) {
+            // Some models introduce their JSON with a label. Parse the entire envelope
+            // after the prefix so a malformed control cannot fall through as chat.
+            const start = text.search(/[\[{]/);
             let object;
-            try { object = JSON.parse(text); } catch { return null; }
+            try { object = JSON.parse(text.slice(start)); } catch { return null; }
             if (object.skip === true) return { text: '' };
             if (typeof object.text !== 'string') return null;
             text = object.text.trim();
         } else {
-            if (!text || /^(skip|none|nothing|n\/a|\(?no reply\)?|\.{2,}|-)$/i.test(text)) return { text: '' };
+            if (!text || /^(null|true|false)$/i.test(text)) return null;
+            if (/^(skip|none|nothing|n\/a|\(?no reply\)?|\.{2,}|-)$/i.test(text)) return { text: '' };
             if (/^["'“‘`]\s*[\[{`]|\r|\n|```/.test(text)) return null;
             return { text: text.slice(0, 500) };
         }
@@ -540,7 +544,7 @@ const POSTPROCESS = {
         }));
         return { skip: !!p.skip && !lines.length, notes: String(p.notes || '').slice(0, 200), lines, threads_close: Array.isArray(p.threads_close) ? p.threads_close.map(String).slice(0, 20) : [] };
     },
-    'live.viewers.reply'(r) { return viewerReply(r.text); },
+    'live.viewers.reply'(r) { return r.incomplete ? null : viewerReply(r.text); },
     'live.viewers.fold'(r) {
         const j = r.json || parseJsonLoose(r.text);
         if (!j || !Array.isArray(j.memories)) return null;

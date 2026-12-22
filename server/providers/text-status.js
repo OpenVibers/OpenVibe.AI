@@ -1,0 +1,26 @@
+'use strict';
+
+// Keep the terminal status when an adapter extracts prose from a provider envelope.
+// A viewer decision needs a complete reply even when the visible fragment is a valid control word.
+function openAi(choice) {
+    return choice?.message?.refusal || (choice?.finish_reason && choice.finish_reason !== 'stop')
+        ? { incomplete: true } : {};
+}
+
+function anthropic(message) {
+    return message?.stop_reason && !['end_turn', 'stop_sequence'].includes(message.stop_reason)
+        ? { incomplete: true } : {};
+}
+
+function gemini(response) {
+    const reason = response?.candidates?.[0]?.finishReason;
+    return response?.promptFeedback?.blockReason || (reason && reason !== 'STOP') ? { incomplete: true } : {};
+}
+
+function responses(response) {
+    const refused = Array.isArray(response.output) && response.output.some(item =>
+        item?.status === 'incomplete' || (Array.isArray(item?.content) && item.content.some(part => part?.type === 'refusal')));
+    return refused || (response.status && response.status !== 'completed') ? { incomplete: true } : {};
+}
+
+module.exports = { openAi, anthropic, gemini, responses };

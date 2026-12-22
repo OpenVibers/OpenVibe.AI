@@ -11,6 +11,7 @@
  * ping). DeepSeek and MiniMax publish Anthropic-compatible endpoints, so the same adapter serves them at another
  * base_url.
  */
+const textStatus = require('./text-status');
 const { postJson, ProviderError, deadline, describeAbort, schemaInstruction } = require('./common');
 const { sseFrames } = require('./stream');
 const usageParser = require('./usage');
@@ -161,7 +162,7 @@ function createAnthropicProvider(record, { apiKey = '', fetchImpl = globalThis.f
         }
         if (tool && tool.input) { jsonOut = tool.input; if (!text) text = JSON.stringify(tool.input); }
         if (!jsonOut && req.json && (!jsonMode || jsonMode === 'format') && isCurrentClaude(req.model)) { try { jsonOut = JSON.parse(text); } catch { /* the engine repairs it */ } }
-        return { text, json: jsonOut, model: j.model || req.model, usage: usageParser.anthropicUsage(j.usage || {}) };
+        return { ...textStatus.anthropic(j), text, json: jsonOut, model: j.model || req.model, usage: usageParser.anthropicUsage(j.usage || {}) };
     }
 
     /** POST /v1/messages as the caller wrote it → { message, text, model, usage }. */

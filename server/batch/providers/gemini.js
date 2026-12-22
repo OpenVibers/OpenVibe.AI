@@ -20,6 +20,7 @@
  * batch carries at most 10 000 requests. Those numbers are what the registry records; the endpoint
  * itself is what could not be read.
  */
+const textStatus = require('../../providers/text-status');
 const BatchProviderError = require('./openai-compatible').BatchProviderError;
 
 /** The window the provider promises for its answers. */
@@ -130,7 +131,7 @@ function createGeminiAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch, li
                 out.push({
                     custom_id: custom,
                     ok: Boolean(candidate),
-                    output: { text: parts.map((p) => p.text || '').join('') },
+                    ...textStatus.gemini(row.response), output: { text: parts.map((p) => p.text || '').join('') },
                     usage: { input: 0, output: 0, cached: 0, cache_write: 0 },
                 });
             }
@@ -138,7 +139,7 @@ function createGeminiAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch, li
                 if (!line.trim()) continue;
                 let row;
                 try { row = JSON.parse(line); } catch { continue; }
-                out.push({ custom_id: row.custom_id, ok: Boolean(row.response), output: { text: String((row.response && row.response.text) || '') }, usage: { input: 0, output: 0, cached: 0, cache_write: 0 } });
+                out.push({ custom_id: row.custom_id, ok: Boolean(row.response), ...textStatus.gemini(row.response), output: { text: String((row.response && row.response.text) || '') }, usage: { input: 0, output: 0, cached: 0, cache_write: 0 } });
             }
             return out;
         },

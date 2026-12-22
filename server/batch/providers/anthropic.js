@@ -20,6 +20,7 @@
  * The provider is not enabled yet (no production key), so nothing here runs in production yet: the
  * adapter is written so that turning the provider on is a one-line change in server/batch/providers.
  */
+const textStatus = require('../../providers/text-status');
 const BatchProviderError = require('./openai-compatible').BatchProviderError;
 
 /** The window Anthropic promises for its answers. */
@@ -144,7 +145,7 @@ function createAnthropicAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch,
                     out.push({
                         custom_id: row.custom_id,
                         ok: true,
-                        output: { text: answer },
+                        ...textStatus.anthropic(result.message), output: { text: answer },
                         usage: { input: (usage && usage.input_tokens) || 0, output: (usage && usage.output_tokens) || 0, cached: 0, cache_write: 0 },
                     });
                 } else {
