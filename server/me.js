@@ -151,6 +151,10 @@ function meRouter({ choices = null, credentials, preferences, grants, auth, regi
         r.put('/api/v1/me/choices/:task', guard, reply(async req => ({ choice: await choices.save(personOf(req), req.params.task, req.body) })));
         r.get('/api/v1/admin/task-defaults', guard, admin, reply(async () => ({ tasks: await choices.tasks(), defaults: await choices.defaults() })));
         r.put('/api/v1/admin/task-defaults', guard, admin, reply(async req => ({ defaults: await choices.putDefaults(req.body, personOf(req)) })));
+        r.get('/api/v1/task-categories', reply(async () => ({ categories: await choices.categories() })));
+        const { CATEGORIES } = require('./choices');
+        r.get('/api/v1/admin/category-defaults', guard, admin, reply(async () => ({ categories: CATEGORIES, defaults: await choices.categoryDefaults() })));
+        r.put('/api/v1/admin/category-defaults', guard, admin, reply(async req => ({ defaults: await choices.putCategoryDefaults(req.body, personOf(req)) })));
     }
     // "You start it, your Vibes pay" (12-11, server/spend-consents.js): which services may spend this person's Vibes on AI
     // after their free allowance, and at most how much a run. Only the person: their own token, as every route here.

@@ -60,16 +60,22 @@ function controls(body) {
     for (const k of ['effort', 'agent_role', 'ladder_id', 'rung', 'kind', 'advisor']) if (body[k] !== undefined) out[k] = body[k];
     return out;
 }
-async function resolve(body, workflow, defaults) {
+function requested(body) {
     const asked = checkEffort(body.effort === undefined ? 'auto' : body.effort);
     if (body.agent_role !== undefined && !ROLES.includes(body.agent_role)) throw new AiError(422, 'input.invalid', 'unknown agent_role');
     if ((body.ladder_id === undefined) !== (body.rung === undefined)) throw new AiError(422, 'input.invalid', 'ladder_id and rung must be supplied together');
     if (body.ladder_id !== undefined && (typeof body.ladder_id !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(body.ladder_id) || !Number.isSafeInteger(body.rung) || body.rung < 0)) throw new AiError(422, 'input.invalid', 'invalid ladder_id or rung');
     if (body.kind !== undefined && (typeof body.kind !== 'string' || !/^[a-z][a-z0-9_.-]{0,99}$/.test(body.kind))) throw new AiError(422, 'input.invalid', 'invalid kind');
-    const policy = body.agent_role ? (await defaults.get())[body.agent_role] : null;
-    const taskEffort = policy ? policy.effort : workflow.metadata && workflow.metadata.effort || 'medium';
-    const resolved = asked === 'auto' ? checkEffort(taskEffort) : asked;
-    if (resolved === 'auto') throw new AiError(422, 'input.invalid', 'task default effort cannot itself be auto');
-    return { effort_requested: asked, effort_resolved: resolved, ...(policy ? { agent_role: body.agent_role, role_default: policy } : {}), ...(body.ladder_id !== undefined ? { ladder_id: body.ladder_id, effort_rung: body.rung } : {}), ...(body.kind ? { kind: body.kind } : {}) };
+    return { effort_requested: asked, ...(body.agent_role ? { agent_role: body.agent_role } : {}),
+        ...(body.ladder_id !== undefined ? { ladder_id: body.ladder_id, effort_rung: body.rung } : {}), ...(body.kind ? { kind: body.kind } : {}) };
 }
-module.exports = { createDefaults, controls, resolve, ROLES, family, modelsOf };
+
+async function resolve(body, workflow, defaults) {
+    const ask = requested(body);
+    const policy = ask.agent_role ? (await defaults.get())[ask.agent_role] : null;
+    const taskEffort = policy ? policy.effort : workflow.metadata && workflow.metadata.effort || 'medium';
+    const resolved = ask.effort_requested === 'auto' ? checkEffort(taskEffort) : ask.effort_requested;
+    if (resolved === 'auto') throw new AiError(422, 'input.invalid', 'task default effort cannot itself be auto');
+    return { ...ask, effort_resolved: resolved, ...(policy ? { role_default: policy } : {}) };
+}
+module.exports = { createDefaults, controls, requested, resolve, ROLES, family, modelsOf };
