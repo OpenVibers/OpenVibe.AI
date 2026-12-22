@@ -40,7 +40,9 @@ async function stubProvider() {
                 body = bodyOf(raw, req.headers['content-type']);
                 state.calls.push({ path, method: req.method, body });
                 const send = (status, out, type) => {
-                    res.writeHead(status, { 'Content-Type': type || 'application/json' });
+                    // No kept-alive socket: the server is shared by every boot in this file, and a reused socket the
+                    // server is closing just then resets the next call (ECONNRESET) depending on the timing.
+                    res.writeHead(status, { 'Content-Type': type || 'application/json', Connection: 'close' });
                     res.end(typeof out === 'string' ? out : JSON.stringify(out));
                 };
                 if (path === '/v1/files' && req.method === 'POST') { if (!String(req.headers['content-type'] || '').startsWith('multipart/form-data')) return send(415, { error: { message: 'Invalid Content-Type header (application/json), expected multipart/form-data' } });
@@ -601,9 +603,160 @@ t.test('ack-and-settlement-orders: a hold Billing refuses after the provider ans
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
+/** The Report records (ai.call.recorded) of one run. */
+async function recordsOf(h, runId) {
+    const rows = await h.db.prepare("SELECT envelope FROM event_outbox WHERE envelope->>'event_type' = 'ai.call.recorded'").all();
+    return rows.map((x) => (typeof x.envelope === 'string' ? JSON.parse(x.envelope) : x.envelope).payload).filter((x) => x.run_id === runId);
+}
+
+/**
+ * A credits-on service whose Report records stay in the outbox (publishing on, Events unreachable), as
+ * credits-run does; stop() also puts the environment back.
+ */
+async function bootRecording(stub, billing) {
+    const saved = { url: process.env.EVENTS_URL, secret: process.env.OV_OAUTH_CLIENT_SECRET };
+    process.env.EVENTS_URL = 'http://127.0.0.1:9';
+    process.env.OV_OAUTH_CLIENT_SECRET = 'test-secret';
+    const restore = () => {
+        for (const [k, v] of [['EVENTS_URL', saved.url], ['OV_OAUTH_CLIENT_SECRET', saved.secret]]) {
+            if (v === undefined) delete process.env[k]; else process.env[k] = v;
+        }
+    };
+    let h;
+    try { h = await bootWith(stub, CREDIT_ENV(billing)); }
+    catch (err) { restore(); throw err; }
+    const stop = h.stop;
+    h.stop = async () => { try { await stop(); } finally { restore(); } };
+    return h;
+}
+
+/**
+ * Run one poll and stop it where a worker could stop: Billing has the settle in hand and never answers. Returns
+ * what the database holds at that moment (what a stopped worker leaves), then lets the poll end as if the
+ * worker were gone (Billing never took the settle).
+ */
+async function stopAtSettle(h, billing, runId) {
+    billing.state.holdSettle = true;
+    const arrived = new Promise((resolve) => { billing.state.onSettle = resolve; });
+    const poll = h.batcher.pollOnce();
+    const inFlight = await arrived;
+    const run = await h.db.prepare('SELECT status, tokens_in, tokens_out, cost_usd, attempts FROM runs WHERE id = ?').get(runId);
+    const owed = (await h.db.prepare('SELECT id, status, settle_body FROM credit_settle_queue ORDER BY id').all())
+        .map((r) => ({ id: r.id, status: r.status, body: typeof r.settle_body === 'string' ? JSON.parse(r.settle_body) : r.settle_body }));
+    const receipts = await h.db.prepare('SELECT body FROM ai_receipts WHERE run_id = ?').all(runId);
+    const records = await recordsOf(h, runId);
+    billing.state.holdSettle = false;
+    inFlight.res.destroy();
+    await poll;
+    return { inFlight, run, owed, receipts, records };
+}
+
+t.test('settle-assurance: a worker that stops while Billing takes a batch settle leaves it owed with the run, its receipt and its record, and it is charged once', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootRecording(stub, billing);
+    try {
+        const sent = await customerItemSent(h, stub);
+        stub.answer(sent.providerBatch);
+        const cost = (100 * 1000 + 50 * 2000) / 2 / 1e9;
+        const at = await stopAtSettle(h, billing, sent.runId);
+        // What the stopped worker leaves: the run finished, and everything it owes and records with it.
+        assert.deepStrictEqual([at.run.status, Number(at.run.tokens_in), Number(at.run.tokens_out), Number(at.run.cost_usd)], ['succeeded', 100, 50, cost]);
+        assert.deepStrictEqual(at.owed.map((o) => [o.id, o.status]), [[at.inFlight.body.idempotency_key, 'queued']], 'the settle is owed before Billing hears of it');
+        assert.deepStrictEqual(at.owed[0].body, at.inFlight.body, 'the owed settle is the one Billing was sent');
+        assert.strictEqual(at.receipts.length, 1, 'the receipt committed with the run');
+        const receipt = typeof at.receipts[0].body === 'string' ? JSON.parse(at.receipts[0].body) : at.receipts[0].body;
+        assert.strictEqual(Number(receipt.cost_usd), cost);
+        assert.strictEqual(at.records.length, 1, 'the Report record committed with the run');
+        assert.deepStrictEqual([at.records[0].input, at.records[0].output], [100, 50]);
+        // Billing never took it; the outbox delivers the same body under the same key, once.
+        assert.strictEqual(billing.state.settlements.length, 0);
+        assert.strictEqual((await h.credits.drainSettlements({ force: true })).sent, 1);
+        assert.strictEqual(billing.state.settlements.length, 1);
+        assert.deepStrictEqual(billing.state.settlements[0].body, at.inFlight.body);
+        assert.strictEqual((await h.credits.drainSettlements({ force: true })).sent, 0);
+        // The item finished, and a replay of the same answer charges and records nothing more.
+        const queued = await h.db.prepare('SELECT * FROM batch_queue WHERE run_id = ?').get(sent.runId);
+        assert.strictEqual(queued.status, 'succeeded');
+        await h.runs.completeBatch(sent.runId, { ok: true, output: { text: 'again' }, usage: { input: 100, output: 50 }, cost, provider: 'shared', model: MODEL }, { plan: JSON.parse(queued.plan), replay: true });
+        assert.strictEqual(billing.state.settlements.length, 1);
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM ai_receipts WHERE run_id = ?').get(sent.runId)).n * 1, 1);
+        assert.strictEqual((await recordsOf(h, sent.runId)).length, 1);
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM credit_settle_queue').get()).n * 1, 1);
+
+        // A settle Billing takes at once closes its owed row: the outbox never sends it again.
+        const next = await customerItemSent(h, stub);
+        stub.answer(next.providerBatch);
+        await h.batcher.pollOnce();
+        assert.strictEqual(billing.state.settlements.length, 2);
+        const rows = await h.db.prepare('SELECT id, status FROM credit_settle_queue ORDER BY created_at').all();
+        assert.deepStrictEqual(rows.map((r) => r.status), ['sent', 'sent']);
+        assert.strictEqual((await h.credits.drainSettlements({ force: true })).sent, 0);
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+t.test('settle-assurance: a cancelled run\'s measured batch answer is owed with its claim, its receipt and its record when the worker stops at the settle', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootRecording(stub, billing);
+    try {
+        const sent = await customerItemSent(h, stub);
+        const admin = { sub: 'svc:test', subject: { type: 'service', id: 'test' } };
+        assert.strictEqual((await h.runs.cancel(sent.runId, admin, { principalHas: () => true })).status, 'cancelled');
+        stub.answer(sent.providerBatch);
+        const cost = (100 * 1000 + 50 * 2000) / 2 / 1e9;
+        const at = await stopAtSettle(h, billing, sent.runId);
+        assert.deepStrictEqual([at.run.status, Number(at.run.tokens_in), Number(at.run.tokens_out), Number(at.run.cost_usd), Number(at.run.attempts)], ['cancelled', 100, 50, cost, 1]);
+        assert.deepStrictEqual(at.owed.map((o) => [o.id, o.status]), [[at.inFlight.body.idempotency_key, 'queued']]);
+        assert.deepStrictEqual(at.owed[0].body, at.inFlight.body);
+        assert.strictEqual(at.receipts.length, 1);
+        assert.strictEqual(at.records.length, 1);
+        assert.strictEqual((await h.credits.drainSettlements({ force: true })).sent, 1);
+        assert.strictEqual(billing.state.settlements.length, 1);
+        assert.deepStrictEqual(billing.state.settlements[0].body, at.inFlight.body);
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+t.test('settle-assurance: a batch answer whose receipt cannot be written commits nothing of its finish, and the replay finishes it once with its receipt', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootRecording(stub, billing);
+    try {
+        const sent = await customerItemSent(h, stub);
+        stub.answer(sent.providerBatch);
+        const cost = (100 * 1000 + 50 * 2000) / 2 / 1e9;
+        // The receipt's table refuses the write (a fixture), so the finish is interrupted at the receipt.
+        await h.db.prepare('ALTER TABLE ai_receipts RENAME TO ai_receipts_fixture').run();
+        try { await h.batcher.pollOnce(); }
+        finally { await h.db.prepare('ALTER TABLE ai_receipts_fixture RENAME TO ai_receipts').run(); }
+        const read = async () => h.db.prepare('SELECT status, tokens_in, tokens_out, cost_usd FROM runs WHERE id = ?').get(sent.runId);
+        // Nothing of the finish committed: no terminal status, request row, owed settle or record; Billing was not told.
+        assert.strictEqual((await read()).status, 'running');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM requests WHERE run_id = ?').get(sent.runId)).n * 1, 0);
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM credit_settle_queue').get()).n * 1, 0);
+        assert.strictEqual((await recordsOf(h, sent.runId)).length, 0);
+        assert.strictEqual(billing.state.settlements.length, 0);
+        const held = await h.db.prepare('SELECT status, receipt FROM batch_queue WHERE run_id = ?').get(sent.runId);
+        assert.deepStrictEqual([held.status, Boolean(held.receipt)], ['settling', true]);
+        // The replay, once the settle claim has expired, finishes it from the batch receipt.
+        const old = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+        await h.db.prepare("UPDATE batch_queue SET claimed_until = ?, updated_at = ? WHERE status = 'settling'").run(old, old);
+        await h.db.prepare('UPDATE provider_batches SET claimed_until = NULL').run();
+        await h.batcher.pollOnce();
+        const run = await read();
+        assert.deepStrictEqual([run.status, Number(run.tokens_in), Number(run.tokens_out), Number(run.cost_usd)], ['succeeded', 100, 50, cost]);
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM ai_receipts WHERE run_id = ?').get(sent.runId)).n * 1, 1, 'the run has its receipt');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM requests WHERE run_id = ?').get(sent.runId)).n * 1, 1);
+        assert.strictEqual((await recordsOf(h, sent.runId)).length, 1);
+        assert.strictEqual(billing.state.settlements.length, 1, 'the customer is charged once');
+        const done = await h.db.prepare('SELECT status FROM batch_queue WHERE run_id = ?').get(sent.runId);
+        assert.strictEqual(done.status, 'succeeded');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
 /** A small fake Billing: the hold and the settle, and what they were told. */
 async function fakeBilling({ balance = 1000000000000n } = {}) {
-    const state = { balance: BigInt(balance), held: 0n, holds: new Map(), settlements: [], seq: 0 };
+    const state = { balance: BigInt(balance), held: 0n, holds: new Map(), settlements: [], seq: 0, holdSettle: false, onSettle: null };
     const server = http.createServer((req, res) => {
         let raw = '';
         req.on('data', (c) => { raw += c; });
@@ -625,6 +778,13 @@ async function fakeBilling({ balance = 1000000000000n } = {}) {
                 return send(201, { hold_id: id, held_nano_usd: String(body.max_nano_usd), available_nano_usd: String(state.balance - state.held), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
             }
             if (path.startsWith('/internal/credits/holds/') && path.endsWith('/settle')) {
+                // A test may stop the worker while Billing takes the settle: it is never answered, nor taken.
+                if (state.holdSettle) {
+                    const arrived = state.onSettle;
+                    state.onSettle = null;
+                    if (arrived) arrived({ res, body });
+                    return;
+                }
                 state.settlements.push({ path, body });
                 const hold = [...state.holds.values()].find((x) => x.hold_id === decodeURIComponent(path.split('/')[4]));
                 const held = hold ? BigInt(hold.held_nano_usd) : 0n;
