@@ -26,7 +26,7 @@ const generate = async (prompt) => await request(h.base, 'POST', '/api/v1/genera
 
 t.test('boot with stub fallback off and two seam providers', async () => {
     ok = await seamServer(() => ({ text: 'a real answer', model: 'seam-model', usage: { input: 12, output: 4 } }));
-    slow = await seamServer(() => new Promise(r => setTimeout(() => r({ text: 'too late' }), 2500)));
+    slow = await seamServer(() => new Promise(r => setTimeout(() => r({ text: 'too late' }), 1200)));
     h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_BREAKER_FAILURES: '2', AI_BREAKER_COOLDOWN_MS: '600000' } });
     await provider({ key: 'dead', base_url: 'http://127.0.0.1:1/x' });
     await provider({ key: 'ok', base_url: ok.url });
