@@ -84,6 +84,10 @@ t.test('the counter resets at the period boundary: day and month; none never res
     assert.strictEqual((await none.claim('s3', 'p', 'm', { in: 500 }, at(2026, 10, 4) + 800 * DAY)).tokens, 0, 'not past the usage lookback either');
     const terms = createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'none', effective_from: '2027-01-01' }) });
     assert.strictEqual((await terms.claim('s3', 'p', 'm', { in: 500 }, at(2027, 1, 2))).tokens, 100, 'a card with new terms is a new allowance');
+    // Staff read how each allowance resets (plan 260): a 'none' card is a one-time allowance, never a date.
+    const once = (await none.current({ now: at(2026, 10, 5) })).find((r) => r.subject === 's3');
+    assert.deepStrictEqual([once.resets, once.remaining, once.period_end >= 8.64e15], ['never', 0, true]);
+    assert.strictEqual((await month.current({ now: at(2026, 11, 5) })).find((r) => r.subject === 's2').resets, 'month');
 });
 
 t.test('free_allowance 0 (the default) claims nothing and writes nothing', async () => {
@@ -161,6 +165,16 @@ t.test('explain shows the free share on the first run\'s readings and leaves it 
     assert.deepStrictEqual([a.in.idempotency_key, a.in.state, a.in.free_allowance_used], [`ai:${first.id}:0:in`, 'queued', 100]);
     assert.strictEqual(a.out.free_allowance_used, 100);
     assert.ok(!('free_allowance_used' in (await explain(next.id)).in));
+    assert.strictEqual(a.in.delivery, 'held', 'no relay runs here: the reading is kept in AI, not on its way');
+});
+
+t.test('the console usage data names how the allowance resets and where Billing readings are', async () => {
+    const r = await request(h.base, 'GET', '/api/v1/admin/console/usage', { tok: live });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.deepStrictEqual(r.body.free_allowance.map((f) => [f.metric, f.free_used, f.remaining, f.resets]),
+        [['input-tokens:m1', 100, 0, 'day'], ['output-tokens:m1', 100, 0, 'day']]);
+    assert.strictEqual(r.body.billing_readings.delivery, 'held', 'readings are kept, nothing sends them');
+    assert.strictEqual(r.body.billing_readings.counts.queued, (await readings()).length);
 });
 
 t.test('shutdown', async () => { usageSamples._reset(); await h.stop(); await seam.close(); });

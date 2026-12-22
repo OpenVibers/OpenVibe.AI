@@ -621,7 +621,14 @@ run, and a pinned run is never served from the shared cache.
 `GET /api/v1/runs/:id` adds `explain.usage_readings` when the run has a Billing reading: per
 reading its `idempotency_key`, `state` (`queued` until Billing accepts it, `sent`, or `failed` when Billing
 refused it), `attempts`, `queued_at`, `sent_at`, `rejected_at`, `next_attempt_at`, `last_error` (the
-outbox's last send error, also while a queued reading is retried) and `free_allowance_used` when some
+outbox's last send error, also while a queued reading is retried), `delivery` and `free_allowance_used` when some
+of it was free. `delivery` says where an unsent reading really is, which `queued` alone does not: `held` (no relay
+runs here, so nothing sends it; it waits for sending to be set up or expires with its run), `sending` (the relay
+runs and no send has failed), `retrying` (the relay runs and the last send failed), then `sent` or `refused`. The
+owner console's `GET /api/v1/admin/console/usage` adds `billing_readings` (`delivery` for the whole pipe: `on`,
+`held` or `off` with `USAGE_SAMPLES=off`; the counts; the latest rows with a send error) and `free_allowance`
+(per subject, provider and metric, with `resets`: `day`, `month` or `never` for a one-time allowance).
+
 **Balance (AI Exchange F; `AI_CREDITS`, off).** A request on a paid managed route — the model catalog's
 `provider_access` is `OWN_DEPLOYMENT` or `AUTHORIZED_WHOLESALE` and the offer is metered — reserves its
 worst case in OpenVibe.Billing before any provider is called: the input estimate plus `max_tokens` of output
@@ -1018,6 +1025,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Hourly DeepSeek balance gauge, no key in logs, off under a drill | `test/provider-balance.test.js` |
 | Quotas refuse with 429 + Retry-After **before** any provider call; per-service, attribution, cost caps | `test/quota.test.js` |
 | Free allowance: free up to the card's allowance then fully priced, reset per day/month (never for `none`), per subject, never past the cap under concurrent claims, absent at 0 | `test/free-allowance.test.js` |
+| Billing reading delivery for staff: `held` with no relay, `retrying` after a failed send, `sent`; the console usage data names the pipe and each allowance's `resets` (`never` for a one-time allowance) | `test/usage-sample.test.js`, `test/free-allowance.test.js` |
 | Abuse prevention (plan E5): allowance by trust tier, kudos bonus, hosting override, `/24`–`/48` hashes, ASN table, signed device cookie, >3 accounts share one allowance, rate limit, per-minute velocity against the week's baseline, single-use proof of work, operator events and prune | `test/abuse-trust.test.js`, `test/abuse.test.js`, `test/abuse-pow.test.js` |
 | The run path refuses a spent daily allowance (402) and the anonymous Try it without/with a used proof of work (403) | `test/abuse-runs.test.js` |
 | Tier budgets: enforced per subject and per project and reset per window, two concurrent runs never both take the last unit, the free allowance's numbers unchanged on the Valkey store, one reading per accounted run from govern's `onUsage`, Valkey unreachable (paid 503, free admitted), off by default | `test/govern-tiers.test.js` |

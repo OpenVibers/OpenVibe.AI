@@ -83,6 +83,7 @@ t.test('a succeeded run queues one valid reading per attempt per token kind, eac
     const us = got.body.run.explain.usage_readings;
     assert.deepStrictEqual(us.map((u) => u.idempotency_key), rows.map((x) => x.envelope.idempotency_key));
     assert.ok(us.every((u) => u.state === 'queued' && u.attempts === 0 && u.last_error === null));
+    assert.ok(us.every((u) => u.delivery === 'held'), 'queued with no relay is held in AI, not being sent');
     assert.ok(us.every((u) => !('free_allowance_used' in u)), 'nothing was free');
     assert.ok(Array.isArray(got.body.run.explain.candidates), 'the placement explain is kept');
 });
@@ -131,7 +132,11 @@ t.test('a failed send stays queued and replays', async () => {
     const explainOf = async (key) => (await request(h.base, 'GET', `/api/v1/runs/${key.split(':')[1]}`, { tok: live })).body.run.explain.usage_readings.find((u) => u.idempotency_key === key);
     let u = await explainOf(pending[0].event_id);
     assert.strictEqual(u.state, 'queued', 'a transient failure is retried');
+    assert.strictEqual(u.delivery, 'retrying', 'the relay runs and the last send failed');
     assert.match(u.last_error, /billing\.usage\.record answered 503/);
+    const usage = (await request(h.base, 'GET', '/api/v1/admin/console/usage', { tok: live })).body.billing_readings;
+    assert.strictEqual(usage.delivery, 'on', 'a relay sends to Billing');
+    assert.ok(usage.failures.length && usage.failures.every((f) => f.delivery === 'retrying'), JSON.stringify(usage.failures));
     assert.ok(u.attempts >= 1 && u.next_attempt_at, JSON.stringify(u));
     b.fail = false;
     await h.db.prepare('UPDATE usage_sample_outbox SET next_attempt_at = 0').run();
@@ -144,6 +149,7 @@ t.test('a failed send stays queued and replays', async () => {
     for (const s of b.got) assert.ok(contracts.validate('platform.usage-sample@1', s).valid, JSON.stringify(s));
     u = await explainOf(pending[0].event_id);
     assert.strictEqual(u.state, 'sent');
+    assert.strictEqual(u.delivery, 'sent');
     assert.strictEqual(u.last_error, null);
     assert.ok(u.sent_at);
 });

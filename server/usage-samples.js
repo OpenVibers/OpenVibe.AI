@@ -110,6 +110,14 @@ function init(db, { enabled = true, billingUrl = '', audience = 'openvibe.billin
 // Delivery state as the outbox records it: sent, failed (Billing refused it; never retried), else queued (last_error
 // set while a send is being retried).
 const stateOf = (r) => (r.sent_at != null ? 'sent' : r.rejected_at != null ? 'failed' : 'queued');
+/**
+ * Where a reading is, for staff (plan 260): queued alone does not say whether anything is sending it. sent; refused
+ * (Billing said no, never retried); held (unsent and no relay runs here, so it waits in AI until sending is set up or
+ * it expires with its run); retrying (the relay runs and the last send failed); sending (the relay runs, no error yet).
+ */
+const deliveryOf = (r) => (r.sent_at != null ? 'sent' : r.rejected_at != null ? 'refused' : !relay ? 'held' : r.last_error ? 'retrying' : 'sending');
+/** The whole pipe: on (a relay sends to Billing), held (readings are kept but nothing sends them) or off (USAGE_SAMPLES=off). */
+const pipeOf = () => (relay ? 'on' : on ? 'held' : 'off');
 const isoOrNull = (ms) => (ms == null ? null : new Date(Number(ms)).toISOString());
 const envelopeOf = (e) => (typeof e === 'string' ? JSON.parse(e) : e) || {};
 /**
@@ -124,9 +132,9 @@ async function readingsFor(db, usageSampleIds) {
   const byId = new Map(rows.map((r) => [r.event_id, r]));
   return ids.map((id) => {
     const r = byId.get(id);
-    if (!r) return { idempotency_key: id, state: 'sent', pruned: true };
+    if (!r) return { idempotency_key: id, state: 'sent', delivery: 'sent', pruned: true };
     const state = stateOf(r);
-    const out = { idempotency_key: r.event_id, state, attempts: Number(r.attempts), queued_at: isoOrNull(r.created_at), sent_at: isoOrNull(r.sent_at), rejected_at: isoOrNull(r.rejected_at),
+    const out = { idempotency_key: r.event_id, state, delivery: deliveryOf(r), attempts: Number(r.attempts), queued_at: isoOrNull(r.created_at), sent_at: isoOrNull(r.sent_at), rejected_at: isoOrNull(r.rejected_at),
       next_attempt_at: state === 'queued' ? isoOrNull(r.next_attempt_at) : null, last_error: r.last_error || null };
     const free = envelopeOf(r.envelope).free_allowance_used;
     if (free != null) out.free_allowance_used = free;
@@ -152,8 +160,8 @@ async function deliveryReport(db, { failures = 10 } = {}) {
   const c = await db.prepare(`SELECT count(*) FILTER (WHERE sent_at IS NOT NULL) AS sent, count(*) FILTER (WHERE rejected_at IS NOT NULL) AS failed,
     count(*) FILTER (WHERE sent_at IS NULL AND rejected_at IS NULL) AS queued, count(*) FILTER (WHERE sent_at IS NULL AND rejected_at IS NULL AND last_error IS NOT NULL) AS retrying FROM ${TABLE}`).get();
   const rows = await db.prepare(`SELECT event_id, envelope, attempts, created_at, sent_at, rejected_at, last_error FROM ${TABLE} WHERE last_error IS NOT NULL ORDER BY id DESC LIMIT ?`).all(failures);
-  return { enabled: on, relay: Boolean(relay), counts: { queued: Number(c.queued), retrying: Number(c.retrying), sent: Number(c.sent), failed: Number(c.failed) },
-    failures: rows.map((r) => ({ idempotency_key: r.event_id, run_id: runIdOf(r.event_id) || envelopeOf(r.envelope).resource || null, state: stateOf(r), attempts: Number(r.attempts), queued_at: isoOrNull(r.created_at), last_error: r.last_error })) };
+  return { enabled: on, relay: Boolean(relay), delivery: pipeOf(), counts: { queued: Number(c.queued), retrying: Number(c.retrying), sent: Number(c.sent), failed: Number(c.failed) },
+    failures: rows.map((r) => ({ idempotency_key: r.event_id, run_id: runIdOf(r.event_id) || envelopeOf(r.envelope).resource || null, state: stateOf(r), delivery: deliveryOf(r), attempts: Number(r.attempts), queued_at: isoOrNull(r.created_at), last_error: r.last_error })) };
 }
 async function status() { if (!relay) return { enabled: on, relay: false }; return { enabled: on, relay: true, pending: Number(await relay.pending()), rejected: Number(await relay.rejected()), queued_since_boot: queued, last_error: lastError }; }
 /** Graceful stop (after runs.drain(), before db.close()): one last bounded pass sends what is due, then the relay stops; unsent rows wait for the next start. */

@@ -10,6 +10,7 @@ const poolSeed = require('../providers/pool-seed');
 const gpuCatalog = require('../gpu/catalog');
 const { tokenCosts } = require('../gpu/token-cost');
 const aliasPlan = require('../routing/alias-plan');
+const usageSamples = require('../usage-samples');
 
 /** Read-only JSON read models for Exchange's owner console. Every query is bounded and the query module redacts runs. */
 /** A provider key a credit record may name: Anthropic, OpenAI or any catalogued or registered provider (a lowercase key). */
@@ -139,7 +140,9 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         if (section === 'quotas') return { quotas: await quotas.list(), current: await quotas.counters() };
         if (section === 'usage') {
             const { filters, form, bad } = q.parseUsageFilters(req.query, clock.now());
-            return { ...await q.usageReport(quotas, filters), filters: form, invalid_filters: bad };
+            // Billing readings by where they are (sending, held in AI, retrying, refused) and the free allowance with how it resets (plan 260).
+            return { ...await q.usageReport(quotas, filters), filters: form, invalid_filters: bad,
+                billing_readings: await usageSamples.deliveryReport(db), free_allowance: quotas.freeAllowance ? await quotas.freeAllowance.current({ now: clock.now() }) : [] };
         }
         if (section === 'cache') return { cache: await cache.stats() };
         if (section === 'audit') {

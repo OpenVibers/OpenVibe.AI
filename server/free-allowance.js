@@ -109,7 +109,7 @@ function createFreeAllowance(db, { cardsFor, clock = { now: () => Date.now() }, 
 
     /**
      * Free used and remaining in the current periods, for the staff console (never a public page: rows are per
-     * subject). Rows: { subject, provider, metric, period_start, period_end, free_used, free_allowance, remaining }.
+     * subject). Rows: { subject, provider, metric, period_start, period_end, free_used, free_allowance, remaining, resets }.
      */
     async function current({ now = clock.now(), limit = 200 } = {}) {
         const rows = await db.prepare(`SELECT subject, provider, metric, period_start, period_end, free_used FROM free_allowance_usage
@@ -121,7 +121,9 @@ function createFreeAllowance(db, { cardsFor, clock = { now: () => Date.now() }, 
             const cards = await cardsFor(r.provider, i < 0 ? null : r.metric.slice(i + 1));
             const c = cards && cards[byKind[i < 0 ? r.metric : r.metric.slice(0, i)]];
             const cap = c ? Number(c.free_allowance) || 0 : 0;
-            out.push({ ...r, period_start: Number(r.period_start), period_end: Number(r.period_end), free_used: Number(r.free_used), free_allowance: cap, remaining: Math.max(0, cap - Number(r.free_used)) });
+            // resets: day, month or never (a 'none' card: a one-time allowance whose period_end is NEVER, not a date).
+            const resets = c ? (c.reset_period === 'none' ? 'never' : c.reset_period || 'month') : (Number(r.period_end) >= NEVER ? 'never' : null);
+            out.push({ ...r, period_start: Number(r.period_start), period_end: Number(r.period_end), free_used: Number(r.free_used), free_allowance: cap, remaining: Math.max(0, cap - Number(r.free_used)), resets });
         }
         return out;
     }
