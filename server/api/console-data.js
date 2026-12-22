@@ -10,6 +10,7 @@ const poolSeed = require('../providers/pool-seed');
 const gpuCatalog = require('../gpu/catalog');
 const { tokenCosts } = require('../gpu/token-cost');
 const aliasPlan = require('../routing/alias-plan');
+const modelsPage = require('../console/models-page');
 
 /** Read-only JSON read models for Exchange's owner console. Every query is bounded and the query module redacts runs. */
 /** A provider key a credit record may name: Anthropic, OpenAI or any catalogued or registered provider (a lowercase key). */
@@ -121,6 +122,13 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
             const provider = typeof req.query.provider === 'string' ? req.query.provider : undefined;
             const providers = await registry.listProviders();
             const pendingBy = await offerRoutes.pendingByModel();
+            // ?per_page= asks for one provider's page (server/console/models-page.js) instead of the whole catalogue.
+            const perPage = modelsPage.perPageOf(req.query.per_page);
+            if (perPage) {
+                const views = (await registry.listModels()).map(m => modelView(m, providers.find(p => p.key === m.provider_key), offerRoutes.pendingOf(pendingBy, m.provider_key, m.model_key)));
+                const cut = modelsPage.pageModels(views, { provider: provider || '', q: typeof req.query.q === 'string' ? req.query.q : '', page: req.query.page, perPage });
+                return { ...cut, sync_log: modelSync && cut.provider ? await modelSync.read(cut.provider) : [] };
+            }
             return { models: (await registry.listModels({ provider })).map(m => modelView(m, providers.find(p => p.key === m.provider_key), offerRoutes.pendingOf(pendingBy, m.provider_key, m.model_key))),
                 provider: provider || null, sync_log: modelSync ? await modelSync.read(provider) : [] };
         }
