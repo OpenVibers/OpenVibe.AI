@@ -68,6 +68,8 @@ function load(env = process.env) {
         credentialTestTimeoutMs: Math.max(50, Math.min(60000, int(env.AI_CREDENTIAL_TEST_TIMEOUT_MS, 10000))),
         // The person's memory (server/memory/): AES-256-GCM with a key of its own, so it can rotate apart from credentials.
         memoryKey: String(env.AI_MEMORY_KEY || '').trim(),
+        // Discovery is separate from parser support; leave the Grok card off until Codes preview navigation is deployed.
+        memoryImportGrokCard: bool(env.AI_MEMORY_IMPORT_GROK_CARD, false),
         // The store's own maintenance (server/memory/jobs.js): owner by owner, with a per-run cap. Off in test mode
         // (the way the JWKS client is) and off while a provider is in a drill, so a drill never spends the budget.
         // The AI ledger (L40): the fee the OpenVibe key carries, and the roll-up job (off in test mode, off while a
