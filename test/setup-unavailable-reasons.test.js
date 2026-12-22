@@ -26,6 +26,9 @@ t.test('a disabled provider, missing credentials and missing keyless address are
         const search = offer(body, 'search', 'openvibe');
         assert.strictEqual(search.configured, true);
         assert.strictEqual(search.unavailable_reason, null, 'a ready keyless offer has no unavailable reason');
+        const whisper = offer(body, 'stt', 'whisper');
+        assert.strictEqual(whisper.configured, true, 'the local whisper.cpp offer needs no address or key');
+        assert.strictEqual(whisper.unavailable_reason, null);
 
         await h.registry.upsertProvider({ key: 'deepseek', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_SETUP_UNSET_KEY', base_url: 'https://api.deepseek.com' }, { actor: 'test' });
         body = await state();

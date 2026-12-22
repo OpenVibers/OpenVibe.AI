@@ -74,18 +74,19 @@ function viewOffer(step, offer, { providers, models, configured, recommended = f
     const model = models.get(`${offer.provider}/${offer.model}`) || null;
     const price = priceOfModel(model, step) || offer.price;
     const keyless = Boolean(offer.keyless);
+    const needsAddress = keyless && Boolean(offer.needs_address);
     // A keyless offer (OpenVibe Search, a local model) is ready as it is only without a provider row; one that names
-    // a provider still needs that provider active, and one asking for an address of yours (SearXNG) needs its address.
+    // a provider still needs that provider active. Only an offer that needs an address of yours (SearXNG) waits for it;
+    // a local facility such as whisper.cpp runs on the machine itself and has none to give.
     const ready = keyless
-        ? (!provider || (provider.status === 'active' && Boolean(provider.base_url)))
+        ? (!provider || (provider.key !== 'stub' && provider.status === 'active' && (!needsAddress || Boolean(provider.base_url))))
         : Boolean(configured);
     let unavailable = null;
     if (!ready) {
         if (!provider) unavailable = 'provider_missing';
         else if (provider.key === 'stub' || provider.status !== 'active') unavailable = 'provider_disabled';
-        else if (keyless && !provider.base_url) unavailable = 'missing_address';
-        else if (provider.auth_mode !== 'none') unavailable = 'missing_credentials';
-        else unavailable = 'not_configured';
+        else if (needsAddress && !provider.base_url) unavailable = 'missing_address';
+        else unavailable = 'missing_credentials';
     }
     return {
         provider: offer.provider,
