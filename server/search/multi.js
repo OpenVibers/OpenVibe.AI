@@ -45,7 +45,7 @@ const { AiError } = require('../util');
 const { fuse, excerpt: passageOf, highlights: passagesOf, siteOf, onTopic, decode } = require('./fusion');
 const extras = require('./extras');
 const floor = require('../policy/floor');
-const { within, createLate, seal } = require('./late-read');
+const { costOfFailure, within, createLate, seal } = require('./late-read');
 const { PRIVATE_CALL } = require('./terms');
 
 /** Whether a text passes the hard floor (server/policy/floor.js), the same check a model call's prompt gets. */
@@ -420,6 +420,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             const worst = usdOf(ceiling) || 0;
             if (entry) Object.assign(entry, { cost_usd: usd(worst), unresolved: true });
             late.track(err.late, (x, e) => {
+                if (!x && (!e || e[CHARGE] == null)) return;   // it broke with no count: its ceiling stays booked
                 const actual = chargeOf(x || e, CHARGE);
                 charged += actual - worst;
                 if (entry) { entry.cost_usd = usd(actual); delete entry.unresolved; }
@@ -481,15 +482,17 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                     charged += worst;
                     Object.assign(entry, { cost_usd: usd(worst), unresolved: true });
                     late.track(err.late, (r, e) => {
-                        const actual = Number((r || e || {}).cost_usd) || 0;
+                        const actual = costOfFailure(r || e);
+                        if (actual == null) return;   // it broke with no count: its limit stays booked, unresolved
                         charged += actual - worst;
                         entry.cost_usd = usd(actual);
                         delete entry.unresolved;
                     });
                 } else {
-                    const cost = Number(err && err.cost_usd) || 0;
+                    const told = costOfFailure(err), cost = told == null ? usdOf(ceiling) || 0 : told;
                     charged += cost;
                     if (cost) entry.cost_usd = usd(cost);
+                    if (told == null || (err && err.unresolved_usd)) entry.unresolved = true;
                 }
                 steps.push(entry);
                 return null;

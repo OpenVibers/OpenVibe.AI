@@ -11,7 +11,7 @@
  * ping). DeepSeek and MiniMax publish Anthropic-compatible endpoints, so the same adapter serves them at another
  * base_url.
  */
-const { postJson, ProviderError, deadline, describeAbort, schemaInstruction } = require('./common');
+const { unreachable, postJson, ProviderError, deadline, describeAbort, schemaInstruction } = require('./common');
 const { sseFrames } = require('./stream');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
@@ -184,7 +184,7 @@ function createAnthropicProvider(record, { apiKey = '', fetchImpl = globalThis.f
                 body: JSON.stringify({ ...body, stream: true }), signal: deadline(req.signal, req.timeoutMs), stream: true,
             });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || unreachable(err);
         }
         if (!res.ok) {
             const text = await res.text().catch(() => '');

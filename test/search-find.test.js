@@ -303,6 +303,9 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
     assert.deepEqual([calls.length, opened], [0, []], 'refused before any read or model step');
     await watched.find({ image: { data_url: PNG }, purpose: 'product_match', sources: 0 });
     assert.ok(calls.length && calls.every((c) => c.ctx && c.ctx.purpose === 'product_match'), 'every model step is told what it is for');
+    // A photo is somebody's own: whoever asks, and however, it goes only to a model that keeps nothing.
+    const seen = calls.filter((c) => c.image);
+    assert.ok(seen.length && seen.every((c) => c.ctx.private === true && c.ctx.presetPolicy.data_policy === 'private'), 'the photo itself, though nothing asked for private');
     ok('what it is for and that it is private reach every reader, engine and model; what is left out is said');
 
     // The search inside a find (the review of 4c09aec7): its ranking step has a hard limit and the caller's privacy, as every
@@ -329,8 +332,10 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         }
         assert.ok(seen.find((x) => x[0] === 'embed')[1] <= 0.0005, 'the ranking may cost no more than its step');
 
-        // Stopped while a model step runs: the step's limit is booked, and what it did cost (or nothing, refused) once it ends.
-        for (const [ending, cost] of [[(done) => done({ json: { queries: [] }, model: 'fake', cost_usd: 0.0007 }), 0.0007], [(_, fail) => fail(Object.assign(new Error('refused'), { code: 'provider.refused' })), 0]]) {
+        // Stopped while a model step runs: the step's limit is booked, and what it did cost (nothing, when it was refused) once
+        // it ends. A line that broke with no count on its error settles nothing: nobody can say it was free.
+        for (const [ending, cost] of [[(done) => done({ json: { queries: [] }, model: 'fake', cost_usd: 0.0007 }), 0.0007], [(_, fail) => fail(Object.assign(new Error('refused'), { code: 'provider.refused', cost_usd: 0 })), 0],
+            [(_, fail) => fail(Object.assign(new Error('the line broke'), { code: 'provider.unreachable' })), null]]) {
             let done = null, fail = null;
             const ac = new AbortController();
             const slow = { call: () => { ac.abort('stopped'); return new Promise((a, b) => { done = a; fail = b; }); } };
@@ -343,8 +348,8 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             assert.ok(stopped[LATE] instanceof Promise, 'and says that work is still running');
             ending(done, fail);
             await stopped[LATE];
-            near(stopped[CH], cost, 'then what it did cost');
-            assert.deepEqual([step.unresolved, step.cost_usd], [undefined, cost]);
+            near(stopped[CH], cost == null ? 0.003 : cost, 'then what it did cost');
+            assert.deepEqual([step.unresolved, step.cost_usd], cost == null ? [true, 0.003] : [undefined, cost]);
         }
     }
     ok('the search inside a find: every model and ranking step capped and private as asked; one it stopped waiting for is settled when it ends');

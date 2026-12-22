@@ -18,7 +18,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction } = require('./common');
+const { unreachable, AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction } = require('./common');
 const { sseEvents, createAccumulator } = require('./stream');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
@@ -208,10 +208,10 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                     const reasoning = (j.usage && j.usage.completion_tokens_details && j.usage.completion_tokens_details.reasoning_tokens) || 0;
                     emptyLog(`[ai] ${req.model}: an empty answer (finish ${finish || '?'}, ${reasoning} reasoning of ${(j.usage && j.usage.completion_tokens) || 0} completion tokens); trying once with more room`);
                     // The empty answer was billed too: its tokens go with the second one's, on its answer or its error.
-                    if (finish === 'length' || reasoning > 0) return usageParser.withFirst(usageParser.openAiCompatibleUsage(j.usage || {}), () => chat({ ...req, thinkRoom: REASONING_HEADROOM * 3, retryEffort: 'low' }));
+                    if (finish === 'length' || reasoning > 0) return usageParser.withFirst(usageParser.openAiCompatibleUsage(j.usage || {}, { baseUrl }), () => chat({ ...req, thinkRoom: REASONING_HEADROOM * 3, retryEffort: 'low' }));
                 }
                 if (refused && jsonMode !== 'strict' && jsonMode !== 'schema' && req.model && noSchema.size < 500) noSchema.set(fallbackKey, jsonMode);
-                return { text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, model: j.model || req.model, serviceTier: j.service_tier || null, usage: usageParser.openAiCompatibleUsage(j.usage || {}) };
+                return { text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, model: j.model || req.model, serviceTier: j.service_tier || null, usage: usageParser.openAiCompatibleUsage(j.usage || {}, { baseUrl }) };
             } catch (e) {
                 // Gateways without structured-output support: schema -> json_object -> prose.
                 if (e instanceof ProviderError && e.status === 400 && jsonMode && /response_format|json_schema|schema|strict/i.test(e.message)) {
@@ -246,7 +246,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         try {
             res = await fetchImpl(`${baseUrl}/audio/transcriptions`, { method: 'POST', headers: headers(), body: form, signal: deadline(req.signal, req.timeoutMs) });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || unreachable(err);
         }
         const raw = await res.text();
         if (!res.ok) throw new ProviderError(`Transcribe HTTP ${res.status}: ${raw.slice(0, 300)}`, { status: res.status, code: 'provider.http' });
@@ -336,7 +336,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             text: typeof msg.content === 'string' ? msg.content : '',
             model: j.model || req.model,
             serviceTier: j.service_tier || null,
-            usage: usageParser.openAiCompatibleUsage(u),
+            usage: usageParser.openAiCompatibleUsage(u, { baseUrl }),
         };
     }
 
@@ -355,7 +355,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 signal: deadline(req.signal, req.timeoutMs), stream: true,
             });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || unreachable(err);
         }
         if (!res.ok) {
             const text = await res.text().catch(() => '');
@@ -394,7 +394,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             completion: { choices, system_fingerprint: fingerprint },
             text: typeof first.content === 'string' ? first.content : '',
             model,
-            usage: { ...usageParser.openAiCompatibleUsage(estimated ? { prompt_tokens: inTok, completion_tokens: outTok } : u), ...(estimated ? { estimated: true } : {}) },
+            usage: { ...usageParser.openAiCompatibleUsage(estimated ? { prompt_tokens: inTok, completion_tokens: outTok } : u, { baseUrl }), ...(estimated ? { estimated: true } : {}) },
         };
     }
 

@@ -56,8 +56,10 @@ const rates = require('./rate-cards');
 const tiers = require('./tiers');
 const traits = require('./traits');
 const latency = require('../latency');
-const { tokensAtMost, IMAGE_TOKENS } = require('./spend-cap');
+const { tokensAbout } = require('./spend-cap');
 const usageParser = require('./usage');
+/** How an attempt ends without the provider ever saying what it billed. */
+const LOST = new Set(['provider.timeout', 'provider.unreachable', 'provider.stream_broken', 'provider.cancelled']);
 const { detectTask, capabilitiesOf, hardNeeds, rank, reasonFor, workKind, leadingText, preferredTarget, preferMatches } = require('./task');
 const modelCatalog = require('./model-catalog');
 const { createWarmCache } = require('./warm-cache');
@@ -1090,21 +1092,22 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * see: a provider that does not say which tier it served is priced at the list price.
      */
     /**
-     * What an attempt that gave no usable answer still cost, told to ctx.onFailedSpend({ cost_usd, estimated, provider,
-     * model }): the provider's own count when it had answered (nothing in it, a refused answer), and what it had read when
-     * it was cut off (the caller left, or it took too long). A refusal or an error of the provider's costs nothing.
+     * What an attempt that gave no usable answer cost, told to ctx.onFailedSpend({ cost_usd, unresolved, provider, model }).
+     * The provider's own count when it had answered (nothing in it, a refused answer), or had one answer billed before it was
+     * asked again (usageSoFar). A refusal or an error of the provider's costs nothing, nor does a request that never left.
+     * One that ended with no count (the caller left, it took too long, the line broke) may still be billed: `unresolved`,
+     * with what it had read as the estimate; a spend cap books the most it could cost instead (providers/spend-cap.js).
      */
     async function failedSpend(ctx, { p, c, model, sent, answered, err }) {
         try {
             if (!p || isFreeProvider(p)) return;
-            const cut = Boolean(ctx.signal && ctx.signal.aborted) || (err && err.code === 'provider.timeout');
-            // An adapter that had an answer billed and then asked again carries that answer's tokens on its error (usageSoFar).
-            const usage = (answered && answered.usage) || usageParser.addUsage(err && err.usageSoFar, cut && (sent.messages || sent.system) ? {
-                input: tokensAtMost(`${(sent.system || []).map((x) => x.text).join('')}${JSON.stringify(sent.messages || [])}`) + (sent.image ? IMAGE_TOKENS : 0), output: 0, cached: 0,
-            } : null);
+            const told = answered && answered.usage && (answered.usage.input || answered.usage.output || answered.usage.reasoning) ? answered.usage : null;
+            const unresolved = !told && (Boolean(answered) || (Boolean(ctx.signal && ctx.signal.aborted) || LOST.has(err && err.code)) && !(err && err.notSent));
+            const read = Array.isArray(sent.input) ? sent.input.join(' ') : `${(sent.system || []).map((x) => x.text).join('')}${JSON.stringify(sent.messages || [])}`;
+            const usage = told || usageParser.addUsage(err && err.usageSoFar, unresolved ? { input: tokensAbout(read) + (sent.image ? 1000 : 0), output: 0, cached: 0 } : null);
             if (!usage) return;
             const { cost } = await costOnTier({ providerKey: c.provider, model: (answered && answered.model) || model, usage, tier: 'standard', p });
-            if (cost > 0) ctx.onFailedSpend({ cost_usd: cost, estimated: !(answered && answered.usage) && !(err && err.usageSoFar), provider: c.provider, model });
+            if (cost > 0 || unresolved) ctx.onFailedSpend({ cost_usd: cost, ...(unresolved ? { unresolved: true } : {}), provider: c.provider, model });
         } catch (e) { log.warn(`[ai] what a failed attempt cost could not be told: ${e.message}`); }
     }
     async function costOnTier({ providerKey, model, usage, tier, p }) {

@@ -34,7 +34,7 @@ t.test('the arithmetic: the output is cut to what the money buys, and an offer t
     const both = bothRoutes(async () => ({ maxTokens: 500 }), cap(0.0045).onRoute);
     assert.deepStrictEqual(await both({}, meta), { maxTokens: 350, hard: true }, 'the smaller of two limits');
     assert.deepStrictEqual(await bothRoutes(async () => ({ skip: 'x' }), cap(1).onRoute)({}, meta), { skip: 'x' });
-    assert.ok(tokensAtMost('六インチブーツ') >= 7 && tokensAtMost('a'.repeat(300)) === 100, 'a letter of another script is a token or more');
+    assert.ok(tokensAtMost('六インチブーツ') >= 7 && tokensAtMost('a'.repeat(300)) === 300, 'never more tokens than bytes');
 });
 
 // Every billable token is in the estimate and in the cost (the review of 4c09aec7: "budget estimates omit billable reasoning
@@ -76,7 +76,7 @@ t.test('a hard limit is all a model may write, its thinking included: no room on
 });
 
 t.test('boot a dear offer and a cheap one', async () => {
-    const answer = (name) => (body) => { asked.push([name, body.max_tokens]); return say[name](body); };
+    const answer = (name) => (body, req) => { asked.push([name, body.max_tokens]); return say[name](body, req); };
     dear = await seamServer(answer('dear'));
     cheap = await seamServer(answer('cheap'));
     h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
@@ -97,7 +97,7 @@ t.test('inside a limit the dear offer is passed over, and nothing is called when
     near(r.cost_usd, 1000 * 0.5e-6 + 100 * 1e-6);
     assert.ok(r.cost_usd <= 0.004);
     asked = [];
-    await assert.rejects(call({ maxCostUsd: 0.0002 }), (e) => e.code === 'ai.over_budget' && e.status === 402 && e.cost_usd === undefined);
+    await assert.rejects(call({ maxCostUsd: 0.0002 }), (e) => e.code === 'ai.over_budget' && e.status === 402 && e.cost_usd === 0);
     assert.deepStrictEqual(asked, [], 'no provider was called');
 });
 
@@ -122,7 +122,7 @@ t.test('a caller that leaves in the middle pays what the model had read; a provi
     await assert.rejects(call({ signal: ac.signal }), (e) => e.code === 'run.cancelled' && e.cost_usd > 0 && e.cost_usd < 0.02);
     const down = () => { throw new Error('down'); };
     say = { dear: down, cheap: down };
-    await assert.rejects(call(), (e) => e.code !== 'ai.over_budget' && e.cost_usd === undefined);
+    await assert.rejects(call(), (e) => e.code !== 'ai.over_budget' && e.cost_usd === 0);
 });
 
 // A reasoning model that bills every token it was allowed (12-21, the review of 3faab0dd: "simulated reasoning spend exceeded
@@ -188,5 +188,30 @@ t.test('an embedding under a limit: a paid offer it does not fit is never called
     near(r.cost_usd, 4000 * 1e-6, 'what the provider counted');
 });
 
-t.test('close', async () => { await h.close(); await dear.close(); await cheap.close(); if (thinker) await thinker.close(); if (embedder) await embedder.close(); });
+// Two providers of its own: broken lines make the pool rest a provider for a while.
+let broken = null, whole = null;
+t.test('a line that breaks before the count stays booked at the most it could cost, and says so', async () => {
+    const cut = (name) => (body, req) => { asked.push([name, body.max_tokens]); req.socket.destroy(); return new Promise(() => {}); };
+    broken = await seamServer(cut('broken'));
+    whole = await seamServer((body) => { asked.push(['whole', body.max_tokens]); return said('{"ok":true}'); });
+    for (const [key, srv] of [['broken', broken], ['whole', whole]]) {
+        await h.registry.upsertProvider({ key, display_name: key, kind: 'openai', status: 'active', base_url: `${srv.url}/v1`, auth_mode: 'none', capabilities: ['chat', 'generate', 'json'], default_model: 'm', timeout_ms: 3000 }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: key, model_key: 'm', display_name: key, type: 'chat', supports: { json: true }, cost: { in_per_mtok: 0.5, out_per_mtok: 1 } }, { actor: 'test' });
+    }
+    await h.registry.createRouteVersion('test.broken', { capability: 'chat', primary: { provider: 'broken', model: 'm' }, fallbacks: [{ provider: 'whole', model: 'm' }], timeout_ms: 3000 }, { actor: 'test' });
+    const r = await call({ routeKey: 'test.broken', maxCostUsd: 0.05 });
+    assert.deepStrictEqual(asked.map((x) => x[0]), ['broken', 'whole'], 'the next one answers');
+    assert.ok(r.unresolved_usd > 3000 * 0.5e-6, `the prompt and the answer it was allowed are booked: ${r.unresolved_usd}`);
+    near(r.cost_usd, r.unresolved_usd + 1000 * 0.5e-6 + 100 * 1e-6, 'beside what the answer cost');
+    assert.ok(r.cost_usd <= 0.05, 'and the limit holds over the two');
+    for (const srv of [whole, dear, cheap, thinker]) srv.handler = cut('any');   // and when every line breaks
+    await assert.rejects(call({ routeKey: 'test.broken', maxCostUsd: 0.05 }), (e) => {
+        assert.ok(asked.length >= 1, 'a provider had the request');
+        assert.ok(e.cost_usd > 3000 * 0.5e-6 && e.cost_usd <= 0.05, `booked on the error too: ${e.cost_usd}`);
+        near(e.unresolved_usd, e.cost_usd, 'none of it confirmed by a provider');
+        return true;
+    });
+});
+
+t.test('close', async () => { await h.close(); await dear.close(); await cheap.close(); if (thinker) await thinker.close(); if (embedder) await embedder.close(); if (broken) await broken.close(); if (whole) await whole.close(); });
 t.run();

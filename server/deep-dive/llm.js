@@ -10,7 +10,18 @@
  */
 const { AiError, parseJsonLoose, sha256 } = require('../util');
 const schemas = require('../schemas');
-const { createSpendCap, bothRoutes, tokensAtMost, IMAGE_TOKENS } = require('../providers/spend-cap');
+const { createSpendCap, bothRoutes, tokensAtMost } = require('../providers/spend-cap');
+const { schemaInstruction } = require('../providers/common');
+
+/** The part of a call's cost that is a bound, not a bill. */
+const openPart = (money) => (money.unresolved() > 0 ? { unresolved_usd: money.unresolved() } : {});
+/** An error with what its call cost on it. */
+const withCost = (err, money) => (err && typeof err === 'object' ? Object.assign(err, { cost_usd: money.spent() }, openPart(money)) : err);
+/** An answer's cost, spent; one that came without any count of its tokens stays booked at the most it could cost. */
+function settle(money, exec) {
+    const u = exec.usage || {};
+    money.failed({ cost_usd: exec.cost, unresolved: !(Number(exec.cost) > 0) && !(u.input || u.output || u.reasoning) });
+}
 
 function createLlm({ registry, pool, config = {}, log = console, clock = { now: () => Date.now() } }) {
     async function routeFor(key) {
@@ -24,12 +35,14 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
      * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx, maxCostUsd })
      * -> { json, provider, model, tokens_in, tokens_out, cost_usd, ms, route, synthetic }
      * maxCostUsd is a hard limit over every attempt of the call (providers/spend-cap.js): 402 ai.over_budget when no offer
-     * fits it. cost_usd is everything the call cost, its failed attempts included; an error carries it too.
+     * fits it. cost_usd is everything the call cost, its failed attempts included, and every error carries it too (0 when
+     * nothing was asked). unresolved_usd is the part of it no provider confirmed: an attempt that ended with no count is
+     * booked at the most it could cost.
      */
     async function call({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null, maxCostUsd = null, money = null }) {
-        money = money || createSpendCap(maxCostUsd, { inputTokens: tokensAtMost(`${system || ''}${user || ''}`) + (schema ? tokensAtMost(JSON.stringify(schema)) : 0) + (image ? IMAGE_TOKENS : 0) + 300 });   // and the words that ask again
-        const withCost = (err) => { if (err && typeof err === 'object' && money.spent() > 0) err.cost_usd = money.spent(); return err; };
-        const route = await routeFor(routeKey);
+        money = money || createSpendCap(maxCostUsd, { images: image ? 1 : 0 });
+        let route;
+        try { route = await routeFor(routeKey); } catch (err) { throw withCost(err, money); }
         const req = {
             system: system ? [{ text: system, cache: true }] : [],
             messages: [{ role: 'user', content: user }],
@@ -43,6 +56,9 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
             timeoutMs: route.timeout_ms || 90000,
             cacheKey: null,
         };
+        // The most this ask can read. The schema is counted as it is sent beside the words (a strict one is written out up to
+        // twice as long) and as words (a provider without schemas gets it that way); 200 are the message's own marks.
+        money.reads(tokensAtMost(system) + tokensAtMost(user) + (schema ? 2 * tokensAtMost(JSON.stringify(schema)) + tokensAtMost(schemaInstruction(req.json)) : 0) + 200);
         const t0 = clock.now();
         let exec;
         try {
@@ -53,10 +69,10 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
                 onFailedSpend: (x) => { money.failed(x); if (typeof ctx.onFailedSpend === 'function') ctx.onFailedSpend(x); },
             });
         } catch (err) {
-            if (money.refused() && !(signal && signal.aborted)) throw withCost(new AiError(402, 'ai.over_budget', 'no model can do this step for the money left'));
-            throw withCost(err);
+            if (money.refused() && !(signal && signal.aborted)) throw withCost(new AiError(402, 'ai.over_budget', 'no model can do this step for the money left'), money);
+            throw withCost(err, money);
         }
-        money.failed({ cost_usd: exec.cost });   // spent, whether or not the answer can be used
+        settle(money, exec);   // spent, whether or not the answer can be used
         const text = exec.result.text || '';
         let json = exec.result.json || null;
         if (!json) json = parseJsonLoose(text);
@@ -74,12 +90,12 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
         }
         if (!valid) {
             const errors = json ? schemas.validate(schema, json).errors : [{ path: '/', message: 'not JSON' }];
-            throw withCost(new AiError(502, 'output.invalid', `the model answered a shape the deep dive cannot use: ${errors.map((e) => `${e.path} ${e.message}`).slice(0, 4).join('; ')}`));
+            throw withCost(new AiError(502, 'output.invalid', `the model answered a shape the deep dive cannot use: ${errors.map((e) => `${e.path} ${e.message}`).slice(0, 4).join('; ')}`), money);
         }
         return {
             json, provider: exec.provider || null, model: exec.model || null,
             tokens_in: (exec.usage && exec.usage.input) || 0, tokens_out: (exec.usage && exec.usage.output) || 0,
-            cost_usd: money.spent(), ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic),
+            cost_usd: money.spent(), ...openPart(money), ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic),
         };
     }
 
@@ -92,8 +108,8 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
     async function embed(texts, { signal = null, ctx = {}, timeoutMs = 8000, maxCostUsd = null } = {}) {
         const input = texts.map((t) => String(t == null ? '' : t));
         const money = createSpendCap(maxCostUsd, { inputTokens: input.reduce((n, t) => n + tokensAtMost(t), 0), writes: false });
-        const withCost = (err) => { if (err && typeof err === 'object' && money.spent() > 0) err.cost_usd = money.spent(); return err; };
-        const route = await routeFor('default.embedding');
+        let route;
+        try { route = await routeFor('default.embedding'); } catch (err) { throw withCost(err, money); }
         const t0 = clock.now();
         let exec;
         try {
@@ -103,12 +119,12 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
                 onFailedSpend: (x) => { money.failed(x); if (typeof ctx.onFailedSpend === 'function') ctx.onFailedSpend(x); },
             });
         } catch (err) {
-            if (money.refused() && !(signal && signal.aborted)) throw withCost(new AiError(402, 'ai.over_budget', 'no embedding model fits the money left'));
-            throw withCost(err);
+            if (money.refused() && !(signal && signal.aborted)) throw withCost(new AiError(402, 'ai.over_budget', 'no embedding model fits the money left'), money);
+            throw withCost(err, money);
         }
-        money.failed({ cost_usd: exec.cost });
+        settle(money, exec);
         const vectors = (exec.result && exec.result.vectors) || [];
-        return { vectors, model: exec.model || null, provider: exec.provider || null, cost_usd: money.spent(), ms: clock.now() - t0 };
+        return { vectors, model: exec.model || null, provider: exec.provider || null, cost_usd: money.spent(), ...openPart(money), ms: clock.now() - t0 };
     }
 
     return { call, embed, routeFor };

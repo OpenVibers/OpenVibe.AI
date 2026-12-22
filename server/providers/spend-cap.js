@@ -8,21 +8,30 @@
  * skipped, for a cheaper one to answer; a free offer always may. What an earlier attempt cost, also a failed one
  * (ctx.onFailedSpend), is spent money.
  *
- * Every token that can be billed is in the estimate (12-21, the review of 4c09aec7: "budget estimates omit billable
- * reasoning and cache writes"): the prompt is priced at the dearer of the input and the cache-write rate, as a prompt
- * marked for the cache (the model caller marks its system text) may be written to it whole; and the output limit is
- * what the provider may bill as output, its reasoning included (the adapters send it as the whole allowance).
+ * Every token that can be billed is in the bound, and none is guessed low (12-21, the reviews of 4c09aec7 and 60bf5fc9):
+ *   - a text is at most one token a byte, whatever it is written in; the schema and a photo are counted beside it;
+ *   - the prompt is priced at the dearer of the input and the cache-write rate, as a prompt marked for the cache (the model
+ *     caller marks its system text) may be written to it whole;
+ *   - the output limit is what the provider may bill as output, its reasoning included (the adapters send it as the whole
+ *     allowance).
+ * An attempt that ended without the provider's own count (it took too long, the line broke, the caller left) may still be
+ * billed. Nobody knows what for, so the most it could cost stays spent, and unresolved() says how much of spent() that is.
  * writes: false is an embedding: it writes nothing, so its input alone must fit, and no output limit is set.
  */
 const { retailOf, affordable } = require('../credits');
 
-const IMAGE_TOKENS = 2500;   // more than any provider here counts for a photo of 1280 px
-/** At most how many tokens a text is: Latin letters about four a token, other scripts one or more a letter. */
-function tokensAtMost(text) {
-    const t = String(text || '');
-    const other = (t.match(/[^\x00-\x7f]/g) || []).length;
+/** The most tokens a text can be: one a byte. (About a quarter of that is usual in English: tokensAbout.) */
+const tokensAtMost = (text) => Buffer.byteLength(String(text == null ? '' : text), 'utf8');
+/** What a text usually is, for an estimate nobody is held to: Latin letters three a token, other scripts one or more a letter. */
+function tokensAbout(text) {
+    const t = String(text || ''), other = (t.match(/[^\x00-\x7f]/g) || []).length;
     return Math.ceil((t.length - other) / 3 + other * 1.4);
 }
+/**
+ * The most a photo of up to 1280 px counts as input (the providers' own pages, 2026-12-21): gpt-4o-mini 2833 + 4 × 5667;
+ * of the others gpt-4.1-nano is the dearest (1600 patches × 2.46 = 3936), then Claude (46 × 46 = 2116).
+ */
+const imageTokensAtMost = (model) => (/(?:^|\/)gpt-4o-mini/i.test(String(model || '')) ? 26000 : 5000);
 
 /** The card an estimate is made on: the prompt at the dearer of the input and the cache-write rate. */
 function worstInput(card) {
@@ -32,36 +41,50 @@ function worstInput(card) {
     return write > input ? { ...card, nano_usd_per_m: { ...perM, input: String(write) } } : card;
 }
 
-/** createSpendCap(maxUsd, { inputTokens, writes }) → { onRoute, failed(x), spent(), refused() }. Without a maxUsd it only counts. */
-function createSpendCap(maxUsd, { inputTokens = 0, writes = true } = {}) {
+/**
+ * createSpendCap(maxUsd, { inputTokens, images, writes }) → { reads(n), onRoute, failed(x), spent(), unresolved(), refused() }.
+ * Without a maxUsd it only counts. reads(n) is the input bound of the next ask (one that says what was wrong is longer).
+ */
+function createSpendCap(maxUsd, { inputTokens = 0, images = 0, writes = true } = {}) {
     const max = maxUsd == null || !Number.isFinite(Number(maxUsd)) ? null : BigInt(Math.max(0, Math.floor(Number(maxUsd) * 1e9)));
-    let spent = 0, skipped = 0, let_in = 0;
+    let spent = 0, open = 0, booked = null, skipped = 0, let_in = 0;
+    const allow = (amount, answer) => { booked = Number(amount) / 1e9; let_in++; return answer; };
+    const refuse = () => { skipped++; return { skip: 'over_budget' }; };
     return {
+        reads: (n) => { inputTokens = n; },
         spent: () => spent,
-        failed: (x) => { spent += Math.max(0, Number(x && x.cost_usd) || 0); },
+        /** The part of spent() no provider confirmed: the most those attempts could cost. */
+        unresolved: () => open,
+        /** What an attempt cost: x.cost_usd, or, x.unresolved, the most it could cost (what was booked for it, inside a limit). */
+        failed(x) {
+            const told = Math.max(0, Number(x && x.cost_usd) || 0);
+            const cost = x && x.unresolved && booked != null ? booked : told;
+            spent += cost;
+            if (x && x.unresolved) open += cost;
+            booked = null;
+        },
         /** Whether money alone kept every offer out. */
         refused: () => skipped > 0 && !let_in,
         capped: max != null,
         async onRoute(facts, meta) {
+            booked = null;
             if (max == null || !meta || meta.paid === false) { let_in++; return null; }
             // hard: the provider is asked for no more than this, thinking included (providers/openai.js, anthropic.js, gemini.js
             // add no room of their own on top, and ask nothing again with more).
             const retail = retailOf(meta.retail && { ...meta.retail, version: meta.retail.version || 'cap' });
-            if (!retail) { skipped++; return { skip: 'over_budget' }; }   // a paid offer without a price cannot be kept inside a limit
+            if (!retail) return refuse();   // a paid offer without a price cannot be kept inside a limit
             const card = worstInput(retail), left = max - BigInt(Math.ceil(spent * 1e9));
+            const input = inputTokens + images * imageTokensAtMost(meta.model || (facts && facts.resolved_model));
             if (!writes) {
-                const { amount } = affordable({ ...card, nano_usd_per_m: { ...card.nano_usd_per_m, output: '0' } }, { inputTokens, maxTokens: 1 });
-                if (amount <= left) { let_in++; return null; }
-                skipped++;
-                return { skip: 'over_budget' };
+                const { amount } = affordable({ ...card, nano_usd_per_m: { ...card.nano_usd_per_m, output: '0' } }, { inputTokens: input, maxTokens: 1 });
+                return amount <= left ? allow(amount, null) : refuse();
             }
             const asked = Math.max(1, Math.trunc(Number(meta.maxTokens) || 1024));
             try {
-                const { maxTokens } = affordable(card, { inputTokens, maxTokens: asked, maxCostNano: left });
-                if (maxTokens * 2 >= asked) { let_in++; return { maxTokens: Math.min(maxTokens, asked), hard: true }; }
+                const { maxTokens, amount } = affordable(card, { inputTokens: input, maxTokens: asked, maxCostNano: left });
+                if (maxTokens * 2 >= asked) return allow(amount, { maxTokens: Math.min(maxTokens, asked), hard: true });
             } catch { /* not even one word */ }
-            skipped++;
-            return { skip: 'over_budget' };
+            return refuse();
         },
     };
 }
@@ -79,4 +102,4 @@ function bothRoutes(first, second) {
     };
 }
 
-module.exports = { createSpendCap, bothRoutes, tokensAtMost, worstInput, IMAGE_TOKENS };
+module.exports = { createSpendCap, bothRoutes, tokensAtMost, tokensAbout, imageTokensAtMost, worstInput };

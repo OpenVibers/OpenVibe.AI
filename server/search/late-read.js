@@ -13,6 +13,7 @@
  *   createLate()                   → { track(work, fn), nested(x, CHARGE, fn), pending(), done() }
  *   seal(target, CHARGE, charge, late) → target with [CHARGE] read from charge() and, while work runs, [LATE]
  *   settledCharge(x, CHARGE, { waitMs }) → x's charge once its late work has ended (or waitMs passed)
+ *   costOfFailure(err)             → what a failed model step cost, or null when nobody can say
  */
 const TIMED_OUT = Symbol('timed out');
 /** On an answer or an error with work still running: resolves when it has all ended, its charge then final. */
@@ -71,4 +72,17 @@ async function settledCharge(x, CHARGE, { waitMs = LATE_WAIT_MS } = {}) {
     return chargeOf(x, CHARGE);
 }
 
-module.exports = { within, createLate, seal, settledCharge, chargeOf, LATE, LATE_WAIT_MS };
+/** Refusals of our own, made before any model was asked. */
+const UNASKED = new Set(['ai.over_budget', 'route.unavailable', 'billing.insufficient_funds']);
+/**
+ * What a model step that failed cost: the count on its error (deep-dive/llm.js puts one on every error); nothing when it was
+ * refused before a model was asked. A line that broke with no count at all is null: nobody can say, so its limit stays
+ * booked. It never settles to zero.
+ */
+function costOfFailure(err) {
+    const told = err && err.cost_usd;
+    if (told != null && Number.isFinite(Number(told))) return Math.max(0, Number(told));
+    return err && UNASKED.has(err.code) ? 0 : null;
+}
+
+module.exports = { costOfFailure, within, createLate, seal, settledCharge, chargeOf, LATE, LATE_WAIT_MS };

@@ -20,7 +20,10 @@
  *   OpenAI      prompt_tokens INCLUDES the cached tokens; the cache read is
  *               prompt_tokens_details.cached_tokens, the reasoning completion_tokens_details.reasoning_tokens.
  *   DeepSeek    prompt_cache_hit_tokens and prompt_cache_miss_tokens, and prompt_tokens = hit + miss.
- *   Gemini      promptTokenCount INCLUDES cachedContentTokenCount; the reasoning is thoughtsTokenCount.
+ *   Gemini      promptTokenCount INCLUDES cachedContentTokenCount; the reasoning is thoughtsTokenCount, which
+ *               candidatesTokenCount does NOT include; what its tools read is toolUsePromptTokenCount, apart from the
+ *               prompt (totalTokenCount = prompt + tool-use prompt + thoughts + candidates, its API reference, 2026-12-21).
+ *               Its OpenAI-shaped endpoint names no thoughts: they are the part of total_tokens nothing else says.
  *
  * The record's own 'input' is the UNCACHED input: this shape's input minus its cached minus its cache_write.
  */
@@ -104,17 +107,15 @@ function deepSeekUsage(u = {}) {
     };
 }
 
-/** Gemini (native): promptTokenCount includes cachedContentTokenCount; thoughtsTokenCount is the thinking. */
+/** Gemini (native): promptTokenCount includes cachedContentTokenCount; the thinking and the tools' prompts are billed on top. */
 function geminiUsage(u = {}) {
     const details = Array.isArray(u.promptTokensDetails) ? u.promptTokensDetails[0] : null;
     const cached = num(u.cachedContentTokenCount) || num(details && details.cachedContentTokenCount);
-    const reasoning = num(u.thoughtsTokenCount);
-    const output = num(u.candidatesTokenCount);
     return {
         ...empty(),
-        input: num(u.promptTokenCount),
-        output: Math.max(0, output - reasoning),
-        reasoning,
+        input: num(u.promptTokenCount) + num(u.toolUsePromptTokenCount),
+        output: num(u.candidatesTokenCount),
+        reasoning: num(u.thoughtsTokenCount),
         cached,
         cache_write: 0,
         cache_write_ttl: null,
@@ -125,10 +126,13 @@ function geminiUsage(u = {}) {
  * The usage of an OpenAI-shaped answer, whichever gateway sent it: DeepSeek's own fields win when they
  * are there, OpenAI's details otherwise.
  */
-function openAiCompatibleUsage(u = {}) {
+function openAiCompatibleUsage(u = {}, { baseUrl = '' } = {}) {
     if (u && (u.prompt_cache_hit_tokens !== undefined || u.prompt_cache_miss_tokens !== undefined)) return deepSeekUsage(u);
-    return openAiUsage(u);
+    const out = openAiUsage(u);
+    if (GOOGLE.test(baseUrl)) out.reasoning += Math.max(0, num(u && u.total_tokens) - out.input - out.output - out.reasoning);
+    return out;
 }
+const GOOGLE = /^https:\/\/[a-z0-9.-]*\.googleapis\.com(?:[:/]|$)/i;
 
 /**
  * Two answers of one attempt as one bill (an adapter that asks again with more room): every count added, so the first

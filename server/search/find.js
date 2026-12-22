@@ -5,7 +5,8 @@
  * photo, words, or a mix: it answers what the thing is, the facts worth knowing, and which pages say so.
  *
  *   url               a page to start from (a shop, an article, a post)
- *   image             { url } | { data_url }: a photo to start from. It is read once and never kept
+ *   image             { url } | { data_url }: a photo to start from. It is read once and never kept: only a model whose terms
+ *                     say it keeps nothing and trains on nothing is shown it, private or not; with none, the gaps say so
  *   q                 words to start from, or a hint beside a link or a photo (up to 500 characters)
  *   profile           which facts are worth knowing (find-profiles.js): any (default), shoe_release, product, deal,
  *                     ai_model, software_release, event, media_release
@@ -37,7 +38,7 @@ const { agreeOn } = require('./find-agree');
 const { decodeImage } = require('./transport');
 const { downscale } = require('../fetcher');
 const { PRIVATE_CALL, PURPOSES, AI_PURPOSES } = require('./terms');
-const { createLate, seal, LATE } = require('./late-read');
+const { createLate, seal, costOfFailure, LATE } = require('./late-read');
 
 const FIELDS = ['url', 'image', 'q', 'profile', 'fields', 'agree', 'official_domains', 'sources', 'max_things', 'depth', 'from', 'freshness',
     'include_domains', 'exclude_domains', 'free_only', 'language', 'region', 'max_cost_usd', 'purpose', 'private'];
@@ -224,14 +225,14 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             if (most + 1e-12 < STEP_USD[name]) { steps.push({ step: name, status: 'skipped', reason: 'budget' }); return null; }
             const t0 = now();
             try {
-                const r = await llm.call({ routeKey: 'default.json', schemaName: `find_${name}`, temperature: 0.1, ...(name === 'look' ? {} : { prefer: PREFER }), signal, maxCostUsd: most, ctx: modelCtx, ...request });
+                const r = await llm.call({ routeKey: 'default.json', schemaName: `find_${name}`, temperature: 0.1, ...(name === 'look' ? {} : { prefer: PREFER }), signal, maxCostUsd: most, ...request, ctx: request.image ? { ...modelCtx, ...PRIVATE_CALL } : modelCtx });
                 charged += Number(r.cost_usd) || 0;
-                steps.push({ step: name, status: 'ok', model: r.model || null, cost_usd: usd(r.cost_usd), time_ms: now() - t0 });
+                steps.push({ step: name, status: 'ok', model: r.model || null, cost_usd: usd(r.cost_usd), ...(r.unresolved_usd ? { unresolved: true } : {}), time_ms: now() - t0 });
                 return r.json;
             } catch (err) {
-                const cost = Number(err && err.cost_usd) || 0;
+                const told = costOfFailure(err), cost = told == null ? most : told;   // a line that broke with no count stays booked
                 charged += cost;
-                steps.push({ step: name, status: err && err.code === 'ai.over_budget' ? 'skipped' : 'error', reason: err && err.code === 'ai.over_budget' ? 'budget' : (err && err.code) || 'model_error', ...(cost ? { cost_usd: usd(cost) } : {}), time_ms: now() - t0 });
+                steps.push({ step: name, status: err && err.code === 'ai.over_budget' ? 'skipped' : 'error', reason: err && err.code === 'ai.over_budget' ? 'budget' : (err && err.code) || 'model_error', ...(cost ? { cost_usd: usd(cost) } : {}), ...(told == null || (err && err.unresolved_usd) ? { unresolved: true } : {}), time_ms: now() - t0 });
                 return null;
             }
         }
@@ -276,7 +277,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             }) : null;
             const seen = look ? { recognised: look.recognised === true && Boolean(line(look.name)), name: line(look.name) || null, kind: line(look.kind, 60) || null, maker: line(look.maker, 120) || null,
                 words: (look.words_seen || []).map((w) => line(w)).filter(Boolean), confidence: look.confidence || 'low', why: line(look.why, 300) || null } : null;
-            if (v.image && !seen) gaps.push('The photo could not be read just now.');
+            if (v.image && !seen) gaps.push('The photo could not be read just now: no model that keeps nothing of it answered.');
             if (seen && !seen.recognised) gaps.push(`Nothing in the photo could be named${seen.why ? `: ${seen.why}` : '.'}`);
 
             // 2. What to search for. Words alone are the search; a link or a photo needs naming first.
