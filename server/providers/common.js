@@ -30,23 +30,83 @@ function describeAbort(err, signal, timeoutMs) {
 /** Who is asking. Node's own "node" is refused by some (Featherless answers it 404 "Gone." with a good key, 2026-12-07). */
 const AGENT = 'OpenVibe.AI/0.1 (+https://ai.openvibe.services)';
 
-async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch } = {}) {
+/**
+ * Upstream text is the provider's, and a provider can echo the key it was sent (an "Incorrect API key provided: sk-…"
+ * refusal, a gateway's raw error page, a streamed error): it is redacted where it enters an error, before it is cut to
+ * length (a key cut in half no longer matches) and before anything logs it. Only the provider's own words are touched:
+ * an error the adapter writes itself ("the picture was blocked by Gemini's safety rules") is never rewritten. A secret
+ * of eight characters or more is replaced wherever it appears; a shorter one (a test's made-up key) only where it
+ * stands alone, so it cannot eat into the words that classify the failure (auth, balance, rate limit, gone).
+ */
+const REDACTED = '[redacted]';
+const AUTH_HEADER = /^(authorization|proxy-authorization|x-api-key|x-goog-api-key|api-key)$/i;
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** The credentials a request carries in its headers: the values of its auth headers, without the scheme. */
+function secretsOf(headers) {
+    const out = [];
+    for (const [name, value] of Object.entries(headers || {})) {
+        if (!AUTH_HEADER.test(name) || value == null) continue;
+        const v = String(value).replace(/^(bearer|basic|token|key)\s+/i, '').trim();
+        if (v) out.push(v);
+    }
+    return out;
+}
+
+function secretList(secrets) {
+    const list = (Array.isArray(secrets) ? secrets : [secrets]).filter(x => x != null && String(x) !== '').map(String);
+    return [...new Set(list)].sort((a, b) => b.length - a.length);   // the longest first: one secret inside another
+}
+
+/** The text with every secret replaced by [redacted]. */
+function redact(text, secrets) {
+    let t = String(text == null ? '' : text);
+    for (const secret of secretList(secrets)) {
+        if (!t.includes(secret)) continue;
+        t = secret.length >= 8 ? t.split(secret).join(REDACTED)
+            : t.replace(new RegExp(`(?<![A-Za-z0-9_-])${escapeRe(secret)}(?![A-Za-z0-9_-])`, 'g'), REDACTED);
+    }
+    return t;
+}
+
+/** A parsed upstream body with every secret redacted in its strings (names and values); its shape and types are kept. */
+function redactDeep(value, secrets, depth = 0) {
+    if (typeof value === 'string') return redact(value, secrets);
+    if (!value || typeof value !== 'object' || depth > 20) return value;
+    if (Array.isArray(value)) return value.map(v => redactDeep(v, secrets, depth + 1));
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[redact(k, secrets)] = redactDeep(v, secrets, depth + 1);
+    return out;
+}
+
+/**
+ * The error for an upstream's non-2xx answer: its status and code come from the HTTP status (so retry and failure
+ * classification are unchanged), its message and saved body from the upstream's words, redacted before they are cut.
+ */
+function upstreamError(status, text, secrets) {
+    let j = {};
+    try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
+    if (!j || typeof j !== 'object') j = { raw: j };
+    j = redactDeep(j, secrets);
+    const msg = (j.error && (j.error.message || j.error)) || `HTTP ${status}: ${redact(text, secrets).slice(0, 200)}`;
+    return new ProviderError(typeof msg === 'string' ? msg : JSON.stringify(msg), { status, code: status === 401 || status === 403 ? 'provider.auth' : 'provider.http', body: j });
+}
+
+async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, secrets = [] } = {}) {
+    const hidden = [...secretsOf(headers), ...secretList(secrets)];
     let res;
     try {
         res = await fetchImpl(url, { method: 'POST', headers: { 'User-Agent': AGENT, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body), signal: deadline(signal, timeoutMs) });
     } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`connection failed: ${redact(err.message, hidden)}`, { code: 'provider.unreachable' });
     }
     let text;
     try { text = await res.text(); } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`read failed: ${err.message}`, { code: 'provider.unreachable' });
+        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`read failed: ${redact(err.message, hidden)}`, { code: 'provider.unreachable' });
     }
+    if (!res.ok) throw upstreamError(res.status, text, hidden);
     let j = {};
     try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
-    if (!res.ok) {
-        const msg = (j.error && (j.error.message || j.error)) || `HTTP ${res.status}: ${String(text).slice(0, 200)}`;
-        throw new ProviderError(typeof msg === 'string' ? msg : JSON.stringify(msg), { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http', body: j });
-    }
     return j;
 }
 
@@ -54,23 +114,21 @@ async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchIm
  * A GET with the same timeout, cancellation and error mapping as postJson: the JSON answers that
  * arrive on their own address (a provider's polling url, a generation's status).
  */
-async function getJson(url, headers = {}, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch } = {}) {
+async function getJson(url, headers = {}, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, secrets = [] } = {}) {
+    const hidden = [...secretsOf(headers), ...secretList(secrets)];
     let res;
     try {
         res = await fetchImpl(url, { method: 'GET', headers: { 'User-Agent': AGENT, Accept: 'application/json', ...headers }, signal: deadline(signal, timeoutMs) });
     } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`connection failed: ${redact(err.message, hidden)}`, { code: 'provider.unreachable' });
     }
     let text;
     try { text = await res.text(); } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`read failed: ${err.message}`, { code: 'provider.unreachable' });
+        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`read failed: ${redact(err.message, hidden)}`, { code: 'provider.unreachable' });
     }
+    if (!res.ok) throw upstreamError(res.status, text, hidden);
     let j = {};
     try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
-    if (!res.ok) {
-        const msg = (j.error && (j.error.message || j.error)) || `HTTP ${res.status}: ${String(text).slice(0, 200)}`;
-        throw new ProviderError(typeof msg === 'string' ? msg : JSON.stringify(msg), { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http', body: j });
-    }
     return j;
 }
 
@@ -94,26 +152,32 @@ function insufficientBalance(err) {
 }
 
 /**
- * An upstream that echoes the key back (in its error text, or in the body it answered) never gets it into a thrown
- * error: the message, the stack and the saved body each have the key replaced with [redacted]. The body is kept, so
- * a balance or quota answer is still recognised. Used by every adapter that sends a key it was given.
+ * The last net for an adapter that was given a key: an error that still carries it (upstream text that reached the
+ * error some other way) has it redacted in the message, the stack and the saved body, by the same rule as redact().
+ * The error keeps its type, status, code and the rest of its body, so a balance or quota answer is still recognised,
+ * and an error the adapter wrote itself (which never holds the key) is returned exactly as it was.
  */
 function scrubKey(err, apiKey) {
     const key = apiKey ? String(apiKey) : '';
     if (!key || !err || typeof err !== 'object') return err;
-    const mark = '[redacted]';
-    const clean = (s) => s.split(key).join(mark);
-    if (typeof err.message === 'string' && err.message.includes(key)) err.message = clean(err.message);
-    if (typeof err.stack === 'string' && err.stack.includes(key)) err.stack = clean(err.stack);
-    if (err.body != null) {
-        let text;
-        try { text = JSON.stringify(err.body); } catch { text = null; }
-        const inJson = JSON.stringify(key).slice(1, -1);
-        if (text == null) err.body = null;
-        else if (text.includes(inJson)) {
-            try { err.body = JSON.parse(text.split(inJson).join(mark)); } catch { err.body = null; }
+    if (typeof err.message === 'string') {
+        const message = redact(err.message, key);
+        if (message !== err.message) err.message = message;
+    }
+    if (typeof err.stack === 'string') {
+        const stack = redact(err.stack, key);
+        if (stack !== err.stack) err.stack = stack;
+    }
+    if (err.body != null && typeof err.body === 'object') {
+        let text = null;
+        try { text = JSON.stringify(err.body); } catch { /* not plain data */ }
+        if (text == null) err.body = null;   // a body that cannot be read through is not kept
+        else if (text.includes(key) || text.includes(JSON.stringify(key).slice(1, -1))) {
+            const body = redactDeep(err.body, key);
+            if (JSON.stringify(body) !== text) err.body = body;   // unchanged, the body stays the very object it was
         }
     }
+    else if (typeof err.body === 'string') err.body = redact(err.body, key);
     return err;
 }
 
@@ -156,4 +220,4 @@ function schemaInstruction(json) {
 
 module.exports = {
     AGENT,
-    schemaInstruction, ProviderError, scrubKey, deadline, describeAbort, postJson, getJson, retryable, approxTokens, estimateUsage, sleep, insufficientBalance };
+    schemaInstruction, ProviderError, scrubKey, redact, redactDeep, secretsOf, upstreamError, deadline, describeAbort, postJson, getJson, retryable, approxTokens, estimateUsage, sleep, insufficientBalance };

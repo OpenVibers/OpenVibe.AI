@@ -18,7 +18,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction, scrubKey } = require('./common');
+const { AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction, scrubKey, redact, upstreamError } = require('./common');
 const { sseEvents, createAccumulator } = require('./stream');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
@@ -237,10 +237,11 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         try {
             res = await fetchImpl(`${baseUrl}/audio/transcriptions`, { method: 'POST', headers: headers(), body: form, signal: deadline(req.signal, req.timeoutMs) });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${redact(err.message, apiKey)}`, { code: 'provider.unreachable' });
         }
         const raw = await res.text();
-        if (!res.ok) throw new ProviderError(`Transcribe HTTP ${res.status}: ${raw.slice(0, 300)}`, { status: res.status, code: 'provider.http' });
+        // The upstream's words are redacted before they are cut: a key cut at 300 characters would no longer match.
+        if (!res.ok) throw new ProviderError(`Transcribe HTTP ${res.status}: ${redact(raw, apiKey).slice(0, 300)}`, { status: res.status, code: 'provider.http' });
         // verbose_json has segments; some providers still answer plain text.
         try {
             const j = JSON.parse(raw);
@@ -346,22 +347,17 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 signal: deadline(req.signal, req.timeoutMs), stream: true,
             });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${redact(err.message, apiKey)}`, { code: 'provider.unreachable' });
         }
-        if (!res.ok) {
-            const text = await res.text().catch(() => '');
-            let j = {};
-            try { j = JSON.parse(text); } catch { /* not JSON */ }
-            const msg = (j.error && (j.error.message || j.error)) || `HTTP ${res.status}: ${String(text).slice(0, 200)}`;
-            throw new ProviderError(typeof msg === 'string' ? msg : JSON.stringify(msg), { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http', body: j });
-        }
+        // A refusal before the stream began: the same error (status, code, redacted message and body) as postJson's.
+        if (!res.ok) throw upstreamError(res.status, await res.text().catch(() => ''), apiKey);
         const acc = createAccumulator();
         let usage = null;
         let model = req.model;
         let fingerprint = null;
         try {
             for await (const chunk of sseEvents(res.body)) {
-                if (chunk.error) throw new ProviderError(String(chunk.error.message || chunk.error).slice(0, 300), { code: 'provider.http' });
+                if (chunk.error) throw new ProviderError(redact(String(chunk.error.message || chunk.error), apiKey).slice(0, 300), { code: 'provider.http' });
                 if (chunk.model) model = chunk.model;
                 if (chunk.system_fingerprint) fingerprint = chunk.system_fingerprint;
                 if (chunk.usage) usage = chunk.usage;
@@ -372,7 +368,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             }
         } catch (err) {
             if (err instanceof ProviderError) throw err;
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`the stream broke: ${err.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`the stream broke: ${redact(err.message, apiKey)}`, { code: 'provider.unreachable' });
         }
         const choices = acc.result();
         if (!choices.length) throw new ProviderError('completion has no choices', { code: 'provider.output' });
@@ -389,8 +385,8 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         };
     }
 
-    // An upstream that echoes the key back (an "Incorrect API key provided: sk-…" refusal, a gateway's raw error page)
-    // never gets it into a thrown error, from any operation: the same scrub as the Responses adapter.
+    // The upstream's words are redacted where they enter an error (postJson, transcribe, the stream). This is the last
+    // net for any operation, the same as the Responses adapter's: it changes nothing the adapter wrote itself.
     const keyless = (fn) => async (req) => {
         try { return await fn(req); } catch (e) { throw scrubKey(e, apiKey); }
     };
