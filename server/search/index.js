@@ -13,7 +13,8 @@ const { rankImages } = require('./image-rank');
 const { createCircuit } = require('./circuit');
 const { createSearchCache, keyOf: searchCacheKey, policyFor: cachePolicyFor } = require('./cache');
 const { redactError } = require('../redact');
-const { createMulti, isMulti } = require('./multi');
+const { createMulti, isMulti, withCaller } = require('./multi');
+const { createFind } = require('./find');
 const { createContents } = require('./contents');
 const adapters = ['openverse', 'commons', 'searxng', 'openvibe', 'iconify',
     'deepseek', 'brave', 'exa', 'tavily', 'serper', 'serpapi', 'jina',
@@ -284,8 +285,10 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     // v1 planner and executor run every engine call it makes.
     let multi = null;
     let contents = null;
+    let find = null;
     async function prepare(kind, body, context = {}) {
         if (kind === 'contents') return contents.prepareContents(body, context);
+        if (kind === 'find') return find.prepareFind(body, context);
         if (isMulti(body)) return multi.prepareMulti(kind, body, context);
         return prepareOne(kind, body, context);
     }
@@ -576,6 +579,10 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     async function readContents(body, context = {}) {
         return contents.executeContents(context.plan || await prepare('contents', body, context), context.budget);
     }
+    /** POST /v1/find (server/search/find.js): what a link, a photo or words are about, with the pages that say so. */
+    async function findThings(body, context = {}) {
+        return find.executeFind(context.plan || await prepare('find', body, context), context.budget, { signal: context.signal || null });
+    }
     async function read(body, context = {}) {
         const b = typeof body === 'string' ? { url: body } : body;
         return execute(context.plan || await prepare('fetch', b, context), context.budget);
@@ -616,6 +623,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     }
     multi = createMulti({ prepare: prepareOne, execute, llm, now, CHARGE, usdOf: rateCards.usdOf, log });
     contents = createContents({ prepare: prepareOne, execute, llm, now, CHARGE, usdOf: rateCards.usdOf, fetchImpl, log });
-    return { engines, depths, search, read, contents: readContents, prepare, trackDownload, pixabayImage };
+    find = createFind({ prepare, search, contents: readContents, llm, withCaller, fetchImpl, targetGuard, now, CHARGE, usdOf: rateCards.usdOf, log });
+    return { engines, depths, search, read, contents: readContents, find: findThings, prepare, trackDownload, pixabayImage };
 }
 module.exports = { createSearch, adapters, credentialId, CHARGE, rightsOf, shortQuery };

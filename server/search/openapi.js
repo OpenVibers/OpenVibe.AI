@@ -136,6 +136,32 @@ paths['/v1/contents'] = { post: {
         receipt: { type: 'object' },
     } }) }, ...errors },
 } };
+// What a link, a photo or words are about (12-21; server/search/find.js).
+const find = require('./find-profiles');
+const factValue = { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'object', required: ['amount', 'currency'], properties: { amount: { type: 'number' }, currency: { type: ['string', 'null'] } } }] };
+const factStatus = { type: 'string', enum: ['confirmed', 'reported', 'disputed'] };
+const factSources = { type: 'array', items: { type: 'integer' }, description: 'Numbers in sources' };
+paths['/v1/find'] = { post: {
+    operationId: 'find', tags: ['exchange'], summary: 'What a link, a photo or a few words are about: the thing, its facts and the pages that say so', security: [{ bearer: [] }],
+    description: 'Reads what was given, searches, and answers the facts of the chosen profile. A fact is confirmed by the maker\'s own site or by `agree` separate sites (pages of one site, or with the same text, count once), else reported; when pages differ every value is kept in others, and two with the same standing are disputed. A value no cited page carries is dropped. gaps says what could not be found. Held at every step\'s ceiling and charged what ran.',
+    requestBody: { required: true, ...json({ ...find.BODY, properties: { ...find.BODY.properties, purpose: properties.purpose, private: properties.private } }) },
+    responses: { 200: { description: 'The things found, the pages read, and the receipt', ...json({ type: 'object', required: ['things', 'sources', 'gaps', 'receipt'], properties: {
+        things: { type: 'array', items: { type: 'object', required: ['name', 'facts'], properties: {
+            name: { type: 'string' }, kind: { type: 'string' }, maker: { type: ['string', 'null'] }, confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+            facts: { type: 'array', items: { type: 'object', required: ['field', 'value', 'status', 'sources'], properties: {
+                field: { type: 'string' }, value: factValue, status: factStatus, sources: factSources, official: { type: 'boolean' },
+                others: { type: 'array', items: { type: 'object', properties: { value: factValue, status: factStatus, sources: factSources } } },
+            } } },
+            matches: { type: 'array', items: { type: 'object', properties: { site: { type: 'string' }, title: { type: 'string' }, url: { type: 'string' } } }, description: 'The same thing on OpenVibe\'s own sites' },
+        } } },
+        seen: { type: 'object', description: 'What the photo shows: recognised, name, kind, maker, the words in it' },
+        sources: { type: 'array', items: { type: 'object', required: ['n', 'url'], properties: { n: { type: 'integer' }, url: { type: 'string' }, title: { type: 'string' }, published: { type: ['string', 'null'] }, given: { type: 'boolean' } } } },
+        gaps: { type: 'array', items: { type: 'string' } }, receipt: { type: 'object' },
+    } }) }, ...errors },
+} };
+paths['/v1/find/profiles'] = { get: { operationId: 'listFindProfiles', tags: ['exchange'], summary: 'The profiles /v1/find knows, with their fields', security: [{ bearer: [] }], responses: { 200: { description: 'The profiles', ...json({ type: 'object', properties: {
+    data: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, about: { type: 'string' }, fields: { type: 'array', items: { type: 'object' } } } } }, types: { type: 'array', items: { type: 'string' } },
+} }) }, ...errors } } };
 // Search monitors (12-04, Exa's Monitors; server/search/monitors.js).
 const monitorBody = { type: 'object', properties: {
     name: { type: 'string', maxLength: 80 },

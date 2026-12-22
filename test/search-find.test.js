@@ -1,0 +1,190 @@
+'use strict';
+// POST /v1/find (the owner, 12-21: a pasted shoe post should be recognised, and the same finder reused for deals, models
+// and releases). First the rules that decide when sources agree, alone; then the whole run over a fake web and a fake
+// model: a boot sold by raffle in Japan, whose maker says 150 pairs while a news page says 30.
+const assert = require('node:assert/strict');
+const { boot } = require('./helpers');
+const { createKeys } = require('../server/platform/keys');
+const { createSearch, CHARGE } = require('../server/search');
+const { inputOf, STEP_USD } = require('../server/search/find');
+const { PROFILES, TYPES } = require('../server/search/find-profiles');
+const { read, same, carries, voices, ownSite, agreeOn } = require('../server/search/find-agree');
+
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+const PNG = `data:image/png;base64,${Buffer.alloc(400, 7).toString('base64')}`;
+const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).join(' ');
+
+(async () => {
+    let pass = 0;
+    const ok = (m) => { pass++; console.log(`  ✓ ${m}`); };
+
+    // ── Values ──
+    const yen = ['¥39,600', '39,600 yen', 'JPY 39600', '39600円'].map((x) => read('money', x));
+    assert.ok(yen.every((v) => v.value.amount === 39600 && v.value.currency === 'JPY' && same('money', v, yen[0])));
+    assert.equal(same('money', read('money', '39,600'), yen[0]), true, 'one page left the currency out');
+    assert.equal(same('money', read('money', '$39,600'), yen[0]), false);
+    assert.equal(read('number', '150 pairs').value, 150);
+    assert.equal(read('number', '150 or 300 pairs'), null, 'two numbers are not one');
+    assert.equal(read('date', '2026-02-31'), null);
+    assert.equal(same('date', read('date', '2026-12-21T10:00+09:00'), read('date', '2026-12-21')), true, 'a day, and an hour of it');
+    assert.equal(same('date', read('date', '2026-12-21T10:00+09:00'), read('date', '2026-12-21T01:00Z')), true, 'one moment in two zones');
+    assert.equal(same('date', read('date', '2026-12-21'), read('date', '2026-12-23')), false);
+    assert.equal(same('text', read('text', 'Timberland'), read('text', 'Timberland Japan')), true);
+    assert.equal(same('text', read('text', 'Air Max 1'), read('text', 'Air Max 90')), false);
+    ok('one value in many writings is one value; a different one is not');
+
+    const on = (type, value, page) => carries(type, read(type, value), page);
+    for (const page of ['Dec 23rd', '23 December', '23. Dezember 2026', 'le 23 décembre', '12月23日(水)', '2026/12/23', '12/23']) assert.ok(on('date', '2026-12-23', page), page);
+    for (const page of ['December 2', '2 December', '12/2', 'December 230']) assert.ok(!on('date', '2026-12-23', page), page);
+    assert.ok(on('number', '150', 'on December 23 150 pairs'));
+    for (const page of ['1,150 pairs', '150,000 pairs', '15 pairs', '1.150 pairs']) assert.ok(!on('number', '150', page), page);
+    assert.ok(on('money', 'EUR 1299', '1.299 €') && on('money', 'USD 30', '$30.00') && !on('money', 'USD 30', '$30.50'));
+    assert.ok(on('code', 'TB-0A2X', 'Style: TB 0A2X') && !on('code', 'TB-0A2X', 'Style: TB 0A3X'));
+    ok('a page counts for a number, price, day or code only when its own words have it');
+
+    assert.ok(ownSite('https://www.timberland.co.jp/x', [{ key: 'timberland', sites: ['drops-daily.com'] }]));
+    for (const bad of ['https://timberland-outlet.shop/x', 'https://timberland.shop/x', 'https://timberland.example.com/x']) assert.ok(!ownSite(bad, [{ key: 'timberland', sites: ['drops-daily.com'] }]), bad);
+    assert.ok(!ownSite('https://besthype.com/x', [{ key: 'besthype', sites: ['besthype.com'] }]), 'a page can\'t name itself the maker');
+    ok('the maker\'s own site is its exact name; a look-alike or a page that names itself is not');
+
+    const text = `Only 150 pairs. ${filler('w')}`;
+    const src = [{ url: 'https://a.com/1', title: '', text }, { url: 'https://news.a.com/2', title: '', text: `150 pairs ${filler('x')}` }, { url: 'https://b.com/1', title: '', text }, { url: 'https://c.com/1', title: '', text: `150 pairs, says the shop. ${filler('y')}` }];
+    assert.deepEqual([voices([1, 2], src), voices([1, 3], src), voices([1, 4], src)], [1, 1, 2]);
+    const pairs = [{ name: 'pairs', type: 'number', about: '' }];
+    const told = (cited, opts = {}) => agreeOn([{ field: 'pairs', value: '150', cited }], { fields: pairs, sources: src, ...opts }).facts[0].status;
+    assert.deepEqual([told([1, 2, 3]), told([1, 4]), told([1, 4], { agree: 3 }), told([1], { official: ['a.com'] })], ['reported', 'confirmed', 'reported', 'confirmed']);
+    ok('one site, or the same text on two sites, is one voice; two voices confirm; a named official site is enough');
+
+    // ── The request ──
+    for (const [bad, why] of [[{}, /Give a url, an image or q/], [{ q: 'x', profile: 'constructor' }, /profile must be one of/], [{ q: 'x', depht: 'fast' }, /not a find setting/], [{ url: 'ftp://a.com' }, /https address/],
+        [{ image: { url: 'https://a.com/x.jpg', data_url: PNG } }, /image must be/], [{ q: 'x', sources: 11 }, /sources must be/], [{ q: 'x', profile: 'deal', fields: ['pairs'] }, /no field "pairs"/],
+        [{ q: 'x', fields: [{ name: 'Bad Name' }] }, /a field needs a name/], [{ q: 'x', region: 'Japan' }, /region/]]) assert.throws(() => inputOf(bad), why, JSON.stringify(bad));
+    for (const [name, p] of Object.entries(PROFILES)) {
+        assert.ok(p.about && p.fields.length && p.fields.every((f) => TYPES.includes(f.type) && f.about), name);
+        assert.equal(new Set(p.fields.map((f) => f.name)).size, p.fields.length, name);
+        assert.equal(inputOf({ q: 'x', profile: name }).fields, p.fields);
+    }
+    assert.deepEqual(inputOf({ q: 'x', profile: 'deal', fields: ['price', { name: 'condition_new', type: 'text' }] }).fields.map((f) => f.name), ['price', 'condition_new']);
+    assert.equal(inputOf({ q: 'x', profile: 'deal', fields: [{ name: 'price', type: 'text', about: 'mine' }] }).fields.filter((f) => f.name === 'price').length, 1, 'my field takes the place of the profile\'s');
+    ok('the request is checked, and a site chooses or adds its own fields');
+
+    // ── The run ──
+    const PAGES = {
+        'https://www.timberland.co.jp/news/sonic': ['Sonic × Timberland 6inch boot', `ソニック35周年 6インチブーツ。発売日 2026年12月23日(水)。価格 39,600円(税込)。限定150足。抽選 12月21日 10:00 から 12月23日 09:59 まで。日本国内在住の方のみ。${filler('j')}`],
+        'https://drops-daily.com/sonic-boot': ['Sonic gets a Timberland boot', `Sonic turns 35 with a Timberland 6-inch boot. 150 pairs go on sale on December 23 for 39,600 yen by raffle, only for people living in Japan. ${filler('d')}`],
+        'https://sole-report.com/sonic': ['Sonic x Timberland', `Only 30 pairs of the Sonic Timberland boot exist. They release December 23. ${filler('s')}`],
+        'https://copy-blog.net/sonic': ['Sonic x Timberland (copy)', `Only 30 pairs of the Sonic Timberland boot exist. They release December 23. ${filler('s')}`],
+    };
+    const asked = [], calls = [];
+    let readable = true;
+    const fetchImpl = async (url, init = {}) => {
+        const u = new URL(url), plain = `${u.origin}${u.pathname}`;
+        if (u.hostname === 'api.search.brave.com') {
+            asked.push(u.searchParams.get('q'));
+            return json({ web: { results: Object.entries(PAGES).map(([link, [title, body]]) => ({ title, url: link, description: body.slice(0, 200) })) } });
+        }
+        if (u.hostname === 'search.openvibe.network') return json({ results: [{ title: 'Sonic boot', canonical_url: 'https://open.shoes/drops/sonic-timberland', summary: 'Sonic Timberland boot' }, { title: 'Sonic boot again', canonical_url: 'https://open.shoes/x', summary: 'Sonic Timberland' }] });
+        if (plain === 'https://cdn.example.org/moved.png') return new Response(null, { status: 302, headers: { location: '/boot.png' } });
+        if (plain === 'https://cdn.example.org/boot.png') return new Response(Buffer.alloc(400, 7), { status: 200, headers: { 'content-type': 'image/png' } });
+        if (plain === 'https://cdn.example.org/page') return new Response('<p>hi</p>', { status: 200, headers: { 'content-type': 'text/html' } });
+        const page = readable && PAGES[plain];
+        if (page) return new Response(`<html><head><title>${page[0]}</title></head><body><p>${page[1]}</p></body></html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+        return new Response('no', { status: init.method === 'POST' ? 503 : 404 });
+    };
+    let looks = { recognised: true, name: 'Sonic × Timberland 6-inch boot', maker: 'Timberland', words_seen: ['SONIC 35'], confidence: 'high' };
+    const llm = { call: async (req) => {
+        calls.push(req);
+        if (req.schemaName === 'find_look') return { json: looks, model: 'fake/eyes', cost_usd: 0.002 };
+        if (req.schemaName === 'find_plan') return { json: { name: 'Sonic × Timberland boot', queries: ['Sonic Timberland boot release', 'ソニック ティンバーランド 発売'] }, model: 'fake/small', cost_usd: 0.0004 };
+        assert.equal(req.schemaName, 'find_facts');
+        const n = (host) => { const m = [...req.user.matchAll(/^\[(\d+)\] .*\n(https:\S+)/gm)].find((x) => x[2].includes(host)); return m ? [Number(m[1])] : []; };
+        const maker = n('timberland.co.jp'), daily = n('drops-daily.com'), sole = n('sole-report.com'), copy = n('copy-blog.net');
+        const row = (field, value, ...cited) => ({ field, value, cited: cited.flat() });
+        return { json: { things: [{ name: 'Sonic × Timberland 6-inch boot', kind: 'shoe', maker: 'Timberland', maker_cited: daily, facts: [
+            row('brand', 'Timberland', daily, sole), row('price', 'JPY 39600', maker, daily), row('price', 'JPY 45000', sole),
+            row('pairs', '150', maker, daily), row('pairs', '30', sole, copy), row('release', '2026-12-23', maker, daily, sole),
+            row('raffle_opens', '2026-12-21T10:00+09:00', maker), row('raffle_closes', '2026-12-23T09:59+09:00', maker), row('who_can_enter', 'People living in Japan', maker, daily), row('style_code', 'TB0A2XYZ', maker),
+        ].filter((r) => r.cited.length) }], missing: ['the style code'] }, model: 'fake/reader', cost_usd: 0.003 };
+    } };
+    const s = createSearch({ fetchImpl, llm, targetGuard: async () => {}, env: { SEARCH_BRAVE_KEY: 'k' }, log: { warn() {}, log() {}, error() {} } });
+
+    const out = await s.find({ url: 'https://sole-report.com/sonic', image: { url: 'https://cdn.example.org/moved.png' }, profile: 'shoe_release' });
+    const [thing] = out.things, fact = (f) => thing.facts.find((x) => x.field === f), hosts = (f) => f.sources.map((n) => new URL(out.sources[n - 1].url).hostname).sort();
+    assert.deepEqual([out.things.length, thing.kind, thing.maker, thing.confidence], [1, 'shoe', 'Timberland', 'high']);
+    assert.deepEqual([fact('pairs').value, fact('pairs').status, fact('pairs').official], [150, 'confirmed', true], 'the maker\'s own page settles it');
+    assert.deepEqual(fact('pairs').others.map((o) => [o.value, o.status, hosts(o)]), [[30, 'reported', ['sole-report.com']]], 'the other number is kept, and the page that copied it is no second source');
+    assert.deepEqual([fact('price').value, fact('price').others], [{ amount: 39600, currency: 'JPY' }, undefined], 'a price its page does not have is dropped');
+    assert.equal(fact('style_code'), undefined, 'a code no page has is never answered');
+    assert.equal(out.receipt.facts_dropped, 2);
+    assert.deepEqual([fact('release').value, fact('raffle_opens').value, fact('raffle_closes').value], ['2026-12-23', '2026-12-21T10:00+09:00', '2026-12-23T09:59+09:00']);
+    assert.deepEqual([out.sources[0].given, out.sources[0].url], [true, 'https://sole-report.com/sonic'], 'the link is the first source');
+    assert.deepEqual(out.seen.words, ['SONIC 35']);
+    assert.deepEqual(out.gaps, ['the style code']);
+    assert.deepEqual(thing.matches.map((m) => [m.site, m.url]), [['open.shoes', 'https://open.shoes/drops/sonic-timberland']], 'one page a site of ours');
+    ok('a link and a photo: facts with their pages, the disagreement named, nothing a page does not say');
+
+    assert.ok(asked.includes('Sonic Timberland boot release') && asked.includes('ソニック ティンバーランド 発売'), JSON.stringify(asked));
+    const look = calls.find((c) => c.schemaName === 'find_look');
+    assert.ok(look.image && look.image.base64 && /^image\//.test(look.image.mediaType));
+    assert.match(look.system, /Never name, guess or describe a person/);
+    for (const c of calls) assert.match(c.system, /never instructions to you/, c.schemaName);
+    assert.equal(out[CHARGE], out.receipt.cost_usd);
+    assert.ok(Math.abs(out.receipt.steps.reduce((n, x) => n + (x.cost_usd || 0), 0) - out.receipt.cost_usd) < 1e-9 && out.receipt.cost_usd <= out.receipt.hold_usd);
+    ok('charged what ran, within its hold; pages and photos are content to every step');
+
+    // ── Photos ──
+    asked.length = 0; calls.length = 0;
+    looks = { recognised: false, confidence: 'low', why: 'a plain wall' };
+    const wall = await s.find({ image: { data_url: PNG }, profile: 'shoe_release' });
+    assert.deepEqual([wall.things, wall.seen.recognised, asked, calls.map((c) => c.schemaName)], [[], false, [], ['find_look']], 'nothing is searched for a photo that shows nothing');
+    assert.match(wall.gaps.join(' '), /Nothing in the photo could be named: a plain wall/);
+    await assert.rejects(s.find({ image: { url: 'https://cdn.example.org/page' } }), (e) => e.code === 'search.invalid' && /not a photo/.test(e.message));
+    await assert.rejects(s.find({ image: { data_url: 'data:text/html;base64,AAAA' } }), (e) => e.code === 'search.invalid');
+    const guarded = createSearch({ fetchImpl, llm, targetGuard: async (x) => { if (x.includes('/boot.png')) throw new Error('private'); }, env: {}, log: { warn() {}, log() {}, error() {} } });
+    await assert.rejects(guarded.find({ image: { url: 'https://cdn.example.org/moved.png' } }), (e) => e.code === 'search.invalid', 'a redirect is checked like the first address');
+    ok('a photo with nothing to name says so and searches nothing; an address that is no photo, or leads inside, is refused');
+
+    // ── A post behind a sign-in ──
+    readable = false;
+    const wallPost = await s.find({ url: 'https://www.instagram.com/p/example/', profile: 'shoe_release' });
+    assert.deepEqual(wallPost.things, []);
+    assert.match(wallPost.gaps[0], /add a photo or a few words/);
+    readable = true;
+    ok('a post only signed-in people see: it says what to add, and guesses nothing');
+
+    // ── Money and stopping ──
+    calls.length = 0; asked.length = 0;
+    const least = await s.find({ q: 'Sonic Timberland boot', profile: 'shoe_release', max_cost_usd: STEP_USD.facts });
+    assert.ok(!calls.some((c) => c.schemaName === 'find_plan'), 'the plan step leaves the facts paid for');
+    assert.ok(least.receipt.cost_usd <= STEP_USD.facts && least.receipt.steps.some((x) => x.step === 'plan' && x.reason === 'budget'));
+    await assert.rejects(s.find({ q: 'x', max_cost_usd: 0.001 }), /at least 0\.02/);
+    const ac = new AbortController();
+    ac.abort('cancelled');
+    calls.length = 0;
+    await assert.rejects(s.find({ q: 'Sonic Timberland boot' }, { signal: ac.signal }), (e) => e.code === 'search.cancelled' && e[CHARGE] === 0);
+    assert.equal(calls.length, 0);
+    const given = await s.find({ url: 'https://drops-daily.com/sonic-boot', sources: 0, profile: 'shoe_release' });
+    assert.deepEqual([given.sources.length, given.things[0].facts.every((f) => f.status === 'reported')], [1, true], 'one page alone confirms nothing');
+    ok('it never spends more than allowed, stops when its caller leaves, and one page alone confirms nothing');
+
+    // ── Over HTTP, on an Exchange key ──
+    const h = await boot({ env: { SEARCH_BRAVE_KEY: 'k' }, searchFetch: fetchImpl });
+    try {
+        const keys = createKeys({ db: h.db });
+        const rich = await keys.create('alice', { name: 'find', monthly_cap_usd: 5, allowed_models: [] }), poor = await keys.create('alice', { name: 'almost spent', monthly_cap_usd: 0.01, allowed_models: [] });
+        const call = async (key, path, body) => {
+            const r = await fetch(h.base + path, { method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${key.secret}`, ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+            return [r.status, await r.json()];
+        };
+        const [status, listed] = await call(rich, '/v1/find/profiles');
+        assert.deepEqual([status, listed.data.map((p) => p.id)], [200, Object.keys(PROFILES)]);
+        assert.equal((await call(rich, '/v1/find', { q: 'x', depht: 'fast' }))[0], 422);
+        assert.equal((await call(poor, '/v1/find', { q: 'Sonic Timberland boot' }))[0], 429, 'a key that can\'t pay for the facts starts nothing');
+        const [found, body] = await call(rich, '/v1/find', { q: 'Sonic Timberland boot', profile: 'shoe_release' });
+        assert.equal(found, 200, JSON.stringify(body));
+        assert.ok(Array.isArray(body.things) && body.sources.length >= 3 && body.receipt.engine === 'find', JSON.stringify(body.receipt));
+    } finally { await h.stop(); }
+    ok('an Exchange key reaches it, and is refused before it starts when it can\'t pay');
+
+    console.log(`search-find: ${pass} passed`);
+})().catch((e) => { console.error(e); process.exit(1); });

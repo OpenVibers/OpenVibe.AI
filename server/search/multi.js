@@ -720,4 +720,4 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
 
 function hostOf(url) { try { return new URL(String(url)).hostname.toLowerCase().replace(/^www\./, ''); } catch { return ''; } }
 
-module.exports = { createMulti, isMulti, inputOf, DEPTHS, OUTPUTS, V2_FIELDS, FOLLOW_UP_WEIGHT };
+module.exports = { createMulti, isMulti, inputOf, withCaller, DEPTHS, OUTPUTS, V2_FIELDS, FOLLOW_UP_WEIGHT };

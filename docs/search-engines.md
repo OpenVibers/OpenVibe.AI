@@ -167,6 +167,29 @@ Every provider API call uses a module-owned host allowlist, HTTPS, disabled redi
 
 `ov test search-adapters search-image-adapters search-download-event search-routing search-attempts search-rate-cards exchange-platform openapi me-credentials credentials ssrf` uses saved synthetic answers in `test/fixtures/search/` and injected transports; it needs no provider accounts, keys or internet access.
 
+## Find: what a link, a photo or words are about
+
+`POST /v1/find` (`server/search/find.js`, 12-21) answers what a thing is, the facts worth knowing about it, and which
+pages say so. One finder for every site: `profile` picks the facts (`any`, `shoe_release`, `product`, `deal`, `ai_model`,
+`software_release`, `event`, `media_release`; `GET /v1/find/profiles` lists their fields), and `fields` chooses among them
+or adds your own.
+
+```json
+{ "url": "https://…", "image": { "data_url": "…" }, "q": "limited to 150 pairs?", "profile": "shoe_release" }
+```
+
+- **Confirmed or reported.** A fact is `confirmed` by the maker's own site (its exact name, given by another site, or one
+  of your `official_domains`) or by `agree` separate sites (2 unless you say). Pages of one site, and pages with the same
+  text, are one voice. Everything else is `reported`. When pages differ, `others` keeps every value with its pages, and two
+  values with the same standing are `disputed`.
+- **Decided in code.** A model reads the pages; `server/search/find-agree.js` decides. A number, price, day, code or
+  address that no cited page carries is dropped (`receipt.facts_dropped`).
+- **Photos** are read once, never kept, and never used to name a person. A photo that shows nothing with a name says so.
+- **Posts behind a sign-in** (many Instagram posts) can't be read: `gaps` asks for a photo or a few words.
+- **Money.** Held at each step's ceiling, charged what ran, at least $0.02 allowed; `sources: 0` reads only what you gave.
+
+A new kind of thing is a row in `server/search/find-profiles.js`. Agents have it as `exchange_find`.
+
 ## Contents: many pages at once
 
 `POST /v1/contents { "urls": [up to 20] }` (`server/search/contents.js`, 12-04, Exa's Contents API) reads pages you

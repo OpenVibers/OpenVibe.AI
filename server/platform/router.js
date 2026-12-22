@@ -119,6 +119,18 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         ).finally(() => { finished = true; if (id) running.delete(id); });
         return { id, p };
     }
+    /** A find that stops when its caller hangs up, charged at what ran (as stoppable). */
+    function stoppableFind(req, res) {
+        const ac = new AbortController();
+        let finished = false;
+        res.on('close', () => { if (!finished && !res.writableFinished) ac.abort('cancelled'); });
+        const p = search.find(req.body || {}, { ...searchContext(req), signal: ac.signal });
+        res.locals.searchSettled = p.then(
+            (out) => { res.locals.searchCharge = out[CHARGE]; },
+            (e) => { if (e[CHARGE] != null) res.locals.searchCharge = e[CHARGE]; },
+        ).finally(() => { finished = true; });
+        return p;
+    }
     r.get('/api/v1/exchange/search/engines', wrap(async () =>
         ({ engines: await search.engines() })),
     );
@@ -335,6 +347,9 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         searchLimit,
         wrap((req) => search.contents(req.body || {}, searchContext(req))),
     );
+    // What a link, a photo or a few words are about, with facts and the pages that say so (12-21; server/search/find.js).
+    r.post('/v1/find', allow, searchLimit, wrap((req, res) => stoppableFind(req, res)));
+    r.get('/v1/find/profiles', allow, wrap(() => require('../search/find-profiles').listProfiles()));
     // Exchange keys only enter inference and the search surface. They never authorize management routes.
     async function keyMiddleware(req, res, next) {
         // Exa's SDKs send their key as x-api-key: on /exa/* an Exchange key there counts as a Bearer token.
@@ -358,10 +373,11 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                     '/v1/search/stop',
                     '/v1/fetch',
                     '/v1/contents',
+                    '/v1/find',
                 ].includes(req.path);
             const inference =
                 req.method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/completions', '/v1/embeddings', '/v1/images/generations'].includes(req.path);
-            const models = req.method === 'GET' && ['/v1/models', '/v1/generation'].includes(req.path);
+            const models = req.method === 'GET' && ['/v1/models', '/v1/generation', '/v1/find/profiles'].includes(req.path);
             // A key manages its owner's search monitors (each run is billed to the key that made the monitor).
             const monitorCall = /^\/v1\/search\/monitors(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|runs))?)?$/.test(req.path)
                 || /^\/v1\/search\/batches(\/sbat_[0-9A-HJKMNP-TV-Z]{26}(\/(results|cancel))?)?$/.test(req.path)
@@ -400,6 +416,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             if (planned) {
                 const kind = req.path === '/v1/fetch' ? 'fetch'
                     : req.path === '/v1/contents' ? 'contents'
+                    : req.path === '/v1/find' ? 'find'
                     : req.path === '/v1/search/reverse-image' ? 'reverse_image'
                     : req.path.split('/')[3] || 'web';
                 req.searchPlan = await search.prepare(kind, req.body || {}, { subject: key.owner });
