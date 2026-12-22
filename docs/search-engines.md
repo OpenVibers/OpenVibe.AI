@@ -180,11 +180,16 @@ or adds your own.
 
 - **Confirmed or reported.** A fact is `confirmed` by the maker's own site (its exact name, given by another site, or one
   of your `official_domains`) or by `agree` separate sites (2 unless you say). Pages of one site, and pages with the same
-  text, are one voice. Everything else is `reported`. Only a page that says the whole value counts as a voice: a price
-  with its currency (named beside it, or the one currency its page names: `$30 CAD` is not USD), a number with its sign,
-  an hour beside its day and in the zone the page writes, a code whole (not a piece of a longer one). A page that says only
-  a part (a price without its currency, an hour without its zone) is listed among the sources and confirms nothing. When
-  pages differ, `others` keeps every value with its pages, and two values with the same standing are `disputed`.
+  text, are one voice. Everything else is `reported`. Only a page that says the whole value, in one place, counts as a
+  voice: a price with the currency written beside it and meaning one currency (`US$30`, `30 USD`, `39,600円`; `$30` and
+  `¥30` are some dollar or yen, and a currency named elsewhere on the page never fills one in, though it rules one out:
+  `$30` on a page in CAD is no US price), a number with its sign (a dash with a space after it, a range such as `10-30`
+  or `10 -30`, and a piece of a code such as `TB-30` are neither 30 nor -30), a day with its year beside it (not the
+  page's only year, not its publication date), an hour beside that mention of the day and in the zone the page writes
+  there, a code whole (not `TB0A2X-001`, `TB0A2X–001` nor `TB0A2X 001`). A page that says only a part is listed among the
+  sources and confirms nothing, and a value that is no whole fact itself (a price without its currency, an hour without
+  its zone) is never confirmed. When pages differ, `others` keeps every value with its pages, and two values with the
+  same standing are `disputed`.
 - **Decided in code.** A model reads the pages; `server/search/find-agree.js` decides. A number, price, day, code or
   address that no cited page carries, or a value that is none (an object, two currencies, `24:00`), is dropped
   (`receipt.facts_dropped`). A field of your own takes only `name`, `type`, `about` and `many` (true or false).
@@ -193,8 +198,14 @@ or adds your own.
 - **Money.** Held at each step's ceiling, at least $0.02 allowed; `sources: 0` reads only what you gave. Each model step has
   a hard limit over every model it tries (`server/providers/spend-cap.js`): an offer that doesn't fit is passed over, a
   step no offer fits is skipped, and the provider is asked for no more tokens than the money left buys, its thinking
-  included, and never asked again with more room. A step that failed, was left in the middle or asked twice is charged
-  what it cost. A page read given up on for time is charged its ceiling, or what it did cost if it ends before the answer.
+  included, and never asked again with more room. The estimate counts every billable token: the prompt at the dearer of
+  the input and the cache-write rate, the output limit with the reasoning in it; what a step cost counts its reasoning as
+  output and its cache writes at their rate. The search a find runs has the same limit and the same `private` and
+  `purpose` on every one of its model and ranking steps. A step that failed, was left in the middle or asked twice is
+  charged what it cost. Work given up on (a page read past its time, a model step a stopped search no longer waits for)
+  is booked at its ceiling and marked `unresolved` on the receipt; when it ends, also after the answer went out, the
+  charge becomes what it did cost (nothing, for a refusal), and the key's hold settles then (at most a minute later; past
+  that, at the ceiling still booked).
 - **`purpose` and `private`** reach every reader, engine and model, and anything else for them is a 422. One whose terms
   don't allow it is left out and `gaps` says so; when nothing is left to go by, the answer is `search.terms` (422). No
   model's terms here were reviewed for an AI-use purpose (`model_evaluation`, `model_training`, …), so a find for one is

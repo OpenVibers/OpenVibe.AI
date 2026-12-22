@@ -37,6 +37,7 @@ const { agreeOn } = require('./find-agree');
 const { decodeImage } = require('./transport');
 const { downscale } = require('../fetcher');
 const { PRIVATE_CALL, PURPOSES, AI_PURPOSES } = require('./terms');
+const { createLate, seal, LATE } = require('./late-read');
 
 const FIELDS = ['url', 'image', 'q', 'profile', 'fields', 'agree', 'official_domains', 'sources', 'max_things', 'depth', 'from', 'freshness',
     'include_domains', 'exclude_domains', 'free_only', 'language', 'region', 'max_cost_usd', 'purpose', 'private'];
@@ -207,6 +208,8 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
         // What every model step is told: what the find is for, and, when it is private, that only an offer that keeps nothing may answer.
         const modelCtx = { ...(v.pass.private === true ? PRIVATE_CALL : {}), purpose: v.pass.purpose || 'interactive_display' };
         let charged = 0;
+        // A search or a read that gave up on paid work still running: its charge moves when that work ends, and so does ours.
+        const late = createLate();
         const room = () => limit - charged;
         const spare = () => Math.max(0, room() - STEP_USD.facts);   // everything before the facts leaves the facts paid for
         const stopIfAsked = () => { if (signal && signal.aborted) throw new AiError(499, 'search.cancelled', 'The caller left'); };
@@ -237,11 +240,15 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             try {
                 const out = await run();
                 charged += Number(out[CHARGE]) || 0;
-                steps.push({ step: name, status: 'ok', cost_usd: usd(out[CHARGE]), time_ms: now() - t0 });
+                const entry = { step: name, status: 'ok', cost_usd: usd(out[CHARGE]), time_ms: now() - t0, ...(out[LATE] ? { unresolved: true } : {}) };
+                late.nested(out, CHARGE, (change) => { charged += change; });
+                if (entry.unresolved) late.track(out[LATE], () => { entry.cost_usd = usd(out[CHARGE]); delete entry.unresolved; });
+                steps.push(entry);
                 return out;
             } catch (err) {
                 charged += Number(err && err[CHARGE]) || 0;
-                steps.push({ step: name, status: 'error', reason: (err && err.code) || 'failed', time_ms: now() - t0 });
+                late.nested(err, CHARGE, (change) => { charged += change; });
+                steps.push({ step: name, status: 'error', reason: (err && err.code) || 'failed', ...(err && err[CHARGE] ? { cost_usd: usd(err[CHARGE]) } : {}), time_ms: now() - t0 });
                 return null;
             }
         }
@@ -321,19 +328,23 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
                 gaps,
                 receipt: { engine: 'find', profile: v.profile, queries, cost_usd: usd(charged), time_ms: now() - started, steps, ...(dropped ? { facts_dropped: dropped } : {}), hold_usd: usd(limit) },
             };
-            Object.defineProperty(out, CHARGE, { value: usd(charged) });
+            // What it costs once the work its search and reads gave up on has ended (late-read.js); until then, their ceilings.
+            seal(out, CHARGE, () => usd(charged), late);
             return out;
         } catch (err) {
-            if (err && err[CHARGE] == null) Object.defineProperty(err, CHARGE, { value: usd(charged) });
+            if (err && typeof err === 'object' && err[CHARGE] == null) seal(err, CHARGE, () => usd(charged), late);
             throw err;
         }
     }
 
-    /** Pages of our own sites about a thing (OpenVibe's index), one a site. */
+    /**
+     * Pages of our own sites about a thing (OpenVibe's index), one a site. Free by construction: it may cost nothing
+     * (max_cost_usd 0), so a lookup given up on after 2.5 s can never be charged later.
+     */
     async function ours(name, asked, ctx, signal) {
         try {
             const out = await Promise.race([
-                search('web', { q: name.slice(0, 200), engine: 'openvibe', limit: 10, ...asked }, { ...ctx, signal }),
+                search('web', { q: name.slice(0, 200), engine: 'openvibe', limit: 10, max_cost_usd: 0, ...asked }, { ...ctx, signal, budget: 0 }),
                 new Promise((_, no) => setTimeout(() => no(new Error('late')), 2500).unref()),
             ]);
             const list = [];

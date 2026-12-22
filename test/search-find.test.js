@@ -6,23 +6,30 @@ const assert = require('node:assert/strict');
 const { boot } = require('./helpers');
 const { createKeys } = require('../server/platform/keys');
 const { createSearch, CHARGE } = require('../server/search');
-const { inputOf, STEP_USD } = require('../server/search/find');
+const { inputOf, STEP_USD, createFind } = require('../server/search/find');
 const { PROFILES, TYPES } = require('../server/search/find-profiles');
 const { read, same, carries, support, voices, ownSite, agreeOn } = require('../server/search/find-agree');
+const { createMulti } = require('../server/search/multi');
+const { LATE, createLate, seal } = require('../server/search/late-read');
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
 const PNG = `data:image/png;base64,${Buffer.alloc(400, 7).toString('base64')}`;
 const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).join(' ');
+
+// A check still waiting when the process ends (a promise nothing will settle) must fail the file, never pass it in silence.
+let finished = false;
+process.on('exit', (code) => { if (!finished && code === 0) { console.error('ended before its last check'); process.exitCode = 1; } });
 
 (async () => {
     let pass = 0;
     const ok = (m) => { pass++; console.log(`  ✓ ${m}`); };
 
     // ── Values ──
-    const yen = ['¥39,600', '39,600 yen', 'JPY 39600', '39600円'].map((x) => read('money', x));
+    const yen = ['JPY 39,600', '39,600 yen', 'JPY 39600', '39600円'].map((x) => read('money', x));
     assert.ok(yen.every((v) => v.value.amount === 39600 && v.value.currency === 'JPY' && same('money', v, yen[0])));
     assert.equal(same('money', read('money', '39,600'), yen[0]), true, 'one page left the currency out');
-    assert.equal(same('money', read('money', '$39,600'), yen[0]), false);
+    assert.equal(same('money', read('money', 'US$39,600'), yen[0]), false);
+    assert.deepEqual(['¥39,600', '$30', 'kr 30'].map((x) => read('money', x).value.currency), [null, null, null], 'a mark that can mean several currencies says none of them');
     assert.equal(read('number', '150 pairs').value, 150);
     assert.equal(read('number', '150 or 300 pairs'), null, 'two numbers are not one');
     assert.equal(read('date', '2026-02-31'), null);
@@ -38,7 +45,7 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
     for (const page of ['December 2', '2 December', '12/2', 'December 230']) assert.ok(!on('date', '2026-12-23', page), page);
     assert.ok(on('number', '150', 'on December 23 150 pairs'));
     for (const page of ['1,150 pairs', '150,000 pairs', '15 pairs', '1.150 pairs']) assert.ok(!on('number', '150', page), page);
-    assert.ok(on('money', 'EUR 1299', '1.299 €') && on('money', 'USD 30', '$30.00') && !on('money', 'USD 30', '$30.50'));
+    assert.ok(on('money', 'EUR 1299', '1.299 €') && on('money', 'USD 30', 'US$30.00') && !on('money', 'USD 30', 'US$30.50'));
     assert.ok(on('code', 'TB-0A2X', 'Style: TB 0A2X') && !on('code', 'TB-0A2X', 'Style: TB 0A3X'));
     ok('a page counts for a number, price, day or code only when its own words have it');
 
@@ -53,7 +60,7 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
     for (const bad of ['2026-12-45', '2026-13-01', '2026-02-31T10:00', '9999-99-99', '2026-12-23T99:99', '2026-12-21T24:00', '2026-12-21T10:60', '2026-12-21T10:00+15:00', '2026-12-21T10:00+09:07']) assert.equal(read('date', bad), null, bad);
     {
         const facts = (rows, sources, name, type) => agreeOn(rows.map((r) => ({ field: name, ...r })), { fields: [{ name, type, about: '' }], sources: sources.map((x, i) => ({ url: `https://s${i + 1}.com/x`, title: '', text: x })) });
-        const money = facts([{ value: 'JPY 39600', cited: [1, 2] }, { value: 'USD 39600', cited: [3] }], ['¥39,600', 'costs 39,600', 'US$39,600'], 'price', 'money').facts[0];
+        const money = facts([{ value: 'JPY 39600', cited: [1, 2] }, { value: 'USD 39600', cited: [3] }], ['39,600円', 'costs 39,600', 'US$39,600'], 'price', 'money').facts[0];
         assert.deepEqual([money.value, money.status, money.others.map((o) => o.value)], [{ amount: 39600, currency: 'JPY' }, 'disputed', [{ amount: 39600, currency: 'USD' }]], 'two currencies are two prices; an amount without one settles neither and is no third');
         const day = facts([{ value: '2026-12-21T10:00+09:00', cited: [1, 2] }], ['December 21, 2026, 10:00 JST', 'on December 21, 2026'], 'opens', 'date').facts[0];
         assert.equal(day.value, '2026-12-21T10:00+09:00');
@@ -65,14 +72,14 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
     assert.deepEqual([voices([1, 2], [{ url: 'https://a.com', text: 'Only 30 pairs.' }, { url: 'https://b.com', text: 'Only  30 pairs' }]), voices([1, 2], [{ url: 'https://a.com', text: 'Only 30 pairs.' }, { url: 'https://b.com', text: 'The shop says 30 pairs.' }])], [1, 2], 'the same short words on two sites are one voice');
     ok('a value counts whole: another currency, year, hour or address does not, and a bad one never breaks the answer');
 
-    // Every part of a value (the review of 3faab0dd): its sign, the currency beside it or named on its page, its hour beside its
-    // day and in its zone, a code whole; and only the pages that say all of it confirm it.
+    // Every part of a value (the review of 3faab0dd): its sign, the currency beside it, its hour beside its day and in its
+    // zone, a code whole; and only the pages that say all of it confirm it.
     for (const [type, value, page] of [['number', '30', 'Change: -30 pairs'], ['number', '-30', 'Change: 30 pairs'], ['money', 'USD 30', 'Refund -$30'], ['money', 'USD 30', 'Boot $30 CAD'],
         ['money', 'USD 30', 'Prices in CAD. Boot: $30'], ['money', 'USD 30', 'Boot CA$30'], ['code', 'TB0A2X', 'Style TB0A2XYZ'], ['code', 'TB0A2X', 'Style TB0A2X-001'], ['code', 'A2X', 'Style TB0A2X']])
         assert.ok(!on(type, value, page), `${value} is not in "${page}"`);
-    for (const [type, value, page] of [['number', '-30', 'Change: -30 pairs'], ['number', '30', 'Model TB-30'], ['money', 'USD -30', 'Refund -$30'], ['money', 'CAD 30', 'Boot $30 CAD'], ['money', 'USD 30', 'Boot $30'], ['code', 'TB-0A2X', 'Style: TB 0A2X.']])
+    for (const [type, value, page] of [['number', '-30', 'Change: -30 pairs'], ['money', 'USD -30', 'Refund -US$30'], ['money', 'CAD 30', 'Boot $30 CAD'], ['money', 'USD 30', 'Boot $30'], ['code', 'TB-0A2X', 'Style: TB 0A2X.']])
         assert.ok(on(type, value, page), `${value} is in "${page}"`);
-    assert.deepEqual([read('number', '-30').value, read('money', '-$30').value, read('money', '$30 CAD').value, read('money', '¥30 USD')], [-30, { amount: -30, currency: 'USD' }, { amount: 30, currency: 'CAD' }, null]);
+    assert.deepEqual([read('number', '-30').value, read('money', '-US$30').value, read('money', '$30 CAD').value, read('money', '¥30 USD')], [-30, { amount: -30, currency: 'USD' }, { amount: 30, currency: 'CAD' }, null]);
     for (const bad of [{ a: 1 }, ['TB0A2X'], true]) assert.equal(read('text', bad), null, JSON.stringify(bad));
     const at = (value, page) => support('date', read('date', value), { text: page }).value.value;
     assert.deepEqual([at('2026-12-21T10:00+09:00', 'December 21, 2026, 10:00 JST'), at('2026-12-21T10:00+09:00', '2026年12月21日 10:00(日本時間)'), at('2026-12-21T10:00+09:00', 'December 21, 2026, 10:00 PST'),
@@ -81,8 +88,8 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
     {
         const fact = (type, value, pages) => agreeOn([{ field: 'x', value, cited: pages.map((_, i) => i + 1) }], { fields: [{ name: 'x', type, about: '' }], sources: pages.map((text, i) => ({ url: `https://s${i + 1}.com/x`, title: '', text })) }).facts[0];
         const status = (...a) => fact(...a) && fact(...a).status;
-        assert.equal(status('money', 'JPY 39600', ['¥39,600', 'costs 39,600']), 'reported', 'an amount without its currency is no second voice for the price');
-        assert.equal(status('money', 'JPY 39600', ['¥39,600', 'costs 39,600円']), 'confirmed');
+        assert.equal(status('money', 'JPY 39600', ['39,600 JPY', 'costs 39,600']), 'reported', 'an amount without its currency is no second voice for the price');
+        assert.equal(status('money', 'JPY 39600', ['39,600 JPY', 'costs 39,600円']), 'confirmed');
         assert.equal(status('date', '2026-12-21T10:00+09:00', ['December 21, 2026, 10:00 JST', 'December 21, 2026, 10:00 PST']), 'reported', 'another zone is no second voice');
         assert.equal(status('date', '2026-12-21T10:00+09:00', ['December 21, 2026, 10:00 JST', '2026年12月21日 10:00(日本時間)']), 'confirmed');
         assert.equal(status('number', '30', ['Change: -30 pairs', 'Down -30 pairs this week']), undefined, 'minus thirty is not thirty');
@@ -91,6 +98,39 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
         assert.equal(status('text', { name: 'x' }, ['x', 'x']), undefined, 'an object is no value');
     }
     ok('a sign, a named currency, an hour beside its day in its zone, a whole code: only pages that say all of it confirm it');
+
+    // A complete fact from each page (the review of 4c09aec7: "agreement still matches incomplete signed values, currencies,
+    // date/time zones and SKUs"). Two separate sites each time; on the old rules every one of these was confirmed.
+    {
+        const status = (type, value, pages) => {
+            const got = agreeOn([{ field: 'x', value, cited: pages.map((_, i) => i + 1) }], { fields: [{ name: 'x', type, about: '' }], sources: pages.map((p, i) => ({ url: `https://s${i + 1}.com/x`, title: '', ...(typeof p === 'string' ? { text: p } : p) })) });
+            return got.facts[0] ? got.facts[0].status : 'none';
+        };
+        // Signs: a dash with a space after it, a range with spaces, a number glued to a code is no signed or unsigned value.
+        assert.equal(status('number', '30', ['Refund - 30 pairs', 'Down - 30 pairs this week']), 'none', 'a dash and a space: a sign or a separator, never plain 30');
+        assert.equal(status('number', '-30', ['Range 5 -30 pairs', 'Sizes 10 -30 only']), 'none', 'the end of a range is no minus');
+        assert.equal(status('number', '30', ['Model TB-30 boots', 'The TB30 line']), 'none', 'a piece of a model name is no number');
+        assert.equal(status('number', '30', ['30-40 pairs', 'between 30/40 pairs']), 'none', 'the start of a range is no number of its own');
+        // Currencies: only the one written beside the amount, and only when it can mean one.
+        assert.equal(status('money', 'USD 30', ['Boot $30', 'Sneaker for $30 now']), 'reported', '"$" is some dollar, not US dollars');
+        assert.equal(status('money', 'JPY 39600', ['¥39,600', 'Now ¥39,600 only']), 'reported', '"¥" is yen or yuan');
+        assert.equal(status('money', 'JPY 39600', ['All prices in yen. Boot 39,600', 'Prices in yen: 39,600 for the boot']), 'reported', 'a currency named elsewhere on the page is not beside the price');
+        assert.equal(status('money', '39600', ['Boot 39,600', 'Costs 39,600 today']), 'reported', 'a price without any currency is no whole price');
+        assert.equal(status('money', 'USD 30', ['Prices in CAD. Boot $30', 'Shop in CAD: $30']), 'none', 'a currency named elsewhere still rules one out');
+        // Days and hours: the year beside the day; the hour beside that mention, in its zone; a moment needs its zone.
+        assert.equal(status('date', '2026-12-23', ['On December 23 the boots go out. © 2026 Shop', 'December 23 is the day. All rights reserved 2026.']), 'reported', 'a year elsewhere on the page is a guess');
+        assert.equal(status('date', '2026-12-23', [{ text: 'On December 23 the shop opens.', published: '2026-12-01' }, { text: 'December 23: the drop.', published: '2026-12-02' }]), 'reported', 'so is the page\'s own date');
+        assert.equal(status('date', '2026-12-21T10:00', ['December 21, 2026, 10:00', '2026年12月21日 10:00 open']), 'reported', 'an hour without its zone is no moment');
+        assert.equal(status('date', '2026-12-21T10:00+09:00', ['December 21, 2026: doors. December 21 10:00 JST start', 'Doors December 21, 2026. Show December 21 at 10:00 JST']), 'reported', 'the hour beside a mention without its year');
+        // Codes: no colour or size number after it, and no dash of any kind.
+        assert.equal(status('code', 'TB0A2X', ['Style TB0A2X 001', 'Style TB0A2X–001 black']), 'none', 'a piece of a longer code is no code');
+        // And what still confirms: the whole fact, written in one place.
+        assert.equal(status('money', 'USD 30', ['Boot US$30', 'Sneaker 30 USD now']), 'confirmed');
+        assert.equal(status('number', '-30', ['Change: -30 pairs', 'Stock (−30) this week']), 'confirmed');
+        assert.equal(status('date', '2026-12-21T10:00+09:00', ['December 21, 2026, 10:00 JST', '2026年12月21日 10:00(日本時間)']), 'confirmed');
+        assert.equal(status('code', 'TB0A2X', ['Style TB0A2X, black', 'SKU: TB-0A2X.']), 'confirmed');
+    }
+    ok('each page gives the whole fact in one place: a sign that is one, the currency beside the price, the year beside the day, the zone beside the hour, the whole code');
 
     assert.ok(ownSite('https://www.timberland.co.jp/x', [{ key: 'timberland', sites: ['drops-daily.com'] }]));
     for (const bad of ['https://timberland-outlet.shop/x', 'https://timberland.shop/x', 'https://timberland.example.com/x']) assert.ok(!ownSite(bad, [{ key: 'timberland', sites: ['drops-daily.com'] }]), bad);
@@ -265,6 +305,71 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
     assert.ok(calls.length && calls.every((c) => c.ctx && c.ctx.purpose === 'product_match'), 'every model step is told what it is for');
     ok('what it is for and that it is private reach every reader, engine and model; what is left out is said');
 
+    // The search inside a find (the review of 4c09aec7): its ranking step has a hard limit and the caller's privacy, as every
+    // model step has; and a step it stopped waiting for is charged what it did cost once it ends, also after the answer.
+    {
+        const CH = Symbol('charge');
+        const priced = (x, usd) => Object.defineProperty(x, CH, { value: usd });
+        const near = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} is not ${b}`);
+        const prepare = async (kind, b) => ({ candidates: [{ a: { id: 'fake', class: 'independent_index' }, ceilingNano: 1000000n }], b });
+        const execute = async (sub) => priced({ results: Array.from({ length: 6 }, (_, i) => ({ title: `Sonic Timberland boot ${i}`, url: `https://shop${i}.com/sonic`, snippet: 'Sonic Timberland boot release' })), receipt: { engine: 'fake' } }, 0.0001);
+        const seen = [];
+        const model = {
+            call: async (req) => { seen.push(['call', req.maxCostUsd, req.ctx]); return { json: { queries: ['sonic boot raffle'] }, model: 'fake', cost_usd: 0.0001 }; },
+            embed: async (texts, opts = {}) => { seen.push(['embed', opts.maxCostUsd, opts.ctx]); return { vectors: texts.map((_, i) => [1, i]), model: 'fake/embed', cost_usd: 0.00001 }; },
+        };
+        const m = createMulti({ prepare, execute, llm: model, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, log: { warn() {} } });
+        const body = { q: 'Sonic Timberland boot', depth: 'standard', steps: { pages_read: 0, rewrites: 1, second_round: 0 }, private: true, purpose: 'product_match' };
+        const out = await m.executeMulti(await m.prepareMulti('web', body));
+        assert.ok(out.receipt.steps.some((x) => x.step === 'rerank' && x.status === 'ok'), JSON.stringify(out.receipt.steps));
+        assert.deepEqual(seen.map((x) => x[0]).sort(), ['call', 'embed']);
+        for (const [what, most, ctx] of seen) {
+            assert.ok(most > 0 && most <= 0.003, `${what}: a hard limit (${most})`);
+            assert.ok(ctx && ctx.private === true && ctx.presetPolicy && ctx.presetPolicy.data_policy === 'private' && ctx.purpose === 'product_match', `${what}: ${JSON.stringify(ctx)}`);
+        }
+        assert.ok(seen.find((x) => x[0] === 'embed')[1] <= 0.0005, 'the ranking may cost no more than its step');
+
+        // Stopped while a model step runs: the step's limit is booked, and what it did cost (or nothing, refused) once it ends.
+        for (const [ending, cost] of [[(done) => done({ json: { queries: [] }, model: 'fake', cost_usd: 0.0007 }), 0.0007], [(_, fail) => fail(Object.assign(new Error('refused'), { code: 'provider.refused' })), 0]]) {
+            let done = null, fail = null;
+            const ac = new AbortController();
+            const slow = { call: () => { ac.abort('stopped'); return new Promise((a, b) => { done = a; fail = b; }); } };
+            const ms = createMulti({ prepare, execute, llm: slow, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, log: { warn() {} } });
+            const stopped = await ms.executeMulti(await ms.prepareMulti('web', { q: 'Sonic Timberland boot', depth: 'standard', steps: { pages_read: 0, rewrites: 1, second_round: 0 } }), Infinity, { signal: ac.signal });
+            const step = stopped.receipt.steps.find((x) => x.step === 'variants');
+            assert.equal(stopped.receipt.stopped, 'stopped');
+            assert.deepEqual([step.unresolved, step.cost_usd], [true, 0.003], 'booked at its limit while it runs');
+            near(stopped[CH], 0.003, 'the answer is charged the limit until the step ends');
+            assert.ok(stopped[LATE] instanceof Promise, 'and says that work is still running');
+            ending(done, fail);
+            await stopped[LATE];
+            near(stopped[CH], cost, 'then what it did cost');
+            assert.deepEqual([step.unresolved, step.cost_usd], [undefined, cost]);
+        }
+    }
+    ok('the search inside a find: every model and ranking step capped and private as asked; one it stopped waiting for is settled when it ends');
+
+    // …and a find whose search gave up on a read settles with it: its own charge follows the search's.
+    {
+        const CH = Symbol('charge');
+        let finish = null, booked = 0.001;
+        const searchLater = async () => {
+            const late = createLate();
+            late.track(new Promise((ok) => { finish = ok; }), () => { booked = 0.0002; });
+            return seal({ results: [{ url: 'https://shop.example/sonic', title: 'Sonic boot', text: 'Sonic Timberland boot, 150 pairs.' }] }, CH, () => booked, late);
+        };
+        const fakeLlm = { call: async (req) => ({ json: req.schemaName === 'find_plan' ? { queries: ['sonic boot'] } : { things: [] }, model: 'fake', cost_usd: 0.001 }) };
+        const f = createFind({ prepare: async () => ({ ceilingNano: 1000000n }), search: searchLater, contents: async () => ({}), llm: fakeLlm, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, log: { warn() {} } });
+        const got = await f.executeFind(await f.prepareFind({ q: 'Sonic Timberland boot', profile: 'shoe_release' }));
+        const nearly = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} is not ${b}`);
+        nearly(got[CH], 0.001 + 0.001 + 0.001, 'two model steps and the search, as booked');
+        assert.ok(got[LATE] instanceof Promise && got.receipt.steps.find((x) => x.step === 'search').unresolved === true);
+        finish();
+        await got[LATE];
+        nearly(got[CH], 0.001 + 0.001 + 0.0002, 'the search\'s late read settled, and the find with it');
+    }
+    ok('a find settles when the work its search gave up on ends');
+
     // A search answered from memory is the account's own: its results and the pages read for it never answer another one.
     asked.length = 0;
     const kept = [];
@@ -292,5 +397,6 @@ const filler = (seed) => Array.from({ length: 60 }, (_, i) => `${seed}${i}`).joi
     } finally { await h.stop(); }
     ok('an Exchange key reaches it, and is refused before it starts when it can\'t pay');
 
+    finished = true;
     console.log(`search-find: ${pass} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

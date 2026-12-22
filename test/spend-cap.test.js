@@ -7,6 +7,8 @@ const { boot, suite, seamServer } = require('./helpers');
 const { createLlm } = require('../server/deep-dive/llm');
 const { createSpendCap, bothRoutes, tokensAtMost } = require('../server/providers/spend-cap');
 const { buildBody, buildCompleteBody } = require('../server/providers/openai');
+const responses = require('../server/providers/responses');
+const rates = require('../server/providers/rate-cards');
 
 const t = suite('spend-cap');
 const SCHEMA = { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } };
@@ -33,6 +35,35 @@ t.test('the arithmetic: the output is cut to what the money buys, and an offer t
     assert.deepStrictEqual(await both({}, meta), { maxTokens: 350, hard: true }, 'the smaller of two limits');
     assert.deepStrictEqual(await bothRoutes(async () => ({ skip: 'x' }), cap(1).onRoute)({}, meta), { skip: 'x' });
     assert.ok(tokensAtMost('六インチブーツ') >= 7 && tokensAtMost('a'.repeat(300)) === 100, 'a letter of another script is a token or more');
+});
+
+// Every billable token is in the estimate and in the cost (the review of 4c09aec7: "budget estimates omit billable reasoning
+// and cache writes"): a prompt marked for the cache can be written to it whole, and reasoning is billed as output.
+t.test('the estimate prices the prompt at the cache-write rate when that is dearer, and an embedding at its input', async () => {
+    const meta = { paid: true, maxTokens: 1000, retail: { input_nano_usd_per_m: '1000000000', cache_write_nano_usd_per_m: '2000000000', output_nano_usd_per_m: '10000000000' } };   // $1, $2 written, $10
+    assert.deepStrictEqual(await createSpendCap(0.009, { inputTokens: 1000 }).onRoute({}, meta), { maxTokens: 700, hard: true }, '$0.002 of a cache write leaves $0.007: 700 tokens, not 800');
+    const cheapWrite = { ...meta, retail: { ...meta.retail, cache_write_nano_usd_per_m: '500000000' } };
+    assert.deepStrictEqual(await createSpendCap(0.009, { inputTokens: 1000 }).onRoute({}, cheapWrite), { maxTokens: 800, hard: true }, 'a cheaper write card never lowers the estimate');
+    const embed = (usd) => createSpendCap(usd, { inputTokens: 1000, writes: false });
+    assert.strictEqual(await embed(0.0021).onRoute({}, meta), null, 'an embedding that fits runs, with no output limit');
+    const short = embed(0.0019);
+    assert.deepStrictEqual(await short.onRoute({}, meta), { skip: 'over_budget' }, 'its input alone is over the limit');
+    assert.strictEqual(short.refused(), true);
+});
+
+t.test('a call\'s cost counts its reasoning as output and its cache writes at their rate (an unpriced write card as input)', async () => {
+    const card = (price) => ({ unit_size: 1e6, unit_price_usd: price });
+    const cards = { in: card(1), cached: card(0.1), cache_write: card(1.25), out: card(10) };
+    near(rates.costOfUsage(cards, { input: 3000, cached: 1000, cache_write: 1000, output: 100, reasoning: 400 }), 1000e-6 + 1000 * 0.1e-6 + 1000 * 1.25e-6 + 500 * 10e-6, 'every billed token');
+    near(rates.costOfUsage({ ...cards, cache_write: card(0) }, { input: 2000, cache_write: 1000 }), 2000e-6, 'a write nobody priced is never free');
+    near(rates.costOfUsage(cards, { input: 1000, output: 100 }), 1000e-6 + 100 * 10e-6, 'the plain case is unchanged');
+});
+
+t.test('the Responses API is held to a hard limit too: no reasoning room, no floor', async () => {
+    const req = { model: 'gpt-5-mini', system: [], messages: [{ role: 'user', content: 'x' }], maxTokens: 100 };
+    assert.strictEqual(responses.buildBody(req, null).max_output_tokens, 256 + 512, 'without a limit a reasoning model gets room to think');
+    assert.strictEqual(responses.buildBody({ ...req, hardMaxTokens: 100 }, null).max_output_tokens, 100);
+    assert.strictEqual(responses.buildBody({ ...req, model: 'gpt-4.1-mini', maxTokens: 700, hardMaxTokens: 300 }, null).max_output_tokens, 300);
 });
 
 t.test('a hard limit is all a model may write, its thinking included: no room on top', async () => {
@@ -117,6 +148,7 @@ t.test('a capped step on a reasoning model: the provider is allowed no more than
     assert.strictEqual(thoughts.length, 1);
     assert.ok(thoughts[0][1] >= 500 && thoughts[0][1] <= 1000, `allowed ${thoughts[0][1]} tokens`);
     assert.ok(bill(thoughts[0]) <= 0.01, `the provider billed ${bill(thoughts[0])}, over the 0.01 cap`);
+    near(r.cost_usd, bill(thoughts[0]), 'what it cost is what the provider billed, its reasoning included');
 
     empty = true;
     thoughts = [];
@@ -137,8 +169,24 @@ t.test('without a limit, a second ask with more room keeps the first answer\'s c
     const r = await llm.call({ routeKey: 'test.thinker', system: 's', user: 'u'.repeat(3000), schema: SCHEMA, maxTokens: 1000 });
     assert.strictEqual(thoughts.length, 2, 'asked again with more room');
     assert.strictEqual(r.tokens_in, 2000, 'both answers\' prompts are counted');
-    near(r.cost_usd, 2000 * 1e-6 + 100 * 10e-6, 'both answers');
+    near(r.cost_usd, 2000 * 1e-6 + (500 + 100) * 10e-6, 'both answers, the first one\'s reasoning included');
 });
 
-t.test('close', async () => { await h.close(); await dear.close(); await cheap.close(); if (thinker) await thinker.close(); });
+// A ranking step has the same hard limit as a model call (the review of 4c09aec7: "nested reranking lacks the cap").
+let embedder = null;
+t.test('an embedding under a limit: a paid offer it does not fit is never called, one it fits is', async () => {
+    let n = 0;
+    embedder = await seamServer((body) => { n++; return { model: body.model, data: body.input.map((_, index) => ({ index, embedding: [1, 0] })), usage: { prompt_tokens: 4000, total_tokens: 4000 } }; });
+    await h.registry.upsertProvider({ key: 'embedder', display_name: 'embedder', kind: 'openai', status: 'active', base_url: `${embedder.url}/v1`, auth_mode: 'none', capabilities: ['embed'], default_model: 'e', timeout_ms: 3000, priority: 1 }, { actor: 'test', origin: 'admin' });
+    await h.registry.upsertModel({ provider_key: 'embedder', model_key: 'e', display_name: 'embedder', type: 'embedding', cost: { in_per_mtok: 1, out_per_mtok: 0 } }, { actor: 'test' });
+    await h.registry.createRouteVersion('default.embedding', { capability: 'embed', primary: { provider: 'embedder', model: 'e' }, fallbacks: [], timeout_ms: 3000 }, { actor: 'test' });
+    const texts = ['u'.repeat(3000), 'v'.repeat(3000)];   // at most 2000 tokens: $0.002 at $1 a million
+    await assert.rejects(llm.embed(texts, { maxCostUsd: 0.0005 }), (e) => e.code === 'ai.over_budget' && e.status === 402);
+    assert.strictEqual(n, 0, 'no provider was called');
+    const r = await llm.embed(texts, { maxCostUsd: 0.01 });
+    assert.deepStrictEqual([n, r.vectors.length], [1, 2]);
+    near(r.cost_usd, 4000 * 1e-6, 'what the provider counted');
+});
+
+t.test('close', async () => { await h.close(); await dear.close(); await cheap.close(); if (thinker) await thinker.close(); if (embedder) await embedder.close(); });
 t.run();

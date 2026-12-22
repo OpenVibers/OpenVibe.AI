@@ -87,14 +87,28 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
      * embed(texts) -> { vectors, model, provider, cost_usd, ms }: the platform's embedding route (default.embedding),
      * for ranking (search v2's rerank). Short timeout: a ranking that is late is skipped, never waited for.
      */
-    async function embed(texts, { signal = null, ctx = {}, timeoutMs = 8000 } = {}) {
+    /* maxCostUsd, as call's: a hard limit over every attempt (an embedding writes nothing: its input is what it costs), 402
+     * ai.over_budget when no offer fits; cost_usd counts the failed attempts too, also on an error. */
+    async function embed(texts, { signal = null, ctx = {}, timeoutMs = 8000, maxCostUsd = null } = {}) {
+        const input = texts.map((t) => String(t == null ? '' : t));
+        const money = createSpendCap(maxCostUsd, { inputTokens: input.reduce((n, t) => n + tokensAtMost(t), 0), writes: false });
+        const withCost = (err) => { if (err && typeof err === 'object' && money.spent() > 0) err.cost_usd = money.spent(); return err; };
         const route = await routeFor('default.embedding');
         const t0 = clock.now();
-        const exec = await pool.execute(route, 'embed', { input: texts.map((t) => String(t == null ? '' : t)), timeoutMs: Math.min(route.timeout_ms || 30000, timeoutMs) }, {
-            ...ctx, routeKey: route.key, routeVersion: route.version, promptHash: null, ...(signal ? { signal } : {}),
-        });
+        let exec;
+        try {
+            exec = await pool.execute(route, 'embed', { input, timeoutMs: Math.min(route.timeout_ms || 30000, timeoutMs) }, {
+                ...ctx, routeKey: route.key, routeVersion: route.version, promptHash: null, ...(signal ? { signal } : {}),
+                ...(money.capped ? { onRoute: bothRoutes(ctx.onRoute, money.onRoute) } : {}),
+                onFailedSpend: (x) => { money.failed(x); if (typeof ctx.onFailedSpend === 'function') ctx.onFailedSpend(x); },
+            });
+        } catch (err) {
+            if (money.refused() && !(signal && signal.aborted)) throw withCost(new AiError(402, 'ai.over_budget', 'no embedding model fits the money left'));
+            throw withCost(err);
+        }
+        money.failed({ cost_usd: exec.cost });
         const vectors = (exec.result && exec.result.vectors) || [];
-        return { vectors, model: exec.model || null, provider: exec.provider || null, cost_usd: Number(exec.cost) || 0, ms: clock.now() - t0 };
+        return { vectors, model: exec.model || null, provider: exec.provider || null, cost_usd: money.spent(), ms: clock.now() - t0 };
     }
 
     return { call, embed, routeFor };

@@ -5,6 +5,7 @@
 const assert = require('node:assert/strict');
 const { createSearch, CHARGE } = require('../server/search');
 const { inputOf, createContents } = require('../server/search/contents');
+const { LATE, settledCharge } = require('../server/search/late-read');
 
 const html = (title, body, extra = '') => `<html><head><title>${title}</title>${extra}</head><body>${body}</body></html>`;
 const PAGES = {
@@ -13,6 +14,10 @@ const PAGES = {
     'example.org/lisbon/shop': html('Shop', '<p>Buy a lantern.</p>'),
     'www.example.com/porto': html('Porto lanterns', '<p>Porto has two lantern workshops, both near the river.</p>'),
 };
+
+// A check still waiting when the process ends (a promise nothing will settle) must fail the file, never pass it in silence.
+let finished = false;
+process.on('exit', (code) => { if (!finished && code === 0) { console.error('ended before its last check'); process.exitCode = 1; } });
 
 (async () => {
     let pass = 0;
@@ -112,6 +117,29 @@ const PAGES = {
     }
     ok('a read given up on for time is charged what it may cost, and what it did cost when it ends in time');
 
+    // …and when it ends after the answer went out (the review of 4c09aec7: "late success or refusal cannot reconcile booked
+    // spend after response"): the answer's charge follows it, and whoever settles the money waits for it (LATE).
+    {
+        const CH = Symbol('charge');
+        const priced = (x, usd) => Object.defineProperty(x, CH, { value: usd });
+        const near = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} is not ${b}`);
+        const prepare = async (kind, b) => ({ candidates: [{ ceilingNano: 1000000n }], b });
+        for (const [ending, cost, why] of [[(ok) => ok(priced({ text: 'late', title: 'Late' }, 0.0003)), 0.0003, 'a late success'], [(_, no) => no(Object.assign(new Error('refused'), { status: 503 })), 0, 'a late refusal']]) {
+            let ok = null, no = null;
+            const execute = (sub) => (sub.b.url.endsWith('/late') ? new Promise((a, b) => { ok = a; no = b; }) : Promise.resolve(priced({ text: 'A page that answered.', title: 'Fast' }, 0.0002)));
+            const c = createContents({ prepare, execute, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, readTimeoutMs: 1, log: { warn() {} } });
+            const out = await c.executeContents(await c.prepareContents({ urls: ['https://a.example/late', 'https://a.example/fast'] }));
+            near(out[CH], 0.0002 + 0.001, `${why}: its ceiling is booked while it runs`);
+            assert.ok(out[LATE] instanceof Promise, `${why}: the answer says work still runs`);
+            const settling = settledCharge(out, CH);
+            ending(ok, no);
+            near(await settling, 0.0002 + cost, `${why}: settled at what it did cost`);
+            near(out[CH], 0.0002 + cost, why);
+            assert.deepEqual(out.receipt.reads.find((r) => r.url.endsWith('/late')).cost_usd, cost);
+        }
+    }
+    ok('a read that ends after the answer: its late success or refusal settles the charge');
+
     const subs = await s.contents({ urls: ['https://example.org/lisbon'], subpages: 1, subpage_target: ['tour'], text: { max_characters: 400 }, max_age_hours: 0 });
     assert.deepEqual(subs.results[0].subpages.map((x) => [x.url, x.title]), [['https://example.org/lisbon/tours', 'Tours']], 'the same site\'s link that matches the target, not another site');
     assert.match(subs.results[0].subpages[0].text, /11:00 and 15:00/);
@@ -130,5 +158,6 @@ const PAGES = {
     assert.equal(capped.ceiling, 0.001);
     ok('the hold: every read\'s ceiling and the model step, capped by max_cost_usd');
 
+    finished = true;
     console.log(`search contents: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

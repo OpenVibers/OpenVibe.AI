@@ -4,13 +4,16 @@
  * after that is decided here, in code:
  *
  *   1. A value is read into its type ("¥39,600", "39,600 yen" and "JPY 39600" are one price).
- *   2. A page counts for a value only when the page's own text has it, whole: the amount with its sign and currency, the day
- *      with its year, its hour beside it in the zone the page writes, the whole code, the whole address. A page that leaves
- *      a part out is a source for the part it says, never a voice that confirms the whole; one that says another sign,
- *      currency, year, hour or zone there does not count.
+ *   2. A page counts for a value only when the page's own text has it, whole, in one place: the amount with its sign and
+ *      the currency written beside it, the day with its year beside it, its hour beside that day in the zone the page
+ *      writes there, the whole code, the whole address. Nothing is filled in from elsewhere: not a currency the page names
+ *      at its top, not a "$" taken for US dollars, not a year from the page's date. A page that leaves a part out is a
+ *      source for the part it says, never a voice that confirms the whole; one that says another sign, currency, year,
+ *      hour or zone there does not count, nor does a number that is a piece of a range or a code (10-30, TB-30).
  *   3. Pages of one site are one voice, and so are two pages that carry the same text, however short.
  *   4. A value is `confirmed` by the maker's or the shop's own site saying all of it, or by `agree` separate voices that do (2 unless asked);
- *      else it is `reported`. When pages give different values every one is kept, the best supported first; a vague one
+ *      else it is `reported`. A value that is not a whole fact itself (a price without its currency, an hour without its
+ *      zone) is never confirmed, however many pages give it. When pages give different values every one is kept, the best supported first; a vague one
  *      ("39,600", "December 21") joins the exact one it fits, and never two that contradict each other.
  */
 const { siteOf, words } = require('./fusion');
@@ -28,20 +31,31 @@ const MARK = "(?:(?<![a-z])(?:us ?|hk|nz|nt|ca|au|mx|[acsr])?\\$|[€£¥円元�
 const meant = (mark) => { const hit = CURRENCY.find(([re]) => re.test(mark)); return hit ? hit[1] : []; };
 /**
  * The one currency some marks say together: what every one of them allows ("$" and "CAD" are CAD; "¥" and "USD" are none).
- * A mark that can mean several ("$", "¥", "kr") is the one the text names elsewhere on its own, else the first it means;
- * two named there leave it open. null when they contradict each other or stay open.
+ * A mark that can mean several ("$", "¥", "kr") is the one the same text names on its own; nothing named, or two named,
+ * leave it open: "$30" alone is no US price, it is thirty of some dollar. null when they contradict each other or stay open.
  */
 function currencyOf(lists, named = new Set()) {
     if (!lists.length) return null;
     let said = lists.reduce((a, b) => a.filter((c) => b.includes(c)));
-    if (said.length > 1) { const narrowed = said.filter((c) => named.has(c)); said = narrowed.length ? narrowed : [said[0]]; }
+    if (said.length > 1) said = said.filter((c) => named.has(c));
     return said.length === 1 ? said[0] : null;
 }
+/** Whether some marks contradict each other ("¥30 USD"), rather than leave the currency open ("$30"). */
+const contradict = (lists) => lists.length > 0 && !lists.reduce((a, b) => a.filter((c) => b.includes(c))).length;
 /** The currencies a text names on their own (US$, CAD, 円), never the ones a mark only may mean. */
 const namedIn = (text) => new Set([...text.matchAll(new RegExp(MARK, 'gu'))].map((m) => meant(m[0])).filter((x) => x.length === 1).map((x) => x[0]));
-// A minus written as a sign: right before the number or its currency, never inside a word or a range (TB-30, 10-30).
-const SIGN = '(?<![\\p{L}\\p{N}])[-\u2212]';
-const SIGNED_BEFORE = new RegExp(`(?:${SIGN}(?:${MARK})?|(?:${MARK})\\s?[-\u2212])$`, 'u');
+// A minus written as a sign: right before the number or its currency, never inside a word or a range, also one with
+// spaces (TB-30, 10-30, 10 -30). A dash with a space after it ("- 30") may be a sign or a separator, and says neither.
+const SIGN = '(?<![\\p{L}\\p{N}]|\\p{N}\\s+)[-\u2212]';
+const SIGNED_BEFORE = new RegExp(`(?:${SIGN}(?:(?:${MARK})\\s?)?|(?:${MARK})\\s?[-\u2212])$`, 'u');
+// Any dash right before a number (or its currency): a sign, a range or a code. A positive value is never read there.
+const DASH = '[-\u2010-\u2015\u2212\ufe58\ufe63\uff0d]';
+const DASHED_BEFORE = new RegExp(`${DASH}\\s*(?:(?:${MARK})\\s*)?$`, 'u');
+// A number glued to a Latin word that is no currency (TB30, No.30, v1.30) is a piece of a name, not a number of its own.
+// Scripts written without spaces (限定150足) glue every number, and say it whole.
+const GLUED_BEFORE = new RegExp(`(?:[a-z\u00c0-\u024f]|[a-z\u00c0-\u024f\\d][_./])$`, 'u'), MARK_BEFORE = new RegExp(`(?:${MARK})$`, 'u');
+// …and so is one that a range or a code goes on from (10-30, 30/40, 30_2).
+const GOES_ON = new RegExp(`^\\s?(?:${DASH}|[_/])\\s?\\d`, 'u');
 /** The currencies written right beside a number: before it (never the last number's own), or after it (never the next one's). */
 const BESIDE = { before: new RegExp(`(?<!\\d\\s?)(${MARK})[\\s():.-]*$`, 'u'), after: new RegExp(`^[\\s(]*(${MARK})(?!\\s*\\d)`, 'u') };
 // How months begin in English, German, French, Spanish, Italian and Dutch, without their accents.
@@ -62,13 +76,16 @@ function numberOf(raw) {
     const by = { k: 1e3, m: 1e6, million: 1e6, b: 1e9, billion: 1e9, 万: 1e4 }[all[0][3]] || 1;
     return (all[0][1] ? -1 : 1) * Math.round(Number(all[0][2]) * by * 1e6) / 1e6 || 0;
 }
-/** An amount and its currency: "-$30" is minus thirty dollars, "$30 CAD" is Canadian; "¥30 USD" says two, and is none. */
+/**
+ * An amount and its currency: "-$30" is minus thirty dollars, "$30 CAD" is Canadian; "¥30 USD" says two, and is none.
+ * "$30" says no one currency: it is thirty with its currency open (no whole price, never confirmed).
+ */
 function moneyOf(raw) {
     let amount = numberOf(raw);
     if (amount == null) return null;
     const text = flat(raw), lists = [...text.matchAll(new RegExp(MARK, 'gu'))].map((m) => meant(m[0])).filter((x) => x.length);
+    if (contradict(lists)) return null;
     const currency = currencyOf(lists, namedIn(text));
-    if (lists.length && !currency) return null;
     if (amount > 0 && new RegExp(`(?:${SIGN}\\s?(?:${MARK})\\s?|(?:${MARK})\\s?[-\u2212])\\d`, 'u').test(text)) amount = -amount;
     return { amount, currency };
 }
@@ -152,16 +169,16 @@ function clocksAt(text, hour, minute) {
     if (!minute) forms.push(`(?<![\\d:.]|午後\\s?)0?${hour}\\s*(?:時(?!\\d)|uhr|h(?![a-z\\d])|o'clock)`);
     return forms.flatMap((f) => [...text.matchAll(new RegExp(f, 'g'))].map((x) => [x.index, x.index + x[0].length]));
 }
-/** The day on a page: null, or { whole, spots }: whether the page says its year as well (beside the day, or as its only
- *  year), and where it writes that day ([[start, end]]), for the hour beside it. */
+/** The day on a page: null, or { whole, spots }: whether the page writes its year beside it (a year elsewhere on the
+ *  page, or the page's own date, is a guess, never the page saying it), and where it writes that day
+ *  ([[start, end, whole]]), for the hour beside it. */
 function dayOn(v, text, published) {
     const [y, m, d] = v.day.split('-').map(Number);
     const word = `(?<![a-z\\d])(?:${MONTHS[m - 1]})[a-z]*\\.?`, digits = `(?<![\\d])0?${m}`;
     const years = new Set([...text.matchAll(new RegExp(`(?<!\\d)${YEAR}(?!\\d)`, 'g'))].map((x) => Number(x[1])));
-    const onlyYear = years.has(y) && years.size === 1;
     if (!d) {
         if (new RegExp(`${word}[\\s,./-]*(?:de\\s)?${y}(?!\\d)|(?<!\\d)${y}[\\s,./年-]*(?:${word}|0?${m}(?!\\d))|(?<!\\d)0?${m}[./-]${y}(?!\\d)`).test(text)) return { whole: true };
-        return years.has(y) && new RegExp(word).test(text) ? { whole: onlyYear } : null;
+        return years.has(y) && new RegExp(word).test(text) ? { whole: false } : null;
     }
     const forms = [
         [new RegExp(`(?<!\\d)0?${d}(?:st|nd|rd|th)?[\\s,./-]+(?:(?:of|de)\\s+)?(?:${word})(?!\\d)`, 'g'), false], [new RegExp(`${word}[\\s,./-]+0?${d}(?:st|nd|rd|th)?(?!\\d)`, 'g'), false],
@@ -175,16 +192,15 @@ function dayOn(v, text, published) {
         if (said != null && said !== y) continue;               // that day of another year
         if (before && order === 'day first') continue;          // after a year comes the month
         const either = order && !before && d <= 12 && d !== m;   // 5/12 is May 12th to some and December 5th to others
-        let whole = said === y;
         if (said == null) {
             const wrote = published ? Date.parse(String(published).slice(0, 10)) : NaN;
             const days = Number.isNaN(wrote) ? null : Math.abs(Date.parse(v.day) - wrote) / 864e5;
             if (days != null && days > 370) continue;            // "December 23" in a page two years old
             if (days == null && years.size && !years.has(y)) continue;
-            whole = onlyYear || (days != null && days <= 183);
         }
-        best = { whole: Boolean((best && best.whole) || (whole && !either)), spots };
-        spots.push([hit.index, hit.index + hit[0].length]);
+        const whole = said === y && !either;   // only the year written beside the day makes it whole
+        best = { whole: Boolean((best && best.whole) || whole), spots };
+        spots.push([hit.index, hit.index + hit[0].length, whole]);
     }
     return best;
 }
@@ -210,20 +226,21 @@ function support(type, v, { title = '', text = '', url = '', published = null } 
             const named = namedIn(t);
             for (const x of forms) for (const hit of t.matchAll(new RegExp(`(?<!\\d[.,'’]?)${x.replace(/\./g, '\\.')}(?:\\.0+)?(?!\\d|[.,'’]\\d)`, 'g'))) {
                 const end = hit.index + hit[0].length, lead = t.slice(Math.max(0, hit.index - 24), hit.index);
-                if (SIGNED_BEFORE.test(lead) !== negative) continue;   // -30 is not 30, nor 30 -30
+                // -30 is not 30, nor 30 -30; and a dash that may be a sign, a range or a code says neither (10 - 30, TB-30).
+                if (negative ? !SIGNED_BEFORE.test(lead) : DASHED_BEFORE.test(lead)) continue;
+                if ((GLUED_BEFORE.test(lead) && !MARK_BEFORE.test(lead)) || GOES_ON.test(t.slice(end, end + 4))) continue;   // TB30, 30-40
                 if (!currency) return { value: v, whole: true };
+                // Only the currency written beside the amount counts, and only when it can mean one: "$30" is open. What the
+                // page names elsewhere may rule a currency out ("Prices in CAD. $30" is no US price), never fill it in.
                 const sides = [BESIDE.before.exec(lead), BESIDE.after.exec(t.slice(end, end + 24))].filter(Boolean).map((m) => meant(m[1]));
-                if (!sides.length) { found = alone; continue; }
-                if (!sides.reduce((x1, x2) => x1.filter((c) => x2.includes(c))).length) continue;   // "¥30 USD" says two, and neither
-                const said = currencyOf(sides, named);
-                if (said === currency) return { value: v, whole: true };
-                if (!said) found = alone;   // "$30" on a page that names both US and Canadian dollars
+                if (contradict(sides)) continue;   // "¥30 USD" says two, and neither
+                const allowed = sides.length ? sides.reduce((x1, x2) => x1.filter((c) => x2.includes(c))) : null;
+                if (allowed && !allowed.includes(currency)) continue;   // "$39,600" is no yen
+                const hint = [...named].filter((c) => !allowed || allowed.includes(c));
+                if (hint.length && !hint.includes(currency)) continue;
+                if (allowed && currencyOf(sides) === currency) return { value: v, whole: true };
+                found = alone;   // "$30", "¥30", "30": a dollar, a yen or an amount, which one the page does not say there
             }
-        }
-        // A page that names one currency at its top or foot says it for all its prices.
-        if (found) {
-            const all = flat(page), lists = [...all.matchAll(new RegExp(MARK, 'gu'))].map((m) => meant(m[0])).filter((x) => x.length);
-            if (currencyOf(lists, namedIn(all)) === currency) return { value: v, whole: true };
         }
         return found;
     }
@@ -231,28 +248,37 @@ function support(type, v, { title = '', text = '', url = '', published = null } 
         const words = bare(page), day = dayOn(v, words, published);
         if (!day || !v.value.includes('T')) return day && { value: v, whole: day.whole };
         // The hour counts beside that day only, and a moment with its zone only where the page writes that zone.
+        // Whole only beside a mention of the day that has its year: "December 21, 2026 … December 21 10:00 JST" is not.
         const [hour, minute] = v.value.slice(11, 16).split(':').map(Number);
-        let local = false;
+        let local = null, match = null;
         for (const [c, e] of clocksAt(words, hour, minute)) {
-            if (!day.spots.some(([a, b]) => c >= a - 24 && e <= b + 32)) continue;
-            if (!v.zone) return { value: v, whole: day.whole };
-            const zone = zoneBeside(words.slice(e, e + 16), words.slice(Math.max(0, c - 12), c));
-            if (zone === v.offset) return { value: v, whole: day.whole };
-            if (zone === undefined) local = true;
+            const near = day.spots.filter(([a, b]) => c >= a - 24 && e <= b + 32);
+            if (!near.length) continue;
+            // The mention of the day the hour belongs to is the nearest one; its year, or none, is the hour's.
+            const gap = ([a, b]) => (c >= b ? c - b : a >= e ? a - e : 0);
+            const whole = near.reduce((x, y) => (gap(y) < gap(x) ? y : x))[2];
+            const zone = v.zone ? zoneBeside(words.slice(e, e + 16), words.slice(Math.max(0, c - 12), c)) : undefined;
+            if (!v.zone || zone === v.offset) { match = { whole: Boolean((match && match.whole) || whole) }; continue; }
+            if (zone === undefined) local = { whole: Boolean((local && local.whole) || whole) };
         }
+        if (match) return { value: v, whole: match.whole };
         const at = local ? v.value.slice(0, 16) : v.day;   // the hour without its zone, or the day alone
-        return { value: { value: at, key: at, day: v.day, zone: false, text: at }, whole: day.whole };
+        return { value: { value: at, key: at, day: v.day, zone: false, text: at }, whole: local ? local.whole : day.whole };
     }
     if (type === 'url') {
         const said = [url, ...(page.match(/(?:https?:\/\/)?(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}(?::\d+)?(?:[/?][^\s"'<>）)\]]*)?/giu) || [])]
             .map((x) => urlOf(/^https?:\/\//i.test(x) ? x : `https://${x}`) || urlOf(`https://${x}`)).filter(Boolean);
         return said.some((u) => urlKey(u) === v.key || urlKey(urlOf(u.href.replace(/[.,;:!?]+$/, '')) || u) === v.key) ? { value: v, whole: true } : null;
     }
-    // A code is whole on the page, never a piece of a longer one: TB0A2X is not in TB0A2XYZ nor in TB0A2X-001.
-    const code = new RegExp(`(?<![\\p{L}\\p{N}]|[\\p{L}\\p{N}][-_./])${[...v.key].join('[\\s\\-_./]?')}(?![\\p{L}\\p{N}]|[-_./][\\p{L}\\p{N}])`, 'u');
+    // A code is whole on the page, never a piece of a longer one: TB0A2X is not in TB0A2XYZ, TB0A2X-001, TB0A2X–001 (any
+    // dash), TB0A2X+ nor TB0A2X 001 (a colour or size number after a space).
+    const join = `[${DASH.slice(1, -1)}_./+]`;
+    const code = new RegExp(`(?<![\\p{L}\\p{N}]|[\\p{L}\\p{N}]${join})${[...v.key].join(`(?:\\s|${join})?`)}(?![\\p{L}\\p{N}]|${join}[\\p{L}\\p{N}]|\\s\\d)`, 'u');
     return code.test(bare(page)) ? { value: v, whole: true } : null;
 }
 const carries = (type, v, page) => Boolean(support(type, v, typeof page === 'string' ? { text: page } : page));
+/** Whether a value is a whole fact by itself: a price with its currency, a moment with its zone. */
+const complete = (type, v) => (type === 'money' ? Boolean(v.value.currency) : type === 'date' ? !String(v.value).includes('T') || v.zone === true : true);
 
 /** A text's words, with two-letter pieces where a script writes none between them. */
 function piecesOf(text) {
@@ -325,8 +351,9 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
             const cited = [...new Set(g.map((x) => x.n))].sort((a, b) => a - b), values = g.map((x) => x.v);
             // The most telling way of saying it: a price with its currency, a day with its hour, the name most pages use.
             const best = field.type === 'text' ? values.slice().sort((a, b) => values.filter((x) => x.key === b.key).length - values.filter((x) => x.key === a.key).length)[0] : values[0];
-            // Only a page that says the whole value, in its own words, speaks for it: a piece of it is listed, never counted.
-            const full = [...new Set(g.filter((x) => x.whole && !x.part && x.v.key === best.key).map((x) => x.n))].sort((a, b) => a - b);
+            // Only a page that says the whole value, in its own words, speaks for it: a piece of it is listed, never counted;
+            // and a value that is no whole fact (a price without its currency, an hour without its zone) has no voice at all.
+            const full = complete(field.type, best) ? [...new Set(g.filter((x) => x.whole && !x.part && x.v.key === best.key).map((x) => x.n))].sort((a, b) => a - b) : [];
             const n = voices(full, sources), own = full.some(isOfficial);
             return { value: best.value, status: full.length && (own || n >= agree) ? 'confirmed' : 'reported', sources: cited, ...(own ? { official: true } : {}), n, vague: g.vague };
         }).sort((a, b) => Boolean(b.official) - Boolean(a.official) || b.n - a.n || b.sources.length - a.sources.length);
@@ -344,4 +371,4 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
     return { facts, dropped };
 }
 
-module.exports = { read, same, support, carries, voices, ownSite, agreeOn, numberOf, moneyOf, dateOf };
+module.exports = { read, same, support, carries, complete, voices, ownSite, agreeOn, numberOf, moneyOf, dateOf };

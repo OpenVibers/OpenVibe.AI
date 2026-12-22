@@ -21,7 +21,7 @@ const { PURPOSES, AI_PURPOSES, PRIVATE_CALL, purposeOf } = require('./terms');
 const { AiError } = require('../util');
 const { highlights: passagesOf } = require('./fusion');
 const { requestFor, query: queryOf } = require('./transport');
-const { within, whenSettled } = require('./late-read');
+const { within, createLate, seal } = require('./late-read');
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 const MAX_URLS = 20;
@@ -160,7 +160,7 @@ function createContents({ prepare, execute, llm = null, now = () => Date.now(), 
         const spentNano = () => BigInt(Math.round(charged * 1e9));
         const reads = [], steps = [];
         const ceiling = plan.reader.own ? 0n : plan.reader.ceilingNano;
-        let settled = false;   // once the answer's charge is decided, a read that ends later changes nothing
+        const late = createLate();   // reads given up on that still run: what they cost counts when they end, also after the answer
 
         /** One page: kept (max_age_hours), or read now through the readers; null with a reason when it cannot be. */
         async function readPage(url, { subpage = false } = {}) {
@@ -203,8 +203,8 @@ function createContents({ prepare, execute, llm = null, now = () => Date.now(), 
                     const worst = usdOf(ceiling) || 0;
                     charged += worst;
                     Object.assign(entry, { cost_usd: usd(worst), unresolved: true });
-                    whenSettled(err.late, CHARGE, (actual) => {
-                        if (settled) return;
+                    late.track(err.late, (x, e) => {
+                        const actual = chargeOf(x || e, CHARGE);
                         charged += actual - worst;
                         entry.cost_usd = usd(actual);
                         delete entry.unresolved;
@@ -301,17 +301,17 @@ function createContents({ prepare, execute, llm = null, now = () => Date.now(), 
                 }
             }
         }
-        settled = true;
         if (!results.length && statuses.every((s) => s.status === 'error') && reads.every((r) => r.status !== 'ok')) {
             const err = new AiError(502, 'search.unavailable', 'None of the pages could be read', { statuses });
-            Object.defineProperty(err, CHARGE, { value: usd(charged) });
+            seal(err, CHARGE, () => usd(charged), late);
             throw err;
         }
         const out = {
             results, statuses,
             receipt: { engine: 'contents', cost_usd: usd(charged), time_ms: now() - started, reads, ...(steps.length ? { steps } : {}), hold_usd: usd(usdOf(limitNano)) },
         };
-        Object.defineProperty(out, CHARGE, { value: usd(charged) });
+        // What it costs once the reads it gave up on have ended (late-read.js); until then, their ceilings.
+        seal(out, CHARGE, () => usd(charged), late);
         return out;
     }
 

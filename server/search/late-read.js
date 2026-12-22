@@ -1,27 +1,74 @@
 'use strict';
 /**
- * A page read raced against its time limit, without losing what it costs (12-21, the review of /v1/find: "timed-out reads
- * settled at zero despite later charges"). A read that runs out of time is not stopped, and it may still be charged. So
- * the caller charges the most it may cost (its ceiling) the moment it gives up on it, and, when the read ends before the
- * caller's answer is settled, what it did cost instead.
+ * Paid work given up on, without losing what it costs (12-21, the reviews of /v1/find: "timed-out reads settled at zero
+ * despite later charges", then "late success or refusal cannot reconcile booked spend after response"). A read or a model
+ * step that runs out of time, or that a stopped search stops waiting for, is not stopped, and it may still be charged. So
+ * the caller books the most it may cost (its ceiling) the moment it gives up on it, and what it did cost once it ends,
+ * also after the answer went out: the answer's charge is a getter, and LATE on the answer is a promise that resolves when
+ * every such piece has ended. Whoever settles the money (server/platform/router.js, the batches, monitors, lists and
+ * research runs) waits for LATE, at most a minute, and reads the charge then: the actual cost when it is known, the
+ * booked ceiling when it is not.
  *
- *   within(work, ms)              → what work answers; past ms, throws { code: 'timeout', late: work }
- *   whenSettled(work, CHARGE, fn) → fn(what work was charged), on its answer or its error, once it ends
+ *   within(work, ms)               → what work answers; past ms, throws { code: 'timeout', late: work }
+ *   createLate()                   → { track(work, fn), nested(x, CHARGE, fn), pending(), done() }
+ *   seal(target, CHARGE, charge, late) → target with [CHARGE] read from charge() and, while work runs, [LATE]
+ *   settledCharge(x, CHARGE, { waitMs }) → x's charge once its late work has ended (or waitMs passed)
  */
 const TIMED_OUT = Symbol('timed out');
+/** On an answer or an error with work still running: resolves when it has all ended, its charge then final. */
+const LATE = Symbol.for('openvibe.search.late');
+const LATE_WAIT_MS = 60000;
 
 function within(work, ms) {
+    // The timer holds the process while it runs (it is cleared the moment the work ends): an unref'd one let a process with
+    // nothing else to wait for end before the limit ever fired, the read neither answered nor given up on.
     let timer = null;
-    const limit = new Promise((resolve) => { timer = setTimeout(() => resolve(TIMED_OUT), ms); if (timer.unref) timer.unref(); });
+    const limit = new Promise((resolve) => { timer = setTimeout(() => resolve(TIMED_OUT), ms); });
     return Promise.race([work, limit]).then((x) => {
         if (x !== TIMED_OUT) { clearTimeout(timer); return x; }
         throw Object.assign(new Error('read timed out'), { code: 'timeout', late: work });
     }, (err) => { clearTimeout(timer); throw err; });
 }
 
-function whenSettled(work, CHARGE, fn) {
-    const chargeOf = (x) => (x && x[CHARGE] != null ? Number(x[CHARGE]) || 0 : 0);
-    work.then((x) => fn(chargeOf(x)), (e) => fn(chargeOf(e)));
+const chargeOf = (x, CHARGE) => (x && x[CHARGE] != null ? Number(x[CHARGE]) || 0 : 0);
+
+/** The work of one answer that ends after it: each piece tells fn its outcome once it ends. */
+function createLate() {
+    const running = new Set();
+    const late = {
+        /** fn(answer, error) once work ends; a throwing fn is never the caller's problem. */
+        track(work, fn) {
+            const p = Promise.resolve(work).then((x) => fn(x, null), (e) => fn(null, e)).catch(() => {}).finally(() => running.delete(p));
+            running.add(p);
+        },
+        /** A nested answer (or error) with late work of its own: fn(change) when its charge moves from what was booked. */
+        nested(x, CHARGE, fn) {
+            if (!x || !x[LATE]) return;
+            const booked = chargeOf(x, CHARGE);
+            late.track(x[LATE], () => { const change = chargeOf(x, CHARGE) - booked; if (change) fn(change); });
+        },
+        pending: () => running.size > 0,
+        /** Resolves when every piece has ended, also the ones a piece added while it ran. */
+        async done() { while (running.size) await Promise.all([...running]); },
+    };
+    return late;
 }
 
-module.exports = { within, whenSettled };
+/** target's charge is what charge() says when it is read; with work still running, target[LATE] waits for it. */
+function seal(target, CHARGE, charge, late) {
+    Object.defineProperty(target, CHARGE, { get: charge, configurable: true });
+    if (late && late.pending()) Object.defineProperty(target, LATE, { value: late.done(), configurable: true });
+    return target;
+}
+
+/** What x was charged once its late work has ended, or waitMs has passed (then the ceilings still booked count). */
+async function settledCharge(x, CHARGE, { waitMs = LATE_WAIT_MS } = {}) {
+    if (x && x[LATE]) {
+        let timer = null;
+        await Promise.race([x[LATE], new Promise((resolve) => { timer = setTimeout(resolve, waitMs); if (timer.unref) timer.unref(); })]);
+        clearTimeout(timer);
+    }
+    return chargeOf(x, CHARGE);
+}
+
+module.exports = { within, createLate, seal, settledCharge, chargeOf, LATE, LATE_WAIT_MS };
