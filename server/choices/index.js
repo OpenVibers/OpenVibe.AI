@@ -458,14 +458,16 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
             providersNow(),
         ]);
         const options = { openvibe: [], keys: [], machines: [] };
-        const { managedAccessAllowed } = require('../providers/model-catalog');
+        const { managedAccessAllowed, MANAGED_ACCESS } = require('../providers/model-catalog');
+        // The offer's own access (the catalogue's, per model: a gateway's model needs its own evidence), when it says one.
+        const offerManaged = (o) => o.access === undefined || MANAGED_ACCESS.includes(o.access);
         for (const m of raw.models) {
             if (m.uncensored && !adult) continue;
             if (resolved.task.kind === 'vision' && !(m.capabilities && m.capabilities.vision)) continue;
             // OpenVibe's own supply is what managed routing may run: offers the network may resell (12-11: Actor's
             // picker offered Free Gemma 4 26B from an UNVERIFIED provider, and the run answered "No requested model is
             // available"). The person's own key still reaches every offer of its provider (the Keys group below).
-            const managed = m.offers.filter((o) => { const p = providerBy && providerBy.get(o.provider); return !providerBy || (p && managedAccessAllowed(p)); });
+            const managed = m.offers.filter((o) => { const p = providerBy && providerBy.get(o.provider); return !providerBy || (p && managedAccessAllowed(p) && offerManaged(o)); });
             // An estimate for one run: 1,000 input and 1,000 output tokens, the plan's own measure.
             const prices = managed.filter((o) => o.price).map((o) => (o.price.in + o.price.out) / 1000);
             const speeds = managed.map((o) => o.speed && o.speed.p50_ms).filter((n) => n != null).sort((a, b) => a - b);

@@ -1246,8 +1246,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * AI Exchange D3: may the network route paid, managed work to this offer? With the catalog flag on, only an
      * owned deployment or an authorized wholesale agreement may be resold; UNVERIFIED (the default), RESTRICTED and
      * CUSTOMER_BYOK offers stay out of the pool. A person's own key and their own machine never pass through here.
+     * With `row` (the offer's model row, or null when the model has none) a gateway's model needs its own evidence
+     * (modelCatalog.offerAccessOf); without it the question is the provider's alone.
      */
-    function accessOffered(p, ctx) {
+    function accessOffered(p, ctx, row) {
         if (!(config.modelCatalog && config.modelCatalog.enabled)) return true;
         // OpenVibe's own services (Live's summaries, Chat, Media…) use a provider inside our products: integrated use,
         // not resale. The gate is for outside callers (a person, an app, an Exchange key). It applied to every route
@@ -1256,6 +1258,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // A person on Exchange's own search page, through their forwarded site session, is the same integrated use
         // (12-08): the gate means API access only (an Exchange key, an app, a person's own AI token).
         if (ctx && ctx.siteSession === true) return Boolean(p);
+        if (row !== undefined) return Boolean(p) && modelCatalog.managedOfferAllowed(p, row, clock.now());
         return Boolean(p) && modelCatalog.managedAccessAllowed(p);
     }
     /** Operations served only by registered models of one type (never a provider's default chat model). */
@@ -1345,6 +1348,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const row = model ? await registry.getModel(p.key, model) : null;
             if (!answersOperation(row, operation)) {
                 traitExcluded.push({ provider: p.key, model, eligible: false, excluded_reason: `a ${row.type} model does not answer ${operation}`, cost: null, latency: null });
+                return;
+            }
+            // A gateway's agreement is not every model's (plan 37): its model is resold only with its own evidence.
+            if (!accessOffered(p, ctx, row)) {
+                accessExcluded.push({ provider: p.key, model, eligible: false, excluded_reason: modelCatalog.accessReason(p, row, clock.now()), cost: null, latency: null });
                 return;
             }
             // A trait keeps the offer out of the call, not out of placement: it stays in the pool with its
@@ -1544,16 +1552,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const modelId = c.model || (p && p.default_model) || null;
             const why = await skipReason(p, entry && entry.adapter, features, modelId, { readOnly: Boolean(ctx.planOnly) });
             const offered = appOffered(ctx, p);
-            const access = accessOffered(p, ctx);
             const policyOk = p ? await policyAllows(registry, p, modelId, ctx.contentPolicy || 'standard') : false;
             const row = p && modelId ? await registry.getModel(p.key, modelId) : null;
+            const access = accessOffered(p, ctx, row);
             const excludedModel = isRoutingExcludedModel(modelId, row);
             const latencyOk = p ? traits.latencyAllows(p, row, (ctx.latencyClass && ['interactive', 'background', 'batch'].includes(ctx.latencyClass)) ? ctx.latencyClass : ((route.constraints && route.constraints.latency_class) || 'interactive'), 'standard', { allowLimitedInteractive, allowFlexInteractive }) : false;
             const privateOk = p ? !(!allowPrivateTraining && traits.isPrivateRequest(ctx) && traits.trainsOrRetains(p)) : false;
             const excluded = excludedModel ? 'model is explicitly excluded from routing'
                 : !policyOk ? 'content_policy'
                 : !offered ? (p && billingProfile(p) === 'byok' ? 'byok' : 'free_only')
-                : !access ? `provider_access ${modelCatalog.accessOf(p)}` : !latencyOk ? 'latency_class'
+                : !access ? modelCatalog.accessReason(p, row, clock.now()) : !latencyOk ? 'latency_class'
                 : !privateOk ? 'private_data_training' : why;
             explain.candidates.push({
                 provider: c.provider, model: modelId, eligible: !excludedModel && offered && access && policyOk && latencyOk && privateOk && !why,
@@ -2213,7 +2221,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const price = freeCeiling != null && !isFreeProvider(p) ? await priceFor(offer.provider, offer.model) : null;
                     if (price && Number(price.out) > freeCeiling) { why.push('over_price_ceiling'); freeCeilingSkipped = true; }
                     else {
-                        if (!accessOffered(p, ctx)) why.push(`provider_access ${modelCatalog.accessOf(p)}`);
+                        if (!accessOffered(p, ctx, row)) why.push(modelCatalog.accessReason(p, row, clock.now()));
                         const skip = await skipReason(p, entry && entry.adapter, features, offer.model, { readOnly: Boolean(ctx.planOnly) });
                         if (skip) why.push(skip);
                     }

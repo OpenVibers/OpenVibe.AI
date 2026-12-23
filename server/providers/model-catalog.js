@@ -58,6 +58,43 @@ const kindOf = (row) => {
 const accessOf = (provider) => (provider && ACCESS.includes(provider.provider_access) ? provider.provider_access : 'UNVERIFIED');
 const managedAccessAllowed = (provider) => MANAGED_ACCESS.includes(accessOf(provider));
 
+/**
+ * A gateway's access is not catalog-wide (plan 37, provider-access-terms-1213.md:12): OpenRouter resells other
+ * companies' models, each under its own upstream terms, and Cloudflare serves Workers AI and third-party models
+ * under per-model terms. A provider record with metadata.access_per_model true is read the same way. An agreement
+ * with the gateway lets the network resell only the models that carry their own evidence.
+ */
+const GATEWAYS = new Set(['openrouter', 'cloudflare']);
+const perModelAccess = (provider) => Boolean(provider) && (GATEWAYS.has(provider.key) || GATEWAYS.has(provider.kind)
+    || Boolean(provider.metadata && provider.metadata.access_per_model === true));
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+/**
+ * The evidence one model row carries for its own access (metadata.access_evidence: { source, checked }): an https page
+ * that says this model may be resold through this route, and the day it was read. Anything else is no evidence.
+ */
+function accessEvidenceOf(row, now = Date.now()) {
+    const e = row && row.metadata && row.metadata.access_evidence;
+    if (!e || typeof e !== 'object') return null;
+    let url;
+    try { url = new URL(String(e.source || '')); } catch { return null; }
+    if (url.protocol !== 'https:' || !DAY.test(String(e.checked || ''))) return null;
+    const at = Date.parse(`${e.checked}T00:00:00Z`);
+    if (!Number.isFinite(at) || at > now) return null;
+    return { source: url.href, checked: String(e.checked) };
+}
+/** The access of one offer: the provider's, except a gateway model without its own evidence stays UNVERIFIED. */
+function offerAccessOf(provider, row, now = Date.now()) {
+    const access = accessOf(provider);
+    if (!MANAGED_ACCESS.includes(access) || !perModelAccess(provider)) return access;
+    return accessEvidenceOf(row, now) ? access : 'UNVERIFIED';
+}
+const managedOfferAllowed = (provider, row, now = Date.now()) => MANAGED_ACCESS.includes(offerAccessOf(provider, row, now));
+/** Why an offer is out of managed routing, in the explain's words. */
+function accessReason(provider, row, now = Date.now()) {
+    const access = offerAccessOf(provider, row, now);
+    return access !== accessOf(provider) ? `provider_access ${access} (a ${provider.key} model needs its own access evidence)` : `provider_access ${access}`;
+}
+
 /** The artifact an exact id names, from a model row's metadata (or its own metadata.id). Null when unknown. */
 function artifactOf(row, provider) {
     const meta = (row && row.metadata) || {};
@@ -132,7 +169,7 @@ function availabilityOf(row, provider) {
     // Managed routing (every API caller: an Exchange key, an app, a person paying from their allowance) runs only on
     // offers the network may resell (OWN_DEPLOYMENT, AUTHORIZED_WHOLESALE). A model listed as available from an
     // UNVERIFIED provider answered 404 ai.model_not_found when asked for (12-07: 867 listed, 2 answered).
-    if (!managedAccessAllowed(provider)) return 'unavailable';
+    if (!managedOfferAllowed(provider, row)) return 'unavailable';
     return 'available';
 }
 
@@ -332,5 +369,5 @@ const isPrivateAlias = (model) => typeof model === 'string' && model.trim().toLo
 
 module.exports = { markupOf,
     ACCESS, MANAGED_ACCESS, ALIASES, EXACT_ID, FEATURE_KEYS, isPrivateAlias,
-    accessOf, managedAccessAllowed, artifactOf, entryOf, entries, exactOffers, select, facts, disclosureOf, retailRate, kindOf, featuresOf,
+    accessOf, managedAccessAllowed, perModelAccess, accessEvidenceOf, offerAccessOf, managedOfferAllowed, accessReason, artifactOf, entryOf, entries, exactOffers, select, facts, disclosureOf, retailRate, kindOf, featuresOf,
 };

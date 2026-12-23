@@ -19,6 +19,7 @@ const privacy = require('./privacy');
 const traits = require('../providers/traits');
 const { allowsOffer } = require('../free-tier');
 const { offerStatus } = require('../providers/failure');
+const { offerAccessOf } = require('../providers/model-catalog');
 
 const FAMILY_BY_PREFIX = [
     ['deepseek', 'DeepSeek'], ['qwen', 'Qwen'], ['qwq', 'Qwen'], ['kimi', 'Kimi'], ['moonshot', 'Kimi'],
@@ -271,7 +272,8 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
                 // The exact artifact id a caller may pin (`org/model[:quant]@revision`); null when nobody recorded one.
                 id: (row.metadata && typeof row.metadata.id === 'string') ? row.metadata.id : null,
                 trust: isCommunity(provider) ? 'community' : 'first-party',
-                access: provider.provider_access || 'UNVERIFIED',
+                // A gateway's model without its own access evidence is UNVERIFIED, whatever the gateway's agreement.
+                access: offerAccessOf(provider, row, now),
                 free: cards == null,
                 // What the free allowance and the anonymous Try it may use, distinct from `free` above (prepaid
                 // capacity with no per-token card): both its provider is a named AI_FREE_PROVIDERS source and its

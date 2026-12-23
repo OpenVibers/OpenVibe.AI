@@ -359,7 +359,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
                     // were refused every image offer, "No requested model is available"; Codex's terms review of the image hosts
                     // found them RESTRICTED: first-party use only). An outside caller still gets only what the network may resell.
                     const firstParty = ctx && ctx.requesterType === 'service';
-                    if ((!firstParty && !modelCatalog.managedAccessAllowed(provider)) || provider.metadata?.hidden || provider.metadata?.synthetic) continue;
+                    if ((!firstParty && !modelCatalog.managedOfferAllowed(provider, row)) || provider.metadata?.hidden || provider.metadata?.synthetic) continue;
                     // A listed id routes in every form the lists show it (12-07: /v1/models listed gemini/gemma-4-26b-a4b-it, the
                     // provider's own key and model, and asking for it answered 404 because only the canonical id matched).
                     if (!dynamic && ![require('../exchange/catalog').canonicalOf(row, provider), row.metadata?.id, `${row.provider_key}/${row.model_key}`].includes(entry.model)) continue;
