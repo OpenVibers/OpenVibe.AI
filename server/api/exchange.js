@@ -23,6 +23,7 @@ const { http } = require('openvibe-contracts');
 const { createCatalog, KINDS: catalogKinds } = require('../exchange/catalog');
 const { createUsage } = require('../exchange/usage');
 const { conditional } = require('../conditional');
+const { bounded, pageOf, pageList, MAX_ANSWER_BYTES } = require('../transfer-limit');
 
 const CATALOG_MS = 30_000;
 
@@ -84,10 +85,12 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
     const market = require('../exchange/market').createMarket({ db, registry, catalog: all, config, clock, fidelity: fidelitySource });
     const usageByWindow = new Map();
     const r = express.Router();
-    r.use(require('./measured-metrics').measuredMetricsRouter({ db, clock, log }));
+    const maxBytes = config && config.publicReads ? config.publicReads.maxAnswerBytes : MAX_ANSWER_BYTES;
+    r.use(require('./measured-metrics').measuredMetricsRouter({ db, clock, log, maxBytes }));
 
-    // A public read: cached for `seconds`, and tagged so a reader who has this answer gets a 304 (plan 238).
-    const publicCache = (seconds) => [(req, res, next) => { res.set('Cache-Control', `public, max-age=${seconds}`); next(); }, conditional()];
+    // A public read: cached for `seconds`, tagged so a reader who has this answer gets a 304, and never longer than
+    // the transfer limit (plan 238, server/transfer-limit.js).
+    const publicCache = (seconds) => [(req, res, next) => { res.set('Cache-Control', `public, max-age=${seconds}`); next(); }, conditional(), bounded({ maxBytes, log })];
 
     // A caller that may run may read the presets; the same guard writes them (a preset is the caller's own).
     const read = auth.appOrCap(CAPS.appRun, CAPS.runCreate, CAPS.runRead);
@@ -212,8 +215,15 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
             }
             const window = windowOf(req, res);
             if (!window) return undefined;
-            res.json(await allFor(kind, window));
-        } catch (err) { next(err); }
+            // ?limit= and ?cursor= page the models (at most 500 a page); without them the whole catalogue, as before.
+            // count, families and kinds stay those of the whole catalogue.
+            let page;
+            try { page = pageOf(req.query); } catch (err) { return http.sendProblem(res, 422, err.code, { detail: err.detail || err.message, ctx: req.ov }); }
+            const out = await allFor(kind, window);
+            if (!page) return res.json(out);
+            const { rows, next_cursor } = pageList(out.models, page);
+            return res.json({ ...out, models: rows, cursor: String(page.offset), limit: page.limit, next_cursor });
+        } catch (err) { return next(err); }
     });
 
     r.get('/api/v1/exchange/directory', publicCache(60), wrap(async () =>

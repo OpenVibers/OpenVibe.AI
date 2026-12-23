@@ -132,7 +132,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     app.get('/api/v1/creations.md', sendCreations(true));
     // The public price table (plan §AB.10, §AB.17): what a GPU hour and an agent desktop cost, read from the
     // providers themselves. Cached for an hour; no token, and nothing here spends anything.
-    app.use('/api/v1/prices', require('./api/prices').pricesRouter({ settings, gpuMarket, fetchImpl, clock, log }));
+    app.use('/api/v1/prices', require('./api/prices').pricesRouter({ settings, gpuMarket, fetchImpl, clock, log, maxBytes: config.publicReads ? config.publicReads.maxAnswerBytes : undefined }));
     app.get('/llms.txt', async (req, res, next) => {
         try {
             res.setHeader('Cache-Control', 'public, max-age=300');
