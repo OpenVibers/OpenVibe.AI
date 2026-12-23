@@ -11,7 +11,10 @@
  *                                                      for a key saved while it ran, 503 setup.key_unknown when whether a
  *                                                      key is saved in Setup cannot be read; only that provider's answer
  *                                                      passes (a search binds that provider row's key)
- *   POST   /api/v1/setup/test/:step                   one tiny request through the step's own route
+ *   POST   /api/v1/setup/test/:step                   one tiny request through the step's own route; for a provider
+ *                                                      that takes a key, the same saved-revision fields and the same
+ *                                                      409 setup.key_locked / setup.key_changed and 503 setup.key_unknown
+ *                                                      as the provider test; accepted only when that provider answered
  *   PUT    /api/v1/setup/routes/:step                 pin the model the route uses
  *   PUT    /api/v1/setup/caps/:step                   the monthly spend cap for the step
  *   POST   /api/v1/setup/recommended                  fill every route with its recommended model
@@ -484,11 +487,11 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
             if (exact && (!answered || answered.provider !== providerKey)) {
                 throw Object.assign(new AiError(502, 'setup.test_failed', `no ${providerKey} answer reached the search; nothing proves its key. Test again.`), { keyRefused: false });
             }
-            return {
+            return answeredBy({
                 ok: true, step: step.id, route: null, provider: providerKey, model: providerKey,
                 answer: { title: (out.results[0] && out.results[0].title) || 'No results', url: (out.results[0] && out.results[0].url) || null, count: out.results.length },
                 cost_usd: money(out.receipt && out.receipt.cost_usd), latency_ms: out.receipt && out.receipt.time_ms,
-            };
+            }, answered && answered.provider, false);
         }
 
         // Gemini Decision 1 is Google's Decisions API, not a chat model: one tiny yes/no question to it directly.
@@ -501,10 +504,13 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
                 body: JSON.stringify({ model: 'gemini-decision-1', input: 'The OpenVibe AI setup sends this sentence to check that decisions work.', questions: { is_check: { type: 'noul', instructions: 'Is this a setup check?' } } }),
             }).catch((err) => { throw new AiError(502, 'setup.test_failed', scrub(String(err && err.message || err), secret)); });
             const data = await res.json().catch(() => ({}));
-            if (!res.ok || !data.answers) throw new AiError(502, 'setup.test_failed', scrub(`Google answered ${res.status}: ${(data.error && data.error.message) || 'no answers'}`, secret));
+            if (!res.ok || !data.answers) {
+                throw Object.assign(new AiError(502, 'setup.test_failed', scrub(`Google answered ${res.status}: ${(data.error && data.error.message) || 'no answers'}`, secret)),
+                    { keyRefused: res.status === 401 || res.status === 403 });
+            }
             const tokens = Number(data.usage && data.usage.total_input_tokens) || 0;
-            return { ok: true, step: step.id, route: null, provider: 'gemini', model: 'gemini-decision-1',
-                answer: { text: `P(yes) = ${data.answers.is_check && data.answers.is_check.noul}` }, cost_usd: money(tokens / 1e6 * 0.1), latency_ms: clock.now() - started };
+            return answeredBy({ ok: true, step: step.id, route: null, provider: 'gemini', model: 'gemini-decision-1',
+                answer: { text: `P(yes) = ${data.answers.is_check && data.answers.is_check.noul}` }, cost_usd: money(tokens / 1e6 * 0.1), latency_ms: clock.now() - started }, 'gemini', false);
         }
         const route = await routeFor(step);
         if (!route) throw new AiError(503, 'route.unavailable', `there is no route for ${step.name} yet`);
@@ -574,10 +580,18 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         } else if (step.operation === 'embed') answer = { dimensions: (result.vectors && result.vectors[0] && result.vectors[0].length) || 0, sample: (result.vectors && result.vectors[0] || []).slice(0, 8) };
         else if (step.operation === 'speak') answer = { characters: (out.usage && out.usage.characters) || String('OpenVibe is ready.').length, mime_type: result.mimeType || 'audio/mpeg' };
         else if (step.operation === 'transcribe') answer = { text: String(result.text || '(no words heard)').slice(0, 800), segments: (result.segments || []).length };
-        return {
+        return answeredBy({
             ok: true, step: step.id, route: step.route, provider: out.provider, model: out.model,
             answer, cost_usd: money(out.cost), latency_ms: latency, synthetic: Boolean(out.synthetic),
-        };
+        }, out.provider, refusedIn(out));
+    }
+
+    /**
+     * Which provider's call answered a test, and whether the tested provider refused its key on the way to another one:
+     * kept off the answer (not enumerable), read only to say what the tested key's provider said.
+     */
+    function answeredBy(tested, provider, keyRefused) {
+        return Object.defineProperties(tested, { answeredBy: { value: provider || null }, keyRefused: { value: Boolean(keyRefused) } });
     }
 
     r.post('/api/v1/setup/test/:step', write, wrap(async (req) => {
@@ -585,15 +599,17 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         if (!step) throw new AiError(404, 'setup.step_unknown', 'no such setup step');
         const b = body(req);
         const providerKey = String(b.provider || step.recommended.provider);
-        if (step.id !== 'search') {
-            const provider = await registry.getProvider(providerKey);
-            if (!provider) throw new AiError(404, 'ai.not_found', `no provider ${providerKey}`);
-            if (provider.auth_mode !== 'none' && !providerSecret(provider, env)) throw new AiError(409, 'setup.key_missing', `paste the ${provider.display_name || provider.key} key first`);
-        }
+        // The step's route sends whatever key routing reads for the provider (plan 35): its saved revision is named as
+        // the provider test names it. A search engine with no provider row of its own has no saved key to name.
+        const provider = await registry.getProvider(providerKey);
+        if (step.id !== 'search' && !provider) throw new AiError(404, 'ai.not_found', `no provider ${providerKey}`);
+        const keyTest = provider ? await keyTestOf(provider) : null;
+        refuseUnsent(provider, keyTest);
+        if (step.id !== 'search' && provider.auth_mode !== 'none' && !providerSecret(provider, env)) throw new AiError(409, 'setup.key_missing', `paste the ${provider.display_name || provider.key} key first`);
         const modelKey = step.id === 'search' ? null : String(b.model || step.recommended.model);
         // The Decisions API is tested directly; it never becomes a chat model row the router could pick.
         if (step.id !== 'search' && !isDecisionModel(modelKey)) await ensureModel(step, providerKey, modelKey);
-        const tested = await runTest(step, { providerKey, modelKey, req });
+        const tested = await withKeyFields(provider, keyTest, () => runTest(step, { providerKey, modelKey, req }));
         if (tested && tested.ok && step.id !== 'search') tested.models_added = await seedProviderOffers(providerKey);
         return tested;
     }));
@@ -644,41 +660,58 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
             now ? { ...now.fields({ ok: false, authorization: 'unknown' }), tested: { source: null, revision: null } } : { tested: { source: null, revision: null }, authorization: 'unknown' });
     }
 
+    /**
+     * The owner audit of 12-08: a key saved in Setup that does not open (its provider moved) made the route send the
+     * settings file's key instead, and the test said the provider works. That key never stands in here. When whether a
+     * key is saved in Setup could not be read, it may be a locked one, so nothing is sent rather than the settings
+     * file's key behind it. Both refusals come before anything is written or sent.
+     */
+    function refuseUnsent(provider, keyTest) {
+        if (!keyTest || (keyTest.state.saved !== 'unknown' && keyTest.state.saved !== 'locked')) return;
+        const name = provider.display_name || provider.key;
+        const instead = keyTest.source ? ' and the server\'s settings file key was not tried in its place' : '';
+        const extra = { ...keyTest.fields({ ok: false, authorization: 'unknown' }), tested: { source: null, revision: null } };
+        if (keyTest.state.saved === 'unknown') {
+            throw new AiError(503, 'setup.key_unknown', `whether a ${name} key is saved in Setup could not be read, so nothing was tested${instead}; test again`, extra);
+        }
+        const rev = keyTest.state.revision != null ? ` (revision ${keyTest.state.revision})` : '';
+        throw new AiError(409, 'setup.key_locked', `the ${name} key saved in Setup${rev} does not open, so nothing was tested${instead}; enter the key again`, extra);
+    }
+
+    /**
+     * Runs a test and returns its answer with the saved revision it sent (keyTest.fields). A failed test names the same
+     * revision, refused only when the provider refused the key; a key saved while it ran names none (setup.key_changed).
+     * accepted only when that provider's own call answered: a route's fallback to another provider proves nothing here.
+     */
+    async function withKeyFields(provider, keyTest, run) {
+        if (!keyTest) return await run();
+        let tested;
+        try { tested = await run(); }
+        catch (err) {
+            if (!(err instanceof AiError) || err.code !== 'setup.test_failed') throw err;
+            const after = await keyTest.recheck();
+            if (!after) throw await keyChanged(provider);
+            err.extra = { ...(err.extra || {}), ...keyTest.fields({ ok: false, authorization: err.keyRefused ? 'refused' : 'unknown' }, after) };
+            throw err;
+        }
+        const after = await keyTest.recheck();
+        if (!after) throw await keyChanged(provider);
+        const authorization = tested.answeredBy === provider.key ? 'accepted' : tested.keyRefused ? 'refused' : 'unknown';
+        return Object.assign(tested, keyTest.fields({ ok: true, authorization }, after));
+    }
+
     r.post('/api/v1/setup/providers/:provider/test', write, wrap(async (req) => {
         const provider = await registry.getProvider(req.params.provider);
         if (!provider) throw new AiError(404, 'ai.not_found', 'no such provider');
         const keyTest = await keyTestOf(provider);
-        // The owner audit of 12-08: a key saved in Setup that does not open (its provider moved) made the route send
-        // the settings file's key instead, and the test said the provider works. That key never stands in here.
-        // Whether a key is saved in Setup could not be read: it may be a locked one, so nothing is sent rather than the
-        // settings file's key behind it.
-        if (keyTest && keyTest.state.saved === 'unknown') {
-            throw new AiError(503, 'setup.key_unknown', `whether a ${provider.display_name || provider.key} key is saved in Setup could not be read, so nothing was tested${keyTest.source ? ' and the server\'s settings file key was not tried in its place' : ''}; test again`,
-                { ...keyTest.fields({ ok: false, authorization: 'unknown' }), tested: { source: null, revision: null } });
-        }
-        if (keyTest && keyTest.state.saved === 'locked') {
-            const rev = keyTest.state.revision != null ? ` (revision ${keyTest.state.revision})` : '';
-            throw new AiError(409, 'setup.key_locked', `the ${provider.display_name || provider.key} key saved in Setup${rev} does not open, so nothing was tested${keyTest.source ? ' and the server\'s settings file key was not tried in its place' : ''}; enter the key again`,
-                { ...keyTest.fields({ ok: false, authorization: 'unknown' }), tested: { source: null, revision: null } });
-        }
+        refuseUnsent(provider, keyTest);
         const searchOnly = searchOnlyOf(provider);
         const step = stepById(searchOnly ? 'search' : 'chat');
         const modelKey = searchOnly ? null : String(body(req).model || provider.default_model || step.recommended.model);
         if (!searchOnly) await ensureModel(step, provider.key, modelKey, { allowUnknown: true });
-        let tested;
-        try { tested = await runTest(step, { providerKey: provider.key, modelKey, exact: true }); }
-        catch (err) {
-            if (!keyTest || !(err instanceof AiError) || err.code !== 'setup.test_failed') throw err;
-            const after = await keyTest.recheck();
-            if (!after) throw await keyChanged(provider);
-            // A failed test names the same revision: refused only when the provider refused the key, else unknown.
-            err.extra = { ...(err.extra || {}), ...keyTest.fields({ ok: false, authorization: err.keyRefused ? 'refused' : 'unknown' }, after) };
-            throw err;
-        }
-        const after = keyTest ? await keyTest.recheck() : null;
-        if (keyTest && !after) throw await keyChanged(provider);
+        const tested = await withKeyFields(provider, keyTest, () => runTest(step, { providerKey: provider.key, modelKey, exact: true }));
         if (tested && tested.ok && !searchOnly) tested.models_added = await seedProviderOffers(provider.key);
-        return keyTest ? { ...tested, ...keyTest.fields({ ok: true, authorization: 'accepted' }, after) } : tested;
+        return tested;
     }));
 
     r.put('/api/v1/setup/routes/:step', write, wrap(async (req) => {
