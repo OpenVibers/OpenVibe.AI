@@ -27,6 +27,9 @@ const CRED = 'b'.repeat(64);
 const A = 'usr_01JZ0000000000000000000AAA';
 const B = 'usr_01JZ0000000000000000000BBB';
 const C = 'usr_01JZ0000000000000000000CCC';
+// The portable case's own two people: it shares a boot with the shared-store case, so it never writes A's or B's rows.
+const D = 'usr_01JZ0000000000000000000DDD';
+const E = 'usr_01JZ0000000000000000000EEE';
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
 
 /** A person's Network access token: no actor_type, the subject in subject_id. */
@@ -261,47 +264,49 @@ t.test('a private or malformed base_url is refused at save and at sync, and the 
 
 t.test('the portable file exports decrypted items, imports into another account, and round-trips', async () => {
     const h = await sharedM5();
-    try {
-        const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
-            { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code', scope: 'user' },
-            { text: 'Never rewrite history on main.', kind: 'project_rule', source: 'agents', scope: 'project:openvibe' },
-        ] } });
-        assert.strictEqual(made.status, 200, made.text);
-        const exp = await request(h.base, 'GET', '/api/v1/memory/export', { tok: userToken(A) });
-        assert.strictEqual(exp.status, 200, exp.text);
-        assert.strictEqual(exp.headers.get('cache-control'), 'no-store');
-        assert.strictEqual(exp.body.format, 'openvibe.memory-export@1');
-        assert.strictEqual(exp.body.version, 1);
-        assert.strictEqual(exp.body.items.length, 2);
-        for (const item of exp.body.items) {
-            assert.ok(item.text && item.kind && item.scope && item.source, JSON.stringify(item));
-            assert.ok(!('owner' in item) && !('id' in item), 'the portable item carries no identity');
-        }
-        // Imported into B's store: the same text, kind, scope and source, under a different person.
-        const imp = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(B), body: exp.body });
-        assert.strictEqual(imp.status, 200, imp.text);
-        assert.deepStrictEqual([imp.body.created, imp.body.deduped], [2, 0], imp.text);
-        const b = await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(B) });
-        const got = b.body.items.map((i) => `${i.text}|${i.kind}|${i.scope}|${i.source}`).sort();
-        const want = exp.body.items.map((i) => `${i.text}|${i.kind}|${i.scope}|${i.source}`).sort();
-        assert.deepStrictEqual(got, want, 'the round trip kept text, kind, scope and source');
-        // The same file again is a dedupe, not a second copy.
-        const again = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(B), body: exp.body });
-        assert.strictEqual(again.status, 200, again.text);
-        assert.deepStrictEqual([again.body.created, again.body.deduped], [0, 2], again.text);
-        // A file that is not the format is refused.
-        const bad = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(B), body: { format: 'openvibe.memory-export@2', version: 2, items: [] } });
-        assert.strictEqual(bad.status, 422, bad.text);
-    } finally { }
+    const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(D), body: { items: [
+        { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code', scope: 'user' },
+        { text: 'Never rewrite history on main.', kind: 'project_rule', source: 'agents', scope: 'project:openvibe' },
+    ] } });
+    assert.strictEqual(made.status, 200, made.text);
+    const exp = await request(h.base, 'GET', '/api/v1/memory/export', { tok: userToken(D) });
+    assert.strictEqual(exp.status, 200, exp.text);
+    assert.strictEqual(exp.headers.get('cache-control'), 'no-store');
+    assert.strictEqual(exp.body.format, 'openvibe.memory-export@1');
+    assert.strictEqual(exp.body.version, 1);
+    assert.strictEqual(exp.body.items.length, 2);
+    for (const item of exp.body.items) {
+        assert.ok(item.text && item.kind && item.scope && item.source, JSON.stringify(item));
+        assert.ok(!('owner' in item) && !('id' in item), 'the portable item carries no identity');
+    }
+    // Imported into E's store: the same text, kind, scope and source, under a different person.
+    const imp = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(E), body: exp.body });
+    assert.strictEqual(imp.status, 200, imp.text);
+    assert.deepStrictEqual([imp.body.created, imp.body.deduped], [2, 0], imp.text);
+    const b = await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(E) });
+    const got = b.body.items.map((i) => `${i.text}|${i.kind}|${i.scope}|${i.source}`).sort();
+    const want = exp.body.items.map((i) => `${i.text}|${i.kind}|${i.scope}|${i.source}`).sort();
+    assert.deepStrictEqual(got, want, 'the round trip kept text, kind, scope and source');
+    // The same file again is a dedupe, not a second copy.
+    const again = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(E), body: exp.body });
+    assert.strictEqual(again.status, 200, again.text);
+    assert.deepStrictEqual([again.body.created, again.body.deduped], [0, 2], again.text);
+    // A file that is not the format is refused.
+    const bad = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(E), body: { format: 'openvibe.memory-export@2', version: 2, items: [] } });
+    assert.strictEqual(bad.status, 422, bad.text);
 });
 
 t.test('a shared store is readable only by its members, and the answer is never shared-cacheable', async () => {
     const h = await sharedM5();
     try {
-        const memTables = (await h.db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'memory%'").all()).map((r) => r.tablename);
-        for (const table of memTables) await h.db.prepare(`TRUNCATE TABLE "${table}" CASCADE`).run();
+        // This boot already holds the portable case's rows (D's notes, E's import); none of them is A's or B's.
+        const earlier = await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(E) });
+        assert.strictEqual(earlier.status, 200, earlier.text);
+        assert.strictEqual(earlier.body.items.length, 2, 'the shared boot carries the earlier case\'s rows');
         assert.ok(h.memorySharing, 'sharing is wired when the Network client and Events are configured');
         await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [{ text: 'Team remembers the deploy order.', kind: 'procedure' }] } });
+        const ownItems = await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(A) });
+        assert.deepStrictEqual(ownItems.body.items.map((i) => i.text), ['Team remembers the deploy order.'], 'A holds only the one new note');
         const notYet = await request(h.base, 'GET', `/api/v1/memory/stores/${A}`, { tok: userToken(B) });
         assert.deepStrictEqual([notYet.status, notYet.body.code], [404, 'memory.not_found']);
         const own = await request(h.base, 'GET', `/api/v1/memory-store/${A}/share`, { tok: userToken(A) });
