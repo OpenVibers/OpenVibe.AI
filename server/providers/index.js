@@ -2418,7 +2418,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const groupList = list.filter(c => offers.some(o => o.provider === c.provider && o.model === c.model));
                 const result = await select(groupList, requestedPolicy, async c => {
                     const d = await describeCandidate(c);
-                    const privacy = exchangePrivacy.dataPolicyOf(d.record) || {};
+                    const privacy = exchangePrivacy.provenPolicyOf(d.record) || {};
                     const metrics = await createProviderMetrics({ db, clock }).get(c.provider, c.model);
                     // Report's board pages read Bench. Use the same event-fed ratings, never a declared tier.
                     const rating = ratings.find(row => ratingEvidence.usable(row) && (

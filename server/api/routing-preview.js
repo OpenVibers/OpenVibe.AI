@@ -60,7 +60,7 @@ function routingPreview({ auth, registry, log }) {
                 const answer = await select(candidates, policy, async (c) => {
                     const p = providers.get(c.provider),
                         m = c.row;
-                    const privacy = p.metadata?.data_policy || {};
+                    const privacy = require('../exchange/privacy').provenPolicyOf(p) || {};
                     return {
                         priceIn: m.cost?.in_per_mtok,
                         priceOut: m.cost?.out_per_mtok,

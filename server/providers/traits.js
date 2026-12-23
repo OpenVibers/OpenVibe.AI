@@ -16,6 +16,7 @@
  *   trains_note        the provider's own wording about training, when it is not in data_policy
  */
 
+const { gatewayUnproven } = require('../exchange/privacy');
 const CLASSES = ['interactive', 'background', 'batch'];
 const RETENTION_KEEPS = new Set(['limited', 'standard']);
 
@@ -119,6 +120,8 @@ function allowancePeriodStart(record, now = Date.now()) {
  * private data was refused by the only machines it never has to leave.
  */
 function trainsOrRetains(record) {
+    // A gateway's own policy is not its upstreams': without routing that holds every one of them, it may keep it.
+    if (gatewayUnproven(record)) return true;
     const p = policyOf(record);
     if (!p) return !(record && record.metadata && record.metadata.local === true);
     // Training must be an explicit "no": a provider that says nothing is not trusted with private data.
@@ -136,6 +139,8 @@ function trainingRank(record) {
     if (record && record.metadata && record.metadata.local === true) return 0;
     const p = policyOf(record);
     if (!p) return 1;
+    // A gateway whose routing does not hold its upstreams: its own "never trains" is not theirs, so it is not known.
+    if ((p.trains === false || p.training === false) && gatewayUnproven(record)) return 1;
     if (p.trains === true || p.training === true) return 2;
     if (p.trains === false || p.training === false) return 0;
     return 1;
