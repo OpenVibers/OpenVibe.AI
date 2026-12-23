@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.488.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.489.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -515,7 +515,9 @@ A person's provider keys and supported browser session cookies are managed at [Y
 §3.10). It shows one run's status, workflow, model, cost, created/started/finished times and the
 output or the error — never the stored input, the request log, the trace or another person's run.
 It is server-rendered with the console's classes and CSP (no script, no form, no external resource),
-`noindex`, `no-store`, `Referrer-Policy: no-referrer`.
+`noindex`, `no-store`, `Referrer-Policy: no-referrer`. Its one inline stylesheet is minified once at
+load (`openvibe-shared/minify`, which keeps the source if it fails), the CSP hash covers the minified
+bytes, and a test holds it under a size budget.
 
 A person signs in through the same Network OAuth client and callback as the console, but
 `GET /auth/person/login` marks the flow as a person flow: the callback stores a read-only session
@@ -1033,6 +1035,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Every provider error shape maps to balance/auth/rate_limit/transient/request; per-offer circuits, 30 s doubling backoff, persistence, key reset, catalogue status and the owner alert | `test/provider-circuits.test.js` |
 | An alias's routing plan (`GET /api/v1/admin/console/aliases/:alias/route`): the order and why, no provider request, no table changed (incumbents, metrics, circuits, request log, usage, runs), a dry-run evidence decision equal to the real one, the real call answering from the plan's first eligible offer, staff only | `test/explain-route.test.js` |
 | Hourly DeepSeek balance gauge, no key in logs, off under a drill | `test/provider-balance.test.js` |
+| Run receipts and their sign-in pages send one minified inline stylesheet whose CSP hash covers the bytes sent, under a size budget, with no inline script; the minifier keeps the source on an error | `test/console-inline-size.test.js` |
 | Quotas refuse with 429 + Retry-After **before** any provider call; per-service, attribution, cost caps | `test/quota.test.js` |
 | Free allowance: free up to the card's allowance then fully priced, reset per day/month (never for `none`), per subject, never past the cap under concurrent claims, absent at 0 | `test/free-allowance.test.js` |
 | Billing reading delivery for staff: `held` with no relay, `retrying` after a failed send, `sent`, `unknown` (never `sent`) when the row is gone; the console usage data names the pipe and each allowance's `resets` (`never` for a one-time allowance), only the current terms' period (the counter `claim()` counts, even across a calendar switch; stale rows never fill the limit), the cap with the kudos bonus, unknown as null/`unknown`; a failed or stalled panel is `unavailable` on its own bound and the usage totals and the other panel survive | `test/usage-sample.test.js`, `test/free-allowance.test.js`, `test/console-data.test.js` |
@@ -1049,6 +1052,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Operator console: owner-only pages and controls on Exchange; AI keeps JSON admin APIs and redirects the old paths | Exchange `test/console-merge.test.js`, AI `test/home.test.js` |
 | One placement reads this period's usage once for all its candidate providers, and each rate card still counts only its own period (a day card today, a month card this month), each provider bounded in that one read by its own period so a no-reset card never widens another candidate's scan; no provider's usage reaches another | `test/provider-state-usage.test.js` |
 | Public price/latency page: 200 without auth, rows from seeded stats and rate cards, the empty state, no caller ids, own-key providers, URLs or secrets | `test/stats-page.test.js` |
+| Conditional public reads: the prices, the Exchange catalogue and the measured metrics carry an ETag that leaves out `generated_at`/`cached`; a reader who sends it back (even through fetch(), which adds `Cache-Control: no-cache`) gets a 304 with no body for GET and HEAD, a stale tag gets the body, and an error is never a 304 | `test/public-conditional-reads.test.js` |
 | The OpenAI Responses adapter (`kind: responses`) with a stubbed fetch: request shape, output and usage parsing, `text.format`, error mapping, the key never in an error | `test/provider-responses.test.js` |
 | Setup's provider key Test names the `ai.provider_keys` revision that saved the key it sent (a later revision that leaves the key alone, or its address moved and back, does not move it; a revision that cannot be established, past the history read or when it cannot be read, is unknown, never one that did not save the key), the provider's authorization result, availability and a staged revision apart; a saved key that does not open is never reported working because the settings file's key behind it is accepted, keeps its revision (200 not_working, not 409 not set) and keeps what was tested beside it within Setup's 300 characters; accepted, refused and unknown stay apart (a timeout, a 408, a 429, a model list's 404 or a key any key opens is state unknown, ok false, never refused); one paused model leaves the provider limited, only turned-off or withdrawn models leave no route (unavailable), and health that cannot be read or reads a state routing does not name is unknown | `test/owner-inputs.test.js` |
 | The guided setup's provider test (`POST /api/v1/setup/providers/:provider/test`) names the same saved revision it tested (`tested`, `authorization`, `availability`, `setup`), passed or failed, with a refusal routing hid behind its stub fallback still called refused, and a search engine's own 401 or 403 called refused, not unknown; a saved key that does not open answers 409 `setup.key_locked` and sends nothing, so the settings file's key never stands in for it; an answer from another provider routing failed over to is a failure (refused when the provider refused), and a key saved while the test runs answers 409 `setup.key_changed` with no tested revision | `test/setup-api.test.js` |
@@ -1163,7 +1167,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.488.0
+- openvibe-contracts: v0.489.0
 - openvibe-sdk: v0.237.0
 - openvibe-shared: v4.491.0
 <!-- versions:end -->
