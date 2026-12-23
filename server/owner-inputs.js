@@ -270,7 +270,7 @@ async function providerKeyState({ store, key, provider, own, pool = null, regist
     const active = store && store.revision ? store.revision() : null;
     const marker = store ? await store.secretMarker(key).catch(() => null) : null;
     const saved = own ? 'in_use' : marker && marker.fingerprint ? 'locked' : 'not_saved';
-    const revision = saved === 'not_saved' ? null : await savedRevision(store, key, active);
+    const revision = saved === 'not_saved' ? null : await savedRevision(store, key, active, { marker, saved });
     let staged = null;
     try { staged = store ? await stagedRevision(store, key, active) : null; } catch { staged = null; }
     return { active, revision, saved, staged, availability: await availabilityOf(provider, { pool, registry }) };
@@ -314,18 +314,34 @@ const IN_EFFECT = new Set(['active', 'superseded', 'rolled_back']);
  * The revision that saved a secret key's current value: from the active revision back through the revisions that took
  * effect, the oldest of the unbroken run that holds the same value (by its marker's fingerprint, never the value).
  * The active revision when the history cannot be read; null when the active revision holds no value for the key.
+ *
+ * In a sealed store the same fingerprint is not yet the same saved value: the same key entered again after its
+ * provider moved is a new envelope, sealed to the new address, while the revision it was locked in still holds the
+ * old one. The value Setup holds now is sealed to `marker.bound_to`, so a revision holds that same value only where it
+ * opens exactly when its own address is that one (a moved-away revision holding it is locked); a revision that opens
+ * elsewhere, or is locked at that address, holds another envelope and ends the run.
  */
-async function savedRevision(store, key, active) {
+async function savedRevision(store, key, active, { marker = null, saved = null } = {}) {
     if (active == null || !store || typeof store.history !== 'function') return active;
     const print = (v) => (v && typeof v === 'object' && v.redacted === true && typeof v.fingerprint === 'string' ? v.fingerprint : null);
+    const originKey = key.replace(/\.key$/, '.origin');
+    const bound = store.sealed && marker && typeof store.changes === 'function' ? String(marker.bound_to || '') : null;
     let want;
     let found = null;
     try {
-        await walkHistory(store, (s) => {
+        await walkHistory(store, async (s) => {
             if (s.revision > active || !IN_EFFECT.has(s.state)) return false;
             const f = print(s.values && s.values[key]);
             if (want === undefined) want = f;
             if (!f || f !== want) return true;
+            if (bound !== null && s.revision !== active) {
+                const here = typeof s.values[originKey] === 'string' ? s.values[originKey] : '';
+                // changes() compares a revision's opened values with the active ones: with the same fingerprint the key
+                // differs only where exactly one of the two opens.
+                const differs = (await store.changes(null, { revision: s.revision })).includes(key);
+                const opens = saved === 'in_use' ? !differs : differs;
+                if (opens !== (here === bound)) return true;
+            }
             found = s.revision;
             return false;
         }, active + 1);

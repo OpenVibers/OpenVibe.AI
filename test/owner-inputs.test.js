@@ -172,6 +172,40 @@ t.test('the tested revision is the one that saved the key: a later revision that
     assert.strictEqual(del.status, 200, del.text);
 });
 
+t.test('the same key entered again after the provider moved is named by the revision that saved it again, not by the one it was locked in', async () => {
+    // The fix the locked line asks for: the provider moved, its saved key stopped opening, the owner enters the very
+    // same key again. Its fingerprint is the same, but the value sent is the new revision's, bound to the new address.
+    const store = h.settings.providerKeys.store;
+    const first = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key');
+    const savedAt = first.body.tested.revision;
+    assert.ok(Number.isInteger(savedAt), first.text);
+    const moved = await request(h.base, 'PATCH', '/api/v1/providers/keytest', { tok: opsTok, body: { base_url: 'https://keytest-moved.example/v1' } });
+    assert.strictEqual(moved.status, 200, moved.text);
+    let again = null;
+    try {
+        const locked = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key');
+        assert.deepStrictEqual(locked.body.setup.current, { revision: savedAt, value: 'locked' }, locked.text);
+        const put = await cfg(h, 'PUT', '/internal/config/ai.provider_keys/secrets/keytest.key', { value: PANEL_KEY, reason: 'entered again' });
+        assert.strictEqual(put.status, 200, put.text);
+        again = store.revision();
+        assert.ok(again > savedAt);
+        const r = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key');
+        assert.deepStrictEqual([r.body.ok, r.body.state, r.body.authorization], [true, 'connected', 'accepted'], r.text);
+        assert.deepStrictEqual(r.body.tested, { source: 'vault', revision: again }, 'the revision that saved the key now sent, not the locked one');
+        assert.deepStrictEqual(r.body.setup.current, { revision: again, value: 'in_use' });
+        assert.ok(r.body.message.endsWith(`Tested the key saved in Setup (revision ${again}).`), r.body.message);
+        assert.ok(calls.some((c) => c.url.startsWith('https://keytest-moved.example/') && c.auth === `Bearer ${PANEL_KEY}`));
+    } finally {
+        // Moved back, as the later tests expect it.
+        await request(h.base, 'PATCH', '/api/v1/providers/keytest', { tok: opsTok, body: { base_url: 'https://keytest.example/v1' } });
+    }
+
+    // Moved back, the key entered again (bound to the moved address) is the one locked, and is named so; the older
+    // revision whose copy would open here is not what Setup holds.
+    const relocked = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key');
+    assert.deepStrictEqual([relocked.body.ok, relocked.body.state, relocked.body.setup.current], [false, 'not_working', { revision: again, value: 'locked' }], relocked.text);
+});
+
 t.test('a refused key is Not working in one line, and the echoed key never comes back', async () => {
     const put = await cfg(h, 'PUT', '/internal/config/ai.provider_keys/secrets/keytest.key', { value: BAD_KEY, reason: 'a wrong key' });
     assert.strictEqual(put.status, 200, put.text);
@@ -202,6 +236,7 @@ t.test('a staged revision is named apart: the test still sends the active revisi
 t.test('a saved key that does not open is not reported working because the settings file key behind it is accepted', async () => {
     // The owner audit of 12-08: moving the provider locks the key saved in Setup; the code then sends the settings
     // file's key, which the provider accepts, while the saved value itself is never tried.
+    const sent = calls.length;
     const moved = await request(h.base, 'PATCH', '/api/v1/providers/keytest', { tok: opsTok, body: { base_url: 'https://keytest-moved.example/v1' } });
     assert.strictEqual(moved.status, 200, moved.text);
     assert.strictEqual(providerSecret(await h.registry.getProvider('keytest'), h.env), ENV_KEY, 'the locked Setup key is not used');
@@ -213,8 +248,8 @@ t.test('a saved key that does not open is not reported working because the setti
     assert.deepStrictEqual(r.body.tested, { source: 'env', revision: null });
     assert.deepStrictEqual(r.body.setup.current, { revision, value: 'locked' }, 'the locked key is named by the revision that saved it');
     assert.match(r.body.message, /settings file, KEYTEST_API_KEY\) The key saved in Setup \(revision \d+\) does not open, so it was not tested and is not used; enter it again\.$/);
-    assert.ok(calls.some((c) => c.url.startsWith('https://keytest-moved.example/') && c.auth === `Bearer ${ENV_KEY}`));
-    assert.ok(!calls.some((c) => c.url.startsWith('https://keytest-moved.example/') && (c.auth.includes(BAD_KEY) || c.auth.includes(PANEL_KEY))), 'no saved key went to the new address');
+    assert.ok(calls.slice(sent).some((c) => c.url.startsWith('https://keytest-moved.example/') && c.auth === `Bearer ${ENV_KEY}`));
+    assert.ok(!calls.slice(sent).some((c) => c.url.startsWith('https://keytest-moved.example/') && (c.auth.includes(BAD_KEY) || c.auth.includes(PANEL_KEY))), 'no saved key went to the new address');
 });
 
 t.test('a locked saved key keeps what was tested and its revision together in the Setup line, even beside a long refusal', async () => {
