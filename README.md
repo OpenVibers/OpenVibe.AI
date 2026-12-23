@@ -1020,6 +1020,14 @@ its settled time plus what its calls still holding a lane have held so far. Wind
 is split between them), budgeted callers' time is kept in `ai_local_model_usage` so a restart does not reset it, a
 retry on the local model stops once the budget is spent, and a call is counted each time a request is sent to the model.
 
+Staff read the same account in the owner console: `GET /api/v1/admin/console/local-model` (`ai.usage.read`) answers
+`local_model` (`on`/`off`), `budgets` (`on`/`off`), `ledger` (`off`, `read`, `memory` or `unreadable`), the current
+`window` (`seconds`, `started_at`, `ends_at`), `other_callers_budget_seconds` (the `*` budget), `counted_since` and,
+per caller (also each caller named in the budget before its first call), `calls`, `seconds` and `refused` since then,
+`window_seconds` (settled plus still held), `budget_seconds`, `left_seconds` and `state`: `no_budget`, `within`,
+`spent` (skipped on the local offer until the window turns) or `unchecked` (its time could not be read back, so it is
+refused). It reads the window's time back from `ai_local_model_usage` first, so a restart does not show zero.
+
 Local embeddings are off unless `AI_LOCAL_EMBED_MODEL` names an embedding model the server at `AI_LOCAL_LLM_URL`
 answers at `/embeddings`. Then `local` advertises `embed`, the model is registered as an `embedding` model, and
 `default.embedding` (a capability pool) offers it beside the shared provider's `AI_EMBEDDING_MODEL`; `local` is
@@ -1053,6 +1061,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | The cache never crosses requester, actor, target or attribution scope | `test/cache.test.js` |
 | Queue caps: one caller cannot fill the run queue (per-caller and global 429 `queue.full` + Retry-After) | `test/queue.test.js` |
 | The shared local model: each caller's time and calls on `/metrics`, a caller over `AI_LOCAL_LLM_CALLER_BUDGETS` skipped on it while others are served, decided at the claim (a queued hand-off in either order, a spare lane, a running sibling), windows split at their boundary, the ledger kept across a restart, calls counted per request sent (none for a refusal before sending, one per retry), off by default | `test/local-share.test.js` |
+| The console's view of the shared local model: per caller calls, seconds, refusals, this window against its budget, left and state (`within`, `spent`, `unchecked`, `no_budget`), named callers before their first call, a restart read back, people never by id, budgets off | `test/console-local-model.test.js` |
 | Idempotency, cancel (running and queued), retry, async polling, audit rows, restart recovery, no raw prompts or inline images kept | `test/runs.test.js` |
 | Media fetched only from allow-listed https OpenVibe hosts; DNS answers and every redirect hop re-checked (a public hop never reaches internal Media); size caps | `test/ssrf.test.js` |
 | The shared compiled-schema cache (caller-supplied schemas) is an LRU bounded by count and bytes, in Ajv too | `test/schemas.test.js` |

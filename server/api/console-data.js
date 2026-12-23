@@ -167,6 +167,14 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
             return { ...report, filters: form, invalid_filters: bad, billing_readings: billingReadings, free_allowance: freeAllowance, panels };
         }
         if (section === 'cache') return { cache: await cache.stats() };
+        // The shared local model per caller (plan new 243): calls, seconds and refusals since the start, this window's
+        // seconds against each budget (AI_LOCAL_LLM_CALLER_BUDGETS). Callers are service ids, `app`, `person` or `other`.
+        if (section === 'local-model') {
+            const local = config.localLlm || {};
+            const report = pool && typeof pool.localShareReport === 'function' ? await pool.localShareReport() : null;
+            return { local_model: local.url || local.machine ? 'on' : 'off', ...(report || { budgets: 'off', ledger: 'off', window: null,
+                other_callers_budget_seconds: null, counted_since: null, callers: [], totals: { calls: 0, seconds: 0, refused: 0 } }) };
+        }
         if (section === 'audit') {
             const { filters, form, bad } = q.parseAuditFilters(req.query);
             const result = await q.listAudit(db, filters);

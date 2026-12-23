@@ -58,6 +58,7 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
     let loaded = !enabled || !db;   // nothing to read when budgets are off or there is no database
     let loading = null;
     let writes = Promise.resolve();
+    const startedAt = now();   // the calls, seconds and refusals in snapshot() count from here
 
     function total(caller) {
         let e = totals.get(caller);
@@ -187,7 +188,39 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
         });
     }
 
-    return { admit, claim, within, dispatched, settle, ready, flush, snapshot, enabled };
+    /**
+     * The operator's view (the AI console's local-model section): snapshot() per caller, plus each caller named in the
+     * budget spec that has not used the model yet, what it has left this window and its state: `no_budget`, `within`,
+     * `spent` (skipped on the local offer until the window turns) or `unchecked` (its time could not be read back
+     * from the ledger, so it is refused). The window's time is read back first, so a restart does not show zero.
+     */
+    async function report() {
+        await ready();
+        const round = (s) => Math.round(s * 1000) / 1000;
+        const iso = (ms) => new Date(ms).toISOString();
+        const seen = snapshot();
+        const unused = [...limits.keys()].filter((c) => c !== '*' && !seen.some((r) => r.caller === c))
+            .map((caller) => ({ caller, calls: 0, seconds: 0, refused: 0, window_seconds: 0, budget_seconds: limits.get(caller) }));
+        const callers = [...seen, ...unused].sort((a, b) => (a.caller < b.caller ? -1 : a.caller > b.caller ? 1 : 0)).map((r) => {
+            const budget = r.budget_seconds;
+            const state = budget == null ? 'no_budget' : !loaded ? 'unchecked' : r.window_seconds >= budget ? 'spent' : 'within';
+            return { ...r, seconds: round(r.seconds), window_seconds: round(r.window_seconds),
+                left_seconds: budget == null ? null : round(Math.max(0, budget - r.window_seconds)), state };
+        });
+        const w = windowOf(now());
+        return {
+            budgets: enabled ? 'on' : 'off',
+            ledger: !enabled ? 'off' : !db ? 'memory' : loaded ? 'read' : 'unreadable',
+            window: { seconds: windowMs / 1000, started_at: iso(w), ends_at: iso(w + windowMs) },
+            other_callers_budget_seconds: limits.has('*') ? limits.get('*') : null,
+            counted_since: iso(startedAt),
+            callers,
+            totals: callers.reduce((t, r) => ({ calls: t.calls + r.calls, seconds: round(t.seconds + r.seconds), refused: t.refused + r.refused }),
+                { calls: 0, seconds: 0, refused: 0 }),
+        };
+    }
+
+    return { admit, claim, within, dispatched, settle, ready, flush, snapshot, report, enabled };
 }
 
 module.exports = { createLocalShare, parseBudgets, callerOf };
