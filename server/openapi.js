@@ -444,7 +444,7 @@ route('get', '/runs/{id}', {
 });
 route('post', '/runs/{id}/cancel', {
     operationId: 'cancelRun', summary: 'Cancel a queued or running run (owner)', tags: ['runs'], security: SERVICE,
-    description: 'ai.run.create.',
+    description: 'ai.run.create. A batch-class run that was not yet sent to the provider is cancelled and not charged (error.detail says so). One already sent to the provider\'s batch cannot be taken back: the answer is 409 run.batch_sent, and the run finishes and is charged.',
     parameters: [path('id', str())],
     responses: { 200: json('The run', { type: 'object', required: ['run'], properties: { run: ref('Run') } }), ...errors([401, 403, 404, 409, 429]) },
 });

@@ -38,6 +38,9 @@ const { buildReceipt } = require('./exchange/receipts');
 const privacy = require('./exchange/privacy');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'cached']);
+// The two answers a cancel of a batch-class run gives: the work was never sent, or it already was.
+const BATCH_UNSENT_DETAIL = 'Cancelled before it was sent to the provider. You were not charged.';
+const BATCH_SENT_DETAIL = 'Already sent to the provider\'s batch, so it cannot be cancelled now. It finishes and is charged.';
 const QUEUE_RETRY_AFTER_S = 5;
 const newRunId = () => `run_${ids.ulid()}`;
 // The runs whose price the API route computes and the run holds on the tier budgets: a deep dive and a video analysis.
@@ -1534,12 +1537,27 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (!row) throw new AiError(404, 'run.not_found', 'no such run');
         assertOwner(row, principal, 'ai.workflow.manage', principalHas);
         if (TERMINAL.has(row.status)) throw new AiError(409, 'run.terminal', `run is already ${row.status}`);
+        // A batch-class run says plainly whether its work already went to the provider. Work never sent leaves
+        // the batch queue (in one statement, so the batcher cannot take it at the same moment) and is not
+        // charged. Work on its way or sent cannot be taken back: the provider charges for it, so the run
+        // goes on, finishes and is charged, and the caller is told so instead of being told it was free.
+        const unsent = await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL RETURNING id").all(id).catch(() => []);
+        const sent = await db.prepare("SELECT id FROM batch_queue WHERE run_id = ? AND job_id IS NOT NULL AND status IN ('queued', 'submitted', 'settling') LIMIT 1").get(id).catch(() => null);
+        if (sent) {
+            await registry.audit(principal.sub, 'run.cancel_refused', 'run', id, { trace, metadata: { from: row.status, reason: 'batch.sent' } });
+            throw new AiError(409, 'run.batch_sent', BATCH_SENT_DETAIL);
+        }
+        const detail = unsent && unsent.length ? BATCH_UNSENT_DETAIL : 'cancelled by caller';
         const h = inflight.get(id);
-        const r = await db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = 'cancelled by caller', finished_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(iso(clock.now()), id);
-        // BA3: a run that has not been handed to a provider yet leaves its batch queue, so the provider is
-        // never given work for a run nobody will read; a submitted one finishes and is charged as it must.
-        await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued'").run(id).catch(() => null);
+        const r = await db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(detail, iso(clock.now()), id);
+        const d = deferred.get(id);
         deferred.delete(id);
+        if (d) {
+            // The run waited for a batch answer that will never come: its hold goes back and its waiters end.
+            if (d.hold && tiers && tiers.release) await tiers.release(d.hold).catch(() => {});
+            d.resolveDone();
+            inflight.delete(id);
+        }
         if (h) {
             h.controller.abort();
             const i = queue.indexOf(id);

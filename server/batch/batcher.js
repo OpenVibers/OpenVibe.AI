@@ -336,7 +336,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             // to the ordinary (background) path now, exactly once.
             const rerouted = await reroutePending('the deadline passed before the provider took the batch');
             const groups = await db.prepare(`SELECT provider, model, COUNT(*) AS n, MIN(created_at) AS oldest
-                FROM batch_queue WHERE status = 'queued' AND deadline_at > ?::timestamptz GROUP BY provider, model`).all(iso());
+                FROM batch_queue WHERE status = 'queued' AND job_id IS NULL AND deadline_at > ?::timestamptz GROUP BY provider, model`).all(iso());
             const sent = [];
             for (const group of groups || []) {
                 const age = clock.now() - new Date(group.oldest).getTime();
@@ -353,18 +353,33 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         }
     }
 
-    /** Send one group to the provider's own batch API, as one file and one batch. */
+    /**
+     * Send one group to the provider's own batch API, as one file and one batch.
+     *
+     * Before anything leaves, each item is claimed for this provider batch (its job_id is set while it is
+     * still 'queued'). A run cancelled first is already gone and is never sent; a run claimed here is on its
+     * way, and cancelling it says so (server/runs.js cancel). Nobody is told work was not sent when it was.
+     */
     async function submitGroup(providerKey, modelKey) {
-        const items = await db.prepare(`SELECT * FROM batch_queue WHERE provider = ? AND model = ? AND status = 'queued'
+        const found = await db.prepare(`SELECT * FROM batch_queue WHERE provider = ? AND model = ? AND status = 'queued' AND job_id IS NULL
             AND deadline_at > ?::timestamptz ORDER BY created_at LIMIT ?`).all(providerKey, modelKey, iso(), Number(settings.maxItemsPerGroup));
-        if (!items || !items.length) return null;
+        if (!found || !found.length) return null;
         const adapter = await adapterFor(providerKey);
         const cfg = batchProviderFor(providerKey, await registry.getProvider(providerKey), env);
         const jobId = `pb_${crypto.randomBytes(10).toString('hex')}`;
-        const payload = items.map((i) => ({ customId: i.id, body: JSON.parse(i.request_body || '{}') }));
         await db.prepare(`INSERT INTO provider_batches (id, provider, model, adapter, status, item_count, discount, created_at, updated_at)
             VALUES (?, ?, ?, ?, 'submitting', ?, ?, ?, ?)`)
-            .run(jobId, providerKey, modelKey, cfg.adapter, items.length, cfg.discount, iso(), iso());
+            .run(jobId, providerKey, modelKey, cfg.adapter, found.length, cfg.discount, iso(), iso());
+        const claimed = await db.prepare(`UPDATE batch_queue SET job_id = ?, updated_at = ?
+            WHERE id IN (${found.map(() => '?').join(',')}) AND status = 'queued' AND job_id IS NULL RETURNING id`)
+            .all(jobId, iso(), ...found.map((i) => i.id));
+        const mine = new Set((claimed || []).map((r) => r.id));
+        const items = found.filter((i) => mine.has(i.id));
+        if (!items.length) {
+            await db.prepare('DELETE FROM provider_batches WHERE id = ?').run(jobId);
+            return null;
+        }
+        const payload = items.map((i) => ({ customId: i.id, body: JSON.parse(i.request_body || '{}') }));
         let submitted;
         try {
             submitted = await adapter.submit({ items: payload, metadata: { display_name: jobId } });
@@ -373,17 +388,14 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             // again later. Nothing is charged and nothing is lost.
             await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ? WHERE id = ?`)
                 .run(String((err && err.code) || 'batch.provider_error').slice(0, 80), String((err && err.message) || '').slice(0, 300), iso(), iso(), jobId);
-            for (const item of items) {
-                await db.prepare(`UPDATE batch_queue SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'queued'`).run(iso(), item.id);
-            }
+            await db.prepare(`UPDATE batch_queue SET job_id = NULL, updated_at = ? WHERE job_id = ? AND status = 'queued'`).run(iso(), jobId);
             log.warn(`[batch] the provider refused a batch: ${String((err && err.message) || err)}`);
             return null;
         }
-        await db.prepare(`UPDATE provider_batches SET status = 'submitted', provider_batch_id = ?, bytes = ?, completion_window = ?, submitted_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ?`)
-            .run(String(submitted.batchId), String(submitted.bytes || 0), adapter.completionWindow || '24h', iso(), iso(), jobId);
-        const placeholders = items.map(() => '?').join(',');
-        await db.prepare(`UPDATE batch_queue SET status = 'submitted', job_id = ?, updated_at = ? WHERE id IN (${placeholders})`)
-            .run(jobId, iso(), ...items.map((i) => i.id));
+        await db.prepare(`UPDATE provider_batches SET status = 'submitted', provider_batch_id = ?, bytes = ?, completion_window = ?, item_count = ?, submitted_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ?`)
+            .run(String(submitted.batchId), String(submitted.bytes || 0), adapter.completionWindow || '24h', items.length, iso(), iso(), jobId);
+        await db.prepare(`UPDATE batch_queue SET status = 'submitted', updated_at = ? WHERE job_id = ? AND status = 'queued'`)
+            .run(iso(), jobId);
         return { job: jobId, provider: providerKey, model: modelKey, items: items.length };
     }
 
@@ -414,8 +426,13 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             // provider's answer is still there, and the run must not wait for ever. An item with no
             // provider batch (a re-route that was interrupted) goes back to 'queued', so the deadline
             // is looked at again instead of waiting for a job that does not exist.
+            const stale = new Date(clock.now() - Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString();
             await db.prepare("UPDATE batch_queue SET status = CASE WHEN job_id IS NULL THEN 'queued' ELSE 'submitted' END, updated_at = ? WHERE status = 'settling' AND updated_at <= ?")
-                .run(iso(), new Date(clock.now() - Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString());
+                .run(iso(), stale);
+            // An item claimed for a send that never finished (the service stopped while it was sending) is
+            // given back to the queue, so it is sent on a later pass instead of waiting for ever.
+            await db.prepare(`UPDATE batch_queue SET job_id = NULL, updated_at = ? WHERE status = 'queued' AND job_id IN (
+                SELECT id FROM provider_batches WHERE status = 'submitting' AND updated_at <= ?::timestamptz)`).run(iso(), stale);
             const job = await claimJob();
             if (!job) return { skipped: 'no batch' };
             const adapter = await adapterFor(job.provider);
@@ -561,7 +578,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
 
     /** The items whose deadline passed before the provider ever took them. */
     async function reroutePending(reason) {
-        const rows = await db.prepare(`SELECT * FROM batch_queue WHERE status = 'queued' AND deadline_at <= ?::timestamptz`).all(iso()).catch(() => []);
+        const rows = await db.prepare(`SELECT * FROM batch_queue WHERE status = 'queued' AND job_id IS NULL AND deadline_at <= ?::timestamptz`).all(iso()).catch(() => []);
         let n = 0;
         for (const item of rows || []) if (await rerouteItem(item, reason, 'queued')) n++;
         return n;
