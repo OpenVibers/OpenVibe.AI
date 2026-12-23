@@ -65,7 +65,7 @@ function clamp(value, min, max, fallback) {
  * The module. `credits` is AI's Credits facade (server/index.js): `credits.enabled` is the live
  * AI_CREDITS flag and `credits.manager` the client to Billing's hold/settle API.
  */
-function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, models = catalog.list() } = {}) {
+function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, models = catalog.list() } = {}) {
     const now = () => clock.now();
     const at = (ms) => new Date(ms).toISOString();
     const byKey = new Map((models || []).map((m) => [m.key, m]));
@@ -278,10 +278,20 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
         // The owner's monthly cap stays on what the GPUs cost (the provisioner checks it on the cost itself).
         let markup = Math.max(0, Math.min(100, Math.trunc(Number(gpuConfig().markup_percent) || 0)));
         // A person whose GPU margin is locked lower (Billing's price book: the prices in force when they joined are the
-        // most they pay) gets the lower one. Unreadable: today's.
+        // most they pay) gets the lower one.
+        let locked = null;
         if (markup > 0 && typeof mgr.lockedMargin === 'function') {
-            const locked = await mgr.lockedMargin({ type: 'user', id: row.subject }, 'ai.gpu').catch(() => null);
+            locked = await mgr.lockedMargin({ type: 'user', id: row.subject }, 'ai.gpu').catch(() => null);
             if (locked != null && locked < markup) markup = Math.max(0, Math.trunc(locked));
+        }
+        // Their prices could not be read (or name no GPU margin): the hold still never goes above the book's current
+        // ai.gpu margin, so a setting left above the book is not charged. No book row or no answer: the setting.
+        if (markup > 0 && locked == null && priceBook && typeof priceBook.ceiling === 'function') {
+            const top = await priceBook.ceiling('ai.gpu').catch(() => null);
+            if (top != null && top >= 0 && top < markup) {
+                log.warn && log.warn(`[own-endpoints] ${row.id}: the GPU margin ${markup} % is above the price book's ${top} %; the hold uses ${Math.trunc(top)} %`);
+                markup = Math.max(0, Math.trunc(top));
+            }
         }
         const costHourly = hourly;
         hourly = money.withMarkup(hourly, markup);
