@@ -407,10 +407,12 @@ receipt and in the answer's `x_openvibe`.
 A gateway (OpenRouter by key, kind or host, or `metadata.gateway: true`) passes the prompt on to providers it picks
 and to the next one when the first fails, so its own declared policy is not theirs. It is private only when its
 record's `metadata.routing` holds `{ zdr: true, data_collection: 'deny' }`, which goes with every call and no offer
-can turn off; otherwise its label is anonymized with retention and training unknown. The same rule decides the
-private preset, private data (`options.private`), a compat `provider.zdr` / `data_collection` request and the
-"prefer no-train" order. An answer on a person's own gateway key is never private by the house record: that call
-carries none of its routing.
+can turn off; otherwise its label is anonymized with retention and training unknown. Only the OpenAI-format adapter
+(kind `openai`) sends that routing, on chat, completions, embeddings and pictures alike, and refuses an audio upload,
+which has no place for it; a gateway of another kind holds nothing. The same rule decides the private preset, private
+data (`options.private`), a compat `provider.zdr` / `data_collection` request and the "prefer no-train" order. An
+answer on a person's own gateway key, by its provider's name or by the endpoint they stored, is never private by the
+house record: that call carries none of its routing.
 
 ## Memory
 
@@ -1068,7 +1070,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Word timing (`live.media.transcribe` with `words: true`): whisper's `-ojf` tokens and Parakeet's token lines become each segment's words with their times; punctuation joins a word without moving its end; one unit per token in Japanese; fillers and control tokens are not words | `test/word-timing.test.js` |
 | `media.analyze` on a real 28 s fixture: signals, scenes and loud moments measured, highlights with evidence, the local model's overview from the facts only; the local model down → extractive and said; paid only with `allow_paid` and a `media.paid` budget, never past it; too little disk refused before downloading | `test/media-analysis.test.js` |
 | Import from a Live snapshot: dry run, holds, idempotent re-run | `test/import.test.js` |
-| A gateway is private only when its routing holds every upstream to `zdr` and `deny`: the catalog label, the private preset, a compat `zdr` request (refused before any call), the private-data fence, the no-train order and a person's own gateway key | `test/gateway-privacy.test.js` |
+| A gateway is private only when its routing holds every upstream to `zdr` and `deny`: the catalog label, the private preset, a compat `zdr` request (refused before any call), the private-data fence, the no-train order, a gateway on another adapter, embeddings and pictures carrying the routing (audio refused), and a person's own key at a gateway's endpoint | `test/gateway-privacy.test.js` |
 | Routing presets: the five built-in ones, a caller's own stored per account and per project, each knob applied (floor, ceiling, max_price, quantization, region, data policy, community), a hard max_price refused before the call with a problem document, every answer's receipt (offer, price, tokens, cache hits, latency, why, fallbacks, privacy label, BYOK at 0 %) in the headers and at `GET /v1/receipts/{id}`, and the Anthropic endpoint and the stream carrying the same receipt | `test/exchange-presets-receipts.test.js` |
 | Capability proposals are valid contracts documents matching what is enforced | `test/proposals.test.js` |
 | The living price book: every listing read in its own shape, the guard refusing an IP literal, a change of 20% or less applied at once, one of more than 20% waiting for the owner and applied only on approval, the change log, the catalog's "price checked" date, the public changelog, the job off under a drill, the book due-based (a restart before the week does not run it, a restart after it does) and two instances at the same moment never both running | `test/price-book.test.js` |

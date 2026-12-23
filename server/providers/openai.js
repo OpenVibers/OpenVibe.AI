@@ -179,6 +179,9 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         if (recordRouting.data_collection === 'deny') merged.data_collection = 'deny';
         return { ...req, routing: merged };
     };
+    // The same routing on the endpoints that do not build a chat body: an embedding or a picture on a gateway goes to
+    // the providers it picks just as a chat does (server/exchange/privacy.js labels the record by this routing).
+    const withRouting = (body) => (recordRouting ? { ...body, provider: { ...recordRouting } } : body);
 
     async function chat(req) {
         // A loose schema goes strict first; refused, it goes as the caller wrote it, then json_object, then prose. A
@@ -217,7 +220,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     }
 
     async function embed(req) {
-        const j = await postJson(`${embedBaseUrl}/embeddings`, headers(), { model: req.model, input: req.input }, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+        const j = await postJson(`${embedBaseUrl}/embeddings`, headers(), withRouting({ model: req.model, input: req.input }), { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
         const vectors = (j.data || []).sort((a, b) => a.index - b.index).map(d => d.embedding);
         const u = j.usage || {};
         return { vectors, model: j.model || req.model, usage: { input: u.prompt_tokens || u.total_tokens || 0, output: 0, cached: 0 } };
@@ -226,6 +229,9 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     async function transcribe(req) {
         if (!req.filePath || !fs.existsSync(req.filePath)) throw new ProviderError('transcription audio file missing', { code: 'provider.input' });
         if (!req.model) throw new ProviderError('transcription model is not configured', { code: 'provider.model' });
+        // An audio upload has no place for the provider's routing: a gateway that promised it (zdr, deny) is not sent
+        // the recording without it. The router moves on to the next offer.
+        if (recordRouting) throw new ProviderError('the provider\'s routing cannot go with an audio upload', { code: 'provider.unsupported' });
         const form = new FormData();
         form.append('file', new Blob([fs.readFileSync(req.filePath)], { type: 'audio/wav' }), path.basename(req.filePath));
         form.append('model', req.model);
@@ -263,7 +269,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         const body = { model, prompt: String(req.prompt || ''), n: Math.max(1, Math.min(Number(req.n) || 1, /^dall-e-3/i.test(model) ? 1 : 4)) };
         if (req.size) body.size = String(req.size);
         if (!/^gpt-image-1/i.test(model)) body.response_format = 'b64_json';
-        const j = await postJson(`${baseUrl}/images/generations`, headers(), body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+        const j = await postJson(`${baseUrl}/images/generations`, headers(), withRouting(body), { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
         const list = (Array.isArray(j.data) ? j.data : []).filter(d => d && (d.b64_json || d.url))
             .map(d => ({ b64: d.b64_json || null, url: d.url || null, revised_prompt: d.revised_prompt || null }));
         if (!list.length) throw new ProviderError('image response has no data', { code: 'provider.output' });

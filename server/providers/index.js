@@ -1890,8 +1890,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0,
                         tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: cost, latency_ms: latency });
                 }
+                // A key stored with a gateway's endpoint (a base_url at OpenRouter on another provider's name): the receipt's
+                // privacy label must not read the house record of that name (server/exchange/privacy.js). Only the fact.
+                const atGateway = exchangePrivacy.isGateway({ kind: cred.provider, base_url: cred.base_url });
                 return { result, provider: cred.providerKey, providerKind: cred.provider, model: result.model || model, fallbackUsed: false, usage, cost, latencyMs: latency, synthetic: false, tried: [],
-                    startedAt: t0, explain: { ...explain, selected: `${cred.provider}/${result.model || model}`, openvibe: ownFacts } };
+                    startedAt: t0, explain: { ...explain, selected: `${cred.provider}/${result.model || model}`, openvibe: ownFacts, ...(atGateway ? { gateway: true } : {}) } };
             } catch (err) {
                 lastErr = err;
                 if (ctx.signal && ctx.signal.aborted) throw new AiError(409, 'run.cancelled', 'run was cancelled');

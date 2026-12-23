@@ -20,8 +20,11 @@
  * A gateway (OpenRouter) is different: it passes the prompt on to providers it picks, and to the next one when the
  * first fails, so its own declared policy says nothing about theirs (provider-privacy-1209.md:33). It is private only
  * when the routing that goes with every call (metadata.routing, which no offer can turn off: providers/openai.js)
- * holds every one of them to zero retention and no data collection: { zdr: true, data_collection: 'deny' }. A
- * person's own gateway key goes without the record's routing, so an answer on it is never private by this record.
+ * holds every one of them to zero retention and no data collection: { zdr: true, data_collection: 'deny' }. Only the
+ * OpenAI-format adapter sends that routing (kind 'openai'); a gateway record of another kind (anthropic, responses,
+ * http) sends none of it, so its routing holds nothing. A person's own gateway key, by the provider's name or by the
+ * endpoint they stored (credential.gateway), goes without the record's routing, so an answer on it is never private by
+ * the house record.
  */
 
 const LABELS = ['private', 'anonymized', 'community'];
@@ -31,6 +34,9 @@ const RANK = { private: 0, anonymized: 1, community: 2 };
 const labelRank = (label) => (RANK[label] === undefined ? RANK.anonymized : RANK[label]);
 /** Does an answer with this label satisfy a requirement? ('community' asks for anything.) */
 const satisfies = (label, required) => labelRank(label) <= labelRank(required);
+
+/** The one provider kind whose adapter sends the record's metadata.routing with every call (providers/openai.js). */
+const ROUTED_KIND = 'openai';
 
 /** Does this record pass prompts on to other providers: OpenRouter by key, kind or host, or metadata.gateway? */
 function isGateway(record) {
@@ -48,8 +54,13 @@ function isGateway(record) {
  * person's own key (credential), which is sent without that routing (providers/index.js executeWithCredential).
  */
 function gatewayUnproven(record, { credential = null } = {}) {
+    // The person's own key at a gateway endpoint (a stored base_url on another provider's name): the house record's
+    // policy is not what answered, and none of its routing went with the call.
+    if (credential && credential.provider !== 'link' && (credential.gateway === true || isGateway({ kind: credential.provider, base_url: credential.base_url }))) return true;
     if (!isGateway(record)) return false;
     if (credential) return true;
+    // Only the OpenAI-format adapter puts the record's routing on the call (providers/openai.js routed()).
+    if (record.kind !== ROUTED_KIND) return true;
     const r = record.metadata && record.metadata.routing;
     const held = Boolean(r && typeof r === 'object' && !Array.isArray(r) && r.zdr === true && r.data_collection === 'deny');
     return !held;

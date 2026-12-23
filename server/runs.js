@@ -1082,7 +1082,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const communityAnswer = Boolean(provider && /^community[:-]/.test(String(provider))) || Boolean(explain && explain.community);
         return communityAnswer
             ? privacy.labelFor({ record: { metadata: { data_policy: { trust: 'community' } } } })
-            : privacy.labelFor({ record, credential: byok ? { provider: credentialProvider } : null });
+            : privacy.labelFor({ record, credential: byok ? { provider: credentialProvider, gateway: Boolean(explain && explain.gateway === true) } : null });
     }
 
     /**
