@@ -327,6 +327,37 @@ t.test('the sheet keeps recommending the category model after a person saves the
  const kind=await store.get(name,{subject:other});
  assert.deepEqual([kind.why,kind.recommended.model],['kind','test/writer']);
 });
+t.test('an image task recommends the owner image model it runs on, before and after a personal choice', async () => {
+ const offer=(provider,price)=>({provider,price:{in:price,out:price}});
+ const catalog={models:async()=>({models:[
+  {canonical:'test/cheap-img',name:'Cheap image',offers:[offer('managed',0.01)]},
+  {canonical:'test/painter',name:'Painter',offers:[offer('managed',2)]},
+ ]})};
+ const registry={...h.registry,listProviders:async()=>[{key:'managed',status:'active',provider_access:'AUTHORIZED_WHOLESALE',metadata:{}}]};
+ const store=createChoices({db:h.db,registry,catalog,ratings:async()=>[],preferences:{get:async()=>null}});
+ const name='blog.post.cover', person='usr_01ARZ3NDEKTSV4RRFFQ69G5FAZ';
+ await store.putDefaults({defaults:[{task:name,value:{signed_out:c('openvibe/auto'),signed_in:c('openvibe/auto'),fallbacks:[],image_model:c('test/painter'),search_engines:[],max_cost_usd:null}}]},'usr_admin');
+ const fresh=await store.get(name,{subject:person});
+ assert.deepEqual([fresh.why,fresh.choice.model,fresh.recommended.model],['owner','test/painter','test/painter'],'Recommended is the model the task runs on');
+ const out=await store.get(name);
+ assert.deepEqual([out.choice.model,out.recommended.model],['test/painter','test/painter'],'signed out too');
+ await store.save(person,name,c('test/cheap-img'));
+ const saved=await store.get(name,{subject:person});
+ assert.deepEqual([saved.why,saved.choice.model,saved.recommended.model],['saved','test/cheap-img','test/painter']);
+});
+t.test('a search task keeps recommending the network engine after a personal choice', async () => {
+ let prefs=null;
+ const store=createChoices({db:h.db,registry:h.registry,ratings:async()=>[],preferences:{get:async()=>prefs}});
+ const person='usr_01ARZ3NDEKTSV4RRFFQ69G5FB0';
+ const fresh=await store.get('search.web',{subject:person});
+ assert.deepEqual([fresh.why,fresh.recommended.model],['builtin','search/wikipedia']);
+ await store.save(person,'search.web',c('search/openverse'));
+ const saved=await store.get('search.web',{subject:person});
+ assert.deepEqual([saved.why,saved.choice.model,saved.recommended.model],['saved','search/openverse','search/wikipedia'],'Recommended is not the person’s own pick');
+ prefs={defaults:{search:'search/commons'}};
+ const kind=await store.get('search.web',{subject:'usr_01ARZ3NDEKTSV4RRFFQ69G5FB1'});
+ assert.deepEqual([kind.why,kind.choice.model,kind.recommended.model],['kind','search/commons','search/wikipedia']);
+});
 
 t.test('finish',async()=>h.stop());
 t.run();
