@@ -84,6 +84,72 @@ t.test('the counter resets at the period boundary: day and month; none never res
     assert.strictEqual((await none.claim('s3', 'p', 'm', { in: 500 }, at(2026, 10, 4) + 800 * DAY)).tokens, 0, 'not past the usage lookback either');
     const terms = createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'none', effective_from: '2027-01-01' }) });
     assert.strictEqual((await terms.claim('s3', 'p', 'm', { in: 500 }, at(2027, 1, 2))).tokens, 100, 'a card with new terms is a new allowance');
+    // Staff read how each allowance resets (plan 260): a 'none' card is a one-time allowance, never a date.
+    const once = (await none.current({ now: at(2026, 10, 5) })).find((r) => r.subject === 's3');
+    assert.deepStrictEqual([once.resets, once.remaining, once.period_end >= 8.64e15], ['never', 0, true]);
+    assert.strictEqual((await month.current({ now: at(2026, 11, 5) })).find((r) => r.subject === 's2').resets, 'month');
+});
+
+t.test('terms-change-bonus: staff read the current period and the effective cap; unknown is explicit', async () => {
+    await clear();
+    const now = at(2026, 10, 4);
+    // The reset period changes from month to day: the month row is no longer what claim() counts.
+    const monthly = createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'month' }) });
+    await monthly.claim('s1', 'p', 'm', { in: 60 }, now);
+    const daily = createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'day' }) });
+    assert.deepStrictEqual(await daily.current({ now: now + 1000 }), [], 'the month row is not shown under the day terms');
+    assert.strictEqual((await daily.claim('s1', 'p', 'm', { in: 30 }, now + 2000)).tokens, 30, 'the day period is a new counter');
+    const [d] = await daily.current({ now: now + 3000 });
+    assert.deepStrictEqual([d.period_start, d.period_end, d.free_used, d.free_allowance, d.remaining, d.resets],
+        [Date.UTC(2026, 9, 4), Date.UTC(2026, 9, 5), 30, 100, 70, 'day']);
+    // A one-time allowance whose effective_from moved: the row of the old terms is not the current one.
+    await clear();
+    await createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'none' }) }).claim('s2', 'p', 'm', { in: 100 }, now);
+    const moved = createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'none', effective_from: '2026-10-01' }) });
+    assert.deepStrictEqual(await moved.current({ now: now + 1000 }), [], 'new terms: nothing used of the new allowance yet');
+    // The kudos bonus is part of the cap claim() applies, so it is part of what staff read.
+    await clear();
+    const kudos = createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'day' }), bonusFor: async () => 40 });
+    assert.strictEqual((await kudos.claim('s3', 'p', 'm', { in: 10, out: 120 }, now)).byKind.out.tokens, 120);
+    const k = Object.fromEntries((await kudos.current({ now: now + 1000 })).map((r) => [r.metric, [r.free_used, r.free_allowance, r.bonus, r.remaining]]));
+    assert.deepStrictEqual(k, { 'input-tokens:m': [10, 100, 0, 90], 'output-tokens:m': [120, 140, 40, 20] });
+    // Unknown, said as unknown: a bonus that cannot be read, a card that is gone, cards that cannot be read.
+    const noBonus = createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'day' }), bonusFor: async () => { throw new Error('community down'); } });
+    const out = (await noBonus.current({ now: now + 1000 })).find((r) => r.metric === 'output-tokens:m');
+    assert.deepStrictEqual([out.free_used, out.free_allowance, out.bonus, out.remaining, out.resets], [120, null, null, null, 'day']);
+    for (const cardsFor of [async () => null, async () => { throw new Error('registry down'); }]) {
+        const rows = await createFreeAllowance(tdb.db, { cardsFor }).current({ now: now + 1000 });
+        assert.deepStrictEqual(rows.map((r) => [r.metric, r.free_used, r.free_allowance, r.remaining, r.resets]),
+            [['input-tokens:m', 10, null, null, 'unknown'], ['output-tokens:m', 120, null, null, 'unknown']]);
+    }
+});
+
+t.test('calendar-switch-and-stale-before-current: staff read the counter claim() counts, and stale rows never fill the limit', async () => {
+    await clear();
+    const daily = createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'day' }) });
+    const monthly = createFreeAllowance(tdb.db, { cardsFor: cardsWith({ free_allowance: 100, reset_period: 'month' }) });
+    // Day to month on the 15th: the row of the 1st (stored period_end the 2nd) is the month's counter claim() locks.
+    await daily.claim('s1', 'p', 'm', { in: 60 }, at(2026, 10, 1));
+    let [r] = await monthly.current({ now: at(2026, 10, 15) });
+    assert.ok(r, 'the counter claim() still counts is shown');
+    assert.deepStrictEqual([r.subject, r.period_start, r.period_end, r.free_used, r.free_allowance, r.remaining, r.resets],
+        ['s1', Date.UTC(2026, 9, 1), Date.UTC(2026, 10, 1), 60, 100, 40, 'month']);
+    assert.strictEqual((await monthly.claim('s1', 'p', 'm', { in: 60 }, at(2026, 10, 15))).tokens, 40, 'claim() counts the same 60');
+    [r] = await monthly.current({ now: at(2026, 10, 15, 13) });
+    assert.deepStrictEqual([r.free_used, r.remaining], [100, 0], 'the console matches the count claim() keeps');
+    // Month to day on the 1st: the month row is the day's counter (same start), read on the day's terms.
+    await clear();
+    await monthly.claim('s9', 'p', 'm', { in: 30 }, at(2026, 10, 1, 1));
+    [r] = await daily.current({ now: at(2026, 10, 1) });
+    assert.deepStrictEqual([r.free_used, r.remaining, r.period_end, r.resets], [30, 70, Date.UTC(2026, 9, 2), 'day']);
+    assert.strictEqual((await daily.claim('s9', 'p', 'm', { in: 100 }, at(2026, 10, 1))).tokens, 70);
+    // Stale rows (month terms, period_end still ahead) sort before the current ones; they never fill the limit.
+    await clear();
+    for (const s of ['a1', 'a2', 'a3']) await monthly.claim(s, 'p', 'm', { in: 10 }, at(2026, 10, 1));
+    for (const s of ['y', 'z']) await daily.claim(s, 'p', 'm', { in: 5 }, at(2026, 10, 4));
+    assert.deepStrictEqual((await daily.current({ now: at(2026, 10, 4), limit: 2 })).map((x) => [x.subject, x.free_used]), [['y', 5], ['z', 5]]);
+    assert.deepStrictEqual((await daily.current({ now: at(2026, 10, 4), limit: 1 })).map((x) => x.subject), ['y'], 'the limit counts current rows');
+    assert.deepStrictEqual((await monthly.current({ now: at(2026, 10, 4) })).map((x) => [x.subject, x.free_used]), [['a1', 10], ['a2', 10], ['a3', 10]]);
 });
 
 t.test('free_allowance 0 (the default) claims nothing and writes nothing', async () => {
@@ -161,6 +227,17 @@ t.test('explain shows the free share on the first run\'s readings and leaves it 
     assert.deepStrictEqual([a.in.idempotency_key, a.in.state, a.in.free_allowance_used], [`ai:${first.id}:0:in`, 'queued', 100]);
     assert.strictEqual(a.out.free_allowance_used, 100);
     assert.ok(!('free_allowance_used' in (await explain(next.id)).in));
+    assert.strictEqual(a.in.delivery, 'held', 'no relay runs here: the reading is kept in AI, not on its way');
+});
+
+t.test('the console usage data names how the allowance resets and where Billing readings are', async () => {
+    const r = await request(h.base, 'GET', '/api/v1/admin/console/usage', { tok: live });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.deepStrictEqual(r.body.free_allowance.map((f) => [f.metric, f.free_used, f.remaining, f.resets]),
+        [['input-tokens:m1', 100, 0, 'day'], ['output-tokens:m1', 100, 0, 'day']]);
+    assert.strictEqual(r.body.billing_readings.delivery, 'held', 'readings are kept, nothing sends them');
+    assert.strictEqual(r.body.billing_readings.counts.queued, (await readings()).length);
+    assert.deepStrictEqual(r.body.panels, { billing_readings: 'ok', free_allowance: 'ok' });
 });
 
 t.test('shutdown', async () => { usageSamples._reset(); await h.stop(); await seam.close(); });
