@@ -74,6 +74,14 @@ t.test('Services lists AI\'s batches as ai.batch metadata, and no name finds one
         assert.strictEqual(bad.status, 400, 'a malformed project is refused');
         const badCursor = await request(h.base, 'GET', '/api/v1/resources?cursor=forged', { tok: reader });
         assert.strictEqual(badCursor.status, 400, 'a cursor this index did not issue is refused');
+        // A filter given twice or as an object is refused, never dropped: dropping it would widen a scoped read to
+        // every account's batches.
+        for (const q of [`owner=${PERSON}&owner=${PERSON}`, `owner[id]=${PERSON}`, `project=${PROJECT}&project=${PROJECT}`,
+            `project[]=${PROJECT}`, 'kind=ai.run&kind=ai.run', 'limit=1&limit=1', 'cursor[a]=b']) {
+            const got = await request(h.base, 'GET', `/api/v1/resources?${q}`, { tok: reader });
+            assert.strictEqual(got.status, 400, `?${q}: 400 (${got.status})`);
+            assert.doesNotMatch(got.text, /bat_0{23}/, `?${q} lists no batch`);
+        }
 
         // Paging: limit 2, then the cursor carries on where it stopped.
         const first = await request(h.base, 'GET', '/api/v1/resources?limit=2', { tok: reader });
@@ -112,6 +120,21 @@ t.test('only a first-party token with ai.resource.read reads the index', async (
         const asApp = await request(h.base, 'GET', '/api/v1/resources', { tok: app });
         assert.ok(asApp.status === 401 || asApp.status === 403, `an app token is refused (${asApp.status})`);
         assert.doesNotMatch(asApp.text, /bat_0{23}/, 'and sees no batch');
+        // ai.resource.read is first-party: a module, an agent acting for one person, or a link is not a first-party
+        // service, so none of them reads every account's batches even when the token carries the capability.
+        const ULID = '01J8Z3Q4R5S6T7V8W9X0Y1Z2F6';
+        for (const [sub, actorType, extra] of [
+            [`mod:mod_${ULID}`, 'mod', {}],
+            [`agent:agt_${ULID}`, 'agent', { project_id: PROJECT, env: 'production', on_behalf_of: PERSON }],
+            [`link:lnk_${ULID}`, 'link', {}],
+        ]) {
+            const tok = token('x', ['ai.resource.read'], { sub, actorType, extra });
+            for (const path of ['/api/v1/resources', '/api/v1/resources/anything']) {
+                const got = await request(h.base, 'GET', path, { tok });
+                assert.strictEqual(got.status, 403, `${sub.split(':')[0]} token on ${path}: 403 (${got.status} ${got.text})`);
+                assert.doesNotMatch(got.text, /bat_0{23}/, `${sub.split(':')[0]} token sees no batch`);
+            }
+        }
     } finally { await h.stop(); }
 });
 

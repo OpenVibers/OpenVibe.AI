@@ -53,8 +53,12 @@ function decodeCursor(raw) {
     return Array.isArray(v) && v.length === 2 && v[0] === KIND && typeof v[1] === 'string' && encodeCursor(v[1]) === raw ? v[1] : null;
 }
 
-/** The query's filters, or { error }. */
+const FILTERS = ['project', 'owner', 'kind', 'cursor', 'limit'];
+
+/** The query's filters, or { error }. A filter given twice or as an object is refused, never dropped. */
 function filtersOf(q) {
+    const repeated = FILTERS.find((k) => q[k] !== undefined && typeof q[k] !== 'string');
+    if (repeated) return { error: `${repeated} must be given once, as a plain value` };
     const str = (k) => (typeof q[k] === 'string' && q[k] !== '' ? q[k] : null);
     const project = str('project');
     if (project && !PROJECT_RE.test(project)) return { error: 'project must be a prj_ id' };
@@ -82,7 +86,13 @@ function filtersOf(q) {
 
 function resourcesRouter({ db, auth, log = console }) {
     const r = express.Router();
-    const guard = auth.requireCap('ai.resource.read');
+    const capGuard = auth.requireCap('ai.resource.read');
+    // ai.resource.read is first-party: the index spans every account, so only a svc: service token reads it.
+    // requireCap already refuses an app token; a module, an agent acting for one person or a link is refused here.
+    const guard = [capGuard, (req, res, next) => {
+        if (/^svc:/.test(String((req.principal && req.principal.sub) || ''))) return next();
+        return sendError(res, new AiError(403, 'capability.denied', 'ai.resource.read is first-party: only a svc: service token reads the index'), req.ov, log);
+    }];
 
     r.get('/api/v1/resources', guard, async (req, res) => {
         try {
