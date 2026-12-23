@@ -34,6 +34,15 @@
  */
 const crypto = require('crypto');
 const { ProviderError } = require('./common');
+const { readCapped, LIMITS } = require('../capped-body');
+
+/** A provider's audio, whole, or a provider.output error once it passes the set limit (plan 238). */
+async function audioOf(res, who) {
+    try { return await readCapped(res, LIMITS.providerAudio); } catch (err) {
+        if (err && err.code === 'body.too_large') throw new ProviderError(`${who} answered more than ${LIMITS.providerAudio} bytes of audio`, { status: res.status, code: 'provider.output' });
+        throw err;
+    }
+}
 
 const GOOGLE_ENDPOINT = 'https://texttospeech.googleapis.com/v1/text:synthesize';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -288,7 +297,7 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             const url = pollyBase ? `${pollyBase}/v1/speech` : `https://${host}/v1/speech`;
             const res = await fetchImpl(url, { method: 'POST', headers,
                 body, signal: signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal });
-            const buf = Buffer.from(await res.arrayBuffer());
+            const buf = await audioOf(res, 'polly');
             if (!res.ok) throw new ProviderError(`polly HTTP ${res.status}: ${buf.toString('utf8').slice(0, 300)}`,
                 { status: res.status, code: res.status === 429 ? 'provider.rate_limited' : res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http' });
             return { audio: buf, mimeType: f.mime };
@@ -362,7 +371,7 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             const raw = await res.text().catch(() => '');
             throw new ProviderError(`elevenlabs HTTP ${res.status}: ${raw.slice(0, 300)}`, { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http' });
         }
-        return { audio: Buffer.from(await res.arrayBuffer()), mimeType: f.mime };
+        return { audio: await audioOf(res, 'elevenlabs'), mimeType: f.mime };
     }
 
     /**
