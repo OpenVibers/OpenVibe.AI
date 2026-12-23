@@ -52,13 +52,51 @@ const MESSAGE_MAX = 500;
 const AUTH_HEADER = /^(authorization|proxy-authorization|x-api-key|x-goog-api-key|api-key)$/i;
 const TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$/;
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-// Credential shapes that are not the key itself but still part of one: a provider's masked echo (sk-proj-****abcd),
-// a bearer token, a key in a query string.
+// Credential shapes that are not the key itself but still part of one: a provider's masked echo (sk-proj-****abcd,
+// maskedEchoes below), a bearer token, a key in a query string. They run over the whole upstream text (up to 8 MB from a
+// person's own endpoint), so each must take linear time.
 const CREDENTIAL_SHAPES = [
-    [/\b(?:sk|rk|pk|ak)-[A-Za-z0-9_-]*\*{3,}[A-Za-z0-9_*-]*/g, REDACTED],
     [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`],
     [/([?&](?:key|api_key|apikey|access_token|token)=)[^&\s"'<>]+/gi, `$1${REDACTED}`],
 ];
+
+// Character classes by code: [A-Za-z0-9_] is a word character, a key's visible part adds '-', the tail adds '*'.
+const isWord = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+const isEchoBody = (c) => isWord(c) || c === 45;
+const isEchoTail = (c) => isEchoBody(c) || c === 42;
+// The prefix of a masked echo: sk-, rk-, pk- or ak- (s, r, p, a, then k and '-').
+const isEchoPrefix = (t, q) => t.charCodeAt(q + 1) === 107 && t.charCodeAt(q + 2) === 45 && [115, 114, 112, 97].includes(t.charCodeAt(q));
+
+/**
+ * A provider's masked echo of a key replaced by [redacted]: what /\b(?:sk|rk|pk|ak)-[A-Za-z0-9_-]*\*{3,}[A-Za-z0-9_*-]*\/g
+ * replaces, found from the stars instead of from every "sk-". As a regular expression it was tried again from each
+ * "sk-" to the end of the run, so a page of "sk-sk-sk-…" took quadratic time (200 KB held the event loop for 9 seconds,
+ * and a person's own endpoint may answer 8 MB). Here each stretch between two runs of stars is walked a bounded number
+ * of times.
+ */
+function maskedEchoes(t) {
+    let out = '';
+    let from = 0;   // copied to out up to here
+    let at = 0;     // where the next run of stars is looked for
+    for (let s = t.indexOf('***', at); s !== -1; s = t.indexOf('***', at)) {
+        let r = s;
+        while (r > at && isEchoBody(t.charCodeAt(r - 1))) r--;   // the run of key characters right before the stars
+        let p = -1;
+        for (let q = r; q + 3 <= s; q++) {
+            if (isEchoPrefix(t, q) && (q === 0 || !isWord(t.charCodeAt(q - 1)))) { p = q; break; }
+        }
+        let e = s;
+        if (p === -1) {
+            while (e < t.length && t.charCodeAt(e) === 42) e++;   // no echo ends in these stars: look past them
+        } else {
+            while (e < t.length && isEchoTail(t.charCodeAt(e))) e++;
+            out += t.slice(from, p) + REDACTED;
+            from = e;
+        }
+        at = e;
+    }
+    return from === 0 ? t : out + t.slice(from);
+}
 
 /** The credentials a request carries in its headers: the values of its auth headers, without the scheme. */
 function secretsOf(headers) {
@@ -97,6 +135,7 @@ function redact(text, secrets) {
         if (!t.includes(secret)) continue;
         t = secret.length >= 8 ? t.split(secret).join(REDACTED) : t.replace(alone(secret), REDACTED);
     }
+    t = maskedEchoes(t);
     for (const [shape, by] of CREDENTIAL_SHAPES) t = t.replace(shape, by);
     return t;
 }

@@ -323,4 +323,24 @@ t.test('canonical app refusals and typed upstream outcomes across adapters, fail
     assert.equal(detailed.message, 'the provider refused');
 });
 
+t.test('a hostile refusal page is redacted in linear time (a person\'s own endpoint may answer 8 MB)', async () => {
+    // The masked-echo shape ran as /\b(?:sk|rk|pk|ak)-[A-Za-z0-9_-]*\*{3,}…/ over the whole upstream text and was tried
+    // again from every "sk-" to the end of the run: 120 KB of "sk-sk-…" held the event loop for seconds (quadratic),
+    // where the release before took a millisecond. It must stay linear, and still redact a masked echo.
+    const masked = `sk-proj-****************${KEY.slice(-4)}`;
+    const flood = 'sk-'.repeat(40000);
+    const provider = (payload) => createOpenAiProvider({ key: 'own', kind: 'openai', capabilities: ['chat'] }, { apiKey: KEY, fetchImpl: answer(400, payload) });
+    for (const [label, payload] of [['page', `Incorrect API key provided: ${masked} ${flood}`], ['json', { error: { message: `Incorrect API key provided: ${masked} ${flood}`, code: 'invalid_api_key' } }]]) {
+        const t0 = Date.now();
+        const e = await provider(payload).chat(req()).catch(x => x);
+        const took = Date.now() - t0;
+        assert.ok(e instanceof ProviderError, `${label}: ${e}`);
+        assert.ok(took < 1500, `${label}: a 120 KB refusal took ${took} ms to redact`);
+        assert.ok(!everything(e).includes(masked) && !everything(e).includes(KEY), `${label}: kept the masked key`);
+        assert.ok(e.message.includes('Incorrect API key provided: [redacted]'), `${label}: ${e.message.slice(0, 80)}`);
+        assert.ok(e.message.length <= 510, `${label}: the message is cut`);
+        assert.equal(classifyFailure(e).class, 'auth', label);
+    }
+});
+
 t.run();
