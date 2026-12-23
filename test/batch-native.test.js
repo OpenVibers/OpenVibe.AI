@@ -171,11 +171,11 @@ t.test('a full group is submitted to the provider as one batch', async () => {
 
 t.test('an old group is submitted even when it is not full', async () => {
     const stub = await stubProvider();
-    const h = await bootWith(stub, { AI_BATCH_NATIVE_MAX_AGE_MS: '1000' });
+    const h = await bootWith(stub);
     try {
         const item = await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'shared', model: MODEL, prompt: 'lonely' });
-        // The group is one minute old: old enough to be sent.
-        await h.db.prepare('UPDATE batch_queue SET created_at = ? WHERE id = ?').run(new Date(Date.now() - 60000).toISOString(), item.id);
+        // The group is two minutes old: past the shared boot's one-minute age limit.
+        await h.db.prepare('UPDATE batch_queue SET created_at = ? WHERE id = ?').run(new Date(Date.now() - 120000).toISOString(), item.id);
         const res = await h.batcher.submitOnce();
         assert.strictEqual(res.sent, 1);
         assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/batches').length, 1);

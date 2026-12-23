@@ -3,7 +3,7 @@
  * fetch() for a base URL a person chose (their own provider key, server/credentials.js): https only, no
  * credentials in the URL, no IP-literal hosts, and the connection goes only to public unicast addresses, checked
  * at connect time (fetcher.js safeLookup), so a DNS answer cannot point it inside the network. No redirects; a
- * response is capped at 8 MB. Returns a standard Response, which is all the provider adapters use.
+ * response is capped at 8 MB (a larger declared Content-Length is refused before its body is read). Returns a standard Response, which is all the provider adapters use.
  */
 const https = require('https');
 const net = require('net');
@@ -52,6 +52,13 @@ function guardedFetch(input, init = {}) {
         if (signal) { if (signal.aborted) return onAbort(); signal.addEventListener('abort', onAbort, { once: true }); }
         req.on('error', (err) => { if (signal) signal.removeEventListener('abort', onAbort); reject(err); });
         req.on('response', (res) => {
+            // A declared size past the cap is refused at the headers, before any of the body is read.
+            const declared = Number(res.headers && res.headers['content-length']);
+            if (Number.isFinite(declared) && declared > MAX_BYTES) {
+                if (signal) signal.removeEventListener('abort', onAbort);
+                res.destroy(); req.destroy();
+                return reject(new Error('response too large'));
+            }
             if (init.stream === true && res.statusCode >= 200 && res.statusCode < 300) {
                 // A streamed answer: hand the body over as it arrives, still capped at MAX_BYTES.
                 if (signal) signal.removeEventListener('abort', onAbort);
