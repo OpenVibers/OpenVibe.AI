@@ -149,7 +149,9 @@ function resetCaptureDecoders() {
 
 function captureWrite(which, chunk, encoding, cb) {
     if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-    if (ended(fileContext.getStore())) {
+    const store = fileContext.getStore();
+    // An ended file's output, or the running file's after its process.exit, is never written in its own process.
+    if (ended(store) || (store && store === current && store.exitRequested)) {
         if (typeof cb === 'function') process.nextTick(cb);
         return true;
     }
@@ -171,9 +173,14 @@ function patchExit() {
             // without touching the running file.
             if (ended(owner)) throw new ExitSignal(owner);
             if (!current) return realExit.apply(process, arguments);
+            // Node's process.exit never returns, so its first call fixes the file's status. Here the unwind
+            // reaches the file's own catch and finally blocks (`.catch((e) => { console.error(e);
+            // process.exit(1); })` after a suite's process.exit(0)): a later call only unwinds again.
+            if (current.exitRequested) throw new ExitSignal(current);
             // As Node's process.exit: an argument becomes process.exitCode (validated by its setter).
             if (arguments.length !== 0) process.exitCode = code;
             current.exitRequested = true;
+            current.exitStatus = process.exitCode;
             throw new ExitSignal(current);
         };
     }
@@ -308,8 +315,13 @@ function removeFileBeforeExitListeners() {
 function finish(kind, extra = '') {
     if (!current) return;
     const run = current;
-    // A file that caught the ExitSignal of its process.exit still ended by that call.
-    if (kind === 'natural' && run.exitRequested) kind = 'explicit';
+    // A file that called process.exit ended by that call, with the status it had then: what its code did
+    // after it (set process.exitCode, threw, caught the ExitSignal and drained) never runs in its own process.
+    if (run.exitRequested) {
+        kind = 'explicit';
+        extra = '';
+        process.exitCode = run.exitStatus;
+    }
     run.phase = 'finalizing';
     current = null;
     if (extra) capture += extra;

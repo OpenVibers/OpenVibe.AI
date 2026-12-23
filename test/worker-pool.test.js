@@ -221,4 +221,37 @@ assertMatchesNode('exit status as in Node', {
     'm08-natural-reject-handled-later.test.js': 0,
 });
 
+// (7) The first process.exit ends the file with the status it had then, as in Node, where nothing after it
+// runs. Here the unwind reaches the file's own catch and finally blocks: the suites' `(async () => { await
+// t.run(); })().catch((err) => { console.error(err); process.exit(1); })` after t.run()'s process.exit(0)
+// failed config.test.js and six more on aa11393. A later process.exit, process.exitCode, throw or line of
+// output there must change neither the status nor the report.
+{
+    const r = assertMatchesNode('the first process.exit decides', {
+        'p01-async-exit0-catch-exit1.test.js': `'use strict';\n(async () => { await null; console.log('P01_RAN'); process.exit(0); })().catch((err) => { console.error(err); process.exit(1); });\n`,
+        'p02-async-exit0-catch-exitcode1.test.js': `'use strict';\n(async () => { await null; process.exit(0); })().catch((err) => { console.error(err); process.exitCode = 1; });\n`,
+        'p03-sync-exit0-caught-exit2.test.js': `'use strict';\ntry { process.exit(0); } catch { process.exit(2); }\n`,
+        'p04-finally-exit1.test.js': `'use strict';\n(async () => { try { await null; process.exit(0); } finally { process.exit(1); } })();\n`,
+        'p05-catch-throws.test.js': `'use strict';\n(async () => { await null; process.exit(0); })().catch(() => { throw new Error('P05_AFTER_EXIT'); });\n`,
+        'p06-catch-timer-sets-code.test.js': `'use strict';\n(async () => { await null; process.exit(0); })().catch(() => { setTimeout(() => { process.exitCode = 1; }, 0); });\n`,
+        'p07-exit3-catch-exit0.test.js': `'use strict';\n(async () => { await null; process.exit(3); })().catch((err) => { console.error('P07_AFTER_EXIT', err); process.exit(0); });\n`,
+        'p08-exit-listener-sees-first.test.js': `'use strict';\nprocess.on('exit', (code) => { if (code !== 0) process.exitCode = 8; });\n(async () => { await null; process.exit(0); })().catch(() => process.exit(1));\n`,
+        'p09-exitcode-then-exit-noarg.test.js': `'use strict';\nprocess.exitCode = 5;\n(async () => { await null; process.exit(); })().catch(() => { process.exitCode = 0; process.exit(0); });\n`,
+        'p10-healthy.test.js': `'use strict';\nconsole.log('P10_HEALTHY');\n`,
+    }, {
+        'p01-async-exit0-catch-exit1.test.js': 0,
+        'p02-async-exit0-catch-exitcode1.test.js': 0,
+        'p03-sync-exit0-caught-exit2.test.js': 0,
+        'p04-finally-exit1.test.js': 0,
+        'p05-catch-throws.test.js': 0,
+        'p06-catch-timer-sets-code.test.js': 0,
+        'p07-exit3-catch-exit0.test.js': 3,
+        'p08-exit-listener-sees-first.test.js': 0,
+        'p09-exitcode-then-exit-noarg.test.js': 5,
+        'p10-healthy.test.js': 0,
+    });
+    assert.match(r.output, /8\/10 test files passed/);
+    for (const after of ['ExitSignal', 'P05_AFTER_EXIT', 'P07_AFTER_EXIT']) assert.ok(!r.output.includes(after), `${after} is output from after process.exit\n${r.output}`);
+}
+
 console.log('worker-pool: beforeExit drains, exit-listener work ownership and exit status match stock Node');
