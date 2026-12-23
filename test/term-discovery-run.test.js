@@ -3,7 +3,7 @@
 // data_policy: 'private' keeps the run on a private offer, and one deterministic idempotency key per revision reuses
 // the same queued/running run instead of starting a second one.
 const assert = require('assert');
-const { boot, request, token, suite } = require('./helpers');
+const { boot, request, token, suite, silent } = require('./helpers');
 
 const t = suite('term-discovery-run');
 const CAP = token('network', ['ai.run.create', 'ai.run.read'], { sub: 'svc:network', ns: ['network.*'] });
@@ -180,7 +180,10 @@ t.test('recovery rechecks workflow access and refuses archived versions and orph
     const childId = child.body.run.id;
     assert.strictEqual((await request(h.base, 'POST', `/api/v1/runs/${childId}/cancel`, { tok: CAP })).body.run.status, 'cancelled');
 
-    // Simulate retention removing the original run (and its budget row) while the recovery child survives.
+    // Simulate retention removing the original run (and its budget row) while the recovery child survives. A cancelled
+    // run stays tracked in memory until its (slow) provider call returns; retention only ever removes long-finished
+    // runs, so let both end first, or a later test finds a tracked run whose row this one deleted.
+    await Promise.all([id, childId].map((x) => h.runs.inflight.get(x)?.promise));
     await h.db.prepare("UPDATE runs SET finished_at = '2000-01-01T00:00:00Z' WHERE id = ?").run(id);
     await h.runs.prune(30);
     assert.strictEqual(await h.db.prepare('SELECT 1 AS x FROM runs WHERE id = ?').get(id), undefined, 'the original run was pruned');
@@ -218,6 +221,14 @@ const cancelledRun = async (body) => {
     }
 };
 
+// DDL for the test only. On PostgreSQL (npm run test:pg) the service's runtime role may only read and write rows, so
+// the statements run as the schema's owner (h.testdb.directUrl); PGlite's single handle is the owner already.
+async function asOwner(sql) {
+    if (!h.testdb.directUrl) return await h.db.exec(sql);
+    const owner = require('openvibe-sdk/db').createDb({ url: h.testdb.directUrl, service: 'ai-test-owner', max: 1, log: silent });
+    try { await owner.exec(sql); } finally { await owner.close(); }
+}
+
 // An earlier test made a retaining v2 the active version: the tests below name the no-retention v1.
 t.test('a recovery whose transaction rolls back leaves no tracked input, no tier hold and no used budget', async () => {
     const input = { site: 'blog', url: 'https://openvibe.blog/p/rollback', revision: 'rev-rb1', title: 'Rollback', text: 'ROLLBACK PAGE TEXT WebRTC' };
@@ -225,9 +236,9 @@ t.test('a recovery whose transaction rolls back leaves no tracked input, no tier
     const holds = watchHolds();
     // A deferred constraint trigger refuses the recovery row at COMMIT: create() has returned inside the transaction,
     // and only then does the transaction roll back.
-    await h.db.exec(`CREATE FUNCTION ov_test_refuse_recovery() RETURNS trigger LANGUAGE plpgsql AS $f$
+    await asOwner(`CREATE FUNCTION ov_test_refuse_recovery() RETURNS trigger LANGUAGE plpgsql AS $f$
         BEGIN IF NEW.retry_of = '${oldId}' THEN RAISE EXCEPTION 'test: recovery commit refused'; END IF; RETURN NEW; END $f$`);
-    await h.db.exec(`CREATE CONSTRAINT TRIGGER ov_test_refuse_recovery AFTER INSERT ON runs DEFERRABLE INITIALLY DEFERRED
+    await asOwner(`CREATE CONSTRAINT TRIGGER ov_test_refuse_recovery AFTER INSERT ON runs DEFERRABLE INITIALLY DEFERRED
         FOR EACH ROW EXECUTE FUNCTION ov_test_refuse_recovery()`);
     try {
         const refused = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input } });
@@ -241,8 +252,8 @@ t.test('a recovery whose transaction rolls back leaves no tracked input, no tier
         assert.ok(!holds.open.has(tried[0]), 'the rolled-back recovery gave its tier hold back');
         assert.strictEqual(await h.db.prepare('SELECT used FROM run_recovery_budgets WHERE root_id = ?').get(oldId), undefined, 'the recovery budget is not used');
     } finally {
-        await h.db.exec('DROP TRIGGER ov_test_refuse_recovery ON runs');
-        await h.db.exec('DROP FUNCTION ov_test_refuse_recovery()');
+        await asOwner('DROP TRIGGER ov_test_refuse_recovery ON runs');
+        await asOwner('DROP FUNCTION ov_test_refuse_recovery()');
         holds.restore();
     }
     const recovered = await request(h.base, 'POST', `/api/v1/runs/${oldId}/retry?wait=10000`, { tok: CAP, body: { input } });
