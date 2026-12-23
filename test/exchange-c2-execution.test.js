@@ -163,6 +163,24 @@ const { createKeys } = require('../server/platform/keys');
             body: { model: 'openvibe/private', provider: {}, messages: body.messages } });
         assert.equal(own.status, 404, own.text);
         assert.equal(seen.length, beforePrivate, 'openvibe/private never reaches an external provider');
+        // A price ceiling holds against the rate the run is metered on (12-23): a paid row that names only out_per_mtok 1
+        // is metered on the flat rates (rate-cards.js buildCards), so a $1/M completion ceiling refuses it before any call.
+        assert.equal((await request(h.base, 'POST', '/api/v1/providers', { tok: svc, body: {
+            key: 'paidout', kind: 'openai', base_url: `http://127.0.0.1:${upstream.address().port}/v1`, auth_mode: 'none',
+            capabilities: ['chat', 'complete'], default_model: 'outonly', provider_access: 'OWN_DEPLOYMENT',
+        } })).status, 201);
+        assert.equal((await request(h.base, 'POST', '/api/v1/models', { tok: svc, body: {
+            provider_key: 'paidout', model_key: 'outonly', type: 'chat', status: 'active', context_window: 8192, max_output: 4096,
+            supports: { streaming: true }, cost: { out_per_mtok: 1 }, metadata: { org: 'fixture', model: 'outonly' },
+        } })).status, 201);
+        const metered = Number((await h.pool.priceFor('paidout', 'outonly')).out);
+        assert.ok(metered > 1, 'the run is metered above the row\'s $1/M');
+        const ceilingKey = await keys.create(owner, { name: 'ceiling', monthly_cap_usd: 1, allowed_models: [] });
+        const beforeCeiling = seen.length;
+        const ceiling = await request(h.base, 'POST', '/v1/chat/completions', { tok: ceilingKey.secret,
+            body: { model: 'paidout/outonly', provider: { max_price: { completion: 1 } }, messages: body.messages } });
+        assert.equal(ceiling.status, 503, ceiling.text);
+        assert.equal(seen.length, beforeCeiling, 'an offer metered above the ceiling is never called');
         console.log('exchange-c2-execution: ok');
     } finally { await h.close(); upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve)); }
 })().catch(err => { console.error(err); process.exitCode = 1; });

@@ -952,6 +952,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const p = await registry.getProvider(providerKey);
         if (!p || isFreeProvider(p)) return null;
         const row = model ? await registry.getModel(providerKey, model) : null;
+        return cardsOf(p, row, model, { supply });
+    }
+    /** rateCardsFor for a provider record and model row the caller already has. */
+    function cardsOf(p, row, model, { supply = false } = {}) {
+        if (!p || isFreeProvider(p)) return null;
+        const providerKey = p.key;
         const markup = supply ? 0 : (Number(p.metadata && p.metadata.markup_percent) || 0);
         const override = !supply && row && row.metadata && row.metadata.owner_override && row.metadata.owner_override.cost;
         const baseCost = row ? { ...row.cost, ...(override || {}) } : null;
@@ -1661,7 +1667,15 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             ));
             const card = d.row ? modelCatalog.retailRate(d.row, d.record) : null;
             const usd = (nano) => (nano == null ? null : Number(nano) / 1e9);
-            return { priceIn: usd(card?.input_nano_usd_per_m), priceOut: usd(card?.output_nano_usd_per_m), training: privacy.training,
+            // The run is metered on rateCardsFor's cards (publishUsage, the run's cost_usd an Exchange key settles on),
+            // which take the row's price only when it names an input rate and otherwise AI_PRICING_JSON or the flat
+            // rates. A side is held at the higher of the two cards, so a ceiling holds against either charge (12-23: a
+            // row with only out_per_mtok 1 passed a $1/M completion ceiling and was metered at the $15/M flat rate).
+            // A side the Balance card does not price stays unknown, as before.
+            const metered = d.record ? cardsOf(d.record, d.row, c.model) : null;
+            const billed = (retail, side) => (retail == null ? null
+                : metered ? Math.max(retail, Number(metered[side].unit_price_usd) || 0) : retail);
+            return { priceIn: billed(usd(card?.input_nano_usd_per_m), 'in'), priceOut: billed(usd(card?.output_nano_usd_per_m), 'out'), training: privacy.training,
                 retention: privacy.retention, latency: metrics?.ttft_ms, throughput: metrics?.decode_tps,
                 quality: rating ? Number(rating.rating) : null };
         };

@@ -49,7 +49,7 @@ const { boot, token, ALL } = require('./helpers');
             // Resellable, but no key is configured: dispatch skips it (no_credentials).
             { key: 'nokey-fixture', kind: 'openai', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_PREVIEW_TEST_ABSENT_KEY', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
         ];
-        const chat = (provider_key, model_key, extra = {}) => ({ provider_key, model_key, type: 'chat', status: 'active', metadata: {}, cost: {}, ...extra });
+        const chat = (provider_key, model_key, extra = {}) => ({ provider_key, model_key, type: 'chat', status: 'active', supports: {}, metadata: {}, cost: {}, ...extra });
         h.registry.listModels = async () => [
             ...['public-fixture', 'hidden-fixture', 'restricted-fixture', 'byok-fixture', 'unverified-fixture'].map((p) => chat(p, p + '-model', { cost: { in_per_mtok: 1, out_per_mtok: 2 } })),
             ...[{ hidden: true }, { provider_access: 'RESTRICTED' }, { provider_access: 'CUSTOMER_BYOK' }].map((metadata, i) => chat('public-fixture', 'private-model-' + i, { metadata })),
@@ -184,6 +184,43 @@ const { boot, token, ALL } = require('./helpers');
         assert.deepEqual([ceiling.candidates, ceiling.empty_reason, ceiling.excluded], [[], 'provider_policy', [{ ...slow, reason: 'provider.max_price' }]], 'a $1.50/M ceiling refuses an offer billed at $2/M');
         const billed = await previewOf({ model: 'margin-fixture/slow-model', provider: { max_price: { prompt: 2, completion: 2 } } });
         assert.deepEqual(billed.candidates, [slow], 'a ceiling at the billed rate admits it');
+        // (5) Review of 12-23. The owner's chat order is what the run may attempt: only its choices, in its order.
+        const getRoute = h.registry.getRoute;
+        const ownerOrder = (pinned) => {
+            h.registry.getRoute = async (routeKey, ...rest) => (routeKey === 'provider-order.chat'
+                ? { key: routeKey, version: 1, status: 'active', pinned, options: { provider_order: true } }
+                : getRoute(routeKey, ...rest));
+        };
+        try {
+            ownerOrder([quick]);
+            const outside = await previewOf({ model: 'margin-fixture/slow-model' });
+            assert.deepEqual([outside.candidates, outside.empty_reason, JSON.stringify(outside).includes('quick-model')], [[], 'unavailable', false], 'a pin outside the owner order is never attempted');
+            assert.deepEqual((await previewOf({ model: 'openvibe/auto' })).candidates, [quick], 'Auto keeps only the owner order\'s choices');
+            ownerOrder([quick, slow]);
+            assert.deepEqual((await previewOf({ model: 'openvibe/auto' })).candidates, [quick, slow], 'in the owner order\'s order');
+        } finally { h.registry.getRoute = getRoute; }
+        assert.deepEqual((await previewOf({ model: 'openvibe/auto' })).candidates, [slow, quick], 'an order that is off changes nothing');
+        // An exact primary is the endpoints' pin, checked before routing: its fallback is never reached.
+        const exactMissing = { model: 'nobody/none@v1', models: ['margin-fixture/quick-model'] };
+        const catalogOff = await previewOf(exactMissing);
+        assert.deepEqual([catalogOff.candidates, catalogOff.empty_reason], [[], 'unavailable'], 'catalog off: an exact id is the run\'s 400');
+        h.config.modelCatalog.enabled = true;
+        try {
+            const missing = await previewOf(exactMissing);
+            assert.deepEqual([missing.candidates, missing.empty_reason, missing.requested.models], [[], 'model_not_found', [{ dynamic: false, found: false }, { dynamic: false, found: true }]], 'catalog on: a missing exact primary is the run\'s 404, not its fallback');
+            assert.deepEqual((await previewOf({ model: 'nobody/none', models: ['margin-fixture/quick-model'] })).candidates, [quick], 'a missing non-exact primary still falls back');
+        } finally { h.config.modelCatalog.enabled = false; }
+        // A ceiling holds against the rate the run is metered on: a row with no input rate is metered on the flat rates.
+        h.registry.listProviders = async () => [
+            { key: 'paid-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
+        ];
+        h.registry.listModels = async () => [chat('paid-fixture', 'outonly-model', { cost: { out_per_mtok: 1 } })];
+        const outonly = { provider: 'paid-fixture', model: 'outonly-model' };
+        const flat = h.config.pricing.outputPerMtok;
+        assert.ok(flat > 1, 'the flat output rate is above the row\'s $1/M');
+        const under = await previewOf({ model: 'paid-fixture/outonly-model', provider: { max_price: { completion: 1 } } });
+        assert.deepEqual([under.candidates, under.empty_reason, under.excluded], [[], 'provider_policy', [{ ...outonly, reason: 'provider.max_price' }]], 'a $1/M ceiling refuses an offer metered at the flat rate');
+        assert.deepEqual((await previewOf({ model: 'paid-fixture/outonly-model', provider: { max_price: { completion: flat } } })).candidates, [outonly], 'a ceiling at the metered rate admits it');
         const sensitive = 'submitted-private-marker';
         for (const [path, input] of [
             ['/v1/routing/preview', { model: sensitive, provider: { only: [sensitive] } }],
