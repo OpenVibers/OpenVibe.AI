@@ -44,6 +44,7 @@ const PAGES = {
     };
     const llm = { call: async (req) => {
         assert.equal(req.schemaName, 'contents_summaries');
+        assert.equal(req.maxCostUsd, 0.008, 'the summaries step may spend what it holds, a retry included, and no more');
         assert.match(req.system, /about: tours/);
         const n = (req.user.match(/^\[\d+\]/gm) || []).length;
         return { json: { items: Array.from({ length: n }, (_, i) => ({ n: i + 1, summary: `Page ${i + 1} in short.` })) }, model: 'fake', cost_usd: 0.001 };

@@ -2742,6 +2742,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (operation !== 'embed' && Number.isFinite(can) && (!asked || can < asked)) callReq = { ...callReq, maxTokens: can };
                 }
                 let calling = false, answered = null;
+                // The card an attempt is priced on: the model the provider says answered, or, under a caller's ceiling, the
+                // offer whose own card the ceiling cut this attempt to (a provider answering with a dated or routed name
+                // that has another card, or none and so the flat rate, would otherwise cost more than the ceiling let it).
+                const pricedModel = (out) => (ceilingUsd != null ? model : (out && out.model) || model);
                 try {
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
@@ -2786,7 +2790,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         ? (Number.isFinite(imagePrice) && imagePrice >= 0
                             ? { cost: imagePrice * (Number(usage.output) || 0), standard: imagePrice * (Number(usage.output) || 0), saved: 0 }
                             : { cost: 0, standard: 0, saved: 0 })
-                        : await costOnTier({ providerKey: c.provider, model: result.model || model, usage, tier: ranOn, p });
+                        : await costOnTier({ providerKey: c.provider, model: pricedModel(result), usage, tier: ranOn, p });
                     const cost = priced.cost;
                     statFor(c.provider).ok++;
                     await recordSuccess(c.provider, model);
@@ -2831,7 +2835,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     // may have been billed with no answer (no provider status, a gateway timeout, a cancelled or broken
                     // call) is unresolved. A provider's own error status, or a failure before the call, spent nothing.
                     if (answered && operation !== 'image') {
-                        const priced = await costOnTier({ providerKey: c.provider, model: answered.model || model, usage: answered.usage || {}, tier: tiers.tierOfAnswer(answered, askedTier), p }).catch(() => null);
+                        const priced = await costOnTier({ providerKey: c.provider, model: pricedModel(answered), usage: answered.usage || {}, tier: tiers.tierOfAnswer(answered, askedTier), p }).catch(() => null);
                         if (priced) noteSpend(Number(priced.cost) || 0, false); else noteSpend(0, true);
                     } else if (answered || (calling && (streamed || (ctx.signal && ctx.signal.aborted)
                         || !Number.isInteger(err && err.status) || [408, 504, 524].includes(err.status)))) noteSpend(0, true);

@@ -246,6 +246,66 @@ const fail = (code) => Object.assign(new Error(code), { code });
         ok('budget-nested-failure-stop: one call per write within the remaining hold; a stop waits for the receipt or holds the unknown');
     }
 
+    {
+        // Accounting, checked on its own (review of 5a6f74cd): the real search, model call and provider pool, on two
+        // metered offers. Two ways a model step was charged more than it held:
+        //  - the cap of a write was worked out on the offer's own card ($1 per 1M output tokens), but the write was
+        //    priced on the name the provider answered with ('pa-model-2026-12-01', a dated name with no card, so the
+        //    flat $15): 800 tokens at $0.0123 on the $0.010 answer hold;
+        //  - the rewrite step (held $0.003) was asked twice by the model call (an unusable answer, then again), with no
+        //    cap, and both were charged: $0.008, so a search on max_cost_usd 0.010 was charged $0.014.
+        const epoch = '2026-12-22T10:00:00.000Z';
+        const offers = new Map();
+        for (const key of ['pa', 'pb']) {
+            offers.set(key, { key, status: 'active', kind: 'http', auth_mode: 'none', capabilities: ['chat', 'json'], default_model: `${key}-model`,
+                billing_profile: 'metered', timeout_ms: 8000, base_url: `https://provider.fixture.invalid/${key}`, updated_at: epoch, metadata: {} });
+        }
+        const route = { key: 'default.json', version: 1, timeout_ms: 8000, primary: { provider: 'pa', model: 'pa-model' }, fallbacks: [{ provider: 'pb', model: 'pb-model' }] };
+        let outPerMtok = 1;
+        const registry = {
+            async getProvider(key) { return offers.get(key); },
+            // Only the router's own names have a card; a dated name a provider answers with has none (the flat rate).
+            async getModel(provider, model) { return /-model$/.test(model) ? { provider_key: provider, model_key: model, status: 'active', type: 'chat', metadata: {}, cost: { in_per_mtok: 0.1, out_per_mtok: outPerMtok } } : null; },
+            async listProviders() { return [...offers.values()]; },
+            async getRoute() { return null; },
+            async resolveRoute() { return route; },
+            async audit() {},
+        };
+        const penv = { NODE_ENV: 'test', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_PROVIDER_RETRY_DELAY_MS: '0' };
+        const seen = [];
+        let rewrite = 503;
+        const pool = createProviderPool({
+            db: { prepare() { return { async get() { return undefined; }, async all() { return []; }, async run() { return { changes: 1 }; } }; } },
+            registry, env: penv, config: load(penv), clock: { now: () => Date.parse(epoch) }, log: { warn() {}, error() {} },
+            async fetchImpl(url, init) {
+                const body = JSON.parse(init.body);
+                const name = body.json && body.json.name;
+                seen.push({ name, max: body.max_tokens });
+                // Every answer spends all the output it may, and comes back under a dated name.
+                if (name === 'search_answer') return new Response(JSON.stringify({ text: JSON.stringify({ answer: 'The oldest has worked since 1932 [1].', cited: [1] }), model: `${body.model}-2026-12-01`, usage: { input: 100, output: body.max_tokens } }), { status: 200 });
+                if (name === 'search_variants' && rewrite === 'unusable') return new Response(JSON.stringify({ text: 'not the JSON asked for', model: body.model, usage: { input: 100, output: body.max_tokens } }), { status: 200 });
+                return new Response(JSON.stringify({ error: 'no' }), { status: 503 });
+            },
+        });
+        const real = createSearch({ env, fetchImpl, llm: createLlm({ registry, pool }), log: { warn() {}, log() {}, error() {} } });
+        const go = (extra = {}) => real.search('web', { q: 'lantern makers Lisbon', depth: 'standard', output: 'answer', cache: false, ...extra });
+
+        const dated = await go();
+        const write = dated.receipt.steps.find((x) => x.step === 'answer');
+        const max = seen.find((x) => x.name === 'search_answer').max;
+        assert.equal(write.status, 'ok');
+        assert.ok(write.cost_usd <= 0.010 + 1e-9, `the write stays inside its $0.010 hold: ${JSON.stringify(write)}`);
+        assert.ok(Math.abs(write.cost_usd - (100 * 0.1 + max * 1) / 1e6) < 2e-6, `priced on the card its cap was cut on: ${JSON.stringify(write)}`);
+
+        seen.length = 0; rewrite = 'unusable'; outPerMtok = 10;
+        const capped = await go({ max_cost_usd: 0.010 });
+        const rewriteStep = capped.receipt.steps.find((x) => x.step === 'variants');
+        assert.ok(seen.filter((x) => x.name === 'search_variants').length >= 1);
+        assert.ok(rewriteStep.cost_usd <= 0.003 + 1e-9, `the rewrite step is charged at most what it held: ${JSON.stringify(rewriteStep)}`);
+        assert.ok(capped.receipt.cost_usd <= capped.receipt.hold_usd + 1e-9, `the search is charged at most its hold: ${capped.receipt.cost_usd} of ${capped.receipt.hold_usd}`);
+        ok('accounting: a write is priced on the card its cap was cut on, and no model step is charged more than it held');
+    }
+
     // A results search is unchanged: no no_answer field at all.
     const plain = await s.search('web', { q: 'lantern makers Lisbon', depth: 'fast', cache: false });
     assert.ok(!('no_answer' in plain) && !('answer' in plain));
