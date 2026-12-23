@@ -74,6 +74,43 @@ const providerOutput = (e) => e && e.code === 'provider.output' && /larger|more 
         return (await p.speak({ voice: 'eleven_voice', text: 'hello', format: 'mp3' })).audio;
     }, providerOutput);
 
+    // ElevenLabs audio that trickles past the request's deadline: the deadline still ends the read once the headers
+    // are in (it was cleared with the headers, so the read had no end). Timers are faked: no real wait.
+    {
+        const timers = new Map();
+        let nextId = 1;
+        const realSet = global.setTimeout;
+        const realClear = global.clearTimeout;
+        let reading = null;
+        const bodyRead = new Promise((r) => { reading = r; });
+        const trickle = new ReadableStream({
+            pull(controller) {
+                controller.enqueue(new Uint8Array(16));
+                reading();
+                return new Promise(() => {}); // the next bytes never come
+            },
+        }, { highWaterMark: 0 });
+        const fetchImpl = async (url) => (String(url).includes('/v2/voices')
+            ? new Response(JSON.stringify({ voices: [{ voice_id: 'v1', name: 'Rachel', category: 'premade' }] }), { status: 200 })
+            : new Response(trickle, { status: 200, headers: { 'content-type': 'audio/mpeg' } }));
+        const p = createSpeechProvider({ key: 'elevenlabs', base_url: 'https://el.test' }, { apiKey: 'xi-key', fetchImpl, env: {} });
+        global.setTimeout = (fn, ms) => { const id = nextId++; timers.set(id, { fn, ms }); return id; };
+        global.clearTimeout = (id) => { timers.delete(id); };
+        let outcome = null;
+        try {
+            p.speak({ voice: 'eleven_voice', text: 'hello', format: 'mp3', timeoutMs: 5000 })
+                .then(() => { outcome = { ok: true }; }, (err) => { outcome = { err }; });
+            await bodyRead;
+            for (const [id, t] of [...timers]) if (t.ms === 5000) { timers.delete(id); t.fn(); }
+            for (let i = 0; i < 50 && !outcome; i++) await new Promise((r) => setImmediate(r));
+        } finally {
+            global.setTimeout = realSet;
+            global.clearTimeout = realClear;
+        }
+        assert.ok(outcome, 'elevenlabs: a body still trickling at the deadline stops being read');
+        assert.ok(outcome.err && outcome.err.code === 'provider.timeout', `elevenlabs: the stalled read is a provider.timeout (${outcome.err && outcome.err.code})`);
+    }
+
     // Cloudflare Workers AI answering the picture itself.
     await check('cloudflare', LIMITS.providerImage, 'image/png', async (answer) => {
         const p = createCloudflareProvider({ key: 'cloudflare', base_url: 'https://api.cloudflare.com/client/v4/accounts/acc123' }, { apiKey: 'tok', fetchImpl: async () => answer() });
@@ -97,5 +134,5 @@ const providerOutput = (e) => e && e.code === 'provider.output' && /larger|more 
     await check('pixabay', LIMITS.searchImage, 'image/jpeg', async (answer) => (await pixabay.image('4242', { fetchImpl: async () => answer() })).body,
         (e) => e && e.status === 502 && e.code === 'search.image_too_large');
 
-    console.log('capped provider reads: Polly, ElevenLabs, Cloudflare, Replicate and Pixabay answers read whole when normal, stopped at their set limits when not');
+    console.log('capped provider reads: Polly, ElevenLabs, Cloudflare, Replicate and Pixabay answers read whole when normal, stopped at their set limits when not; a trickling ElevenLabs body stops at the deadline');
 })().catch((e) => { console.error(e); process.exit(1); });
