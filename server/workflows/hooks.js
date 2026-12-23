@@ -471,8 +471,11 @@ const PREPARE = {
 // The rental check's catalogue entry promises "the exact words behind each scam sign": a span is kept only when its
 // quote is in the listing's title or description as written (case and spacing aside) and names a sign the answer
 // itself reports. An invented, paraphrased or merged quote is dropped, so a person never sees words the listing
-// does not have presented as the listing's own.
-const flatWords = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase();
+// does not have presented as the listing's own. Typographic quotes count as plain ones, as OpenVibe.Rent's own
+// grounding (server/listings/screen.js) counts them: a phone types "I’m abroad", a model quotes "I'm abroad", and
+// Rent flags a listing only for the quotes that come back, so dropping that one would clear a scam listing.
+const flatWords = (s) => String(s == null ? '' : s).replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"')
+    .replace(/\s+/g, ' ').trim().toLowerCase();
 function rentSpans(r, input) {
     const j = r.json || parseJsonLoose(r.text);
     if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
