@@ -265,7 +265,8 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
  *   saved         in_use (Setup holds a key and it opened) | locked (Setup holds a key that does not open, so the code
  *                 and the test fall back to the settings file) | not_saved | unknown (whether Setup holds a key could
  *                 not be read: it may be a locked one, so the settings file's key behind it is never counted as working)
- *   staged        the newest proposed revision, not active yet, that changes this key or its address (never tested)
+ *   staged        the newest proposed revision, not active yet, that changes this key or its address (never tested);
+ *                 { revision: null, unknown: true } when the proposed revisions could not be read (never null for that)
  *   availability  whether routing may send work to the provider now, apart from its key: available | limited (some of
  *                 its eligible models are paused, the others still route) | unavailable (turned off, every eligible
  *                 model paused, or no model left that routing may use) | unknown (its health could not be read, or
@@ -283,7 +284,7 @@ async function providerKeyState({ store, key, provider, own, pool = null, regist
         try { marker = await store.secretMarker(key); } catch { unread = true; }
     }
     const saved = own ? 'in_use' : unread ? 'unknown' : marker && marker.fingerprint ? 'locked' : 'not_saved';
-    const revision = saved === 'not_saved' || saved === 'unknown' ? null : await savedRevision(store, key, active);
+    const revision = saved === 'not_saved' || saved === 'unknown' ? null : await savedRevision(store, key, active, { opened: saved === 'in_use' });
     let staged = null;
     try {
         const origin = key.replace(/\.key$/, '.origin');
@@ -292,7 +293,7 @@ async function providerKeyState({ store, key, provider, own, pool = null, regist
             const changes = await store.changes(null, { revision: s.revision });
             if (changes.includes(key) || changes.includes(origin)) { staged = { revision: s.revision }; break; }
         }
-    } catch { staged = null; }
+    } catch { staged = { revision: null, unknown: true }; }
     return { active, revision, saved, staged, availability: await availabilityOf(provider, { pool, registry, search }) };
 }
 
@@ -309,29 +310,77 @@ const HISTORY_PAGES = 10;
  * Its origin is established only where the run ends inside what was read: at a revision that holds another value or
  * none, or at the start of the history. null (unknown, never a guess) when the history cannot be read or the run is
  * still unbroken where the read stops; null too when the active revision holds no value for the key.
+ *
+ * The value is sealed to the address it was entered for (x-bind to `<p>.origin`), so where the run crosses another
+ * address the fingerprint alone does not tell which entry it is: the same key entered again after its provider moved
+ * has the fingerprint of the entry the move locked (12-22: the test named the locked revision, not the one that saved
+ * the value it sent). So at each change of address the run crosses, whether the key opened there is read (store.changes
+ * on that revision, against the value in effect now; `opened`: whether the key opens now). Open at a move: the provider
+ * moved back, and the older entry is the same one. Locked at a move: it was entered again after it, at the first
+ * revision of that stretch where it opens. A key locked now is the entry of the newest stretch where it opened. When
+ * that cannot be read, or it opened nowhere in the run, null.
  */
-async function savedRevision(store, key, active) {
+async function savedRevision(store, key, active, { opened = true } = {}) {
     if (active == null || !store || typeof store.history !== 'function') return null;
     const print = (v) => (v && typeof v === 'object' && v.redacted === true && typeof v.fingerprint === 'string' ? v.fingerprint : null);
+    const bindKey = key.replace(/\.key$/, '.origin');
+    const addressOf = (s) => JSON.stringify(s.values && Object.prototype.hasOwnProperty.call(s.values, bindKey) ? s.values[bindKey] : null);
     let want;
-    let found = null;
     let before = active + 1;
+    // The unbroken run of the same value, newest first: { revision, address }.
+    const run = [];
     try {
-        for (let page = 0; page < HISTORY_PAGES; page++) {
+        let ended = false;
+        for (let page = 0; page < HISTORY_PAGES && !ended; page++) {
             const rows = await store.history({ limit: HISTORY_PAGE, before });
             if (!Array.isArray(rows)) return null;
-            if (!rows.length) return found;
+            if (!rows.length) { ended = true; break; }
             for (const s of rows) {
                 before = s.revision;
                 if (s.revision > active || !IN_EFFECT.has(s.state)) continue;
                 const f = print(s.values && s.values[key]);
                 if (want === undefined) want = f;
-                if (!f || f !== want) return found;
-                found = s.revision;
+                if (!f || f !== want) { ended = true; break; }
+                run.push({ revision: s.revision, address: addressOf(s) });
             }
         }
         // Still unbroken where the read stops: the revision that saved it is further back, so it is not named.
-        return null;
+        if (!ended || !run.length) return null;
+        if (run.every((x) => x.address === run[0].address)) return run[run.length - 1].revision;
+        // Whether the key opened at a revision of the run (same value, so it differs from now only where one side is
+        // locked). It does not change inside a stretch at one address but where it is entered again (then it opens).
+        const openedAt = async (revision) => {
+            if (typeof store.changes !== 'function') throw new Error('which revisions opened the key cannot be read');
+            const changed = await store.changes(null, { revision });
+            if (!Array.isArray(changed)) throw new Error('which revisions opened the key cannot be read');
+            return changed.includes(key) !== opened;
+        };
+        // The stretch at one address that starts at run[i] (newest first): the index past its oldest revision.
+        const past = (i) => { let j = i; while (j < run.length && run[j].address === run[i].address) j++; return j; };
+        let top = 0;
+        if (!opened) {
+            // Locked now, and so all through the newest stretch: the newest older stretch where it opened holds the entry.
+            for (top = past(0); top < run.length && !await openedAt(run[top].revision); top = past(top));
+            if (top >= run.length) return null;
+        }
+        const here = run[top].address;
+        for (;;) {
+            const i = past(top);
+            // It began with the run: the value was entered for this address.
+            if (i >= run.length) return run[i - 1].revision;
+            // It began with a move from another address. Locked there: entered again after it, at the first revision
+            // of the stretch where it opens (it stays open up to run[top]).
+            if (!await openedAt(run[i - 1].revision)) {
+                for (let j = i - 2; j >= top; j--) if (await openedAt(run[j].revision)) return run[j].revision;
+                return null;
+            }
+            // Open at the move (moved back): the entry from before the other address is still the one sent.
+            let k = i;
+            while (k < run.length && run[k].address !== here) k++;
+            // No entry for this address before it: entered with the move itself.
+            if (k >= run.length) return run[i - 1].revision;
+            top = k;
+        }
     } catch { return null; }
 }
 
@@ -425,7 +474,8 @@ function providerKeyReport(name, { ok, unproven, authorization, source, state })
             : `Nothing was tested: the key saved in Setup${rev} does not open and the server's settings file has no key behind it; enter it again.`);
     }
     if (source && verdict === 'unknown') lines.push('Unknown: the key was neither accepted nor refused.');
-    if (state.staged) lines.push(`Revision ${state.staged.revision} is staged, not in use and not tested.`);
+    if (state.staged && state.staged.unknown) lines.push('Whether a revision is staged could not be read; only the active one was tested.');
+    else if (state.staged) lines.push(`Revision ${state.staged.revision} is staged, not in use and not tested.`);
     const a = state.availability;
     if (a.state === 'unknown') lines.push(`Whether routing can use ${name} now is unknown: ${a.reason}.`);
     else if (a.state !== 'available') lines.push(`Routing ${a.state === 'limited' ? 'uses only part of' : 'skips'} ${name} now: ${a.reason}.`);
