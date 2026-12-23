@@ -23,9 +23,11 @@ const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0RGLN';
 
     assert.deepEqual(localeOf({ region: ' JP ', language: 'JA' }), { region: 'jp', language: 'ja' });
     assert.deepEqual(localeOf({}), {});
-    for (const region of ['Japan', 'jpn', 'ZZ', 'EU', 'QQ', 81]) assert.throws(() => localeOf({ region }), /region must be a country's two-letter code/, String(region));
+    for (const region of ['Japan', 'jpn', 'ZZ', 'EU', 'QQ', 81, 'XA', 'xb', 'UK', 'DD', 'SU', 'YU']) assert.throws(() => localeOf({ region }), /region must be a country's two-letter code/, String(region));
     for (const language of ['japanese', 'jp', 'xx', 'jpn', true]) assert.throws(() => localeOf({ language }), /language must be a language's two-letter code/, String(language));
-    ok('a region is a country\'s code and a language a language\'s, lower-cased');
+    // Every country Intl knows is still one (249 of ISO 3166-1, and Kosovo).
+    for (const region of ['gb', 'de', 'ru', 'rs', 'cw', 'mm', 'xk', 'us', 're']) assert.equal(localeOf({ region }).region, region);
+    ok('a region is a country\'s current code (not a pseudo-region, not a retired one) and a language a language\'s, lower-cased');
 
     assert.deepEqual(searchOf({ q: 'sonic timberland boot', region: 'jp', language: 'ja' }), { q: 'sonic timberland boot', region: 'jp', language: 'ja', depth: 'fast' });
     assert.throws(() => searchOf({ q: 'sonic timberland boot', region: 'Japan' }), /region must be/);
@@ -52,11 +54,13 @@ const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0RGLN';
     ok('SearXNG is asked a language, or a language in a country; Google gl and hl');
 
     const calls = [];
+    let serperDown = false;
     const h = await boot({
         env: { SEARCH_BRAVE_KEY: 'shared-brave-fixture', SEARCH_SERPER_KEY: 'shared-serper-fixture' },
         searchFetch: async (url, init = {}) => {
             const host = new URL(url).hostname;
             calls.push({ host, body: init.body ? JSON.parse(init.body) : null });
+            if (host === 'google.serper.dev' && serperDown) return new Response('{}', { status: 502 });
             if (host === 'google.serper.dev') return json({ organic: [{ title: 'Sonic x Timberland 6-inch boot', link: `https://www.example.jp/sonic-${calls.length}`, snippet: '150 pairs, JPY 39,600' }] });
             if (host === 'api.search.brave.com') return json(require('./fixtures/search/brave.json').response);
             return json({ results: [] });
@@ -122,6 +126,29 @@ const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0RGLN';
         assert.match(old.body.error, /region must be/);
         assert.deepEqual([calls.length, await spent()], [0, before], 'no engine asked, nothing spent');
         ok('a monitor saved earlier with a wrong region fails its run with the reason, and costs nothing');
+
+        // Serper can honour a region; resting for a minute after a failure (its breaker) or above the caller's price, it
+        // is not "no engine can honour region": a 503 that a caller may try again, never a 422 that says the request is wrong.
+        const cheap = await request(h.base, 'POST', '/v1/search', { tok: made.secret, body: { q: 'sonic timberland boot', region: 'jp', max_cost_usd: 0.000001 } });
+        assert.equal(cheap.status, 503, JSON.stringify(cheap.body));
+        assert.doesNotMatch(JSON.stringify(cheap.body), /cannot honour|can honour/);
+        serperDown = true;
+        const failed = await request(h.base, 'POST', '/v1/search', { tok: made.secret, body: { q: 'sonic timberland boot', region: 'jp', cache: false } });
+        assert.equal(failed.status, 503, JSON.stringify(failed.body));
+        serperDown = false;
+        for (const body of [{ q: 'sonic timberland boot', region: 'jp' }, { q: 'sonic timberland boot', depth: 'fast', region: 'jp', language: 'ja' }]) {
+            const resting = await request(h.base, 'POST', '/v1/search', { tok: made.secret, body });
+            assert.equal(resting.status, 503, JSON.stringify(resting.body));
+            assert.equal(resting.body.code, 'search.unavailable');
+            assert.doesNotMatch(JSON.stringify(resting.body), /cannot honour|can honour/);
+        }
+        await h.db.prepare('UPDATE search_monitors SET search = ? WHERE id = ?').run(JSON.stringify({ q: 'sonic timberland boot', depth: 'fast', region: 'jp', language: 'ja' }), mon.body.id);
+        const later = await request(h.base, 'POST', `/v1/search/monitors/${mon.body.id}/run`, { tok: made.secret });
+        assert.equal(later.body.status, 'error', JSON.stringify(later.body));
+        assert.doesNotMatch(later.body.error, /cannot honour|can honour/);
+        // Brave stays out all along: a region search never falls back to an engine that cannot honour it.
+        assert.ok(!hosts().includes('api.search.brave.com'), hosts().join(', '));
+        ok('an engine that can honour a region but rests after a failure, or costs more than allowed, answers 503, not "cannot honour"');
     } finally {
         await h.close();
     }

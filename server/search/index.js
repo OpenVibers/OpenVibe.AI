@@ -409,7 +409,11 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
             const TERMS_REASONS = ['terms_unreviewed', 'terms_disallow_purpose', 'privacy_incompatible', 'retention_incompatible'];
             if (selected.length && selected.every(c => TERMS_REASONS.includes(c.skipReason)))
                 throw new AiError(422, 'search.terms', `No engine's terms allow this request (${searchTerms.purposeOf(b)}${b.private ? ', private' : ''})`);
-            if (skippedForFilters.size)
+            // Every engine left honours the filters: one that is resting after a failure or above the caller's price is
+            // a 503 below, not a request no engine can honour (12-23: one Serper 502 turned a minute of region searches
+            // into "cannot honour region", and a monitor's run said its feed could never work).
+            const resting = selected.some(c => FREE_SKIPS.has(c.skipReason));
+            if (skippedForFilters.size && !resting)
                 throw new AiError(422, 'search.unsupported', `No configured engine can honour the requested filters (${[...new Set(requested)].join(', ') || 'engine limitation'})`);
             if (named && named.length)
                 throw new AiError(422, 'search.unsupported', `No ${named.join(' or ')} engine serves this search`);

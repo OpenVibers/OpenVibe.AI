@@ -15,8 +15,12 @@ const { AiError } = require('../util');
 const KEYS = ['region', 'language'];
 const regions = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' });
 const languages = new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' });
-// Codes Intl names that are not one country: unknown, the EU, the eurozone, the UN, outlying Oceania.
-const NOT_A_COUNTRY = new Set(['ZZ', 'EU', 'EZ', 'UN', 'QO']);
+// Codes Intl names that are not one country: unknown, the EU, the eurozone, the UN, outlying Oceania, and the two
+// pseudo-regions of test locales (XA "Pseudo-Accents", XB "Pseudo-Bidi").
+const NOT_A_COUNTRY = new Set(['ZZ', 'EU', 'EZ', 'UN', 'QO', 'XA', 'XB']);
+// Intl also names retired codes after the country that replaced them (UK: United Kingdom, DD: Germany, SU: Russia), but
+// an engine is sent the code itself (gl=dd, ja-UK), which it does not know: only a code that is its own current form.
+const current = (code) => { try { return new Intl.Locale(`und-${code}`).region === code; } catch { return false; } };
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 
 /** The request's region and language, checked and lower-cased: { region?, language? } (absent when not asked). */
@@ -24,7 +28,7 @@ function localeOf(b) {
     const out = {};
     if (b && b.region != null) {
         const code = typeof b.region === 'string' ? b.region.trim().toUpperCase() : '';
-        if (!/^[A-Z]{2}$/.test(code) || NOT_A_COUNTRY.has(code) || !regions.of(code)) throw invalid('region must be a country\'s two-letter code, like jp or gb');
+        if (!/^[A-Z]{2}$/.test(code) || NOT_A_COUNTRY.has(code) || !regions.of(code) || !current(code)) throw invalid('region must be a country\'s two-letter code, like jp or gb');
         out.region = code.toLowerCase();
     }
     if (b && b.language != null) {
