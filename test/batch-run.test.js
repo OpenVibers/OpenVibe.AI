@@ -502,6 +502,83 @@ t.test('a cancel whose batch lookup fails changes nothing: a run already sent is
     } finally { h.db.prepare = realPrepare; await h.stop(); await stub.close(); }
 });
 
+t.test('a send cut off after the provider took the batch: the items are the batch\'s, and its answer finishes the run', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    const realPrepare = h.db.prepare.bind(h.db);
+    try {
+        await h.db.prepare('DELETE FROM provider_batches').run();
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        await ageGroup(h);
+        // The provider batch is marked sent, then the database fails before the items are (a stop, a lost connection).
+        h.db.prepare = (sql) => (/UPDATE batch_queue SET status = 'submitted'/.test(sql)
+            ? { run: () => Promise.reject(new Error('the connection was lost')), all: () => Promise.reject(new Error('the connection was lost')), get: () => Promise.reject(new Error('the connection was lost')) }
+            : realPrepare(sql));
+        try { await h.batcher.submitOnce(); } finally { h.db.prepare = realPrepare; }
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/batches').length, 1, 'the provider took the batch');
+        const stranded = await h.db.prepare('SELECT status, job_id FROM batch_queue WHERE run_id = ?').get(res.body.run.id);
+        assert.strictEqual(stranded.status, 'queued');
+        assert.ok(stranded.job_id, 'it is claimed for the batch the provider has');
+        // The next pass (the provider still working) gives the items to their batch; a cancel then says it was sent.
+        await h.batcher.pollOnce();
+        assert.strictEqual((await h.db.prepare('SELECT status FROM batch_queue WHERE run_id = ?').get(res.body.run.id)).status, 'submitted');
+        const cancel = await request(h.base, 'POST', `/api/v1/runs/${res.body.run.id}/cancel`, { tok: tok() });
+        assert.strictEqual(cancel.status, 409, cancel.text);
+        assert.match(cancel.body.detail, /Already sent to the provider/);
+        stub.answer(stub.state.batches.keys().next().value, { text: 'the answer it paid for' });
+        await h.batcher.pollOnce();
+        const run = await h.db.prepare('SELECT status, output, cost_usd FROM runs WHERE id = ?').get(res.body.run.id);
+        assert.strictEqual(run.status, 'succeeded', 'the run does not wait for ever');
+        assert.strictEqual(JSON.parse(run.output).text, 'the answer it paid for');
+        assert.ok(Number(run.cost_usd) > 0, 'the batch cost is on the run');
+        await ageGroup(h);
+        await h.batcher.submitOnce();
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/batches').length, 1, 'it was never sent twice');
+    } finally { h.db.prepare = realPrepare; await h.stop(); await stub.close(); }
+});
+
+t.test('an item left behind by a provider batch already closed: the batch is read again for it', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    try {
+        await h.db.prepare('DELETE FROM provider_batches').run();
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+        // The batch was closed while its item was still marked as being sent (the stranded window).
+        await h.db.prepare("UPDATE batch_queue SET status = 'queued' WHERE run_id = ?").run(res.body.run.id);
+        await h.db.prepare("UPDATE provider_batches SET status = 'completed', finished_at = ?").run(new Date().toISOString());
+        stub.answer(stub.state.batches.keys().next().value, { text: 'the answer it paid for' });
+        await h.batcher.pollOnce();
+        const run = await h.db.prepare('SELECT status, output FROM runs WHERE id = ?').get(res.body.run.id);
+        assert.strictEqual(run.status, 'succeeded');
+        assert.strictEqual(JSON.parse(run.output).text, 'the answer it paid for');
+        assert.strictEqual((await h.db.prepare('SELECT status FROM provider_batches').get()).status, 'completed');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a send the provider refused, cut off before its items were given back: they are sent on a later pass', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    try {
+        await h.db.prepare('DELETE FROM provider_batches').run();
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        const at = new Date().toISOString();
+        await h.db.prepare(`INSERT INTO provider_batches (id, provider, model, adapter, status, item_count, discount, error_code, created_at, updated_at, finished_at)
+            VALUES ('pb_refused', 'shared', ?, 'openai-compatible', 'failed', 1, 0.5, 'batch.provider_error', ?, ?, ?)`).run(MODEL, at, at, at);
+        await h.db.prepare("UPDATE batch_queue SET job_id = 'pb_refused' WHERE run_id = ?").run(res.body.run.id);
+        await h.batcher.pollOnce();
+        const item = await h.db.prepare('SELECT status, job_id FROM batch_queue WHERE run_id = ?').get(res.body.run.id);
+        assert.strictEqual(item.status, 'queued');
+        assert.strictEqual(item.job_id, null, 'given back to the queue');
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1, 'it was sent on the next pass');
+    } finally { await h.stop(); await stub.close(); }
+});
+
 t.test('deadline_hours is 1 to 72', async () => {
     const stub = await sharedStub();
     const h = await bootShared(stub);

@@ -430,11 +430,12 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             const stale = new Date(clock.now() - Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString();
             await db.prepare("UPDATE batch_queue SET status = CASE WHEN job_id IS NULL THEN 'queued' ELSE 'submitted' END, updated_at = ? WHERE status = 'settling' AND updated_at <= ?")
                 .run(iso(), stale);
-            // An item claimed for a send that never finished (the service stopped while it was sending) is
-            // given back to the queue, so it is sent on a later pass instead of waiting for ever.
-            await giveBack(`job_id IN (SELECT id FROM provider_batches WHERE status = 'submitting' AND updated_at <= ?::timestamptz)`, stale);
+            await sweepClaimed(stale);
             const job = await claimJob();
             if (!job) return { skipped: 'no batch' };
+            // The provider has this batch: an item still marked as being sent (its sender stopped, or is just
+            // writing) is the batch's, so it is settled with it and never left behind.
+            await adoptClaimed('job_id = ?', job.id);
             const adapter = await adapterFor(job.provider);
             const state = await adapter.poll({ batchId: job.provider_batch_id });
             if (state.status === 'completed') {
@@ -590,6 +591,35 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         for (const row of dropped || []) {
             if (row.run_id && typeof runs.cancelUnsentBatch === 'function') await runs.cancelUnsentBatch(row.run_id);
         }
+    }
+
+    /**
+     * The items claimed for a send (still 'queued', with a job_id) whose sender never finished with them go
+     * where their provider batch says. The provider batch is marked sent before its items are, so a stop or a
+     * database error between the two leaves items behind that nothing else picks up:
+     *   - the provider took the batch (it has a provider id): the items are the batch's ('submitted') and are
+     *     settled with its answer; a batch already closed without them is opened again, so its answer is read
+     *     for them (an item already settled is never settled twice). A cancel asked meanwhile was told the work
+     *     might be taken, and it was: the run finishes and is charged.
+     *   - the provider never took it (a send that stopped, a send it refused, or no batch at all): the items go
+     *     back to the queue and are sent later, or, when their run was cancelled meanwhile, are cancelled.
+     */
+    async function sweepClaimed(stale) {
+        // The batch is opened first: a stop between the two leaves an open batch, which the next sweep finishes.
+        await db.prepare(`UPDATE provider_batches SET status = 'submitted', finished_at = NULL, claimed_until = NULL, claimed_by = NULL, updated_at = ?
+            WHERE provider_batch_id IS NOT NULL AND status IN ('completed', 'failed', 'expired')
+              AND id IN (SELECT job_id FROM batch_queue WHERE status = 'queued' AND job_id IS NOT NULL)`).run(iso());
+        await adoptClaimed('job_id IN (SELECT id FROM provider_batches WHERE provider_batch_id IS NOT NULL)');
+        await giveBack(`job_id IS NOT NULL AND (
+            job_id IN (SELECT id FROM provider_batches WHERE status = 'submitting' AND updated_at <= ?::timestamptz)
+            OR job_id IN (SELECT id FROM provider_batches WHERE provider_batch_id IS NULL AND status <> 'submitting')
+            OR NOT EXISTS (SELECT 1 FROM provider_batches pb WHERE pb.id = batch_queue.job_id))`, stale);
+    }
+
+    /** Items claimed for a batch the provider took become the batch's: their answer settles them. */
+    async function adoptClaimed(where, ...args) {
+        await db.prepare(`UPDATE batch_queue SET status = 'submitted', error_code = NULL, updated_at = ? WHERE status = 'queued' AND job_id IS NOT NULL AND ${where}`)
+            .run(iso(), ...args);
     }
 
     /** The items whose deadline passed before the provider ever took them. */
