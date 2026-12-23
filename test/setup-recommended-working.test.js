@@ -1,0 +1,72 @@
+'use strict';
+/**
+ * A recommendation moves a route only when it works (plan new 305; 12-05: DeepSeek's empty account answered 402
+ * while it stayed the recommended chat provider, and Chat and Vision failed). The setup view marks each offer
+ * working or failing, and POST /api/v1/setup/recommended keeps a route whose recommended provider is off, has no
+ * key or has an open circuit, and says why.
+ */
+const assert = require('assert');
+const { boot, request, token, suite } = require('./helpers');
+const { sha256 } = require('../server/util');
+
+const t = suite('setup-recommended-working');
+const owner = token('network', ['ai.provider.manage', 'ai.usage.read']);
+
+t.test('a failing or keyless recommendation keeps the working route; a working one fills it', async () => {
+    const h = await boot({ env: { AI_USER_MODULES: 'off', OV_R305_DEEPSEEK_KEY: 'r305-deepseek-key-0001', OV_R305_OWN_KEY: 'r305-own-key-0002' } });
+    try {
+        // The owner's own working chat provider, pinned on the chat route.
+        await h.registry.upsertProvider({
+            key: 'r305-own', display_name: 'Own chat', kind: 'openai', status: 'active', base_url: 'https://own.example/v1',
+            auth_mode: 'bearer', secret_ref: 'env:OV_R305_OWN_KEY', default_model: 'own-model', capabilities: ['chat'],
+        }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'r305-own', model_key: 'own-model', display_name: 'Own model', type: 'chat', status: 'active' }, { actor: 'test' });
+        const pin = await request(h.base, 'PUT', '/api/v1/setup/routes/chat', { tok: owner, body: { provider: 'r305-own', model: 'own-model' } });
+        assert.strictEqual(pin.status, 200, pin.text);
+
+        // DeepSeek, the recommended chat provider, has its key but its account is empty: an open balance circuit, opened
+        // under the key it has now (a circuit from an older key is reset on the next health read).
+        await h.registry.upsertProvider({ key: 'deepseek', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_R305_DEEPSEEK_KEY', base_url: 'https://api.deepseek.com' }, { actor: 'test' });
+        await h.db.prepare(`INSERT INTO provider_circuits (provider_key, model_key, state, failure_class, consecutive_failures, opened_at, retry_at, backoff_ms, key_stamp, last_error)
+            VALUES ('deepseek', 'deepseek-flash', 'open', 'balance', 3, ?, ?, 0, ?, 'insufficient balance')`).run(Date.now(), Date.now() + 3600000, sha256('r305-deepseek-key-0001'));
+
+        let view = (await request(h.base, 'GET', '/api/v1/setup', { tok: owner })).body;
+        let chat = view.steps.find((s) => s.id === 'chat');
+        assert.strictEqual(chat.recommended.provider, 'deepseek');
+        assert.strictEqual(chat.recommended.configured, true, 'its key is set');
+        assert.strictEqual(chat.recommended.failing, true, 'its circuit is open');
+        assert.strictEqual(chat.recommended.working, false, 'so it is not a working recommendation');
+        const stt = view.steps.find((s) => s.id === 'stt');
+        assert.strictEqual(stt.recommended.working, true, 'whisper.cpp on this machine works with no key');
+
+        let r = await request(h.base, 'POST', '/api/v1/setup/recommended', { tok: owner });
+        assert.strictEqual(r.status, 200, r.text);
+        const by = (id) => r.body.applied.find((x) => x.step === id);
+        assert.deepStrictEqual([by('chat').ok, by('chat').kept, by('chat').reason], [false, true, 'provider_failing'], JSON.stringify(by('chat')));
+        assert.strictEqual(by('chat').error, 'the recommended provider is failing right now');
+        assert.deepStrictEqual(by('chat').current, { provider: 'r305-own', model: 'own-model' }, 'the answer names the route that stays');
+        let route = await h.registry.getRoute('default.chat');
+        assert.strictEqual(route.constraints.model, 'own-model', 'the working chat route is not repointed to a failing provider');
+        assert.strictEqual(route.constraints.authority, 'r305-own:own-model');
+
+        const image = by('image');
+        assert.strictEqual(image.ok, false, 'OpenAI has no key here');
+        assert.ok(['provider_disabled', 'missing_credentials', 'provider_missing'].includes(image.reason), image.reason);
+        assert.ok(!(await h.registry.getRoute('default.image')), 'no image route is made for a provider that cannot answer');
+        assert.strictEqual(by('stt').ok, true, 'a working recommendation is still applied');
+
+        // The account is topped up and the circuit closes: the recommendation works and now fills the route.
+        await h.db.prepare("DELETE FROM provider_circuits WHERE provider_key = 'deepseek'").run();
+        view = (await request(h.base, 'GET', '/api/v1/setup', { tok: owner })).body;
+        chat = view.steps.find((s) => s.id === 'chat');
+        assert.deepStrictEqual([chat.recommended.failing, chat.recommended.working], [false, true]);
+        r = await request(h.base, 'POST', '/api/v1/setup/recommended', { tok: owner });
+        assert.strictEqual(r.body.applied.find((x) => x.step === 'chat').ok, true, JSON.stringify(r.body.applied));
+        route = await h.registry.getRoute('default.chat');
+        assert.strictEqual(route.constraints.model, 'deepseek-flash');
+    } finally {
+        await h.stop();
+    }
+});
+
+t.run();
