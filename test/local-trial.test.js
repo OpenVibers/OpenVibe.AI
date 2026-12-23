@@ -102,6 +102,51 @@ t.test('wrong tool calls, too few repeats and missing measurements do not qualif
     } finally { f.server.close(); }
 });
 
+t.test('a thinking model\'s decode speed is timed from its first thought, not from its answer', async () => {
+    // llama.cpp and vLLM stream a thinking model's thoughts as reasoning_content and count them in completion_tokens:
+    // 30 tokens from 100 ms to 1010 ms is about 33 tokens/s, under a 60 target, however fast the answer itself arrives.
+    let clock = 0;
+    const realNow = Date.now;
+    const fetchImpl = async (url, init) => {
+        const task = taskOf(JSON.parse(init.body));
+        const enc = new TextEncoder();
+        const frame = (obj) => enc.encode(`data: ${JSON.stringify(obj)}\n\n`);
+        const answer = task.kind === 'tool'
+            ? { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'set_title', arguments: '{"title": "Late night jazz"}' } }] }
+            : { content: ANSWERS[task.id] };
+        async function* body() {
+            const start = clock;
+            clock = start + 100; yield frame({ choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'The user wants' } }] });
+            clock = start + 1000; yield frame({ choices: [{ index: 0, delta: answer, finish_reason: 'stop' }] });
+            clock = start + 1010; yield frame({ choices: [], usage: { prompt_tokens: 50, completion_tokens: 30 } });
+            yield enc.encode('data: [DONE]\n\n');
+        }
+        return { ok: true, status: 200, body: body() };
+    };
+    Date.now = () => clock;
+    let trial;
+    try { trial = await runTrial({ url: 'http://candidate.test', repeats: 3, fetchImpl }); } finally { Date.now = realNow; }
+    assert.ok(trial.attempts.every((a) => a.ok && a.ttft_ms === 100), JSON.stringify(trial.attempts[0]));
+    const v = judge(trial, { hardware: MACHINE, targetTps: 60 });
+    assert.strictEqual(v.measured.decode_tps_p50, 33);
+    assert.strictEqual(v.qualifies, false);
+    assert.ok(v.reasons.some((r) => /decodes 33 tokens\/s, below the 60 target/.test(r)), v.reasons.join('; '));
+});
+
+t.test('a life or busy day that spreads the price over nothing, or less, is refused and not priced', () => {
+    const trial = { repeats: 3, concurrency: 1, wall_ms: 1000, attempts: TASKS.flatMap((tk) => [1, 2, 3].map(() => ({ task: tk.id, kind: tk.kind, ok: true, ttft_ms: 10, latency_ms: 100, tokens_in: 50, tokens_out: 20, decode_tps: 222 }))) };
+    assert.deepStrictEqual(judge(trial, { hardware: MACHINE, targetTps: 60 }).reasons, []);
+    for (const [extra, want] of [[{ life_months: -36 }, /life_months above 0/], [{ life_months: 0 }, /life_months above 0/],
+        [{ busy_hours_per_day: 0 }, /busy_hours_per_day above 0 and at most 24/], [{ busy_hours_per_day: -8 }, /busy_hours_per_day/], [{ busy_hours_per_day: 25 }, /busy_hours_per_day/]]) {
+        const v = judge(trial, { hardware: { ...MACHINE, ...extra }, targetTps: 60 });
+        assert.strictEqual(v.qualifies, false, JSON.stringify(extra));
+        assert.ok(v.reasons.some((r) => want.test(r)), `${want} in ${v.reasons.join('; ')}`);
+        assert.strictEqual(v.cost.local_usd_per_completed_task, null);
+    }
+    // Half an hour of work a day carries the price over half an hour, not a whole one.
+    assert.strictEqual(Math.round(hourlyCost({ price_usd: 876, watts: 0, idle_watts: 0, usd_per_kwh: 0.5, busy_hours_per_day: 0.5 }) * 1e3), Math.round(876 / (36 * 730 * 0.5 / 24) * 1e3));
+});
+
 t.test('a server that cannot be reached is recorded as failed attempts, not a crash', async () => {
     const f = await fakeServer();
     const url = f.url;
@@ -127,6 +172,12 @@ t.test('the operator script prints the verdict and exits 0 only when it qualifie
         assert.strictEqual(json.attempts.length, 15);
         assert.strictEqual(await main(['--url', f.url, '--watts', 'lots'], () => {}), 2);
         assert.strictEqual(await main([], () => {}), 2);
+        // An empty measurement is not a machine that draws nothing or costs nothing.
+        for (const empty of ['--watts=', '--price-usd= ', '--usd-per-kwh=']) {
+            const said = [];
+            assert.strictEqual(await main([...args, empty], (l) => said.push(l)), 2, empty);
+            assert.match(said[0], /not a number: --/);
+        }
     } finally { f.server.close(); }
 });
 

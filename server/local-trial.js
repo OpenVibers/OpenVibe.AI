@@ -61,7 +61,10 @@ async function attempt(task, { url, model, fetchImpl, timeoutMs }) {
             if (chunk.usage) usage = chunk.usage;
             for (const c of chunk.choices || []) {
                 const d = c.delta || {};
-                if (ttftMs === null && (d.content || d.tool_calls)) ttftMs = Date.now() - started;
+                // A thinking model (llama.cpp and vLLM stream its thoughts as reasoning_content) counts those tokens in
+                // completion_tokens, so its first token is the first thought: started at the answer, the decode window
+                // would hold all the tokens and only the answer's time.
+                if (ttftMs === null && (d.content || d.tool_calls || d.reasoning_content || d.reasoning)) ttftMs = Date.now() - started;
                 acc.add(c);
             }
         }
@@ -99,7 +102,8 @@ const positive = (v) => Number.isFinite(Number(v)) && Number(v) > 0;
 
 /** The machine's total cost per hour it works: the price spread over its life and the hours it works, plus power, idle hours included. */
 function hourlyCost({ price_usd, watts, idle_watts, usd_per_kwh, life_months = 36, busy_hours_per_day = 8 }) {
-    const busyShare = Math.min(24, Math.max(1, busy_hours_per_day)) / 24;
+    // Not raised to an hour: half an hour a day carries the price over half an hour, not a whole one (judge refuses 0 and below).
+    const busyShare = Math.min(24, busy_hours_per_day) / 24;
     const busyHours = life_months * HOURS_PER_MONTH * busyShare;
     const powerPerBusyHour = (watts + idle_watts * (1 - busyShare) / busyShare) / 1000 * usd_per_kwh;
     return price_usd / busyHours + powerPerBusyHour;
@@ -109,6 +113,11 @@ function judge(trial, { hardware = {}, targetTps, minSuccess = 0.9, budgetUsd = 
     const reasons = [];
     const missing = ['price_usd', 'watts', 'idle_watts', 'usd_per_kwh'].filter((k) => hardware[k] == null || hardware[k] === '' || !(Number(hardware[k]) >= 0));
     if (missing.length) reasons.push(`measure and give the hardware's ${missing.join(', ')}`);
+    // A life of no months or fewer, or busy hours outside one day, would spread the price over nothing or less.
+    const life = hardware.life_months === undefined ? 36 : Number(hardware.life_months);
+    const busy = hardware.busy_hours_per_day === undefined ? 8 : Number(hardware.busy_hours_per_day);
+    const unusable = [!positive(life) && 'life_months above 0', !(positive(busy) && busy <= 24) && 'busy_hours_per_day above 0 and at most 24'].filter(Boolean);
+    if (unusable.length) reasons.push(`give the hardware's ${unusable.join(', ')}`);
     if (!positive(targetTps)) reasons.push('give the DeepSeek-Flash-class target in tokens per second, as measured');
     const attempts = trial.attempts || [];
     const done = attempts.filter((a) => a.ok);
@@ -126,7 +135,7 @@ function judge(trial, { hardware = {}, targetTps, minSuccess = 0.9, budgetUsd = 
     if (positive(targetTps) && (decode === null || decode < Number(targetTps))) reasons.push(`one stream decodes ${decode === null ? 'an unknown number of' : round(decode, 1)} tokens/s, below the ${targetTps} target`);
     if (Number(hardware.price_usd) > budgetUsd) reasons.push(`the machine costs $${hardware.price_usd}, above the $${budgetUsd} point`);
     const wallHours = trial.wall_ms / 3.6e6;
-    const localPerTask = !missing.length && done.length ? hourlyCost({ ...hardware, price_usd: Number(hardware.price_usd), watts: Number(hardware.watts), idle_watts: Number(hardware.idle_watts), usd_per_kwh: Number(hardware.usd_per_kwh) }) * wallHours / done.length : null;
+    const localPerTask = !missing.length && !unusable.length && done.length ? hourlyCost({ ...hardware, life_months: life, busy_hours_per_day: busy, price_usd: Number(hardware.price_usd), watts: Number(hardware.watts), idle_watts: Number(hardware.idle_watts), usd_per_kwh: Number(hardware.usd_per_kwh) }) * wallHours / done.length : null;
     // The same tokens bought from the API, every attempt counted and the API assumed never to fail: the bar is the API at its best.
     const p = api.price;
     const apiPerTask = done.length && counted.length ? counted.reduce((n, a) => n + (a.tokens_in * p.in_per_mtok + a.tokens_out * p.out_per_mtok) / 1e6, 0) / counted.length : null;

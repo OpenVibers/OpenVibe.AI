@@ -25,7 +25,8 @@ async function main(argv = process.argv.slice(2), out = console.log) {
             ...Object.fromEntries(NUMBERS.map((k) => [k, { type: 'string' }])) } }));
     } catch (err) { out(err.message); return 2; }
     const n = (k, fallback) => (values[k] === undefined ? fallback : Number(values[k]));
-    const bad = NUMBERS.filter((k) => values[k] !== undefined && !Number.isFinite(Number(values[k])));
+    // Number('') is 0: an empty --watts= would be read as a machine that draws nothing.
+    const bad = NUMBERS.filter((k) => values[k] !== undefined && (!values[k].trim() || !Number.isFinite(Number(values[k]))));
     if (!values.url || bad.length) { out(`usage: --url is required${bad.length ? `; not a number: --${bad.join(', --')}` : ''}`); return 2; }
     const trial = await runTrial({ url: values.url, model: values.model, repeats: n('repeats', 3), concurrency: n('concurrency', 1) });
     const verdict = judge(trial, {
