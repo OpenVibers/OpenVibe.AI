@@ -211,6 +211,39 @@ const sceneOf = (text) => Object.entries(SCENES).find(([, s]) => Object.values(s
     assert.ok(facts.filter((x) => x.only).length === Object.keys(SCENES).length);
     ok('a page about something else, alone: no thing is recognised, though the model named one');
 
+    // A link is no proof of what it shows, nor a bare number of a price: the model, shown the sourdough page alone, gives that
+    // page's own address as the card's page, or reads "bake at 250 degrees" as its price. A page that writes the price with its
+    // currency, or the address in its own words, still says what it is about, in any language.
+    {
+        const pages = {
+            'https://bakery-notes.com/bread': ['Sourdough at home', 'Feed the starter, fold the dough four times and bake at 250 degrees for 40 minutes.'],
+            'https://kakaku-jp.com/item/77': ['商品ページ', '価格 39,600円(税込)、2026年12月21日発売。'],
+            'https://us-parts.com/item/9': ['Item 9', 'In stock: $549.99 with free shipping.'],
+            'https://links-jp.com/p/5': ['リンク', '公式サイト: https://maker-official.com/card'],
+        };
+        const fetchPage = async (url) => {
+            const u = new URL(url), page = pages[`${u.origin}${u.pathname}`];
+            if (u.hostname === 'search.openvibe.network') return json({ results: [] });
+            return page ? new Response(`<html><head><title>${page[0]}</title></head><body><p>${page[1]}</p></body></html>`, { status: 200, headers: { 'content-type': 'text/html' } }) : new Response('no', { status: 404 });
+        };
+        const said = (rows) => createSearch({ fetchImpl: fetchPage, targetGuard: async () => {}, env: {}, log: quiet, llm: { call: async (req) => (req.schemaName === 'find_plan'
+            ? { json: { queries: ['x'] }, model: 'fake/small', cost_usd: 0 }
+            : { json: { things: [{ name: 'GIGABYTE GeForce RTX 4070 WINDFORCE OC 12G', kind: 'graphics_card', maker: 'Gigabyte', maker_cited: [], facts: rows }] }, model: 'fake/reader', cost_usd: 0.002 }) } });
+        const alone = async (url, rows) => said(rows).find({ url, sources: 0, profile: 'product' });
+        for (const rows of [[{ field: 'official_page', value: 'https://bakery-notes.com/bread', cited: [1] }], [{ field: 'price', value: 'USD 250', cited: [1] }],
+            [{ field: 'official_page', value: 'https://bakery-notes.com/bread', cited: [1] }, { field: 'price', value: '250', cited: [1] }]]) {
+            const out = await alone('https://bakery-notes.com/bread', rows);
+            assert.deepEqual([out.things, out.receipt.things_dropped], [[], 1], JSON.stringify(rows));
+            assert.match(out.gaps.join(' '), /about something else/);
+        }
+        for (const [url, rows] of [['https://kakaku-jp.com/item/77', [{ field: 'price', value: 'JPY 39600', cited: [1] }]], ['https://kakaku-jp.com/item/77', [{ field: 'release', value: '2026-12-21', cited: [1] }]],
+            ['https://us-parts.com/item/9', [{ field: 'price', value: 'USD 549.99', cited: [1] }]], ['https://links-jp.com/p/5', [{ field: 'official_page', value: 'https://maker-official.com/card', cited: [1] }]]]) {
+            const out = await alone(url, rows);
+            assert.equal(out.things.length, 1, `${url} ${JSON.stringify(rows)}: ${JSON.stringify(out.gaps)}`);
+        }
+    }
+    ok('a page is not about a thing by being its address, nor by a bare number read as its price; a price with its currency or an address it writes still is');
+
     // Two people at once, each with their own kind of thing: neither answer has a page or a field of the other's.
     const [card, bike] = await Promise.all([
         s.find(SCENES.product.body, { subject: 'person-a' }), s.find(SCENES.any.body, { subject: 'person-b' }),

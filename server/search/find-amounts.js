@@ -14,7 +14,7 @@
  *   amountsIn(text, { loose })     → [{ readings: [n…], sure, marks: [[currencies]…], unit, start, end }]
  *                                    loose: a value a model wrote (lower-case currency codes; spaces between thousands)
  *   numberOf(raw), moneyOf(raw), unitOf(raw)   one value; null when it holds none, or more than one
- *   supportAmount(type, v, page, { earlier })   what a page says of it: null, or { value, whole, unit }. "was 30" speaks
+ *   supportAmount(type, v, page, { earlier })   what a page says of it: null, or { value, whole, unit, marked }. "was 30" speaks
  *                                  only for a field marked earlier (find-profiles.js), never for the price now
  */
 const DOLLARS = ['USD', 'CAD', 'AUD', 'NZD', 'HKD', 'SGD', 'TWD', 'MXN'], KRONER = ['SEK', 'NOK', 'DKK'];
@@ -195,7 +195,7 @@ function moneyOf(raw) {
 }
 
 /**
- * What a page says of an amount: null, or { value, whole, unit }. A price needs its currency beside it, and only one that
+ * What a page says of an amount: null, or { value, whole, unit, marked (a price: a currency is written beside it) }. A price needs its currency beside it, and only one that
  * can mean one: "$30" is open. What the page names elsewhere may rule a currency out ("Prices in CAD. $30" is no US
  * price), and never fills it in.
  */
@@ -204,20 +204,21 @@ function supportAmount(type, v, page, { earlier = false } = {}) {
     const found = amountsIn(page).filter((x) => x.readings.includes(amount) && !(v.unit && x.unit && x.unit !== v.unit));
     if (!found.length) return null;
     const named = money ? [...tidy(page).matchAll(re(MARK, 'giu'))].filter((m) => !SOFT.test(m[0]) && (!CODE.test(m[0]) || m[0] === m[0].toUpperCase())).map((m) => meant(m[0])).filter((l) => l.length === 1).map((l) => l[0]) : [];
-    const alone = { value: { value: { amount, currency: null }, key: `:${amount}`, text: String(amount) }, whole: true };
+    const alone = (marked) => ({ value: { value: { amount, currency: null }, key: `:${amount}`, text: String(amount) }, whole: true, marked });
     let best = null;
     const rank = (x) => (x ? (x.value === v ? 2 : 0) + Number(x.whole) : -1);
-    const offer = (x) => { if (rank(x) > rank(best)) best = x; };
+    // marked: a currency is written beside the amount ("$549.99", "¥39,600"), so the page says a price there, not a bare number.
+    const offer = (x) => { if (rank(x) > rank(best) || (best && rank(x) === rank(best) && x.marked && !best.marked)) best = x; };
     for (const x of found) {
         const whole = x.sure && (!x.earlier || earlier) && !(v.unit && !x.unit);
         if (!money) { offer({ value: v, whole: whole && !x.marks.length, unit: x.unit }); continue; }
         if (contradict(x.marks)) continue;   // "¥30 USD" says two, and neither
-        if (!currency) { offer({ value: v, whole, unit: x.unit }); continue; }
+        if (!currency) { offer({ value: v, whole, unit: x.unit, marked: x.marks.length > 0 }); continue; }
         const allowed = x.marks.length ? shared(x.marks) : null;
         if (allowed && !allowed.includes(currency)) continue;   // "$39,600" is no yen
         const hint = named.filter((c) => !allowed || allowed.includes(c));
         if (hint.length && !hint.includes(currency)) continue;
-        offer(allowed && allowed.length === 1 ? { value: v, whole, unit: x.unit } : alone);
+        offer(allowed && allowed.length === 1 ? { value: v, whole, unit: x.unit, marked: true } : alone(x.marks.length > 0));
     }
     return best;
 }

@@ -324,7 +324,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
                 const got = agreeOn(rows, { fields: v.fields, sources: pool, agree: v.agree, official: v.official, names });
                 dropped += got.dropped;
                 const cited = [...(Array.isArray(t.maker_cited) ? t.maker_cited : []), ...rows.flatMap((r) => (r && Array.isArray(r.cited) ? r.cited : []))];
-                if (rows.length && !aboutIt(line(t.name), got.facts, { fields: v.fields, sources: pool, cited })) { elsewhere++; return { facts: [] }; }
+                if (rows.length && !aboutIt(line(t.name), rows, { fields: v.fields, sources: pool, cited })) { elsewhere++; return { facts: [] }; }
                 const sure = got.facts.filter((f) => f.status === 'confirmed').length;
                 return { name: line(t.name), kind: line(t.kind, 60) || profile.kinds[0], maker: line(t.maker, 120) || null, confidence: sure >= 3 ? 'high' : sure ? 'medium' : 'low', facts: got.facts };
             }).filter((t) => t.name && t.facts.length);

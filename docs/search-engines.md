@@ -180,8 +180,9 @@ code names a profile or a field: a field marked `owner` (a brand, a publisher, a
 `earlier` holds a value from before (a deal's `was`: "was $59" speaks for it and never for the price now), `many` has
 several at once (a card's part number and UPC), and `look` says what names one in a photo. A new kind of thing is one
 row and no code; `test/find-profiles.test.js` proves every profile over recorded pages and adds a `board_game` as data
-only. A thing stands only when a page the model cites for it names it, or carries one of its numbers, prices, days, codes
-or addresses: a page about something else gives `things: []` and says so in `gaps`.
+only. A thing stands only when a page the model cites for it names it, or writes one of its numbers, prices, days, codes
+or addresses whole in its own words: a page about something else gives `things: []` and says so in `gaps`. Being at an
+address is no proof of what a page shows, and a bare number is no price ("bake at 250 degrees" is no US$250).
 
 ```json
 { "url": "https://…", "image": { "data_url": "…" }, "q": "limited to 150 pairs?", "profile": "shoe_release" }

@@ -220,17 +220,30 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
 
 /**
  * Whether the pages are about the thing at all. A text value is the model's reading and no page is checked for it, so
- * a thing stands only when a page the model cites for it names it (half of its name's words, on that page) or one of its facts is a
- * number, price, day, code or address that a page carries. A page about something else names nothing.
+ * a thing stands only when a page the model cites for it names it (half of its name's words, on that page), or writes one
+ * of its numbers, prices, days, codes or addresses whole in its own words. Not by being at that address (the link given is
+ * no proof of what it shows), and not by a bare number where the value is a price ("bake at 250 degrees" is no US$250).
+ * A page about something else names nothing. rows: what the model says of the thing, [{ field, value, cited }].
  */
-function aboutIt(name, facts, { fields, sources, cited = [] }) {
-    const checked = new Set(fields.filter((f) => f.type !== 'text').map((f) => f.name));
-    if (facts.some((f) => checked.has(f.field))) return true;
+function aboutIt(name, rows, { fields, sources, cited = [] }) {
     const want = [...piecesOf(name)];
-    if (!want.length) return false;
-    return [...new Set(cited)].some((n) => {
+    const named = want.length && [...new Set(cited)].some((n) => {
         const have = Number.isInteger(n) && sources[n - 1] ? piecesOf(`${sources[n - 1].title || ''}\n${sources[n - 1].text || ''}`) : new Set();
         return want.filter((w) => have.has(w)).length * 2 >= want.length;
+    });
+    if (named) return true;
+    const checked = new Map(fields.filter((f) => f.type !== 'text').map((f) => [f.name, f]));
+    return (Array.isArray(rows) ? rows : []).some((row) => {
+        const field = row && checked.get(row.field);
+        if (!field) return false;
+        try {
+            const v = read(field.type, row.value);
+            return Boolean(v) && [...new Set(Array.isArray(row.cited) ? row.cited : [])].some((n) => {
+                const page = Number.isInteger(n) && sources[n - 1];
+                const s = page && support(field.type, v, { title: page.title, text: page.text, published: page.published }, field);
+                return Boolean(s && s.whole && (field.type !== 'money' || s.marked));
+            });
+        } catch { return false; }
     });
 }
 
