@@ -29,13 +29,14 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
      * offers that wrote for it, as the pool's stable 'provider:model' (never the name a provider answered with). A
      * caller that owns its own retry passes retry: false, which is then one provider call (no pool retry or fallback
      * behind its back), and names those offers in exclude (ctx.excludeOffers): the pool never asks them again, or fails
-     * provider.no_other_offer before spending anything. maxCostUsd is what the call may spend in all: each attempt is
-     * capped by what is left of it, and after an unresolved attempt nothing more is asked.
+     * provider.no_other_offer before spending anything. maxCostUsd is what the call may charge in all: each attempt is
+     * capped by what is left of it (on an estimate of the input), after an unresolved attempt nothing more is asked, and
+     * cost_usd (err.cost_usd too) is never more than it: an input billed above the estimate is not passed on.
      */
     async function call({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null, exclude = null, maxCostUsd = null }) {
-        const spent = { cost: 0, tokensIn: 0, tokensOut: 0, offers: [], unresolved: false };
-        const route = await routeFor(routeKey).catch((err) => { throw withSpend(err, spent, []); });   // nothing spent yet
         const ceiling = maxCostUsd != null && Number.isFinite(Number(maxCostUsd)) ? Math.max(0, Number(maxCostUsd)) : null;
+        const spent = { cost: 0, tokensIn: 0, tokensOut: 0, offers: [], unresolved: false, ceiling };
+        const route = await routeFor(routeKey).catch((err) => { throw withSpend(err, spent, []); });   // nothing spent yet
         const excludeOffers = [...(Array.isArray(ctx.excludeOffers) ? ctx.excludeOffers : []), ...(Array.isArray(exclude) ? exclude : [])].map(String);
         const t0 = clock.now();
         let ask = user, temp = temperature, avoidOffers = Array.isArray(ctx.avoidOffers) ? ctx.avoidOffers : [];
@@ -85,7 +86,7 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
                 return {
                     json, provider: exec.provider || null, model: exec.model || null,
                     tokens_in: spent.tokensIn, tokens_out: spent.tokensOut,
-                    cost_usd: spent.cost, ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic), offers: [...spent.offers],
+                    cost_usd: charged(spent), ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic), offers: [...spent.offers],
                 };
             }
             // A retry needs room under the ceiling and no attempt of unknown cost.
@@ -121,6 +122,11 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
     return { call, embed, routeFor };
 }
 
+/** What a call charges: what it spent, never more than its ceiling (maxCostUsd) when it has one. */
+function charged(spent) {
+    return spent.ceiling != null && spent.cost > spent.ceiling ? spent.ceiling : spent.cost;
+}
+
 function attemptsOf(err) {
     return err && err.extra && err.extra.explain && Array.isArray(err.extra.explain.attempts) ? err.extra.explain.attempts : [];
 }
@@ -143,7 +149,7 @@ function withSpend(err, spent, more) {
     const e = err instanceof Error ? err : new Error(String(err));
     const offers = [...new Set([...spent.offers, ...more])];
     try {
-        e.cost_usd = spent.cost;
+        e.cost_usd = charged(spent);
         e.spend_unresolved = Boolean(spent.unresolved);
         e.offers = offers;
     } catch { /* a frozen error keeps its own fields */ }

@@ -30,7 +30,7 @@ const { runWithMemo } = require('../read-memo');
 const placement = require('openvibe-sdk/placement');
 const contracts = require('openvibe-contracts');
 const { AiError, providerSecret, sha256 } = require('../util');
-const { retryable, sleep, ProviderError, schemaInstruction, insufficientBalance } = require('./common');
+const { retryable, sleep, ProviderError, schemaInstruction, insufficientBalance, approxTokens } = require('./common');
 const { classifyFailure, reasonForClass, circuitStatus, offerStatus, iso } = require('./failure');
 const { createOwnerNotifier } = require('./owner-notify');
 const { sourcesOf, ceilingOf, allowsProvider, allowsCommunity } = require('../free-tier');
@@ -2038,12 +2038,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         let excludedSkipped = 0;
         // A caller that owns its own retry and its own budget (Standard Search's answer) may ask for one provider call
         // (ctx.singleAttempt: no provider retry, no fallback offer, no second key) within what it has left
-        // (ctx.attemptCeilingUsd). Before each attempt the output cap is cut so the attempt's worst case, priced on the
-        // offer's own card with every request byte counted as an input token, fits what is left after the attempts that
-        // already failed; an offer it cannot buy is skipped, and after an attempt whose spend is unknown nothing more is
-        // tried. ctx.spendSink hears what failed attempts spent: failed_usd (an answer came back and was then refused:
-        // the floor, an empty answer, bad vectors) and unresolved (a call that may have been billed with no known cost:
-        // a timeout, a cancellation, a broken stream, a failure with no provider status). All off unless set.
+        // (ctx.attemptCeilingUsd). Before each attempt the output cap is cut so the attempt's cost, priced on the offer's
+        // own card with the input estimated as a Balance hold's max_cost_usd estimates it (server/credits.js), fits what
+        // is left after the attempts that already failed; an offer it cannot buy is skipped, and after an attempt whose
+        // spend is unknown nothing more is tried. ctx.spendSink hears what failed attempts spent: failed_usd (an answer
+        // came back and was then refused: the floor, an empty answer, bad vectors) and unresolved (a call that may have
+        // been billed with no known cost: a timeout, a cancellation, a broken stream, a failure with no provider status).
+        // All off unless set.
         const singleAttempt = ctx.singleAttempt === true;
         const ceilingUsd = ctx.attemptCeilingUsd != null && Number.isFinite(Number(ctx.attemptCeilingUsd)) ? Math.max(0, Number(ctx.attemptCeilingUsd)) : null;
         const spendSink = ctx.spendSink && typeof ctx.spendSink === 'object' ? ctx.spendSink : null;
@@ -2062,7 +2063,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             try {
                 const cards = await rateCardsFor(provider, model);
                 if (!cards) return Infinity;   // no card: the attempt is priced at 0 (costOnTier)
-                const input = Buffer.byteLength(JSON.stringify(req) || '');
+                // The same input estimate as the Balance's max_cost_usd (server/credits.js), not one token per byte: that
+                // priced a Standard Search's ten read pages at four times what they are billed and refused the summaries.
+                // An input billed above the estimate is not passed on: the model call charges at most its ceiling.
+                const input = approxTokens(JSON.stringify(req) || '') + 16;
                 const base = await costOf(provider, model, { input, output: 0 });
                 const perMillion = (await costOf(provider, model, { input, output: 1e6 })) - base;
                 if (!(base < left)) return 0;

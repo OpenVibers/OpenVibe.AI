@@ -306,6 +306,79 @@ const fail = (code) => Object.assign(new Error(code), { code });
         ok('accounting: a write is priced on the card its cap was cut on, and no model step is charged more than it held');
     }
 
+    {
+        // Long inputs under a step's ceiling (review of a8886934): the ceiling priced every request byte as an input
+        // token, four times what an English page is billed, so a Standard Search with summary: true (ten pages read)
+        // and /v1/contents on ten pages got budget.ceiling before any model was asked, where main wrote the summaries
+        // well inside the step's hold. The input is now estimated as a Balance hold estimates it, and an input billed
+        // above that estimate is not passed on: the step is still never charged more than it held.
+        const epoch = '2026-12-22T10:00:00.000Z';
+        const word = 'Lantern makers of Lisbon open their workshops to visitors this winter. ';
+        const pageText = word.repeat(36);
+        const quarters = ['Alfama', 'Baixa', 'Chiado', 'Belem', 'Graca', 'Estrela', 'Lapa', 'Campo', 'Areeiro', 'Alvalade'];
+        const rows = quarters.map((q, i) => ({ title: `Lantern makers ${i}`, url: `https://site${i}.example.org/p${i}`, description: `Lantern makers in Lisbon, a workshop in the ${q} quarter` }));
+        const web = async (url) => {
+            const u = new URL(url);
+            if (u.hostname === 'api.search.brave.com') return json({ web: { results: rows } });
+            if (/example\.org$/.test(u.hostname)) return new Response(`<html><head><title>Lantern ${u.hostname}</title></head><body><p>${pageText}</p><p>${u.hostname}</p></body></html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+            return json({}, 503);
+        };
+        const offers = new Map([['ds', { key: 'ds', status: 'active', kind: 'http', auth_mode: 'none', capabilities: ['chat', 'json'], default_model: 'ds-flash',
+            billing_profile: 'metered', timeout_ms: 8000, base_url: 'https://provider.fixture.invalid/ds', updated_at: epoch, metadata: {} }]]);
+        const route = { key: 'default.json', version: 1, timeout_ms: 8000, primary: { provider: 'ds', model: 'ds-flash' }, fallbacks: [] };
+        // deepseek-flash's peak card and reasoning room (server/workflows/seed.js).
+        const registry = {
+            async getProvider(key) { return offers.get(key); },
+            async getModel(provider, model) { return { provider_key: provider, model_key: model, status: 'active', type: 'chat', metadata: { reasoning_reserve_tokens: 4096 }, cost: { in_per_mtok: 0.30, out_per_mtok: 1.20 } }; },
+            async listProviders() { return [...offers.values()]; },
+            async getRoute() { return null; },
+            async resolveRoute() { return route; },
+            async audit() {},
+        };
+        const penv = { NODE_ENV: 'test', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_PROVIDER_RETRY_DELAY_MS: '0' };
+        let perToken = 4;   // characters billed as one input token: 4 for English, 1 for the worst case
+        const asked = [];
+        const pool = createProviderPool({
+            db: { prepare() { return { async get() { return undefined; }, async all() { return []; }, async run() { return { changes: 1 }; } }; } },
+            registry, env: penv, config: load(penv), clock: { now: () => Date.parse(epoch) }, log: { warn() {}, error() {} },
+            async fetchImpl(url, init) {
+                const body = JSON.parse(init.body);
+                const name = body.json && body.json.name;
+                asked.push(name);
+                const usage = { input: Math.ceil(Buffer.byteLength(init.body) / perToken), output: Math.min(body.max_tokens, 1200) };
+                const n = (JSON.stringify(body.messages).match(/\[\d+\] Lantern/g) || []).length;
+                if (name === 'search_summaries' || name === 'contents_summaries')
+                    return new Response(JSON.stringify({ text: JSON.stringify({ items: Array.from({ length: n }, (_, i) => ({ n: i + 1, summary: 'Workshops open this winter.' })) }), model: body.model, usage }), { status: 200 });
+                return new Response(JSON.stringify({ error: 'no' }), { status: 503 });
+            },
+        });
+        const long = createSearch({ env: { SEARCH_BRAVE_KEY: 'k' }, fetchImpl: web, llm: createLlm({ registry, pool }), log: { warn() {}, log() {}, error() {} } });
+        const go = () => long.search('web', { q: 'lantern makers Lisbon', depth: 'standard', summary: true, cache: false });
+
+        const read = await go();
+        const sum = read.receipt.steps.find((x) => x.step === 'summaries');
+        assert.equal((read.receipt.reads || []).filter((x) => x.status === 'ok').length, 10, 'ten pages read for the summaries');
+        assert.equal(sum.status, 'ok', `the summaries of ten read pages are written: ${JSON.stringify(sum)}`);
+        assert.equal(read.results.filter((r) => r.summary).length, 10);
+        assert.ok(sum.cost_usd <= 0.006 + 1e-9, `inside the step's $0.006 hold: ${sum.cost_usd}`);
+
+        const pages = await long.contents({ urls: rows.map((r) => r.url), summary: true });
+        const contentsStep = pages.receipt.steps.find((x) => x.step === 'summaries');
+        assert.equal(contentsStep.status, 'ok', `contents on ten pages writes their summaries: ${JSON.stringify(contentsStep)}`);
+        assert.equal(pages.results.filter((r) => r.summary).length, 10);
+        assert.ok(contentsStep.cost_usd <= 0.008 + 1e-9, `inside the contents step's $0.008 hold: ${contentsStep.cost_usd}`);
+
+        // Every byte billed as a token, above the estimate: the step is charged what it held, never more.
+        perToken = 1; asked.length = 0;
+        const dense = await go();
+        const denseStep = dense.receipt.steps.find((x) => x.step === 'summaries');
+        assert.equal(asked.filter((x) => x === 'search_summaries').length, 1);
+        assert.equal(denseStep.status, 'ok');
+        assert.ok(denseStep.cost_usd <= 0.006 + 1e-9, `an input billed above the estimate is not passed on: ${JSON.stringify(denseStep)}`);
+        assert.ok(dense.receipt.cost_usd <= dense.receipt.hold_usd + 1e-9, `the search is charged at most its hold: ${dense.receipt.cost_usd} of ${dense.receipt.hold_usd}`);
+        ok('long inputs: ten pages are summarised inside the step\'s hold, and an input billed above the estimate is not passed on');
+    }
+
     // A results search is unchanged: no no_answer field at all.
     const plain = await s.search('web', { q: 'lantern makers Lisbon', depth: 'fast', cache: false });
     assert.ok(!('no_answer' in plain) && !('answer' in plain));
