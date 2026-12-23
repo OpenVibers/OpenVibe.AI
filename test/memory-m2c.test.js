@@ -24,7 +24,7 @@ const clock = { now: () => clockNow };
 const sharedLines = [];
 const sharedLog = { log: (...a) => sharedLines.push(a.join(' ')), warn: (...a) => sharedLines.push(a.join(' ')), error: (...a) => sharedLines.push(a.join(' ')) };
 async function resetMemory(h) {
-    const mem = (await h.db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'memory_%'").all()).map((r) => r.tablename);
+    const mem = (await h.db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'memory_%'").all()).map((r) => r.tablename);
     await resetTables(h, [...new Set(['runs', 'requests', 'citations', 'cache_entries', 'usage_daily', 'usage_counters', 'event_outbox', 'usage_sample_outbox', ...mem])]);
     const left = await h.db.prepare('SELECT count(*)::int AS n FROM memory_items').get();
     assert.strictEqual(Number(left.n), 0, 'the shared boot starts each case with no memory items');
