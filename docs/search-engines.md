@@ -194,6 +194,12 @@ the results no earlier run of the monitor returned (by canonical address; the fi
 finds something new sends `search.monitor` to the owner's Exchange webhooks (signed and retried like every Exchange
 event): `{ monitor: { id, name }, run: { id, at, new_count, cost_usd }, results: [up to 25] }`.
 
+A Find feed's events go to the same webhooks, each as its own type, so a receiver can take only the ones it wants:
+`find.feed.new`, `find.feed.changed` and `find.feed.ending` (`server/exchange/webhooks.js` `findFeed`). The body is
+`{ feed: { id, name }, event: { id, type, at, run }, thing: { id, version, facts, ends_at }, changes?: { field: { from,
+to } }, source?: <the page's address> }`: only the feed's own facts, never a page's text. The delivery's event id comes from the feed
+event's id, so a receiver can drop a repeat. They are offered and sent only while `AI_FIND_FEEDS=1` (off by default).
+
 - **Money:** made with an Exchange key, each run is held and settled on that key's monthly cap, never more than
   `max_cost_usd` (0.05 by default, at most 5; 0 means free engines only). Made with a person's own sign-in, it runs on
   free engines only.

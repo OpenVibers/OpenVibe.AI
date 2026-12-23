@@ -726,6 +726,8 @@ function load(env = process.env) {
             baseDelayMs: Math.max(100, Math.min(3600000, int(env.AI_WEBHOOK_BASE_DELAY_MS, 10000))),
             maxDelayMs: Math.max(1000, Math.min(86400000, int(env.AI_WEBHOOK_MAX_DELAY_MS, 3600000))),
             tickMs: Math.max(250, Math.min(60000, int(env.AI_WEBHOOK_TICK_MS, 1000))),
+            // find.feed.new|changed|ending (plan new 91): offered to receivers and sent only with Find feeds on.
+            findFeeds: bool(env.AI_FIND_FEEDS, false),
         },
 
         // ── Tier budgets (T6 step 8, server/govern.js): openvibe-sdk/govern in Valkey, off unless AI_GOVERN_TIERS=1.
