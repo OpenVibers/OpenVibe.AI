@@ -1,6 +1,7 @@
 'use strict';
 const express = require('express');
 const { sendError, AiError } = require('../util');
+const { conditional } = require('../conditional');
 function measuredMetricsRouter({ db, clock = { now: () => Date.now() }, log = console }) {
     const r = express.Router();
     const reads = require('../exchange/metrics-read').createMetricsRead({ db, clock });
@@ -25,13 +26,13 @@ function measuredMetricsRouter({ db, clock = { now: () => Date.now() }, log = co
             res.set('Cache-Control', 'public, max-age=60').json(value.body);
         } catch (err) { res.set('Cache-Control', 'no-store'); sendError(res, err, req.ov, log); }
     };
-    r.get('/api/v1/exchange/metrics/models/:model', read((req) => reads.series(req.params.model, req.query)));
-    r.get('/api/v1/exchange/metrics/compare', read((req) => reads.compare(req.query)));
-    r.get('/api/v1/exchange/metrics/leaderboard', read((req) => reads.leaderboard(req.query)));
-    r.get('/api/v1/exchange/metrics/prices/:model', read((req) => reads.prices(req.params.model, req.query)));
-    r.get('/api/v1/exchange/metrics/providers/:provider', read((req) => reads.health(req.params.provider)));
+    r.get('/api/v1/exchange/metrics/models/:model', conditional(), read((req) => reads.series(req.params.model, req.query)));
+    r.get('/api/v1/exchange/metrics/compare', conditional(), read((req) => reads.compare(req.query)));
+    r.get('/api/v1/exchange/metrics/leaderboard', conditional(), read((req) => reads.leaderboard(req.query)));
+    r.get('/api/v1/exchange/metrics/prices/:model', conditional(), read((req) => reads.prices(req.params.model, req.query)));
+    r.get('/api/v1/exchange/metrics/providers/:provider', conditional(), read((req) => reads.health(req.params.provider)));
     let hit = null;
-    r.get('/api/v1/exchange/metrics/status', async (req, res) => {
+    r.get('/api/v1/exchange/metrics/status', conditional(), async (req, res) => {
         try {
             if (!hit || hit.until <= clock.now()) {
                 const state = await db.prepare('SELECT completed_through, completed_at FROM exchange_metrics_job WHERE id = 1').get();
