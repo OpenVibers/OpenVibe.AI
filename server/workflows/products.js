@@ -420,6 +420,7 @@ const workflows = [
                 access: { guest: false, signed_in: true, floor_18: false }, costs_coins: true,
                 start_url: 'https://openvibe.rent/',
                 artifact_type: 'check', destination: { product: 'rent', lands_as: 'shown' },
+                evidence: { status: 'verified', check: 'OpenVibe.AI test/rental-check.test.js' },
             },
         },
     },
@@ -440,7 +441,9 @@ const workflows = [
 ].map(w => ({
     cache_mode: 'private',
     ...w,
-    steps: w.steps || [{ kind: 'llm', template: w.key, operation: w.key === 'moderation.classify' || w.key === 'rent.screen_listing' ? 'classify' : 'generate', output: 'json', prepare: 'sources', cite: true, params: { max_tokens: 2400, temperature: 0.3 } }],
+    steps: w.steps || [{ kind: 'llm', template: w.key, operation: w.key === 'moderation.classify' || w.key === 'rent.screen_listing' ? 'classify' : 'generate', output: 'json', prepare: 'sources', cite: true,
+        // The rental check promises the listing's own words behind each sign (server/workflows/hooks.js).
+        ...(w.key === 'rent.screen_listing' ? { postprocess: 'rent.screen_listing' } : {}), params: { max_tokens: 2400, temperature: 0.3 } }],
     metadata: { draft: true, seed: true, ...(w.metadata || {}) },
 }));
 

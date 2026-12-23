@@ -862,7 +862,7 @@ through an OpenAI-compatible listener and registers it on the existing endpoint-
   `news.summarize_story`, `news.compare_perspectives`, `reviews.summarize_entity`,
   `deals.enrich_deal`, `coupons.extract_coupon`, `trade.summarize_market_context`,
   `codes.generate_docs`, `games.generate_lore`, `moderation.classify`, `food.suggest_recipes`,
-  `rent.screen_listing` (a rental listing's scam signs for Rent's staff: `allow` or `review`, quoting the words). They take numbered
+  `rent.screen_listing` (a rental listing's scam signs for Rent's staff: `allow` or `review`, quoting the words; a quote the listing's title or description does not have, or one for a sign the answer does not report, is dropped). They take numbered
   `sources`, return `citations` (indices the engine bounds to the sources given) and `gaps`, and
   never invent facts: Reviews has no rating field, a Deals price is null unless cited, a Coupons
   expiry stays unknown unless stated, Trade carries its informational-only disclaimer. The
@@ -1031,6 +1031,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Guarantee | Test |
 |---|---|
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
+| The rental check quotes only the listing's own words for a sign it reports, refuses a verdict other than allow or review, and is the catalogue's verified rental-check | `test/rental-check.test.js` |
 | The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
