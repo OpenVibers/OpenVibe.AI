@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('assert');
-const { suite, boot, request, token, ALL } = require('./helpers');
+const { suite, boot, request, token, ALL, resetTables } = require('./helpers');
 const { createOpenAiProvider } = require('../server/providers/openai');
 const { createAnthropicProvider } = require('../server/providers/anthropic');
 const { createGeminiProvider } = require('../server/providers/gemini');
@@ -9,6 +9,11 @@ const { createAnalytics } = require('../server/effort/analytics');
 const { createReceipts } = require('../server/exchange/receipts');
 const cases = require('./fixtures/effort/requests.json');
 const t = suite('agent-effort');
+let sharedH = null;
+let clockNow = Date.now();
+const sharedClock = { now: () => clockNow };
+async function getH() { if (!sharedH) sharedH = await boot({ clock: sharedClock }); return sharedH; }
+async function clearH(h) { await resetTables(h, ['runs', 'requests', 'citations', 'ai_receipts', 'event_outbox', 'usage_sample_outbox', 'usage_daily', 'usage_counters', 'audit_log']); }
 const factories = { openai: createOpenAiProvider, anthropic: createAnthropicProvider, gemini: createGeminiProvider, responses: require('../server/providers/responses').createResponsesProvider };
 const answer = { choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 10 }, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], candidates: [{ content: { parts: [{ text: 'ok' }] } }] };
 
@@ -57,7 +62,7 @@ t.test('adaptive Claude rejects legacy thinking budgets before fetch', async () 
     await assert.rejects(() => adapter.messages({ model: 'claude-opus-5-5', effort: 'high', messages: [], thinking: { type: 'enabled', budget_tokens: 1000 } }), /budget_tokens is refused/);
 });
 t.test('routes retain requested effort and ladder; invalid effort never creates a run', async () => {
-    const h = await boot();
+    const h = await getH();
     const tok = token('live', ALL);
     try {
         for (const [path, input] of [
@@ -91,11 +96,12 @@ t.test('routes retain requested effort and ladder; invalid effort never creates 
         // "system" message inside `messages`, 21 tools, max_tokens 128000. It is answered, not refused.
         const cc = await request(h.base, 'POST', '/v1/messages', { tok, body: { max_tokens: 128000, messages: [{ role: 'user', content: [{ type: 'text', text: 'say hi' }] }, { role: 'system', content: [{ type: 'text', text: 'a reminder from the harness' }] }], tools: Array.from({ length: 21 }, (_, i) => ({ name: `t${i}`, input_schema: { type: 'object' } })) } });
         assert.strictEqual(cc.status, 200, cc.text);
-    } finally { await h.stop(); }
+    } finally { await clearH(h); }
 });
 t.test('owner role policy is audited; reviewer stays in a different family; auto reads defaults', async () => {
-    const h = await boot();
+    const h = await getH();
     try {
+        clockNow += 61000;
         const initial = await createDefaults({ db: h.db, registry: h.registry }).get();
         assert.strictEqual(initial.worker.model, 'deepseek/deepseek-flash');
         assert.strictEqual(initial.worker.model, `deepseek/${(await h.registry.getProvider('deepseek')).default_model}`, 'worker default matches the seeded provider even while it is disabled');
@@ -119,10 +125,10 @@ t.test('owner role policy is audited; reviewer stays in a different family; auto
         const invalid = await request(h.base, 'PUT', '/api/v1/agent-role-defaults/reviewer', { tok: admin, body: { model: 'anthropic/claude-sonnet-5-5', effort: 'high' } });
         assert.strictEqual(invalid.status, 422, invalid.text);
         assert.strictEqual((await h.registry.listAudit({ action: 'agent.role-default.update' })).length, 1);
-    } finally { await h.stop(); }
+    } finally { await clearH(h); }
 });
 t.test('estimate has a 20-receipt floor, current prices, token scaling, kind and date filters', async () => {
-    const h = await boot();
+    const h = await getH();
     try {
         const created = await h.runs.create({ workflow: 'ai.generate', input: { prompt: 'sample' }, effort: 'high' }, { sub: 'svc:live', subject: { type: 'service', id: 'live' }, caps: new Set(ALL) });
         await created.promise;
@@ -157,6 +163,7 @@ t.test('estimate has a 20-receipt floor, current prices, token scaling, kind and
         const publicResult = await request(h.base, 'GET', '/api/v1/exchange/estimate?model=gpt-5.5&effort=high');
         assert.strictEqual(publicResult.status, 200, publicResult.text);
         assert.ok(publicResult.headers.get('cache-control').includes('public'));
-    } finally { await h.stop(); }
+    } finally { await clearH(h); }
 });
+t.test('shutdown', async () => { if (sharedH) await sharedH.stop(); });
 t.run();
