@@ -305,6 +305,28 @@ t.test('max effort preserves Wiki and classifier caps while extending Blog draft
  }
  assert.equal(classifier.task.category,'chat');
 });
+t.test('the sheet keeps recommending the category model after a person saves their own choice', async () => {
+ const offer=(provider,price)=>({provider,price:{in:price,out:price}});
+ const catalog={models:async()=>({models:[
+  {canonical:'test/cheap',name:'Cheap',offers:[offer('managed',0.01)]},
+  {canonical:'test/writer',name:'Writer',offers:[offer('managed',3)]},
+  {canonical:'test/mine',name:'Mine',offers:[offer('managed',1)]},
+ ]})};
+ const registry={...h.registry,listProviders:async()=>[{key:'managed',status:'active',provider_access:'AUTHORIZED_WHOLESALE',metadata:{}}]};
+ let prefs=null;
+ const store=createChoices({db:h.db,registry,catalog,ratings:async()=>[],preferences:{get:async()=>prefs},
+  categoryModel:async(category)=>category==='writing'?{model:'test/writer',elo:1700,games:40}:null});
+ const person='usr_01ARZ3NDEKTSV4RRFFQ69G5FAX', name='wiki.article.write';
+ const fresh=await store.get(name,{subject:person});
+ assert.deepEqual([fresh.why,fresh.recommended.model],['category','test/writer']);
+ await store.save(person,name,c('test/mine'));
+ const saved=await store.get(name,{subject:person});
+ assert.deepEqual([saved.why,saved.choice.model,saved.recommended.model],['saved','test/mine','test/writer'],'Recommended stays on the writing model, not the cheapest');
+ const other='usr_01ARZ3NDEKTSV4RRFFQ69G5FAY';
+ prefs={defaults:{text:'test/mine'}};
+ const kind=await store.get(name,{subject:other});
+ assert.deepEqual([kind.why,kind.recommended.model],['kind','test/writer']);
+});
 
 t.test('finish',async()=>h.stop());
 t.run();

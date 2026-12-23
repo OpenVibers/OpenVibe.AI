@@ -338,6 +338,12 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         }));
     }
 
+    /** The task's category model (measured, else the owner's), as resolution would pick it with no personal choice, or null. */
+    async function categoryChoice(t) {
+        const model = (await categoryModel(t.category))?.model || (await categoryDefaults())[t.category]?.model;
+        return model ? built(model) : null;
+    }
+
     async function taskQuality(name, knownTask, workflow) {
         const t = knownTask || await task(name);
         if (!t) return null;
@@ -492,7 +498,10 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
             }
         }
         const owner = (await defaults())[name];
-        const recommended = owner ? (subject ? owner.signed_in : owner.signed_out) : resolved.why === 'category' ? resolved.choice : resolved.task.default;
+        // The recommendation is what the task runs on without the person's own choice: a saved or kind choice must not
+        // move it from the category's model to the built-in (Auto would show the cheapest model as Recommended).
+        const recommended = owner ? (subject ? owner.signed_in : owner.signed_out)
+            : resolved.why === 'category' ? resolved.choice : await categoryChoice(resolved.task) || resolved.task.default;
         // A dynamic choice (openvibe/auto, openvibe/cheapest) shows the cheapest priced model it may use, so the chip
         // names a real model before it runs; the run itself still goes through the router.
         const priced = options.openvibe.filter((o) => o.price_estimate_usd != null && !o.adult).sort((a, b) => a.price_estimate_usd - b.price_estimate_usd);
