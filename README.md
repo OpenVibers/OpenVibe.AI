@@ -1030,6 +1030,7 @@ mix vectors from different providers (re-embed when the provider changes).
 
 | Guarantee | Test |
 |---|---|
+| The floor's classifiers are openvibe-shared/text-policy's `ai` profile, the video analysis and description gate its `live` profile; each holds the shared invariants, and the floor refuses every `minor_sexual` one | `test/text-policy-shared.test.js` |
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
 | The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
