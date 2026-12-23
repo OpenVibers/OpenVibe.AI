@@ -12,9 +12,10 @@
  *       never appears in the answer, a log line or an error: a provider's own message is scrubbed of it and cut to one
  *       short line. It is mounted before the config routes, so a Shared upgrade's own hook never shadows it.
  *       A provider key's answer also carries tested { source, revision } (the ai.provider_keys revision whose saved
- *       value was sent: the revision that saved that value, which later revisions leaving the key alone do not move),
- *       authorization (accepted | refused | unknown: a timeout, a 429 or a provider with no free check proves
- *       nothing), availability { state: available | limited | unavailable | unknown, reason } and
+ *       value was sent: the revision that saved that value, which later revisions leaving the key alone do not move;
+ *       null when that revision cannot be established, never a revision that did not save it),
+ *       authorization (accepted | refused | unknown: a timeout, a 408, a 429, a model list's other refusals or a
+ *       provider with no free check proves nothing), availability { state: available | limited | unavailable | unknown, reason } and
  *       setup { active_revision, current: { revision, value }, staged }, and its message ends with the same in words,
  *       within the 300 characters Network's Setup keeps. Its state is connected, not_working or unknown (the key was
  *       neither accepted nor refused), and ok is true only when connected. A key saved in Setup that does not open,
@@ -111,15 +112,22 @@ function refused(name, r) {
     return `${name} answered ${r.status}${says ? `: ${says}` : '.'}`;
 }
 
+// Answers that say nothing about the key: a request timeout (408) and a rate limit (429), beside no answer and a 5xx.
+const SAYS_NOTHING = new Set([408, 429]);
+
 /**
  * What a provider's answer proves about the key (plan 35): refused only when it says so (401/403, or the answers its
- * key check names); accepted when it let the key through (402 included: the key opened, the account is empty);
- * unknown for no answer, a timeout, a 429 or a 5xx, which say nothing about the key.
+ * key check names); unknown for no answer, a 408, a 429 or a 5xx, which say nothing about the key. accepted when it
+ * let the key through: for a key check, any other answer under 500 (it asks a question only a key gets past, so an
+ * incomplete question's 400 or 404 means the key opened); for a model list (opened: [402]), only the answers that
+ * name the account behind the key (402: the key opened, the account is empty). A model list's 404 or 400 says the
+ * address or the question was wrong, not that the key worked.
  */
-function authorizationOf(r, no = [401, 403]) {
+function authorizationOf(r, no = [401, 403], { opened = null } = {}) {
     if (no.includes(r.status)) return 'refused';
-    if (r.status > 0 && r.status < 500 && r.status !== 429) return 'accepted';
-    return 'unknown';
+    if (!(r.status > 0 && r.status < 500) || SAYS_NOTHING.has(r.status)) return 'unknown';
+    if (opened && !opened.includes(r.status)) return 'unknown';
+    return 'accepted';
 }
 
 /** The voice each speech provider's key test speaks with (one of its own). */
@@ -157,7 +165,7 @@ async function tellsApart({ fetchImpl, base, headersFor, key, models }) {
         const fake = await ask(madeUpKey(), body);
         if (!no(fake)) continue;   // it does not look at the key here
         const real = await ask(key, body);
-        if (real.status === 0 || real.status === 429 || real.status >= 500) return { verdict: 'unknown', r: real };
+        if (real.status === 0 || SAYS_NOTHING.has(real.status) || real.status >= 500) return { verdict: 'unknown', r: real };
         return { verdict: no(real) ? 'bad' : 'good', r: real };
     }
     return { verdict: 'unknown', r: null };
@@ -201,8 +209,9 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
         // refused_code: a provider that says 422 both to a bad key and to an incomplete question (Brave) names the reason in its answer
         const code = r.json && r.json.error && r.json.error.code;
         if (kc.refused_code && code === kc.refused_code) return { ok: false, authorization: 'refused', message: refused(name, { ...r, status: 401 }) };
-        if (r.status > 0 && r.status < 500 && r.status !== 429 && !no.includes(r.status)) return { ok: true, authorization: 'accepted', message: `${name} accepted the key.` };
-        return { ok: false, authorization: authorizationOf(r, no), message: refused(name, r) };
+        const authorization = authorizationOf(r, no);
+        if (authorization === 'accepted') return { ok: true, authorization, message: `${name} accepted the key.` };
+        return { ok: false, authorization, message: refused(name, r) };
     }
     let url = `${base}/models`;
     let headers = { Authorization: `Bearer ${key}` };
@@ -239,7 +248,7 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
         }
         return { ok: true, message: `${name} accepted the key and ${lists}.`, models };
     }
-    return { ok: false, authorization: authorizationOf(r), message: refused(name, r) };
+    return { ok: false, authorization: authorizationOf(r, [401, 403], { opened: [402] }), message: refused(name, r) };
 }
 
 /**
@@ -250,7 +259,9 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
  *   revision      the revision that saved the value this key has now: the one whose saved value the test sends when
  *                 the source is vault. It stays the same across later revisions that leave this key alone (another
  *                 provider's key, an address moved and moved back), so a test answer and a later one name the same
- *                 revision for the same saved value; null when Setup holds no key.
+ *                 revision for the same saved value; null when Setup holds no key, and null (unknown) when the
+ *                 revision that saved it cannot be established: the history could not be read, or the unbroken run
+ *                 reaches past the part of it that is read. A revision that never saved the key is never named.
  *   saved         in_use (Setup holds a key and it opened) | locked (Setup holds a key that does not open, so the code
  *                 and the test fall back to the settings file) | not_saved
  *   staged        the newest proposed revision, not active yet, that changes this key or its address (never tested)
@@ -281,20 +292,27 @@ async function providerKeyState({ store, key, provider, own, pool = null, regist
 // The states a revision is in once it took effect: active now, or active once and replaced since.
 const IN_EFFECT = new Set(['active', 'superseded', 'rolled_back']);
 
+// How far back the saved revision is looked for: HISTORY_PAGES pages of HISTORY_PAGE revisions.
+const HISTORY_PAGE = 200;
+const HISTORY_PAGES = 10;
+
 /**
  * The revision that saved a secret key's current value: from the active revision back through the revisions that took
  * effect, the oldest of the unbroken run that holds the same value (by its marker's fingerprint, never the value).
- * The active revision when the history cannot be read; null when the active revision holds no value for the key.
+ * Its origin is established only where the run ends inside what was read: at a revision that holds another value or
+ * none, or at the start of the history. null (unknown, never a guess) when the history cannot be read or the run is
+ * still unbroken where the read stops; null too when the active revision holds no value for the key.
  */
 async function savedRevision(store, key, active) {
-    if (active == null || !store || typeof store.history !== 'function') return active;
+    if (active == null || !store || typeof store.history !== 'function') return null;
     const print = (v) => (v && typeof v === 'object' && v.redacted === true && typeof v.fingerprint === 'string' ? v.fingerprint : null);
     let want;
     let found = null;
     let before = active + 1;
     try {
-        for (let page = 0; page < 10; page++) {
-            const rows = await store.history({ limit: 200, before });
+        for (let page = 0; page < HISTORY_PAGES; page++) {
+            const rows = await store.history({ limit: HISTORY_PAGE, before });
+            if (!Array.isArray(rows)) return null;
             if (!rows.length) return found;
             for (const s of rows) {
                 before = s.revision;
@@ -305,8 +323,9 @@ async function savedRevision(store, key, active) {
                 found = s.revision;
             }
         }
-        return found;
-    } catch { return active; }
+        // Still unbroken where the read stops: the revision that saved it is further back, so it is not named.
+        return null;
+    } catch { return null; }
 }
 
 // The circuit states routing names (providers/index.js circuitBlock): closed and half-open route, open is paused.
@@ -367,7 +386,10 @@ function providerKeyReport(name, { ok, unproven, authorization, source, state })
     const tested = { source: source || null, revision: source === 'vault' && state.saved === 'in_use' ? state.revision : null };
     const rev = state.revision != null ? ` (revision ${state.revision})` : '';
     const lines = [];
-    if (tested.revision != null) lines.push(`Tested the key saved in Setup${rev}.`);
+    // A key in use whose saving revision cannot be established is still the one tested, under no revision.
+    if (source === 'vault' && state.saved === 'in_use') {
+        lines.push(state.revision != null ? `Tested the key saved in Setup${rev}.` : 'Tested the key saved in Setup; the revision that saved it is unknown.');
+    }
     if (state.saved === 'locked') {
         lines.push(source
             ? `The key saved in Setup${rev} does not open, so it was not tested and is not used; enter it again.`

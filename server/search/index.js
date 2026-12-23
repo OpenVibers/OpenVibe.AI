@@ -39,6 +39,11 @@ const safeUrl = (s) => {
     } catch { return null; }
 };
 const credentialId = a => a.credential_id || a.id;
+/**
+ * On a search's 503 search.unavailable: the engines (provider, engine and credential ids) that refused the key itself
+ * (401 or 403), kept off the answer (the receipt's reasons are the contract's) for Setup's key test to read.
+ */
+const KEY_REFUSED = Symbol('search.keyRefused');
 // An amount as plain decimal text, never in exponent form: the billing routes parse money the same way.
 const plainDecimal = (value) => {
     const text = String(value);
@@ -463,6 +468,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         const budgetNano = budget === Infinity ? null : BigInt(Math.max(0, Math.round(Number(budget) * 1e9)));
         const capNano = plan.b.max_cost_usd == null ? null : parseCostUsd(plainDecimal(plan.b.max_cost_usd));
         const attempts = [];
+        const keyRefused = new Set();
         const attempt = (c, status, started, cost, reason) => ({ provider: c.provider || credentialId(c.a), engine: c.a.id, class: c.a.class, status,
             ...(reason ? { reason } : {}), time_ms: Math.max(0, now() - started), cost_usd: cost });
         for (const c of plan.candidates) {
@@ -543,13 +549,17 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                     : ['AbortError', 'TimeoutError'].includes(error.name) || error.code === 'provider.timeout' ? 'timeout'
                         : /usage is missing|Invalid engine cost|Invalid search response/.test(error.message || '') ? 'invalid_response' : 'upstream_error';
                 attempts.push(attempt(c, 'error', attemptStart, rateCards.usdOf(failedNano), reason));
+                // Only the service's saved key: a person's own key refused says nothing about it.
+                if (!error.target && !c.own && (error.upstreamStatus === 401 || error.upstreamStatus === 403)) {
+                    for (const id of [c.provider, c.a.id, credentialId(c.a)]) if (id) keyRefused.add(id);
+                }
                 if (failedNano) { incurredNano += failedNano; if (!c.own) chargeNano += failedNano; }
                 // A page that refused a reader (its status, its redirects, its size) says nothing about the reader: only
                 // the reader's own failures open its breaker (11-20: one picky site switched page reading off for all).
                 if (!error.target) await circuit.trip(c.scope, c.engine, now() + 60000);
             }
         }
-        throw Object.assign(new AiError(503, 'search.unavailable', 'The selected engines did not answer', { attempts }), { [CHARGE]: rateCards.usdOf(chargeNano) });
+        throw Object.assign(new AiError(503, 'search.unavailable', 'The selected engines did not answer', { attempts }), { [CHARGE]: rateCards.usdOf(chargeNano), [KEY_REFUSED]: keyRefused });
     }
     async function search(kind, b, context = {}) {
         const plan = context.plan || await prepare(kind, b, context);
@@ -618,4 +628,4 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     contents = createContents({ prepare: prepareOne, execute, llm, now, CHARGE, usdOf: rateCards.usdOf, fetchImpl, log });
     return { engines, depths, search, read, contents: readContents, prepare, trackDownload, pixabayImage };
 }
-module.exports = { createSearch, adapters, credentialId, CHARGE, rightsOf, shortQuery };
+module.exports = { createSearch, adapters, credentialId, CHARGE, KEY_REFUSED, rightsOf, shortQuery };

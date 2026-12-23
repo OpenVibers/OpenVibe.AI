@@ -13,8 +13,9 @@ function requestFor(hosts, fetchImpl = guardedFetch) {
             ...init, redirect: 'error', signal: AbortSignal.timeout(15000),
             headers: { accept: 'application/json', 'user-agent': 'OpenVibe.Exchange/1.0 (https://openvibe.exchange)', ...init.headers },
         });
-        // Never include an upstream error or URL: some providers put keys in the query string.
-        if (!r.ok) throw Object.assign(new Error('Search engine unavailable'), { unbilled: true });
+        // Never include an upstream error or URL: some providers put keys in the query string. The status alone is
+        // kept (upstreamStatus), so a 401 or 403 can be told apart as the provider refusing the key.
+        if (!r.ok) throw Object.assign(new Error('Search engine unavailable'), { unbilled: true, upstreamStatus: r.status });
         const body = await r.json();
         if (body.error || body.code && body.code !== 200) throw new Error('Search engine refused the request');
         return body;

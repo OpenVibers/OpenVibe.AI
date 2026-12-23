@@ -32,6 +32,7 @@ const { AiError, sendError, providerSecret } = require('../util');
 const { STEPS, stepById, offersOf, keyPageOf } = require('../setup/catalog');
 const { KINDS } = require('../decisions/config');
 const { perThousand } = require('../search/rate-cards');
+const { KEY_REFUSED } = require('../search');
 const { providerKeyState, providerKeyReport } = require('../owner-inputs');
 
 const MONTH_MS = 30 * 24 * 3600 * 1000;
@@ -467,7 +468,10 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         if (step.id === 'search') {
             if (!search) throw new AiError(503, 'search.unavailable', 'search is not configured on this service');
             const out = await search.search('web', { q: 'OpenVibe network', limit: 3, engine: providerKey }).catch((err) => {
-                throw new AiError(err.status || 502, 'setup.test_failed', scrub(err.message, secret));
+                // The engine's own 401 or 403 is the provider refusing the key, kept apart from an engine that did not answer.
+                const refusedBy = err && err[KEY_REFUSED];
+                throw Object.assign(new AiError(err.status || 502, 'setup.test_failed', scrub(err.message, secret)),
+                    { keyRefused: Boolean(refusedBy && typeof refusedBy.has === 'function' && refusedBy.has(providerKey)) });
             });
             return {
                 ok: true, step: step.id, route: null, provider: providerKey, model: providerKey,

@@ -18,13 +18,21 @@ const KEY = 'setup-test-key-abcd1234';
 
 let h;
 let seam;
+// The search engines' answers (no test reaches the internet): what a test sets, else nothing answers.
+let searchAnswer = null;
+const searchCalls = [];
+async function searchFetch(url, init = {}) {
+    searchCalls.push({ url: String(url), headers: init.headers || {} });
+    if (!searchAnswer) throw new Error('no search engine answers in this test');
+    return searchAnswer(String(url), init);
+}
 
 t.test('the page state: eight steps, owner only, key pages and spend', async () => {
     seam = await seamServer((body) => ({
         choices: [{ index: 0, message: { role: 'assistant', content: `(test) ${body.messages[body.messages.length - 1].content}` }, finish_reason: 'stop' }],
         usage: { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 }, model: body.model,
     }));
-    h = await boot({ env: keys });
+    h = await boot({ env: keys, searchFetch });
     let r = await request(h.base, 'GET', '/api/v1/setup', { tok: owner });
     assert.strictEqual(r.status, 200, r.text);
     assert.strictEqual(r.body.steps.length, 9, 'one step per job (Decisions since 11-12)');
@@ -329,6 +337,40 @@ t.test('a key saved while its provider test runs is never reported under the rev
         h.registry.getRoute = getRoute;
         await h.registry.upsertProvider({ key: 'setup-race', status: 'disabled' }, { actor: 'test' });
         await srv.close();
+    }
+});
+
+t.test('a search provider that refuses the saved key is refused, not unknown; an engine that does not answer stays unknown (plan 35)', async () => {
+    const EXA_KEY = 'made-up-exa-key-SAVED-IN-SETUP-3d4e5f60';
+    const BRAVE_KEY = 'made-up-brave-key-SAVED-IN-SETUP-7a8b9c0d';
+    const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+    try {
+        for (const [key, name, base_url] of [['exa', 'Exa', 'https://api.exa.ai'], ['brave', 'Brave', 'https://api.search.brave.com/res/v1']]) {
+            await h.registry.upsertProvider({ key, display_name: name, kind: 'http', status: 'active', base_url, auth_mode: 'x-api-key', secret_ref: `vault:${key}`,
+                capabilities: ['web-search'], metadata: { search_adapters: [key] } }, { actor: 'test' });
+        }
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/exa/key', { tok: owner, body: { key: EXA_KEY } })).status, 200);
+        const exaAt = h.settings.providerKeys.store.revision();
+        // Exa's own 401: the provider refused the key the revision saved.
+        searchAnswer = async (url) => (new URL(url).hostname === 'api.exa.ai' ? json(401, { error: `x-api-key ${EXA_KEY} is invalid` }) : json(500, {}));
+        const sent = searchCalls.length;
+        let r = await request(h.base, 'POST', '/api/v1/setup/providers/exa/test', { tok: owner });
+        assert.ok(searchCalls.slice(sent).some((c) => c.url === 'https://api.exa.ai/search' && c.headers['x-api-key'] === EXA_KEY), 'the saved key reached Exa');
+        assert.strictEqual(r.body.code, 'setup.test_failed', r.text);
+        assert.deepStrictEqual([r.body.tested, r.body.authorization], [{ source: 'vault', revision: exaAt }, 'refused'], r.text);
+        assert.ok(!r.text.includes(EXA_KEY), 'no key in the answer');
+
+        // Brave answers 500: that says nothing about the key, so it is unknown, never refused.
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/brave/key', { tok: owner, body: { key: BRAVE_KEY } })).status, 200);
+        const braveAt = h.settings.providerKeys.store.revision();
+        r = await request(h.base, 'POST', '/api/v1/setup/providers/brave/test', { tok: owner });
+        assert.ok(searchCalls.some((c) => new URL(c.url).hostname === 'api.search.brave.com'), 'Brave was asked');
+        assert.strictEqual(r.body.code, 'setup.test_failed', r.text);
+        assert.deepStrictEqual([r.body.tested, r.body.authorization], [{ source: 'vault', revision: braveAt }, 'unknown'], r.text);
+        assert.ok(!r.text.includes(BRAVE_KEY), 'no key in the answer');
+    } finally {
+        searchAnswer = null;
+        for (const key of ['exa', 'brave']) await h.registry.upsertProvider({ key, status: 'disabled' }, { actor: 'test' });
     }
 });
 
