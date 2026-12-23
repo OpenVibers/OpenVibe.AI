@@ -176,7 +176,7 @@ const isLocalProvider = (p) => p.kind === 'whisper' || Boolean(p.metadata && p.m
  * unverified providers that a chat run never dispatches to).
  */
 function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstParty = false, named = false }) {
-    const { managedAccessAllowed } = require('../providers/model-catalog');
+    const { managedAccessAllowed, artifactOf } = require('../providers/model-catalog');
     const { canonicalOf } = require('./catalog');
     const dynamic = DYNAMIC.includes(model);
     const out = [];
@@ -193,7 +193,10 @@ function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstPart
         // A listed id routes in every form the lists show it (12-07: /v1/models listed gemini/gemma-4-26b-a4b-it, the
         // provider's own key and model, and asking for it answered 404 because only the canonical id matched).
         // `named`: a model by its provider's own name, as the catalog's select takes it on the Chat route (model-catalog.js).
-        if (!dynamic && ![canonicalOf(row, provider), row.metadata?.id, `${row.provider_key}/${row.model_key}`, ...(named ? [row.model_key] : [])].includes(model)) continue;
+        // The exact id is the catalog's own (artifactOf), as select pins it: a row whose metadata names only a revision has
+        // the exact id org/model@revision and no metadata.id (12-23: the preview of such a pin answered model_not_found
+        // while Chat ran it, and a models list naming it answered 404).
+        if (!dynamic && ![canonicalOf(row, provider), row.metadata?.id, artifactOf(row, provider)?.id, `${row.provider_key}/${row.model_key}`, ...(named ? [row.model_key] : [])].includes(model)) continue;
         if (row.metadata?.hidden || row.metadata?.synthetic || row.metadata?.restricted || row.metadata?.byok) continue;
         const access = row.provider_access || row.metadata?.provider_access;
         if (access === 'CUSTOMER_BYOK' || (access === 'RESTRICTED' && !firstParty)) continue;

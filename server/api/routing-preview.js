@@ -11,7 +11,7 @@ const modelCatalog = require('../providers/model-catalog');
 const { EXACT_ID } = modelCatalog;
 const { createProviderOrder, orderedSubset } = require('../providers/order');
 const key = (c) => c.provider + '\u0000' + c.model;
-const NOTICE = 'Catalogue-only preview for an outside caller, of the request as Chat Completions takes it; live availability, account gates, budgets and what the messages themselves need (tools, images, context length) are checked at execution. Requested models are tried in order, each under its own variant, and an offer two of them share once, at its first place. Auto and the other openvibe aliases stay dynamic: the router picks among the candidates per run (Fast leads with the quickest measured offer, Economy with the cheapest), and only the run receipt names the model that answered. Prices are the billed rates. Sorts are judged on the same stored measurements and ratings a run reads; an offer without them is excluded, as at dispatch.';
+const NOTICE = 'Catalogue-only preview for the caller (an OpenVibe service sees the offers its own use may run on, everyone else what the network resells), of the request as Chat Completions takes it; live availability, account gates, budgets and what the messages themselves need (tools, images, context length) are checked at execution. Requested models are tried in order, each under its own variant, and an offer two of them share once, at its first place. Auto and the other openvibe aliases stay dynamic: the router picks among the candidates per run (Fast leads with the quickest measured offer, Economy with the cheapest), and only the run receipt names the model that answered. Prices are the billed rates. Sorts are judged on the same stored measurements and ratings a run reads; an offer without them is excluded, as at dispatch.';
 /** The preview's answer. Never the submitted model ids themselves: a preview echoes nothing the caller sent. */
 function answerOf({ entries, found, empty_reason, candidates, excluded }) {
     return {
@@ -103,10 +103,14 @@ function routingPreview({ auth, registry, pool, config = {}, presets = null, db 
                 const rows = await registry.listModels();
                 // Each requested model is a fallback group, as the engine builds it (selectedRoute): the same offers an
                 // outside caller's chat run may dispatch to (eligibleOffers), never the stub.
+                // A first-party service's run is OpenVibe's own use, not resale: dispatch admits it to offers an outside
+                // caller never gets (engine.js selectedRoute firstParty; the pool's accessOffered), so its preview does
+                // too (12-23: a service's preview listed none of them, a false empty). Every other caller is outside.
+                const firstParty = Boolean(req.principal && !req.principal.kind && req.principal.subject && req.principal.subject.type === 'service');
                 const offers = [];
                 const found = entries.map(() => false);
                 for (const [group, entry] of entries.entries())
-                    for (const o of eligibleOffers({ rows, providers, model: entry.model, named: catalogOn && !compat }))
+                    for (const o of eligibleOffers({ rows, providers, model: entry.model, named: catalogOn && !compat, firstParty }))
                         if (providers.get(o.provider).kind !== 'stub') {
                             found[group] = true;
                             offers.push({ ...o, group, variant: entry.variant, requested: entry.model });
@@ -128,7 +132,7 @@ function routingPreview({ auth, registry, pool, config = {}, presets = null, db 
                 // app's preview listed a paid offer its run refuses, 400 ai.model_unavailable app_provider_not_allowed).
                 const appRun = Boolean(req.principal && req.principal.kind === 'app');
                 const freeOnly = appRun && (req.principal.env === 'sandbox' || !(config.govern && config.govern.enabled));
-                const caller = { appRun, freeOnly, contentPolicy: askedPolicy.policy };
+                const caller = { appRun, freeOnly, contentPolicy: askedPolicy.policy, ...(firstParty ? { requesterType: 'service' } : {}) };
                 const dispatchable = offers.filter(
                     (o) => !pool.compatRecordSkip(providers.get(o.provider), o.row, caller),
                 );

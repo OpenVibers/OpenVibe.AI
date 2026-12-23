@@ -62,10 +62,12 @@ const { boot, token, ALL } = require('./helpers');
             chat('nokey-fixture', 'nokey-model'),
         ];
         try {
+        // An outside caller (a person's own token): what the network may resell. A first-party service sees more (below).
+        const outsideCaller = { authorization: 'Bearer ' + token('dana', ALL, { sub: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS', actorType: 'user' }) };
         const preview = await call('/v1/routing/preview', {
             model: 'openvibe/auto',
             provider: {},
-        });
+        }, outsideCaller);
         assert.equal(preview.status, 200);
         const visible = await preview.json();
         assert.equal(visible.executable, false);
@@ -79,7 +81,18 @@ const { boot, token, ALL } = require('./helpers');
         // Auto stays a dynamic choice in the preview, and an empty list says why the run would refuse.
         assert.deepEqual(visible.requested, { dynamic: true, models: [{ dynamic: true, found: true }] });
         assert.equal(visible.empty_reason, null);
-        const previewOf = async (input) => (await call('/v1/routing/preview', input)).json();
+        const previewOf = async (input) => (await call('/v1/routing/preview', input, outsideCaller)).json();
+        // A first-party service's run is OpenVibe's own use (engine.js selectedRoute firstParty, the pool's accessOffered):
+        // it may run on a RESTRICTED offer an outside caller never gets, so its preview lists it (12-23 review: a false empty).
+        const servicePreviewOf = async (input) => (await call('/v1/routing/preview', input)).json();
+        const restrictedRow = { provider: 'public-fixture', model: 'private-model-1' };
+        assert.deepEqual((await servicePreviewOf({ model: 'openvibe/auto', provider: {} })).candidates, [auto[0], restrictedRow, auto[1], auto[2]], 'a service: its own use includes the RESTRICTED offer');
+        const servicePin = await servicePreviewOf({ model: 'public-fixture/private-model-1' });
+        assert.deepEqual([servicePin.candidates, servicePin.empty_reason], [[restrictedRow], null], 'a service may pin it');
+        const outsidePin = await previewOf({ model: 'public-fixture/private-model-1' });
+        assert.deepEqual([outsidePin.candidates, outsidePin.empty_reason], [[], 'model_not_found'], 'an outside caller may not');
+        for (const model of ['hidden-fixture/hidden-fixture-model', 'byok-fixture/byok-fixture-model', 'public-fixture/private-model-0', 'public-fixture/private-model-2'])
+            assert.deepEqual((await servicePreviewOf({ model })).candidates, [], model + ': hidden and BYOK stay out for a service too');
         const bare = await previewOf({ model: 'openvibe' });
         assert.deepEqual([bare.requested.dynamic, bare.candidates], [true, auto], 'the bare alias is Auto, as at dispatch');
         const pinned = await previewOf({ model: 'public-fixture/public-fixture-model' });
@@ -211,6 +224,29 @@ const { boot, token, ALL } = require('./helpers');
             const missing = await previewOf(exactMissing);
             assert.deepEqual([missing.candidates, missing.empty_reason, missing.requested.models], [[], 'model_not_found', [{ dynamic: false, found: false }, { dynamic: false, found: true }]], 'catalog on: a missing exact primary is the run\'s 404, not its fallback');
             assert.deepEqual((await previewOf({ model: 'nobody/none', models: ['margin-fixture/quick-model'] })).candidates, [quick], 'a missing non-exact primary still falls back');
+        } finally { h.config.modelCatalog.enabled = false; }
+        // An exact id the catalog builds from metadata.revision alone (artifactOf: org/model@revision, no metadata.id) is a
+        // pin Chat runs (modelCatalog.select); its preview lists that artifact, and a models list naming it routes to it
+        // (12-23 review: both answered model_not_found while the run succeeded).
+        h.registry.listProviders = async () => [
+            { key: 'pin-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
+        ];
+        h.registry.listModels = async () => [
+            chat('pin-fixture', 'pinned-model', { metadata: { revision: 'r1' } }),
+            chat('pin-fixture', 'other-model'),
+        ];
+        const pinnedOffer = { provider: 'pin-fixture', model: 'pinned-model' };
+        h.config.modelCatalog.enabled = true;
+        try {
+            const exactId = 'pin-fixture/pinned-model@r1';
+            const chosen = await require('../server/providers/model-catalog').select({ registry: h.registry, model: exactId, route: null });
+            assert.deepEqual(chosen.offers.map((o) => ({ provider: o.provider, model: o.model })), [pinnedOffer], 'Chat runs the pin');
+            const exact = await previewOf({ model: exactId });
+            assert.deepEqual([exact.candidates, exact.empty_reason, exact.requested], [[pinnedOffer], null, { dynamic: false, models: [{ dynamic: false, found: true }] }], 'the preview lists the pinned artifact only');
+            const exactList = await previewOf({ models: [exactId, 'pin-fixture/other-model'] });
+            assert.deepEqual([exactList.candidates, exactList.empty_reason], [[pinnedOffer, { provider: 'pin-fixture', model: 'other-model' }], null], 'a models list routes to it first');
+            const otherRev = await previewOf({ model: 'pin-fixture/pinned-model@r2' });
+            assert.deepEqual([otherRev.candidates, otherRev.empty_reason], [[], 'model_not_found'], 'another revision is not a substitute');
         } finally { h.config.modelCatalog.enabled = false; }
         // A ceiling holds against the rate the run is metered on: a row with no input rate is metered on the flat rates.
         h.registry.listProviders = async () => [
