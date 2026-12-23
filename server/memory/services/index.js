@@ -33,7 +33,8 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
         return u.toString().replace(/\/+$/, '');
     }
     const adapterOf = (provider) => {
-        const adapter = ADAPTERS[provider];
+        // Own names only: `constructor`, `toString` or `__proto__` are an object's, not a memory service's.
+        const adapter = Object.prototype.hasOwnProperty.call(ADAPTERS, provider) ? ADAPTERS[provider] : null;
         if (!adapter) throw new AiError(404, 'memory.service_not_found', 'no such memory service');
         return adapter;
     };
@@ -104,8 +105,12 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
         const view = (await keys.list(subject)).find((r) => r.provider === provider);
         if (!view) throw new AiError(404, 'memory.service_not_found', 'that memory service is not connected');
         // Judge and resolve the base before the key is opened: a refused host never sees the person's key.
-        const base = await baseFor(view, adapter);
-        const { key } = await keys.openFor(subject, provider);
+        let base = await baseFor(view, adapter);
+        const opened = await keys.openFor(subject, provider);
+        const { key } = opened;
+        // The key goes only to the host stored with it: when the person replaced both while this host was judged, the
+        // opened row's own host is judged instead (nothing is sent before that), never the one read a moment earlier.
+        if ((opened.row.base_url || null) !== (view.base_url || null)) base = await baseFor(opened.row, adapter);
         try {
             return await adapter.list({ key, baseUrl: base, request: guarded.get, limit: MAX_SYNC });
         } catch (err) {

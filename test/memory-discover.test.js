@@ -160,4 +160,70 @@ t.test('a failing service is reported for that source only, and its health is no
     } finally { await h.stop(); }
 });
 
+t.test('a name that only an object prototype knows is an unknown source: 404 before any service is read', async () => {
+    const transport = fakeTransport();
+    const h = await boot({
+        env: { AI_MEMORY_KEY: KEY, AI_CREDENTIALS_KEY: CRED },
+        memoryTransport: transport,
+        memoryLookup: (host, opts, cb) => cb(null, [{ address: PUBLIC, family: 4 }]),
+    });
+    await trimProviders(h, ['shared', 'local', 'stub']);
+    try {
+        const put = await request(h.base, 'PUT', '/api/v1/memory/services/mem0', { tok: userToken(A), body: { key: MEM0, base_url: 'https://mem0.example' } });
+        assert.strictEqual(put.status, 200, put.text);
+        for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+            const before = transport.calls.length;
+            const r = await request(h.base, 'GET', `/api/v1/memory/discover?sources=mem0,${name}`, { tok: userToken(A) });
+            assert.strictEqual(r.status, 404, `${name}: ${r.text}`);
+            assert.strictEqual(r.body.code, 'memory.service_not_found');
+            assert.strictEqual(transport.calls.length, before, `${name}: a named service was read before the unknown name was refused`);
+            // The same names are no service to connect or sync either.
+            const saved = await request(h.base, 'PUT', `/api/v1/memory/services/${name}`, { tok: userToken(A), body: { key: MEM0 } });
+            assert.strictEqual(saved.status, 404, `${name}: ${saved.text}`);
+        }
+        const rows = await h.db.many('SELECT provider FROM memory_service_connections WHERE subject = $1', [A]);
+        assert.deepStrictEqual(rows.map((x) => x.provider), ['mem0']);
+    } finally { await h.stop(); }
+});
+
+t.test('a key replaced with a new host while a read is under way is never sent to the old host', async () => {
+    const transport = fakeTransport();
+    let swap = null;
+    const h = await boot({
+        env: { AI_MEMORY_KEY: KEY, AI_CREDENTIALS_KEY: CRED },
+        memoryTransport: transport,
+        // The person replaces the key and the host while the read is judging the old host (two requests at once).
+        memoryLookup: (host, opts, cb) => {
+            const go = swap;
+            swap = null;
+            if (!go) return cb(null, [{ address: PUBLIC, family: 4 }]);
+            return go().then(() => cb(null, [{ address: PUBLIC, family: 4 }]), cb);
+        },
+    });
+    await trimProviders(h, ['shared', 'local', 'stub']);
+    const NEW_KEY = 'mem0-new-key-for-the-new-host';
+    try {
+        const put = await request(h.base, 'PUT', '/api/v1/memory/services/mem0', { tok: userToken(A), body: { key: MEM0, base_url: 'https://old.example' } });
+        assert.strictEqual(put.status, 200, put.text);
+        const replace = async () => {
+            const services = require('../server/memory/services/keys').createServiceKeys({ db: h.db, config: { credentialsKey: CRED } });
+            await services.put(A, 'mem0', { key: NEW_KEY, base_url: 'https://new.example' });
+        };
+        for (const [method, path] of [['GET', '/api/v1/memory/discover?sources=mem0'], ['POST', '/api/v1/memory/services/mem0/sync']]) {
+            await request(h.base, 'PUT', '/api/v1/memory/services/mem0', { tok: userToken(A), body: { key: MEM0, base_url: 'https://old.example' } });
+            const before = transport.calls.length;
+            swap = replace;
+            const r = await request(h.base, method, path, { tok: userToken(A) });
+            const sent = transport.calls.slice(before);
+            for (const c of sent) {
+                const host = new URL(c.url).hostname;
+                const carries = JSON.stringify(c.headers).includes(NEW_KEY);
+                assert.ok(!(host === 'old.example' && carries), `${method} ${path}: the new key went to the old host (${r.status})`);
+            }
+            assert.strictEqual(r.status, 200, r.text);
+            assert.ok(sent.length > 0 && sent.every((c) => new URL(c.url).hostname === 'new.example'), `${method} ${path}: read ${sent.map((c) => new URL(c.url).hostname)}`);
+        }
+    } finally { await h.stop(); }
+});
+
 t.run();
