@@ -537,13 +537,17 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
             refreshQueued = false;
             refreshing = refresh;
             const stamp = { version: reviewVersion, sequence: ++readSequence };
+            let stale = false;
             reviewWorker = (refresh
-                ? optionalReview(readReviewCounts).then((counts) => publishCounts(counts, stamp))
+                ? optionalReview(readReviewCounts).then((counts) => { stale = !publishCounts(counts, stamp) && publishedVersion !== reviewVersion; })
                     .catch(() => log.warn('[abuse] review counts unreadable'))
                 : persistReview(reviewBacklog.shift(), optionalReview)).finally(() => {
                 if (reviewBacklog.length < REVIEW_BACKLOG_CAP / 2) backlogFull = false;
                 refreshing = false;
-                if (refresh) endRefresh();
+                // A case changed during the read and no newer count is published: read again for the views waiting on it,
+                // rather than settle them with the counts from before (none at all after a restart).
+                if (refresh && stale && !reviewStopping) refreshQueued = true;
+                else if (refresh) endRefresh();
                 reviewWorker = null;
                 scheduleReview();
             });
@@ -582,10 +586,11 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
     }
 
     function publishCounts(counts, { version, sequence }) {
-        if (version !== reviewVersion || sequence <= publishedSequence) return;
+        if (version !== reviewVersion || sequence <= publishedSequence) return false;
         reviewCountsCache = counts;
         publishedSequence = sequence;
         publishedVersion = version;
+        return true;
     }
 
     function endRefresh() {
@@ -616,7 +621,8 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         const settled = refreshReviewCounts();
         if (settled) {
             let timer;
-            await Promise.race([settled, new Promise((resolve) => { timer = setTimeout(resolve, REVIEW_WAIT_MS); timer.unref?.(); })]);
+            // Not unref'd: a waiting view keeps the process up for its bounded wait, or the unref'd worker never runs.
+            await Promise.race([settled, new Promise((resolve) => { timer = setTimeout(resolve, REVIEW_WAIT_MS); })]);
             clearTimeout(timer);
         }
         return reviewCountsCache;
