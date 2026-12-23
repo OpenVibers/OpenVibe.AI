@@ -1009,6 +1009,14 @@ wiki page) never offer it. It answers with `AI_LOCAL_LLM_MAX_TOKENS` (512) at mo
 the host. Private data with no other private offer, and embeddings, wait for their turn (`AI_LOCAL_LLM_WAIT_MS`,
 20 seconds, eight at most); anything else goes on to the next offer. A run that it answered names `local`/`local2` as its provider and marks the receipt local.
 
+Before any machine is bought for the shared local model service, measure it: `node scripts/local-hardware-trial.js
+--url <its llama.cpp/vLLM server> --price-usd … --watts … --idle-watts … --usd-per-kwh … --target-tps …` runs five
+real network tasks (classify a chat line, read a stream title as JSON, sum up a chat, check a room rule, a tool call)
+three times each, and qualifies the machine only if 90% succeed (tool calls too), one stream decodes at least as fast
+as the DeepSeek Flash speed the Exchange measured, it costs at most $500, and a completed task costs no more than the
+same tokens from DeepSeek Flash at its list price, counting the price over 36 months and the power, idle hours
+included. It changes nothing and never approves a purchase: that stays the owner's decision.
+
 Local embeddings are off unless `AI_LOCAL_EMBED_MODEL` names an embedding model the server at `AI_LOCAL_LLM_URL`
 answers at `/embeddings`. Then `local` advertises `embed`, the model is registered as an `embedding` model, and
 `default.embedding` (a capability pool) offers it beside the shared provider's `AI_EMBEDDING_MODEL`; `local` is
@@ -1059,6 +1067,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Routing presets: the five built-in ones, a caller's own stored per account and per project, each knob applied (floor, ceiling, max_price, quantization, region, data policy, community), a hard max_price refused before the call with a problem document, every answer's receipt (offer, price, tokens, cache hits, latency, why, fallbacks, privacy label, BYOK at 0 %) in the headers and at `GET /v1/receipts/{id}`, and the Anthropic endpoint and the stream carrying the same receipt | `test/exchange-presets-receipts.test.js` |
 | Capability proposals are valid contracts documents matching what is enforced | `test/proposals.test.js` |
 | The living price book: every listing read in its own shape, the guard refusing an IP literal, a change of 20% or less applied at once, one of more than 20% waiting for the owner and applied only on approval, the change log, the catalog's "price checked" date, the public changelog, the job off under a drill, the book due-based (a restart before the week does not run it, a restart after it does) and two instances at the same moment never both running | `test/price-book.test.js` |
+| The local hardware trial: real tasks on the server under test, success and tool calls, one stream's speed against the DeepSeek Flash target, the $500 point and total cost per completed task against DeepSeek Flash's price; never a purchase approval | `test/local-trial.test.js` |
 | Search rate cards: every engine's price in one versioned table, one active card per engine and unit, the hold at the ceiling and the settle at the price in exact nano-USD (never a float), a draft that is never used until the owner activates it, the receipt naming the card and the terms, a card older than ninety days saying so, and the owner's own routes (list, add a version, activate) | `test/search-rate-cards.test.js` |
 
 ## Security
