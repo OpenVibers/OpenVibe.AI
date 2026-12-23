@@ -26,9 +26,9 @@ t.test('balances: gift and paid where the provider says, words where it does not
     const b = createProviderBalances({ registry, fetchImpl, clock: { now: () => now }, env: { DS_KEY: 'sk-ds', OR_KEY: 'sk-or' }, log: { warn() {} } });
     let rows = await b.list();
     const by = (k) => rows.find((r) => r.provider === k);
-    assert.deepEqual([by('deepseek').balance, by('deepseek').gift, by('deepseek').paid, by('deepseek').state], [12.5, 10, 2.5, 'read'], 'DeepSeek: the gift credits apart');
-    assert.deepEqual([by('openrouter').balance, by('openrouter').paid, by('openrouter').state], [12.75, 20, 'read'], 'OpenRouter: credits less usage');
-    assert.deepEqual([by('kimi').state, by('kimi').balance, by('kimi').note], ['not_set_up', null, 'Not set up here'], 'a provider not set up says so, with no zero');
+    assert.deepEqual([by('deepseek').balance, by('deepseek').gift, by('deepseek').paid, by('deepseek').state, by('deepseek').basis], [12.5, 10, 2.5, 'read', 'verified'], 'DeepSeek: the gift credits apart');
+    assert.deepEqual([by('openrouter').balance, by('openrouter').paid, by('openrouter').state, by('openrouter').basis], [12.75, 20, 'read', 'estimated'], 'OpenRouter: credits less usage');
+    assert.deepEqual([by('kimi').state, by('kimi').balance, by('kimi').note, by('kimi').basis], ['not_set_up', null, 'Not set up here', 'unread'], 'a provider not set up says so, with no zero');
     assert.deepEqual(asked.map(([u, a]) => [new URL(u).host, a]), [['api.deepseek.com', 'Bearer sk-ds'], ['openrouter.ai', 'Bearer sk-or']], 'each key only to its own provider');
     asked.length = 0;
     rows = await b.list();
