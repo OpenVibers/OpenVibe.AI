@@ -37,6 +37,8 @@ const MIN_MS = 60_000;
 const RING_CAP = 2000;
 const REVIEW_BACKLOG_CAP = 256;
 const REVIEW_REFRESH_MS = 5000;
+// How long the operator's overview waits for a fresh count before it answers the last one it has.
+const REVIEW_WAIT_MS = 250;
 const COOKIE_MAX_AGE_S = 365 * 24 * 3600;
 
 function isLoopback(address) {
@@ -494,7 +496,10 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
     let reviewVersion = 0;
     let readSequence = 0;
     let publishedSequence = 0;
+    let publishedVersion = -1;
     let reviewCountsCache = {};
+    let refreshSettled = null;
+    let settleRefresh = null;
 
     // The dedicated PostgreSQL pool does not borrow a foreground connection, including one held
     // by an ambient transaction. Keep both row-lock and query work bounded at the database as well.
@@ -538,6 +543,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
                 : persistReview(reviewBacklog.shift(), optionalReview)).finally(() => {
                 if (reviewBacklog.length < REVIEW_BACKLOG_CAP / 2) backlogFull = false;
                 refreshing = false;
+                if (refresh) endRefresh();
                 reviewWorker = null;
                 scheduleReview();
             });
@@ -564,6 +570,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         if (reviewWake) clearImmediate(reviewWake);
         reviewWake = null;
         refreshQueued = false;
+        endRefresh();
         if (reviewWorker) await reviewWorker;
         if (reviewBacklog.length) log.warn('[abuse] pending review cases not written before shutdown; legacy audit is unchanged');
         reviewBacklog.length = 0;
@@ -578,14 +585,41 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         if (version !== reviewVersion || sequence <= publishedSequence) return;
         reviewCountsCache = counts;
         publishedSequence = sequence;
+        publishedVersion = version;
     }
 
+    function endRefresh() {
+        if (settleRefresh) settleRefresh();
+        settleRefresh = null;
+        refreshSettled = null;
+    }
+
+    /**
+     * Ask the review worker for fresh counts; the promise settles when that read ends. The rate cap holds only while
+     * nothing changed since the last published count: a case written, disposed or pruned asks again. Without this the
+     * overview answered the counts read at the previous page view (none at all after a restart) as if they were now.
+     */
     function refreshReviewCounts() {
         const at = Date.now();
-        if (!reviewDb || reviewStopping || refreshQueued || refreshing || at < refreshDue) return;
+        if (!reviewDb || reviewStopping) return null;
+        if (refreshQueued || refreshing) return refreshSettled;
+        if (at < refreshDue && publishedVersion === reviewVersion) return null;
         refreshDue = at + REVIEW_REFRESH_MS;
         refreshQueued = true;
+        refreshSettled = new Promise((resolve) => { settleRefresh = resolve; });
         scheduleReview();
+        return refreshSettled;
+    }
+
+    /** Wait a bounded moment for the refresh; a slow or busy review database leaves the last counts. */
+    async function freshReviewCounts() {
+        const settled = refreshReviewCounts();
+        if (settled) {
+            let timer;
+            await Promise.race([settled, new Promise((resolve) => { timer = setTimeout(resolve, REVIEW_WAIT_MS); timer.unref?.(); })]);
+            clearTimeout(timer);
+        }
+        return reviewCountsCache;
     }
 
     async function reviewCases({ status = null, limit = 100 } = {}) {
@@ -649,7 +683,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         const shared = await db.prepare('SELECT COUNT(*) AS n FROM (SELECT device_hash FROM abuse_devices GROUP BY device_hash HAVING COUNT(*) > 3) x').get();
         const network = await db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(hosting), 0) AS hosting FROM abuse_network_seen WHERE expires_at > ?').get(iso(at));
         const pow = await db.prepare('SELECT COUNT(*) AS n FROM abuse_pow WHERE used_at IS NULL AND expires_at > ?').get(iso(at));
-        refreshReviewCounts();
+        const review = await freshReviewCounts();
         return {
             day,
             events: events.map((e) => ({ id: Number(e.id), at: e.at, action: e.action, target: e.target_id, metadata: parseJson(e.metadata, {}) })),
@@ -660,7 +694,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
             pow: Number(pow && pow.n) || 0,
             asn_table: asn.status(),
             signals: signals.enabled,
-            review: reviewCountsCache,
+            review,
         };
     }
 

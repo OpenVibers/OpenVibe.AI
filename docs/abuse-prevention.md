@@ -81,7 +81,7 @@ case or count against a successor. The cases hold the
 same ASN-and-counts facts as the audit row, never an address, device id or prompt.
 
 The review queue is best effort, separate from the throttle audit. PostgreSQL uses one bounded review worker and
-one distinct connection; the legacy overview returns last-known counts, with a coalesced background refresh.
+one distinct connection; the legacy overview waits up to 250 ms for a coalesced refresh of the counts (at most every 5 s, and again after any case change), else answers the last-known ones.
 On embedded PGlite, the explicit queue or maintenance drains the backlog instead of sharing the single connection
 with background work from a throttle or overview. A full or unavailable queue does not suppress the original audit.
 Event time orders case facts; rolled-up duplicates do not appear as operator dispositions.

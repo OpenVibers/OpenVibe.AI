@@ -303,6 +303,24 @@ t.test('a held optional write and read cannot delay either throttle or a later o
     }
 });
 
+// The recheck of #961: with the dedicated review connection (production), the overview answered the counts read at
+// the previous page view: none at all after a restart, and the old ones for 5 s after a disposition.
+t.test('the overview counts the queue as it is now: the first view after a restart and right after a disposition', async () => {
+    await clear();
+    const before = makeAbuse();
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64510 });
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64511 });
+    const { cases, counts } = await before.reviewCases();
+    assert.deepStrictEqual(counts, { open: 2 });
+    await before.stopReview();
+    const restarted = makeAbuse({}, { reviewDb: { tx: (fn, options) => tdb.db.tx(fn, options) } });
+    try {
+        assert.deepStrictEqual((await restarted.overview()).review, { open: 2 }, 'the first view after a restart shows the open cases');
+        await restarted.disposeCase({ id: cases[0].id, status: 'dismissed', by: 'usr_operator' });
+        assert.deepStrictEqual((await restarted.overview()).review, { open: 1, dismissed: 1 }, 'a view right after a disposition counts it');
+    } finally { await restarted.stopReview(); }
+});
+
 t.test('the optional backlog is bounded and does not submit parallel work under load or requeue after shutdown', async () => {
     await clear();
     const began = pending(), release = pending(), warnings = [];
