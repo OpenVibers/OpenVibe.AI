@@ -21,7 +21,7 @@
  */
 const placement = require('openvibe-sdk/placement');
 const { nanoUsd, chargeTokens, costPerSuccessNano, formatNanoUsd } = require('openvibe-sdk/cost');
-const { tokensOf, leadingText } = require('./task');
+const { tokensOf, leadingText, toolsText } = require('./task');
 const { offerKey } = require('./metrics');
 const { offerPenalty } = require('./penalties');
 
@@ -261,7 +261,9 @@ function createRoutingEvidence({ db, config = {}, clock = { now: () => Date.now(
     async function record(attempt) { refreshCfg(); return await store.record(attempt); }
 
     function promptTokensOf(req) {
-        const tokens = tokensOf(leadingText(req || {}));
+        // The tool schemas travel with the prompt (server/workflows/engine.js forwards them), so they count
+        // toward the context the truncation penalty and the price are judged on.
+        const tokens = tokensOf(leadingText(req || {})) + tokensOf(toolsText(req || {}));
         return Math.max(MIN_PROMPT_TOKENS, tokens);
     }
 

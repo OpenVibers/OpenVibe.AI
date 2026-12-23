@@ -4,7 +4,9 @@ const { checkEffort } = require('./providers');
 const round = v => v == null ? null : Math.round(Number(v) * 1e8) / 1e8;
 function createAnalytics({ db, catalog, registry = null, pool = null, clock = { now: () => Date.now() }, fidelity = null }) {
     const cache = new Map();
-    async function estimate(query, catalogData = null) {
+    /** `exact` (internal, curves only): {provider, model} lowercased; prices only that one catalog offer, never
+     *  the slug's other providers, so a score and a cost are one endpoint's measurements. */
+    async function estimate(query, catalogData = null, exact = null) {
         const model = query.model;
         if (typeof model !== 'string' || !model || model.length > 256) throw new AiError(422, 'input.invalid', 'model is required');
         const effort = checkEffort(query.effort || 'medium');
@@ -13,13 +15,16 @@ function createAnalytics({ db, catalog, registry = null, pool = null, clock = { 
         if (kind !== null && (typeof kind !== 'string' || !/^[a-z][a-z0-9_.-]{0,99}$/.test(kind))) throw new AiError(422, 'input.invalid', 'invalid kind');
         const input = query.input_tokens === undefined ? null : Number(query.input_tokens);
         if (input !== null && (!Number.isSafeInteger(input) || input < 1 || input > 10000000)) throw new AiError(422, 'input.invalid', 'input_tokens must be an integer from 1 to 10000000');
-        const key = JSON.stringify([model, effort, kind, input]);
+        const key = JSON.stringify([model, effort, kind, input, exact ? [exact.provider, exact.model] : null]);
         const hit = cache.get(key);
         if (hit && hit.until > clock.now()) return hit.value;
         const data = catalogData || await catalog.models({ days: 7 });
         const prices = [];
         for (const m of data.models || []) for (const o of m.offers || []) {
-            if (![m.slug, m.canonical, o.model, `${o.provider}/${o.model}`].includes(model) || !o.price) continue;
+            const matches = exact
+                ? String(o.provider || '').toLowerCase() === exact.provider && String(o.model || '').toLowerCase() === exact.model
+                : [m.slug, m.canonical, o.model, `${o.provider}/${o.model}`].includes(model);
+            if (!matches || !o.price) continue;
             prices.push({ provider: o.provider, model: o.model, pin: o.price.in, pout: o.price.out, pcached: o.price.cached == null ? o.price.in : o.price.cached });
         }
         // Catalog provider names are public upstream names (the internal shared route
@@ -103,8 +108,10 @@ function createAnalytics({ db, catalog, registry = null, pool = null, clock = { 
         for (const pair of offers) {
             for (const effort of ['low', 'medium', 'high', 'max']) {
                 // Constrain both the provider and endpoint through the cost join: a score and a cost from
-                // different providers for the same bare model are not one measurement.
-                const est = await estimate({ model: `${pair.provider}/${pair.model}`, effort }, catalogData).catch(() => null);
+                // different providers for the same bare model are not one measurement. The pair is matched to
+                // the catalog offer itself (case-insensitively, as the fidelity keys are lowercased), never
+                // through the slug matcher, where "provider/model" can be another offer's catalog slug.
+                const est = await estimate({ model: `${pair.provider}/${pair.model}`, effort }, catalogData, { provider: pair.provider, model: pair.model }).catch(() => null);
                 if (!est || est.low_usd == null) { unmatched++; continue; }
                 points.push({ provider: pair.provider, model: pair.model, effort,
                     quality_score: pair.score, fidelity_n: pair.n,
