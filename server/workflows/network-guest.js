@@ -56,8 +56,9 @@ const workflow = {
  *   output: a real answer: words in it (not blank or only marks), and not the model saying it will not or cannot
  *           answer (a refusal shared for an hour would refuse everyone who asks, and Network counts it).
  * The output check runs on the way in and on the way out, so an entry written before this rule is not served.
+ * "can not" is the two-word spelling of "cannot", and "Je suis désolé" is how a French answer usually says sorry.
  */
-const REFUSAL = /^\s*(?:i['’]m\s+(?:so\s+|very\s+)?sorry|i\s+am\s+(?:so\s+|very\s+)?sorry|sorry\b|my apologies|apologies\b|as an ai\b|lo siento|désolée?|es tut mir leid|desculpe)|\b(?:can(?:no|['’])t|won['’]t|will not|unable to|not able to)\s+(?:help|assist|answer|respond|provide|share|write|comply|give|do that|discuss)/i;
+const REFUSAL = /^\s*(?:i['’]m\s+(?:so\s+|very\s+)?sorry|i\s+am\s+(?:so\s+|very\s+)?sorry|sorry\b|my apologies|apologies\b|as an ai\b|lo siento|(?:je\s+suis\s+)?désolée?|es tut mir leid|desculpe)|\b(?:can(?:\s*no|['’])t|won['’]t|will not|unable to|not able to)\s+(?:help|assist|answer|respond|provide|share|write|comply|give|do that|discuss)/i;
 const CACHE = {
     input: (input) => !String((input && input.context) || '').trim(),
     output: (output) => {

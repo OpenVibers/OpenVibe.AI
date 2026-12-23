@@ -22,7 +22,8 @@ t.test('the rule: words, no refusal, no page text', () => {
     assert.ok(CACHE.output({ text: 'はい、ブラウザから配信できます。' }), 'any language with words');
     assert.ok(CACHE.output({ text: 'Yes. Signing in (free) lets Vibe keep your history.' }));
     for (const text of ['', '   ', '…', '?!', "I'm sorry, but I can't help with that.", 'Sorry, I cannot answer that.', 'I cannot help with that request.',
-        "I won't provide instructions for that.", 'As an AI, I am not able to share that.', 'Lo siento, no puedo ayudar con eso.']) {
+        "I won't provide instructions for that.", 'As an AI, I am not able to share that.', 'Lo siento, no puedo ayudar con eso.',
+        'I can not help with that.', 'Je suis désolé, mais je ne peux pas vous aider avec cela.', 'Je suis désolée, je ne peux pas répondre.']) {
         assert.ok(!CACHE.output({ text }), `not shared: ${JSON.stringify(text)}`);
     }
     assert.ok(!CACHE.output({}) && !CACHE.output(null));
@@ -55,6 +56,15 @@ t.test('a refusal is answered, never shared', async () => {
     const again = await ask({ question: 'Tell me something bad' });
     assert.strictEqual(again.status, 'succeeded', 'asked again, the model is asked again');
     assert.strictEqual(again.output.text, 'Here is a real answer now.');
+});
+
+t.test('a refusal spelled "can not" is answered, never shared', async () => {
+    reply = 'I can not help with that.';
+    assert.strictEqual((await ask({ question: 'Spelled apart?' })).status, 'succeeded');
+    reply = 'A real answer.';
+    const again = await ask({ question: 'Spelled apart?' });
+    assert.strictEqual(again.status, 'succeeded', 'asked again, the model is asked again');
+    assert.strictEqual(again.output.text, 'A real answer.');
 });
 
 t.test('an answer with no words is never shared', async () => {
