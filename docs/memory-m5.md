@@ -143,7 +143,10 @@ A file from another tool can disagree with what the person already keeps, so the
 5. The same text from two places is two provenances. A repeat at the same place (the same `source_ref`, or none on
    both sides) is found by a targeted lookup and adds its source; the same words at another place get a row of their
    own, archived into the text's note the way a merge leaves it. An agent still sees one note, an export by source
-   writes each source's own place, and a later file from that place is compared with what was said there.
+   writes each source's own place, and a later file from that place is compared with what was said there. The
+   export writes the notes an agent sees before the archived rows, so the file imports back with the note active and
+   the other place attached to it. Deleting the note (`DELETE /api/v1/memory/items/:id`) deletes those copies of its
+   words with it.
 
 Without `keep`, the import works as before (now in one transaction), so the Link's `memory import` is unchanged.
 

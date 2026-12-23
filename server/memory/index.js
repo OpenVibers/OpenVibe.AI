@@ -805,15 +805,21 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         assertConfigured();
         // The row is read in the transaction that deletes it: the scope whose profile is dropped and the conflict
         // that is released are the row's current ones, not what an earlier read saw.
-        await db.tx(async () => {
+        const deleted = await db.tx(async () => {
             const row = await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, id);
             if (!row) throw new AiError(404, 'memory.not_found', 'no such memory item');
             requireScope(req, row.scope);
-            const touched = await releaseConflicts(owner, [row], new Set([row.id]));
-            await q('DELETE FROM memory_items WHERE owner = $1 AND id = $2').run(owner, row.id);
+            // The same words from another place are archived rows attached to this note: the person sees one note,
+            // so deleting it deletes those copies of its words too, and nothing of that text is left to export.
+            const copies = (await q("SELECT id FROM memory_items WHERE owner = $1 AND merged_into = $2 AND scope = $3 AND text_mac = $4 AND status = 'archived'")
+                .all(owner, row.id, row.scope, row.text_mac)).map((r) => r.id);
+            const gone = [row.id, ...copies];
+            const touched = await releaseConflicts(owner, [row], new Set(gone));
+            await q('DELETE FROM memory_items WHERE owner = $1 AND id = ANY($2::text[])').run(owner, gone);
             await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = ANY($2::text[])').run(owner, [...new Set([row.scope, ...touched])]);
+            return gone.length;
         }, { isolation: 'serializable' });
-        return { deleted: 1 };
+        return { deleted };
     }
 
     /**
@@ -1158,7 +1164,10 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         let sql = 'SELECT * FROM memory_items WHERE owner = $1';
         if (scope) { args.push(scope); sql += ` AND scope = $${args.length}`; }
         if (source) { args.push(source); sql += ` AND string_to_array(COALESCE(NULLIF(source_own, ''), source), ',') @> ARRAY[$${args.length}]::text[]`; }
-        sql += ' ORDER BY created_at DESC LIMIT ' + PORTABLE_ITEMS;
+        // The notes an agent sees come before the archived rows. The same words from another place are an archived
+        // row attached to the note that holds them, and an import attaches a repeat to the first row it finds: an
+        // archived copy first would take in the note itself, and the file would come back with that note archived.
+        sql += " ORDER BY CASE WHEN status = 'archived' THEN 1 ELSE 0 END, created_at DESC LIMIT " + PORTABLE_ITEMS;
         const items = [];
         for (const row of await q(sql).all(...args)) {
             const v = itemView(row);

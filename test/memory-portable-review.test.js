@@ -612,4 +612,35 @@ t.test('matrix: a profile build that started before a delete never puts the dele
     } finally { h.pool.execute = execute; h.registry.resolveRoute = resolveRoute; await h.stop(); }
 });
 
+t.test('a note held from two places comes back active from its own export, and deleting it deletes its words', async () => {
+    const h = await getMain();
+    try {
+        const batchOf = async (items) => await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items } });
+        await batchOf([{ text: 'Prefers short answers.', kind: 'preference', source: 'claude-code', source_ref: STYLE }]);
+        await batchOf([{ text: 'Prefers short answers.', kind: 'preference', source: 'cursor', source_ref: CURSOR_PLACE }]);
+        // The export carries the note and the archived row that keeps cursor's own place. Imported into another
+        // account, the note is active again and cursor's place is attached to it, as in the store it came from.
+        const exp = await request(h.base, 'GET', '/api/v1/memory/export', { tok: userToken(A) });
+        assert.deepStrictEqual(exp.body.items.map((i) => [i.source, i.status]), [['claude-code', 'active'], ['cursor', 'archived']], exp.text);
+        const imp = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(B), body: exp.body });
+        assert.strictEqual(imp.status, 200, imp.text);
+        const theirs = (await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(B) })).body.items;
+        const active = theirs.filter((i) => i.status === 'active');
+        assert.deepStrictEqual(active.map((i) => [i.text, i.sources]), [['Prefers short answers.', ['claude-code', 'cursor']]], JSON.stringify(theirs));
+        const byCursor = await request(h.base, 'GET', '/api/v1/memory/export?source=cursor', { tok: userToken(B) });
+        assert.deepStrictEqual(byCursor.body.items.map((i) => [i.source, i.source_ref]), [['cursor', CURSOR_PLACE]]);
+
+        // Deleting the one note the person sees deletes every copy of its words: nothing is left to export.
+        const second = await batchOf([{ text: 'My doctor is Dr Example.', kind: 'fact', source: 'cursor', source_ref: CURSOR_PLACE }]);
+        await batchOf([{ text: 'My doctor is Dr Example.', kind: 'fact', source: 'claude-code', source_ref: STYLE }]);
+        const id = second.body.items[0].id;
+        const del = await request(h.base, 'DELETE', `/api/v1/memory/items/${id}`, { tok: userToken(A) });
+        assert.deepStrictEqual([del.status, del.body.deleted], [200, 2], del.text);
+        const left = await request(h.base, 'GET', '/api/v1/memory/export', { tok: userToken(A) });
+        assert.ok(!left.body.items.some((i) => i.text === 'My doctor is Dr Example.'), left.text);
+        assert.strictEqual((await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(A) })).body.items.filter((i) => i.text === 'Prefers short answers.').length, 2,
+            'a delete by id takes only that note and its own copies');
+    } finally { await h.stop(); }
+});
+
 t.run();
