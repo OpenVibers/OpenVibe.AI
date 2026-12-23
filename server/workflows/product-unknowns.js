@@ -13,6 +13,10 @@
  *                          contradicts expiry_known, becomes unknown (expires_at null, expiry_known false)
  *
  * Nothing is filled in: a hook only takes away what the sources do not back, and says so in gaps.
+ *
+ * The check belongs to the workflow, not to one version's step: a run pinned to a version made before the step named
+ * it, a run queued by the previous release, or a version an admin edited gets the same check in engine.execute
+ * (`uncheckedHook`), and such a version is never answered from, or written to, the run cache (server/runs.js).
  */
 const { parseJsonLoose } = require('../util');
 
@@ -23,8 +27,24 @@ function validCites(list, count) {
     return Array.isArray(list) ? [...new Set(list.filter((i) => Number.isInteger(i) && i >= 0 && i < count))] : [];
 }
 
+/**
+ * A stated date or time, written as ISO 8601 (2026-12-31, 2026-12-31T23:59:00Z), or null. Date.parse alone reads
+ * "12/31", "Expires 5" or "1" as days of 2001 and rolls 2026-02-30 over to March 2, so the day is checked too.
+ */
+const ISO_TIME = /^(\d{4})-(\d{2})-(\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+function statedTime(v) {
+    if (typeof v !== 'string') return null;
+    const s = v.trim();
+    const m = ISO_TIME.exec(s);
+    if (!m || !Number.isFinite(Date.parse(s))) return null;
+    const day = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    return day.getUTCFullYear() === Number(m[1]) && day.getUTCMonth() === Number(m[2]) - 1 && day.getUTCDate() === Number(m[3]) ? s : null;
+}
+
+/** The hook's own gaps come first, so a model that already filled every gap cannot push out why something was removed. */
 function withGaps(out, add) {
-    const gaps = (Array.isArray(out.gaps) ? out.gaps.map(String) : []).concat(add.filter((g) => !(out.gaps || []).includes(g)));
+    const had = Array.isArray(out.gaps) ? out.gaps.map(String) : [];
+    const gaps = [...new Set([...add, ...had])];
     return { ...out, gaps: gaps.slice(0, MAX_GAPS) };
 }
 
@@ -52,7 +72,7 @@ function deal(r, input) {
         if (price.amount != null) add.push('No cited source states the price, so it is left empty.');
         next = { amount: null, currency: null, observed_at: null, citations: [] };
     } else {
-        next = { amount, currency: price.currency ?? null, observed_at: price.observed_at || null, citations: cites };
+        next = { amount, currency: price.currency ?? null, observed_at: statedTime(price.observed_at), citations: cites };
         if (!next.observed_at) add.push('The sources do not say when the price was seen, so how old it is is unknown.');
     }
     return withGaps({ ...out, price: next }, add);
@@ -70,9 +90,9 @@ function coupons(r, input) {
         if (!c || typeof c !== 'object') continue;
         const cites = validCites(c.citations, n);
         if (!String(c.code || '').trim() || !cites.length) { uncited++; continue; }
-        const at = typeof c.expires_at === 'string' && c.expires_at.trim() ? c.expires_at.trim() : null;
-        const known = Boolean(at) && c.expiry_known === true && Number.isFinite(Date.parse(at));
-        if (!known && (at || c.expiry_known === true)) add.push(`The expiry of ${String(c.code).trim().slice(0, 64)} is not a stated date, so it is unknown.`);
+        const at = statedTime(c.expires_at);
+        const known = Boolean(at) && c.expiry_known === true;
+        if (!known && ((typeof c.expires_at === 'string' && c.expires_at.trim()) || c.expiry_known === true)) add.push(`The expiry of ${String(c.code).trim().slice(0, 64)} is not a stated date, so it is unknown.`);
         kept.push({ ...c, citations: cites, expires_at: known ? at : null, expiry_known: known });
     }
     if (uncited) add.push(`${uncited === 1 ? 'A code' : `${uncited} codes`} no cited source states ${uncited === 1 ? 'was' : 'were'} left out.`);
@@ -81,4 +101,11 @@ function coupons(r, input) {
 
 const POSTPROCESS = { 'deals.enrich_deal': deal, 'coupons.extract_coupon': coupons };
 
-module.exports = { POSTPROCESS };
+/** The check a version of this workflow still needs because none of its steps runs it, or null. */
+function uncheckedHook(wf) {
+    const hook = wf && Object.prototype.hasOwnProperty.call(POSTPROCESS, wf.key) ? POSTPROCESS[wf.key] : null;
+    if (!hook) return null;
+    return (Array.isArray(wf.steps) ? wf.steps : []).some((s) => s && s.postprocess === wf.key) ? null : hook;
+}
+
+module.exports = { POSTPROCESS, uncheckedHook, statedTime };

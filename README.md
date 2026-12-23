@@ -1029,7 +1029,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Guarantee | Test |
 |---|---|
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
-| Deals and Coupons drafts keep unknowns unknown: a price no given source is cited for is empty, an uncited code is left out, an expiry that is not a stated date is unknown, each said in gaps; the cached repeat carries the same checked draft; a caller without the capability or namespace is refused before any model call | `test/product-unknowns.test.js` |
+| Deals and Coupons drafts keep unknowns unknown: a price no given source is cited for is empty, an uncited code is left out, an expiry or price time that is not an ISO date is unknown, each said in gaps (before the model's own); a version whose step does not name the check (pinned, queued before, admin-edited) is checked too and never answered from the cache; the cached repeat carries the same checked draft; a caller without the capability or namespace is refused before any model call | `test/product-unknowns.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
 | 402/insufficient-quota opens the long exhausted circuit, never retries, fails over, then `ai.resting` | `test/provider-exhausted.test.js` |

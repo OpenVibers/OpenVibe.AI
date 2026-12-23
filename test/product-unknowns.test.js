@@ -87,6 +87,56 @@ t.test('Coupons: an uncited code is left out and an expiry that is not a stated 
     assert.ok(!JSON.stringify(r.output).includes('MADEUP'), 'the left-out code is not repeated anywhere');
 });
 
+t.test('only an ISO date is a stated expiry or observation time; "12/31", "Expires 5" or 2026-02-30 is not', async () => {
+    const coupon = (code, expires_at) => ({ code, description: 'off', restrictions: [], expires_at, expiry_known: true, min_spend: null, citations: [0] });
+    answer = { coupons: [coupon('A1', '12/31'), coupon('A2', 'Expires 5'), coupon('A3', '2026-02-30'), coupon('A4', '1'), coupon('A5', '2026-12-31T23:59:00Z')], citations: [0], gaps: [] };
+    let r = await run(COUPONS, 'coupons.extract_coupon', { merchant: { name: 'Shop D' }, sources: SRC(1) });
+    // V8 reads the first, second and fourth as days of 2001 and the third as March 2: Coupons would show them as known.
+    assert.deepStrictEqual(r.output.coupons.map((c) => [c.code, c.expires_at, c.expiry_known]),
+        [['A1', null, false], ['A2', null, false], ['A3', null, false], ['A4', null, false], ['A5', '2026-12-31T23:59:00Z', true]]);
+    assert.ok(r.output.gaps.includes('The expiry of A2 is not a stated date, so it is unknown.'), JSON.stringify(r.output.gaps));
+
+    answer = dealAnswer({ amount: 19.99, currency: 'USD', observed_at: 'recently', citations: [0] });
+    r = await run(DEALS, 'deals.enrich_deal', { offer: { title: 'Widget D' }, sources: SRC(1) });
+    assert.deepStrictEqual(r.output.price, { amount: 19.99, currency: 'USD', observed_at: null, citations: [0] }, '"recently" is not a time');
+    assert.ok(r.output.gaps.includes('The sources do not say when the price was seen, so how old it is is unknown.'), JSON.stringify(r.output.gaps));
+});
+
+t.test('an answer that already fills every gap does not push out why its price was removed', async () => {
+    answer = { ...dealAnswer({ amount: 5, currency: 'USD', observed_at: '2026-12-20', citations: [] }), gaps: Array.from({ length: 20 }, (_, i) => `model gap ${i}`) };
+    const r = await run(DEALS, 'deals.enrich_deal', { offer: { title: 'Widget E' }, sources: SRC(1) });
+    assert.strictEqual(r.output.price.amount, null);
+    assert.strictEqual(r.output.gaps.length, 20);
+    assert.ok(r.output.gaps.includes('No cited source states the price, so it is left empty.'), JSON.stringify(r.output.gaps));
+});
+
+t.test('a version whose step does not name the check (pinned, queued before, or admin-edited) is checked too, and its cache is not served', async () => {
+    const active = await h.registry.activeWorkflow('deals.enrich_deal');
+    // The step as the previous release seeded it, before it named the hook; an admin edit looks the same.
+    const old = await h.registry.createWorkflowVersion('deals.enrich_deal', { steps: active.steps.map(({ postprocess, ...s }) => s) }, { actor: 'admin' });
+    assert.ok(!old.steps.some((s) => s.postprocess));
+    const uncited = dealAnswer({ amount: 9.99, currency: 'USD', observed_at: '2026-12-20', citations: [] });
+    answer = uncited;
+    const body = { workflow: 'deals.enrich_deal', version: old.version, input: { offer: { title: 'Widget F' }, sources: SRC(1) } };
+    let r = await request(h.base, 'POST', '/api/v1/runs?wait=10000', { tok: DEALS, body });
+    assert.strictEqual(r.body.run.status, 'succeeded', JSON.stringify(r.body.run.error));
+    assert.strictEqual(r.body.run.provenance.workflow_version, old.version);
+    assert.deepStrictEqual(r.body.run.output.price, { amount: null, currency: null, observed_at: null, citations: [] }, 'the pinned version is checked too');
+    assert.ok(r.body.run.output.gaps.includes('No cited source states the price, so it is left empty.'));
+
+    // An unchecked draft the previous release cached for this version and input is never served.
+    const row = await h.db.prepare('SELECT input_hash, template_version, route_key, route_version FROM runs WHERE id = ?').get(r.body.run.id);
+    const { scope } = await h.db.prepare("SELECT scope FROM cache_entries WHERE workflow_key = 'deals.enrich_deal' LIMIT 1").get();
+    const entry = { scope, workflowKey: 'deals.enrich_deal', workflowVersion: old.version, templateVersion: row.template_version, routeKey: row.route_key, routeVersion: row.route_version, inputHash: row.input_hash };
+    await h.cache.put({ ...entry, key: h.cache.keyFor(entry), privacy: 'private', model: 'deals-fake', output: uncited, runId: r.body.run.id, ttlSec: 3600 });
+    const calls = seam.calls;
+    r = await request(h.base, 'POST', '/api/v1/runs?wait=10000', { tok: DEALS, body });
+    assert.strictEqual(r.body.run.status, 'succeeded', 'not answered from the cache');
+    assert.strictEqual(seam.calls, calls + 1);
+    assert.strictEqual(r.body.run.output.price.amount, null);
+    await h.registry.setStatus('workflow', 'deals.enrich_deal', old.version, 'archived', { actor: 'test' });
+});
+
 t.test('a malformed answer still fails; it never reads as "no price" or "no coupons"', async () => {
     answer = { title: 'Widget', summary: 'A widget.', citations: [0], gaps: [] };
     let r = await request(h.base, 'POST', '/api/v1/runs?wait=10000', { tok: DEALS, body: { workflow: 'deals.enrich_deal', input: { offer: { title: 'Widget C' }, sources: SRC(1) } } });
