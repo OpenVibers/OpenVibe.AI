@@ -160,6 +160,23 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
     }
     ok('a paid reader that fails without a count stays unconfirmed on the receipt');
 
+    // free_only: the paid reader is there and would answer; it is never asked, also when the free one cannot read the page.
+    {
+        let paidAsks = 0;
+        const both = createSearch({ env: { SEARCH_JINA_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, fetchImpl: async (url, init) => {
+            if (new URL(url).hostname === 'r.jina.ai') { paidAsks++; throw Object.assign(new Error('took too long'), { name: 'TimeoutError' }); }
+            return fetchImpl(url, init);
+        } });
+        const urls = ['https://example.org/lisbon', 'https://example.org/gone'];
+        const { receipt } = await both.contents({ urls, free_only: true });
+        assert.deepEqual([paidAsks, receipt.cost_usd, receipt.unresolved_usd || 0, receipt.reads.map((r) => r.status).sort()], [0, 0, 0, ['error', 'ok']]);
+        assert.equal((await both.prepare('contents', { urls, free_only: true })).ceiling, 0, 'nothing to hold');
+        await both.contents({ urls });
+        assert.ok(paidAsks > 0, 'without it, the paid reader does get the page the free one could not read');
+        await assert.rejects(both.contents({ urls, free_only: 'yes' }), /free_only must be true or false/);
+    }
+    ok('free_only never falls back to a paid page reader');
+
     const subs = await s.contents({ urls: ['https://example.org/lisbon'], subpages: 1, subpage_target: ['tour'], text: { max_characters: 400 }, max_age_hours: 0 });
     assert.deepEqual(subs.results[0].subpages.map((x) => [x.url, x.title]), [['https://example.org/lisbon/tours', 'Tours']], 'the same site\'s link that matches the target, not another site');
     assert.match(subs.results[0].subpages[0].text, /11:00 and 15:00/);

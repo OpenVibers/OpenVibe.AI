@@ -13,6 +13,7 @@
  *   subpages        0–10: more pages of the same site, followed from each page's links; subpage_target: up to 5 words the
  *                   followed link's address or text should have (the closest first)
  *   as_of           a date or date-time: the page as the Internet Archive kept it then (its newest snapshot at or before)
+ *   free_only       true: only page readers that cost nothing (a summary's model step still runs)
  *   max_cost_usd    what it may cost; the hold is every read's ceiling plus the model step
  * → { results: [{ url, title, published, text?, highlights?, summary?, links?, images?, subpages?, snapshot? }],
  *     statuses: [{ url, status: 'ok' | 'error', reason? }], receipt }
@@ -105,9 +106,10 @@ function inputOf(b) {
     if (b.max_cost_usd != null && (!Number.isFinite(b.max_cost_usd) || b.max_cost_usd < 0)) throw invalid('max_cost_usd must be nonnegative');
     if (b.purpose != null && !PURPOSES.includes(b.purpose)) throw invalid(`purpose must be one of ${PURPOSES.join(', ')}`);
     if (b.private != null && typeof b.private !== 'boolean') throw invalid('private must be true or false');
+    if (b.free_only != null && typeof b.free_only !== 'boolean') throw invalid('free_only must be true or false');
     if (b.private === true && asOf != null) throw invalid('as_of asks the Internet Archive for the page, which a private read never does');
     if (b.model != null && (typeof b.model !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{2,99}$/.test(b.model))) throw invalid('model must be a model id like deepseek/deepseek-flash');
-    return { urls, query, text, highlights, summary, maxAge, links, images, subpages, target, asOf, max_cost_usd: b.max_cost_usd == null ? null : b.max_cost_usd, model: b.model || null,
+    return { urls, query, text, highlights, summary, maxAge, links, images, subpages, target, asOf, max_cost_usd: b.max_cost_usd == null ? null : b.max_cost_usd, free_only: b.free_only === true, model: b.model || null,
         // What every reader is told, so that its own terms decide (terms.js denial).
         asks: { ...(b.purpose != null ? { purpose: b.purpose } : {}), ...(b.private === true ? { private: true } : {}) } };
 }
@@ -131,8 +133,9 @@ function createContents({ prepare, execute, llm = null, now = () => Date.now(), 
     async function prepareContents(body, ctx = {}) {
         const v = inputOf(body);
         const probe = await prepare('fetch', { url: v.urls[0], ...v.asks }, ctx);
-        const runnable = probe.candidates.filter((c) => !c.skipReason);
-        if (!runnable.length) throw new AiError(503, 'search.unavailable', 'No page reader can run now');
+        // free_only: only readers that cost nothing count, so the ceiling is 0 and no read below may fall back to a paid one.
+        const runnable = probe.candidates.filter((c) => !c.skipReason && (!v.free_only || c.own || c.ceilingNano === 0n));
+        if (!runnable.length) throw new AiError(503, 'search.unavailable', v.free_only ? 'No free page reader can run now' : 'No page reader can run now');
         // A read falls back from reader to reader, so each holds the largest reader's ceiling.
         const reader = { own: runnable.every((c) => c.own), ceilingNano: runnable.reduce((n, c) => (c.own || c.ceilingNano <= n ? n : c.ceilingNano), 0n) };
         const reads = v.urls.length * (1 + v.subpages);

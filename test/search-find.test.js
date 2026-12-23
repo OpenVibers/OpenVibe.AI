@@ -444,6 +444,22 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
     assert.equal(asked.filter((q) => q === 'Sonic Timberland raffle').length, 2, JSON.stringify(asked));
     ok('a kept search never crosses accounts');
 
+    // free_only holds for the link itself too, not only for the search (the review of a70f80f1)
+    {
+        let paidAsks = 0;
+        const both = createSearch({ llm, targetGuard: async () => {}, env: { SEARCH_JINA_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, fetchImpl: async (url, init) => {
+            if (new URL(url).hostname === 'r.jina.ai') { paidAsks++; throw Object.assign(new Error('took too long'), { name: 'TimeoutError' }); }
+            return fetchImpl(url, init);
+        } });
+        const ask = { url: 'https://nobody.example/not-there', q: 'Sonic Timberland boot', sources: 0 };
+        const free = await both.find({ ...ask, free_only: true });
+        const read = free.receipt.steps.find((x) => x.step === 'read');
+        assert.deepEqual([paidAsks, read.cost_usd || 0, read.unresolved_usd || 0], [0, 0, 0], JSON.stringify(free.receipt.steps));
+        await both.find(ask);
+        assert.ok(paidAsks > 0, 'without it, the paid reader is asked for a page the free one cannot open');
+    }
+    ok('free_only: the link itself is only read by a free reader');
+
     // ── Over HTTP, on an Exchange key ──
     const h = await boot({ env: { SEARCH_BRAVE_KEY: 'k' }, searchFetch: fetchImpl });
     try {

@@ -151,6 +151,7 @@ const TOOLS = [
                 images: { type: 'integer', minimum: 0, maximum: 50, description: 'Each page\'s pictures' },
                 subpages: { type: 'integer', minimum: 0, maximum: 10, description: 'More pages of the same site, followed from its links' },
                 as_of: { type: 'string', maxLength: 40, description: 'A date: the page as the Internet Archive kept it then' },
+                free_only: { type: 'boolean', description: 'Only page readers that cost nothing' },
                 max_cost_usd: { type: 'number', minimum: 0 },
             },
         },
@@ -406,7 +407,7 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
             const a = args && typeof args === 'object' ? args : {};
             if (!Array.isArray(a.urls) || !a.urls.length || a.urls.length > 20) throw new McpError('urls is a list of 1–20 https addresses', 'input.invalid');
             const body = {};
-            for (const k of ['urls', 'text', 'highlights', 'summary', 'query', 'max_age_hours', 'links', 'images', 'subpages', 'as_of', 'max_cost_usd']) if (a[k] != null) body[k] = a[k];
+            for (const k of ['urls', 'text', 'highlights', 'summary', 'query', 'max_age_hours', 'links', 'images', 'subpages', 'as_of', 'free_only', 'max_cost_usd']) if (a[k] != null) body[k] = a[k];
             const data = await call('/v1/contents', { method: 'POST', body, timeout: FETCH_TIMEOUT_MS * 2 });
             const results = (data && Array.isArray(data.results) ? data.results : []).map((r) => (r && typeof r.text === 'string' && r.text.length > FETCH_TEXT_MAX ? { ...r, text: r.text.slice(0, FETCH_TEXT_MAX), cut: true } : r));
             return { results, statuses: (data && data.statuses) || [], receipt: data && data.receipt ? { id: data.receipt.id || null, cost_usd: data.receipt.cost_usd } : null };

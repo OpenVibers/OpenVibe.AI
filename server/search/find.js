@@ -174,7 +174,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
     });
 
     const asks = (v) => ({ ...(v.pass.purpose != null ? { purpose: v.pass.purpose } : {}), ...(v.pass.private === true ? { private: true } : {}) });
-    const readBody = (v) => ({ urls: [v.url], text: { max_characters: PAGE_CHARS }, ...asks(v) });
+    const readBody = (v) => ({ urls: [v.url], text: { max_characters: PAGE_CHARS }, ...(v.free_only ? { free_only: true } : {}), ...asks(v) });
 
     async function prepareFind(body, ctx = {}) {
         const v = inputOf(body);

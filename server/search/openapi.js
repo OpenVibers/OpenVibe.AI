@@ -124,6 +124,7 @@ paths['/v1/contents'] = { post: {
         subpages: { type: 'integer', minimum: 0, maximum: 10, description: 'More pages of the same site, followed from each page\'s links' },
         subpage_target: { type: 'array', maxItems: 5, items: { type: 'string', maxLength: 60 }, description: 'Words the followed links should have (their address or words), closest first' },
         as_of: { type: 'string', description: 'A date (YYYY-MM-DD) or date-time: the page as the Internet Archive kept it then' },
+        free_only: { type: 'boolean', description: 'Only page readers that cost nothing; a summary\'s model step still runs' },
         model: { type: 'string', description: 'For summary: the model to prefer (default deepseek/deepseek-flash)' }, max_cost_usd: properties.max_cost_usd, purpose: properties.purpose, private: properties.private,
     } }) },
     responses: { 200: { description: 'The pages read, a status for each address, and the receipt', ...json({ type: 'object', required: ['results', 'statuses', 'receipt'], properties: {
