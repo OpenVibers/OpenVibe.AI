@@ -111,22 +111,38 @@ t.test('in us-east-1, every Polly voice (standard, neural, long-form, generative
 
 t.test('in us-east-2, a neural, long-form or generative voice is refused before any call; a standard voice still speaks', async () => {
     h = await bootWith(google, polly, 'us-east-2');
-    for (const id of ['pl_joanna_neural', 'pl_danielle_long', 'pl_ruth_gen']) {
+    // Routing evidence is behind an owner switch; it is watched here so a failed-provider sample would be seen.
+    const evidence = [];
+    h.pool.routingEvidence.enabled = () => true;
+    h.pool.routingEvidence.record = async (sample) => { evidence.push(sample); };
+    const voices = ['pl_joanna_neural', 'pl_joanna_neural', 'pl_danielle_long', 'pl_ruth_gen'];
+    for (const id of voices) {
         const before = polly.requests.length + google.requests.length;
         const r = await request(h.base, 'POST', '/v1/audio/speech', { tok: service, body: { model: 'tts-1', input: 'hello', voice: id } });
         assert.strictEqual(r.status, 503, `${id} must not be served in us-east-2: ${r.text.slice(0, 300)}`);
         const words = JSON.stringify(r.body);
         assert.match(words, /us-east-2/, `${id}: the refusal names the region: ${words.slice(0, 300)}`);
         assert.match(words, /AI_POLLY_REGION/, `${id}: and the setting that fixes it`);
-        assert.match(String(r.body.error.message), /"error_class":"request"/, `${id}: a refusal of this request, not a provider outage that opens the circuit`);
+        assert.match(String(r.body.error.message), /"skipped":"region_unsupported"/, `${id}: skipped before dispatch, not a failed Polly request`);
         assert.strictEqual(polly.requests.length + google.requests.length, before, `${id}: no provider was called`);
     }
+    // Nothing reached Polly, so nothing is counted against it: each refusal is logged as a skip with its reason, and no
+    // error, failure count, daily error or failed evidence sample is recorded for Polly.
+    const logged = await h.db.prepare("SELECT status, skip_reason FROM requests WHERE provider_key = 'polly'").all();
+    assert.deepStrictEqual(logged.map((x) => [x.status, x.skip_reason]), voices.map(() => ['skipped', 'region_unsupported']));
+    const failures = await h.db.prepare("SELECT count(*)::int n FROM provider_failure_counts WHERE provider_key = 'polly'").get();
+    assert.strictEqual(Number(failures.n), 0, 'no Polly failure is counted');
+    const daily = await h.db.prepare("SELECT COALESCE(SUM(requests), 0)::int requests, COALESCE(SUM(errors), 0)::int errors FROM provider_stats_daily WHERE provider = 'polly'").get();
+    assert.deepStrictEqual([Number(daily.requests), Number(daily.errors)], [0, 0], 'no Polly request or error in the daily rollup');
+    assert.deepStrictEqual(evidence.filter((e) => e.provider === 'polly'), [], 'no Polly evidence sample');
+    assert.strictEqual((await h.pool.health('polly', 'pl_joanna_neural')).state, 'closed', 'the circuit stays closed');
     const before = polly.requests.length;
     const ok = await request(h.base, 'POST', '/v1/audio/speech', { tok: service, body: { model: 'tts-1', input: 'hello', voice: 'pl_joanna_std' } });
     assert.strictEqual(ok.status, 200, ok.text.slice(0, 300));
     assert.strictEqual(polly.requests.length, before + 1);
     assert.deepStrictEqual([polly.requests.at(-1).body.VoiceId, polly.requests.at(-1).body.Engine], ['Joanna', 'standard']);
     assert.strictEqual(signedRegion(polly.requests.at(-1)), 'us-east-2', 'a standard voice is signed for us-east-2');
+    assert.strictEqual(evidence.filter((e) => e.provider === 'polly' && e.ok === true).length, 1, 'the voice that spoke is a Polly success');
     // The refusal is about the region, not the voice: the neural voice stays in the catalogue for a region that serves it.
     const voice = await h.registry.getModel('polly', 'pl_joanna_neural');
     if (voice) assert.strictEqual(voice.status, 'active', 'the voice was not retired');

@@ -134,5 +134,8 @@ Polly offers its neural, long-form and generative engines only in some regions (
 2026-12-22, kept in `POLLY_ENGINE_REGIONS`; long-form is us-east-1 only, and neural is not in us-east-2). A voice
 whose engine is not offered in `AI_POLLY_REGION` is refused before any call (503, naming the region and the regions
 that would serve it), never sent to Polly to be refused there and never spoken in another voice; standard voices
-speak in every region. `test/speech-voice-delivery.test.js` sends every Google and Polly voice id through the route
+speak in every region. The pool records that refusal as a skip (`skip_reason` `region_unsupported`) before dispatch,
+so it is never counted as a Polly request, error, failure or evidence sample. The console's key check binds Polly to
+its regional origin (`https://polly.{AI_POLLY_REGION}.amazonaws.com`, the host SigV4 signs) rather than the seeded
+`https://polly.amazonaws.com`, and still refuses any other origin; a region that is not a region name binds none. `test/speech-voice-delivery.test.js` sends every Google and Polly voice id through the route
 to local fakes and checks that each reaches the provider as its own voice.

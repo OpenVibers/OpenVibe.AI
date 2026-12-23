@@ -153,6 +153,27 @@ const POLLY_ENGINE_REGIONS = {
 };
 const pollyEngineServed = (engine, region) => !POLLY_ENGINE_REGIONS[engine] || POLLY_ENGINE_REGIONS[engine].includes(region);
 
+/** The region Polly is asked in (AI_POLLY_REGION, default us-east-1), or null when it is not an AWS region name. */
+function pollyRegion(env = process.env) {
+    const region = String(env.AI_POLLY_REGION || 'us-east-1');
+    return /^[a-z]{2}(-[a-z]+)+-\d{1,2}$/.test(region) ? region : null;
+}
+/** The one origin the adapter sends a region's requests to (SigV4 signs that host): the key check binds to it. */
+const pollyOrigin = (region) => `https://polly.${region}.amazonaws.com`;
+
+/**
+ * Why this voice cannot be spoken by Polly here, before anything is sent, or null: its engine is not offered in the
+ * configured region. The pool records it as a skip (no request, no failure), so a local refusal never counts against
+ * Polly. The words avoid "model ... not supported" on purpose: that phrase would retire the voice's catalogue row.
+ */
+function pollyRefusal(voiceId, env = process.env) {
+    const entry = VOICES[voiceId];
+    if (!entry || entry.provider !== 'polly') return null;
+    const region = env.AI_POLLY_REGION || 'us-east-1';
+    if (pollyEngineServed(entry.engine, region)) return null;
+    return `polly has no ${entry.engine} voices in ${region}: ${entry.id} needs AI_POLLY_REGION set to one of ${POLLY_ENGINE_REGIONS[entry.engine].join(', ')}`;
+}
+
 const FORMATS = {
     mp3: { google: 'MP3', polly: 'mp3', elevenlabs: 'mp3_44100_128', mime: 'audio/mpeg' },
     ogg_opus: { google: 'OGG_OPUS', polly: 'ogg_vorbis', elevenlabs: 'opus_48000_128', mime: 'audio/ogg' },
@@ -295,9 +316,9 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         const secret = env.AI_POLLY_SECRET_ACCESS_KEY || '';
         const region = env.AI_POLLY_REGION || 'us-east-1';
         if (!apiKey || !secret) throw new ProviderError('amazon Polly is not configured', { code: 'provider.auth' });
-        // The words avoid "model ... not supported" on purpose: that phrase would retire the voice's catalogue row.
-        if (!pollyEngineServed(entry.engine, region)) throw new ProviderError(`polly has no ${entry.engine} voices in ${region}: `
-            + `${entry.id} needs AI_POLLY_REGION set to one of ${POLLY_ENGINE_REGIONS[entry.engine].join(', ')}`, { code: 'provider.unsupported' });
+        // The pool skips such a voice before dispatch (refuses below); a direct caller is still never sent to Polly with it.
+        const refusal = pollyRefusal(entry.id, env);
+        if (refusal) throw new ProviderError(refusal, { code: 'provider.unsupported' });
         const body = JSON.stringify({ OutputFormat: f.polly, Text: text, TextType: 'text',
             VoiceId: entry.voiceId, Engine: entry.engine, ...(entry.locale ? { LanguageCode: entry.locale } : {}) });
         const { host, headers } = pollyHeaders({ region, accessKey: apiKey, secretKey: secret, body });
@@ -404,7 +425,14 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         return { ...out, model: entry.id, usage: { input: characters, output: 0, cached: 0, characters } };
     }
 
-    return { key: record.key, kind: 'speech', synthetic: false, speak, supports: (f) => f === 'speak' };
+    /** A request this provider refuses before any call ({ reason, message }), or null: the pool skips it before dispatch. */
+    function refuses(operation, req) {
+        if (operation !== 'speak' || kind !== 'polly' || !req) return null;
+        const message = pollyRefusal(req.voice, env);
+        return message ? { reason: 'region_unsupported', message } : null;
+    }
+
+    return { key: record.key, kind: 'speech', synthetic: false, speak, refuses, supports: (f) => f === 'speak' };
 }
 
-module.exports = { createSpeechProvider, pollyHeaders, POLLY_ENGINE_REGIONS, pollyEngineServed, VOICES, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };
+module.exports = { createSpeechProvider, pollyHeaders, POLLY_ENGINE_REGIONS, pollyEngineServed, pollyRegion, pollyOrigin, pollyRefusal, VOICES, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };

@@ -41,5 +41,27 @@ const { testProviderKey } = require('../server/owner-inputs');
         return new Response(JSON.stringify({ data: [{ id: 'm1' }] }), { status: 200 });
     } });
     assert.equal(other.ok, true);
+
+    // The console's key check (server/providers/check.js) binds every request to one origin. Polly's row is seeded with
+    // https://polly.amazonaws.com, but the adapter asks polly.{AI_POLLY_REGION}.amazonaws.com: the check binds to that
+    // regional origin, so a working key passes in us-east-1 and in us-east-2 (where a standard voice speaks), with one
+    // request each, and any other origin is still refused before a request leaves.
+    const { checkProvider } = require('../server/providers/check');
+    const seeded = { ...polly, auth_mode: 'bearer', secret_ref: 'env:AI_POLLY_ACCESS_KEY_ID', status: 'active', metadata: {} };
+    for (const region of ['us-east-1', 'us-east-2']) {
+        const sent = [];
+        const checked = await checkProvider(seeded, { keyOverride: 'AKIATESTTESTTESTTEST', env: { ...env, AI_POLLY_REGION: region }, fetchImpl: async (url, init) => {
+            sent.push({ url: String(url), engine: JSON.parse(init.body).Engine, redirect: init.redirect });
+            return new Response(Buffer.from('ID3fake-mp3'), { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+        } });
+        assert.equal(checked.ok, true, `${region}: ${checked.error}`);
+        assert.equal(checked.requests, 1, `${region}: one request`);
+        assert.deepEqual(sent, [{ url: `https://polly.${region}.amazonaws.com/v1/speech`, engine: region === 'us-east-2' ? 'standard' : 'neural', redirect: 'error' }]);
+    }
+    const never = async () => { throw new Error('no request may leave'); };
+    const elsewhere = await checkProvider(seeded, { keyOverride: 'AKIATESTTESTTESTTEST', env: { ...env, AI_POLLY_BASE_URL: 'https://polly.example.test' }, fetchImpl: never });
+    assert.deepEqual([elsewhere.ok, elsewhere.error, elsewhere.requests], [false, 'endpoint_origin_mismatch', 0], 'another origin is still refused');
+    const badRegion = await checkProvider(seeded, { keyOverride: 'AKIATESTTESTTESTTEST', env: { ...env, AI_POLLY_REGION: 'evil.test/x' }, fetchImpl: never });
+    assert.deepEqual([badRegion.ok, badRegion.error, badRegion.requests], [false, 'invalid_region', 0], 'a region that is not a region name binds no origin');
     console.log('speech key test: a voice key speaks a line, secrets kept out, other keys unchanged: passed');
 })().catch((e) => { console.error(e); process.exit(1); });
