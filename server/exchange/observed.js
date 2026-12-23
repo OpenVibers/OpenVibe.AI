@@ -197,25 +197,41 @@ function pickerOf(drafts) {
 
 /**
  * The evidence that an offer answers now, from one read (a week's, whatever window the catalog shows): the successful,
- * non-empty provider answers of the window, and the last hour's successes and failures by the same rule as uptime.
- * A cached answer made no provider call and is not evidence. Reads nothing into the offers.
+ * non-empty provider answers of the window, and the last 24 hours' and the last hour's successes and failures by the
+ * same rule as uptime. A cached answer made no provider call and is not evidence. Reads nothing into the offers.
  */
 function answered(observed, drafts) {
     const pick = pickerOf(drafts);
-    const out = new Map(drafts.map((d) => [d, { succeeded: 0, succeeded_hour: 0, failed_hour: 0 }]));
+    const out = new Map(drafts.map((d) => [d, { succeeded: 0, succeeded_24h: 0, failed_24h: 0, succeeded_hour: 0, failed_hour: 0 }]));
     for (const row of observed.runs || []) {
         if (row.status !== 'succeeded') continue;
         const d = pick(row.provider_key, row.model_key);
         if (d) out.get(d).succeeded += Number(row.n) || 0;
     }
-    for (const row of observed.runsHour || []) {
-        const d = pick(row.provider_key, row.model_key);
-        if (!d) continue;
-        const n = Number(row.n) || 0;
-        if (row.status === 'succeeded') out.get(d).succeeded_hour += n;
-        else if (row.status === 'failed') out.get(d).failed_hour += n;
+    for (const [rows, suffix] of [[observed.runs24, '24h'], [observed.runsHour, 'hour']]) {
+        for (const row of rows || []) {
+            const d = pick(row.provider_key, row.model_key);
+            if (!d) continue;
+            const n = Number(row.n) || 0;
+            if (row.status === 'succeeded') out.get(d)[`succeeded_${suffix}`] += n;
+            else if (row.status === 'failed') out.get(d)[`failed_${suffix}`] += n;
+        }
     }
     return out;
+}
+
+/**
+ * Does this evidence (from answered()) show an offer that answers now? It answered in the week, and the latest window
+ * that had attempts (the last hour, else the last 24 hours) holds at least one success. A quiet hour is no evidence
+ * either way: it does not hide a day whose attempts all failed.
+ */
+function answersNow(e) {
+    if (!e || !(e.succeeded > 0)) return false;
+    for (const [ok, failed] of [[e.succeeded_hour, e.failed_hour], [e.succeeded_24h, e.failed_24h]]) {
+        if (ok > 0) return true;
+        if (failed > 0) return false;
+    }
+    return true;
 }
 
 /**
@@ -296,4 +312,4 @@ function fold(observed, drafts) {
     return stats;
 }
 
-module.exports = { createObserved, fold, answered, modelMatches, percentile, MIN_SAMPLES };
+module.exports = { createObserved, fold, answered, answersNow, modelMatches, percentile, MIN_SAMPLES };

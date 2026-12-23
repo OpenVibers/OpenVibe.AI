@@ -375,8 +375,8 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
         // Most calls are not streamed, so a first token is rarely recorded (2 of 49,525 receipts in a week on 11-14):
         // the median reply, the whole answer's time on the same answered attempts, is the figure that is measured.
         const replies = measured.latencies.map((r) => Number(r.latency_ms)).filter(Number.isFinite).sort((a, b) => a - b);
-        // The evidence that each offer answers now: its successful, non-empty provider answers of the week and of the
-        // last hour (server/exchange/observed.js). Always the week's, whatever ?window= this read shows: "free right
+        // The evidence that each offer answers now: its successful, non-empty provider answers of the week, the last
+        // 24 hours and the last hour (server/exchange/observed.js). Always the week's, whatever ?window= this read shows: "free right
         // now" is not a measured figure of the window, and an answer from last month is no evidence for now.
         const evidence = observed.answered(Number(days) === FREE_NOW_DAYS ? measured : await seen.read({ days: FREE_NOW_DAYS }), drafts);
         const answeredBy = new Map(drafts.map((d) => [d.offer, evidence.get(d)]));
@@ -413,11 +413,10 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
             // Free right now: a free-tier offer whose provider can answer (not exhausted, not down) and that has
             // really answered in the window. "up" alone is no evidence: an offer with no traffic reads up, and an
             // empty answer or one that spent every token is not a success (server/exchange/observed.js).
-            // An hour whose attempts all failed (the empty answers read "up" above) is not answering now, whatever came before.
+            // The latest attempts decide (the hour, else the day): if they all failed (the empty answers read "up" above),
+            // the offer is not answering now, whatever came before; a quiet hour does not hide a day of failures.
             for (const o of m.offers) {
-                const e = answeredBy.get(o);
-                const answersNow = Boolean(e) && e.succeeded > 0 && !(e.failed_hour > 0 && e.succeeded_hour === 0);
-                o.free_now = Boolean(o.free_tier) && (o.status === 'up' || o.status === 'degraded') && answersNow;
+                o.free_now = Boolean(o.free_tier) && (o.status === 'up' || o.status === 'degraded') && observed.answersNow(answeredBy.get(o));
             }
             m.free_now = m.offers.some((o) => o.free_now);
             delete m.offers_listed;

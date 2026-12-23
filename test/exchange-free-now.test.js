@@ -163,4 +163,33 @@ t.test('an offer that answers only empty right now is not free now, even after a
     assert.strictEqual(body.free_available, true);
 });
 
+t.test('an offer whose last answers were all empty is not free now when the last hour had no traffic', async () => {
+    // A quiet hour is no evidence either way: the latest attempts decide. A good answer three days ago must not keep
+    // advertising an offer whose every attempt of the last day came back empty, just because nobody called it this hour.
+    await reset();
+    const earlier = at(72);
+    const goodId = await insertRun({ created: earlier });
+    await insertRequest({ runId: goodId, created: earlier });
+    for (const hours of [2, 5, 9]) {
+        const id = await insertRun({ status: 'failed', errorCode: 'output.empty', created: at(hours) });
+        await insertRequest({ runId: id, tokensOut: 0, created: at(hours) });
+    }
+    let body = await catalog();
+    let { offer } = flashOf(body);
+    assert.strictEqual(offer.status, 'up', 'no traffic this hour reads up');
+    assert.strictEqual(offer.free_now, false, 'every answer of the last day was empty');
+    assert.strictEqual(body.free_available, false);
+    body = await catalog('?window=30d');
+    assert.strictEqual(flashOf(body).offer.free_now, false, 'the same on another window');
+    assert.strictEqual(body.free_available, false);
+
+    // One good answer in the same day, beside the empty ones, is evidence again.
+    const okId = await insertRun({ created: at(3) });
+    await insertRequest({ runId: okId, created: at(3) });
+    body = await catalog();
+    ({ offer } = flashOf(body));
+    assert.strictEqual(offer.free_now, true, 'a good answer today');
+    assert.strictEqual(body.free_available, true);
+});
+
 t.run();
