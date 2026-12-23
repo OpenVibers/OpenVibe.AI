@@ -28,7 +28,7 @@ let billingServer = null;
 let billingState = null;
 let billingUrl = null;
 async function fakeBilling({ balance = 10_000_000_000n } = {}) {
-    billingState = { balance, held: 0n, holds: new Map(), settlements: new Map(), releases: [], calls: [], gpuLocked: null, chargeCap: null, lostSettles: 0 };
+    billingState = { balance, held: 0n, holds: new Map(), settlements: new Map(), releases: [], calls: [], gpuLocked: null, chargeCap: null, lostSettles: 0, answerCharge: null };
     if (!billingServer) {
         billingServer = http.createServer((req, res) => {
             const state = billingState;
@@ -69,6 +69,8 @@ async function fakeBilling({ balance = 10_000_000_000n } = {}) {
                     state.balance -= charge;
                     // Billing settled, but its answer never reached AI (a 5xx or a timeout after the commit).
                     if (state.lostSettles > 0) { state.lostSettles--; return send(503, { code: 'billing.unavailable' }); }
+                    // An answer whose charge AI cannot store (answerCharge stands in for a broken or foreign one).
+                    if (state.answerCharge != null) return send(201, { ...out, charge_nano_usd: state.answerCharge });
                     return send(201, out);
                 }
                 // Billing's price book (12-08): one person's prices, the GPU margin locked as the test says.
@@ -422,6 +424,39 @@ t.test('a settle whose answer was lost keeps Billing\'s charge once the queued r
         const row = await h.db.prepare('SELECT charged_nano FROM own_endpoints WHERE id = ?').get(ep.id);
         assert.strictEqual(String(row.charged_nano), '1234', 'the rent records what the retried settle says Billing charged');
         assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).charged_nano, '1234', 'and the person sees the same figure');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('a settle answer whose charge does not fit the row still marks the rent settled, and the settle is not sent again', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await h.db.prepare('DELETE FROM credit_settle_queue').run();
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        const ep = created.body.endpoint;
+        await h.ownEndpoints.tick();
+        now += 60_000;
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).status, 'running');
+        // 19 digits, so it looks like a figure, but above what the bigint column holds.
+        billing.answerCharge = '9300000000000000000';
+        now += 61_000;
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).status, 'stopped');
+        const row = await h.db.prepare('SELECT charged_nano, billing_settled_at FROM own_endpoints WHERE id = ?').get(ep.id);
+        assert.ok(row.billing_settled_at, 'the rent is marked settled');
+        const spent = BigInt((await h.db.prepare('SELECT spent_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(ep.id)).spent_nano);
+        assert.strictEqual(String(row.charged_nano), String(spent), 'it keeps AI\'s own figure (no margin in this test)');
+        const sends = () => billing.calls.filter((c) => /\/settle$/.test(c.path)).length;
+        assert.strictEqual(sends(), 1);
+        now += 30_000;
+        await h.ownEndpoints.tick();
+        await h.ownEndpoints.tick();
+        assert.strictEqual(sends(), 1, 'the next ticks do not send the settle again');
+        assert.deepStrictEqual(await h.credits.pendingSettlements(), [], 'nothing was queued');
     } finally { await h.stop(); await billing.close(); }
 });
 

@@ -33,6 +33,8 @@ const LIVE = ['starting', 'running', 'stopping'];
 const MAX_ACTIVE = 2;
 const MAX_IDLE_MINUTES = 120;
 const MAX_RUNTIME_MINUTES = 120;
+// own_endpoints.charged_nano is a PostgreSQL bigint.
+const BIGINT_MAX = 9223372036854775807n;
 const WEIGHTS_REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const WEIGHTS_FILE = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,180}\.gguf$/;
 const BILLING_OFF = 'Pay-as-you-go is not on yet, so an endpoint cannot be paid for. The owner must turn it on first.';
@@ -446,11 +448,16 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
         return Boolean(done);
     }
 
-    /** Billing's settled charge in nano-USD, or null when the answer carries no valid one. */
+    /**
+     * Billing's settled charge in nano-USD, or null when the answer carries no valid one. It must fit the row's bigint
+     * column: a larger figure would make the write fail after Billing settled, the rent would never be marked settled,
+     * and every tick would send the settle again.
+     */
     function billedCharge(result) {
         const raw = result && result.charge_nano_usd;
         if (typeof raw !== 'string' || !/^[0-9]{1,19}$/.test(raw)) return null;
-        return BigInt(raw);
+        const n = BigInt(raw);
+        return n <= BIGINT_MAX ? n : null;
     }
 
     /** The provisioner calls this when a rent becomes ready: the public URL is the AI proxy. */
