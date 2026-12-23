@@ -10,6 +10,7 @@ const assert = require('assert');
 const crypto = require('crypto');
 const { createDb } = require('openvibe-sdk/db');
 const { boot, request, suite, privateKey, ISSUER, trimProviders } = require('./helpers');
+const { createMemoryJobs } = require('../server/memory/jobs');
 
 const t = suite('memory-portable-review');
 const KEY = 'a'.repeat(64);
@@ -640,6 +641,79 @@ t.test('a note held from two places comes back active from its own export, and d
         assert.ok(!left.body.items.some((i) => i.text === 'My doctor is Dr Example.'), left.text);
         assert.strictEqual((await request(h.base, 'GET', '/api/v1/memory/items', { tok: userToken(A) })).body.items.filter((i) => i.text === 'Prefers short answers.').length, 2,
             'a delete by id takes only that note and its own copies');
+    } finally { await h.stop(); }
+});
+
+t.test('an approval is bound to the account that saw the preview', async () => {
+    const h = await getMain();
+    try {
+        // A previews a file whose items are all new to both stores; the page switches to B before the approval is sent.
+        const doc = file([{ text: 'A private note of A.', kind: 'fact', scope: 'user', source: 'person' }]);
+        const pre = await request(h.base, 'POST', '/api/v1/memory/import:preview', { tok: userToken(A), body: doc });
+        assert.strictEqual(pre.status, 200, pre.text);
+        const asB = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(B), body: reviewed(doc, pre, [0]) });
+        assert.deepStrictEqual([asB.status, asB.body.code], [409, 'memory.store_changed'], asB.text);
+        assert.deepStrictEqual(await rowsOf(h, `user:${B}`), [], 'nothing was written to the other account');
+        // A's own approval of the same preview still goes through.
+        const asA = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body: reviewed(doc, pre, [0]) });
+        assert.deepStrictEqual([asA.status, asA.body.created], [200, 1], asA.text);
+        // And after A's approval committed, B sending it again gets neither A's receipt nor a write.
+        const again = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(B), body: reviewed(doc, pre, [0]) });
+        assert.deepStrictEqual([again.status, again.body.code], [409, 'memory.store_changed'], again.text);
+        assert.deepStrictEqual(await rowsOf(h, `user:${B}`), []);
+    } finally { await h.stop(); }
+});
+
+t.test('a receipt answers for seven days only, and the job removes it after that', async () => {
+    const h = await getMain();
+    try {
+        await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
+            { text: 'Prefers short answers.', kind: 'preference', source: 'claude-code', source_ref: STYLE }] } });
+        const doc = file([{ text: 'Prefers long answers.', kind: 'preference', scope: 'user', source: 'claude-code', source_ref: STYLE }]);
+        const pre = await request(h.base, 'POST', '/api/v1/memory/import:preview', { tok: userToken(A), body: doc });
+        const imp = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body: reviewed(doc, pre, [0]) });
+        assert.deepStrictEqual([imp.status, imp.body.conflicts], [200, 1], imp.text);
+        const [x, y] = await rowsOf(h);
+        const settled = await request(h.base, 'POST', `/api/v1/memory/items/${x.id}/settle`, { tok: userToken(A), body: { keep: y.id } });
+        assert.strictEqual(settled.status, 200, settled.text);
+        // Within the seven days the same requests get their receipts back.
+        const replay = await request(h.base, 'POST', `/api/v1/memory/items/${x.id}/settle`, { tok: userToken(A), body: { keep: y.id } });
+        assert.deepStrictEqual([replay.status, replay.body.replayed], [200, true], replay.text);
+        // Eight days later they are gone: the same requests are refused, as against any store that moved.
+        const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+        await h.db.prepare('UPDATE memory_receipts SET created_at = ? WHERE owner = ?').run(eightDaysAgo, OWNER);
+        const lateSettle = await request(h.base, 'POST', `/api/v1/memory/items/${x.id}/settle`, { tok: userToken(A), body: { keep: y.id } });
+        assert.deepStrictEqual([lateSettle.status, lateSettle.body.code], [409, 'memory.not_conflict'], lateSettle.text);
+        const lateImport = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body: reviewed(doc, pre, [0]) });
+        assert.deepStrictEqual([lateImport.status, lateImport.body.code], [409, 'memory.store_changed'], lateImport.text);
+        // The person writes nothing more; the store's job still removes the old receipts. (The booted service has the
+        // loop off in test mode, so the same job is run once over the same store.)
+        const jobs = createMemoryJobs({ memory: h.memory, config: { memoryJobs: { enabled: true } }, log: { warn() {}, info() {} } });
+        const run = await jobs.runOnce();
+        assert.strictEqual(run.error, null, JSON.stringify(run));
+        assert.strictEqual(run.receipts, 2, JSON.stringify(run));
+        assert.deepStrictEqual(await h.db.prepare('SELECT id FROM memory_receipts WHERE owner = ?').all(OWNER), []);
+    } finally { await h.stop(); }
+});
+
+t.test('a delete by source brings back a note merged into a deleted one whose winner was moved to another scope', async () => {
+    const h = await getMain();
+    try {
+        const seeded = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: userToken(A), body: { items: [
+            { text: 'Deploys go out on Tuesdays.', kind: 'fact', source: 'claude-code' },
+            { text: 'Deploys happen on Tuesday.', kind: 'fact', source: 'cursor' }] } });
+        assert.strictEqual(seeded.status, 200, seeded.text);
+        const [winner, kid] = seeded.body.items;
+        // The two said the same thing and were merged (as the job leaves a merge); then the person moved the note.
+        await h.db.prepare("UPDATE memory_items SET source = 'claude-code,cursor', source_own = 'claude-code' WHERE owner = ? AND id = ?").run(OWNER, winner.id);
+        await h.db.prepare("UPDATE memory_items SET status = 'archived', merged_into = ? WHERE owner = ? AND id = ?").run(winner.id, OWNER, kid.id);
+        const moved = await request(h.base, 'PATCH', `/api/v1/memory/items/${winner.id}`, { tok: userToken(A), body: { scope: 'project:site' } });
+        assert.strictEqual(moved.status, 200, moved.text);
+        const del = await request(h.base, 'DELETE', '/api/v1/memory/items?source=claude-code', { tok: userToken(A) });
+        assert.deepStrictEqual([del.status, del.body.deleted, del.body.restored], [200, 1, 1], del.text);
+        const rows = await rowsOf(h);
+        assert.deepStrictEqual(rows.map((r) => [r.id, r.scope, r.source, r.status, r.merged_into]), [[kid.id, 'user', 'cursor', 'active', null]],
+            "cursor's own words come back instead of staying archived behind a note that is gone");
     } finally { await h.stop(); }
 });
 

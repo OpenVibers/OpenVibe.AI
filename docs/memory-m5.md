@@ -124,9 +124,10 @@ A file from another tool can disagree with what the person already keeps, so the
    file's own fields writes only the ticked items. Any one of the three makes the import a reviewed one, and then all
    three are required: a different file, or a `keep` without the hash, is refused with 409 `memory.file_changed`; a
    hash and revision without `keep` with 422; a store that moved since the preview (an item edited, re-kinded,
-   deleted, merged or settled) is refused with 409 `memory.store_changed`. Either way nothing is written, so what is
+   deleted, merged or settled), or an approval sent by another account than the one that saw the preview, is refused
+   with 409 `memory.store_changed`. Either way nothing is written, so what is
    written is what the person approved, against the store as it is. The answer adds `left` (not ticked) and
-   `conflicts`. Its receipt is written in the same transaction (`memory_receipts`, counts only, kept seven days): the
+   `conflicts`. Its receipt is written in the same transaction (`memory_receipts`, counts only, kept seven days and then removed by the store's job): the
    same approval sent again after it committed (the answer was lost) gets it back with `replayed: true`, and nothing
    is written twice. A store that is back exactly where the approval saw it runs the approval again.
 3. The whole file is written in one transaction, together with the conflict marks: a failure anywhere writes
@@ -159,7 +160,7 @@ tool's notes can be removed without touching the rest. A source is taken out of 
 another source said too: a note that another source also holds in its own words stays, with that source removed
 (`unlinked`); only a note no other source holds is `deleted`; a note that was merged into a deleted one keeps its own
 words and comes back (`restored`) in its own scope (a note whose winner was moved to another scope is not changed by
-a delete that names that other scope). The profile of every scope that changed is dropped in the same transaction.
+a delete that names that other scope; a delete that names no scope brings it back). The profile of every scope that changed is dropped in the same transaction.
 Naming a note's own source (`PATCH source`) replaces its own source, so an export or delete by the old one no longer
 finds it.
 

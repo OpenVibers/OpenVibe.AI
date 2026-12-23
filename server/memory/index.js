@@ -859,12 +859,13 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
             let restored = 0;
             if (gone.length) {
                 // A note merged into a deleted one comes back in the scope that note is in now; one left behind in
-                // another scope (its winner was moved) is not changed by a delete that named this scope.
+                // another scope (its winner was moved) is not changed by a delete that named this scope. A delete
+                // that names no scope brings it back too: otherwise it stays archived behind a note that is gone.
                 const scopeOf = new Map(goneRows.map((r) => [r.id, r.scope]));
                 const kids = await q("SELECT id, scope, merged_into FROM memory_items WHERE owner = $1 AND status = 'archived' AND merged_into = ANY($2::text[]) AND NOT (id = ANY($2::text[]))")
                     .all(owner, gone);
                 for (const kid of kids) {
-                    if (scopeOf.get(kid.merged_into) !== kid.scope) continue;
+                    if (scope && scopeOf.get(kid.merged_into) !== kid.scope) continue;
                     await q("UPDATE memory_items SET status = 'active', merged_into = NULL, updated_at = $1 WHERE owner = $2 AND id = $3").run(at, owner, kid.id);
                     touched.add(kid.scope);
                     restored++;
@@ -1083,15 +1084,23 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
     /* ── Receipts: what a committed review or settle did, for the same request sent again ─────────────────── */
 
     const RECEIPT_DAYS = 7;
+    const receiptCutoff = () => iso(clock.now() - RECEIPT_DAYS * 24 * 60 * 60 * 1000);
+    /** A receipt answers for seven days; an older one is gone, whether or not it was pruned yet. */
     async function receiptGet(owner, id) {
-        const r = await q('SELECT body FROM memory_receipts WHERE owner = $1 AND id = $2').get(owner, id);
+        const r = await q('SELECT body FROM memory_receipts WHERE owner = $1 AND id = $2 AND created_at >= $3').get(owner, id, receiptCutoff());
         if (!r) return null;
         try { return JSON.parse(r.body); } catch { return null; }
+    }
+    /** The receipts of one owner older than seven days are deleted (on each write, and by the job for every owner). */
+    async function pruneReceipts(owner) {
+        const old = await q('SELECT COUNT(*)::int AS n FROM memory_receipts WHERE owner = $1 AND created_at < $2').get(owner, receiptCutoff());
+        await q('DELETE FROM memory_receipts WHERE owner = $1 AND created_at < $2').run(owner, receiptCutoff());
+        return Number(old && old.n) || 0;
     }
     /** Written inside the transaction of the change it describes: it exists exactly when the change committed. */
     async function receiptPut(owner, id, kind, body) {
         const now = clock.now();
-        await q('DELETE FROM memory_receipts WHERE owner = $1 AND created_at < $2').run(owner, iso(now - RECEIPT_DAYS * 24 * 60 * 60 * 1000));
+        await pruneReceipts(owner);
         await q(`INSERT INTO memory_receipts (owner, id, kind, body, created_at) VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT (owner, id) DO UPDATE SET kind = excluded.kind, body = excluded.body, created_at = excluded.created_at`)
             .run(owner, id, kind, JSON.stringify(body), iso(now));
@@ -1321,7 +1330,9 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
             o.source_ref_enc ? sha256(o.source_ref_enc) : null, o.conflict_with || null, o.merged_into || null, o.updated_at];
         const shown = items.map((d) => [d.index, d.change, d.reason || null, d.existing ? d.existing.id : null,
             (d.stored || []).map((s) => [s.id, s.kind, s.status, touched.get(s.id) ? touched.get(s.id).text_mac : null]), d.alternatives || null]);
-        const revision = sha256(JSON.stringify([fileHash || null,
+        // The owner is part of the revision: an approval is bound to the store it was shown against, so a preview
+        // made by one account is refused when another account sends it (an account switched between the two).
+        const revision = sha256(JSON.stringify([owner, fileHash || null,
             [...touched.values()].map(state).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)), shown]));
         return { items, revision, groups: [...groups.values()].filter((g) => g.stored.length + new Set(g.file.map((f) => f.mac)).size > 1) };
     }
@@ -1441,7 +1452,7 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         // M5: the one portable file, its import, and the read of a store somebody shared.
         portableExport, importPortable, previewPortable, sharedList,
         // The store's own maintenance (server/memory/jobs.js) drives the store through these.
-        ownersForJobs, scopesFor, embedMissing, reconcileScope, refreshProfile, profileFor,
+        ownersForJobs, scopesFor, embedMissing, reconcileScope, refreshProfile, profileFor, pruneReceipts,
     };
 }
 
