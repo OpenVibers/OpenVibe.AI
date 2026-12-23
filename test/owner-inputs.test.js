@@ -414,6 +414,38 @@ t.test('a GPU key is tested with a read-only account call; an unset one is 409 c
     assert.ok(!calls.some((c) => /\/asks\/|\/bundles|DELETE/.test(c.url)), 'nothing was searched, rented or given back');
 });
 
+t.test('when whether a key is saved in Setup cannot be read, the settings file key is not tested in its place', async () => {
+    // Review of 33d7281b, point 5: a failed marker read counted a possibly locked saved key as not saved.
+    const store = h.settings.providerKeys.store;
+    const marker = store.secretMarker;
+    const sent = calls.length;
+    store.secretMarker = async () => { throw new Error('the settings table could not be read'); };
+    let r;
+    try { r = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key'); } finally { store.secretMarker = marker; }
+    assert.strictEqual(r.status, 200, r.text);
+    assert.deepStrictEqual([r.body.ok, r.body.state, r.body.source, r.body.authorization], [false, 'unknown', null, 'unknown'], r.text);
+    assert.deepStrictEqual([r.body.tested, r.body.setup.current], [{ source: null, revision: null }, { revision: null, value: 'unknown' }]);
+    assert.match(r.body.message, /^Whether a key is saved in Setup could not be read, so nothing was tested; test again\./);
+    assert.ok(!calls.slice(sent).some((c) => c.url.startsWith('https://keytest.example/')), 'nothing was sent to the provider');
+});
+
+t.test('a search provider\'s availability counts its paused search engine, not only its models', async () => {
+    // Review of 33d7281b, point 6: a failed search pauses automatic search on that engine for a minute.
+    const { providerKeyState } = require('../server/owner-inputs');
+    const provider = { key: 'exa', status: 'active', capabilities: ['web-search'], metadata: { search_adapters: ['exa'] } };
+    const pool = { health: async () => ({ state: 'closed', circuits: [] }) };
+    const registry = { listModels: async () => [] };
+    const store = { revision: () => 1, secretMarker: async () => null, history: async () => [], changes: async () => [] };
+    const until = Date.parse('2026-12-22T10:01:00.000Z');
+    const stateWith = (search) => providerKeyState({ store, key: 'exa.key', provider, own: null, pool, registry, search });
+    assert.deepStrictEqual((await stateWith({ paused: async () => [] })).availability, { state: 'available', reason: null });
+    assert.deepStrictEqual((await stateWith({ paused: async (ids) => ids.map((engine) => ({ engine, until })) })).availability,
+        { state: 'unavailable', reason: 'paused: automatic search skips exa after a failed search until 2026-12-22T10:01:00.000Z' });
+    // A provider that also chats is only partly paused.
+    const both = await providerKeyState({ store, key: 'exa.key', provider: { ...provider, capabilities: ['chat', 'web-search'] }, own: null, pool, registry, search: { paused: async (ids) => ids.map((engine) => ({ engine, until })) } });
+    assert.strictEqual(both.availability.state, 'limited');
+});
+
 t.test('the test hook is guarded and only answers for keys that have a test', async () => {
     const r = await request(h.base, 'POST', '/internal/config/ai.provider_keys/test/keytest.key', { tok: noCap, headers: owner });
     assert.deepStrictEqual([r.status, r.body.code], [403, 'capability.denied']);

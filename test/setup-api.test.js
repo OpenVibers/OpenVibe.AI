@@ -340,10 +340,44 @@ t.test('a key saved while its provider test runs is never reported under the rev
     }
 });
 
+const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+const exaResults = { results: [{ title: 'OpenVibe', url: 'https://openvibe.network/', highlights: ['The OpenVibe network.'] }], costDollars: { total: 0.007 } };
+const searchRow = (key, name, base_url, extra = {}) => h.registry.upsertProvider({ key, display_name: name, kind: 'http', status: 'active', base_url, auth_mode: 'x-api-key',
+    secret_ref: `vault:${key}`, capabilities: ['web-search'], metadata: { search_adapters: [key] }, ...extra }, { actor: 'test' });
+
+t.test('a search provider with only its engine\'s settings-file key is tested as that key, and a search that failed leaves it paused, not available (plan 35)', async () => {
+    // Review of 33d7281b, points 3 and 6: search sends SEARCH_EXA_KEY when no key is saved, but Setup named no source and
+    // reported both answers unknown; and a failed search pauses automatic search on Exa while Setup read only model health.
+    const FILE_KEY = 'made-up-exa-key-FROM-SEARCH_EXA_KEY-0e1f2a3b';
+    h.env.SEARCH_EXA_KEY = FILE_KEY;
+    try {
+        await searchRow('exa', 'Exa', 'https://api.exa.ai');
+        searchAnswer = async (url, init) => (new URL(url).hostname === 'api.exa.ai' && init.headers['x-api-key'] === FILE_KEY ? json(200, exaResults) : json(401, { error: 'invalid key' }));
+        const sent = searchCalls.length;
+        let r = await request(h.base, 'POST', '/api/v1/setup/providers/exa/test', { tok: owner });
+        assert.strictEqual(r.status, 200, r.text);
+        assert.ok(searchCalls.slice(sent).some((c) => c.headers['x-api-key'] === FILE_KEY), 'the settings file key reached Exa');
+        assert.deepStrictEqual([r.body.tested, r.body.authorization, r.body.setup.current], [{ source: 'env', revision: null }, 'accepted', { revision: null, value: 'not_saved' }], r.text);
+        assert.strictEqual(r.body.availability.state, 'available', r.text);
+
+        // Exa refuses the settings file key: refused, not unknown; and automatic search now skips Exa for a minute.
+        searchAnswer = async () => json(401, { error: 'invalid key' });
+        r = await request(h.base, 'POST', '/api/v1/setup/providers/exa/test', { tok: owner });
+        assert.strictEqual(r.body.code, 'setup.test_failed', r.text);
+        assert.deepStrictEqual([r.body.tested, r.body.authorization], [{ source: 'env', revision: null }, 'refused'], r.text);
+        assert.strictEqual(r.body.availability.state, 'unavailable', r.text);
+        assert.match(r.body.availability.reason, /^paused: automatic search skips exa after a failed search until \d{4}-/);
+        assert.ok(!r.text.includes(FILE_KEY), 'no key in the answer');
+    } finally {
+        delete h.env.SEARCH_EXA_KEY;
+        searchAnswer = null;
+        await h.registry.upsertProvider({ key: 'exa', status: 'disabled' }, { actor: 'test' });
+    }
+});
+
 t.test('a search provider that refuses the saved key is refused, not unknown; an engine that does not answer stays unknown (plan 35)', async () => {
     const EXA_KEY = 'made-up-exa-key-SAVED-IN-SETUP-3d4e5f60';
     const BRAVE_KEY = 'made-up-brave-key-SAVED-IN-SETUP-7a8b9c0d';
-    const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
     try {
         for (const [key, name, base_url] of [['exa', 'Exa', 'https://api.exa.ai'], ['brave', 'Brave', 'https://api.search.brave.com/res/v1']]) {
             await h.registry.upsertProvider({ key, display_name: name, kind: 'http', status: 'active', base_url, auth_mode: 'x-api-key', secret_ref: `vault:${key}`,
@@ -371,6 +405,90 @@ t.test('a search provider that refuses the saved key is refused, not unknown; an
     } finally {
         searchAnswer = null;
         for (const key of ['exa', 'brave']) await h.registry.upsertProvider({ key, status: 'disabled' }, { actor: 'test' });
+    }
+});
+
+t.test('a search provider test sends that row\'s key, never another row\'s that advertises the same engine (plan 35)', async () => {
+    // Review of 33d7281b, point 2: with two rows advertising Exa, search bound the first one and sent its key, while
+    // Setup named the requested row's revision and said accepted.
+    const SAVED = 'made-up-exa-key-SAVED-IN-SETUP-second-9f8e7d6c';
+    const ALT = 'made-up-exa-key-OF-ANOTHER-ROW-5c4b3a29';
+    h.env.SETUP_EXA_ALT_KEY = ALT;
+    try {
+        await searchRow('exa', 'Exa', 'https://api.exa.ai');
+        // Another row that advertises Exa and sorts first (a lower priority number), with its own key that Exa accepts.
+        await searchRow('exa-alt', 'Exa (other account)', 'https://api.exa.ai', { secret_ref: 'env:SETUP_EXA_ALT_KEY', metadata: { search_adapters: ['exa'] }, priority: 1 });
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/exa/key', { tok: owner, body: { key: SAVED } })).status, 200);
+        const at = h.settings.providerKeys.store.revision();
+        searchAnswer = async (url, init) => (init.headers['x-api-key'] === ALT ? json(200, exaResults) : json(401, { error: 'invalid key' }));
+        const sent = searchCalls.length;
+        const r = await request(h.base, 'POST', '/api/v1/setup/providers/exa/test', { tok: owner });
+        const keys = searchCalls.slice(sent).map((c) => c.headers['x-api-key']);
+        assert.ok(keys.length && keys.every((k) => k === SAVED), 'only the tested row\'s saved key reached Exa');
+        assert.strictEqual(r.body.code, 'setup.test_failed', r.text);
+        assert.deepStrictEqual([r.body.tested, r.body.authorization], [{ source: 'vault', revision: at }, 'refused'], r.text);
+        for (const k of [SAVED, ALT]) assert.ok(!r.text.includes(k), 'no key in the answer');
+    } finally {
+        delete h.env.SETUP_EXA_ALT_KEY;
+        searchAnswer = null;
+        for (const key of ['exa', 'exa-alt']) await h.registry.upsertProvider({ key, status: 'disabled' }, { actor: 'test' });
+    }
+});
+
+t.test('Brave\'s 422 SUBSCRIPTION_TOKEN_INVALID is the key refused, not unknown (plan 35)', async () => {
+    // Review of 33d7281b, point 4: Brave names a refused key with this code on a 422, and search dropped it.
+    const BRAVE = 'made-up-brave-key-SAVED-IN-SETUP-422-1d2c3b4a';
+    try {
+        await searchRow('brave', 'Brave', 'https://api.search.brave.com/res/v1');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/brave/key', { tok: owner, body: { key: BRAVE } })).status, 200);
+        const at = h.settings.providerKeys.store.revision();
+        searchAnswer = async () => json(422, { type: 'ErrorResponse', error: { id: 'e-1', status: 422, code: 'SUBSCRIPTION_TOKEN_INVALID', detail: `The provided subscription token ${BRAVE} is invalid.` } });
+        let r = await request(h.base, 'POST', '/api/v1/setup/providers/brave/test', { tok: owner });
+        assert.strictEqual(r.body.code, 'setup.test_failed', r.text);
+        assert.deepStrictEqual([r.body.tested, r.body.authorization], [{ source: 'vault', revision: at }, 'refused'], r.text);
+        assert.ok(!r.text.includes(BRAVE) && !r.text.includes('subscription token'), 'neither the key nor Brave\'s own words in the answer');
+        // Brave's other 422 (an incomplete question) says nothing about the key.
+        searchAnswer = async () => json(422, { type: 'ErrorResponse', error: { id: 'e-2', status: 422, code: 'VALIDATION', detail: 'Unable to validate request parameter(s)' } });
+        r = await request(h.base, 'POST', '/api/v1/setup/providers/brave/test', { tok: owner });
+        assert.deepStrictEqual([r.body.code, r.body.authorization], ['setup.test_failed', 'unknown'], r.text);
+    } finally {
+        searchAnswer = null;
+        await h.registry.upsertProvider({ key: 'brave', status: 'disabled' }, { actor: 'test' });
+    }
+});
+
+t.test('when whether a key is saved in Setup cannot be read, the settings file key is not tested in its place (plan 35)', async () => {
+    // Review of 33d7281b, point 5: a failed marker read counted a possibly locked saved key as not saved, so the test
+    // sent the settings file key and reported the provider working.
+    const FILE_KEY = 'made-up-file-key-MARKER-UNREAD-6e5d4c3b';
+    const auths = [];
+    const srv = await seamServer((b, req) => { auths.push(String(req.headers.authorization || '')); return ready(b); });
+    h.env.SETUP_UNREAD_KEY = FILE_KEY;
+    let store = null;
+    let marker = null;
+    try {
+        await h.registry.upsertProvider({ key: 'setup-unread', display_name: 'Setup Unread', kind: 'openai', status: 'active', base_url: srv.url,
+            auth_mode: 'bearer', secret_ref: 'env:SETUP_UNREAD_KEY', default_model: 'unread-model', capabilities: ['chat'] }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'setup-unread', model_key: 'unread-model', type: 'chat', status: 'active' }, { actor: 'test' });
+        store = h.settings.providerKeys.store;
+        marker = store.secretMarker;
+        store.secretMarker = async () => { throw new Error('the settings table could not be read'); };
+        const r = await request(h.base, 'POST', '/api/v1/setup/providers/setup-unread/test', { tok: owner });
+        assert.strictEqual(r.status, 503, r.text);
+        assert.strictEqual(r.body.code, 'setup.key_unknown');
+        assert.deepStrictEqual([r.body.tested, r.body.authorization, r.body.setup.current], [{ source: null, revision: null }, 'unknown', { revision: null, value: 'unknown' }], r.text);
+        assert.deepStrictEqual(auths, [], 'nothing was sent to the provider');
+        assert.ok(!r.text.includes(FILE_KEY), 'no key in the answer');
+        // Read again: the settings file key is tested as before.
+        store.secretMarker = marker;
+        const again = await request(h.base, 'POST', '/api/v1/setup/providers/setup-unread/test', { tok: owner });
+        assert.strictEqual(again.status, 200, again.text);
+        assert.deepStrictEqual([again.body.tested, again.body.authorization], [{ source: 'env', revision: null }, 'accepted']);
+    } finally {
+        if (store && marker) store.secretMarker = marker;
+        delete h.env.SETUP_UNREAD_KEY;
+        await h.registry.upsertProvider({ key: 'setup-unread', status: 'disabled' }, { actor: 'test' });
+        await srv.close();
     }
 });
 

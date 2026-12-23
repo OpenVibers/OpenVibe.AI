@@ -263,20 +263,27 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
  *                 revision that saved it cannot be established: the history could not be read, or the unbroken run
  *                 reaches past the part of it that is read. A revision that never saved the key is never named.
  *   saved         in_use (Setup holds a key and it opened) | locked (Setup holds a key that does not open, so the code
- *                 and the test fall back to the settings file) | not_saved
+ *                 and the test fall back to the settings file) | not_saved | unknown (whether Setup holds a key could
+ *                 not be read: it may be a locked one, so the settings file's key behind it is never counted as working)
  *   staged        the newest proposed revision, not active yet, that changes this key or its address (never tested)
  *   availability  whether routing may send work to the provider now, apart from its key: available | limited (some of
  *                 its eligible models are paused, the others still route) | unavailable (turned off, every eligible
  *                 model paused, or no model left that routing may use) | unknown (its health could not be read, or
  *                 reads a state routing does not name, so nothing is claimed), with the reason in plain words. A
  *                 model's own open circuit pauses that model only, as routing reads it (providers/index.js
- *                 health(key, model)).
+ *                 health(key, model)). A search engine of the provider whose circuit is open (a search failed in
+ *                 the last minute) is skipped by automatic search, so it counts as paused too (search: the search
+ *                 service, whose paused(ids) names them).
  */
-async function providerKeyState({ store, key, provider, own, pool = null, registry = null }) {
+async function providerKeyState({ store, key, provider, own, pool = null, registry = null, search = null }) {
     const active = store && store.revision ? store.revision() : null;
-    const marker = store ? await store.secretMarker(key).catch(() => null) : null;
-    const saved = own ? 'in_use' : marker && marker.fingerprint ? 'locked' : 'not_saved';
-    const revision = saved === 'not_saved' ? null : await savedRevision(store, key, active);
+    let marker = null;
+    let unread = false;
+    if (store && !own) {
+        try { marker = await store.secretMarker(key); } catch { unread = true; }
+    }
+    const saved = own ? 'in_use' : unread ? 'unknown' : marker && marker.fingerprint ? 'locked' : 'not_saved';
+    const revision = saved === 'not_saved' || saved === 'unknown' ? null : await savedRevision(store, key, active);
     let staged = null;
     try {
         const origin = key.replace(/\.key$/, '.origin');
@@ -286,7 +293,7 @@ async function providerKeyState({ store, key, provider, own, pool = null, regist
             if (changes.includes(key) || changes.includes(origin)) { staged = { revision: s.revision }; break; }
         }
     } catch { staged = null; }
-    return { active, revision, saved, staged, availability: await availabilityOf(provider, { pool, registry }) };
+    return { active, revision, saved, staged, availability: await availabilityOf(provider, { pool, registry, search }) };
 }
 
 // The states a revision is in once it took effect: active now, or active once and replaced since.
@@ -331,9 +338,28 @@ async function savedRevision(store, key, active) {
 // The circuit states routing names (providers/index.js circuitBlock): closed and half-open route, open is paused.
 const ROUTED = new Set(['closed', 'half_open']);
 
-/** Whether routing can send work to the provider now, read the way routing reads it; unknown when it cannot be read. */
-async function availabilityOf(provider, { pool, registry }) {
+/**
+ * Whether routing can send work to the provider now, read the way routing reads it; unknown when it cannot be read. For
+ * a provider with search engines, the search circuits too: automatic search skips an engine for a minute after it
+ * failed (search/index.js circuit.trip), whatever the model pool says.
+ */
+async function availabilityOf(provider, { pool, registry, search = null }) {
     if (provider.status !== 'active') return { state: 'unavailable', reason: `it is ${provider.status || 'off'} in the provider list` };
+    const pooled = await poolAvailabilityOf(provider, { pool, registry });
+    const engines = Array.isArray(provider.metadata && provider.metadata.search_adapters) ? provider.metadata.search_adapters.filter((x) => typeof x === 'string') : [];
+    if (!engines.length || !search || typeof search.paused !== 'function') return pooled;
+    let paused;
+    try { paused = await search.paused(engines); } catch { return pooled.state === 'available' ? { state: 'unknown', reason: 'its search health could not be read' } : pooled; }
+    if (!Array.isArray(paused) || !paused.length || pooled.state === 'unavailable') return pooled;
+    const names = paused.map((p) => p.engine).join(', ');
+    const until = Math.max(...paused.map((p) => Number(p.until) || 0));
+    const why = `automatic search skips ${names} after a failed search${until ? ` until ${new Date(until).toISOString()}` : ''}`;
+    const searchOnly = Array.isArray(provider.capabilities) && !provider.capabilities.some((c) => ['chat', 'speak', 'transcribe', 'embed', 'image'].includes(c));
+    if (paused.length === engines.length && searchOnly) return { state: 'unavailable', reason: `paused: ${why}` };
+    return { state: 'limited', reason: pooled.reason ? `${pooled.reason}; ${why}` : why };
+}
+
+async function poolAvailabilityOf(provider, { pool, registry }) {
     const unknown = { state: 'unknown', reason: 'its health could not be read' };
     if (!pool || typeof pool.health !== 'function' || !registry || typeof registry.listModels !== 'function') return unknown;
     let h;
@@ -390,6 +416,9 @@ function providerKeyReport(name, { ok, unproven, authorization, source, state })
     if (source === 'vault' && state.saved === 'in_use') {
         lines.push(state.revision != null ? `Tested the key saved in Setup${rev}.` : 'Tested the key saved in Setup; the revision that saved it is unknown.');
     }
+    if (state.saved === 'unknown') {
+        lines.push(`Whether a key is saved in Setup could not be read, so ${source ? 'the server\'s settings file key was not tested in its place' : 'nothing was tested'}; test again.`);
+    }
     if (state.saved === 'locked') {
         lines.push(source
             ? `The key saved in Setup${rev} does not open, so it was not tested and is not used; enter it again.`
@@ -400,7 +429,8 @@ function providerKeyReport(name, { ok, unproven, authorization, source, state })
     const a = state.availability;
     if (a.state === 'unknown') lines.push(`Whether routing can use ${name} now is unknown: ${a.reason}.`);
     else if (a.state !== 'available') lines.push(`Routing ${a.state === 'limited' ? 'uses only part of' : 'skips'} ${name} now: ${a.reason}.`);
-    const outcome = !source || state.saved === 'locked' || verdict === 'refused' ? 'not_working' : verdict === 'accepted' && ok ? 'connected' : 'unknown';
+    const outcome = state.saved === 'unknown' ? 'unknown'
+        : !source || state.saved === 'locked' || verdict === 'refused' ? 'not_working' : verdict === 'accepted' && ok ? 'connected' : 'unknown';
     return {
         ok: outcome === 'connected',
         state: outcome,
@@ -579,11 +609,12 @@ function testRoute({ guard, basePath = '/internal/config', resolve, run, log = c
             const tested_at = new Date(now()).toISOString();
             const base = { namespace, key, source: found.source || null, tested_at };
             // A provider key saved in Setup that does not open, with no settings-file key behind it: nothing to send,
-            // but it is set, so the answer names its revision instead of calling it not set.
-            if (!found.value && found.keyState && found.name && found.keyState.saved === 'locked') {
+            // but it is set, so the answer names its revision instead of calling it not set. When whether Setup holds a
+            // key could not be read, it may be a locked one: the settings file's key is not tested in its place either.
+            if (found.keyState && found.name && ((!found.value && found.keyState.saved === 'locked') || found.keyState.saved === 'unknown')) {
                 const report = providerKeyReport(found.name, { ok: false, source: null, state: found.keyState });
-                (log.info || log.log).call(log, `[config] test ${namespace} ${key}: not working`);
-                return res.json({ ...base, ok: false, state: report.state, message: fitLine('', report.lines), ...report.fields });
+                (log.info || log.log).call(log, `[config] test ${namespace} ${key}: ${report.state.replace('_', ' ')}`);
+                return res.json({ ...base, source: null, ok: false, state: report.state, message: fitLine('', report.lines), ...report.fields });
             }
             // As openvibe-shared 4.125.0's hook: nothing to test is 409 config.not_set (neither entered nor in the settings file).
             if (!found.value) return res.status(409).type('application/problem+json').json({ type: 'about:blank', status: 409, code: 'config.not_set', detail: `${key} is not set, so there is nothing to test` });
