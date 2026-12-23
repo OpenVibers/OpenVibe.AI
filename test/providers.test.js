@@ -118,7 +118,7 @@ t.test('OpenAI adapter: a reasoning model that thinks its whole allowance away g
 });
 
 t.test('OpenAI adapter: auth failures and timeouts are typed errors', async () => {
-    const srv = await seamServer((b) => (b.messages[b.messages.length - 1].content === 'slow' ? new Promise(r => setTimeout(() => r({}), 1500)) : { status: 401, body: { error: { message: 'bad key' } } }));
+    const srv = await seamServer((b) => (b.messages[b.messages.length - 1].content === 'slow' ? new Promise(r => setTimeout(() => r({}), 1100)) : { status: 401, body: { error: { message: 'bad key' } } }));
     const a = createOpenAiProvider({ key: 'o', base_url: srv.url, capabilities: [] }, { apiKey: 'k' });
     await assert.rejects(a.chat(req({ messages: [{ role: 'user', content: 'x' }] })), e => e.code === 'provider.auth' && e.status === 401);
     await assert.rejects(a.chat(req({ messages: [{ role: 'user', content: 'slow' }], timeoutMs: 300 })), e => e.code === 'provider.timeout');

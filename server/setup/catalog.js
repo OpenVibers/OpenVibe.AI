@@ -95,7 +95,7 @@ const SEARCH_ENGINES = [
     ['tavily', 'Tavily', {}],
     ['kagi', 'Kagi', {}],
     ['serpapi', 'SerpApi (Google results)', {}],
-    ['searxng', 'SearXNG (your own instance)', { keyless: true, note: 'Free: a metasearch you host. Give its address on the provider (Providers and keys), no key.' }],
+    ['searxng', 'SearXNG (your own instance)', { keyless: true, needs_address: true, note: 'Free: a metasearch you host. Give its address on the provider (Providers and keys), no key.' }],
 ];
 function searchOffer(id, label, extra) {
     const card = require('../search/rate-cards').SEED.find((c) => c.engine === id) || {};

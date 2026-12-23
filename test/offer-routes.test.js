@@ -11,6 +11,9 @@ const assert = require('assert');
 const { boot, suite, token, request } = require('./helpers');
 
 const t = suite('offer-routes');
+let sharedH = null;
+async function getH() { if (!sharedH) sharedH = await boot({ env: { TEST_REFUSELESS_KEY: 'test-only-key' } }); return sharedH; }
+
 const READ = token('console', ['ai.usage.read']);
 const WRITE = token('console', ['ai.provider.manage']);
 
@@ -31,7 +34,9 @@ async function seed(h, key, { env = 'TEST_REFUSELESS_KEY', status = 'disabled', 
 }
 
 t.test('an unkeyed provider is not live, and opening it writes nothing', async () => {
-    const h = await boot({ env: { TEST_REFUSELESS_KEY: '' } });
+    const h = await getH();
+    const savedKey = h.env.TEST_REFUSELESS_KEY;
+    h.env.TEST_REFUSELESS_KEY = '';
     try {
         await seed(h, 'keyless');
         const before = await h.registry.getModel('keyless', 'abliterated-model');
@@ -48,11 +53,13 @@ t.test('an unkeyed provider is not live, and opening it writes nothing', async (
         const provider = await h.registry.getProvider('keyless');
         assert.strictEqual(provider.status, 'disabled', 'the provider was not switched on');
         assert.strictEqual(before.cost.in_per_mtok, after.cost.in_per_mtok, 'the price was not touched');
-    } finally { await h.stop(); }
+    } finally {
+        h.env.TEST_REFUSELESS_KEY = savedKey;
+    }
 });
 
 t.test('opening approves the waiting prices, switches the offer on, and the route is live', async () => {
-    const h = await boot({ env: { TEST_REFUSELESS_KEY: 'test-only-key' } });
+    const h = await getH();
     try {
         await seed(h, 'refuseless');
         const store = h.priceBook.store;
@@ -75,11 +82,11 @@ t.test('opening approves the waiting prices, switches the offer on, and the rout
         const audit = await h.db.prepare("SELECT action, metadata FROM audit_log WHERE action = 'offer.opened' ORDER BY id DESC LIMIT 1").get();
         assert.ok(audit, 'the open is audited');
         assert.ok(JSON.parse(audit.metadata).live, 'the audit says the route is live');
-    } finally { await h.stop(); }
+    } finally { }
 });
 
 t.test('a fixed per-token price is the owner’s approval, without a waiting change', async () => {
-    const h = await boot({ env: { TEST_REFUSELESS_KEY: 'test-only-key' } });
+    const h = await getH();
     try {
         await seed(h, 'hosted');
         const opened = await request(h.base, 'POST', '/api/v1/admin/console/models/hosted/abliterated-model/open', { tok: WRITE,
@@ -98,11 +105,11 @@ t.test('a fixed per-token price is the owner’s approval, without a waiting cha
         const row = models.body.models.find((m) => m.provider === 'hosted');
         assert.strictEqual(row.route.live, true);
         assert.strictEqual(row.route.price.source, 'owner');
-    } finally { await h.stop(); }
+    } finally { }
 });
 
 t.test('an offer with no price and no waiting change stays closed', async () => {
-    const h = await boot({ env: { TEST_REFUSELESS_KEY: 'test-only-key' } });
+    const h = await getH();
     try {
         await seed(h, 'unpriced');
         await h.registry.upsertModel({
@@ -114,7 +121,8 @@ t.test('an offer with no price and no waiting change stays closed', async () => 
         assert.strictEqual(opened.body.code, 'offer.no_price');
         assert.strictEqual((await h.registry.getModel('unpriced', 'abliterated-model')).status, 'disabled');
         assert.strictEqual((await h.registry.getProvider('unpriced')).status, 'disabled');
-    } finally { await h.stop(); }
+    } finally { }
 });
 
+t.test('shutdown', async () => { if (sharedH) await sharedH.stop(); });
 t.run();
