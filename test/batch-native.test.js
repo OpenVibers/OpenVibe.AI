@@ -306,6 +306,91 @@ t.test('a customer batch runs on the native route and is settled at half the pri
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
+const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B3';
+
+/** A person's batch whose prompts wait on the shared provider's own batch API: → the batch id and the item rows. */
+async function personNativeBatch(h, prompts) {
+    const tok = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+    const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: prompts, model: MODEL } });
+    assert.strictEqual(made.status, 201, made.text);
+    for (let i = 0; i < prompts.length; i++) {
+        const queued = await h.batches.runOnce();
+        assert.strictEqual(queued.route, 'native-batch', JSON.stringify(queued));
+        assert.strictEqual(queued.queued, true, JSON.stringify(queued));
+    }
+    const items = await h.db.prepare('SELECT * FROM batch_items WHERE batch_id = ? ORDER BY idx').all(made.body.batch.id);
+    for (const item of items) assert.strictEqual(item.status, 'running', 'the prompt waits with its run');
+    return { tok, id: made.body.batch.id, items };
+}
+
+t.test('a run cancelled before it was sent cancels its batch item, uncharged, and the batch closes', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const { tok, id, items } = await personNativeBatch(h, ['a prompt nobody needs now']);
+        const cancel = await request(h.base, 'POST', `/api/v1/runs/${items[0].run_id}/cancel`, { tok });
+        assert.strictEqual(cancel.status, 200, cancel.text);
+        assert.ok(!h.runs.inflight.has(items[0].run_id), 'the cancelled run stops waiting, so a shutdown is not held by it');
+        const got = await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok });
+        const item = got.body.batch.items[0];
+        assert.strictEqual(item.status, 'cancelled', 'the item is cancelled with its run');
+        assert.strictEqual(String(item.charged_nano_usd), '0', 'and nothing is charged for it');
+        assert.match(String(item.reason), /before it was sent.*not charged/i, 'and the answer says so');
+        assert.strictEqual(got.body.batch.status, 'cancelled', 'nothing is left in flight: the batch closes');
+        assert.ok(got.body.batch.finished_at, 'and says when');
+        // The provider is never given the work, and a second pass changes nothing.
+        await h.db.prepare('UPDATE batch_queue SET created_at = ?').run(new Date(Date.now() - 120000).toISOString());
+        await h.batcher.submitOnce();
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/batches').length, 0, 'nothing was sent');
+        assert.strictEqual(await h.batches.closeCancelledRuns(), 0, 'an item is cancelled once');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a cancelled run whose work was already sent keeps its batch item open, to be settled and charged', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        // Two prompts fill the group (the limit is two), so the provider takes both.
+        const { tok, id, items } = await personNativeBatch(h, ['first', 'second']);
+        const sent = await h.batcher.submitOnce();
+        assert.strictEqual(sent.sent, 1, JSON.stringify(sent));
+        await request(h.base, 'POST', `/api/v1/runs/${items[0].run_id}/cancel`, { tok });
+        await h.batches.runOnce();
+        const got = await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok });
+        for (const item of got.body.batch.items) {
+            assert.strictEqual(item.status, 'running', 'the provider has it: the item stays open');
+            assert.doesNotMatch(String(item.reason || ''), /not charged/i, 'and nobody is told it was not charged');
+        }
+        assert.notStrictEqual(got.body.batch.status, 'cancelled', 'the batch waits for the answers');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('an item left running by an older release, with its unsent run cancelled, closes on the next tick', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const { tok, id, items } = await personNativeBatch(h, ['one', 'two']);
+        // What the older release left: the run cancelled and its unsent queue row gone, the item still running.
+        for (const item of items) {
+            await h.db.prepare("UPDATE runs SET status = 'cancelled' WHERE id = ?").run(item.run_id);
+            await h.db.prepare('DELETE FROM batch_queue WHERE run_id = ?').run(item.run_id);
+        }
+        // Two workers at once: each item is cancelled exactly once.
+        const [a, b] = await Promise.all([h.batches.closeCancelledRuns(), h.batches.closeCancelledRuns()]);
+        assert.strictEqual(a + b, 2, `two items, cancelled once each (${a} + ${b})`);
+        const got = await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok });
+        assert.deepStrictEqual(got.body.batch.items.map((i) => i.status), ['cancelled', 'cancelled']);
+        assert.strictEqual(got.body.batch.status, 'cancelled');
+        // The worker's own tick does the same for one that is left.
+        await h.db.prepare("UPDATE batch_items SET status = 'running', reason = NULL WHERE batch_id = ? AND idx = 1").run(id);
+        await h.db.prepare("UPDATE batches SET status = 'running', finished_at = NULL WHERE id = ?").run(id);
+        await h.batches.runOnce();
+        const again = await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok });
+        assert.strictEqual(again.body.batch.items[1].status, 'cancelled', 'the tick closes it');
+        assert.strictEqual(again.body.batch.status, 'cancelled');
+    } finally { await h.stop(); await stub.close(); }
+});
+
 /** A small fake Billing: the hold and the settle, and what they were told. */
 async function fakeBilling({ balance = 1000000000000n } = {}) {
     const state = { balance: BigInt(balance), held: 0n, holds: new Map(), settlements: [], seq: 0 };

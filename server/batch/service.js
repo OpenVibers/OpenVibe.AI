@@ -42,6 +42,7 @@ const DEFAULT_MAX_ITEMS = 1000;
 const EXPIRED_REASON = 'No low-cost capacity came free before your deadline. You were not charged.';
 const CANCELLED_REASON = 'The batch was cancelled before this prompt ran. You were not charged.';
 const SENT_REASON = 'Already sent to the provider: it finishes and is charged.';
+const RUN_CANCELLED_REASON = 'Its run was cancelled before it was sent to the provider. You were not charged.';
 
 /**
  * The grant a first-party service needs to open a batch of the network's own (BA2). It is checked here,
@@ -264,6 +265,32 @@ function createBatchService({ db, runs, registry = null, community = null, price
     }
 
     /**
+     * Close the items whose run was cancelled before the provider was given the work (POST /runs/:id/cancel).
+     * The run's cancel removes its unsent row from the provider queue (server/runs.js), and that is the only
+     * way a queue row leaves: an item whose run is cancelled and whose queue row is gone was never sent, so it
+     * is cancelled and charged nothing, and its batch can close. An item whose queue row is still there (sent,
+     * being settled, re-routed) is left to its own path, which charges what the provider did. Run on every
+     * tick, so an item left 'running' by an older release (or a cancel that stopped half way) closes too.
+     * A failed query throws: it never counts as "nothing to close" with half a write.
+     * → the number of items cancelled.
+     */
+    async function closeCancelledRuns(runId = null) {
+        const at = iso();
+        const rows = await db.prepare(`UPDATE batch_items SET status = 'cancelled', reason = ?, charged_nano_usd = 0, waiting_reason = NULL,
+                claimed_until = NULL, claimed_by = NULL, updated_at = ?
+            WHERE status IN ('waiting', 'running') AND run_id IS NOT NULL ${runId ? 'AND run_id = ?' : ''}
+                AND run_id IN (SELECT id FROM runs WHERE status = 'cancelled')
+                AND NOT EXISTS (SELECT 1 FROM batch_queue q WHERE q.run_id = batch_items.run_id)
+            RETURNING batch_id`).all(RUN_CANCELLED_REASON, at, ...(runId ? [String(runId)] : []));
+        const ids = [...new Set((rows || []).map((r) => r.batch_id))];
+        for (const id of ids) {
+            const batch = await db.prepare('SELECT * FROM batches WHERE id = ?').get(id);
+            if (batch) await finishBatch(batch);
+        }
+        return (rows || []).length;
+    }
+
+    /**
      * Claim the oldest item that is waiting: one item at a time, oldest first. The claim is taken by the
      * database, so two workers that tick at the same moment cannot work on the same item, and a worker that
      * dies does not block the item for ever (the claim expires).
@@ -477,6 +504,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
         if (settings.enabled === false) return { skipped: 'disabled' };
         running = true;
         try {
+            await closeCancelledRuns().catch((err) => log.warn('[batch] the cancelled runs could not be closed: ' + String((err && err.message) || err)));
             const item = await claimNext();
             if (!item) return { skipped: 'no item' };
             const batch = await db.prepare('SELECT * FROM batches WHERE id = ?').get(item.batch_id);
@@ -542,7 +570,10 @@ function createBatchService({ db, runs, registry = null, community = null, price
         if (left && Number(left.n) > 0) return false;
         const failed = await db.prepare(`SELECT COUNT(*) AS n FROM batch_items WHERE batch_id = ? AND status = 'failed'`).get(batch.id);
         const expired = await db.prepare(`SELECT COUNT(*) AS n FROM batch_items WHERE batch_id = ? AND status = 'expired'`).get(batch.id);
-        const status = Number(failed && failed.n) > 0 ? 'failed' : (Number(expired && expired.n) > 0 ? 'expired' : 'succeeded');
+        // A batch whose every prompt was cancelled is cancelled, not succeeded.
+        const cancelled = await db.prepare(`SELECT COUNT(*) AS n FROM batch_items WHERE batch_id = ? AND status <> 'cancelled'`).get(batch.id);
+        const status = Number(failed && failed.n) > 0 ? 'failed' : (Number(expired && expired.n) > 0 ? 'expired'
+            : (Number(cancelled && cancelled.n) === 0 ? 'cancelled' : 'succeeded'));
         await db.prepare('UPDATE batches SET status = ?, claimed_until = NULL, claimed_by = NULL, finished_at = ?, updated_at = ? WHERE id = ?')
             .run(status, iso(), iso(), batch.id);
         return true;
@@ -561,7 +592,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
         if (timer) { clearInterval(timer); timer = null; }
     }
 
-    return { submit, get, list, cancel, runOnce, claimNext, start, stop, settings, maxItems, EXPIRED_REASON, CANCELLED_REASON, SENT_REASON, resolveModel, finishBatch, settleCheckFor };
+    return { submit, get, list, cancel, runOnce, claimNext, start, stop, settings, maxItems, EXPIRED_REASON, CANCELLED_REASON, SENT_REASON, RUN_CANCELLED_REASON, resolveModel, finishBatch, settleCheckFor, closeCancelledRuns };
 }
 
-module.exports = { createBatchService, DEFAULT_MAX_ITEMS, EXPIRED_REASON, CANCELLED_REASON, SENT_REASON };
+module.exports = { createBatchService, DEFAULT_MAX_ITEMS, EXPIRED_REASON, CANCELLED_REASON, SENT_REASON, RUN_CANCELLED_REASON };

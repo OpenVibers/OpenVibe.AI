@@ -49,6 +49,13 @@ service is deployed several times a day, and a restart leaves the waiting runs q
 is still working on them) instead of failing them. The batcher finishes them when the answer is
 there, with the ordinary settle, the ordinary receipt and the ordinary events.
 
+**A run cancelled before it was sent closes its prompt.** Each prompt that waits on a provider's batch
+API has its own run, which its owner may cancel (`POST /api/v1/runs/:id/cancel`). When the provider was
+not given that work yet, the prompt is marked `cancelled`, is charged nothing and says so, and the batch
+closes once no other prompt is in flight (every prompt cancelled: the batch is `cancelled`). A prompt
+whose work the provider already has stays open: it is settled and charged when the answer comes. The
+batch worker checks this on every pass too, so a prompt an older release left open closes on its own.
+
 **Service batches.** A first-party service principal whose token carries the `ai.batches.create`
 grant may open a batch of the network's own: it is billed to the network's account (there is no
 Balance session for it) and the run's attribution names the service. The grant is checked locally by
