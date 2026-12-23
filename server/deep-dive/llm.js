@@ -44,6 +44,10 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
             if (!opts.pinFallback || !config.searchPinFallback || ctx.pinFallback || !pinFallbackFits(err) || (opts.signal && opts.signal.aborted)) throw err;
             const route = await routeFor(opts.routeKey || 'default.json').catch(() => null);
             if (!route || !route.constraints || !route.constraints.model) throw err;
+            // Asked again right before the second call: a run cancelled while the pin was asked (a research run has no
+            // signal; its cancel is a row) gets no other model's call. A check that fails counts as no.
+            if (opts.signal && opts.signal.aborted) throw err;
+            if (typeof opts.stillWanted === 'function' && !(await Promise.resolve().then(opts.stillWanted).catch(() => false))) throw err;
             log.warn(`[llm] ${route.key} pins ${route.constraints.model}, which did not answer ${opts.schemaName || 'a step'} (${err.code || 'error'}): asking the route's other models`);
             return callOnce({ ...opts, ctx: { ...ctx, pinFallback: true } });
         }

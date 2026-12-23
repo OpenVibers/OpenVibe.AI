@@ -129,8 +129,11 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
     }
     const addCost = (r, n) => db.prepare('UPDATE search_research SET cost_usd = cost_usd + ?, updated_at = ? WHERE id = ?').run(usd(n), iso(now()), r.id);
     const left = async (r) => Number(r.max_cost_usd) - (Number((await db.prepare('SELECT cost_usd FROM search_research WHERE id = ?').get(r.id) || {}).cost_usd) || 0);
+    /** Whether the run is still open (not cancelled, ended or deleted); a lookup that fails counts as no. */
+    const stillOpen = async (r) => OPEN.includes(((await db.prepare('SELECT status FROM search_research WHERE id = ?').get(r.id).catch(() => null)) || {}).status);
     async function modelStep(r, req) {
-        const out = await llm.call({ routeKey: 'default.json', temperature: 0.2, prefer: WRITE_PREFER, ...req });
+        // A write step's second try on the route's other models (pinFallback) is made only while the run is still open.
+        const out = await llm.call({ routeKey: 'default.json', temperature: 0.2, prefer: WRITE_PREFER, ...req, ...(req.pinFallback ? { stillWanted: () => stillOpen(r) } : {}) });
         await addCost(r, Number(out.cost_usd) || 0);
         return out.json;
     }

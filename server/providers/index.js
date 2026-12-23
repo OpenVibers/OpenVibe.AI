@@ -2284,7 +2284,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // 39 requests): the fallback may cost at most 4x the pinned model's output price, and at least $2/Mtok, unless
         // the run already carries a ceiling. Dearer offers stay a last resort.
         const pinFallback = Boolean(ctx.pinFallback && route.constraints && route.constraints.model);
-        const pinCeiling = ceiling == null ? await deadPinCeiling(route, { live: pinFallback }) : null;
+        // A fallback from a pin that did not answer is priced by the pin even under a looser ceiling of the caller's, and
+        // that price is a hard limit below (it is a second try the caller asked for, not the route's only way to answer).
+        const pinCeiling = ceiling == null || pinFallback ? await deadPinCeiling(route, { live: pinFallback }) : null;
         if (pinFallback) explain.pin_fallback = { model: route.constraints.model, ceiling_usd_per_mtok: pinCeiling };
         else if (pinCeiling != null) explain.pin_gone = { authority: route.constraints.authority, ceiling_usd_per_mtok: pinCeiling };
         const ranked = exact
@@ -2573,6 +2575,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     tried.push({ provider: c.provider, skipped: 'over_price_ceiling' });
                     attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: whyPrice });
                     if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'over_price_ceiling' });
+                    continue;
+                }
+            }
+            // Plan 210: the fallback from a pin that did not answer stays within the pin's price. A dearer offer is
+            // skipped, never a last resort: a search's write step held what the pin costs, and its caller pays the rest.
+            if (pinFallback && pinCeiling != null) {
+                const cards = await rateCardsFor(c.provider, model);
+                const outputPrice = cards ? Number(rates.pricesOf(cards).out) || 0 : 0;
+                if (outputPrice > Number(pinCeiling)) {
+                    if (preferState && preferMatches(c.provider, model, prefer)) { preferState.honoured = false; preferState.why = 'it is over the pinned model\'s price'; }
+                    statFor(c.provider).skipped++;
+                    tried.push({ provider: c.provider, skipped: 'over_pin_ceiling' });
+                    attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: `over_pin_ceiling (${outputPrice} > ${pinCeiling} USD/Mtok)` });
+                    if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'over_pin_ceiling' });
                     continue;
                 }
             }

@@ -14,14 +14,14 @@ const { boot, suite, seamServer, trimProviders } = require('./helpers');
 const { createLlm } = require('../server/deep-dive/llm');
 
 const t = suite('search-pin-fallback');
-let h; let pinSrv; let otherSrv; let route;
+let h; let pinSrv; let pin2Srv; let otherSrv; let dearSrv; let route;
 const ANSWER = { type: 'object', required: ['answer'], properties: { answer: { type: 'string', minLength: 1 } } };
 const quiet = { log() {}, warn() {}, error() {} };
 const step = (extra = {}) => ({ routeKey: 'test.search-pin', schemaName: 'search_answer', schema: ANSWER, maxTokens: 200, system: 'Answer from the sources.', user: 'Question: when does it open?', ...extra });
 
 t.test('boot: a route pinned to a model whose provider fails, and another model that answers', async () => {
     pinSrv = await seamServer(() => ({ status: 500, body: { error: 'the pinned model is down' } }));
-    otherSrv = await seamServer(() => ({ text: '{"answer":"It opens at 10:00 [1]."}', model: 'other-m', usage: { input: 5, output: 7 } }));
+    otherSrv = await seamServer(() => ({ text: '{"answer":"It opens at 10:00 [1].","report":"It opens at 10:00 [1]."}', model: 'other-m', usage: { input: 5, output: 7 } }));
     h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_USER_MODULES: 'off' } });
     await trimProviders(h, ['pinp', 'otherp']);
     const r = h.registry;
@@ -68,9 +68,77 @@ t.test('the search helper, on: the write step answers from the route\'s other mo
     await assert.rejects(llm.call(step({ pinFallback: true, signal: halt.signal })));
 });
 
+t.test('the pool: the fallback stays within the pin\'s price; a dearer model is skipped, not a last resort', async () => {
+    // Only a $25/Mtok model is left beside the $0.40 pin (ceiling $2/Mtok): before, the fallback answered from it and the
+    // search's caller paid many times what the write step held.
+    dearSrv = await seamServer(() => ({ text: '{"answer":"dear"}', model: 'dear-m', usage: { input: 5, output: 7 } }));
+    const r = h.registry;
+    await r.upsertProvider({ key: 'dearp', kind: 'http', status: 'active', base_url: dearSrv.url, auth_mode: 'none', timeout_ms: 3000, capabilities: ['chat', 'json'], default_model: 'dear-m' });
+    await r.upsertModel({ provider_key: 'dearp', model_key: 'dear-m', type: 'chat', status: 'active', cost: { in_per_mtok: 5, out_per_mtok: 25 } });
+    const other = (status) => r.upsertProvider({ key: 'otherp', kind: 'http', status, base_url: otherSrv.url, auth_mode: 'none', timeout_ms: 3000, capabilities: ['chat', 'json'] });
+    await other('disabled');
+    const req = { messages: [{ role: 'user', content: 'when?' }], json: { name: 'a', schema: ANSWER }, maxTokens: 200, timeoutMs: 3000 };
+    const ctx = { routeKey: route.key, routeVersion: route.version, pinFallback: true };
+    try {
+        await assert.rejects(h.pool.execute(route, 'chat', req, ctx), (err) => err.status >= 500);
+        assert.strictEqual(dearSrv.calls, 0, 'the dearer model is never asked');
+        // A model within the price still answers beside it.
+        await other('active');
+        const out = await h.pool.execute(route, 'chat', req, ctx);
+        assert.strictEqual(out.provider, 'otherp');
+        assert.strictEqual(dearSrv.calls, 0);
+    } finally {
+        await other('active');
+        await r.upsertProvider({ key: 'dearp', kind: 'http', status: 'disabled', base_url: dearSrv.url, auth_mode: 'none', timeout_ms: 3000, capabilities: ['chat', 'json'], default_model: 'dear-m' });
+    }
+});
+
+t.test('research: a run cancelled while its pin is asked gets no other model\'s call, and the check fails closed', async () => {
+    const { createResearch } = require('../server/search/research');
+    // Its own pinned provider, so the earlier failures' circuit does not keep the pin from being asked.
+    let onPin = null;
+    pin2Srv = await seamServer(async () => { if (onPin) { const f = onPin; onPin = null; await f(); } return { status: 500, body: { error: 'the pinned model is down' } }; });
+    await h.registry.upsertProvider({ key: 'pin2p', kind: 'http', status: 'active', base_url: pin2Srv.url, auth_mode: 'none', timeout_ms: 3000, capabilities: ['chat', 'json'], default_model: 'pin2-m' });
+    await h.registry.upsertModel({ provider_key: 'pin2p', model_key: 'pin2-m', type: 'chat', status: 'active', cost: { in_per_mtok: 0.1, out_per_mtok: 0.4 } });
+    await h.registry.createRouteVersion('default.json', { capability: 'chat', primary: { provider: 'pin2p', model: 'pin2-m' },
+        constraints: { model: 'pin2-m', authority: 'pin2p:pin2-m', objective: 'correctness' }, timeout_ms: 3000 }, { actor: 'test' });
+    const llm = createLlm({ registry: h.registry, pool: h.pool, config: { ...h.config, searchPinFallback: true }, log: quiet });
+    const search = { search: async () => ({ answer: { text: 'It opens at 10:00 [1].', citations: [{ n: 1, url: 'https://a.example/', title: 'A' }] }, results: [] }) };
+    const research = createResearch({ db: h.db, search, llm, log: quiet, CHARGE: Symbol('charge') });
+    const owner = 'person:pin-fallback';
+    const writing = async () => {
+        const run = await research.create(owner, { instructions: 'When does the museum open?', effort: 'minimal' });
+        await research.tick(); await research.tick();
+        assert.strictEqual((await research.get(owner, run.id)).status, 'writing');
+        return run;
+    };
+    const run = await writing();
+    const before = otherSrv.calls;
+    // The owner cancels while the pinned model is being asked; the pin then fails.
+    const asked = pin2Srv.calls;
+    onPin = () => research.cancel(owner, run.id);
+    await research.tick();
+    assert.strictEqual(pin2Srv.calls, asked + 1, 'the pin was asked, and the run cancelled meanwhile');
+    assert.strictEqual(otherSrv.calls, before, 'no other model is asked after the cancel');
+    assert.ok(!(await research.get(owner, run.id)).output, 'nothing was written for a cancelled run');
+    // Still open, the write step answers from the other model.
+    const run2 = await writing();
+    await research.tick();
+    const done = await research.get(owner, run2.id);
+    assert.strictEqual(done.status, 'done');
+    assert.match(done.output.content, /10:00/);
+    // A lookup that fails counts as no: the fallback is not made.
+    const failing = createLlm({ registry: h.registry, pool: h.pool, config: { ...h.config, searchPinFallback: true }, log: quiet });
+    const n = otherSrv.calls;
+    await assert.rejects(failing.call(step({ pinFallback: true, stillWanted: async () => { throw new Error('db down'); } })), (err) => err.status >= 500);
+    assert.strictEqual(otherSrv.calls, n);
+});
+
 t.test('close', async () => {
     if (h) await h.stop();
     if (pinSrv) await pinSrv.close();
     if (otherSrv) await otherSrv.close();
+    if (dearSrv) await dearSrv.close();
+    if (pin2Srv) await pin2Srv.close();
 });
 t.run();
