@@ -6,10 +6,19 @@
  * run's receipt, its provider quota and its cancellation signal. A route is resolved like a workflow's: the JSON
  * route (`default.json`) for text, the same route with an image for a vision call, and `background.vision` for
  * Expert reads that may wait. A call that answers invalid JSON is asked once more; a second bad answer fails the
- * run (output.invalid), because nothing is ever filled in.
+ * run (output.invalid), because nothing is ever filled in. A search's write step may ask the route's other models
+ * once when the model the route pins does not answer (call's pinFallback, behind AI_SEARCH_PIN_FALLBACK).
  */
 const { AiError, parseJsonLoose, sha256 } = require('../util');
 const schemas = require('../schemas');
+
+/** Whether a failed step may try the route's other models: the pool or the model failed, not the request. */
+function pinFallbackFits(err) {
+    const code = String((err && err.code) || '');
+    if (code.startsWith('policy.') || code === 'route.unavailable') return false;
+    if (err && err.name === 'AbortError') return false;
+    return !err || !err.status || err.status >= 500;
+}
 
 function createLlm({ registry, pool, config = {}, log = console, clock = { now: () => Date.now() } }) {
     async function routeFor(key) {
@@ -23,7 +32,24 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
      * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx })
      * -> { json, provider, model, tokens_in, tokens_out, cost_usd, ms, route, synthetic }
      */
-    async function call({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null }) {
+    async function call(opts = {}) {
+        try {
+            return await callOnce(opts);
+        } catch (err) {
+            // Plan 210: a search's write step (opts.pinFallback) on a route that pins a model the pool serves but that
+            // could not answer (an error, or an unusable shape twice) asks the route's other models once, the pin last
+            // and within its price, as the pool already does when nothing serves the pin. Off unless the operator
+            // turns it on (AI_SEARCH_PIN_FALLBACK); never after a cancel, a policy refusal or a caller's mistake.
+            const ctx = opts.ctx || {};
+            if (!opts.pinFallback || !config.searchPinFallback || ctx.pinFallback || !pinFallbackFits(err) || (opts.signal && opts.signal.aborted)) throw err;
+            const route = await routeFor(opts.routeKey || 'default.json').catch(() => null);
+            if (!route || !route.constraints || !route.constraints.model) throw err;
+            log.warn(`[llm] ${route.key} pins ${route.constraints.model}, which did not answer ${opts.schemaName || 'a step'} (${err.code || 'error'}): asking the route's other models`);
+            return callOnce({ ...opts, ctx: { ...ctx, pinFallback: true } });
+        }
+    }
+
+    async function callOnce({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null }) {
         const route = await routeFor(routeKey);
         const req = {
             system: system ? [{ text: system, cache: true }] : [],
@@ -52,7 +78,7 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
             // Asked again with what was wrong, and by another model first: the same model tended to repeat the same
             // mistake (12-05: 3 of 11 deep dives failed output.invalid after its own retry).
             const avoidOffers = [...(ctx.avoidOffers || []), ...(exec.provider ? [`${exec.provider}:${exec.model || ''}`] : [])];
-            const again = await call({
+            const again = await callOnce({
                 routeKey, system, user: `${user}\n\nYour previous answer was not valid (${problem.slice(0, 400)}). Answer again with only the JSON object the instructions name, nothing before or after it.`,
                 image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx: { ...ctx, avoidOffers }, retry: false, prefer,
             });
