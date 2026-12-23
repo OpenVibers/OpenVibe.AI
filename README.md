@@ -515,7 +515,9 @@ A person's provider keys and supported browser session cookies are managed at [Y
 §3.10). It shows one run's status, workflow, model, cost, created/started/finished times and the
 output or the error — never the stored input, the request log, the trace or another person's run.
 It is server-rendered with the console's classes and CSP (no script, no form, no external resource),
-`noindex`, `no-store`, `Referrer-Policy: no-referrer`.
+`noindex`, `no-store`, `Referrer-Policy: no-referrer`. Its one inline stylesheet is minified once at
+load (`openvibe-shared/minify`, which keeps the source if it fails), the CSP hash covers the minified
+bytes, and a test holds it under a size budget.
 
 A person signs in through the same Network OAuth client and callback as the console, but
 `GET /auth/person/login` marks the flow as a person flow: the callback stores a read-only session
@@ -1033,6 +1035,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Every provider error shape maps to balance/auth/rate_limit/transient/request; per-offer circuits, 30 s doubling backoff, persistence, key reset, catalogue status and the owner alert | `test/provider-circuits.test.js` |
 | An alias's routing plan (`GET /api/v1/admin/console/aliases/:alias/route`): the order and why, no provider request, no table changed (incumbents, metrics, circuits, request log, usage, runs), a dry-run evidence decision equal to the real one, the real call answering from the plan's first eligible offer, staff only | `test/explain-route.test.js` |
 | Hourly DeepSeek balance gauge, no key in logs, off under a drill | `test/provider-balance.test.js` |
+| Run receipts and their sign-in pages send one minified inline stylesheet whose CSP hash covers the bytes sent, under a size budget, with no inline script; the minifier keeps the source on an error | `test/console-inline-size.test.js` |
 | Quotas refuse with 429 + Retry-After **before** any provider call; per-service, attribution, cost caps | `test/quota.test.js` |
 | Free allowance: free up to the card's allowance then fully priced, reset per day/month (never for `none`), per subject, never past the cap under concurrent claims, absent at 0 | `test/free-allowance.test.js` |
 | Billing reading delivery for staff: `held` with no relay, `retrying` after a failed send, `sent`, `unknown` (never `sent`) when the row is gone; the console usage data names the pipe and each allowance's `resets` (`never` for a one-time allowance), only the current terms' period (the counter `claim()` counts, even across a calendar switch; stale rows never fill the limit), the cap with the kudos bonus, unknown as null/`unknown`; a failed or stalled panel is `unavailable` on its own bound and the usage totals and the other panel survive | `test/usage-sample.test.js`, `test/free-allowance.test.js`, `test/console-data.test.js` |
