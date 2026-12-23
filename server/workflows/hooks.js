@@ -504,11 +504,23 @@ function clipTitleAnswer(r) {
     const opener = new RegExp('^(?:unfortunately|regrettably|sadly|(?:i\'m|i am|we\'re|we are) afraid(?: that)?)' + sep);
     const apology = /^(?:(?:(?:i'm|i am|we're|we are)\s+)?(?:(?:very|so|really|truly|terribly|deeply|extremely|awfully|incredibly)\s+)?(?:sorry|apologies)|(?:i|we) apolog(?:ize|ise))(?:\s*[,.:;—–-]\s*|\s+|$)(?:but\s+)?/;
     const refusal = lower.replace(speaker, '').replace(opener, '').replace(apology, '').replace(/[!?！？]+$/u, '').trimEnd();
-    const noContext = /^(?:i|we) (?:(?:don't|do not) have (?:enough|any|the necessary)|(?:need|require) (?:(?:some|a bit of|a little) )?(?:more|additional|further)) (?:context|information|details)(?:$| to (?:help|assist|answer|generate|provide|create|write|suggest|craft|title)\b)/;
-    if ((!refusal && speaker.test(lower)) || noContext.test(refusal)) return null;
-    const lead = /^(?:(?:(?:i|we) )?(?:cannot|can not|can't|won't|will not|couldn't|could not)|(?:(?:i'm|i am|we're|we are) )?(?:unable|not able|not allowed) to)\s+/;
+    // Things the engine says when it lacks material: "I need a bit more context", "There's not enough context",
+    // "Please provide more context". Only a bare statement or one that ends in a help-style action counts.
+    const need = String.raw`(?:(?:some|a bit|a little bit|a little|a few|a couple of|a lot|much) (?:of )?)?(?:more|additional|further|extra)`;
+    const stuff = String.raw`(?:context|information|details)`;
+    const toDo = String.raw`(?:$| to (?:help|assist|answer|generate|provide|create|write|suggest|craft|title|work with|proceed|determine)\b)`;
+    const noContext = new RegExp('^(?:'
+        + String.raw`(?:i|we) (?:(?:don't|do not) have (?:enough|any|the necessary)|(?:need|require) ` + need + ')'
+        + String.raw`|(?:(?:there(?:'s| is| are)|(?:it|that|this)(?:'s| is)) )?(?:not (?:enough|sufficient)|insufficient|too little|no (?:further|additional|more)|no)`
+        + String.raw`|(?:please |kindly )?(?:provide|share|give|send|add|include)(?: (?:me|us))? (?:` + need + '|enough|the necessary|any)'
+        + ') ' + stuff + toDo);
+    const decline = /^(?:i|we)(?:'ll| will)? (?:(?:must|have to|need to) )?(?:decline|refuse)(?:$| to (?:help|assist|answer|comply|generate|provide|create|write|suggest|craft|title)\b| (?:this|that|your|the) (?:request|prompt|task|question)\b)/;
+    if ((!refusal && speaker.test(lower)) || noContext.test(refusal) || decline.test(refusal)) return null;
+    const lead = /^(?:(?:(?:i|we) )?(?:cannot|can not|can't|won't|will not|couldn't|could not)(?: be able to)?|(?:(?:i|we) )?(?:wouldn't|would not) be able to|(?:(?:i'm|i am|we're|we are) )?(?:unable|not able|not allowed) to)(?:\s+|$)/;
     if (lead.test(refusal)) {
         const action = refusal.replace(lead, '');
+        // A terminal "I can't" (the apology and "but" already stripped) names no action: it's still the refusal.
+        if (!action) return null;
         if (/^(?:help|assist|answer|comply)(?: you)?(?:$| (?:because|since|without)\b|[,.!?;]\s*(?:sorry|apologies|i apolog(?:ize|ise)|i (?:don't|do not) have)\b| (?:with |on )?(?:(?:this|that|it)$|(?:this|that|your|the) (?:request|prompt|question|task|clip|video|footage|title)\b))/.test(action)
             || /^(?:generate|provide|create|write|suggest|improve|offer|return|produce|give|craft)(?: you)? (?:(?:a|an|the|this|that|your|another|any|one) )?(?:(?:suitable|appropriate|helpful|accurate|specific|proper|good|better|meaningful|new|valid|short|catchy) ){0,3}(?:clip )?(?:title|response|answer|suggestion)s?\b/.test(action)
             || /^(?:title|name) (?:it$|(?:this|that|your|the) (?:clip|video|footage)\b)/.test(action)
