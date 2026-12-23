@@ -8,7 +8,8 @@
  *     "model": "...", "system": [{text}], "messages": [{role, content}], "json": {name, schema}|null,
  *     "max_tokens": n, "temperature": t, "input": [...] (embed) }
  *   -> { "text": "...", "json": {...}|null, "vectors": [[...]] (embed), "model": "...",
- *        "usage": { "input": n, "output": n, "cached": n }, "synthetic": false }
+ *        "usage": { "input": n, "output": n, "cached": n }, "synthetic": false,
+ *        "finish_reason": "stop|length|max_tokens|…" (optional; "stop_reason" is read too) }
  *
  * The base URL is operator-configured (provider record), never caller-supplied.
  */
@@ -29,6 +30,9 @@ function createHttpSeamProvider(record, { apiKey = '', fetchImpl = globalThis.fe
         };
         const j = await postJson(url, headers(), body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
         const u = j.usage || {};
+        // Why the model stopped: a reply cut at its token limit can still be tidy JSON, and only the
+        // reason tells it apart from a complete one. Omitted when the server does not say.
+        const stop = [j.finish_reason, j.stop_reason].find((v) => typeof v === 'string' && v);
         return {
             text: typeof j.text === 'string' ? j.text : (j.json ? JSON.stringify(j.json) : ''),
             json: j.json && typeof j.json === 'object' ? j.json : null,
@@ -36,6 +40,7 @@ function createHttpSeamProvider(record, { apiKey = '', fetchImpl = globalThis.fe
             model: j.model || req.model,
             synthetic: j.synthetic === true,
             usage: { input: Number(u.input) || 0, output: Number(u.output) || 0, cached: Number(u.cached) || 0 },
+            ...(stop ? { finishReason: stop } : {}),
         };
     }
 

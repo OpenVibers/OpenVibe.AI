@@ -1112,17 +1112,68 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
 
     // ── Provider state: platform.provider-state@1 per provider, from usage_daily and the breaker ──
-    const getPeriodUsage = db.prepare(`SELECT day, model_key, SUM(tokens_in)::bigint AS tokens_in, SUM(tokens_out)::bigint AS tokens_out, SUM(tokens_cached)::bigint AS tokens_cached
-        FROM usage_daily WHERE provider_key = ? AND day >= ? GROUP BY day, model_key`);
+    // One read for every candidate per placement, each provider bounded in SQL by its own cards' first day (the
+    // keys and days are paired arrays), so a no-reset card's long window never widens a day or month candidate's
+    // scan; providerState then trims each metric to its own card's period, so sharing the read changes no total.
+    const getPeriodUsage = db.prepare(`SELECT u.provider_key, u.day, u.model_key, SUM(u.tokens_in)::bigint AS tokens_in, SUM(u.tokens_out)::bigint AS tokens_out, SUM(u.tokens_cached)::bigint AS tokens_cached
+        FROM unnest(?::text[], ?::text[]) AS b(provider_key, since)
+        JOIN usage_daily u ON u.provider_key = b.provider_key AND u.day >= b.since
+        GROUP BY u.provider_key, u.day, u.model_key`);
+    // Plan 241 (next): the usage placement reads, kept a short while in memory so routing decisions close together do
+    // not reread it. An entry is keyed by its provider AND the period start it was read from (the cards' first day, or
+    // the free allowance's), so another period never reuses it and each card still trims to its own period. A run's
+    // recorded usage clears it (quotas.account() calls forgetUsage), and a read that started before that clear is not
+    // kept. Off unless AI_ROUTING_USAGE_CACHE_MS is above zero.
+    const USAGE_CACHE_MAX = 2000;
+    const usageCache = new Map();
+    let usageGeneration = 0;
+    const usageCacheMs = () => Math.max(0, Number(config.routing && config.routing.usageCacheMs) || 0);
+    function cachedUsage(key) {
+        const ttl = usageCacheMs();
+        const hit = ttl ? usageCache.get(key) : undefined;
+        if (!hit) return undefined;
+        const age = clock.now() - hit.at;
+        if (age < 0 || age >= ttl) { usageCache.delete(key); return undefined; }
+        return hit.value;
+    }
+    function keepUsage(key, value, generation) {
+        if (!usageCacheMs() || generation !== usageGeneration) return;
+        if (usageCache.size >= USAGE_CACHE_MAX) usageCache.clear();
+        usageCache.set(key, { at: clock.now(), value });
+    }
+    /** Drop every cached usage total: a run's usage was just recorded. */
+    function forgetUsage() {
+        usageGeneration++;
+        usageCache.clear();
+    }
+
     /** One state per provider over the cards the plan uses (cards: { provider: [card, ...] }); each card counts its own period. */
     async function providerStates(cardsByProvider, { readOnly = false } = {}) {
         const now = clock.now();
+        const keys = Object.keys(cardsByProvider);
+        const rowsOf = new Map(keys.map(key => [key, []]));
+        if (keys.length) {
+            const since = keys.map(key => rates.usageSince(cardsByProvider[key], now));
+            const cacheKey = (i) => `state\u0000${keys[i]}\u0000${since[i]}`;
+            const read = [];
+            keys.forEach((key, i) => {
+                const hit = cachedUsage(cacheKey(i));
+                if (hit) rowsOf.set(key, hit.slice());
+                else read.push(i);
+            });
+            if (read.length) {
+                const generation = usageGeneration;
+                for (const r of await getPeriodUsage.all(read.map(i => keys[i]), read.map(i => since[i]))) {
+                    const list = rowsOf.get(r.provider_key);
+                    if (list) list.push({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) });
+                }
+                for (const i of read) keepUsage(cacheKey(i), rowsOf.get(keys[i]).slice(), generation);
+            }
+        }
         const out = [];
         for (const [key, cards] of Object.entries(cardsByProvider)) {
-            const usageRows = (await getPeriodUsage.all(key, rates.usageSince(cards, now)))
-                .map(r => ({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) }));
             const p = await registry.getProvider(key);
-            out.push(rates.providerState({ provider: key, cards, usageRows, breaker: (await health(key, undefined, { readOnly })).state, reserve: p && p.metadata ? p.metadata.reserve : null, now }));
+            out.push(rates.providerState({ provider: key, cards, usageRows: rowsOf.get(key), breaker: (await health(key, undefined, { readOnly })).state, reserve: p && p.metadata ? p.metadata.reserve : null, now }));
         }
         return out;
     }
@@ -1242,9 +1293,15 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     async function allowanceUsed(providerKey, record) {
         try {
             const since = traits.allowancePeriodStart(record, clock.now());
+            const key = `allowance\u0000${providerKey}\u0000${since || ''}`;
+            const hit = cachedUsage(key);
+            if (hit !== undefined) return hit;
+            const generation = usageGeneration;
             const row = since ? await getAllowanceUsage.get(providerKey, since)
                 : await db.prepare('SELECT COALESCE(SUM(tokens_in + tokens_out), 0)::bigint AS t FROM usage_daily WHERE provider_key = ?').get(providerKey);
-            return Number((row && row.t) || 0);
+            const used = Number((row && row.t) || 0);
+            keepUsage(key, used, generation);
+            return used;
         } catch { return 0; }
     }
     /** The request's latency class, as the router will use it. */
@@ -2817,7 +2874,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, stats, statFor, candidates, machines, routingEvidence };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };
