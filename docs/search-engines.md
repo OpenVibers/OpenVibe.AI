@@ -182,19 +182,25 @@ or adds your own.
   of your `official_domains`) or by `agree` separate sites (2 unless you say). Pages of one site, and pages with the same
   text, are one voice. Everything else is `reported`. Only a page that says the whole value, in one place, counts as a
   voice: a price with the currency written beside it and meaning one currency (`US$30`, `30 USD`, `39,600円`; `$30` and
-  `¥30` are some dollar or yen, and a currency named elsewhere on the page never fills one in, though it rules one out:
-  `$30` on a page in CAD is no US price), a number with its sign (a dash with a space after it, a range such as `10-30`
+  `¥30` are some dollar or yen, unless the page's own site is of a country whose currency the sign can mean: `¥` on a
+  `.jp` site is yen, `$` on a `.ca` site or a `/en-us/` page of a shop is Canadian or US dollars; a currency named
+  elsewhere on the page never fills one in, though it rules one out: `$30` on a page in CAD is no US price), a number with its sign (a dash with a space after it, a range such as `10-30`
   or `10 -30`, and a piece of a code such as `TB-30` are neither 30 nor -30), a day with its year beside it (not the
   page's only year, not its publication date), an hour beside that mention of the day and in the zone the page writes
   there, a code whole (not `TB0A2X-001`, `TB0A2X–001` nor `TB0A2X 001`). A page that says only a part is listed among the
   sources and confirms nothing, and a value that is no whole fact itself (a price without its currency, an hour without
   its zone) is never confirmed. When pages differ, `others` keeps every value with its pages, and two values with the
-  same standing are `disputed`.
+  same standing are `disputed`. Prices in different currencies are separate facts (US$240 and ¥39,600 are both
+  answered, never disputed), and an amount whose currency no page tells is a fact of its own with `unknown: ["currency"]`.
 - **Decided in code.** A model reads the pages; `server/search/find-agree.js` decides. A number, price, day, code or
   address that no cited page carries, or a value that is none (an object, two currencies, `24:00`), is dropped
   (`receipt.facts_dropped`). A field of your own takes only `name`, `type`, `about` and `many` (true or false).
 - **Photos** are read once, never kept, and never used to name a person. A photo that shows nothing with a name says so.
-- **Posts behind a sign-in** (many Instagram posts) can't be read: `gaps` asks for a photo or a few words.
+- **Posts behind a sign-in** (many Instagram posts) can't be read: a page that is a sign-in or cookie wall, or says next
+  to nothing but the account's or site's name, counts as not read. With nothing else given, nothing is searched, `things`
+  is empty and `gaps` asks for a photo or a few words. When a link or a photo is given, every thing answered is one it
+  names (most of its name, or a price, day, code or address the link's page writes whole); a thing only other pages name
+  is left out (`receipt.things_dropped`).
 - **Money.** Held at each step's ceiling, at least $0.02 allowed; `sources: 0` reads only what you gave. Each model step has
   a hard limit over every model it tries (`server/providers/spend-cap.js`): an offer that doesn't fit is passed over, a
   step no offer fits is skipped, and the provider is asked for no more tokens than the money left buys, its thinking

@@ -9,6 +9,7 @@ const { createSearch, CHARGE } = require('../server/search');
 const { inputOf, STEP_USD, createFind } = require('../server/search/find');
 const { PROFILES, TYPES } = require('../server/search/find-profiles');
 const { read, same, carries, support, voices, ownSite, agreeOn } = require('../server/search/find-agree');
+const { localCurrency } = require('../server/search/find-amounts');
 const { createMulti } = require('../server/search/multi');
 const { LATE, createLate, seal, openOf } = require('../server/search/late-read');
 
@@ -60,8 +61,8 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
     for (const bad of ['2026-12-45', '2026-13-01', '2026-02-31T10:00', '9999-99-99', '2026-12-23T99:99', '2026-12-21T24:00', '2026-12-21T10:60', '2026-12-21T10:00+15:00', '2026-12-21T10:00+09:07']) assert.equal(read('date', bad), null, bad);
     {
         const facts = (rows, sources, name, type) => agreeOn(rows.map((r) => ({ field: name, ...r })), { fields: [{ name, type, about: '' }], sources: sources.map((x, i) => ({ url: `https://s${i + 1}.com/x`, title: '', text: x })) });
-        const money = facts([{ value: 'JPY 39600', cited: [1, 2] }, { value: 'USD 39600', cited: [3] }], ['39,600円', 'costs 39,600', 'US$39,600'], 'price', 'money').facts[0];
-        assert.deepEqual([money.value, money.status, money.others.map((o) => o.value)], [{ amount: 39600, currency: 'JPY' }, 'disputed', [{ amount: 39600, currency: 'USD' }]], 'two currencies are two prices; an amount without one settles neither and is no third');
+        const money = facts([{ value: 'JPY 39600', cited: [1, 2] }, { value: 'USD 39600', cited: [3] }], ['39,600円', 'costs 39,600', 'US$39,600'], 'price', 'money').facts;
+        assert.deepEqual(money.map((f) => [f.value, f.status, f.others]), [[{ amount: 39600, currency: 'JPY' }, 'reported', undefined], [{ amount: 39600, currency: 'USD' }, 'reported', undefined]], 'two currencies are two prices, not a dispute; an amount without one settles neither and is no third');
         const day = facts([{ value: '2026-12-21T10:00+09:00', cited: [1, 2] }], ['December 21, 2026, 10:00 JST', 'on December 21, 2026'], 'opens', 'date').facts[0];
         assert.equal(day.value, '2026-12-21T10:00+09:00');
         const noZone = facts([{ value: '2026-12-21T10:00+09:00', cited: [1, 2] }], ['December 21, 2026, 10:00', 'on December 21, 2026'], 'opens', 'date').facts[0];
@@ -242,6 +243,87 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
     assert.match(wallPost.gaps[0], /add a photo or a few words/);
     readable = true;
     ok('a post only signed-in people see: it says what to add, and guesses nothing');
+
+    // ── The two wrong answers of 12-23 (POST /v1/find, profile shoe_release), on recorded pages ──
+    // (1) An Instagram post behind a sign-in was read "ok" holding only the account's name, and came back as "Moc Toe Mid"
+    // and "6-inch Premium Waterproof Boots", things of other pages the link never named. (2) The boot is $240 on two US
+    // pages and ¥39,600 on a Japanese one, and the answer said 240 "disputed" against 39600, both with currency null.
+    {
+        const POST_GAP = 'The post could not be read. Some sites only show it to people who are signed in: add a photo or a few words.';
+        const RECORDED = {
+            'https://www.instagram.com/p/DhKiivujaVU/': ['timberland_jp • Instagram', 'timberland_jp\nLog in\nSign up'],
+            'https://www.instagram.com/p/DhSonicPost1/': ['timberland_jp on Instagram', 'timberland_jp on Instagram: "Sonic the Hedgehog × Timberland. The 6-inch boot for Sonic\'s 35th, out 12.23. Raffle opens 12.21, sign up at the link in bio." Log in Sign up'],
+            'https://news.example.jp/sonic-boot': ['Before you continue', 'We use cookies to improve your experience on our site. Accept all Reject all Manage preferences Privacy policy'],
+            'https://www.timberland.co.jp/news/sonic-jp': ['ティンバーランド', 'ソニック35周年記念モデル。価格 ¥39,600(税込)。'],
+            'https://www.timberland.com/en-us/p/sonic-x-timberland-6-inch-boot': ['Sonic x Timberland 6-Inch Boot', `Sonic x Timberland 6-Inch Boot. $240.00. Free shipping. ${filler('u')}`],
+            'https://sneakernews.com/2026/12/20/sonic-timberland/': ['Sonic x Timberland 6-Inch Boot drops December 23', `The Sonic x Timberland 6-Inch Boot releases on December 23 for $240. ${filler('n')}`],
+            'https://www.timberland.com/en-us/p/moc-toe-mid': ['Moc Toe Mid', `Timberland Moc Toe Mid boot. $190.00. ${filler('m')}`],
+            'https://www.timberland.com/en-us/p/6-inch-premium': ['6-inch Premium Waterproof Boots', `Timberland 6-inch Premium Waterproof Boots. $210.00. ${filler('p')}`],
+        };
+        const searched = [], steps = [];
+        const fetch12 = async (url) => {
+            const u = new URL(url), at = `${u.origin}${u.pathname}`;
+            if (u.hostname === 'api.search.brave.com') {
+                searched.push(u.searchParams.get('q'));
+                return json({ web: { results: Object.entries(RECORDED).filter(([l]) => !l.includes('instagram') && !l.includes('example.jp')).map(([link, [title, body]]) => ({ title, url: link, description: body.slice(0, 200) })) } });
+            }
+            if (u.hostname === 'search.openvibe.network') return json({ results: [] });
+            const page = RECORDED[at];
+            return page ? new Response(`<html><head><title>${page[0]}</title></head><body><p>${page[1].replace(/\n/g, '</p><p>')}</p></body></html>`, { status: 200, headers: { 'content-type': 'text/html' } }) : new Response('no', { status: 404 });
+        };
+        // The model of 12-23: from a page that names nothing it still names a boot, and lists what other pages sell.
+        const model = { call: async (req) => {
+            steps.push(req.schemaName);
+            if (req.schemaName === 'find_plan') return { json: { name: 'Timberland 6-inch Premium Waterproof Boots', queries: ['Timberland boots'] }, model: 'fake/small', cost_usd: 0.0004 };
+            const n = (path) => { const m = [...req.user.matchAll(/^\[(\d+)\] .*\n(https:\S+)/gm)].find((x) => x[2].includes(path)); return m ? [Number(m[1])] : []; };
+            const row = (field, value, ...cited) => ({ field, value, cited: cited.flat() });
+            const sonic = { name: 'Sonic x Timberland 6-Inch Boot', kind: 'shoe', maker: 'Timberland', maker_cited: n('sneakernews'), facts: [
+                row('price', '$240', n('sonic-x-timberland'), n('sneakernews')), row('price', '¥39,600', n('sonic-jp')), row('release', '2026-12-23', n('sneakernews')),
+            ].filter((r) => r.cited.length) };
+            return { json: { things: [
+                ...(sonic.facts.length ? [sonic] : []),
+                { name: 'Moc Toe Mid', kind: 'shoe', maker: 'Timberland', facts: [row('price', 'USD 190', n('moc-toe-mid'))] },
+                { name: '6-inch Premium Waterproof Boots', kind: 'shoe', maker: 'Timberland', facts: [row('price', 'USD 210', n('6-inch-premium'))] },
+            ] }, model: 'fake/reader', cost_usd: 0.003 };
+        } };
+        const s12 = createSearch({ fetchImpl: fetch12, llm: model, targetGuard: async () => {}, env: { SEARCH_BRAVE_KEY: 'k' }, log: { warn() {}, log() {}, error() {} } });
+
+        for (const url of ['https://www.instagram.com/p/DhKiivujaVU/', 'https://news.example.jp/sonic-boot']) {
+            searched.length = 0; steps.length = 0;
+            const got = await s12.find({ url, profile: 'shoe_release' });
+            assert.deepEqual([got.things, got.gaps, got.sources, searched, steps], [[], [POST_GAP], [], [], []], `${url}: a wall is no page, and nothing is guessed from the site's name`);
+            assert.ok(got.receipt.steps.some((x) => x.step === 'source' && x.reason === 'unread'), JSON.stringify(got.receipt.steps));
+        }
+        ok('a post behind a sign-in or a cookie wall is not read: no thing, and the gap says what to add');
+
+        const words = await s12.find({ url: 'https://www.instagram.com/p/DhKiivujaVU/', q: 'Sonic x Timberland boot', profile: 'shoe_release' });
+        assert.deepEqual(words.things.map((t) => t.name), ['Sonic x Timberland 6-Inch Boot'], 'a few words beside it name the thing');
+        assert.match(words.gaps[0], /link could not be read/);
+
+        const post = await s12.find({ url: 'https://www.instagram.com/p/DhSonicPost1/', profile: 'shoe_release' });
+        assert.deepEqual([post.things.map((t) => t.name), post.receipt.things_dropped], [['Sonic x Timberland 6-Inch Boot'], 2], 'only the thing the post names; the others are left out');
+        assert.ok(!post.gaps.includes(POST_GAP));
+        const jp = await s12.find({ url: 'https://www.timberland.co.jp/news/sonic-jp', sources: 0, profile: 'shoe_release' });
+        assert.deepEqual(jp.things.map((t) => t.name), ['Sonic x Timberland 6-Inch Boot'], 'a page in another script names it by the price it writes whole');
+        const [wallAgain, postAgain] = await Promise.all([s12.find({ url: 'https://www.instagram.com/p/DhKiivujaVU/', profile: 'shoe_release' }), s12.find({ url: 'https://www.instagram.com/p/DhSonicPost1/', profile: 'shoe_release' })]);
+        assert.deepEqual([wallAgain.things, wallAgain.gaps, postAgain.things.map((t) => t.name)], [[], [POST_GAP], ['Sonic x Timberland 6-Inch Boot']], 'two finds at once keep their own pages');
+        ok('a link that names a thing: every thing in the answer is that one');
+
+        // (2) Money keeps its currency: the sign, the code, or the country of the page's own site.
+        const prices = post.things[0].facts.filter((f) => f.field === 'price');
+        assert.deepEqual(prices.map((f) => [f.value, f.status === 'disputed', f.unknown]), [[{ amount: 240, currency: 'USD' }, false, undefined], [{ amount: 39600, currency: 'JPY' }, false, undefined]], JSON.stringify(prices));
+        assert.equal(prices[0].sources.length, 2, 'the page that writes "$240" on a site of no one country is a source of it, not a second currency');
+        assert.deepEqual(['https://www.timberland.co.jp/x', 'https://shop.com/en-us/x', 'https://shop.com/x', 'https://www.timberland.co.jp/en-us/x', 'https://shop.com.au/x', 'https://shop.co.uk/x'].map(localCurrency), ['JPY', 'USD', null, null, 'AUD', 'GBP']);
+        const one = (value, pages) => agreeOn([{ field: 'price', value, cited: pages.map((_, i) => i + 1) }], { fields: [{ name: 'price', type: 'money', about: '' }], sources: pages.map(([url, text]) => ({ url, title: '', text })) }).facts;
+        assert.deepEqual(one('$240', [['https://s1.com/x', 'Boot $240'], ['https://s2.com/x', 'Now $240 only']]).map((f) => [f.value, f.status, f.unknown]), [[{ amount: 240, currency: null }, 'reported', ['currency']]], 'a currency no page tells is said to be unknown');
+        assert.deepEqual(one('$240', [['https://shop.ca/x', 'Boot $240'], ['https://shop.de/x', 'Boot $240']]).map((f) => [f.value, f.sources, f.unknown]), [[{ amount: 240, currency: 'CAD' }, [1, 2], undefined]], '"$" on a Canadian site is Canadian; on a German one it says no currency, and joins the price it fits');
+        assert.deepEqual(one('$240', [['https://shop.de/x', 'Boot $240']]).map((f) => [f.value, f.unknown]), [[{ amount: 240, currency: null }, ['currency']]]);
+        assert.deepEqual(one('240', [['https://s1.com/x', 'Boot US$240'], ['https://s2.com/x', 'Boot 240 USD']]).map((f) => [f.value, f.status]), [[{ amount: 240, currency: 'USD' }, 'confirmed']], 'the page\'s currency is answered when the model left it out');
+        assert.deepEqual(one('JPY 39600', [['https://www.timberland.co.jp/a', '価格 ¥39,600(税込)'], ['https://www.abc-mart.co.jp/b', '¥39,600']]).map((f) => [f.value, f.status]), [[{ amount: 39600, currency: 'JPY' }, 'confirmed']], '"¥" on Japanese sites is yen');
+        const two = agreeOn([{ field: 'price', value: 'USD 240', cited: [1] }, { field: 'price', value: 'USD 250', cited: [2] }], { fields: [{ name: 'price', type: 'money', about: '' }], sources: [{ url: 'https://a.com/x', text: 'US$240' }, { url: 'https://b.com/x', text: 'US$250' }] }).facts;
+        assert.deepEqual(two.map((f) => [f.value.amount, f.status, (f.others || []).length]), [[240, 'disputed', 1]], 'two amounts in one currency are still a dispute');
+        ok('a price keeps the currency its page tells; two currencies are two facts; one no page tells says so');
+    }
 
     // ── Money and stopping ──
     calls.length = 0; asked.length = 0;
