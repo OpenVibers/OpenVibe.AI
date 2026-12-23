@@ -107,10 +107,10 @@ function same(type, a, b) {
  * without its currency, a day without its hour); whole is false when a part of it is the model's reading, not the page's.
  * Text is judged by the model alone: a Japanese page and an English value.
  */
-function support(type, v, { title = '', text = '', url = '', published = null } = {}) {
+function support(type, v, { title = '', text = '', url = '', published = null } = {}, field = null) {
     if (type === 'text') return { value: v, whole: true };
     const page = `${title || ''}\n${text || ''}`;
-    if (type === 'number' || type === 'money') return supportAmount(type, v, page);
+    if (type === 'number' || type === 'money') return supportAmount(type, v, page, { earlier: Boolean(field && field.earlier) });
     if (type === 'date') return supportDate(v, page, published);
     if (type === 'url') {
         const said = [url, ...(page.match(/(?:https?:\/\/)?(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}(?::\d+)?(?:[/?][^\s"'<>）)\]]*)?/giu) || [])]
@@ -175,7 +175,7 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
             try {
                 const v = read(field.type, row.value);
                 for (const n of v ? new Set(Array.isArray(row.cited) ? row.cited : []) : []) {
-                    const s = Number.isInteger(n) && sources[n - 1] && support(field.type, v, sources[n - 1]);
+                    const s = Number.isInteger(n) && sources[n - 1] && support(field.type, v, sources[n - 1], field);
                     // part: the page carries only a piece of the value (the amount without its currency, the hour without its zone).
                     if (s) { said.push({ v: s.value, n, whole: s.whole, part: s.value !== v, unit: s.unit || '' }); any = true; }
                 }
@@ -218,4 +218,20 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
     return { facts, dropped };
 }
 
-module.exports = { read, same, support, carries, complete, voices, ownSite, agreeOn, numberOf, moneyOf, dateOf };
+/**
+ * Whether the pages are about the thing at all. A text value is the model's reading and no page is checked for it, so
+ * a thing stands only when a page the model cites for it names it (half of its name's words, on that page) or one of its facts is a
+ * number, price, day, code or address that a page carries. A page about something else names nothing.
+ */
+function aboutIt(name, facts, { fields, sources, cited = [] }) {
+    const checked = new Set(fields.filter((f) => f.type !== 'text').map((f) => f.name));
+    if (facts.some((f) => checked.has(f.field))) return true;
+    const want = [...piecesOf(name)];
+    if (!want.length) return false;
+    return [...new Set(cited)].some((n) => {
+        const have = Number.isInteger(n) && sources[n - 1] ? piecesOf(`${sources[n - 1].title || ''}\n${sources[n - 1].text || ''}`) : new Set();
+        return want.filter((w) => have.has(w)).length * 2 >= want.length;
+    });
+}
+
+module.exports = { read, same, support, carries, complete, voices, ownSite, agreeOn, aboutIt, numberOf, moneyOf, dateOf };
