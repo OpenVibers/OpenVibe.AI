@@ -37,13 +37,24 @@ t.test('the access rule: a gateway model without its own evidence is UNVERIFIED'
     assert.strictEqual(modelCatalog.offerAccessOf(plain, row(), now), 'AUTHORIZED_WHOLESALE', 'an ordinary provider is unchanged');
     assert.strictEqual(modelCatalog.offerAccessOf({ ...gw, provider_access: 'RESTRICTED' }, row({ access_evidence: EVIDENCE }), now), 'RESTRICTED',
         'model evidence never raises a provider that may not be resold');
+    // The gateway is who the record calls, whatever its key: Live's `shared` record with AI_PROVIDER=openrouter, a second
+    // OpenRouter account under its own key, Cloudflare's OpenAI-compatible endpoint under another key.
+    const sharedOr = { ...plain, key: 'shared', base_url: 'http://127.0.0.1:9/v1', metadata: { provider_name: 'openrouter' } };
+    assert.strictEqual(modelCatalog.offerAccessOf(sharedOr, row(), now), 'UNVERIFIED', 'shared pointed at OpenRouter');
+    assert.strictEqual(modelCatalog.offerAccessOf(sharedOr, row({ access_evidence: EVIDENCE }), now), 'AUTHORIZED_WHOLESALE', 'shared on OpenRouter, with evidence');
+    assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, key: 'or-team', base_url: 'https://openrouter.ai/api/v1' }, row(), now), 'UNVERIFIED', 'OpenRouter by its host');
+    assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, key: 'workers-ai', base_url: 'https://api.cloudflare.com/client/v4/accounts/a/ai/v1' }, row(), now), 'UNVERIFIED', 'Cloudflare by its host');
+    assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, key: 'shared', base_url: 'https://api.openai.com/v1', metadata: { provider_name: 'openai' } }, row(), now),
+        'AUTHORIZED_WHOLESALE', 'shared on a direct provider is unchanged');
+    // A day that does not exist is no day the page was read.
+    assert.strictEqual(modelCatalog.offerAccessOf(gw, row({ access_evidence: { ...EVIDENCE, checked: '2026-02-30' } }), now), 'UNVERIFIED', 'no such day');
+    assert.strictEqual(modelCatalog.offerAccessOf(gw, row({ access_evidence: { ...EVIDENCE, checked: '2024-02-29' } }), now), 'AUTHORIZED_WHOLESALE', 'a leap day is a day');
     // The model list says available only where the API answers.
     assert.strictEqual(modelCatalog.entryOf(row(), gw).availability, 'unavailable');
     assert.strictEqual(modelCatalog.entryOf(row({ access_evidence: EVIDENCE }), gw).availability, 'available');
 });
 
 t.test('boot: a gateway with resale access and two models, one with evidence', async () => {
-    h = await boot({ env: { AI_MODEL_CATALOG: '1', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_LOCAL_LLM_URL: '' } });
     upstream = { calls: [] };
     const server = http.createServer((req, res) => {
         let raw = '';
@@ -51,7 +62,8 @@ t.test('boot: a gateway with resale access and two models, one with evidence', a
         req.on('end', () => {
             let model = null;
             try { model = JSON.parse(raw).model; } catch { /* not JSON */ }
-            upstream.calls.push(model);
+            // Only a completion counts as a call; a model list or a key check from a background job does not.
+            if (req.method === 'POST') upstream.calls.push(model);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ id: 'x', object: 'chat.completion', created: 1, model,
                 choices: [{ index: 0, message: { role: 'assistant', content: 'gateway answered' }, finish_reason: 'stop' }],
@@ -60,6 +72,9 @@ t.test('boot: a gateway with resale access and two models, one with evidence', a
     });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     upstream.server = server;
+    // Live's shared key pointed at OpenRouter (AI_PROVIDER=openrouter), served here by the same stub upstream.
+    h = await boot({ env: { AI_MODEL_CATALOG: '1', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_LOCAL_LLM_URL: '',
+        AI_PROVIDER: 'openrouter', AI_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, AI_MODEL: 'acme/shared-model' } });
     const made = await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
         key: 'gw', kind: 'openai', base_url: `http://127.0.0.1:${server.address().port}/v1`, auth_mode: 'none',
         capabilities: ['chat', 'complete', 'json'], default_model: 'listed', provider_access: 'AUTHORIZED_WHOLESALE',
@@ -134,6 +149,21 @@ t.test('recording the evidence on the model opens it to outside callers', async 
     assert.deepStrictEqual(upstream.calls.slice(before), ['listed']);
     const { called } = await poolAsk({ key: 'gate.gw-pool', body: { capability: 'chat' } }, { requesterType: 'user' });
     assert.deepStrictEqual(called, ['listed'], 'the pool now routes a person to it');
+});
+
+t.test('Live\'s shared key on OpenRouter is a gateway too: its model needs its own evidence', async () => {
+    // The owner raises the shared record (its seed has no access) to resale; its seeded model row has no evidence.
+    const raised = await request(h.base, 'PATCH', '/api/v1/providers/shared', { tok: service, body: { provider_access: 'AUTHORIZED_WHOLESALE' } });
+    assert.strictEqual(raised.status, 200, raised.text);
+    const pinned = { key: 'gate.shared-or', body: { primary: { provider: 'shared', model: 'acme/shared-model' } } };
+    const refused = await poolAsk(pinned, { requesterType: 'user' });
+    assert.deepStrictEqual(refused.called, [], 'a person\'s API call was resold an OpenRouter model with no evidence of its own');
+    const entry = refused.explain && refused.explain.candidates.find((c) => c.provider === 'shared');
+    assert.match(String(entry && entry.excluded_reason), /needs its own access evidence/, JSON.stringify(refused.explain));
+    assert.deepStrictEqual((await poolAsk(pinned, { requesterType: 'service' })).called, ['acme/shared-model'], 'OpenVibe\'s own service still uses it');
+    const patched = await request(h.base, 'PATCH', '/api/v1/models/shared/acme%2Fshared-model', { tok: service, body: { metadata: { access_evidence: EVIDENCE } } });
+    assert.strictEqual(patched.status, 200, patched.text);
+    assert.deepStrictEqual((await poolAsk(pinned, { requesterType: 'user' })).called, ['acme/shared-model'], 'with its evidence a person reaches it');
 });
 
 t.test('shutdown', async () => {

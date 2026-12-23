@@ -109,11 +109,11 @@ These are the lowest prices confirmed among the listed provider-owned source pag
 2. **Managed resale is blocked by default**. Only `OWN_DEPLOYMENT` and `AUTHORIZED_WHOLESALE` (with executed agreement) may be used for paid managed routes. `CUSTOMER_BYOK` is allowed where the customer is billed directly by the upstream.
 3. **Unknown providers** are listed as `UNVERIFIED`. Before enabling any paid forwarding, obtain current terms, an executed commercial agreement, and legal review.
 4. The comparison above records the lowest confirmed list price from provider-owned pages; these are not resale quotes. Managed prices still follow the accepted model price plus the owner-set markup, and commercial eligibility stays gated by `access_mode`.
-5. **A gateway's access is per model** (2026-12-23). OpenRouter and Cloudflare (by key or kind), and any provider whose
-   metadata says `access_per_model: true`, resell other companies' models under each one's own terms. Their
+5. **A gateway's access is per model** (2026-12-23). OpenRouter and Cloudflare (by key, kind, base URL host, or the
+   `shared` record's `AI_PROVIDER`), and any provider whose metadata says `access_per_model: true`, resell other companies' models under each one's own terms. Their
    `provider_access` covers only the models whose row carries its own evidence,
-   `metadata.access_evidence: { "source": "https://…", "checked": "YYYY-MM-DD" }` (an https page read on a day not in
-   the future), recorded with `PATCH /api/v1/models/:provider/:model`. Any other gateway model counts as `UNVERIFIED`:
+   `metadata.access_evidence: { "source": "https://…", "checked": "YYYY-MM-DD" }` (an https page read on a real day not
+   in the future), recorded with `PATCH /api/v1/models/:provider/:model`. Any other gateway model counts as `UNVERIFIED`:
    the model list shows it unavailable and, with `AI_MODEL_CATALOG` on, the router never sends an outside caller to it, with the reason
    "needs its own access evidence" in the explain. OpenVibe's own services keep using it (integrated use, not resale).
    Evidence never raises a provider that is `RESTRICTED`, `CUSTOMER_BYOK` or `UNVERIFIED`.

@@ -65,8 +65,14 @@ const managedAccessAllowed = (provider) => MANAGED_ACCESS.includes(accessOf(prov
  * with the gateway lets the network resell only the models that carry their own evidence.
  */
 const GATEWAYS = new Set(['openrouter', 'cloudflare']);
+// The gateway is who the record calls, not what the record is named: the seeded `shared` record with
+// AI_PROVIDER=openrouter, or a record under another key whose base URL is OpenRouter's or Cloudflare's, is that gateway.
+const GATEWAY_HOSTS = /(^|\.)(openrouter\.ai|cloudflare\.com)$/i;
+const hostOf = (url) => { try { return new URL(String(url || '')).hostname; } catch { return ''; } };
 const perModelAccess = (provider) => Boolean(provider) && (GATEWAYS.has(provider.key) || GATEWAYS.has(provider.kind)
-    || Boolean(provider.metadata && provider.metadata.access_per_model === true));
+    || Boolean(provider.metadata && provider.metadata.access_per_model === true)
+    || GATEWAY_HOSTS.test(hostOf(provider.base_url))
+    || GATEWAYS.has((require('./upstream').upstreamOf(provider) || {}).key));
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 /**
  * The evidence one model row carries for its own access (metadata.access_evidence: { source, checked }): an https page
@@ -79,7 +85,8 @@ function accessEvidenceOf(row, now = Date.now()) {
     try { url = new URL(String(e.source || '')); } catch { return null; }
     if (url.protocol !== 'https:' || !DAY.test(String(e.checked || ''))) return null;
     const at = Date.parse(`${e.checked}T00:00:00Z`);
-    if (!Number.isFinite(at) || at > now) return null;
+    // A day that does not exist (2026-02-30) is not a day anybody read the page.
+    if (!Number.isFinite(at) || new Date(at).toISOString().slice(0, 10) !== String(e.checked) || at > now) return null;
     return { source: url.href, checked: String(e.checked) };
 }
 /** The access of one offer: the provider's, except a gateway model without its own evidence stays UNVERIFIED. */
