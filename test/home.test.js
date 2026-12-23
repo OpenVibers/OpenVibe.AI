@@ -53,7 +53,7 @@ t.test('boot with the public origin as BASE_URL', async () => {
 t.test('the home: a browser is sent to Exchange, curl still gets the API index', async () => {
     const r = await moved('/', '/');
     assert.match(r.headers.get('vary'), /\bAccept\b/i);
-    assert.match(r.headers.get('cache-control'), /^public, max-age=300$/);
+    assert.match(r.headers.get('cache-control'), /^public, max-age=120, stale-while-revalidate=3600$/);
     for (const accept of [undefined, '*/*', 'application/json', 'text/plain']) {
         const text = await request(h.base, 'GET', '/', { headers: accept ? { Accept: accept } : {} });
         assert.strictEqual(text.status, 200, String(accept));

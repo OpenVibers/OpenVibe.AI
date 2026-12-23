@@ -1496,14 +1496,14 @@ function routes() {
     return [...Object.entries(PATHS).flatMap(([p, item]) => Object.keys(item).map((method) => `${method.toUpperCase()} ${MOUNT}${p}`)), ...Object.entries(searchPaths).flatMap(([p, item]) => Object.keys(item).map(method => `${method.toUpperCase()} ${p}`))].sort();
 }
 
-/** Serve GET /openapi.json here; GET /api/v1/openapi.json redirects to it (308). */
+/**
+ * Serve GET /openapi.json here, and the same bytes at /openapi.<hash>.json for a year (server/agent-files.js);
+ * GET /api/v1/openapi.json redirects to it (308).
+ */
 function mount(app, document = openapi()) {
-    const send = (_req, res) => {
-        res.set('Cache-Control', 'public, max-age=300');
-        res.type('application/json; charset=utf-8').send(JSON.stringify(document));
-    };
-    app.get('/openapi.json', send);
+    const served = require('./agent-files').mountDocument(app, '/openapi.json', document);
     app.get('/api/v1/openapi.json', (_req, res) => res.redirect(308, '/openapi.json'));
+    return served;
 }
 
 module.exports = { openapi, routes, mount, MOUNT };
