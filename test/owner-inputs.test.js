@@ -266,6 +266,15 @@ t.test('a locked saved key keeps what was tested and its revision together in th
     assert.ok(r.body.message.includes(`(the value from the server's settings file, KEYTEST_API_KEY) The key saved in Setup (revision ${revision}) does not open`), r.body.message);
 });
 
+t.test('a locked saved key stays Not working on Setup\'s dot when the settings file key behind it cannot be checked for free', async () => {
+    keytestAnswer = 'open';
+    let r;
+    try { r = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key'); } finally { keytestAnswer = null; }
+    assert.strictEqual(r.status, 200, r.text);
+    assert.deepStrictEqual([r.body.ok, r.body.state, r.body.authorization, r.body.setup.current.value], [false, 'not_working', 'unknown', 'locked'], r.text);
+    assert.strictEqual(r.body.ok === true ? 'connected' : 'not_working', 'not_working');
+});
+
 t.test('a locked saved key with no settings file key behind it is answered with its revision, not as not set', async () => {
     const revision = badAt;
     const fileKey = h.env.KEYTEST_API_KEY;
@@ -287,11 +296,10 @@ t.test('removing the panel key falls back to the settings file', async () => {
     assert.strictEqual(providerSecret(await h.registry.getProvider('keytest'), h.env), ENV_KEY);
 });
 
-t.test('accepted, refused and unknown stay apart: a timeout, a 429 or a key any key opens is unknown, neither working nor refused', async () => {
+t.test('accepted, refused and unknown stay apart: a timeout or a 429 is unknown, neither working nor refused', async () => {
     const cases = [
         [429, /^Key Test is limiting requests right now \(429\)/],
         ['timeout', /^Key Test it did not answer within 10 seconds\./],
-        ['open', /^Key Test lists 2 models, but to anyone: nothing free tells whether this key works\./],
     ];
     for (const [answer, says] of cases) {
         keytestAnswer = answer;
@@ -310,6 +318,27 @@ t.test('accepted, refused and unknown stay apart: a timeout, a 429 or a key any 
     const r = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key');
     assert.deepStrictEqual([r.body.ok, r.body.state, r.body.authorization], [true, 'connected', 'accepted'], 'the same key, answered, is accepted');
     assert.ok(logs.some((line) => /\[config\] test ai\.provider_keys keytest\.key: unknown$/.test(line)), 'the log names the unknown outcome');
+});
+
+/** What Network's Setup row shows for a test answer: it keeps only ok (as passed) and the message (setup.js keyRow). */
+const setupDot = (body) => (body.ok === true ? 'connected' : 'not_working');
+
+t.test('a key nothing free can check is unknown but keeps ok, so Setup\'s dot (which reads only ok) never shows it Not working', async () => {
+    const pool = require('../server/providers/pool-providers');
+    const cases = [
+        ['open', null, /^Key Test lists 2 models, but to anyone: nothing free tells whether this key works\./],
+        [null, 'only a paid call would tell', /^Saved\. Key Test has no free way to check a key: only a paid call would tell\./],
+    ];
+    for (const [answer, noFreeCheck, says] of cases) {
+        keytestAnswer = answer;
+        if (noFreeCheck) pool.byKey.set('keytest', { key: 'keytest', no_free_check: noFreeCheck });
+        let r;
+        try { r = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key'); } finally { keytestAnswer = null; pool.byKey.delete('keytest'); }
+        assert.strictEqual(r.status, 200, r.text);
+        assert.deepStrictEqual([r.body.ok, r.body.state, r.body.authorization, setupDot(r.body)], [true, 'unknown', 'unknown', 'connected'], `${answer || noFreeCheck}: ${r.text}`);
+        assert.match(r.body.message, says);
+        assert.ok(r.body.message.includes('Unknown: the key was neither accepted nor refused.'), r.body.message);
+    }
 });
 
 t.test('on a plain model list, 402 is an accepted key on an empty account (Connected) and any other 4xx proves nothing', async () => {

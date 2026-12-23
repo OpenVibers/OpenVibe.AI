@@ -17,7 +17,9 @@
  *       list that answers neither 2xx, 402 nor 401/403 proves nothing), availability { state: available | limited | unavailable | unknown, reason } and
  *       setup { active_revision, current: { revision, value }, staged }, and its message ends with the same in words,
  *       within the 300 characters Network's Setup keeps. Its state is connected, not_working or unknown (the key was
- *       neither accepted nor refused), and ok is true only when connected. A key saved in Setup that does not open,
+ *       neither accepted nor refused), and ok is true only when connected, or when unknown because nothing free can
+ *       check the key (Network's Setup reads only ok, so such a key is not shown Not working, as before); a timeout, a
+ *       429, a 5xx or another 4xx stays ok false. A key saved in Setup that does not open,
  *       with no settings-file key behind it, is answered 200 not_working with its revision, not 409 config.not_set.
  *
  * Every test makes one cheap authenticated read: the provider's model list, the GPU marketplace's account or
@@ -405,8 +407,9 @@ async function availabilityOf(provider, { pool, registry }) {
  * when the settings file's key behind it is accepted: that one is named as what was tested instead.
  * authorization is accepted, refused or unknown, three outcomes kept apart: refused only when the provider refused
  * the key; unknown for a timeout, a 429, no answer, or a provider that answers any key alike or has no free check.
- * state follows it (connected | not_working | unknown) and ok is true only for connected, so an answer that proves
- * nothing is never reported as working, nor as a refused key. `lines` are in the order they matter: the first (which
+ * state follows it (connected | not_working | unknown), never connected for an answer that proves nothing. ok is what
+ * Network's Setup dot reads: true for connected, and for an unknown that no free check can ever settle (the hook's ok
+ * before plan 35), false otherwise, so a refused or locked key is never reported as working. `lines` are in the order they matter: the first (which
  * value and revision were tested) is the one the Setup line must never lose.
  */
 function providerKeyReport(name, { ok, unproven, authorization, source, state }) {
@@ -427,8 +430,12 @@ function providerKeyReport(name, { ok, unproven, authorization, source, state })
     if (a.state === 'unknown') lines.push(`Whether routing can use ${name} now is unknown: ${a.reason}.`);
     else if (a.state !== 'available') lines.push(`Routing ${a.state === 'limited' ? 'uses only part of' : 'skips'} ${name} now: ${a.reason}.`);
     const outcome = !source || state.saved === 'locked' || verdict === 'refused' ? 'not_working' : verdict === 'accepted' && ok ? 'connected' : 'unknown';
+    // Network's Setup reads only ok (ai-config-proxy.js records it as passed; a failed one is the row's Not working
+    // dot). A key that nothing free can check (no free check, or a model list any key opens) keeps the ok the hook
+    // always gave it, so a good key there is never shown Not working (12-06, Parallel); its state stays unknown.
+    const blind = outcome === 'unknown' && Boolean(unproven) && Boolean(ok);
     return {
-        ok: outcome === 'connected',
+        ok: outcome === 'connected' || blind,
         state: outcome,
         line: lines.join(' '),
         lines,
