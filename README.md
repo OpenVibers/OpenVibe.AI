@@ -839,7 +839,8 @@ data policy), `exchange_chat` (one completion on the person's allowance, or thei
 `queries` merged and deduplicated, `output` results/answer/structured, sites and a date; each result names the engines
 that agreed and carries the passage that answers, and the receipt names any call the budget left out),
 `exchange_fetch` (one public https page as text, cut at 60,000 characters), `exchange_contents` (up to 20 pages at
-once: text, key passages, summaries, links, a past version), `exchange_research` (instructions in, a cited report or a
+once: text, key passages, summaries, links, a past version), `exchange_find` (what a link, a photo or a few words are
+about: the facts by profile, each with the pages that say so, confirmed or reported), `exchange_research` (instructions in, a cited report or a
 filled schema out; it waits up to `wait_s`, else answers the run's id to read later with `{ id }`), `exchange_list`
 (a list found on the web or given as `candidates`, each checked against conditions with its sources, columns filled;
 waits the same way) and `exchange_usage` (the person's own
