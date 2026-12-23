@@ -12,6 +12,7 @@
  *   - moderation follows OpenVibe policy: profanity is allowed; threats, minors and doxxing are not
  */
 const { SOURCES, CITES, GAPS, IMAGE } = require('./common-schemas');
+const { POSTPROCESS: UNKNOWNS } = require('./product-unknowns');
 
 const STR = (n) => ({ type: 'string', maxLength: n });
 const OBJ = (props, required) => ({ type: 'object', additionalProperties: false, required: required || Object.keys(props), properties: props });
@@ -425,7 +426,8 @@ const workflows = [
 ].map(w => ({
     cache_mode: 'private',
     ...w,
-    steps: w.steps || [{ kind: 'llm', template: w.key, operation: w.key === 'moderation.classify' || w.key === 'rent.screen_listing' ? 'classify' : 'generate', output: 'json', prepare: 'sources', cite: true, params: { max_tokens: 2400, temperature: 0.3 } }],
+    steps: w.steps || [{ kind: 'llm', template: w.key, operation: w.key === 'moderation.classify' || w.key === 'rent.screen_listing' ? 'classify' : 'generate', output: 'json', prepare: 'sources', cite: true,
+        ...(UNKNOWNS[w.key] ? { postprocess: w.key } : {}), params: { max_tokens: 2400, temperature: 0.3 } }],
     metadata: { draft: true, seed: true, ...(w.metadata || {}) },
 }));
 
