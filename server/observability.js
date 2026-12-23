@@ -153,6 +153,17 @@ function registerAiGauges(registry, { runs, registry: ai, pool, balance = null, 
             return (rows || []).map((r) => ({ labels: { provider: r.provider_key, class: r.failure_class }, value: Number(r.count) || 0 }));
         },
     });
+    // Plan 241 (next): the router's usage reads since this process started, and how many a usage cache of each length
+    // would have skipped (AI_ROUTING_USAGE_CACHE_MS): rereads{within="5s"} over reads{result="read"} is what 5000 saves.
+    const usageStats = () => (pool && typeof pool.usageReadStats === 'function' ? pool.usageReadStats() : []);
+    registry.gauge({
+        name: 'ai_routing_usage_reads_total', help: 'Usage reads made by routing (state: provider states, allowance: free allowances), by result; cached counts provider totals answered from memory', labelNames: ['kind', 'result'],
+        collect: () => usageStats().flatMap((u) => ['read', 'failed', 'cached'].map((result) => ({ labels: { kind: u.kind, result }, value: u[result === 'read' ? 'reads' : result] }))),
+    });
+    registry.gauge({
+        name: 'ai_routing_usage_rereads_total', help: 'Routing usage reads a usage cache of this length would have skipped: every total in them read as recently, with no run recorded since', labelNames: ['kind', 'within'],
+        collect: () => usageStats().flatMap((u) => Object.entries(u.rereads).map(([within, value]) => ({ labels: { kind: u.kind, within }, value }))),
+    });
     registry.gauge({
         name: 'ai_provider_credentials_missing', help: 'Active providers whose secret reference does not resolve (1 = missing)', labelNames: ['provider'],
         collect: async () => (await providerView(ai, pool)).filter(p => p.credentials !== 'not_required').map(p => ({ labels: { provider: p.key }, value: p.credentials === 'missing' ? 1 : 0 })),
