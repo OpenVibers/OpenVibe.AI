@@ -284,10 +284,18 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
             locked = await mgr.lockedMargin({ type: 'user', id: row.subject }, 'ai.gpu').catch(() => null);
             if (locked != null && locked < markup) markup = Math.max(0, Math.trunc(locked));
         }
-        // Their prices could not be read (or name no GPU margin): the hold still never goes above the book's current
-        // ai.gpu margin, so a setting left above the book is not charged. No book row or no answer: the setting.
-        if (markup > 0 && locked == null && priceBook && typeof priceBook.ceiling === 'function') {
-            const top = await priceBook.ceiling('ai.gpu').catch(() => null);
+        // Their prices could not be read (or name no GPU margin): the hold still never goes above the book's ai.gpu
+        // margin (the one in force, or the last one read when Billing's list fails now), so a setting left above the
+        // book is not charged. No book row: the setting. No book ever read: nothing is held and nothing rented, since
+        // no one confirmed the margin.
+        if (markup > 0 && locked == null && priceBook && typeof priceBook.bound === 'function') {
+            let top;
+            try {
+                top = await priceBook.bound('ai.gpu');
+            } catch (err) {
+                log.warn && log.warn(`[own-endpoints] ${row.id}: the GPU margin could not be checked against Billing's price book: ${err && err.message}`);
+                throw new AiError(503, 'billing.unavailable', 'Your prices could not be read from Billing, so nothing was held and no GPU was rented. Try again in a minute.');
+            }
             if (top != null && top >= 0 && top < markup) {
                 log.warn && log.warn(`[own-endpoints] ${row.id}: the GPU margin ${markup} % is above the price book's ${top} %; the hold uses ${Math.trunc(top)} %`);
                 markup = Math.max(0, Math.trunc(top));
