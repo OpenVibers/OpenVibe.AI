@@ -54,8 +54,11 @@ function speechRouter({ runs, auth, config, presets = null, receipts = null, db 
         if (b.max_cost_usd != null) input.max_cost_usd = b.max_cost_usd;
         let body = { workflow: 'ai.speak', input, idempotency_key: req.get('idempotency-key') || undefined };
         // A first-party service naming the person it acts for (the runs API's on_behalf_of). An app run is its
-        // project's and never names a person, as on the runs API.
-        if (b.on_behalf_of != null) body = { ...body, on_behalf_of: b.on_behalf_of };
+        // project's and never names a person, as on the runs API: in the body's top level or in x_openvibe.
+        if (b.on_behalf_of != null) {
+            if (req.principal.kind === 'app') return openaiError(res, 403, 'an app run is attributed to its project, never to a person', 'capability.denied');
+            body = { ...body, on_behalf_of: b.on_behalf_of };
+        }
         const obo = b.x_openvibe && typeof b.x_openvibe === 'object' ? b.x_openvibe.on_behalf_of : undefined;
         if (obo !== undefined) {
             if (req.principal.kind === 'app') return openaiError(res, 403, 'an app run is attributed to its project, never to a person', 'capability.denied');

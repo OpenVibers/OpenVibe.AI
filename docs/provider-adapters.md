@@ -138,4 +138,18 @@ speak in every region. The pool records that refusal as a skip (`skip_reason` `r
 so it is never counted as a Polly request, error, failure or evidence sample. The console's key check binds Polly to
 its regional origin (`https://polly.{AI_POLLY_REGION}.amazonaws.com`, the host SigV4 signs) rather than the seeded
 `https://polly.amazonaws.com`, and still refuses any other origin; a region that is not a region name binds none. `test/speech-voice-delivery.test.js` sends every Google and Polly voice id through the route
-to local fakes and checks that each reaches the provider as its own voice.
+to local fakes and checks that each reaches the provider as its own voice and that the audio returned is the audio
+that voice spoke.
+
+The region check also comes before any stand-in. When the pinned voice has no usable offer for another reason (an open
+circuit, no key), the speech step asks the voice's own adapter (`pool.refuses`) first: a voice the region lacks is
+refused with the same 503 on `/v1/audio/speech` and `ai.speak`, and the caller's text is never sent to Gemini or
+another provider. A voice the region has still gets the same-gender Gemini stand-in, said in `stand_in`.
+
+`response_format: "wav"` is a WAV file from every provider. Polly's `pcm` (asked at `SampleRate` 16000) and
+ElevenLabs' `pcm_44100` are headerless 16-bit mono samples, so the adapter adds the 44-byte RIFF header at the rate
+it asked for; Google's `LINEAR16` and Gemini's answers already come as WAV.
+
+An app's speech run is its project's: `on_behalf_of`, at the top level or in `x_openvibe`, is refused with 403
+`capability.denied` for an app token, on this route and in `runs.create` for every route that forwards the field
+(`test/speech-on-behalf-of.test.js`).

@@ -179,6 +179,10 @@ const FORMATS = {
     ogg_opus: { google: 'OGG_OPUS', polly: 'ogg_vorbis', elevenlabs: 'opus_48000_128', mime: 'audio/ogg' },
     wav: { google: 'LINEAR16', polly: 'pcm', elevenlabs: 'pcm_44100', mime: 'audio/wav' },
 };
+// "wav" from Polly (pcm) and ElevenLabs (pcm_44100) is headerless 16-bit mono PCM: the adapter adds the RIFF header at
+// the rate it asked for, so the bytes labelled audio/wav are a WAV file. Google's LINEAR16 already carries one.
+const POLLY_PCM_RATE = 16000;
+const ELEVEN_PCM_RATE = 44100;
 
 const payoffOf = (err, def) => { throw err instanceof ProviderError ? err : new ProviderError(def, { code: 'provider.unreachable' }); };
 
@@ -319,7 +323,8 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         // The pool skips such a voice before dispatch (refuses below); a direct caller is still never sent to Polly with it.
         const refusal = pollyRefusal(entry.id, env);
         if (refusal) throw new ProviderError(refusal, { code: 'provider.unsupported' });
-        const body = JSON.stringify({ OutputFormat: f.polly, Text: text, TextType: 'text',
+        const pcm = f.polly === 'pcm';
+        const body = JSON.stringify({ OutputFormat: f.polly, ...(pcm ? { SampleRate: String(POLLY_PCM_RATE) } : {}), Text: text, TextType: 'text',
             VoiceId: entry.voiceId, Engine: entry.engine, ...(entry.locale ? { LanguageCode: entry.locale } : {}) });
         const { host, headers } = pollyHeaders({ region, accessKey: apiKey, secretKey: secret, body });
         const ctrl = new AbortController();
@@ -331,7 +336,8 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             const buf = Buffer.from(await res.arrayBuffer());
             if (!res.ok) throw new ProviderError(`polly HTTP ${res.status}: ${buf.toString('utf8').slice(0, 300)}`,
                 { status: res.status, code: res.status === 429 ? 'provider.rate_limited' : res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http' });
-            return { audio: buf, mimeType: f.mime };
+            // An empty answer stays empty (the step refuses it as no audio), never a header without samples.
+            return { audio: pcm && buf.length ? wavFromPcm(buf, POLLY_PCM_RATE) : buf, mimeType: f.mime };
         } catch (err) {
             if (err instanceof ProviderError) throw err;
             payoffOf(err, `polly request failed: ${String((err && err.message) || err).slice(0, 200)}`);
@@ -402,7 +408,8 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             const raw = await res.text().catch(() => '');
             throw new ProviderError(`elevenlabs HTTP ${res.status}: ${raw.slice(0, 300)}`, { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http' });
         }
-        return { audio: Buffer.from(await res.arrayBuffer()), mimeType: f.mime };
+        const audio = Buffer.from(await res.arrayBuffer());
+        return { audio: f.elevenlabs === 'pcm_44100' && audio.length ? wavFromPcm(audio, ELEVEN_PCM_RATE) : audio, mimeType: f.mime };
     }
 
     /**

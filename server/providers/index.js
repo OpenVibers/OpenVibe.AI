@@ -2885,7 +2885,18 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, stats, statFor, candidates, machines, routingEvidence };
+    /**
+     * What the provider's adapter refuses before any call ({ reason, message }), or null: a Polly voice whose engine the
+     * configured region does not offer. The speech step asks it before choosing a stand-in voice, so a refusal is never
+     * answered by another provider in another voice, whatever the circuit or key state that made the pin unusable.
+     */
+    async function refuses(providerKey, operation, req) {
+        const entry = await adapter(providerKey).catch(() => null);
+        const a = entry && entry.adapter;
+        return a && typeof a.refuses === 'function' ? a.refuses(operation, req) || null : null;
+    }
+
+    return { adapter, refuses, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, stats, statFor, candidates, machines, routingEvidence };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };
