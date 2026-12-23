@@ -349,7 +349,8 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
         if (!res.ok) {
             await db.prepare('UPDATE own_endpoints SET status = ?, error = ?, updated_at = ? WHERE id = ?')
                 .run('refused', String(res.reason || 'it could not start').slice(0, 400), at(now()), row.id);
-            await releaseHold(row, 'the endpoint did not start');
+            // The hold may have been taken during this start (takeHold writes it to the row, not to `row`): read it back.
+            await releaseHold((await rowById(row.id)) || row, 'the endpoint did not start');
             return res;
         }
         const inst = res.instance;

@@ -159,6 +159,17 @@ function createGpuProvisioner({
         };
     }
 
+    /**
+     * The owner's settings again, right before a hold or a rent: a refusal when rentals were switched to
+     * quotes only or off since the launch began, else null. The cap is checked again under the budget lock.
+     */
+    function stillAllowed() {
+        const cur = config();
+        if (cur.dry_run) return { ok: false, code: 'gpu.dry_run', reason: 'GPU rentals are in quote-only mode' };
+        if (!cur.enabled) return { ok: false, code: 'gpu.off', reason: cur.reason };
+        return null;
+    }
+
     /** The adapter of a marketplace, or null when it is not usable. */
     function adapterFor(marketplace, cfg, { allowNoKey = false } = {}) {
         const policy = currentPolicies.get(marketplace) || null;
@@ -497,6 +508,9 @@ function createGpuProvisioner({
 
         // 2b. the payer's hold, for a person's own endpoint: taken before the marketplace is called, so an
         //     instance never runs that the person cannot pay for.
+        // The owner may switch to quotes only, or lower the cap, while the search and the hold wait: ask again.
+        const changed = stillAllowed();
+        if (changed) return changed;
         if (beforeCreate) {
             try {
                 await beforeCreate({ offer, hourly, reserved, maxMinutes, marketplace });
@@ -513,8 +527,11 @@ function createGpuProvisioner({
         try {
             await db.tx(async (tdb) => {
                 await tdb.maybe('SELECT id FROM gpu_budget_lock WHERE id=1 FOR UPDATE');
+                const changedNow = stillAllowed();
+                if (changedNow) throw new AiError(409, changedNow.code, changedNow.reason);
                 const latest = await moneySummary(tdb);
-                if (latest.committed_nano + reserved > cap) throw new AiError(409, 'gpu.cap', 'the monthly cap has no room for another reservation');
+                const capNow = config().cap_nano;
+                if (latest.committed_nano + reserved > (capNow < cap ? capNow : cap)) throw new AiError(409, 'gpu.cap', 'the monthly cap has no room for another reservation');
                 const unknown = await tdb.prepare("SELECT id FROM gpu_instances WHERE (status='starting' AND remote_id IS NULL AND error IS NOT NULL) OR status='orphan' LIMIT 1").get();
                 if (unknown) throw new AiError(409, 'gpu.uncertain', 'an unknown provisioning outcome or orphan must be reconciled first');
         await tdb.prepare(`INSERT INTO gpu_instances (id, model_key, provider_key, marketplace, offer_id, remote_id, status, endpoint, month,
@@ -539,7 +556,7 @@ function createGpuProvisioner({
             });
             });
         } catch (err) {
-            if (err.code === 'gpu.cap' || err.code === 'gpu.uncertain') return { ok: false, code: err.code, reason: err.message };
+            if (['gpu.cap', 'gpu.uncertain', 'gpu.dry_run', 'gpu.off'].includes(err.code)) return { ok: false, code: err.code, reason: err.message };
             throw err;
         }
         await audit(actor, 'gpu.placement', 'gpu_instance', id, { strategy, job_class, checkpoint: ckpt, interruptible: Boolean(offer.interruptible), marketplace, offer_id: offer.id, reasons: quote.reasons, base_hourly_nano: baseHourly.toString(), extra_hourly_nano: cfg.extra_hourly_nano.toString(), hourly_nano: hourly.toString() });
