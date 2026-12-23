@@ -264,6 +264,11 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
         // The Setup tab's Test button (owner-setup design): one cheap authenticated read with the stored key, an answer
         // in one line, never the key (server/owner-inputs.js). Before the config routes, so a Shared
         // release with its own test hook never shadows this one.
+        // The owner's saved endpoints (provider_controls, the rows the pool's adapter() reads one by one), for cap_control.
+        const capControls = (() => {
+            let owner = null;
+            return async () => (owner || (owner = require('./owner-config').createOwnerConfig({ db, registry, clock }))).controls();
+        })();
         app.use(ownerInputs.testRoute({
             guard: auth.requireCap(CAPS.configManage),
             log,
@@ -316,9 +321,12 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
                     // Plan item 36: a working account is not cap coverage. The answer says whether any AI provider
                     // sends calls to it, so a spend cap in AI could hold it at all (server/setup/account-caps.js).
                     const out = await ownerInputs.testAccountKey(found.account, value, { fetchImpl, parts: found.parts });
+                    // The pool calls a provider at the owner's saved endpoint when there is one (provider_controls), so
+                    // both are read; either read failing is unknown, never "none".
                     const providers = await registry.listProviders().catch(() => null);
-                    if (!providers) return { ...out, cap_control: { state: 'unknown', providers: [], message: 'AI could not read its providers, so it cannot say whether any spend cap in AI covers this account.' } };
-                    const cap = accountCapControl(found.account, providers);
+                    const controls = providers ? await capControls().catch(() => null) : null;
+                    if (!providers || !controls) return { ...out, cap_control: { state: 'unknown', providers: [], message: 'AI could not read its providers, so it cannot say whether any spend cap in AI covers this account.' } };
+                    const cap = accountCapControl(found.account, providers, controls);
                     return { ...out, message: out.ok ? `${out.message} ${cap.note}` : out.message, cap_control: { state: cap.state, providers: cap.providers, message: cap.message } };
                 }
                 if (found.host) {
