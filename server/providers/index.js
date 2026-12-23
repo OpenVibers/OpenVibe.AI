@@ -2889,9 +2889,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * What the provider's adapter refuses before any call ({ reason, message }), or null: a Polly voice whose engine the
      * configured region does not offer. The speech step asks it before choosing a stand-in voice, so a refusal is never
      * answered by another provider in another voice, whatever the circuit or key state that made the pin unusable.
+     * A lookup that fails (a database read of the provider row) is thrown, never read as "no refusal": that answer would
+     * send the text to the stand-in.
      */
     async function refuses(providerKey, operation, req) {
-        const entry = await adapter(providerKey).catch(() => null);
+        const entry = await adapter(providerKey);
         const a = entry && entry.adapter;
         return a && typeof a.refuses === 'function' ? a.refuses(operation, req) || null : null;
     }

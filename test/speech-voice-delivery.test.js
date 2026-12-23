@@ -238,6 +238,35 @@ t.test('with Polly\'s circuit open on a route with Gemini\'s voices, a voice the
     assert.ok(!gemini.requests.some((x) => JSON.stringify(x.body).includes('private words')), 'Gemini never saw the text');
 });
 
+t.test('a provider lookup that fails at the region check is an error, never "no refusal": the text does not go to Gemini', async () => {
+    // Same state as above: us-east-2, Polly's circuits open, Gemini's voices on the route. The pin fails with
+    // ai.model_unavailable; the next read of Polly's provider row (the region check's) fails once, as a database read can.
+    const execute = h.pool.execute;
+    const getProvider = h.registry.getProvider;
+    let failNext = false;
+    let failed = 0;
+    h.pool.execute = async (...args) => {
+        try { return await execute(...args); } catch (err) { if (err && err.code === 'ai.model_unavailable') failNext = true; throw err; }
+    };
+    h.registry.getProvider = async (key) => {
+        if (failNext && key === 'polly') { failNext = false; failed++; throw new Error('connection terminated unexpectedly'); }
+        return getProvider(key);
+    };
+    const before = gemini.requests.length;
+    let r;
+    try {
+        r = await speak(h.base, { model: 'tts-1', input: 'words for Joanna only', voice: 'pl_joanna_neural' });
+    } finally {
+        h.pool.execute = execute;
+        h.registry.getProvider = getProvider;
+    }
+    assert.strictEqual(failed, 1, 'the region check read Polly\'s row, and that read failed');
+    assert.ok(r.status >= 500, `the failed check is an error, not a stand-in: ${r.status} ${r.text.slice(0, 300)}`);
+    assert.notStrictEqual(r.type, 'audio/wav', 'no audio');
+    assert.strictEqual(gemini.requests.length, before, 'Gemini was not called');
+    assert.ok(!gemini.requests.some((x) => JSON.stringify(x.body).includes('words for Joanna only')), 'Gemini never saw the text');
+});
+
 t.test('the region table: neural in us-east-1 and us-west-2, not us-east-2; long-form in us-east-1 only', async () => {
     assert.ok(pollyEngineServed('neural', 'us-east-1') && pollyEngineServed('neural', 'us-west-2'));
     assert.ok(!pollyEngineServed('neural', 'us-east-2'));
