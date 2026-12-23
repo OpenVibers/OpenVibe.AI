@@ -100,5 +100,20 @@ function fixture({ answeredAs = (m) => m, failing = [] } = {}) {
         assert.equal(g.calls.get('second') || 0, 0, 'retry: false is one provider call: the pool does not fall over behind the caller');
         console.log('  ✓ canonical-attempts: the stable offer id is excluded, so the retry is a distinct offer or none');
     }
+    {
+        // Fitted to main's spend cap (ctx.onRoute, providers/spend-cap.js): an offer the cap skips asked nobody, so under
+        // ctx.singleAttempt the one call goes to the next offer the cap lets in, and still no further.
+        const f = fixture({ failing: ['second'] });
+        const skipFirst = async (facts, meta) => (meta && meta.provider === 'first' ? { skip: 'over_budget' } : null);
+        const err = await f.run({ singleAttempt: true, onRoute: skipFirst }).then(() => null, (e) => e);
+        assert.equal(f.calls.get('first') || 0, 0, 'the skipped offer is not called');
+        assert.equal(f.calls.get('second'), 1, 'the one call goes to the offer the cap lets in');
+        assert.equal(err && err.code, 'provider.unavailable');
+        const g = fixture();
+        const out = await g.run({ singleAttempt: true, onRoute: skipFirst });
+        assert.equal(out.provider, 'second');
+        assert.ok(out.explain.attempts.some((a) => a.provider === 'first' && a.status === 'skipped' && a.error === 'over_budget' && a.offer === 'first:first-model'));
+        console.log('  ✓ singleAttempt: an offer the spend cap skips does not use up the one call');
+    }
     console.log('provider-exclude-offers: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });

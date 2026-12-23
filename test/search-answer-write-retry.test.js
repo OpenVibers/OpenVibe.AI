@@ -9,6 +9,7 @@ const { createLlm } = require('../server/deep-dive/llm');
 const { AiError } = require('../server/util');
 const { createProviderPool } = require('../server/providers');
 const { load } = require('../server/config');
+const { LATE } = require('../server/search/late-read');
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
 const ok = (name) => console.log(`  ✓ ${name}`);
@@ -165,8 +166,10 @@ const fail = (code) => Object.assign(new Error(code), { code });
     const unknown = await ask();
     assert.equal(writes.length, 1, 'a write of unknown spend is not written again');
     const unknownStep = unknown.receipt.steps.find((x) => x.step === 'answer');
-    assert.deepEqual([unknownStep.status, unknownStep.spend, unknownStep.held_usd], ['error', 'unresolved', 0.01]);
-    ok('budget-nested-failure-stop: each write gets the remaining ceiling; unknown spend is held and not retried');
+    // Main's rule for a model step nobody can say the cost of (late-read.js costOfFailure): its limit is booked, unresolved.
+    assert.deepEqual([unknownStep.status, unknownStep.cost_usd, unknownStep.unresolved, unknownStep.unresolved_usd], ['error', 0.01, true, 0.01]);
+    assert.ok(unknown.receipt.cost_usd <= unknown.receipt.hold_usd + 1e-9, 'the booked limit stays inside the hold');
+    ok('budget-nested-failure-stop: each write gets the remaining ceiling; unknown spend is booked at its limit and not retried');
 
     {
         // The real model call and the real provider pool, on two metered offers at $0.1/$10 per 1M tokens. The first
@@ -229,21 +232,26 @@ const fail = (code) => Object.assign(new Error(code), { code });
         assert.deepEqual(steps.map((x) => [x.status, x.attempt || 1]), [['error', 1], ['ok', 2]]);
         assert.ok(nested.answer && /1932/.test(nested.answer.text));
 
-        // Stopped mid-write, the provider stops with no receipt: the spend is unresolved, nothing more is written.
+        // Stopped mid-write, the provider stops with no receipt. Main's rule for a step the search stops waiting for
+        // (late-read.js): its limit is booked, unresolved, and nothing more is written.
         seen.length = 0; mode = 'stop'; ctl.current = new AbortController();
         const stopped = await go(ctl.current.signal);
         assert.equal(seen.length, 1, 'no second write after a stop');
         const stopStep = stopped.receipt.steps.find((x) => x.step === 'answer');
-        assert.deepEqual([stopStep.status, stopStep.reason, stopStep.spend], ['error', 'stopped', 'unresolved'], JSON.stringify(stopStep));
+        assert.deepEqual([stopStep.status, stopStep.reason, stopStep.unresolved], ['error', 'stopped', true], JSON.stringify(stopStep));
+        if (stopped[LATE]) await stopped[LATE];
+        assert.equal(stopStep.unresolved, true, `a write that ended with no count stays unresolved: ${JSON.stringify(stopStep)}`);
+        assert.ok(stopped.receipt.cost_usd <= stopped.receipt.hold_usd + 1e-9, 'the booked write stays inside the hold');
 
-        // Stopped mid-write, the provider answers anyway: the search waits for that receipt and charges it.
+        // Stopped mid-write, the provider answers anyway: once it has ended, the write is charged what it cost.
         seen.length = 0; mode = 'late'; ctl.current = new AbortController();
         const late = await go(ctl.current.signal);
         const lateStep = late.receipt.steps.find((x) => x.step === 'answer');
         assert.equal(seen.length, 1);
+        if (late[LATE]) await late[LATE];
         assert.ok(lateStep && Math.abs(lateStep.cost_usd - priced({ input: 100, output: 300 })) < 2e-6, `the late receipt is charged: ${JSON.stringify(lateStep)}`);
         assert.ok(late.receipt.cost_usd + 1e-9 >= priced({ input: 100, output: 300 }), 'the search\'s charge includes the late write');
-        ok('budget-nested-failure-stop: one call per write within the remaining hold; a stop waits for the receipt or holds the unknown');
+        ok('budget-nested-failure-stop: one call per write within the remaining hold; a stopped write is booked at its limit, then charged what it cost');
     }
 
     {
@@ -355,28 +363,29 @@ const fail = (code) => Object.assign(new Error(code), { code });
         const long = createSearch({ env: { SEARCH_BRAVE_KEY: 'k' }, fetchImpl: web, llm: createLlm({ registry, pool }), log: { warn() {}, log() {}, error() {} } });
         const go = () => long.search('web', { q: 'lantern makers Lisbon', depth: 'standard', summary: true, cache: false });
 
+        // Main's spend cap (providers/spend-cap.js, 12-21) counts a text as at most one token a byte and guesses nothing
+        // low: ten read pages cannot fit the summaries step's $0.006 at that bound, so the step is refused before any
+        // model is asked and nothing is charged for it, whatever the pages are later billed at.
         const read = await go();
         const sum = read.receipt.steps.find((x) => x.step === 'summaries');
         assert.equal((read.receipt.reads || []).filter((x) => x.status === 'ok').length, 10, 'ten pages read for the summaries');
-        assert.equal(sum.status, 'ok', `the summaries of ten read pages are written: ${JSON.stringify(sum)}`);
-        assert.equal(read.results.filter((r) => r.summary).length, 10);
-        assert.ok(sum.cost_usd <= 0.006 + 1e-9, `inside the step's $0.006 hold: ${sum.cost_usd}`);
+        assert.deepEqual([sum.status, sum.reason, sum.cost_usd || 0], ['error', 'ai.over_budget', 0], JSON.stringify(sum));
+        assert.equal(asked.filter((x) => x === 'search_summaries').length, 0, 'no model is asked for a step its limit cannot cover');
+        assert.ok(read.receipt.cost_usd <= read.receipt.hold_usd + 1e-9, `the search is charged at most its hold: ${read.receipt.cost_usd} of ${read.receipt.hold_usd}`);
 
+        // /v1/contents gives its summaries what is left of the whole request (main's rule): charged inside its hold.
         const pages = await long.contents({ urls: rows.map((r) => r.url), summary: true });
         const contentsStep = pages.receipt.steps.find((x) => x.step === 'summaries');
-        assert.equal(contentsStep.status, 'ok', `contents on ten pages writes their summaries: ${JSON.stringify(contentsStep)}`);
-        assert.equal(pages.results.filter((r) => r.summary).length, 10);
-        assert.ok(contentsStep.cost_usd <= 0.008 + 1e-9, `inside the contents step's $0.008 hold: ${contentsStep.cost_usd}`);
+        assert.ok(contentsStep, 'the contents summaries step is on the receipt');
+        assert.ok(pages.receipt.cost_usd <= pages.receipt.hold_usd + 1e-9 && (contentsStep.cost_usd || 0) <= pages.receipt.hold_usd + 1e-9, `inside the contents hold: ${JSON.stringify(contentsStep)} of ${pages.receipt.hold_usd}`);
 
-        // Every byte billed as a token, above the estimate: the step is charged what it held, never more.
+        // Every byte billed as a token: still nothing above the hold.
         perToken = 1; asked.length = 0;
         const dense = await go();
         const denseStep = dense.receipt.steps.find((x) => x.step === 'summaries');
-        assert.equal(asked.filter((x) => x === 'search_summaries').length, 1);
-        assert.equal(denseStep.status, 'ok');
-        assert.ok(denseStep.cost_usd <= 0.006 + 1e-9, `an input billed above the estimate is not passed on: ${JSON.stringify(denseStep)}`);
+        assert.ok((denseStep.cost_usd || 0) <= 0.006 + 1e-9, `the step is never charged above its hold: ${JSON.stringify(denseStep)}`);
         assert.ok(dense.receipt.cost_usd <= dense.receipt.hold_usd + 1e-9, `the search is charged at most its hold: ${dense.receipt.cost_usd} of ${dense.receipt.hold_usd}`);
-        ok('long inputs: ten pages are summarised inside the step\'s hold, and an input billed above the estimate is not passed on');
+        ok('long inputs: a step its hard limit cannot cover is refused before any model is asked, and nothing is charged above a hold');
     }
 
     // A results search is unchanged: no no_answer field at all.

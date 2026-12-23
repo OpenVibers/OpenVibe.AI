@@ -13,6 +13,7 @@
  *   exchange_search  POST /v1/search -- search v2 (plan AD.34): a depth (instant, fast, standard, deep), up to five more
  *                    queries merged and deduplicated, a sourced answer or JSON shaped by a schema, sites and a date
  *   exchange_fetch   POST /v1/fetch -- one public page as text, for reading a result in full
+ *   exchange_find     POST /v1/find     -- what a link, a photo or words are about: facts, and the pages that agree
  *   exchange_contents POST /v1/contents -- up to 20 pages at once: text, key passages, summaries, links, a past version
  *   exchange_research POST /v1/search/research -- instructions in, a cited report (or a filled schema) out; waits for
  *                    it up to wait_s, else answers the run's id to read later with { id }
@@ -150,9 +151,15 @@ const TOOLS = [
                 images: { type: 'integer', minimum: 0, maximum: 50, description: 'Each page\'s pictures' },
                 subpages: { type: 'integer', minimum: 0, maximum: 10, description: 'More pages of the same site, followed from its links' },
                 as_of: { type: 'string', maxLength: 40, description: 'A date: the page as the Internet Archive kept it then' },
+                free_only: { type: 'boolean', description: 'Only page readers that cost nothing' },
                 max_cost_usd: { type: 'number', minimum: 0 },
             },
         },
+    },
+    {
+        name: 'exchange_find',
+        description: 'Find out what a link, a photo or a few words are about: the thing, its facts (price, release, version, licence, tickets … by profile) and which pages say so. A fact is confirmed by the maker\'s own site or by two separate sites, else reported; differing values are all kept. Use it for a product, a deal, a shoe drop, an AI model, a software release, an event or a film; use exchange_search for a plain question.',
+        inputSchema: require('../search/find-profiles').BODY,
     },
     {
         name: 'exchange_research',
@@ -402,10 +409,18 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
             const a = args && typeof args === 'object' ? args : {};
             if (!Array.isArray(a.urls) || !a.urls.length || a.urls.length > 20) throw new McpError('urls is a list of 1–20 https addresses', 'input.invalid');
             const body = {};
-            for (const k of ['urls', 'text', 'highlights', 'summary', 'query', 'max_age_hours', 'links', 'images', 'subpages', 'as_of', 'max_cost_usd']) if (a[k] != null) body[k] = a[k];
+            for (const k of ['urls', 'text', 'highlights', 'summary', 'query', 'max_age_hours', 'links', 'images', 'subpages', 'as_of', 'free_only', 'max_cost_usd']) if (a[k] != null) body[k] = a[k];
             const data = await call('/v1/contents', { method: 'POST', body, timeout: FETCH_TIMEOUT_MS * 2 });
             const results = (data && Array.isArray(data.results) ? data.results : []).map((r) => (r && typeof r.text === 'string' && r.text.length > FETCH_TEXT_MAX ? { ...r, text: r.text.slice(0, FETCH_TEXT_MAX), cut: true } : r));
             return { results, statuses: (data && data.statuses) || [], receipt: data && data.receipt ? { id: data.receipt.id || null, cost_usd: data.receipt.cost_usd } : null };
+        }
+        if (name === 'exchange_find') {
+            const { BODY } = require('../search/find-profiles');
+            const a = args && typeof args === 'object' ? args : {};
+            if (!a.url && !a.image && !a.q) throw new McpError('give a url, an image or q', 'input.invalid');
+            const body = {};
+            for (const k of Object.keys(BODY.properties)) if (a[k] != null) body[k] = a[k];
+            return call('/v1/find', { method: 'POST', body, timeout: SEARCH_TIMEOUT_MS.deep * 2 });   // it reads, searches and reads again
         }
         if (name === 'exchange_research' || name === 'exchange_list') {
             const research = name === 'exchange_research';

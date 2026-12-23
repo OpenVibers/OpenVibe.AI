@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.489.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.490.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -144,6 +144,7 @@ idempotent replay):
 | `POST /api/v1/{chat,generate,summarize,classify,extract,embed,image}` (no `enrich`), `GET /runs/:id` (the app's own runs) | `ai.app.run` for a developer-app token ([Developer apps](#developer-apps)) |
 | `GET /api/v1/runs`, `GET /runs/:id` (+ citations, request-log metadata), `GET /runs/:id/citations` | `ai.run.read` (own runs) |
 | `GET /api/v1/actions?subject=usr_…` — one person's Action Center items (`common.action-list-result@1`, runs whose `on_behalf_of` is that person) | `ai.actions.read` (first-party service) |
+| `GET /api/v1/resources` (`?project=&owner=&kind=&cursor=&limit=`) — the resource index: every batch as an `ai.batch` `common.resource-summary@1` (size, status, owner, an app's project; never a prompt, answer, model or price). `GET /api/v1/resources/:ovrn` answers 404: a batch has no OVRN | `ai.resource.read` (first-party service; planned in Contracts until a release makes it active) |
 | `POST /api/v1/memory/items:batch`, `GET/PATCH/DELETE /api/v1/memory/items[/:id]`, `DELETE /api/v1/memory/items?source=`, `GET /api/v1/memory/profile` | `ai.memory.read` / `ai.memory.write` (the person's own token, or a service acting `on_behalf_of` them) |
 | `GET /api/v1/memory/search?q=&scopes=` — active items only, at most 8, in the grant's scopes, audited | `ai.memory.read` plus `on_behalf_of` |
 | `GET/PUT/DELETE /api/v1/me/credentials[/:provider]`, `POST /api/v1/me/credentials/:provider/test`, `GET/PUT /api/v1/me/ai/preferences` | `ai.me.read` / `ai.me.manage` — the person's own token or AI-site session only; a service token or `on_behalf_of` is refused. A site session token (audience `openvibe.network`) may read these hints and settings but never write them: a write needs a token whose `aud` includes `openvibe.ai`, or AI's own same-origin session |
@@ -839,7 +840,8 @@ data policy), `exchange_chat` (one completion on the person's allowance, or thei
 `queries` merged and deduplicated, `output` results/answer/structured, sites and a date; each result names the engines
 that agreed and carries the passage that answers, and the receipt names any call the budget left out),
 `exchange_fetch` (one public https page as text, cut at 60,000 characters), `exchange_contents` (up to 20 pages at
-once: text, key passages, summaries, links, a past version), `exchange_research` (instructions in, a cited report or a
+once: text, key passages, summaries, links, a past version), `exchange_find` (what a link, a photo or a few words are
+about: the facts by profile, each with the pages that say so, confirmed or reported), `exchange_research` (instructions in, a cited report or a
 filled schema out; it waits up to `wait_s`, else answers the run's id to read later with `{ id }`), `exchange_list`
 (a list found on the web or given as `candidates`, each checked against conditions with its sources, columns filled;
 waits the same way) and `exchange_usage` (the person's own
@@ -1029,6 +1031,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Guarantee | Test |
 |---|---|
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
+| The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
 | 402/insufficient-quota opens the long exhausted circuit, never retries, fails over, then `ai.resting` | `test/provider-exhausted.test.js` |
@@ -1064,8 +1067,8 @@ mix vectors from different providers (re-embed when the provider changes).
 | Capability proposals are valid contracts documents matching what is enforced | `test/proposals.test.js` |
 | The living price book: every listing read in its own shape, the guard refusing an IP literal, a change of 20% or less applied at once, one of more than 20% waiting for the owner and applied only on approval, the change log, the catalog's "price checked" date, the public changelog, the job off under a drill, the book due-based (a restart before the week does not run it, a restart after it does) and two instances at the same moment never both running | `test/price-book.test.js` |
 | Search rate cards: every engine's price in one versioned table, one active card per engine and unit, the hold at the ceiling and the settle at the price in exact nano-USD (never a float), a draft that is never used until the owner activates it, the receipt naming the card and the terms, a card older than ninety days saying so, and the owner's own routes (list, add a version, activate) | `test/search-rate-cards.test.js` |
-| A search answer whose write fails or comes back blank is written once more, only by a writer that has not written it (none left: the receipt says `no_other_writer`), from the same read sources and inside the same answer hold, with every write's spend charged (the search owns the retry, and each write is one provider call capped by what is left of the hold; never after a floor refusal); a write whose spend is not known (a timeout, a stop mid-call) keeps the rest of the hold and is not written again, and a stopped write is waited for so a late receipt is charged; a blank answer is never shown or remembered; with no answer, `no_answer` names the step that failed (search, sources or answer) and why | `test/search-answer-write-retry.test.js` |
-| A model call reports the spend and the writers of all its attempts, on its result and on its error; offers are named by the router's stable `provider:model` (never the name a provider answers with), an offer a caller excludes (`ctx.excludeOffers`) is never asked, and with no other eligible offer the pool fails `provider.no_other_offer` before calling anyone; `ctx.singleAttempt` is one provider call and `ctx.attemptCeilingUsd` cuts each attempt to what is left (both off unless set) | `test/deep-dive-retry-other-model.test.js`, `test/provider-exclude-offers.test.js` |
+| A search answer whose write fails or comes back blank is written once more, only by a writer that has not written it (none left: the receipt says `no_other_writer`), from the same read sources and inside the same answer hold, with every write's spend charged (the search owns the retry, and each write is one provider call under a hard limit of what is left of the hold, `providers/spend-cap.js`; never after a floor refusal); a write nobody can say the cost of is booked at its limit and not written again, and one the search stops waiting for is booked at its limit and charged what it did cost once it ends; a blank answer is never shown or remembered; with no answer, `no_answer` names the step that failed (search, sources or answer) and why | `test/search-answer-write-retry.test.js` |
+| A model call reports the spend and the writers of all its attempts, on its result and on its error; offers are named by the router's stable `provider:model` (never the name a provider answers with), an offer a caller excludes (`ctx.excludeOffers`) is never asked, and with no other eligible offer the pool fails `provider.no_other_offer` before calling anyone; `ctx.singleAttempt` is one provider call, and an offer the call's spend cap skips does not use it up (off unless set) | `test/deep-dive-retry-other-model.test.js`, `test/provider-exclude-offers.test.js` |
 
 ## Security
 
@@ -1167,7 +1170,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.489.0
-- openvibe-sdk: v0.237.0
-- openvibe-shared: v4.491.0
+- openvibe-contracts: v0.490.0
+- openvibe-sdk: v0.239.0
+- openvibe-shared: v4.495.0
 <!-- versions:end -->
