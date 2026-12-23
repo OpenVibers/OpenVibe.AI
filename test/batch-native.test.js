@@ -725,10 +725,15 @@ t.test('settle-assurance: a batch answer whose receipt cannot be written commits
         const sent = await customerItemSent(h, stub);
         stub.answer(sent.providerBatch);
         const cost = (100 * 1000 + 50 * 2000) / 2 / 1e9;
-        // The receipt's table refuses the write (a fixture), so the finish is interrupted at the receipt.
-        await h.db.prepare('ALTER TABLE ai_receipts RENAME TO ai_receipts_fixture').run();
+        // The receipt's write fails (a fixture), after its row went in, so the finish is interrupted at the receipt.
+        // (A fixture in code: the test database's user does not own its tables, so it cannot rename or alter them.)
+        const record = h.receipts.record;
+        let refused = 0;
+        h.receipts.record = async (...args) => { await record(...args); refused += 1; throw new Error('the receipt could not be written (fixture)'); };
         try { await h.batcher.pollOnce(); }
-        finally { await h.db.prepare('ALTER TABLE ai_receipts_fixture RENAME TO ai_receipts').run(); }
+        finally { h.receipts.record = record; }
+        assert.strictEqual(refused, 1, 'the finish reached the receipt');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM ai_receipts WHERE run_id = ?').get(sent.runId)).n * 1, 0, 'the receipt row rolled back with the finish');
         const read = async () => h.db.prepare('SELECT status, tokens_in, tokens_out, cost_usd FROM runs WHERE id = ?').get(sent.runId);
         // Nothing of the finish committed: no terminal status, request row, owed settle or record; Billing was not told.
         assert.strictEqual((await read()).status, 'running');
