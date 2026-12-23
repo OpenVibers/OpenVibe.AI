@@ -633,7 +633,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             if (!err || err.code !== 'ai.model_unavailable') throw err;
             // A voice whose provider has no key (Google's and Polly's, 12-05) is read by the route's working voice
             // provider in a voice of the same gender, said in the output (stand_in), never silently.
-            const standIn = standInVoice(entry, route);
+            const standIn = await standInVoice(entry, route);
             // The caller's own pin (ctx.exact, the API layer's voice:<id>) names the voice that cannot answer: the retry
             // pins the stand-in instead, or, without one, leaves the pool its own order.
             exec = standIn
@@ -653,13 +653,19 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
      * gender, different for each voice of a provider) when the route reaches Gemini's voices (the route's pin or a
      * fallback names gemini-tts), else none (the pool's own order).
      */
-    function standInVoice(entry, route) {
-        const { VOICES, STAND_INS } = require('../providers/speech');
+    async function standInVoice(entry, route) {
+        const { VOICES, standInsOf } = require('../providers/speech');
         const names = [route.primary && route.primary.provider, ...((route.fallbacks || []).map((f) => f && f.provider)),
             route.constraints && typeof route.constraints.authority === 'string' ? route.constraints.authority.split(':')[0] : null];
         if (!names.includes('gemini-tts') || entry.provider === 'gemini-tts') return null;
-        const pick = STAND_INS[entry.id];
-        return pick && VOICES[pick] ? pick : null;
+        // A Gemini voice the operator switched off is passed over for the next of the gender, so switching one off never
+        // refuses the voice it stood in for; with all of them off the first is kept, and the pool refuses it as before.
+        const picks = standInsOf(entry.id).filter((id) => VOICES[id]);
+        for (const id of picks) {
+            const model = await registry.getModel('gemini-tts', id);
+            if (model && model.status === 'active') return id;
+        }
+        return picks[0] || null;
     }
 
     // The operator is told a provider's voices are being read by stand-ins, at most once every STAND_IN_WARN_MS per

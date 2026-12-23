@@ -147,18 +147,30 @@ const genderOf = (v) => String(v.gender || (v.provider === 'polly' ? (POLLY_MALE
  * every male voice was read by Charon and every female one by Kore, so all of a provider's equipped voices sounded alike.
  * Across providers a Gemini voice can repeat (23 male voices, 16 male Gemini voices); within one provider it never does.
  */
+const GEMINI_BY_GENDER = { MALE: [], FEMALE: [] };
+for (const v of Object.values(VOICES)) if (v.provider === 'gemini-tts') GEMINI_BY_GENDER[genderOf(v)].push(v.id);
 const STAND_INS = (() => {
-    const gemini = { MALE: [], FEMALE: [] };
-    for (const v of Object.values(VOICES)) if (v.provider === 'gemini-tts') gemini[genderOf(v)].push(v.id);
     const dealt = { MALE: 0, FEMALE: 0 };
     const out = {};
     for (const v of Object.values(VOICES)) {
         if (v.provider === 'gemini-tts') continue;
         const g = genderOf(v);
-        out[v.id] = gemini[g][dealt[g]++ % gemini[g].length];
+        out[v.id] = GEMINI_BY_GENDER[g][dealt[g]++ % GEMINI_BY_GENDER[g].length];
     }
     return Object.freeze(out);
 })();
+
+/**
+ * The Gemini voices that may read for a voice, in order: its own (STAND_INS) first, then the rest of its gender after it.
+ * An operator can switch one Gemini voice off; the voice it stood in for is then read by the next one, not refused.
+ */
+function standInsOf(id) {
+    const first = STAND_INS[id];
+    if (!first) return [];
+    const list = GEMINI_BY_GENDER[genderOf(VOICES[id])];
+    const at = list.indexOf(first);
+    return [...list.slice(at), ...list.slice(0, at)];
+}
 
 const FORMATS = {
     mp3: { google: 'MP3', polly: 'mp3', elevenlabs: 'mp3_44100_128', mime: 'audio/mpeg' },
@@ -411,4 +423,4 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     return { key: record.key, kind: 'speech', synthetic: false, speak, supports: (f) => f === 'speak' };
 }
 
-module.exports = { createSpeechProvider, pollyHeaders, VOICES, STAND_INS, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };
+module.exports = { createSpeechProvider, pollyHeaders, VOICES, STAND_INS, standInsOf, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };

@@ -103,5 +103,26 @@ t.test('a stand-in that fails is not reported as reading', async () => {
     assert.strictEqual(standInWarnings().length, 3, standInWarnings().join('\n'));
 });
 
+// An operator switches one Gemini voice off: the voice it stood in for is read by the next of its gender, not refused
+// (with gm_puck off, gc_smooth_operator answered 400 "voice:gm_puck cannot run this request").
+t.test('a Gemini voice switched off passes its stand-in to the next voice of the gender', async () => {
+    const { VOICES, STAND_INS } = require('../server/providers/speech');
+    const own = STAND_INS.gc_smooth_operator;
+    const model = await h.registry.getModel('gemini-tts', own);
+    await h.registry.upsertModel({ ...model, status: 'disabled' }, { actor: 'test' });
+    try {
+        const r = await speak('gc_smooth_operator');
+        assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+        const read = Object.values(VOICES).find((v) => v.provider === 'gemini-tts' && v.voiceName === spoken());
+        assert.notStrictEqual(read.id, own, `${own} is off`);
+        assert.strictEqual(read.gender, 'MALE');
+        const other = await speak('gc_brit_butler');
+        assert.strictEqual(other.status, 200, 'the other voices keep their own');
+        assert.strictEqual(`gm_${spoken().toLowerCase()}`, STAND_INS.gc_brit_butler);
+    } finally {
+        await h.registry.upsertModel({ ...model, status: 'active' }, { actor: 'test' });
+    }
+});
+
 t.test('close', async () => { if (h) await h.stop(); if (gemini) await gemini.close(); });
 t.run();
