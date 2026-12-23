@@ -1017,7 +1017,9 @@ real network tasks (classify a chat line, read a stream title as JSON, sum up a 
 three times each, and qualifies the machine only if 90% succeed (tool calls too), one stream decodes at least as fast
 as the DeepSeek Flash speed the Exchange measured, it costs at most $500, and a completed task costs no more than the
 same tokens from DeepSeek Flash at its list price, counting the price over 36 months and the power, idle hours
-included. It changes nothing and never approves a purchase: that stays the owner's decision.
+included. An answer cut off at `max_tokens` or never finished is not a done task, an answer that arrives in one burst
+(a buffering proxy) gives no decode speed, and an address with a user or password is refused. It changes nothing and
+never approves a purchase: that stays the owner's decision.
 
 Local embeddings are off unless `AI_LOCAL_EMBED_MODEL` names an embedding model the server at `AI_LOCAL_LLM_URL`
 answers at `/embeddings`. Then `local` advertises `embed`, the model is registered as an `embedding` model, and

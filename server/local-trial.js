@@ -18,6 +18,8 @@ const { stepById } = require('./setup/catalog');
 
 const HOURS_PER_MONTH = 730;
 const MIN_REPEATS = 3;
+const UNFINISHED = new Set(['length', 'content_filter', 'error']);
+const MIN_STREAM_SPAN_MS = 2;
 
 const words = (text) => String(text || '').trim().split(/\s+/).filter(Boolean);
 const lower = (text) => String(text || '').trim().toLowerCase();
@@ -48,6 +50,9 @@ const TASKS = Object.freeze([
 async function attempt(task, { url, model, fetchImpl, timeoutMs }) {
     const started = Date.now();
     let ttftMs = null;
+    let lastTokenMs = null;
+    let tokenDeltas = 0;
+    let finish = null;
     let usage = null;
     try {
         const res = await fetchImpl(`${url}/v1/chat/completions`, {
@@ -64,7 +69,12 @@ async function attempt(task, { url, model, fetchImpl, timeoutMs }) {
                 // A thinking model (llama.cpp and vLLM stream its thoughts as reasoning_content) counts those tokens in
                 // completion_tokens, so its first token is the first thought: started at the answer, the decode window
                 // would hold all the tokens and only the answer's time.
-                if (ttftMs === null && (d.content || d.tool_calls || d.reasoning_content || d.reasoning)) ttftMs = Date.now() - started;
+                if (d.content || (Array.isArray(d.tool_calls) && d.tool_calls.length) || d.reasoning_content || d.reasoning) {
+                    lastTokenMs = Date.now() - started;
+                    if (ttftMs === null) ttftMs = lastTokenMs;
+                    tokenDeltas++;
+                }
+                if (c.finish_reason) finish = c.finish_reason;
                 acc.add(c);
             }
         }
@@ -72,8 +82,14 @@ async function attempt(task, { url, model, fetchImpl, timeoutMs }) {
         const message = (acc.result()[0] || {}).message || {};
         const tokensIn = usage ? Number(usage.prompt_tokens) || 0 : null;
         const tokensOut = usage ? Number(usage.completion_tokens) || 0 : null;
-        return { task: task.id, kind: task.kind, ok: Boolean(task.check(message)), ttft_ms: ttftMs, latency_ms: latencyMs,
-            tokens_in: tokensIn, tokens_out: tokensOut, decode_tps: decodeTps({ ttftMs, latencyMs, outputTokens: tokensOut }) };
+        // An answer cut off at max_tokens, or a stream that never said it finished (an error mid-answer), is not a done
+        // task, however well its first words pass the check.
+        const finished = finish !== null && !UNFINISHED.has(finish);
+        // One stream's speed needs tokens that arrived as they were made. An answer held back and sent at once (a buffering
+        // proxy, a runtime that does not stream tool calls) arrives in one burst: its decode window is the burst, not the work.
+        const streamed = tokenDeltas >= 2 && lastTokenMs - ttftMs >= MIN_STREAM_SPAN_MS;
+        return { task: task.id, kind: task.kind, ok: finished && Boolean(task.check(message)), finish_reason: finish, ttft_ms: ttftMs, latency_ms: latencyMs,
+            tokens_in: tokensIn, tokens_out: tokensOut, decode_tps: streamed ? decodeTps({ ttftMs, latencyMs, outputTokens: tokensOut }) : null };
     } catch (err) {
         return { task: task.id, kind: task.kind, ok: false, error: err && err.name === 'TimeoutError' ? 'timed out' : String(err && err.message || err) };
     }
@@ -82,6 +98,9 @@ async function attempt(task, { url, model, fetchImpl, timeoutMs }) {
 /** Every task `repeats` times, interleaved, on `concurrency` streams at once; the wall time is for the whole run. */
 async function runTrial({ url, model, repeats = MIN_REPEATS, concurrency = 1, tasks = TASKS, fetchImpl = fetch, timeoutMs = 120000 }) {
     if (!/^https?:\/\/[^\s/]+/.test(String(url || ''))) throw new TypeError('url must be the http(s) address of the server under test');
+    // fetch refuses a user or password in the address and its error repeats the whole address, password included, into
+    // every attempt of the verdict the owner is handed: refuse it here, without echoing it.
+    if (/^https?:\/\/[^\s/?#]*@/.test(String(url))) throw new TypeError('url must not carry a user or password');
     const queue = [];
     for (let r = 0; r < repeats; r++) queue.push(...tasks);
     const attempts = [];

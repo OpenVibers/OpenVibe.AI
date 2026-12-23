@@ -133,6 +133,71 @@ t.test('a thinking model\'s decode speed is timed from its first thought, not fr
     assert.ok(v.reasons.some((r) => /decodes 33 tokens\/s, below the 60 target/.test(r)), v.reasons.join('; '));
 });
 
+// A stepped clock and an injected fetch: `script(task, at)` yields [ms after the start, frame] pairs for each answer.
+async function scripted(script) {
+    let clock = 0;
+    const realNow = Date.now;
+    const enc = new TextEncoder();
+    const fetchImpl = async (url, init) => {
+        const task = taskOf(JSON.parse(init.body));
+        async function* body() {
+            const start = clock;
+            for (const [at, obj] of script(task)) { clock = start + at; yield enc.encode(`data: ${JSON.stringify(obj)}\n\n`); }
+            yield enc.encode('data: [DONE]\n\n');
+        }
+        return { ok: true, status: 200, body: body() };
+    };
+    Date.now = () => clock;
+    try { return await runTrial({ url: 'http://candidate.test', repeats: 3, fetchImpl }); } finally { Date.now = realNow; }
+}
+const answerOf = (task) => (task.kind === 'tool'
+    ? { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'set_title', arguments: '{"title": "Late night jazz"}' } }] }
+    : { content: ANSWERS[task.id] });
+const CHEAP = { price_usd: 100, watts: 120, idle_watts: 10, usd_per_kwh: 0.01 };
+
+t.test('an answer cut off at max_tokens, or one that never finished, is not a done task', async () => {
+    for (const end of [{ finish_reason: 'length' }, {}]) {
+        const trial = await scripted((task) => [
+            [100, { choices: [{ index: 0, delta: answerOf(task) }] }],
+            [400, { choices: [{ index: 0, delta: { content: ' and' }, ...end }] }],
+            [401, { choices: [], usage: { prompt_tokens: 50, completion_tokens: 256 } }],
+        ]);
+        assert.ok(trial.attempts.every((a) => a.ok === false), JSON.stringify(trial.attempts[0]));
+        const v = judge(trial, { hardware: CHEAP, targetTps: 60 });
+        assert.strictEqual(v.qualifies, false, JSON.stringify(end));
+        assert.ok(v.reasons.includes('no task succeeded'), v.reasons.join('; '));
+    }
+});
+
+t.test('an answer held back and sent in one burst has no decode speed, so a slow machine cannot pass on it', async () => {
+    // Made at 20 tokens/s (1000 ms for 20 tokens), delivered in one read at the end, as through a buffering proxy.
+    const trial = await scripted((task) => [
+        [1000, { choices: [{ index: 0, delta: answerOf(task) }] }],
+        [1001, { choices: [{ index: 0, delta: { content: '' }, finish_reason: 'stop' }] }],
+        [1001, { choices: [], usage: { prompt_tokens: 50, completion_tokens: 20 } }],
+    ]);
+    assert.ok(trial.attempts.every((a) => a.ok && a.decode_tps === null), JSON.stringify(trial.attempts[0]));
+    const v = judge(trial, { hardware: CHEAP, targetTps: 60 });
+    assert.strictEqual(v.measured.decode_tps_p50, null);
+    assert.strictEqual(v.qualifies, false);
+    assert.ok(v.reasons.some((r) => /decodes an unknown number of tokens\/s, below the 60 target/.test(r)), v.reasons.join('; '));
+});
+
+t.test('a password in the address is refused before any request, and never echoed', async () => {
+    let called = 0;
+    const fetchImpl = async () => { called++; throw new TypeError('Request cannot be constructed from a URL that includes credentials: http://op:hunter2@127.0.0.1/v1/chat/completions'); };
+    await assert.rejects(() => runTrial({ url: 'http://op:hunter2@127.0.0.1:8080', fetchImpl }), (err) => /user or password/.test(err.message) && !/hunter2/.test(err.message));
+    assert.strictEqual(called, 0);
+    // The operator script: the refusal reaches its error line (exit 2), with no password in it and no verdict printed.
+    const said = [];
+    await assert.rejects(() => main(['--url', 'http://op:hunter2@127.0.0.1:8080', '--json'], (l) => said.push(l)), (err) => !/hunter2/.test(err.message));
+    assert.deepStrictEqual(said, []);
+    // An @ after the host is part of the path, not a user.
+    const trial = await runTrial({ url: 'http://127.0.0.1:8080/x@y', repeats: 1, fetchImpl });
+    assert.strictEqual(called, TASKS.length);
+    assert.ok(trial.attempts.every((a) => a.ok === false));
+});
+
 t.test('a life or busy day that spreads the price over nothing, or less, is refused and not priced', () => {
     const trial = { repeats: 3, concurrency: 1, wall_ms: 1000, attempts: TASKS.flatMap((tk) => [1, 2, 3].map(() => ({ task: tk.id, kind: tk.kind, ok: true, ttft_ms: 10, latency_ms: 100, tokens_in: 50, tokens_out: 20, decode_tps: 222 }))) };
     assert.deepStrictEqual(judge(trial, { hardware: MACHINE, targetTps: 60 }).reasons, []);
