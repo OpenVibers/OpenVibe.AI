@@ -153,6 +153,50 @@ const PERSON = { requesterType: 'user', requesterId: 'usr_01JFICTIONALPERSON0000
         } finally { await api2.close(); }
     }
 
+    // The view's `spent` is the refusal itself: a decimal budget (16.1 s) after exactly 16 100 ms is spent for both,
+    // and a millisecond before it is within for both.
+    {
+        let t = START;
+        const s = createLocalShare({ budgets: 'games=16.1', now: () => t, log: quiet });
+        const k = s.claim(GAMES);
+        t += 16099;
+        let row = (await s.report()).callers[0];
+        assert.deepStrictEqual([row.state, row.left_seconds, s.admit(GAMES).ok], ['within', 0.001, true]);
+        t += 1;
+        s.settle(k.ticket);
+        row = (await s.report()).callers[0];
+        assert.deepStrictEqual([row.state, row.left_seconds, s.claim(GAMES).ok], ['spent', 0, false], 'the view says spent exactly when the claim is refused');
+    }
+
+    // A developer app's run (auth gives its token the subject type `project`) is shown as `app`, against the `app` budget.
+    {
+        let t = START;
+        const s = createLocalShare({ budgets: 'app=60', now: () => t, log: quiet });
+        const k = s.claim({ requesterType: 'project', requesterId: 'prj_01JFICTIONALPROJECT000000' });
+        s.dispatched(k.ticket);
+        t += 2000;
+        s.settle(k.ticket);
+        const view = await s.report();
+        assert.deepStrictEqual(view.callers.map((r) => [r.caller, r.calls, r.window_seconds, r.budget_seconds, r.state]), [['app', 1, 2, 60, 'within']]);
+        assert.ok(!JSON.stringify(view).includes('prj_'), 'a project is never shown by id');
+    }
+
+    // One reading of the clock: a report taken as the hour turns shows the window its callers' time was read in.
+    {
+        let t = Date.parse('2026-11-13T10:59:59.000Z');
+        let ticking = false;   // then each reading of the clock is a millisecond later than the one before
+        const s = createLocalShare({ budgets: 'games=10', now: () => (ticking ? t++ : t), log: quiet });
+        const k = s.claim(GAMES);
+        t += 998;
+        s.settle(k.ticket);
+        t = Date.parse('2026-11-13T10:59:59.999Z');
+        ticking = true;
+        const view = await s.report();
+        const games = view.callers.find((r) => r.caller === 'games');
+        assert.deepStrictEqual([view.window.started_at, games.window_seconds, games.left_seconds], ['2026-11-13T10:00:00.000Z', 0.998, 9.002],
+            'the window shown is the one the callers\' time belongs to');
+    }
+
     // The real provider pool exports the report next to its account, over the configured budget.
     {
         const env = { NODE_ENV: 'test', AI_LOCAL_LLM_CALLER_BUDGETS: 'search=600' };

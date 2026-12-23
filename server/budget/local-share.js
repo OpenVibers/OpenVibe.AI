@@ -42,7 +42,8 @@ function callerOf(ctx = {}) {
         const id = String(ctx.requesterId || '').toLowerCase();
         return SERVICE_ID_RE.test(id) ? id : 'other';
     }
-    if (type === 'app') return 'app';
+    // A developer app's run carries its project (auth's appOrCap: subject { type: 'project' }); a batch an app owns, `app`.
+    if (type === 'app' || type === 'project') return 'app';
     if (type === 'user') return 'person';
     return 'other';
 }
@@ -71,6 +72,9 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
         if (limits.has('*')) return limits.get('*');
         return null;
     }
+
+    /** The budget in whole milliseconds: the one number every decision and the console's view compare with. */
+    const budgetMs = (budget) => Math.round(budget * 1000);
 
     function forget(t) {
         const current = windowOf(t);
@@ -116,7 +120,7 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
         const budget = budgetOf(caller);
         if (budget == null) return { ok: true, caller, budget };
         if (!loaded) return refuse(caller, `${caller}'s local model budget cannot be checked: its ledger has not been read`);
-        if (usedMs(caller, now()) >= budget * 1000) return refuse(caller, `${caller} has used its ${budget} s of the local model for this window`);
+        if (usedMs(caller, now()) >= budgetMs(budget)) return refuse(caller, `${caller} has used its ${budget} s of the local model for this window`);
         return { ok: true, caller, budget };
     }
 
@@ -141,7 +145,7 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
     /** Whether the ticket's caller still has time left, for sending the same work again (a retry). */
     function within(ticket) {
         if (!ticket || ticket.budget == null) return true;
-        return usedMs(ticket.caller, now()) < ticket.budget * 1000;
+        return usedMs(ticket.caller, now()) < budgetMs(ticket.budget);
     }
 
     /** One request sent to the model under this ticket. */
@@ -177,8 +181,7 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
     function flush() { return writes; }
 
     /** Per caller: calls, seconds held, refusals, this window's seconds (settled and held) and the budget (null: none). */
-    function snapshot() {
-        const t = now();
+    function snapshot(t = now()) {
         const w = ledger.get(windowOf(t));
         const names = new Set([...totals.keys(), ...(w ? w.keys() : []), ...[...active].map((k) => k.caller)]);
         return [...names].sort().map((caller) => {
@@ -198,16 +201,19 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
         await ready();
         const round = (s) => Math.round(s * 1000) / 1000;
         const iso = (ms) => new Date(ms).toISOString();
-        const seen = snapshot();
+        const t = now();   // one reading of the clock: the window and every caller's time in it
+        const seen = snapshot(t);
         const unused = [...limits.keys()].filter((c) => c !== '*' && !seen.some((r) => r.caller === c))
             .map((caller) => ({ caller, calls: 0, seconds: 0, refused: 0, window_seconds: 0, budget_seconds: limits.get(caller) }));
         const callers = [...seen, ...unused].sort((a, b) => (a.caller < b.caller ? -1 : a.caller > b.caller ? 1 : 0)).map((r) => {
             const budget = r.budget_seconds;
-            const state = budget == null ? 'no_budget' : !loaded ? 'unchecked' : r.window_seconds >= budget ? 'spent' : 'within';
+            // The same comparison verdict() refuses on, so `spent` is exactly what the next claim is refused for.
+            const leftMs = budget == null ? null : budgetMs(budget) - usedMs(r.caller, t);
+            const state = budget == null ? 'no_budget' : !loaded ? 'unchecked' : leftMs <= 0 ? 'spent' : 'within';
             return { ...r, seconds: round(r.seconds), window_seconds: round(r.window_seconds),
-                left_seconds: budget == null ? null : round(Math.max(0, budget - r.window_seconds)), state };
+                left_seconds: budget == null ? null : round(Math.max(0, leftMs) / 1000), state };
         });
-        const w = windowOf(now());
+        const w = windowOf(t);
         return {
             budgets: enabled ? 'on' : 'off',
             ledger: !enabled ? 'off' : !db ? 'memory' : loaded ? 'read' : 'unreadable',

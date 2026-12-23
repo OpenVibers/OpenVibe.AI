@@ -159,6 +159,32 @@ t.test('the budget spec and callers', () => {
     assert.strictEqual(off.claim(GAMES).ok, true, 'no budget: everyone is admitted');
 });
 
+t.test('a developer app\'s run (its project) is the `app` caller, and the `app` budget holds it', () => {
+    // auth's appOrCap gives an app token the subject { type: 'project', id: 'prj_…' }; runs pass it on as the requester.
+    const APP_RUN = { requesterType: 'project', requesterId: 'prj_01JFICTIONALPROJECT000000' };
+    assert.strictEqual(callerOf(APP_RUN), 'app', 'an app run is counted as `app`, never as `other` or by its project');
+    let now = 0;
+    const share = createLocalShare({ budgets: 'app=1', now: () => now });
+    const held = share.claim(APP_RUN);
+    now += 1000;
+    share.settle(held.ticket);
+    const again = share.claim(APP_RUN);
+    assert.strictEqual(again.ok, false, 'the app budget is spent');
+    assert.match(again.why, /^app has used its 1 s/);
+});
+
+t.test('a decimal budget is spent at exactly its time (16.1 s after 16 100 ms), for a claim and a retry alike', () => {
+    let now = 0;
+    const share = createLocalShare({ budgets: 'games=16.1', now: () => now });
+    const held = share.claim(GAMES);
+    now += 16099;
+    assert.strictEqual(share.within(held.ticket), true, 'a millisecond is left');
+    now += 1;
+    assert.strictEqual(share.within(held.ticket), false, 'no retry once 16.1 s are held');
+    share.settle(held.ticket);
+    assert.strictEqual(share.claim(GAMES).ok, false, 'its 16.1 s are used up');
+});
+
 t.test('a queued call handed the slot after its sibling settled over the cap is refused, and the slot goes on', async () => {
     const f = fixture();
     const model = heldModel(f);
