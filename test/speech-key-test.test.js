@@ -23,6 +23,18 @@ const { testProviderKey } = require('../server/owner-inputs');
     assert.equal(refused.ok, false);
     assert.ok(!refused.message.includes('AKIATESTTESTTESTTEST') && !refused.message.includes('secret-value-of-the-test'), refused.message);
 
+    // A region without Polly's neural voices (us-east-2, allowed by the account's policy) still tests the key: the line
+    // is spoken by a standard voice there, signed for that region, instead of being refused before Polly is asked.
+    const east2 = [];
+    const inEast2 = await testProviderKey(polly, 'AKIATESTTESTTESTTEST', { env: { ...env, AI_POLLY_REGION: 'us-east-2' }, fetchImpl: async (url, init) => {
+        east2.push({ url: String(url), engine: JSON.parse(init.body).Engine, voice: JSON.parse(init.body).VoiceId });
+        assert.match(init.headers.Authorization, /\/us-east-2\/polly\/aws4_request/);
+        return new Response(Buffer.from('ID3fake-mp3'), { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+    } });
+    assert.equal(inEast2.ok, true, inEast2.message);
+    assert.deepEqual(east2, [{ url: 'https://polly.us-east-2.amazonaws.com/v1/speech', engine: 'standard', voice: 'Joanna' }], 'the key is tested in us-east-2');
+    assert.equal(asked.length, 1);
+
     // A provider with a model list is still asked for it.
     const other = await testProviderKey({ key: 'x', kind: 'openai', display_name: 'X', base_url: 'https://api.x.test/v1' }, 'k-123456', { fetchImpl: async (url) => {
         assert.equal(String(url), 'https://api.x.test/v1/models');
