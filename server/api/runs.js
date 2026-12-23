@@ -9,7 +9,7 @@
  *   GET  /api/v1/runs                       the caller's runs (ai.run.read)
  *   GET  /api/v1/runs/:id                   one run (+ citations, request log metadata)
  *   run.usage.usage_sample_ids: the run's Billing readings (one per attempt per token metric), null when none
- *   run.explain.usage_readings (on every run response): each reading's idempotency key, delivery state (queued/sent/failed), last error, free_allowance_used
+ *   run.explain.usage_readings (on every run response): each reading's idempotency key, state (queued/sent/failed, or unknown when the outbox row is gone) and delivery (held/sending/retrying/sent/refused/unknown), last error, free_allowance_used
  *   POST /api/v1/runs/:id/cancel            (ai.run.create, owner)
  *   POST /api/v1/runs/:id/retry             (ai.run.create, owner) -> a new run with retry_of
  *   POST /api/v1/runs/:id/advice            (ai.run.create, owner) -> one advisor call for a run that
