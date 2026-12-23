@@ -82,6 +82,24 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
             res.status(status).json({ error: 'AI admin data is unavailable.', code: (err && err.code) || 'ai.internal' });
         }
     });
+    // The shared local model per caller (plan new 243): calls, seconds and refusals since the start, this window's
+    // seconds against each budget (AI_LOCAL_LLM_CALLER_BUDGETS). Callers are service ids, `app`, `person` or `other`.
+    // Every caller's budget is the owner's to see: only Exchange, naming the owner it verified, reads it; another
+    // service holding ai.usage.read is refused (review of #1039, point 1).
+    const localModelOwner = (req, res, next) => {
+        if (req.principal?.sub !== 'svc:exchange' || req.get('x-ov-role') !== 'owner' || !/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(req.get('x-ov-subject') || '')))
+            return res.status(403).json({ code: 'local_model.owner_only', error: 'Only the owner may read the local model\'s per-caller budgets.' });
+        return next();
+    };
+    r.get('/api/v1/admin/console/local-model', read, localModelOwner, wrap(async () => {
+        // Either local model is the shared one: local2 is budgeted with local. A model is on when its provider is
+        // seeded, which is when its URL is set (server/workflows/seed.js); a Link machine only answers for it.
+        const on = (lc) => Boolean(lc && lc.url);
+        const models = { local: on(config.localLlm) ? 'on' : 'off', local2: on(config.localLlm2) ? 'on' : 'off' };
+        const report = pool && typeof pool.localShareReport === 'function' ? await pool.localShareReport() : null;
+        return { local_model: models.local === 'on' || models.local2 === 'on' ? 'on' : 'off', local_models: models, ...(report || { budgets: 'off', ledger: 'off', window: null,
+            other_callers_budget_seconds: null, counted_since: null, callers: [], totals: { calls: 0, seconds: 0, refused: 0 } }) };
+    }));
     r.get('/api/v1/admin/console/:section', read, wrap(async (req) => {
         const section = req.params.section;
         if (section === 'gpu-policy') return gpuPolicy ? gpuPolicy.read() : { global: null, providers: [] };
@@ -167,14 +185,6 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
             return { ...report, filters: form, invalid_filters: bad, billing_readings: billingReadings, free_allowance: freeAllowance, panels };
         }
         if (section === 'cache') return { cache: await cache.stats() };
-        // The shared local model per caller (plan new 243): calls, seconds and refusals since the start, this window's
-        // seconds against each budget (AI_LOCAL_LLM_CALLER_BUDGETS). Callers are service ids, `app`, `person` or `other`.
-        if (section === 'local-model') {
-            const local = config.localLlm || {};
-            const report = pool && typeof pool.localShareReport === 'function' ? await pool.localShareReport() : null;
-            return { local_model: local.url || local.machine ? 'on' : 'off', ...(report || { budgets: 'off', ledger: 'off', window: null,
-                other_callers_budget_seconds: null, counted_since: null, callers: [], totals: { calls: 0, seconds: 0, refused: 0 } }) };
-        }
         if (section === 'audit') {
             const { filters, form, bad } = q.parseAuditFilters(req.query);
             const result = await q.listAudit(db, filters);

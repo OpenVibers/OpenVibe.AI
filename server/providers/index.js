@@ -2689,11 +2689,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 // OpenRouter's provider routing, from the offer's own settings (only/order/sort, max_price,
                 // data_collection, quantizations): the offer can pin one endpoint exactly.
                 if (attemptRow && attemptRow.metadata && attemptRow.metadata.routing) callReq = { ...callReq, routing: attemptRow.metadata.routing };
+                // Each request to the local model is decided here, with no await before it is sent: the first is the
+                // claim's, a retry only while the caller's budget lasts (it may have run out during the wait before it).
+                // The adapter asks the same before it sends again on its own (a Link machine, then the host's server).
+                if (localTicket) {
+                    if (!localShare.send(localTicket)) break;
+                    callReq = { ...callReq, sendAgain: () => localShare.send(localTicket) };
+                }
                 try {
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
                     statFor(c.provider).calls += p.kind === 'stub' ? 0 : 1;   // stub counts its own calls
-                    localShare.dispatched(localTicket);   // a call is a request sent to the model, each retry its own
                     // BA1: a Flex attempt for a caller that waits gets only the part of the wait it may use, so a
                     // too-slow tier gives way to the standard one in time (ctx.flexBudgetMs, server/runs.js).
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
@@ -2808,7 +2814,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         log.warn(`[ai] ${c.provider}: ${why}; the same run goes again on the standard tier`);
                         continue;
                     }
-                    // A retry on the local model is more of the caller's budget: not once it is spent.
+                    // A retry on the local model is more of the caller's budget: not once it is spent (and again before it is sent).
                     if (attempt < retries && !insufficientBalance(err) && retryable(err) && !(operation === 'image' && err.code === 'provider.timeout') && localShare.within(localTicket)) { attempt += 1; await sleep(config.retryDelayMs + Math.floor(Math.random() * Math.min(700, config.retryDelayMs)), ctx.signal).catch(() => {}); continue; }
                     break;
                 }
@@ -2859,7 +2865,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence, localShare: localShare.snapshot, localShareReport: localShare.report };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence, localShare: localShare.snapshot, localShareReport: localShare.report, flushLocalShare: localShare.flush };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

@@ -440,6 +440,9 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
             }));
         }
         await attempt(() => runs.drain());
+        // The shared local model's budget ledger: settled time a failed write kept is tried once more, and still
+        // unwritten it is reported here rather than lost silently (a restart would not count it).
+        await attempt(() => (typeof pool.flushLocalShare === 'function' ? pool.flushLocalShare() : null));
         await attempt(() => require('./events').stop());   // after the runs: their last ai.run.* rows are queued first
         await attempt(() => require('./usage-samples').stop());   // the readings the runs queued get one last send; unsent rows wait for the next start
         await attempt(async () => {

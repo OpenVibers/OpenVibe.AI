@@ -3,9 +3,14 @@
 // caller, the calls, seconds and refusals since the start, this window's seconds against its budget, what is left and
 // its state, from the provider pool's own account (pool.localShare()). Callers named in the budget appear before their
 // first call, a restart reads the window's time back before answering, and with budgets off nothing is budgeted.
+// The route runs behind the real service-token check: only Exchange, naming the owner it verified, reads every caller's
+// budget; any other service with ai.usage.read, Exchange without the owner, an app and no token are refused.
 const assert = require('assert');
+const crypto = require('node:crypto');
 const express = require('express');
 const { createServer } = require('http');
+const { serviceAuth } = require('openvibe-contracts');
+const { createAuth } = require('../server/auth');
 const { consoleDataRouter } = require('../server/api/console-data');
 const { createLocalShare } = require('../server/budget/local-share');
 const { createProviderPool } = require('../server/providers');
@@ -34,18 +39,36 @@ function ledgerDb(store) {
     } };
 }
 
+// Network's signing key for this file only: tokens are signed and verified for real, nothing is stubbed.
+const KEYS = crypto.generateKeyPairSync('rsa', { modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+const ISSUER = 'https://network.local-model.test';
+const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+function sign(over = {}) {
+    const now = Math.floor(Date.now() / 1000);
+    return serviceAuth.signServiceToken({ iss: ISSUER, sub: 'svc:exchange', actor_type: 'service', aud: ['openvibe.ai'], cap: ['ai.usage.read'], ns: [],
+        iat: now, exp: now + 300, jti: 'tok_local_model_' + crypto.randomBytes(6).toString('hex'), ...over }, KEYS.privateKey);
+}
+const OWNER_HEADERS = { 'x-ov-role': 'owner', 'x-ov-subject': OWNER };
+
 async function serve(pool, config) {
     const app = express();
-    const auth = { requireCap: () => (req, _res, next) => { req.principal = { sub: 'svc:exchange' }; req.ov = {}; next(); } };
+    const auth = createAuth({ config: { issuer: ISSUER, audience: 'openvibe.ai', networkPublicKey: KEYS.publicKey }, log: quiet });
     app.use(consoleDataRouter({ db: {}, registry: {}, pool, quotas: {}, cache: {}, runs: {}, ops: {}, auth, config, log: quiet }));
     const server = createServer(app);
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
+    const exchange = sign();
+    async function call(token, headers = {}) {
+        const res = await fetch(`${base}/api/v1/admin/console/local-model`, { headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers } });
+        return { status: res.status, body: await res.json().catch(() => null) };
+    }
     return {
+        call,
+        /** The owner's read through Exchange. */
         async read() {
-            const res = await fetch(`${base}/api/v1/admin/console/local-model`);
-            const body = await res.json();
-            assert.strictEqual(res.status, 200, JSON.stringify(body));
+            const { status, body } = await call(exchange, OWNER_HEADERS);
+            assert.strictEqual(status, 200, JSON.stringify(body));
             return body;
         },
         close: () => new Promise((resolve) => server.close(resolve)),
@@ -66,9 +89,28 @@ const PERSON = { requesterType: 'user', requesterId: 'usr_01JFICTIONALPERSON0000
     const pool = { localShare: () => share.snapshot(), localShareReport: () => share.report() };
     const api = await serve(pool, config);
     try {
+        // Who may read every caller's budget: Exchange for the owner it names, and nobody else (review of #1039, point 1).
+        const refused = [
+            ['no token', null, OWNER_HEADERS, 401],
+            ['another service with ai.usage.read', sign({ sub: 'svc:search' }), OWNER_HEADERS, 403],
+            ['Exchange naming nobody', sign(), {}, 403],
+            ['Exchange for a staff member, not the owner', sign(), { 'x-ov-role': 'staff', 'x-ov-subject': OWNER }, 403],
+            ['Exchange for the owner without a valid subject', sign(), { 'x-ov-role': 'owner', 'x-ov-subject': 'svc:exchange' }, 403],
+            ['Exchange without ai.usage.read', sign({ cap: ['ai.run.read'] }), OWNER_HEADERS, 403],
+            ['a developer app granted ai.usage.read', sign({ sub: 'app:app_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1', actor_type: 'app', cap: ['ai.usage.read'],
+                project_id: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', env: 'production' }), OWNER_HEADERS, 403],
+        ];
+        for (const [who, tok, headers, status] of refused) {
+            const r = await api.call(tok, headers);
+            assert.strictEqual(r.status, status, `${who}: ${r.status} ${JSON.stringify(r.body)}`);
+            assert.ok(!JSON.stringify(r.body || {}).includes('"callers"'), `${who} sees no caller`);
+        }
+        assert.strictEqual((await api.call(sign({ sub: 'svc:search' }), OWNER_HEADERS)).body.code, 'local_model.owner_only');
+
         // Before any call: the budgeted callers are listed with all their time left; the window is the hour it falls in.
         let view = await api.read();
         assert.strictEqual(view.local_model, 'on');
+        assert.deepStrictEqual(view.local_models, { local: 'on', local2: 'off' });
         assert.strictEqual(view.budgets, 'on');
         assert.strictEqual(view.ledger, 'read');
         assert.deepStrictEqual(view.window, { seconds: 3600, started_at: '2026-11-13T10:00:00.000Z', ends_at: '2026-11-13T11:00:00.000Z' });
@@ -147,7 +189,8 @@ const PERSON = { requesterType: 'user', requesterId: 'usr_01JFICTIONALPERSON0000
             t += 1500;
             s.settle(k.ticket);
             const view = await api2.read();
-            assert.deepStrictEqual([view.local_model, view.budgets, view.ledger, view.other_callers_budget_seconds], ['off', 'off', 'off', null]);
+            assert.deepStrictEqual([view.local_model, view.local_models, view.budgets, view.ledger, view.other_callers_budget_seconds],
+                ['off', { local: 'off', local2: 'off' }, 'off', 'off', null]);
             assert.deepStrictEqual(view.callers, [{ caller: 'games', calls: 1, seconds: 1.5, refused: 0, window_seconds: 1.5, budget_seconds: null, left_seconds: null, state: 'no_budget' }]);
             assert.strictEqual(rows.rows.size, 0, 'nothing is written with budgets off');
         } finally { await api2.close(); }
@@ -195,6 +238,18 @@ const PERSON = { requesterType: 'user', requesterId: 'usr_01JFICTIONALPERSON0000
         const games = view.callers.find((r) => r.caller === 'games');
         assert.deepStrictEqual([view.window.started_at, games.window_seconds, games.left_seconds], ['2026-11-13T10:00:00.000Z', 0.998, 9.002],
             'the window shown is the one the callers\' time belongs to');
+    }
+
+    // Only the second local model set (AI_LOCAL_LLM2_URL): it is seeded and budgeted like the first, so the model is on
+    // (review of #1039, point 4).
+    {
+        const only2 = load({ NODE_ENV: 'test', AI_LOCAL_LLM2_URL: 'http://127.0.0.1:9/v1', AI_LOCAL_LLM_CALLER_BUDGETS: 'games=10' });
+        const s = createLocalShare({ budgets: only2.localLlm.callerBudgets, now: () => START, log: quiet });
+        const api4 = await serve({ localShare: () => s.snapshot(), localShareReport: () => s.report() }, only2);
+        try {
+            const view = await api4.read();
+            assert.deepStrictEqual([view.local_model, view.local_models, view.budgets], ['on', { local: 'off', local2: 'on' }, 'on']);
+        } finally { await api4.close(); }
     }
 
     // The real provider pool exports the report next to its account, over the configured budget.

@@ -5,6 +5,7 @@
 // splits a hold across fixed windows, survives a restart, and calls are counted per request sent to the model.
 const assert = require('assert');
 const nodeHttp = require('http');
+process.env.AI_LOCAL_LLM_MACHINE_RETRY_MS = '0';   // a Link machine is asked again at once (server/providers/machine-backed.js)
 const { boot, request, token, suite, seamServer, fixedClock, tmpDir } = require('./helpers');
 const { createProviderPool } = require('../server/providers');
 const { load } = require('../server/config');
@@ -56,7 +57,7 @@ function queueSignal() {
  * the test holds, and a clock that moves only when the test moves it. `store` is the database: pass one pool's to
  * the next to restart over the same ledger.
  */
-function fixture({ budgets = 'games=10', concurrency = 2, windowS = 3600, retries = 0, store = new Map() } = {}) {
+function fixture({ budgets = 'games=10', concurrency = 2, windowS = 3600, retries = 0, store = new Map(), machines = null } = {}) {
     const offers = new Map(), responses = new Map(), calls = new Map();
     let time = Date.parse('2026-11-13T10:00:30.000Z');
     const db = { prepare(sql) {
@@ -86,11 +87,14 @@ function fixture({ budgets = 'games=10', concurrency = 2, windowS = 3600, retrie
         async audit() {},
     };
     const env = { NODE_ENV: 'test', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: String(retries), AI_PROVIDER_RETRY_DELAY_MS: '0',
-        AI_LOCAL_LLM_CONCURRENCY: String(concurrency), AI_LOCAL_LLM_CALLER_BUDGETS: budgets, AI_LOCAL_LLM_BUDGET_WINDOW_S: String(windowS) };
+        AI_LOCAL_LLM_CONCURRENCY: String(concurrency), AI_LOCAL_LLM_CALLER_BUDGETS: budgets, AI_LOCAL_LLM_BUDGET_WINDOW_S: String(windowS),
+        // With `machines`, the `local` provider is answered by a Link machine first (AI_LOCAL_LLM_MACHINE).
+        ...(machines ? { AI_LOCAL_LLM_MACHINE: 'dev_01M78BBJ86HVWY7Y66DJ394GZC', AI_LOCAL_LLM_MACHINE_SUBJECT: 'usr_01KKT9AC60KM7CRTB3WN1Z8P56', AI_LOCAL_LLM_MACHINE_MODEL: 'qwen2.5:1.5b' } : {}) };
     const pool = createProviderPool({
         db, registry, env, config: load(env), clock: { now: () => time }, log: { warn() {}, error() {}, info() {} },
+        ...(machines ? { machineModels: machines } : {}),
         async fetchImpl(url, init) {
-            const key = new URL(url).pathname.slice(1);
+            const key = new URL(url).pathname.slice(1).split('/')[0];
             calls.set(key, (calls.get(key) || 0) + 1);
             const body = JSON.parse(init.body);
             const status = await responses.get(key)(body);
@@ -103,8 +107,8 @@ function fixture({ budgets = 'games=10', concurrency = 2, windowS = 3600, retrie
         pool, store, calls,
         advance: (ms) => { time += ms; },
         at: () => time,
-        provider(key, respond) {
-            offers.set(key, { key, status: 'active', kind: 'http', auth_mode: 'none', capabilities: ['chat'],
+        provider(key, respond, { kind = 'http' } = {}) {
+            offers.set(key, { key, status: 'active', kind, auth_mode: 'none', capabilities: ['chat'],
                 default_model: key + '-model', billing_profile: 'free', timeout_ms: 8000,
                 base_url: 'https://provider.fixture.invalid/' + key, updated_at: '2026-11-13T10:00:30.000Z', metadata: { local: true } });
             responses.set(key, respond);
@@ -308,6 +312,93 @@ t.test('no retry on the local model once the caller\'s budget is spent', async (
     await assert.rejects(first);
     assert.strictEqual(f.calls.get('local'), 1, 'the failed call was not sent again');
     assert.strictEqual(f.row('games').calls, 1);
+});
+
+t.test('a retry whose budget ran out while it waited for its turn is not sent (review of #1039, point 2)', async () => {
+    const f = fixture({ budgets: 'games=1', retries: 1 });
+    const model = heldModel(f);
+    const a = model.hold(500);
+    // The pool asks onRoute once per attempt, after the pause before a retry and before the send: the retry's 100 ms.
+    let attempts = 0;
+    const first = f.run(GAMES, { onRoute: async () => { if (++attempts === 2) f.advance(100); return null; } });
+    await reached(a.arrived, first, 'games holding the model');
+    f.advance(950);                        // it fails at 950 ms of its 1 s: within, so a retry is due
+    a.release();
+    await assert.rejects(first);
+    assert.strictEqual(attempts, 2, 'the retry got as far as its send');
+    assert.strictEqual(f.calls.get('local'), 1, 'at 1 050 ms of 1 s the retry was not sent');
+    assert.deepStrictEqual([f.row('games').calls, f.row('games').refused, f.row('games').window_seconds], [1, 1, 1.05]);
+    assert.strictEqual(f.pool.localShare().find((r) => r.caller === 'games').calls, 1);
+});
+
+t.test('a Link machine asked again is a second call, and is not asked (nor the host) once the budget is spent (point 2)', async () => {
+    const asked = [];
+    let f;
+    let failFirst = true;
+    const machines = { async chat(a) {
+        asked.push(a);
+        if (failFirst && asked.length === 1) {
+            f.advance(1100);               // the first ask held the model 1.1 s of the caller's 1 s, then failed
+            throw Object.assign(new Error('the machine did not answer: away'), { code: 'machine.failed' });
+        }
+        return { text: 'fictional answer', model: a.model, machine: a.machine, usage: { input: 3, output: 2, cached: 0 } };
+    } };
+    f = fixture({ budgets: 'games=1', machines });
+    f.provider('local', async () => 200, { kind: 'openai' });
+    await assert.rejects(f.run(GAMES));
+    assert.strictEqual(asked.length, 1, 'the machine was not asked again after the budget was spent');
+    assert.strictEqual(f.calls.get('local') || 0, 0, 'nor was the host\'s own server');
+    assert.deepStrictEqual([f.row('games').calls, f.row('games').refused], [1, 1]);
+
+    // A caller with time left: the machine misses once and is asked again, and each ask is its own call.
+    asked.length = 0;
+    const out = await f.run(CHAT);
+    assert.strictEqual(out.provider, 'local');
+    assert.strictEqual(asked.length, 2);
+    assert.strictEqual(f.row('chat').calls, 2, 'two requests sent to the model are two calls');
+    assert.strictEqual(f.calls.get('local') || 0, 0);
+});
+
+t.test('a ledger write that fails is kept and written again; flush() rejects until it is (review of #1039, point 3)', async () => {
+    const rows = new Map();
+    let writeDown = false;
+    const db = { prepare(sql) {
+        return {
+            async all(windowMs, from) { return [...rows.values()].filter((r) => r.window_ms === windowMs && r.window_start >= from).map((r) => ({ ...r })); },
+            async run(caller, windowMs, windowStart, heldMs) {
+                if (!sql.startsWith('INSERT INTO ai_local_model_usage')) return { changes: 0 };
+                if (writeDown) throw new Error('fictional insert failure');
+                const key = `${caller}|${windowMs}|${windowStart}`;
+                const row = rows.get(key) || { caller, window_ms: windowMs, window_start: windowStart, held_ms: 0 };
+                row.held_ms += heldMs;
+                rows.set(key, row);
+                return { changes: 1 };
+            },
+        };
+    } };
+    let now = Date.parse('2026-11-13T10:00:30.000Z');
+    const quiet = { warn() {}, error() {}, info() {} };
+    const open = () => createLocalShare({ budgets: 'games=1', now: () => now, db, log: quiet });
+    const share = open();
+    await share.ready();
+    writeDown = true;
+    const held = share.claim(GAMES);
+    now += 1050;
+    share.settle(held.ticket);
+    share.settle(held.ticket);             // settled twice: counted once
+    await assert.rejects(share.flush(), (err) => err.code === 'local_model.ledger_unwritten' && /1\.05 s/.test(err.message));
+    let view = await share.report();
+    assert.deepStrictEqual([view.ledger, view.unwritten_seconds, view.callers.find((r) => r.caller === 'games').window_seconds], ['unwritten', 1.05, 1.05]);
+    assert.strictEqual(share.claim(GAMES).ok, false, 'this process still counts its 1.05 s');
+
+    writeDown = false;                     // the database is back: the kept time is written with the next flush
+    await share.flush();
+    view = await share.report();
+    assert.deepStrictEqual([view.ledger, view.unwritten_seconds], ['read', 0]);
+    assert.deepStrictEqual([...rows.values()].map((r) => r.held_ms), [1050], 'written once, whole');
+    const fresh = open();                  // a restart in the same window
+    await fresh.ready();
+    assert.strictEqual(fresh.claim(GAMES).ok, false, 'the restart sees the 1.05 s and refuses games');
 });
 
 // The real service over the real database: the ledger table, /metrics, and a restart.
