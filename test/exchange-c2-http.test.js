@@ -112,6 +112,23 @@ const { boot, token, ALL } = require('./helpers');
             const skipped = await previewOf({ model });
             assert.deepEqual([skipped.candidates, skipped.empty_reason, JSON.stringify(skipped).includes('nokey') || JSON.stringify(skipped).includes('gone')], [[], 'unavailable', false], model);
         }
+        // A developer app's run is held to free and local capacity when it is a sandbox run or no tier budget governs it
+        // (runs.js freeOnly), so its preview lists only that capacity, and a paid pin alone is the run's refusal (12-22: the
+        // app's preview listed public-fixture-model, which its run answers 400 ai.model_unavailable app_provider_not_allowed).
+        const PRJ = 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+        const appToken = (env) => token('app', ['ai.app.run'], { sub: `app:app_${PRJ.slice(4)}`, actorType: 'app', ns: [PRJ, `app.${PRJ}.*`], extra: { project_id: PRJ, env } });
+        const appPreview = async (env, input) => (await call('/v1/routing/preview', input, { authorization: 'Bearer ' + appToken(env) })).json();
+        for (const env of ['production', 'sandbox']) {
+            const appAuto = await appPreview(env, { model: 'openvibe/auto', provider: {} });
+            assert.deepEqual([appAuto.candidates, appAuto.empty_reason], [[auto[2]], null], env + ' app, tiers off: free and local capacity only');
+            const appPaid = await appPreview(env, { model: 'public-fixture/public-fixture-model' });
+            assert.deepEqual([appPaid.candidates, appPaid.empty_reason], [[], 'unavailable'], env + ' app: a paid pin is the run\'s refusal');
+        }
+        h.config.govern.enabled = true;
+        try {
+            assert.deepEqual((await appPreview('production', { model: 'openvibe/auto' })).candidates, auto, 'a governed production app may run on paid capacity');
+            assert.deepEqual((await appPreview('sandbox', { model: 'openvibe/auto' })).candidates, [auto[2]], 'a sandbox app never does');
+        } finally { h.config.govern.enabled = false; }
 
         // (3) Sorts read the run's stored evidence: a measured or rated offer is a candidate, the rest are excluded as at dispatch.
         const unmeasured = await previewOf({ provider: { sort: 'latency' } });

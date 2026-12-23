@@ -4,7 +4,7 @@ const { CAPS } = require('../auth');
 const { request, selectGroups, eligibleOffers, DYNAMIC } = require('../exchange/compat-routing');
 const { sendError } = require('../util');
 const key = (c) => c.provider + '\u0000' + c.model;
-function routingPreview({ auth, registry, pool, log }) {
+function routingPreview({ auth, registry, pool, config = {}, log }) {
     const r = express.Router();
     r.post(
         '/v1/routing/preview',
@@ -41,7 +41,12 @@ function routingPreview({ auth, registry, pool, log }) {
                 // What the run skips on the records alone (an uncensored offer under the standard policy, a model a sync
                 // marked gone, a provider with no key; the pool's compatRecordSkip, for this caller): the run never tries
                 // it, so neither does its preview. Which one and why stays private.
-                const caller = { appRun: Boolean(req.principal && req.principal.kind === 'app'), contentPolicy: 'standard' };
+                // A developer app's run is held to free and local capacity when it is a sandbox run or no tier budget
+                // governs it (runs.js freeOnly: AI_GOVERN_TIERS off); its preview applies the same app gate (12-22: an
+                // app's preview listed a paid offer its run refuses, 400 ai.model_unavailable app_provider_not_allowed).
+                const appRun = Boolean(req.principal && req.principal.kind === 'app');
+                const freeOnly = appRun && (req.principal.env === 'sandbox' || !(config.govern && config.govern.enabled));
+                const caller = { appRun, freeOnly, contentPolicy: 'standard' };
                 const dispatchable = offers.filter(
                     (o) => !pool.compatRecordSkip(providers.get(o.provider), o.row, caller),
                 );
