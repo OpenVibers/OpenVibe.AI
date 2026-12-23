@@ -28,7 +28,7 @@ let billingServer = null;
 let billingState = null;
 let billingUrl = null;
 async function fakeBilling({ balance = 10_000_000_000n } = {}) {
-    billingState = { balance, held: 0n, holds: new Map(), settlements: new Map(), releases: [], calls: [], gpuLocked: null };
+    billingState = { balance, held: 0n, holds: new Map(), settlements: new Map(), releases: [], calls: [], gpuLocked: null, chargeCap: null };
     if (!billingServer) {
         billingServer = http.createServer((req, res) => {
             const state = billingState;
@@ -59,7 +59,9 @@ async function fakeBilling({ balance = 10_000_000_000n } = {}) {
                     if (!hold) return send(404, { code: 'billing.hold_not_found' });
                     const perM = body.retail.nano_usd_per_m || {};
                     const part = (n, r) => { const x = BigInt(n || 0) * BigInt(r || 0); return x === 0n ? 0n : (x % 1000000n === 0n ? x / 1000000n : x / 1000000n + 1n); };
-                    const charge = part(body.usage.input_tokens, perM.input) + part(body.usage.output_tokens, perM.output) + BigInt(body.retail.per_request_nano_usd || 0);
+                    let charge = part(body.usage.input_tokens, perM.input) + part(body.usage.output_tokens, perM.output) + BigInt(body.retail.per_request_nano_usd || 0);
+                    // Billing may charge less than asked (its own price book); chargeCap stands in for that.
+                    if (state.chargeCap != null && charge > BigInt(state.chargeCap)) charge = BigInt(state.chargeCap);
                     const out = { charge_nano_usd: String(charge), released_nano_usd: String(BigInt(hold.held) - charge), journal_id: 'txn_1', shortfall_nano_usd: '0' };
                     state.settlements.set(body.idempotency_key, out);
                     hold.status = 'settled';
@@ -357,6 +359,36 @@ t.test('the owner margin (ai.gpus markup_percent 5): the hold and the charge are
         const listed = await request(h.base, 'GET', '/api/v1/own-endpoints', { tok: userToken() });
         assert.strictEqual(listed.status, 200, listed.text);
         assert.strictEqual(listed.body.status.markup_percent, 10, 'the page shows the margin in force now');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('when Billing charges less than AI asked, the rent keeps Billing\'s charge', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        const ep = created.body.endpoint;
+        await h.ownEndpoints.tick();
+        now += 60_000;
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).status, 'running');
+        billing.chargeCap = '1234';
+        now += 61_000;
+        await h.gpus.tick();
+        const cur = await h.ownEndpoints.get(PERSON, ep.id);
+        assert.strictEqual(cur.status, 'stopped');
+        const settle = billing.calls.find((c) => /\/settle$/.test(c.path));
+        assert.ok(settle, 'the hold was settled');
+        const spent = BigInt((await h.db.prepare('SELECT spent_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(ep.id)).spent_nano);
+        assert.ok(spent > 1234n, 'AI asked for more than Billing charged');
+        const settled = [...billing.settlements.values()][0];
+        assert.strictEqual(settled.charge_nano_usd, '1234');
+        const row = await h.db.prepare('SELECT charged_nano FROM own_endpoints WHERE id = ?').get(ep.id);
+        assert.strictEqual(String(row.charged_nano), '1234', 'the rent records what Billing really charged');
+        assert.strictEqual(cur.charged_nano, '1234', 'and the person sees the same figure');
     } finally { await h.stop(); await billing.close(); }
 });
 

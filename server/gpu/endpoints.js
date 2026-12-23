@@ -401,8 +401,19 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
             byok: false,
             attempts: [],
         };
+        // The rent keeps the charge Billing answers (billing.credit-hold-settle-result@1 charge_nano_usd): Billing may
+        // charge less than AI asked (a lower price-book margin, a capped hold), and the rent must show what was paid.
+        // A settle queued for a retry has no answer yet, so it keeps AI's own figure.
+        let paid = charged;
         try {
-            await mgr.settle(row.billing_hold_id, body, 'own-' + row.id);
+            const result = await mgr.settle(row.billing_hold_id, body, 'own-' + row.id);
+            const answered = billedCharge(result);
+            if (answered != null) {
+                if (answered !== charged) {
+                    log.info && log.info('[own-endpoint] Billing charged ' + answered + ' for ' + row.id + ' where AI asked ' + charged);
+                }
+                paid = answered;
+            }
         } catch (err) {
             if (typeof mgr.enqueueSettle === 'function') {
                 await mgr.enqueueSettle({ holdId: row.billing_hold_id, requestId: 'own-' + row.id, body, error: err });
@@ -411,8 +422,15 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
             }
         }
         await db.prepare('UPDATE own_endpoints SET billing_settled_at = ?, charged_nano = ?, updated_at = ? WHERE id = ?')
-            .run(at(now()), charged.toString(), at(now()), row.id);
-        return charged.toString();
+            .run(at(now()), paid.toString(), at(now()), row.id);
+        return paid.toString();
+    }
+
+    /** Billing's settled charge in nano-USD, or null when the answer carries no valid one. */
+    function billedCharge(result) {
+        const raw = result && result.charge_nano_usd;
+        if (typeof raw !== 'string' || !/^[0-9]{1,19}$/.test(raw)) return null;
+        return BigInt(raw);
     }
 
     /** The provisioner calls this when a rent becomes ready: the public URL is the AI proxy. */
