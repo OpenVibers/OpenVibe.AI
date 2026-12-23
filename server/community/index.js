@@ -511,55 +511,68 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
     async function recordUsage(chosen, { requestId, usage, verified, owner, person = null, selfServed, freeUse = false, latencyMs = null, step = null }) {
         const tin = Math.max(0, Math.trunc(Number(usage && usage.input) || 0));
         const tout = Math.max(0, Math.trunc(Number(usage && usage.output) || 0));
-        let credits = verified && !selfServed && !freeUse ? Math.round(tin * chosen.offer.price.in_per_million + tout * chosen.offer.price.out_per_million) : 0;
-        let earning = selfServed ? 'self' : !verified || freeUse ? 'free' : 'pending';
-        let capped = false;
+        const priced = verified && !selfServed && !freeUse ? Math.round(tin * chosen.offer.price.in_per_million + tout * chosen.offer.price.out_per_million) : 0;
+        const offered = selfServed ? 'self' : !verified || freeUse ? 'free' : 'pending';
         const state = await stateOf(chosen.key);
-        if (credits > 0 && state && state.first_verified_at) {
-            const first = Date.parse(state.first_verified_at);
-            const trustEnds = first + (cfg.trustDays || 7) * 86400000;
-            if (Number.isFinite(first) && clock.now() < trustEnds) {
-                const dayStart = new Date(clock.now());
-                dayStart.setUTCHours(0, 0, 0, 0);
-                const row = await db.prepare(`SELECT COALESCE(SUM(credits_micro), 0)::bigint AS earned FROM community_usage
-                    WHERE owner_subject = ? AND created_at >= ? AND earning_status IN ('pending', 'spendable', 'capped')`)
-                    .get(owner, dayStart.toISOString());
-                const remaining = Math.max(0, Number(cfg.dailyEarningCapMicro == null ? 100000000 : cfg.dailyEarningCapMicro) - Number(row.earned));
-                if (credits > remaining) { credits = remaining; capped = true; earning = 'capped'; }
-            }
-        }
+        const first = state && state.first_verified_at ? Date.parse(state.first_verified_at) : NaN;
+        const trusting = priced > 0 && Number.isFinite(first) && clock.now() < first + (cfg.trustDays || 7) * 86400000;
+        const capMicro = Number(cfg.dailyEarningCapMicro == null ? 100000000 : cfg.dailyEarningCapMicro);
+        const dayStart = new Date(clock.now());
+        dayStart.setUTCHours(0, 0, 0, 0);
         const request = String(requestId || `usage-${clock.now()}`);
         const stepKey = step ? step.step : '';
         const usageKey = step ? `settle-step:${step.step}` : request;
         const id = `cu_${sha256(JSON.stringify([chosen.key, usageKey])).slice(0, 26)}`;
         const createdAt = nowIso(clock);
         const latency = latencyMs == null ? null : Math.max(0, Math.round(latencyMs));
-        let kudos = 0;
+        // The daily-cap check and the accrual are one serialized operation per seller: the seller's earning lock is
+        // held from reading today's subtotal until this transaction (or the run's terminal one) commits, so two paid
+        // runs cannot both spend the same remaining allowance, and the settlement-staging retry recomputes the
+        // remaining allowance instead of reusing an amount calculated before other rows landed (AI#960 review).
         const persist = () => db.tx(async () => {
-                await db.prepare(`INSERT INTO community_usage (id, offer_key, offer_id, machine_id, owner_subject, model, request_id, requester_subject,
-                    tokens_in, tokens_out, latency_ms, credits_micro, verified, self_served, earning_status, charge_id, created_at, settle_run_id, settle_step, settle_payer)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (offer_key, request_id)
-                    DO UPDATE SET tokens_in = community_usage.tokens_in + EXCLUDED.tokens_in,
-                        tokens_out = community_usage.tokens_out + EXCLUDED.tokens_out,
-                        credits_micro = community_usage.credits_micro + EXCLUDED.credits_micro,
-                        latency_ms = ? WHERE community_usage.earning_status = 'pending' AND EXCLUDED.earning_status = 'pending' AND EXCLUDED.settle_step = ''`)
-                    .run(id, chosen.key, chosen.offer.offer_id, chosen.offer.machine_id, owner, chosen.model, usageKey, person,
-                        tin, tout, latency, credits, Boolean(verified), selfServed, earning, null, createdAt,
-                        step ? request : null, stepKey, step?.payer || null, latency);
-                if (verified && !selfServed && chosen.offer.price.in_per_million === 0 && chosen.offer.price.out_per_million === 0 && tin + tout > 0) {
-                    kudos = Math.max(1, Math.floor((tin + tout) / 1000)) * (cfg.kudosPerThousandTokens || 1);
-                    const balance = await db.prepare(`SELECT COALESCE(SUM(delta), 0) AS balance FROM community_kudos_ledger WHERE owner_subject = ?`).get(owner);
-                    const after = Number(balance.balance) + kudos;
-                    const kid = `ku_${sha256(`${chosen.key}|${request}|kudos`).slice(0, 26)}`;
-                    await db.prepare(`INSERT INTO community_kudos_ledger (id, owner_subject, delta, reason, offer_key, offer_id, request_id, balance_after, created_at)
-                        VALUES (?, ?, ?, 'served', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
-                        .run(kid, owner, kudos, chosen.key, chosen.offer.offer_id, request, after, nowIso(clock));
-                }
+            let credits = priced, earning = offered, capped = false, kudos = 0;
+            if (priced > 0) await db.prepare("SELECT pg_advisory_xact_lock(hashtext('ai.community-earning'), hashtext(?))").get(String(owner));
+            if (step) {
+                // An immutable settled step is written once; its replay answers what was recorded.
+                const had = await db.prepare('SELECT credits_micro, earning_status FROM community_usage WHERE offer_key = ? AND request_id = ?').get(chosen.key, usageKey);
+                if (had) return { credits: Number(had.credits_micro), earning: had.earning_status, capped: had.earning_status === 'capped', kudos };
+            }
+            if (trusting) {
+                const row = await db.prepare(`SELECT COALESCE(SUM(credits_micro), 0)::bigint AS earned FROM community_usage
+                    WHERE owner_subject = ? AND created_at >= ? AND earning_status IN ('pending', 'spendable', 'capped')`)
+                    .get(owner, dayStart.toISOString());
+                const remaining = Math.max(0, capMicro - Number(row.earned));
+                if (credits > remaining) { credits = remaining; capped = true; earning = 'capped'; }
+            }
+            await db.prepare(`INSERT INTO community_usage (id, offer_key, offer_id, machine_id, owner_subject, model, request_id, requester_subject,
+                tokens_in, tokens_out, latency_ms, credits_micro, verified, self_served, earning_status, charge_id, created_at, settle_run_id, settle_step, settle_payer)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (offer_key, request_id)
+                DO UPDATE SET tokens_in = community_usage.tokens_in + EXCLUDED.tokens_in,
+                    tokens_out = community_usage.tokens_out + EXCLUDED.tokens_out,
+                    credits_micro = community_usage.credits_micro + EXCLUDED.credits_micro,
+                    latency_ms = ? WHERE community_usage.earning_status = 'pending' AND EXCLUDED.earning_status = 'pending' AND EXCLUDED.settle_step = ''`)
+                .run(id, chosen.key, chosen.offer.offer_id, chosen.offer.machine_id, owner, chosen.model, usageKey, person,
+                    tin, tout, latency, credits, Boolean(verified), selfServed, earning, null, createdAt,
+                    step ? request : null, stepKey, step?.payer || null, latency);
+            if (verified && !selfServed && chosen.offer.price.in_per_million === 0 && chosen.offer.price.out_per_million === 0 && tin + tout > 0) {
+                kudos = Math.max(1, Math.floor((tin + tout) / 1000)) * (cfg.kudosPerThousandTokens || 1);
+                const balance = await db.prepare(`SELECT COALESCE(SUM(delta), 0) AS balance FROM community_kudos_ledger WHERE owner_subject = ?`).get(owner);
+                const after = Number(balance.balance) + kudos;
+                const kid = `ku_${sha256(`${chosen.key}|${request}|kudos`).slice(0, 26)}`;
+                await db.prepare(`INSERT INTO community_kudos_ledger (id, owner_subject, delta, reason, offer_key, offer_id, request_id, balance_after, created_at)
+                    VALUES (?, ?, ?, 'served', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
+                    .run(kid, owner, kudos, chosen.key, chosen.offer.offer_id, request, after, nowIso(clock));
+            }
+            return { credits, earning, capped, kudos };
         });
-        try { await persist(); } catch (err) { log.warn(`[community] usage ${chosen.key}: ${err.message}`); }
-        // Billing cannot send until stageSettlement safely records this exact immutable row; an initial
-        // transient INSERT failure still gets a retry, without claiming or transferring its share early.
-        return { tokens_in: tin, tokens_out: tout, credits_micro: credits, earning_status: earning, self_served: selfServed, capped, kudos,
+        let recorded = null;
+        try { recorded = await persist(); } catch (err) { log.warn(`[community] usage ${chosen.key}: ${err.message}`); }
+        // Not yet recorded: the offered amount is provisional. Billing cannot send until stageSettlement records this
+        // exact row (re-checking the cap then); promotion reads the recorded row, never this provisional answer.
+        const credits = recorded ? recorded.credits : priced;
+        const earning = recorded ? recorded.earning : offered;
+        return { tokens_in: tin, tokens_out: tout, credits_micro: credits, earning_status: earning, self_served: selfServed,
+            capped: Boolean(recorded && recorded.capped), kudos: recorded ? recorded.kudos : 0,
             ...(step ? { settlement: { eligible: earning === 'pending' && credits > 0, persist } } : {}) };
     }
 

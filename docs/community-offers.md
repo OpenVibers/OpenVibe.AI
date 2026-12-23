@@ -110,7 +110,13 @@ for verified tokens.
   accruals cannot be promoted. An interrupted write retries before a charge; an interrupted promotion retries
   on the same immutable Billing receipt. Unbound legacy earnings remain pending for review.
 - **Daily cap until trusted.** Until a machine has 7 days of verified service (`AI_COMMUNITY_TRUST_DAYS`), its seller
-  earns at most `AI_COMMUNITY_DAILY_CAP_CREDITS` (100) a day; the row is `capped` when the cap binds.
+  earns at most `AI_COMMUNITY_DAILY_CAP_CREDITS` (100) a day; the row is `capped` when the cap binds. The check and
+  the accrual are one step under the seller's lock, so simultaneous runs, and a write retried when the run's
+  settlement is staged, see every earlier accrual of the day. A paid allocation also needs Network's identity
+  answer for the seller and the paying person; without it the offer takes no paid work (the free tier still runs).
+- **A staging fault ends the run uncharged.** If the seller accrual and the Billing outbox row cannot be written
+  with the run's terminal state, the run still ends (failed) and its hold is released: nothing is charged without
+  durable evidence.
 - **Reputation resets on failures.** A canary/spot failure rate over 10% sets reputation to 0; a failed offer is 0.
 - **Kudos for volunteers.** A price-0 offer earns kudos per 1,000 verified tokens (`AI_COMMUNITY_KUDOS_PER_1K`), in an
   append-only `community_kudos_ledger` with the same who/why/request audit shape as the credits. Kudos never expire and

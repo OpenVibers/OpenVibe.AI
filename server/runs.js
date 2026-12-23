@@ -1262,6 +1262,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             });
         };
         let credit = null;
+        // The settlement whose recovery row committed with the success state: a later failure delivers it, never restages it.
+        let staged = null;
         let creditsOn = false;
         let billingDelta = null;
         let firstDeltaAt = null;
@@ -1414,6 +1416,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 return d;
             });
             if (!done.changes) throw new AiError(409, 'run.cancelled', 'cancelled while finishing');
+            staged = prepared;
             const settled = await sendCredits(credit, prepared);
             // A self-key run has no reservation and no tier hold; if it fell back to the network, its usage is still
             // recorded (the fallback is named in explain). A run that used the person's own key spends nothing here.
@@ -1484,28 +1487,45 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const spent = await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
             const lastAttempt = logged.filter(e => e.status !== 'skipped').at(-1);
             let prepared = null;
+            let unstaged = null;
             if (credit && credit.holdId && !credit.settled && !credit.released) {
                 const streamedOut = Math.ceil(credit.streamedChars / 4);
-                const produced = Number(spent.ti) > 0 || Number(spent.tout) > 0 || streamedOut > 0
+                const produced = staged || Number(spent.ti) > 0 || Number(spent.tout) > 0 || streamedOut > 0
                     || credit.plannedNano > 0n || logged.some((e) => e.status === 'ok');
-                if (produced) {
-                    prepared = await prepareCredits(credit, {
-                        usage: { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: Number(spent.tw) || 0 },
-                        costUsd: Number(spent.c) || 0, explain: parseJson(explain, null), logged,
-                        startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),
-                    });
+                if (staged) prepared = staged;
+                else if (produced) {
+                    try {
+                        prepared = await prepareCredits(credit, {
+                            usage: { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: Number(spent.tw) || 0 },
+                            costUsd: Number(spent.c) || 0, explain: parseJson(explain, null), logged,
+                            startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),
+                        });
+                    } catch (perr) { unstaged = perr; }
                 } else {
                     try { await credit.release(); }
                     catch (err) { log.warn(`[credits] ${id} release failed: ${err && err.message}`); }
                 }
             }
-            const realCost = prepared && credit.plannedNano != null ? Number(credit.plannedNano) / 1e9 : Number(spent.c) || 0;
+            // The terminal state commits with its recovery evidence. When the evidence cannot be staged (a repeat
+            // of the fault that rolled back the success transaction), the savepoint drops only the evidence: the run
+            // still ends, and its hold is released below rather than left running with nothing durable to settle.
+            let realCost = Number(spent.c) || 0;
             await db.tx(async () => {
+                if (prepared && prepared !== staged) {
+                    try { await db.tx(() => credit.stageSettlement(prepared)); }
+                    catch (serr) { unstaged = serr; }
+                }
+                if (unstaged) prepared = null;
+                if (prepared && credit.plannedNano != null) realCost = Number(credit.plannedNano) / 1e9;
                 const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain), cost_usd = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
                     .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain, realCost, iso(clock.now()), id);
-                if (prepared) await credit.stageSettlement(prepared);
                 if (f.changes) await events.runChanged(await getRow(id));
             });
+            if (unstaged) {
+                log.error(`[credits] ${id}: no durable settlement could be staged; releasing hold ${credit.holdId} uncharged: ${unstaged && unstaged.message}`);
+                try { await credit.release(); }
+                catch (rerr) { log.warn(`[credits] ${id} release failed (Billing expires the hold): ${rerr && rerr.message}`); }
+            }
             const settled = await sendCredits(credit, prepared);
             const money = settled ? { charged_usd: Number(settled.charge_nano_usd) / 1e9 } : null;
             await writeReceipt({ row: { ...await getRow(id), cost_usd: realCost, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) }, money });

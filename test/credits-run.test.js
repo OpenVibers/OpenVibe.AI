@@ -588,6 +588,44 @@ t.test('terminal recovery evidence survives an interruption before any Billing s
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+t.test('a settlement-staging fault on the ordinary worker path still ends the run and releases its hold uncharged', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    const manager = h.credits.manager;
+    const enqueue = manager.enqueueSettle;
+    let faults = 0;
+    try {
+        await seed(h, up);
+        // The fault repeats: the success transaction's staging fails, then the failure transaction's does too.
+        manager.enqueueSettle = async () => { faults++; throw new Error('synthetic settlement staging fault'); };
+        const out = await chat(h, {});
+        assert.ok(out.status >= 500, out.text);
+        await Promise.allSettled([...h.runs.inflight.values()].map((entry) => entry.promise));
+        const runs = await h.db.prepare('SELECT id, status, error_code FROM runs').all();
+        assert.equal(runs.length, 1);
+        assert.equal(runs[0].status, 'failed', 'the run reaches a terminal state, not running with no owner');
+        assert.equal(h.runs.inflight.size, 0);
+        assert.equal(faults, 2, 'the success and failure transactions each tried to stage once');
+        assert.equal((await h.credits.pendingSettlements()).length, 0, 'no partial recovery row');
+        assert.equal(billing.settlements.size, 0, 'nothing is charged without durable recovery evidence');
+        assert.equal(billing.releases.length, 1, 'the hold is released instead of left without a delivery row');
+
+        // A transient fault: the failure transaction stages the evidence with the terminal state, and it is delivered.
+        manager.enqueueSettle = async (row) => { faults++; if (faults === 3) throw new Error('synthetic transient staging fault'); return enqueue(row); };
+        const again = await chat(h, {});
+        assert.ok(again.status >= 500, again.text);
+        await Promise.allSettled([...h.runs.inflight.values()].map((entry) => entry.promise));
+        const second = await h.db.prepare("SELECT id, status FROM runs WHERE id <> ?").get(runs[0].id);
+        assert.equal(second.status, 'failed');
+        const [queued] = await h.credits.pendingSettlements();
+        assert.equal(queued.run_id, second.id, 'the recovery row committed with the terminal state');
+        assert.equal(queued.status, 'sent');
+        assert.equal(billing.settlements.size, 1, 'the produced usage is charged once');
+        assert.equal(billing.releases.length, 1);
+    } finally { manager.enqueueSettle = enqueue; await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('ordinary run commits its immutable recovery row before the first attempted charge', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');

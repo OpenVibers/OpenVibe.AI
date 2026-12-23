@@ -35,9 +35,14 @@ function cfg(over = {}) {
     return { networkInternalUrl: 'http://network.test', console: { clientId: 'ai' }, community: { enabled: true, refreshMs: 1000, canaryMaxAgeMs: 21600000, spotRate: 0, canaryTimeoutMs: 5000, trustDays: 7, dailyEarningCapMicro: 100000000, kudosPerThousandTokens: 1, ...over } };
 }
 
-function networkFetch(owner = OWNER) {
+// `identity`: Network answers who an account is (merges, ADR-029), the proof a paid allocation needs.
+function networkFetch(owner = OWNER, { identity = false } = {}) {
     return async (url) => {
         if (String(url).includes('/internal/projects/')) return { ok: true, status: 200, json: async () => ({ project: { id: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', owner: { type: 'user', id: owner } } }) };
+        if (identity && String(url).includes('/internal/identity/resolve')) {
+            const id = new URL(String(url)).searchParams.get('subject_id');
+            return { ok: true, status: 200, json: async () => ({ subject: { id } }) };
+        }
         return { ok: false, status: 404, json: async () => null };
     };
 }
@@ -163,7 +168,7 @@ t.test('a registered endpoint joins the router: canaries first, free tier until 
             tokens: { getToken: async () => 'test-token' }, clock: { now: () => Date.parse('2026-11-06T12:00:00Z') }, random: () => 1,
         });
         const out = await community.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hello' }], maxTokens: 64 },
-            ctx: { communityOptIn: true, creditsRequired: true, runId: 'r1', onBehalfOf: OTHER } });
+            ctx: { communityOptIn: true, creditsRequired: true, communityFree: true, runId: 'r1', onBehalfOf: OTHER } });
         assert.ok(out, 'an endpoint offer is eligible');
         assert.match(out.provider, /^community-endpoint:ep_/);
         assert.strictEqual(out.explain.openvibe.provider_access, 'COMMUNITY_ENDPOINT');
@@ -181,6 +186,21 @@ t.test('a registered endpoint joins the router: canaries first, free tier until 
         assert.strictEqual(receipt.offer.provider_access, 'COMMUNITY_ENDPOINT');
         assert.strictEqual(receipt.offer.community, 'endpoint', 'the receipt says a community endpoint answered');
         assert.match(receipt.offer.provider, /^community-endpoint:ep_/);
+        assert.strictEqual(out.explain.community.earning_status, 'free', 'a run with no Balance payer earns nothing and needs no identity answer');
+        // Warmed, a paid request (a Balance payer) is allocated only with Network's identity answer.
+        const asked = fake.calls.length;
+        const paidCtx = { communityOptIn: true, runId: 'r1-paid', onBehalfOf: OTHER };
+        assert.strictEqual(await community.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hello' }] }, ctx: paidCtx }), null,
+            'no identity proof, no paid allocation');
+        assert.strictEqual(fake.calls.length, asked, 'the endpoint was never asked');
+        const proven = createCommunity({
+            db: h.db, config: cfg(), env: {}, endpoints: store, fetchImpl: networkFetch(OWNER, { identity: true }), log: silent,
+            tokens: { getToken: async () => 'test-token' }, clock: { now: () => Date.parse('2026-11-06T12:00:00Z') }, random: () => 1,
+        });
+        const paid = await proven.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hello' }] }, ctx: paidCtx });
+        assert.strictEqual(fake.calls.length, asked + 1, 'warm: just the prompt');
+        assert.strictEqual(paid.explain.community.earning_status, 'pending');
+        assert.ok(paid.explain.community.credits_micro > 0);
     } finally { await h.stop(); }
 });
 
@@ -262,7 +282,7 @@ t.test('about 1% of endpoint answers are re-run on a trusted peer and compared',
         });
         await community.verify(offerB, 'qwen3:32b');
         await assert.rejects(() => community.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hello' }] },
-            ctx: { communityOptIn: true, creditsRequired: true, runId: 'r4', onBehalfOf: OTHER } }), /disagreed with a trusted/);
+            ctx: { communityOptIn: true, creditsRequired: true, communityFree: true, runId: 'r4', onBehalfOf: OTHER } }), /disagreed with a trusted/);
         const row = await h.db.prepare('SELECT status FROM community_offers WHERE offer_id = ?').get(`endpoint:${a.id}`);
         assert.strictEqual(row.status, 'failed', 'a spot mismatch fails the offer');
     } finally { await h.stop(); }

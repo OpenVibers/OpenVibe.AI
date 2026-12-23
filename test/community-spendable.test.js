@@ -58,7 +58,7 @@ async function communityFor(db, price = null, extra = {}) {
     };
     let ms = Date.parse('2026-11-06T12:00:00Z');
     return createCommunity({
-        db, machines: fakeMachines(), endpoints: extra.endpoints, fetchImpl, clock: { now: () => ms }, random: () => 0,
+        db, machines: extra.machines || fakeMachines(), endpoints: extra.endpoints, fetchImpl, clock: { now: () => ms }, random: () => 0,
         config: { networkInternalUrl: 'http://network.test', console: { clientId: 'ai' }, community: { enabled: true, refreshMs: 1000, canaryMaxAgeMs: 21600000, spotRate: 0, canaryTimeoutMs: 5000, trustDays: 7, dailyEarningCapMicro: extra.dailyCap ?? 100000000, kudosPerThousandTokens: 1 } },
         env: {}, tokens: { getToken: async () => 'test-token' }, log: { warn() {}, error() {} },
     });
@@ -356,6 +356,67 @@ t.test('failed initial seller INSERT recovers before send; failed promotion tran
     assert.equal(fresh.earning_status,'spendable');
     assert.equal(f.counts.sends,2,'one idempotent fake Billing outcome recovered after restarting the queue');
     assert.equal((await f.makeOutbox().runOnce({force:true})).sent,0);
+});
+
+/** Machines that hold each prompt until `n` prompts are in flight, so the runs overlap from dispatch to the ledger. */
+function overlappingMachines(n) {
+    let arrived = 0;
+    let open;
+    const together = new Promise((resolve) => { open = resolve; });
+    const plain = fakeMachines();
+    return { enabled: true, async chat(args) {
+        if (String(args.messages.at(-1).content).includes('overlap')) { if (++arrived >= n) open(); await together; }
+        return plain.chat(args);
+    } };
+}
+const sellerToday = async (h) => h.db.prepare(`SELECT earning_status, credits_micro::int AS credits FROM community_usage
+    WHERE owner_subject = ? ORDER BY credits_micro DESC`).all(OWNER);
+
+t.test('two overlapping paid runs at the daily boundary cannot both spend the remaining allowance', async () => {
+    const h = await getH();
+    // 300 micro-credits a day; each answer is worth 250, so only one of two simultaneous runs fits whole.
+    const c = await communityFor(h.db, null, { dailyCap: 300, machines: overlappingMachines(2) });
+    assert.ok(await c.verify((await c.offers())[0], 'llama3.1:8b'));
+    const a = paidFixture(h, c, 'run-overlap-a'), b = paidFixture(h, c, 'run-overlap-b');
+    const ask = { messages: [{ role: 'user', content: 'overlap' }] };
+    const routeAsk = (f, runId) => c.execute({ operation: 'chat', req: ask, ctx: { communityOptIn: true, creditsRequired: true, runId, onBehalfOf: OTHER,
+        onRoute: (facts, meta) => f.session.onRoute(facts, meta) } });
+    const [x, y] = await Promise.all([routeAsk(a, 'run-overlap-a'), routeAsk(b, 'run-overlap-b')]);
+    assert.ok(x && y, 'both runs were answered');
+    assert.deepEqual((await sellerToday(h)).map((r) => [r.earning_status, r.credits]), [['pending', 250], ['capped', 50]],
+        'the second run sees the first run\'s accrual and is capped at what is left');
+    for (const f of [a, b]) await f.session.deliverSettlement(await f.stage());
+    const spendable = (await sellerToday(h)).filter((r) => r.earning_status === 'spendable').reduce((sum, r) => sum + r.credits, 0);
+    assert.ok(spendable <= 300, `spendable ${spendable} stays within the daily cap`);
+    assert.equal(spendable, 250);
+});
+
+t.test('a settlement-staging retry re-checks the daily allowance instead of reusing its first amount', async () => {
+    const h = await getH();
+    let fail = true;
+    const inject = new Proxy(h.db, { get(db, key) {
+        if (key !== 'prepare') return typeof db[key] === 'function' ? db[key].bind(db) : db[key];
+        return (sql) => {
+            const q = db.prepare(sql);
+            if (fail && String(sql).includes('INSERT INTO community_usage (id,')) return { ...q, run: async () => { fail = false; throw Error('synthetic seller insert fault'); } };
+            return q;
+        };
+    } });
+    const c = await communityFor(inject, null, { dailyCap: 300 });
+    assert.ok(await c.verify((await c.offers())[0], 'llama3.1:8b'));
+    const late = paidFixture(h, c, 'run-stale-late');
+    assert.ok(await late.route(), 'answered; its seller row is not recorded yet');
+    const other = paidFixture(h, c, 'run-stale-other');
+    assert.ok(await other.route());
+    assert.deepEqual((await sellerToday(h)).map((r) => [r.earning_status, r.credits]), [['pending', 250]]);
+    const p = await late.stage();
+    assert.deepEqual((await usageFor(h, 'run-stale-late')).map((r) => [r.earning_status, Number(r.credits_micro)]), [['capped', 50]],
+        'the retried accrual is capped by what the other run already earned');
+    await late.session.deliverSettlement(p);
+    await other.session.deliverSettlement(await other.stage());
+    const rows = await sellerToday(h);
+    assert.ok(rows.reduce((sum, r) => sum + r.credits, 0) <= 300, 'the ledger stays within the daily cap');
+    assert.deepEqual(rows.map((r) => [r.earning_status, r.credits]), [['spendable', 250], ['capped', 50]]);
 });
 
 t.test('identity-checked app/project, project self-use, folded owner and unresolved identity', async () => {
