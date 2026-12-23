@@ -5,6 +5,7 @@ const { publicTarget } = require('./transport');
 const { AiError, providerSecret } = require('../util');
 const searchClasses = require('./classes');
 const searchContract = require('./contract');
+const { OPEN } = require('./late-read');
 const { createRateCards } = require('./rate-cards');
 const { parseCostUsd } = require('../credits');
 const net = require('node:net');
@@ -13,7 +14,8 @@ const { rankImages } = require('./image-rank');
 const { createCircuit } = require('./circuit');
 const { createSearchCache, keyOf: searchCacheKey, policyFor: cachePolicyFor } = require('./cache');
 const { redactError } = require('../redact');
-const { createMulti, isMulti } = require('./multi');
+const { createMulti, isMulti, withCaller } = require('./multi');
+const { createFind } = require('./find');
 const { createContents } = require('./contents');
 const searchLocale = require('./locale');
 const adapters = ['openverse', 'commons', 'searxng', 'openvibe', 'iconify',
@@ -289,8 +291,10 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     // v1 planner and executor run every engine call it makes.
     let multi = null;
     let contents = null;
+    let find = null;
     async function prepare(kind, body, context = {}) {
         if (kind === 'contents') return contents.prepareContents(body, context);
+        if (kind === 'find') return find.prepareFind(body, context);
         if (isMulti(body)) return multi.prepareMulti(kind, body, context);
         return prepareOne(kind, body, context);
     }
@@ -468,7 +472,10 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     async function execute(plan, budget = Infinity) {
         const start = now();
         // The money is integer nano-USD from here on: what the call reserved, what it settled, what it charges.
-        let incurredNano = 0n, chargeNano = 0n;
+        let incurredNano = 0n, chargeNano = 0n, openNano = 0n;   // openNano: ceilings booked for calls that failed without a count
+        // Whoever books this charge is told which part of it nobody confirmed (12-23, the review of #989: a reader's timeout
+        // stood on the receipt of a read as a settled $0.003).
+        const priced = (x, nano) => { Object.defineProperty(x, CHARGE, { value: rateCards.usdOf(nano) }); if (openNano) Object.defineProperty(x, OPEN, { value: rateCards.usdOf(openNano) }); return x; };
         const budgetNano = budget === Infinity ? null : BigInt(Math.max(0, Math.round(Number(budget) * 1e9)));
         const capNano = plan.b.max_cost_usd == null ? null : parseCostUsd(plainDecimal(plan.b.max_cost_usd));
         const attempts = [];
@@ -486,7 +493,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                 if (hit) {
                     const out = { results: hit.results, receipt: receipt(plan, c.a.id, incurredNano, start, null, c.a.class, c.card, c.ceilingNano, { hit: true, age_s: hit.age_s }) };
                     if (!searchContract.check(plan.kind === 'web' ? 'web' : 'images', out).valid) throw new Error('Invalid search response');
-                    Object.defineProperty(out, CHARGE, { value: rateCards.usdOf(chargeNano) });
+                    priced(out, chargeNano);
                     return out;
                 }
             }
@@ -540,7 +547,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                 // A miss stores the normalized results for as long as the provider's own terms allow.
                 if (kept) await searchCache.set(kept.key, results, kept.ttl_s);
                 await circuit.clear(c.scope, c.engine);
-                Object.defineProperty(out, CHARGE, { value: rateCards.usdOf(chargeNano + (c.own ? 0n : costNano)) });
+                priced(out, chargeNano + (c.own ? 0n : costNano));
                 return out;
             } catch (error) {
                 // An upstream error can carry the request URL, and a request URL can carry the key.
@@ -552,13 +559,13 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                     : ['AbortError', 'TimeoutError'].includes(error.name) || error.code === 'provider.timeout' ? 'timeout'
                         : /usage is missing|Invalid engine cost|Invalid search response/.test(error.message || '') ? 'invalid_response' : 'upstream_error';
                 attempts.push(attempt(c, 'error', attemptStart, rateCards.usdOf(failedNano), reason));
-                if (failedNano) { incurredNano += failedNano; if (!c.own) chargeNano += failedNano; }
+                if (failedNano) { incurredNano += failedNano; if (!c.own) { chargeNano += failedNano; openNano += failedNano; } }
                 // A page that refused a reader (its status, its redirects, its size) says nothing about the reader: only
                 // the reader's own failures open its breaker (11-20: one picky site switched page reading off for all).
                 if (!error.target) await circuit.trip(c.scope, c.engine, now() + 60000);
             }
         }
-        throw Object.assign(new AiError(503, 'search.unavailable', 'The selected engines did not answer', { attempts }), { [CHARGE]: rateCards.usdOf(chargeNano) });
+        throw priced(new AiError(503, 'search.unavailable', 'The selected engines did not answer', { attempts }), chargeNano);
     }
     async function search(kind, b, context = {}) {
         const plan = context.plan || await prepare(kind, b, context);
@@ -584,6 +591,10 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     /** POST /v1/contents (server/search/contents.js): many pages read at once. */
     async function readContents(body, context = {}) {
         return contents.executeContents(context.plan || await prepare('contents', body, context), context.budget);
+    }
+    /** POST /v1/find (server/search/find.js): what a link, a photo or words are about, with the pages that say so. */
+    async function findThings(body, context = {}) {
+        return find.executeFind(context.plan || await prepare('find', body, context), context.budget, { signal: context.signal || null });
     }
     async function read(body, context = {}) {
         const b = typeof body === 'string' ? { url: body } : body;
@@ -625,6 +636,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     }
     multi = createMulti({ prepare: prepareOne, execute, llm, now, CHARGE, usdOf: rateCards.usdOf, log });
     contents = createContents({ prepare: prepareOne, execute, llm, now, CHARGE, usdOf: rateCards.usdOf, fetchImpl, log });
-    return { engines, depths, search, read, contents: readContents, prepare, trackDownload, pixabayImage };
+    find = createFind({ prepare, search, contents: readContents, llm, withCaller, fetchImpl, targetGuard, now, CHARGE, usdOf: rateCards.usdOf, log });
+    return { engines, depths, search, read, contents: readContents, find: findThings, prepare, trackDownload, pixabayImage };
 }
 module.exports = { createSearch, adapters, credentialId, CHARGE, rightsOf, shortQuery };
