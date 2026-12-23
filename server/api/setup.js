@@ -14,7 +14,8 @@
  *   POST   /api/v1/setup/test/:step                   one tiny request through the step's own route; for a provider
  *                                                      that takes a key, the same saved-revision fields and the same
  *                                                      409 setup.key_locked / setup.key_changed and 503 setup.key_unknown
- *                                                      as the provider test; accepted only when that provider answered
+ *                                                      as the provider test; it passes only on that provider's own
+ *                                                      answer (another one routing answered from is setup.test_failed)
  *   PUT    /api/v1/setup/routes/:step                 pin the model the route uses
  *   PUT    /api/v1/setup/caps/:step                   the monthly spend cap for the step
  *   POST   /api/v1/setup/recommended                  fill every route with its recommended model
@@ -609,7 +610,10 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         const modelKey = step.id === 'search' ? null : String(b.model || step.recommended.model);
         // The Decisions API is tested directly; it never becomes a chat model row the router could pick.
         if (step.id !== 'search' && !isDecisionModel(modelKey)) await ensureModel(step, providerKey, modelKey);
-        const tested = await withKeyFields(provider, keyTest, () => runTest(step, { providerKey, modelKey, req }));
+        // A provider that takes a key passes only on its own answer: Network's guided setup reads the status alone (any
+        // 2xx is "It works" and a passed job), so an answer routing took from another provider in its place is a failed
+        // test, its key refused when the provider refused it, else unknown.
+        const tested = await withKeyFields(provider, keyTest, () => runTest(step, { providerKey, modelKey, req, exact: Boolean(keyTest) }));
         if (tested && tested.ok && step.id !== 'search') tested.models_added = await seedProviderOffers(providerKey);
         return tested;
     }));
