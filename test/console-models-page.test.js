@@ -347,4 +347,37 @@ t.test('large-selected-provider-first-later-search-ties (database): a 50-row pag
     }
 });
 
+t.test('upstream-escapes (database): a model list string jsonb refuses never fails the page, and ranks as routeOf reads it', async () => {
+    const READ = token('console', ['ai.usage.read']);
+    const h = await boot({ env: { TEST_ESC_KEY: 'test-only-key' } });
+    try {
+        await h.registry.upsertProvider({ key: 'esc', display_name: 'Escapes test', kind: 'openai', status: 'active', base_url: 'https://api.example.test/v1',
+            auth_mode: 'bearer', secret_ref: 'env:TEST_ESC_KEY', capabilities: ['chat'], provider_access: 'UNVERIFIED', metadata: { auto_list_new_models: true } }, { actor: 'test' });
+        // The provider's own list answers a version with a NUL and one with a lone surrogate: valid JSON, kept in metadata.
+        const pricing = { prompt: '0.000001', completion: '0.000002' };
+        const listed = JSON.stringify({ data: [{ id: 'm-nul', version: 'v1\u0000', pricing }, { id: 'm-surrogate', version: 'v\ud800', pricing }, { id: 'm-plain', pricing }] });
+        const synced = await require('../server/providers/catalog').sync({ registry: h.registry, provider: await h.registry.getProvider('esc'), apiKey: 'test-only-key',
+            fetchImpl: async () => new Response(listed, { status: 200, headers: { 'content-type': 'application/json' } }) });
+        assert.deepStrictEqual(synced.added.sort(), ['m-nul', 'm-plain', 'm-surrogate']);
+        // The same escapes where the rank reads them: gone from the list (NUL, an escaped backslash, a surrogate pair), and an
+        // owner's price beside a NUL elsewhere in the row.
+        const insert = (key, metadata, cin = 1) => h.db.prepare(`INSERT INTO models (provider_key, model_key, display_name, type, status, cost_in_per_mtok, cost_out_per_mtok, metadata, created_at, updated_at)
+            VALUES ('esc', ?, ?, 'chat', 'active', ?, 3, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`).run(key, key, cin, metadata);
+        await insert('g-gone-nul', JSON.stringify({ missing_since: '\u0000' }));
+        await insert('g-gone-backslash', '{"missing_since":"\\\\u0000","note":"\\u0000"}');
+        await insert('g-gone-pair', '{"missing_since":"\\ud83d\\ude00","note":"\\udc00"}');
+        await insert('o-override-nul', JSON.stringify({ note: '\u0000', owner_override: { cost: { in_per_mtok: 2 }, reason: 'test' } }), null);
+
+        const res = await request(h.base, 'GET', '/api/v1/admin/console/models?per_page=10&provider=esc', { tok: READ });
+        assert.strictEqual(res.status, 200, res.text);
+        const owner = await h.registry.getProvider('esc');
+        const ranked = (await h.registry.listModels({ provider: 'esc' }))
+            .map((m) => ({ key: m.model_key, rank: rankOf(routeOf({ provider: owner, model: m, pending: 0, env: h.env })) }))
+            .sort((a, b) => a.rank - b.rank || (a.key < b.key ? -1 : 1));
+        assert.deepStrictEqual(ranked.filter((r) => r.rank === 1).map((r) => r.key), ['g-gone-backslash', 'g-gone-nul', 'g-gone-pair'], 'the reference sees them gone');
+        assert.deepStrictEqual(res.body.models.map((m) => m.model_key), ranked.map((r) => r.key), 'the page ranks as routeOf does');
+        assert.strictEqual(res.body.models.find((m) => m.model_key === 'm-nul').metadata.version, 'v1\u0000', 'the row itself is answered as stored');
+    } finally { await h.stop(); }
+});
+
 t.run();

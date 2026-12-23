@@ -213,8 +213,14 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         const pages = Math.max(1, Math.ceil(found / limit));
         const at = Math.min(pages, Math.max(1, Math.floor(Number(page)) || 1));
         if (!found) return { rows: [], total, found, page: at, pages };
-        // The metadata is JSON text; a row whose text is not a JSON object has no override and no missing_since.
-        const md = `(CASE WHEN m.metadata IS JSON OBJECT THEN m.metadata::jsonb ELSE '{}'::jsonb END)`;
+        // The metadata is JSON text; a row whose text is not a JSON object has no override and no missing_since. JSON
+        // that jsonb refuses (a \u0000 or a lone surrogate escape, which a provider's model list can put in a string)
+        // is read with those escapes as \u0001: every string keeps its length and so its truthiness, as routeOf reads it,
+        // and the one row never fails the whole page.
+        const escapesFixed = `regexp_replace(m.metadata, '\\\\u(0000|d[89a-f][0-9a-f]{2})', '\\\\u0001', 'gi')`;
+        const md = `(CASE WHEN m.metadata IS NOT JSON OBJECT THEN '{}'::jsonb
+            WHEN pg_input_is_valid(m.metadata, 'jsonb') THEN m.metadata::jsonb
+            WHEN pg_input_is_valid(${escapesFixed}, 'jsonb') THEN (${escapesFixed})::jsonb ELSE '{}'::jsonb END)`;
         const priced = (field) => `(CASE WHEN jsonb_typeof(${md} -> 'owner_override' -> 'cost') = 'object' AND ${md} -> 'owner_override' -> 'cost' -> '${field}' IS NOT NULL
             THEN ${md} -> 'owner_override' -> 'cost' -> '${field}' ELSE to_jsonb(m.cost_${field}) END)`;
         const known = (field) => `(CASE WHEN jsonb_typeof(${priced(field)}) = 'number' THEN (${priced(field)} #>> '{}')::numeric >= 0 ELSE FALSE END)`;
