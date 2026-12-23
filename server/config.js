@@ -506,8 +506,9 @@ function load(env = process.env) {
             failureThreshold: Math.max(1, int(env.AI_BREAKER_FAILURES, 3)),
             cooldownMs: int(env.AI_BREAKER_COOLDOWN_MS, 60000),
             // A provider that answered "insufficient balance" is out of money, not flaky: its circuit stays open this
-            // long (10 minutes), shared by every request, before one probe is allowed to spend again.
-            exhaustedCooldownMs: Math.max(60000, int(env.AI_BREAKER_EXHAUSTED_COOLDOWN_MS, 15 * 60000)),
+            // long (an hour), shared by every request, before one probe is allowed to spend again; each failed probe
+            // doubles it up to a day. A usage limit that names a date stays open until that date instead.
+            exhaustedCooldownMs: Math.max(60000, int(env.AI_BREAKER_EXHAUSTED_COOLDOWN_MS, 60 * 60000)),
             // A run of transient failures opens the offer for this long, doubling on every failed probe to the
             // ceiling. The first pause is 30 seconds and the offer is never away for more than 10 minutes.
             transientBackoffMs: Math.max(1000, int(env.AI_BREAKER_BACKOFF_MS, 30000)),

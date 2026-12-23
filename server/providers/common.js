@@ -94,12 +94,49 @@ const BALANCE_RE = /insufficient[\s_-]+(balance|quota|credit|credits|funds)|out\
 function insufficientBalance(err) {
     if (!err) return false;
     if (err.status === 402) return true;
-    const body = err.body && typeof err.body === 'object' ? err.body : {};
-    const inner = body.error && typeof body.error === 'object' ? body.error : body;
-    const code = String((inner && (inner.code || inner.type)) || err.code || '');
-    const message = String((inner && inner.message) || body.message || err.message || '');
+    const { code, message } = wordsOf(err);
     if ((err.status === 403 || err.status === 429) && /insufficient_quota|billing/i.test(`${code} ${message}`)) return true;
+    if (LIMIT_RE.test(message) || (QUOTA_RE.test(message) && limitUntil(err) != null)) return true;
     return BALANCE_RE.test(`${code} ${message}`);
+}
+
+function wordsOf(err) {
+    const body = err && err.body && typeof err.body === 'object' ? err.body : {};
+    const inner = body.error && typeof body.error === 'object' ? body.error : body;
+    const code = String((inner && (inner.code || inner.type)) || (err && err.code) || '');
+    const message = String((inner && inner.message) || body.message || (err && err.message) || '');
+    return { code, message };
+}
+
+/*
+ * The provider stopped this key until a date: Anthropic answers HTTP 400 (invalid_request_error) "You have reached your
+ * specified workspace API usage limits. You will regain access on 2027-01-01 at 00:00 UTC." From 12-18 01:39 UTC every
+ * call to anthropic said so and read as a bad request: the router tried it 1,584 times before each fallback. A spend or
+ * usage limit always means the provider's state; "quota exceeded" does only when it names the date it comes back (a
+ * per-minute quota with "retry in 41s" stays ordinary capacity).
+ */
+const LIMIT_RE = /reached\s+(your|its|the)\s+(specified\s+)?(workspace\s+|organi[sz]ation\s+|monthly\s+)?(api\s+)?(usage|spend(ing)?)\s+limits?|regain\s+access|(usage|spend(ing)?)\s+limits?\s+(has\s+been\s+|have\s+been\s+)?(reached|exceeded)/i;
+const QUOTA_RE = /quota\s+(has\s+been\s+)?(exceeded|reached|used\s+up)|(exceeded|reached|used\s+up)\s+(your|its|the)\s+([a-z]+\s+){0,2}quota/i;
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const DATE_RE = /\b(\d{4})-(\d{2})-(\d{2})(?:(?:T|\s+at\s+|\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?)?/;
+const WORD_DATE_RE = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?:,?\s+(?:at\s+)?(\d{1,2}):(\d{2}))?/i;
+
+/**
+ * The moment (ms, UTC) a limit answer says access comes back, or null when it names none. Only a limit answer is read:
+ * a date in any other error says nothing about when the key works again. A time without a zone is read as UTC.
+ */
+function limitUntil(err) {
+    if (!err) return null;
+    const { message } = wordsOf(err);
+    if (!LIMIT_RE.test(message) && !QUOTA_RE.test(message)) return null;
+    let at = null;
+    const iso = DATE_RE.exec(message);
+    if (iso) at = Date.UTC(+iso[1], +iso[2] - 1, +iso[3], +(iso[4] || 0), +(iso[5] || 0), +(iso[6] || 0));
+    else {
+        const w = WORD_DATE_RE.exec(message);
+        if (w) at = Date.UTC(+w[3], MONTHS.indexOf(w[1].slice(0, 3).toLowerCase()), +w[2], +(w[4] || 0), +(w[5] || 0));
+    }
+    return Number.isFinite(at) && at > 0 ? at : null;
 }
 
 /** Transient failures get one more try on the same provider (Live's rule). */
@@ -141,4 +178,4 @@ function schemaInstruction(json) {
 
 module.exports = { unreachable,
     AGENT,
-    schemaInstruction, ProviderError, deadline, describeAbort, postJson, getJson, retryable, approxTokens, estimateUsage, sleep, insufficientBalance };
+    schemaInstruction, ProviderError, deadline, describeAbort, postJson, getJson, retryable, approxTokens, estimateUsage, sleep, insufficientBalance, limitUntil };
