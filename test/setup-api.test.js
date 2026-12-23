@@ -259,4 +259,77 @@ t.test('a provider test names the saved revision it tested, and never lets the s
     }
 });
 
+const ready = (body) => ({ choices: [{ index: 0, message: { role: 'assistant', content: 'The AI setup is ready.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 9, completion_tokens: 6, total_tokens: 15 }, model: body.model });
+
+t.test('a provider test whose provider refused is never passed by another provider that lists the same model (plan 35)', async () => {
+    const REFUSED = 'made-up-refused-key-SAVED-IN-SETUP-41fe';
+    const refuser = await seamServer(() => ({ status: 401, body: { error: { message: 'Incorrect API key provided' } } }));
+    const other = await seamServer((b) => ready(b));
+    h.env.SETUP_OTHER_KEY = 'made-up-other-provider-key-90ab';
+    try {
+        // Another provider that lists the same model key (resellers share model names): routing's pin is tried first,
+        // then the others, so it answers when the provider under test refuses.
+        await h.registry.upsertProvider({ key: 'setup-other', display_name: 'Setup Other', kind: 'openai', status: 'active', base_url: other.url,
+            auth_mode: 'bearer', secret_ref: 'env:SETUP_OTHER_KEY', default_model: 'shared-model', capabilities: ['chat'] }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'setup-other', model_key: 'shared-model', type: 'chat', status: 'active' }, { actor: 'test' });
+        await h.registry.upsertProvider({ key: 'setup-refuse', display_name: 'Setup Refuse', kind: 'openai', status: 'active', base_url: refuser.url,
+            auth_mode: 'bearer', secret_ref: 'vault:setup-refuse', default_model: 'shared-model', capabilities: ['chat'] }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'setup-refuse', model_key: 'shared-model', type: 'chat', status: 'active' }, { actor: 'test' });
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/setup-refuse/key', { tok: owner, body: { key: REFUSED } })).status, 200);
+        const at = h.settings.providerKeys.store.revision();
+        const r = await request(h.base, 'POST', '/api/v1/setup/providers/setup-refuse/test', { tok: owner });
+        assert.ok(refuser.calls > 0 && other.calls > 0, 'the provider refused and routing failed over to the other one');
+        assert.strictEqual(r.status, 502, r.text);
+        assert.strictEqual(r.body.code, 'setup.test_failed');
+        assert.deepStrictEqual([r.body.tested, r.body.authorization], [{ source: 'vault', revision: at }, 'refused'], r.text);
+        assert.ok(!r.text.includes(REFUSED), 'no key in the answer');
+    } finally {
+        delete h.env.SETUP_OTHER_KEY;
+        for (const key of ['setup-refuse', 'setup-other']) await h.registry.upsertProvider({ key, status: 'disabled' }, { actor: 'test' });
+        await refuser.close();
+        await other.close();
+    }
+});
+
+t.test('a key saved while its provider test runs is never reported under the revision read before it (plan 35)', async () => {
+    const OLD = 'made-up-old-key-SAVED-IN-SETUP-1111aaaa';
+    const NEW = 'made-up-new-key-SAVED-IN-SETUP-2222bbbb';
+    const auths = [];
+    const srv = await seamServer((b, req) => { auths.push(String(req.headers.authorization || '')); return ready(b); });
+    const getRoute = h.registry.getRoute;
+    try {
+        await h.registry.upsertProvider({ key: 'setup-race', display_name: 'Setup Race', kind: 'openai', status: 'active', base_url: srv.url,
+            auth_mode: 'bearer', secret_ref: 'vault:setup-race', default_model: 'race-model', capabilities: ['chat'] }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'setup-race', model_key: 'race-model', type: 'chat', status: 'active' }, { actor: 'test' });
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/setup-race/key', { tok: owner, body: { key: OLD } })).status, 200);
+        const oldAt = h.settings.providerKeys.store.revision();
+        // A second save lands after the test read which revision it tests, before routing reads the key to send.
+        let once = true;
+        h.registry.getRoute = async function (...a) {
+            if (once) {
+                once = false;
+                assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/setup-race/key', { tok: owner, body: { key: NEW } })).status, 200);
+            }
+            return getRoute.apply(this, a);
+        };
+        const r = await request(h.base, 'POST', '/api/v1/setup/providers/setup-race/test', { tok: owner });
+        const newAt = h.settings.providerKeys.store.revision();
+        assert.ok(newAt > oldAt);
+        assert.strictEqual(auths[auths.length - 1], `Bearer ${NEW}`, 'routing sent the key saved meanwhile');
+        assert.strictEqual(r.status, 409, r.text);
+        assert.strictEqual(r.body.code, 'setup.key_changed');
+        assert.deepStrictEqual([r.body.tested, r.body.authorization, r.body.setup.current], [{ source: null, revision: null }, 'unknown', { revision: newAt, value: 'in_use' }], r.text);
+        for (const k of [OLD, NEW]) assert.ok(!r.text.includes(k), 'no key in the answer');
+        // Nothing moves on the next test: it names the revision whose key it sent.
+        h.registry.getRoute = getRoute;
+        const again = await request(h.base, 'POST', '/api/v1/setup/providers/setup-race/test', { tok: owner });
+        assert.strictEqual(again.status, 200, again.text);
+        assert.deepStrictEqual([again.body.tested, again.body.authorization], [{ source: 'vault', revision: newAt }, 'accepted']);
+    } finally {
+        h.registry.getRoute = getRoute;
+        await h.registry.upsertProvider({ key: 'setup-race', status: 'disabled' }, { actor: 'test' });
+        await srv.close();
+    }
+});
+
 t.run();

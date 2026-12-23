@@ -6,8 +6,9 @@
  *   PUT    /api/v1/setup/providers/:provider/key      write a provider key (ai.provider_keys) and turn it on
  *   POST   /api/v1/setup/providers/:provider/test     one tiny request with that provider; it names the saved
  *                                                      revision it tested (tested, authorization, availability,
- *                                                      setup, as the Setup tab's Test) and 409 setup.key_locked
- *                                                      for a saved key that does not open
+ *                                                      setup, as the Setup tab's Test), 409 setup.key_locked
+ *                                                      for a saved key that does not open, 409 setup.key_changed
+ *                                                      for a key saved while it ran; only that provider's answer passes
  *   POST   /api/v1/setup/test/:step                   one tiny request through the step's own route
  *   PUT    /api/v1/setup/routes/:step                 pin the model the route uses
  *   PUT    /api/v1/setup/caps/:step                   the monthly spend cap for the step
@@ -457,7 +458,7 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
     }));
 
     /** One tiny request through the step's route, pinned to the offer being tested. */
-    async function runTest(step, { providerKey, modelKey, req }) {
+    async function runTest(step, { providerKey, modelKey, req, exact = false }) {
         // The key is the one thing that must never appear in an answer, a log line or an error.
         const provider = step.id === 'search' ? null : await registry.getProvider(providerKey);
         if (step.id !== 'search' && !provider) throw new AiError(404, 'ai.not_found', 'no such provider');
@@ -542,6 +543,12 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
             throw Object.assign(new AiError(502, 'setup.test_failed', `no real ${providerKey} answer reached the route; it fell back to the stub. Check the key, the provider status and the model.`),
                 { keyRefused: refusedIn(out) });
         }
+        // A provider test proves that provider's key only: a route pin is tried first, not alone, so when the provider
+        // refused and routing answered from another one that lists the same model, its answer proves nothing here.
+        if (exact && out.provider !== providerKey) {
+            throw Object.assign(new AiError(502, 'setup.test_failed', `no ${providerKey} answer reached the route; another provider answered in its place. Check the key, the provider status and the model.`),
+                { keyRefused: refusedIn(out) });
+        }
         const latency = clock.now() - started;
         const result = out.result || {};
         let answer = null;
@@ -583,12 +590,35 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
      */
     async function keyTestOf(provider) {
         if (provider.auth_mode === 'none' || !settings || !settings.providerKeys) return null;
-        const own = require('../vault').get(provider.key);
-        const state = await providerKeyState({ store: settings.providerKeys.store, key: `${provider.key}.key`, provider, own, pool, registry });
+        const vault = require('../vault');
+        const own = vault.get(provider.key);
+        // The value routing would send now, kept in this closure only (never in an answer) to tell whether it changed.
+        const value = providerSecret(provider, env);
+        const stateOf = (p, mine) => providerKeyState({ store: settings.providerKeys.store, key: `${p.key}.key`, provider: p, own: mine, pool, registry });
+        const state = await stateOf(provider, own);
         const ref = /^env:[A-Z][A-Z0-9_]{0,63}$/.test(String(provider.secret_ref || ''));
-        const source = own ? 'vault' : providerSecret(provider, env) ? (ref ? 'env' : 'vault') : null;
+        const source = own ? 'vault' : value ? (ref ? 'env' : 'vault') : null;
         const fields = (out) => providerKeyReport(provider.display_name || provider.key, { ...out, source, state }).fields;
-        return { state, source, fields };
+        // Routing reads the key when it sends, after this read: a key saved meanwhile (another tab, a second owner) is
+        // the one sent. Whether the value and the revision that saved it are still the ones named, read after the send.
+        const unchanged = async () => {
+            const now = await registry.getProvider(provider.key).catch(() => null);
+            if (!now) return false;
+            const mine = vault.get(provider.key);
+            if (Boolean(mine) !== Boolean(own) || providerSecret(now, env) !== value) return false;
+            const after = await stateOf(now, mine).catch(() => null);
+            return Boolean(after) && after.saved === state.saved && after.revision === state.revision;
+        };
+        return { state, source, fields, unchanged };
+    }
+
+    /** A provider test whose saved key changed while it ran names no revision: which one was sent is not known. */
+    async function keyChanged(provider) {
+        const current = (await registry.getProvider(provider.key).catch(() => null)) || provider;
+        const now = await keyTestOf(current).catch(() => null);
+        const rev = now && now.state.revision != null ? ` (now revision ${now.state.revision})` : '';
+        return new AiError(409, 'setup.key_changed', `the ${provider.display_name || provider.key} key changed while it was tested${rev}, so this test proves neither value; test again`,
+            now ? { ...now.fields({ ok: false, authorization: 'unknown' }), tested: { source: null, revision: null } } : { tested: { source: null, revision: null }, authorization: 'unknown' });
     }
 
     r.post('/api/v1/setup/providers/:provider/test', write, wrap(async (req) => {
@@ -607,14 +637,16 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         const modelKey = searchOnly ? null : String(body(req).model || provider.default_model || step.recommended.model);
         if (!searchOnly) await ensureModel(step, provider.key, modelKey, { allowUnknown: true });
         let tested;
-        try { tested = await runTest(step, { providerKey: provider.key, modelKey }); }
+        try { tested = await runTest(step, { providerKey: provider.key, modelKey, exact: true }); }
         catch (err) {
+            if (keyTest && err instanceof AiError && err.code === 'setup.test_failed' && !(await keyTest.unchanged())) throw await keyChanged(provider);
             // A failed test names the same revision: refused only when the provider refused the key, else unknown.
             if (keyTest && err instanceof AiError && err.code === 'setup.test_failed') {
                 err.extra = { ...(err.extra || {}), ...keyTest.fields({ ok: false, authorization: err.keyRefused ? 'refused' : 'unknown' }) };
             }
             throw err;
         }
+        if (keyTest && !(await keyTest.unchanged())) throw await keyChanged(provider);
         if (tested && tested.ok && !searchOnly) tested.models_added = await seedProviderOffers(provider.key);
         return keyTest ? { ...tested, ...keyTest.fields({ ok: true, authorization: 'accepted' }) } : tested;
     }));
