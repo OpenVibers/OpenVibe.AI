@@ -29,9 +29,9 @@ async function reset() {
     await h.db.prepare('DELETE FROM requests').run();
     await h.db.prepare('DELETE FROM runs').run();
 }
-async function catalog() {
+async function catalog(query = '') {
     nowMs += 301000;
-    const r = await request(h.base, 'GET', '/api/v1/exchange/catalog');
+    const r = await request(h.base, 'GET', `/api/v1/exchange/catalog${query}`);
     assert.strictEqual(r.status, 200, r.text);
     return r.body;
 }
@@ -112,6 +112,55 @@ t.test('an answer older than the window does not count', async () => {
     const body = await catalog();
     assert.strictEqual(flashOf(body).offer.free_now, false, 'the week has no answer');
     assert.strictEqual(body.free_available, false);
+});
+
+t.test('free now is the same claim whatever window the catalog is read over', async () => {
+    // ?window= says what the measured figures cover; "free right now" is not one of them. An answer from 20 days ago
+    // is no evidence for now on the 30-day or all-time read, and one from two days ago counts on the 24-hour read too.
+    await reset();
+    const old = at(24 * 20);
+    const oldId = await insertRun({ created: old });
+    await insertRequest({ runId: oldId, created: old });
+    for (const w of ['', '?window=30d', '?window=all']) {
+        const body = await catalog(w);
+        assert.strictEqual(flashOf(body).offer.free_now, false, `an answer 20 days old is not free now (${w || 'default'})`);
+        assert.strictEqual(body.free_available, false, `nor is the free allowance available (${w || 'default'})`);
+    }
+    await reset();
+    const recent = at(48);
+    const recentId = await insertRun({ created: recent });
+    await insertRequest({ runId: recentId, created: recent });
+    for (const w of ['', '?window=24h', '?window=all']) {
+        const body = await catalog(w);
+        assert.strictEqual(flashOf(body).offer.free_now, true, `an answer two days old is free now (${w || 'default'})`);
+        assert.strictEqual(body.free_available, true);
+    }
+});
+
+t.test('an offer that answers only empty right now is not free now, even after a good answer earlier', async () => {
+    // The hour reads up when every attempt came back ok, empty or not (server/providers/failure.js): the good answer of
+    // two days ago must not keep advertising an offer whose answers in the last hour were all empty.
+    await reset();
+    const earlier = at(48);
+    const goodId = await insertRun({ created: earlier });
+    await insertRequest({ runId: goodId, created: earlier });
+    for (let i = 0; i < 3; i++) {
+        const id = await insertRun({ status: 'failed', errorCode: 'output.empty', created: at(0.2) });
+        await insertRequest({ runId: id, tokensOut: 0, created: at(0.2) });
+    }
+    let body = await catalog();
+    let { offer } = flashOf(body);
+    assert.strictEqual(offer.status, 'up', 'the hour still reads up');
+    assert.strictEqual(offer.free_now, false, 'the offer answers empty now');
+    assert.strictEqual(body.free_available, false);
+
+    // One good answer in the same hour, beside the empty ones, is evidence again (the error rate is the status's).
+    const nowId = await insertRun({ created: at(0.1) });
+    await insertRequest({ runId: nowId, created: at(0.1) });
+    body = await catalog();
+    ({ offer } = flashOf(body));
+    assert.strictEqual(offer.free_now, true, 'a good answer this hour');
+    assert.strictEqual(body.free_available, true);
 });
 
 t.run();

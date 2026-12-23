@@ -31,6 +31,7 @@
  * since; its week read 50.6% while its day read 99%. The day says how it is now; the week still says what happened.
  */
 const DAY_MS = 86400000;
+const HOUR_MS = 3600000;
 const MIN_SAMPLES = 20;
 // sha256(''): what the router stores as a request's output_hash when the provider produced no content.
 const EMPTY_OUTPUT_HASH = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -158,10 +159,12 @@ function createObserved({ db, clock = { now: () => Date.now() }, ttlMs = READ_TT
         const from = new Date(now - span * DAY_MS).toISOString();
         const to = new Date(now).toISOString();
         const from24 = new Date(now - DAY_MS).toISOString();
-        const [attempts, cached, latencies, tokens, attempts24] = await Promise.all([
+        const fromHour = new Date(now - HOUR_MS).toISOString();
+        const [attempts, cached, latencies, tokens, attempts24, attemptsHour] = await Promise.all([
             attemptRows.all(from, to), cachedRows.all(from, to), latencyRows.all(from, to), tokenRows.all(from, to), attemptRows.all(from24, to),
+            attemptRows.all(fromHour, to),
         ]);
-        return { from, to, today: dayOf(now), runs: [...attempts, ...cached], runs24: attempts24, latencies, tokens };
+        return { from, to, today: dayOf(now), runs: [...attempts, ...cached], runs24: attempts24, runsHour: attemptsHour, latencies, tokens };
     }
 
     return { read };
@@ -169,12 +172,8 @@ function createObserved({ db, clock = { now: () => Date.now() }, ttlMs = READ_TT
 
 const EMPTY = () => ({ succeeded: 0, failed: 0, cached: 0, succeeded_today: 0, failed_today: 0, cached_today: 0, succeeded_24h: 0, failed_24h: 0, tokens_in: 0, tokens_cached: 0, p50: null, p95: null });
 
-/**
- * Fold the measured rows into the catalog's offers. `drafts` are `{ providerKey, modelKey, offer }`,
- * where providerKey is the router's record (`shared`) and modelKey is the registry's name; the offer's
- * `provider` stays the real upstream. A row goes to the longest matching model key of its provider.
- */
-function fold(observed, drafts) {
+/** The draft a measured row belongs to: the longest matching model key of its provider (null when none). */
+function pickerOf(drafts) {
     const byProvider = new Map();
     for (const d of drafts) {
         if (!byProvider.has(d.providerKey)) byProvider.set(d.providerKey, []);
@@ -183,7 +182,7 @@ function fold(observed, drafts) {
     // Once per (provider, model) pair: a week holds ~21,000 latency rows over a dozen pairs, and matching each row against
     // every registry model of its provider stalled the event loop 250-480 ms every few minutes (11-18, on ov-hil1).
     const picked = new Map();
-    const pick = (providerKey, modelKey) => {
+    return (providerKey, modelKey) => {
         const key = `${providerKey}\u0000${modelKey}`;
         if (picked.has(key)) return picked.get(key);
         let best = null;
@@ -194,6 +193,38 @@ function fold(observed, drafts) {
         picked.set(key, best);
         return best;
     };
+}
+
+/**
+ * The evidence that an offer answers now, from one read (a week's, whatever window the catalog shows): the successful,
+ * non-empty provider answers of the window, and the last hour's successes and failures by the same rule as uptime.
+ * A cached answer made no provider call and is not evidence. Reads nothing into the offers.
+ */
+function answered(observed, drafts) {
+    const pick = pickerOf(drafts);
+    const out = new Map(drafts.map((d) => [d, { succeeded: 0, succeeded_hour: 0, failed_hour: 0 }]));
+    for (const row of observed.runs || []) {
+        if (row.status !== 'succeeded') continue;
+        const d = pick(row.provider_key, row.model_key);
+        if (d) out.get(d).succeeded += Number(row.n) || 0;
+    }
+    for (const row of observed.runsHour || []) {
+        const d = pick(row.provider_key, row.model_key);
+        if (!d) continue;
+        const n = Number(row.n) || 0;
+        if (row.status === 'succeeded') out.get(d).succeeded_hour += n;
+        else if (row.status === 'failed') out.get(d).failed_hour += n;
+    }
+    return out;
+}
+
+/**
+ * Fold the measured rows into the catalog's offers. `drafts` are `{ providerKey, modelKey, offer }`,
+ * where providerKey is the router's record (`shared`) and modelKey is the registry's name; the offer's
+ * `provider` stays the real upstream. A row goes to the longest matching model key of its provider.
+ */
+function fold(observed, drafts) {
+    const pick = pickerOf(drafts);
     const stats = new Map(drafts.map((d) => [d, EMPTY()]));
     for (const row of observed.runs) {
         const d = pick(row.provider_key, row.model_key);
@@ -265,4 +296,4 @@ function fold(observed, drafts) {
     return stats;
 }
 
-module.exports = { createObserved, fold, modelMatches, percentile, MIN_SAMPLES };
+module.exports = { createObserved, fold, answered, modelMatches, percentile, MIN_SAMPLES };
