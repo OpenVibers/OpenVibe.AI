@@ -15,6 +15,8 @@ let h;
 let seam;
 let reply = 'Press Go live on openvibe.live and allow the camera.';
 
+// How many entries of the shared hour hold this answer (the write is checked on its own, not only through what is served).
+const storedWith = async (text) => (await h.db.prepare("SELECT COUNT(*)::int AS n FROM cache_entries WHERE workflow_key = 'network.guest_answer' AND output LIKE ?").get(`%${JSON.stringify(text).slice(1, -1)}%`)).n;
 const ask = async (input) => (await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: network, body: { workflow: 'network.guest_answer', input: { site: 'live', ...input }, attribution: { service: 'network', type: 'guest', id: 'g_1' } } })).body.run;
 
 t.test('the rule: words, no refusal, no page text', () => {
@@ -42,6 +44,7 @@ t.test('boot with a real (non-synthetic) provider on the guest route', async () 
 t.test('a real answer to a question with no page text is shared for the hour', async () => {
     const first = await ask({ question: 'How do I go live?' });
     assert.strictEqual(first.status, 'succeeded');
+    assert.strictEqual(await storedWith(first.output.text), 1, 'the real answer is written');
     const calls = seam.calls;
     const again = await ask({ question: 'How do I go live?' });
     assert.strictEqual(again.status, 'cached');
@@ -52,6 +55,7 @@ t.test('a real answer to a question with no page text is shared for the hour', a
 t.test('a refusal is answered, never shared', async () => {
     reply = "I'm sorry, but I can't help with that.";
     assert.strictEqual((await ask({ question: 'Tell me something bad' })).status, 'succeeded');
+    assert.strictEqual(await storedWith(reply), 0, 'the refusal is not written');
     reply = 'Here is a real answer now.';
     const again = await ask({ question: 'Tell me something bad' });
     assert.strictEqual(again.status, 'succeeded', 'asked again, the model is asked again');
@@ -61,15 +65,35 @@ t.test('a refusal is answered, never shared', async () => {
 t.test('a refusal spelled "can not" is answered, never shared', async () => {
     reply = 'I can not help with that.';
     assert.strictEqual((await ask({ question: 'Spelled apart?' })).status, 'succeeded');
+    assert.strictEqual(await storedWith(reply), 0, 'the refusal is not written');
     reply = 'A real answer.';
     const again = await ask({ question: 'Spelled apart?' });
     assert.strictEqual(again.status, 'succeeded', 'asked again, the model is asked again');
     assert.strictEqual(again.output.text, 'A real answer.');
 });
 
+t.test('a refusal stored before this rule is not served, and the next real answer takes its place', async () => {
+    // The release before this one wrote refusals into the shared hour: such an entry is a miss, never an answer.
+    reply = 'An answer that will be stored.';
+    assert.strictEqual((await ask({ question: 'Stored before the rule?' })).status, 'succeeded');
+    const stored = await h.db.prepare("UPDATE cache_entries SET output = ? WHERE workflow_key = 'network.guest_answer' AND output LIKE '%An answer that will be stored.%'")
+        .run(JSON.stringify({ text: "I'm sorry, but I can't help with that." }));
+    assert.strictEqual(stored.changes, 1, 'one entry stands in for the old release\'s refusal');
+    reply = 'The real answer.';
+    const calls = seam.calls;
+    const again = await ask({ question: 'Stored before the rule?' });
+    assert.strictEqual(again.status, 'succeeded', 'the stored refusal is not served');
+    assert.strictEqual(again.output.text, 'The real answer.');
+    assert.strictEqual(seam.calls, calls + 1);
+    const third = await ask({ question: 'Stored before the rule?' });
+    assert.strictEqual(third.status, 'cached', 'the real answer replaced it');
+    assert.strictEqual(third.output.text, 'The real answer.');
+});
+
 t.test('an answer with no words is never shared', async () => {
     reply = '…';
     assert.strictEqual((await ask({ question: 'Dots?' })).status, 'succeeded');
+    assert.strictEqual(await storedWith(reply), 0, 'the answer with no words is not written');
     reply = 'Words this time.';
     assert.strictEqual((await ask({ question: 'Dots?' })).status, 'succeeded');
 });
@@ -83,6 +107,7 @@ t.test('a question asked with page text is answered, never shared', async () => 
     const calls = seam.calls;
     assert.strictEqual((await ask(input)).status, 'succeeded');
     assert.strictEqual(seam.calls, calls + 1, 'the second guest is answered fresh');
+    assert.strictEqual(await storedWith(reply), 0, 'the answer to page text is not written');
 });
 
 t.test('shutdown', async () => { await h.stop(); await seam.close(); });
