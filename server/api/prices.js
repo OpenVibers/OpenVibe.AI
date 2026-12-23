@@ -5,7 +5,7 @@
  *   GET /api/v1/prices/gpus      every GPU marketplace the estate reads, one row per card and kind
  *   GET /api/v1/prices/servers   one row per host: the cheapest plan that fits an agent desktop
  *
- * Public and cached for an hour, so Exchange (or anybody else) can rank the hosts by what they cost without
+ * Public, cached for an hour and tagged (a reader with the same answer gets a 304), so Exchange (or anybody else) can rank the hosts by what they cost without
  * a token. A row is { provider, plan, vcpu, ram_gb, gpu?, usd_per_hour, usd_per_month, at, source_url }: the
  * price, the day it was read and where it came from. The owner\'s own keys are used to read the prices only
  * a provider gives to an account (DigitalOcean, UpCloud, Lambda), and the key never leaves this process.
@@ -14,6 +14,7 @@
  */
 const express = require('express');
 const { prices } = require('../setup/prices');
+const { conditional } = require('../conditional');
 
 /** The two routes, one function. */
 function pricesRouter({ settings = null, gpuMarket = null, fetchImpl = globalThis.fetch, clock = { now: () => Date.now() }, log = console } = {}) {
@@ -52,8 +53,8 @@ function pricesRouter({ settings = null, gpuMarket = null, fetchImpl = globalThi
         }
     };
 
-    r.get('/gpus', (req, res) => send(req, res, 'gpus'));
-    r.get('/servers', (req, res) => send(req, res, 'servers'));
+    r.get('/gpus', conditional(), (req, res) => send(req, res, 'gpus'));
+    r.get('/servers', conditional(), (req, res) => send(req, res, 'servers'));
     return r;
 }
 
