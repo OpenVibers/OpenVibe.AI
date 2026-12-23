@@ -1031,6 +1031,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Guarantee | Test |
 |---|---|
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
+| A request refused with 422 once its workflow is known has a refusal receipt (`status: refused`, no run, no provider call, $0, never the input): `receipt_id` in the problem and `x-openvibe-receipt-id` on `/api/v1/runs` (stream too), `/v1/chat/completions` and `/v1/messages`; one key, one receipt; the key stays free for the corrected request; a failed write leaves the refusal as it was | `test/runs-refusal-receipt.test.js` |
 | The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |

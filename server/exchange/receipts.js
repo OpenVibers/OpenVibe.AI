@@ -124,6 +124,30 @@ function buildReceipt({ run, explain = null, usage = {}, price = null, privacy =
     };
 }
 
+/**
+ * The receipt of a request AI refused before it made a run (status 'refused'): which workflow, the refusal's code and
+ * sentence, and that nothing was called or charged. No run, no offer, no price, never the input. `key` makes the id the
+ * same for the same refused request (a retry with the same idempotency key); without one each refusal has its own.
+ */
+function refusalReceipt({ workflow, version = null, code, detail = null, key = null, createdAt = null }) {
+    const crockford = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+    const id = key
+        ? `rcpt_${[...require('crypto').createHash('sha256').update(String(key)).digest()].slice(0, 26).map((b) => crockford[b % 32]).join('')}`
+        : `rcpt_${require('openvibe-contracts').ids.ulid()}`;
+    return {
+        id, run_id: null, status: 'refused', created_at: createdAt || new Date().toISOString(),
+        workflow: workflow || null, workflow_version: version == null ? null : Number(version),
+        refusal: { code: String(code || 'refused'), detail: detail == null ? null : String(detail).slice(0, 500) },
+        route: { key: null, version: null }, preset: null,
+        offer: { provider: null, model: null, deployment: null, provider_access: null, resolved_model: null, local: false, community: null },
+        price: { in_per_mtok: null, out_per_mtok: null, cached_per_mtok: null, source: null },
+        usage: { tokens_in: 0, tokens_out: 0, tokens_cached: 0, tokens_cache_write: 0, tokens_reasoning: 0 },
+        cost_usd: 0, fee_usd: 0, fee_rate: 0, paid_by: 'nobody', paid_by_detail: 'refused before any provider was called', byok: false,
+        latency_ms: null, ttft_ms: null, why: ['refused before a run was made: no provider was called and nothing was charged'],
+        fallbacks: [], privacy: null, attempts: 0,
+    };
+}
+
 /** The receipt as it travels in a header: the same facts, in fewer bytes. */
 function compact(receipt) {
     if (!receipt) return null;
@@ -200,4 +224,4 @@ function createReceipts({ db, clock = { now: () => Date.now() }, log = console }
     return { record, get, forRun, prune };
 }
 
-module.exports = { createReceipts, buildReceipt, compact, receiptId };
+module.exports = { createReceipts, buildReceipt, refusalReceipt, compact, receiptId };
