@@ -65,7 +65,7 @@ function clamp(value, min, max, fallback) {
  * The module. `credits` is AI's Credits facade (server/index.js): `credits.enabled` is the live
  * AI_CREDITS flag and `credits.manager` the client to Billing's hold/settle API.
  */
-function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, models = catalog.list() } = {}) {
+function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, models = catalog.list() } = {}) {
     const now = () => clock.now();
     const at = (ms) => new Date(ms).toISOString();
     const byKey = new Map((models || []).map((m) => [m.key, m]));
@@ -78,8 +78,37 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
         return gpus && typeof gpus.config === 'function' ? gpus.config() : { enabled: false, reason: 'no Vast.ai or RunPod API key', idle_minutes: 10, max_runtime_minutes: 720, vast_key: '', runpod_key: '' };
     }
 
-    /** The public status the Exchange page reads: on, or off with a plain sentence. */
-    function status() {
+    // Billing's price book is the authority on margins (12-08): no person can be charged a GPU margin above its ai.gpu
+    // row, so the status never shows one. Calls that arrive together share one read.
+    let bookRead = null;
+    function bookMargin() {
+        if (!priceBook || typeof priceBook.bound !== 'function') return Promise.resolve({ top: null, checked: false });
+        if (!bookRead) {
+            bookRead = Promise.resolve()
+                .then(() => priceBook.bound('ai.gpu'))
+                .then((top) => ({ top, checked: true }), (err) => {
+                    log.warn && log.warn(`[own-endpoints] the GPU margin shown could not be checked against Billing's price book: ${err && err.message}`);
+                    return { top: null, checked: false };
+                })
+                .finally(() => { bookRead = null; });
+        }
+        return bookRead;
+    }
+
+    /** The public status the Exchange page reads: on, or off with a plain sentence, and the GPU margin shown. */
+    async function status() {
+        const book = await bookMargin();
+        // The setting is read after the book, so a change made while Billing answered is the one shown.
+        const st = baseStatus();
+        let markup = Math.max(0, Math.min(100, Math.trunc(Number(gpuConfig().markup_percent) || 0)));
+        const top = book.top == null ? NaN : Number(book.top);
+        if (Number.isFinite(top) && top >= 0 && top < markup) markup = Math.max(0, Math.trunc(top));
+        // markup_checked false: Billing's price list could not be read, so the margin is the setting, not checked.
+        return { ...st, markup_percent: markup, markup_checked: book.checked };
+    }
+
+    /** On, or off with a plain sentence (no margin: only status() shows one, checked against the book). */
+    function baseStatus() {
         const cfg = gpuConfig();
         const billing = Boolean(manager());
         const reasons = [];
@@ -100,7 +129,6 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
                 gpu_names: (m.requirements && m.requirements.gpu_names) || [],
             })),
             idle_minutes: cfg.idle_minutes,
-            markup_percent: Math.max(0, Math.min(100, Math.trunc(Number(cfg.markup_percent) || 0))),
             max_idle_minutes: MAX_IDLE_MINUTES,
             max_runtime_minutes: Math.min(cfg.max_runtime_minutes || MAX_RUNTIME_MINUTES, MAX_RUNTIME_MINUTES),
             public_base: publicBase(),
@@ -224,7 +252,7 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
 
     /** Validate what a person asked for and write the request row. The reconciler starts it. */
     async function create({ subject, body = {} }) {
-        const st = status();
+        const st = baseStatus();
         if (!st.enabled) throw new AiError(409, 'own_endpoint.off', st.reason || 'Your own endpoint is off.');
         const cfg = gpuConfig();
         const strategy = body.strategy || cfg.strategy || 'cheapest';

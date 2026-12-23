@@ -171,7 +171,7 @@ t.test('the two owner inputs are marked for Setup: key and cap, group gpus, need
 t.test('off without a GPU key or a cap, with a plain reason; nothing is rented', async () => {
     const h = await plainHarness();
     try {
-        const st = h.ownEndpoints.status();
+        const st = await h.ownEndpoints.status();
         assert.strictEqual(st.enabled, false);
         assert.match(st.reason, /GPU provider key/);
         const pub = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
@@ -185,7 +185,7 @@ t.test('off without a GPU key or a cap, with a plain reason; nothing is rented',
         assert.match(r.text, /GPU provider key/);
         // a key but no cap: still off, and it says which one is missing
         await setGpus(h, { cap: '0' });
-        const noCap = h.ownEndpoints.status();
+        const noCap = await h.ownEndpoints.status();
         assert.strictEqual(noCap.enabled, false);
         assert.match(noCap.reason, /monthly GPU cap/);
     } finally { await h.stop(); }
@@ -195,7 +195,7 @@ t.test('off when pay-as-you-go is not on, even with a key and a cap', async () =
     const h = await plainHarness();
     try {
         await setGpus(h);
-        const st = h.ownEndpoints.status();
+        const st = await h.ownEndpoints.status();
         assert.strictEqual(st.enabled, false);
         assert.match(st.reason, /Pay-as-you-go is not on/);
         const r = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });

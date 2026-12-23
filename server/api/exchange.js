@@ -229,7 +229,7 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
             if (!ownEndpoints) return res.status(503).json({ error: 'GPU quotes unavailable' });
             const model = String(req.params.model);
             const strategy = String(req.query.strategy || 'cheapest');
-            if (!ownEndpoints.status().models.some(m => m.key === model) || !['automatic','cheapest','fastest','private','own'].includes(strategy)) return res.status(422).json({ error: 'unknown model or strategy' });
+            if (!(await ownEndpoints.status()).models.some(m => m.key === model) || !['automatic','cheapest','fastest','private','own'].includes(strategy)) return res.status(422).json({ error: 'unknown model or strategy' });
             const key = model + ':' + strategy;
             let entry = gpuQuotes.get(key);
             if (!entry || entry.until < clock.now()) {
@@ -240,11 +240,13 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
         } catch (err) { next(err); }
     });
 
-    r.get('/api/v1/exchange/endpoints', publicCache(30), (req, res) => {
-        res.json(ownEndpoints ? ownEndpoints.status() : {
-            enabled: false, reason: 'The GPU provider is not set up yet, so no endpoint can start.', reasons: ['The GPU provider is not set up yet, so no endpoint can start.'],
-            billing: false, models: [],
-        });
+    r.get('/api/v1/exchange/endpoints', publicCache(30), async (req, res, next) => {
+        try {
+            res.json(ownEndpoints ? await ownEndpoints.status() : {
+                enabled: false, reason: 'The GPU provider is not set up yet, so no endpoint can start.', reasons: ['The GPU provider is not set up yet, so no endpoint can start.'],
+                billing: false, models: [],
+            });
+        } catch (err) { next(err); }
     });
 
     r.get('/api/v1/exchange/models/:slug', publicCache(30), async (req, res, next) => {
