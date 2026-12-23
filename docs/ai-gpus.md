@@ -199,6 +199,8 @@ an existing Link/OpenVibe endpoint. Region remains a hard constraint. Without me
 latency, Fastest explicitly reports that it falls back to price within the required region.
 `ai.gpus.dry_run=true` makes shared-model launch requests quote-only and disables new private
 endpoints. Keys and the positive `monthly_cap` (nano-USD) are still required for live rentals.
+The public `GET /api/v1/exchange/endpoints` says which is in force: `quote_only` (this switch, with
+the plain reason "set to quotes only") and `monthly_cap_nano` (the cap as nano-USD text, `null` when none is set).
 Also explicitly set `ai.gpus.extra_hourly_nano` to a conservative per-instance hourly bound
 for disk/network charges (including zero if appropriate), and `ai.gpus.costs_bounded=true`
 only after enforcing those limits in the runtime/network. Both default to blocking live

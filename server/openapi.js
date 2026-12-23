@@ -870,12 +870,14 @@ route('get', '/exchange/abliteration-tax', {
 });
 route('get', '/exchange/endpoints', {
     operationId: 'exchangeOwnEndpointStatus', summary: 'Your own endpoint: whether it is on, and the plain reason when it is not', tags: ['exchange'], security: [],
-    description: 'Public. Your own endpoint (the Exchange remake, product line 6) is a private GPU rent: a chosen model or your own Hugging Face weights, reached only by its owner, scaled to zero when idle, and paid for by the owner\'s Balance. It is off while the owner has no GPU provider key (ai.gpus vast.key or runpod.key), no monthly GPU cap (ai.gpus monthly_cap), or Balance billing is not on. `reason` is a plain sentence the Exchange page shows; `reasons` lists each missing piece. `models` is what a private endpoint may serve today.',
+    description: 'Public. Your own endpoint (the Exchange remake, product line 6) is a private GPU rent: a chosen model or your own Hugging Face weights, reached only by its owner, scaled to zero when idle, and paid for by the owner\'s Balance. It is off while the owner has no GPU provider key (ai.gpus vast.key or runpod.key), no monthly GPU cap (ai.gpus monthly_cap), Balance billing is not on, or rentals are set to quotes only (ai.gpus dry_run). `quote_only` and `monthly_cap_nano` are the GPU policy in force. `reason` is a plain sentence the Exchange page shows; `reasons` lists each missing piece. `models` is what a private endpoint may serve today.',
     responses: { 200: json('The status', { type: 'object', required: ['enabled', 'reason'], properties: {
         enabled: { type: 'boolean' },
         reason: str(),
         reasons: arrayOf(str()),
         billing: { type: 'boolean' },
+        quote_only: { type: 'boolean', description: 'The owner set GPU rentals to quotes only (ai.gpus dry_run): prices can be compared, nothing is rented' },
+        monthly_cap_nano: nullable('string', { description: 'The owner\'s monthly GPU cap in nano-USD, or null when none is set (then nothing is rented)' }),
         marketplace: nullable('string'),
         idle_minutes: integer(), max_idle_minutes: integer(), max_runtime_minutes: integer(),
         public_base: str(),

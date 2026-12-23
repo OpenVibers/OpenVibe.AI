@@ -204,6 +204,33 @@ t.test('off when pay-as-you-go is not on, even with a key and a cap', async () =
     } finally { await h.stop(); }
 });
 
+t.test('the public status carries the GPU policy in force: quotes only or renting, and the monthly cap', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        const none = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(none.body.monthly_cap_nano, null, 'no cap set reads as no cap, never as a number');
+        await setGpus(h, { cap: '50000000000' });
+        const renting = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(renting.body.enabled, true, renting.text);
+        assert.strictEqual(renting.body.quote_only, false, 'renting');
+        assert.strictEqual(renting.body.monthly_cap_nano, '50000000000', 'the cap, exact, as nano-USD text');
+        // The owner switches rentals to quotes only: the status says so in words, and a start is refused before any GPU or hold.
+        await h.settings.gpus.store.apply({ dry_run: true }, { merge: true, actor: OWNER, reason: 'the test' });
+        const quotes = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(quotes.body.enabled, false);
+        assert.strictEqual(quotes.body.quote_only, true);
+        assert.strictEqual(quotes.body.monthly_cap_nano, '50000000000');
+        assert.match(quotes.body.reason, /quotes only/, 'a plain reason, not an empty one');
+        const r = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        assert.strictEqual(r.status, 409);
+        assert.match(r.text, /quotes only/);
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
+        assert.strictEqual(billing.calls.length, 0, 'no hold was taken');
+    } finally { await h.stop(); await billing.close(); }
+});
+
 t.test('a person starts a private endpoint: the hold is taken first, the rent is never an offer, and the proxy answers', async () => {
     const billing = await fakeBilling();
     const m = marketplace(billing);
