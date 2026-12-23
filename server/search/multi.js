@@ -34,7 +34,8 @@
  *   cache             false: never answer from the 10-minute cache of identical searches (a cached answer costs nothing)
  * Exa's fields (12-04, server/search/extras.js says what each means): category, highlights, text, summary,
  * include_text, exclude_text, to, objective, similar_to, decisions; output structured also answers `grounding`.
- * Plus the v1 fields: limit, freshness, safe_search, max_cost_usd, purpose, private.
+ * Plus the v1 fields: limit, freshness, safe_search, max_cost_usd, purpose, private, and region and language
+ * (server/search/locale.js: every engine call is asked them, and only engines that honour them are asked).
  *
  * Every engine call goes through the v1 planner and executor (prepare/execute): the same routing, rate cards, terms,
  * breakers, caches, own keys and receipts. The hold is the sum of what every call may cost (engines × queries, the
@@ -45,6 +46,7 @@ const { AiError } = require('../util');
 const { fuse, excerpt: passageOf, highlights: passagesOf, siteOf, onTopic, decode } = require('./fusion');
 const extras = require('./extras');
 const floor = require('../policy/floor');
+const { localeOf } = require('./locale');
 
 /** Whether a text passes the hard floor (server/policy/floor.js), the same check a model call's prompt gets. */
 const floorOk = (text) => { try { return floor.check(String(text || '')).ok !== false; } catch { return true; } };
@@ -201,6 +203,8 @@ function inputOf(body) {
     // What each engine is asked: the v1 fields only (an engine never sees the v2 ones).
     const single = {};
     for (const k of ['freshness', 'safe_search', 'purpose', 'private', 'class']) if (b[k] != null) single[k] = b[k];
+    // Where and in which language: checked here, so a monitor's search is refused when made, not on its first run.
+    Object.assign(single, localeOf(b));
     // An engine that knows categories (Exa) is told the category itself; the others ignore the field.
     if (b.category) single.category = b.category;
     let reads = s.pages_read != null ? s.pages_read : b.excerpts === false ? 0 : b.excerpts === true ? Math.max(d.reads, 3) : d.reads;
@@ -483,7 +487,8 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
         const siteBound = v.include.slice(0, 3).map((h) => `${v.queries[0]} site:${h}`);
         // A category: one query with its words and its sites (the cheapest engine), its vertical indexes (free).
         const catBound = cat ? [...(cat.words ? [`${v.queries[0]} ${cat.words}`] : []), ...cat.sites.slice(0, 2).map((h) => `${v.queries[0]} site:${h}`)] : [];
-        const verticals = cat ? cat.verticals.map((id) => ({ a: { id }, ceilingNano: 0n, own: false, vertical: true })) : [];
+        // The vertical indexes know no region or language: a search that asks for one leaves them out.
+        const verticals = cat && !v.single.region && !v.single.language ? cat.verticals.map((id) => ({ a: { id }, ceilingNano: 0n, own: false, vertical: true })) : [];
         // Rewrites (standard, deep): the question from other angles, asked of the model while round one runs (they need
         // only the question), then searched on the cheapest engines.
         const asking = v.d.variants ? step('variants', STEP_USD.variants, () => llm.call({
@@ -697,9 +702,10 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             ...(v.output === 'structured' ? { structured, grounding: grounding || [] } : {}),
             ...(v.decisions ? { decisions } : {}),
             ...(v.similar ? { similar_to: similar ? { url: similar.url, title: similar.title } : { url: v.similar, read: false } } : {}),
-            queries: { asked: v.queries, variants, follow_ups: followUps, sites: siteBound, ...(cat ? { category: catBound, verticals: cat.verticals } : {}) },
+            queries: { asked: v.queries, variants, follow_ups: followUps, sites: siteBound, ...(cat ? { category: catBound, verticals: verticals.map((c) => c.a.id) } : {}) },
             receipt: {
-                engine: 'multi', depth: v.depth, output: v.output, ...(v.category ? { category: v.category } : {}), cost_usd: usd(charged), time_ms: now() - started,
+                engine: 'multi', depth: v.depth, output: v.output, ...(v.category ? { category: v.category } : {}),
+                ...(v.single.region ? { region: v.single.region } : {}), ...(v.single.language ? { language: v.single.language } : {}), cost_usd: usd(charged), time_ms: now() - started,
                 engines: [...new Set(okCalls.map((c) => c.engine))], found: merged.total, duplicates_removed: merged.duplicates,
                 calls, ...(reads.length ? { reads } : {}), ...(steps.length ? { steps } : {}),
                 hold_usd: usd(usdOf(limitNano)),
