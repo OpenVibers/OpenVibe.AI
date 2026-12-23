@@ -388,13 +388,14 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             // again later. Nothing is charged and nothing is lost.
             await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ? WHERE id = ?`)
                 .run(String((err && err.code) || 'batch.provider_error').slice(0, 80), String((err && err.message) || '').slice(0, 300), iso(), iso(), jobId);
-            await db.prepare(`UPDATE batch_queue SET job_id = NULL, updated_at = ? WHERE job_id = ? AND status = 'queued'`).run(iso(), jobId);
+            await giveBack('job_id = ?', jobId);
             log.warn(`[batch] the provider refused a batch: ${String((err && err.message) || err)}`);
             return null;
         }
         await db.prepare(`UPDATE provider_batches SET status = 'submitted', provider_batch_id = ?, bytes = ?, completion_window = ?, item_count = ?, submitted_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ?`)
             .run(String(submitted.batchId), String(submitted.bytes || 0), adapter.completionWindow || '24h', items.length, iso(), iso(), jobId);
-        await db.prepare(`UPDATE batch_queue SET status = 'submitted', updated_at = ? WHERE job_id = ? AND status = 'queued'`)
+        // The provider took it: a cancel asked while it was being sent is too late (it said so), and is dropped.
+        await db.prepare(`UPDATE batch_queue SET status = 'submitted', error_code = NULL, updated_at = ? WHERE job_id = ? AND status = 'queued'`)
             .run(iso(), jobId);
         return { job: jobId, provider: providerKey, model: modelKey, items: items.length };
     }
@@ -431,8 +432,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                 .run(iso(), stale);
             // An item claimed for a send that never finished (the service stopped while it was sending) is
             // given back to the queue, so it is sent on a later pass instead of waiting for ever.
-            await db.prepare(`UPDATE batch_queue SET job_id = NULL, updated_at = ? WHERE status = 'queued' AND job_id IN (
-                SELECT id FROM provider_batches WHERE status = 'submitting' AND updated_at <= ?::timestamptz)`).run(iso(), stale);
+            await giveBack(`job_id IN (SELECT id FROM provider_batches WHERE status = 'submitting' AND updated_at <= ?::timestamptz)`, stale);
             const job = await claimJob();
             if (!job) return { skipped: 'no batch' };
             const adapter = await adapterFor(job.provider);
@@ -574,6 +574,22 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             .run(String(reason || '').slice(0, 300), iso(), item.id);
         await writeBack(item);
         return true;
+    }
+
+    /**
+     * The items of a send that failed (or never finished) go back to the queue, except those whose run was
+     * cancelled while the send was open: the provider never took them, so they leave the queue and their runs
+     * are cancelled, never sent later and never charged. The cancel can only mark an item still claimed, so
+     * the give-back first and then the removal of what is still claimed loses no cancel in between.
+     */
+    async function giveBack(where, arg) {
+        await db.prepare(`UPDATE batch_queue SET job_id = NULL, updated_at = ? WHERE status = 'queued' AND error_code IS DISTINCT FROM 'batch.cancel_requested' AND ${where}`)
+            .run(iso(), arg);
+        const dropped = await db.prepare(`DELETE FROM batch_queue WHERE status = 'queued' AND error_code = 'batch.cancel_requested' AND ${where} RETURNING run_id`)
+            .all(arg);
+        for (const row of dropped || []) {
+            if (row.run_id && typeof runs.cancelUnsentBatch === 'function') await runs.cancelUnsentBatch(row.run_id);
+        }
     }
 
     /** The items whose deadline passed before the provider ever took them. */

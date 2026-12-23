@@ -41,6 +41,10 @@ const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'cached']);
 // The two answers a cancel of a batch-class run gives: the work was never sent, or it already was.
 const BATCH_UNSENT_DETAIL = 'Cancelled before it was sent to the provider. You were not charged.';
 const BATCH_SENT_DETAIL = 'Already sent to the provider\'s batch, so it cannot be cancelled now. It finishes and is charged.';
+// While the send is open nobody knows yet whether the provider takes it: the cancel is kept on the item, and a
+// send that fails (or never finished) cancels the run instead of sending it again (server/batch/batcher.js).
+const BATCH_SENDING_DETAIL = 'Being sent to the provider\'s batch now, so it cannot be cancelled yet. If the provider takes it, it finishes and is charged; if the send fails, it is cancelled and you are not charged.';
+const BATCH_CANCEL_REQUESTED = 'batch.cancel_requested';
 const QUEUE_RETRY_AFTER_S = 5;
 const newRunId = () => `run_${ids.ulid()}`;
 // The runs whose price the API route computes and the run holds on the tier budgets: a deep dive and a video analysis.
@@ -1541,13 +1545,33 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // the batch queue (in one statement, so the batcher cannot take it at the same moment) and is not
         // charged. Work on its way or sent cannot be taken back: the provider charges for it, so the run
         // goes on, finishes and is charged, and the caller is told so instead of being told it was free.
-        const unsent = await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL RETURNING id").all(id).catch(() => []);
-        const sent = await db.prepare("SELECT id FROM batch_queue WHERE run_id = ? AND job_id IS NOT NULL AND status IN ('queued', 'submitted', 'settling') LIMIT 1").get(id).catch(() => null);
-        if (sent) {
-            await registry.audit(principal.sub, 'run.cancel_refused', 'run', id, { trace, metadata: { from: row.status, reason: 'batch.sent' } });
-            throw new AiError(409, 'run.batch_sent', BATCH_SENT_DETAIL);
+        // An item claimed for a send still open keeps the cancel (a send that fails then cancels the run). A send
+        // that hands an item back between two of these statements is met by looking again.
+        let unsent = [];
+        let sending = [];
+        let sent = null;
+        for (let pass = 0; pass < 3; pass++) {
+            unsent = await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL RETURNING id").all(id).catch(() => []);
+            if (unsent && unsent.length) break;
+            sending = await db.prepare("UPDATE batch_queue SET error_code = ?, updated_at = ? WHERE run_id = ? AND status = 'queued' AND job_id IS NOT NULL RETURNING id")
+                .all(BATCH_CANCEL_REQUESTED, iso(clock.now()), id).catch(() => []);
+            if (sending && sending.length) break;
+            sent = await db.prepare("SELECT id FROM batch_queue WHERE run_id = ? AND job_id IS NOT NULL AND status IN ('submitted', 'settling') LIMIT 1").get(id).catch(() => null);
+            if (sent) break;
+            const left = await db.prepare("SELECT id FROM batch_queue WHERE run_id = ? AND status = 'queued' LIMIT 1").get(id).catch(() => null);
+            if (!left) break;
         }
-        const detail = unsent && unsent.length ? BATCH_UNSENT_DETAIL : 'cancelled by caller';
+        if (sent || (sending && sending.length)) {
+            await registry.audit(principal.sub, 'run.cancel_refused', 'run', id, { trace, metadata: { from: row.status, reason: sent ? 'batch.sent' : 'batch.sending' } });
+            throw new AiError(409, 'run.batch_sent', sent ? BATCH_SENT_DETAIL : BATCH_SENDING_DETAIL);
+        }
+        const r = await markCancelled(id, unsent && unsent.length ? BATCH_UNSENT_DETAIL : 'cancelled by caller');
+        await registry.audit(principal.sub, 'run.cancel', 'run', id, { trace, metadata: { from: row.status, changed: r.changes } });
+        return await get(id);
+    }
+
+    /** The run is cancelled: a batch wait ends (its hold goes back), a queued or running run stops. */
+    async function markCancelled(id, detail) {
         const h = inflight.get(id);
         const r = await db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(detail, iso(clock.now()), id);
         const d = deferred.get(id);
@@ -1563,8 +1587,17 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const i = queue.indexOf(id);
             if (i >= 0) { queue.splice(i, 1); h.release(); }
         }
-        await registry.audit(principal.sub, 'run.cancel', 'run', id, { trace, metadata: { from: row.status, changed: r.changes } });
-        return await get(id);
+        return r;
+    }
+
+    /**
+     * The batcher's half of a cancel made while the run's send was open: the send failed (or never finished), so
+     * the provider never took the work. The item has left the queue; the run is cancelled and not charged.
+     */
+    async function cancelUnsentBatch(id) {
+        const r = await markCancelled(String(id), BATCH_UNSENT_DETAIL);
+        await registry.audit('system', 'run.cancel', 'run', String(id), { metadata: { reason: 'batch.send_failed', changed: r.changes } });
+        return r.changes > 0;
     }
 
     async function retry(id, principal, { trace = null, requestId = null, principalHas, shadowIngress = false } = {}) {
@@ -1929,7 +1962,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     /** Queue depth for /metrics and /api/ready: runs waiting for a slot, and runs holding one. */
     function stats() { return { queued: queue.length, running: active, inflight: inflight.size, max_concurrent: config.runs.maxConcurrent, max_queued: config.runs.maxQueued }; }
 
-    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, deferred, assertTranscriptOutput };
+    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, cancelUnsentBatch, deferred, assertTranscriptOutput };
 }
 
 module.exports = { createRuns, entityKey, subjectKey, verifiedMediaViewer };
