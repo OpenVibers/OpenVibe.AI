@@ -331,14 +331,15 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             if (pool.length && !json) gaps.push('The pages were found, but their facts could not be read just now.');
 
             // 5. What agrees, in code. When a link or a photo was given, every thing is one it names: a thing only other pages
-            // name is left out (a name of the link's page, or a price, day, code or address it writes whole).
+            // name is left out (a name of the link's page, or a price, day, code or address it writes whole). The link's own
+            // address is no address it writes: any thing could be given it as its page.
             const told = [given && `${given.title}\n${given.text}`, seen && seen.recognised && [seen.name, seen.maker, ...seen.words].join('\n'), v.q].filter(Boolean).join('\n');
             const named = (t) => {
                 if (!v.url && !v.image) return true;
                 if (namedBy(line(t.name), line(t.maker, 120), told)) return true;
                 return Boolean(given) && (Array.isArray(t.facts) ? t.facts : []).some((r) => {
                     const f = r && Array.isArray(r.cited) && r.cited.includes(1) && v.fields.find((x) => x.name === r.field && ['money', 'date', 'code', 'url'].includes(x.type));
-                    try { const val = f && read(f.type, r.value), s = val && support(f.type, val, given); return Boolean(s && s.whole && (s.value === val || s.told) && complete(f.type, s.value)); } catch { return false; }
+                    try { const val = f && read(f.type, r.value), s = val && support(f.type, val, f.type === 'url' ? { ...given, url: '' } : given); return Boolean(s && s.whole && (s.value === val || s.told) && complete(f.type, s.value)); } catch { return false; }
                 });
             };
             const all = ((json && json.things) || []).slice(0, v.max_things), about = all.filter(named);

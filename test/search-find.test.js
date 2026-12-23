@@ -261,6 +261,7 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             'https://www.timberland.com/en-us/p/6-inch-premium': ['6-inch Premium Waterproof Boots', `Timberland 6-inch Premium Waterproof Boots. $210.00. ${filler('p')}`],
         };
         const searched = [], steps = [];
+        let ownAddress = false;   // the model gives another boot the link's own address as its page
         const fetch12 = async (url) => {
             const u = new URL(url), at = `${u.origin}${u.pathname}`;
             if (u.hostname === 'api.search.brave.com') {
@@ -282,7 +283,7 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             ].filter((r) => r.cited.length) };
             return { json: { things: [
                 ...(sonic.facts.length ? [sonic] : []),
-                { name: 'Moc Toe Mid', kind: 'shoe', maker: 'Timberland', facts: [row('price', 'USD 190', n('moc-toe-mid'))] },
+                { name: 'Moc Toe Mid', kind: 'shoe', maker: 'Timberland', facts: [row('price', 'USD 190', n('moc-toe-mid')), ...(ownAddress ? [row('official_page', 'https://www.instagram.com/p/DhSonicPost1/', n('DhSonicPost1'))] : [])] },
                 { name: '6-inch Premium Waterproof Boots', kind: 'shoe', maker: 'Timberland', facts: [row('price', 'USD 210', n('6-inch-premium'))] },
             ] }, model: 'fake/reader', cost_usd: 0.003 };
         } };
@@ -303,6 +304,10 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         const post = await s12.find({ url: 'https://www.instagram.com/p/DhSonicPost1/', profile: 'shoe_release' });
         assert.deepEqual([post.things.map((t) => t.name), post.receipt.things_dropped], [['Sonic x Timberland 6-Inch Boot'], 2], 'only the thing the post names; the others are left out');
         assert.ok(!post.gaps.includes(POST_GAP));
+        ownAddress = true;
+        const own = await s12.find({ url: 'https://www.instagram.com/p/DhSonicPost1/', profile: 'shoe_release' });
+        ownAddress = false;
+        assert.deepEqual([own.things.map((t) => t.name), own.receipt.things_dropped], [['Sonic x Timberland 6-Inch Boot'], 2], 'the link\'s own address, given another boot as its page, does not name that boot');
         const jp = await s12.find({ url: 'https://www.timberland.co.jp/news/sonic-jp', sources: 0, profile: 'shoe_release' });
         assert.deepEqual(jp.things.map((t) => t.name), ['Sonic x Timberland 6-Inch Boot'], 'a page in another script names it by the price it writes whole');
         const [wallAgain, postAgain] = await Promise.all([s12.find({ url: 'https://www.instagram.com/p/DhKiivujaVU/', profile: 'shoe_release' }), s12.find({ url: 'https://www.instagram.com/p/DhSonicPost1/', profile: 'shoe_release' })]);
