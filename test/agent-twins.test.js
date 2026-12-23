@@ -56,6 +56,26 @@ t.test('HEAD on an old address answers as GET does; private and API paths are no
     }
 });
 
+t.test('an Accept that refuses Markdown (text/markdown;q=0) gets the HTML page, not the twin', async () => {
+    for (const [p, to] of [['/stats', '/models'], ['/updates', '/status'], ['/', '/']]) {
+        const r = await request(h.base, 'GET', p, { headers: { accept: 'text/html, text/markdown;q=0' }, redirect: 'manual' });
+        assert.strictEqual(r.status, 301, p);
+        assert.strictEqual(location(r), `${EXCHANGE}${to}`, `${p} with text/markdown;q=0`);
+    }
+    const md = await request(h.base, 'GET', '/stats', { headers: { accept: 'text/markdown;q=0.5, text/html;q=0.1' }, redirect: 'manual' });
+    assert.strictEqual(location(md), `${EXCHANGE}/models.md`, 'a weighted but accepted Markdown still gets the twin');
+});
+
+t.test('the Gemini and Exa API paths are API paths: GET or HEAD from a browser is a 404 here, never a move', async () => {
+    for (const p of ['/v1beta/models/gemini-pro:generateContent', '/v1beta', '/exa/search', '/exa/answer?q=1']) {
+        for (const method of ['GET', 'HEAD']) {
+            const r = await request(h.base, method, p, { headers: { accept: BROWSER }, redirect: 'manual' });
+            assert.strictEqual(r.status, 404, `${method} ${p}: ${r.status} ${location(r)}`);
+            assert.strictEqual(location(r), '', `${method} ${p} is not sent to Exchange`);
+        }
+    }
+});
+
 t.test('nothing else is a twin now: the console, the API and the curl index are as they were', async () => {
     const console_ = await request(h.base, 'GET', '/console.md', { redirect: 'manual' });
     assert.notStrictEqual(location(console_), `${EXCHANGE}/console.md`, 'the console is not moved as a twin');

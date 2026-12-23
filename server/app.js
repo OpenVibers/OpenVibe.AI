@@ -410,7 +410,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // A moved address keeps its query, and an old page asked for as Markdown (?format=markdown or Accept: text/markdown,
     // the twin forms it answered before the move) goes to its Exchange twin, not to the HTML page.
     const queryOf = (req) => (req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '');
-    const wantsTwin = (req) => req.query.format === 'markdown' || /text\/markdown/i.test(String(req.get('accept') || ''));
+    // Accept counts only when it names text/markdown and does not refuse it (text/markdown;q=0 is a refusal).
+    const wantsTwin = (req) => req.query.format === 'markdown' || (/text\/markdown/i.test(String(req.get('accept') || '')) && Boolean(req.accepts('text/markdown')));
     const moved = (to, twin) => (req, res) => {
         if (twin) res.vary('Accept');
         res.redirect(301, `${EXCHANGE}${twin && wantsTwin(req) ? twin : to}${queryOf(req)}`);
@@ -466,8 +467,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // A browser asking for a page that is not here goes to the same path on Exchange: the human site moved, so a
     // stale link lands on the page of that name, and a page that never existed is Exchange's honest 404 (11-12: sending
     // every miss to the home was a soft 404 the release browser check failed on). An API or session path still answers
-    // as it did. HEAD is answered as GET is, so a link checker or crawler probing an old address sees the same move.
-    const MACHINE_PATH = /^\/(?:api|v1|internal|metrics|shared|release\.json|release-metrics|auth|console|runs|favicon\.ico|robots\.txt)(?:\/|$)/;
+    // as it did (the Gemini /v1beta and Exa /exa API paths included). HEAD is answered as GET is, so a link checker or crawler probing an old address sees the same move.
+    const MACHINE_PATH = /^\/(?:api|v1|v1beta|exa|internal|metrics|shared|release\.json|release-metrics|auth|console|runs|favicon\.ico|robots\.txt)(?:\/|$)/;
     app.use((req, res) => {
         if ((req.method === 'GET' || req.method === 'HEAD') && !MACHINE_PATH.test(req.path) && req.accepts(['application/json', 'text/html']) === 'text/html') {
             return res.redirect(301, `${EXCHANGE}${req.originalUrl.startsWith('/') ? req.originalUrl : '/'}`);
