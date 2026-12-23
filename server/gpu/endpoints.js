@@ -403,8 +403,10 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
         };
         // The rent keeps the charge Billing answers (billing.credit-hold-settle-result@1 charge_nano_usd): Billing may
         // charge less than AI asked (a lower price-book margin, a capped hold), and the rent must show what was paid.
-        // A settle queued for a retry has no answer yet, so it keeps AI's own figure.
+        // A settle queued for a retry has no answer yet, so it keeps AI's own figure until the queue delivers it
+        // (settledLater below).
         let paid = charged;
+        let queued = false;
         try {
             const result = await mgr.settle(row.billing_hold_id, body, 'own-' + row.id);
             const answered = billedCharge(result);
@@ -417,13 +419,31 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
         } catch (err) {
             if (typeof mgr.enqueueSettle === 'function') {
                 await mgr.enqueueSettle({ holdId: row.billing_hold_id, requestId: 'own-' + row.id, body, error: err });
+                queued = true;
             } else {
                 throw err;
             }
         }
-        await db.prepare('UPDATE own_endpoints SET billing_settled_at = ?, charged_nano = ?, updated_at = ? WHERE id = ?')
+        // A queued settle the queue already delivered (settledLater) keeps the charge Billing answered there.
+        await db.prepare('UPDATE own_endpoints SET billing_settled_at = ?, charged_nano = ?, updated_at = ? WHERE id = ?' + (queued ? ' AND billing_settled_at IS NULL' : ''))
             .run(at(now()), paid.toString(), at(now()), row.id);
         return paid.toString();
+    }
+
+    /**
+     * The durable settle queue (server/credit-settlements.js) delivered a settle this module could not: record the
+     * charge Billing answered, on the rent whose key and hold it was. Any other queued settle is not ours.
+     */
+    async function settledLater(queued, answer) {
+        const key = String((queued && queued.id) || '');
+        if (!key.startsWith('gpu-settle:')) return false;
+        const paid = billedCharge(answer);
+        if (paid == null) return false;
+        const id = key.slice('gpu-settle:'.length);
+        const done = await db.prepare(`UPDATE own_endpoints SET charged_nano = ?, billing_settled_at = COALESCE(billing_settled_at, ?), updated_at = ?
+                WHERE id = ? AND billing_hold_id = ? RETURNING id`)
+            .get(paid.toString(), at(now()), at(now()), id, String(queued.hold_id || ''));
+        return Boolean(done);
     }
 
     /** Billing's settled charge in nano-USD, or null when the answer carries no valid one. */
@@ -536,7 +556,7 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
         return { status: res.status, contentType: res.headers.get('content-type') || 'application/json', body: res.body };
     }
 
-    return { status, create, list, get, stop, tick, specFor, ready, afterDestroy, forward, describe, settle, preview: (key, options) => gpus.preview(key, options) };
+    return { status, create, list, get, stop, tick, specFor, ready, afterDestroy, forward, describe, settle, settledLater, preview: (key, options) => gpus.preview(key, options) };
 }
 
 module.exports = { createOwnEndpoints, MAX_ACTIVE, MAX_IDLE_MINUTES, MAX_RUNTIME_MINUTES, BILLING_OFF, plainGpuReason, reasonText };

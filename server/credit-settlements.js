@@ -13,7 +13,9 @@ const QUIET_MS = 5000;
 const MAX_MS = 5 * 60 * 1000;
 const BATCH = 20;
 
-function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = console, registry = null, send, retryMs = QUIET_MS, maxRetryMs = MAX_MS, batch = BATCH }) {
+// onSent(row, answer) is told Billing's answer to a delivered settle (billing.credit-hold-settle-result@1), so the caller
+// that queued it can record what Billing really charged; a failure there never undoes the delivery.
+function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = console, registry = null, send, onSent = null, retryMs = QUIET_MS, maxRetryMs = MAX_MS, batch = BATCH }) {
     const iso = (ms) => new Date(ms).toISOString();
     const base = Math.max(1000, Number(retryMs) || QUIET_MS);
     const ceiling = Math.max(base, Number(maxRetryMs) || MAX_MS);
@@ -89,8 +91,9 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
             const rows = await due(batch, force);
             for (const row of rows) {
                 const now = clock.now();
+                let answer;
                 try {
-                    await send({ ...row, body: parse(row.settle_body, {}) });
+                    answer = await send({ ...row, body: parse(row.settle_body, {}) });
                     await sent(row.id, now);
                     out.sent++;
                 } catch (err) {
@@ -101,6 +104,12 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
                     } else {
                         await reschedule(row, err, now);
                         out.retry++;
+                    }
+                    continue;
+                }
+                if (typeof onSent === 'function') {
+                    try { await onSent({ id: row.id, hold_id: row.hold_id, request_id: row.request_id }, answer); } catch (err) {
+                        log.warn(`[credits] recording the answer to settle ${row.id} failed: ${String((err && err.message) || err).slice(0, 180)}`);
                     }
                 }
             }
