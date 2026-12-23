@@ -13,8 +13,8 @@
  *       short line. It is mounted before the config routes, so a Shared upgrade's own hook never shadows it.
  *       A provider key's answer also carries tested { source, revision } (the ai.provider_keys revision whose saved
  *       value was sent: the revision that saved that value, which later revisions leaving the key alone do not move),
- *       authorization (accepted | refused | unknown: a timeout, a 429 or a provider with no free check proves
- *       nothing), availability { state: available | limited | unavailable | unknown, reason } and
+ *       authorization (accepted | refused | unknown: a timeout, a 429, a provider with no free check, or a model
+ *       list that answers neither 2xx, 402 nor 401/403 proves nothing), availability { state: available | limited | unavailable | unknown, reason } and
  *       setup { active_revision, current: { revision, value }, staged }, and its message ends with the same in words,
  *       within the 300 characters Network's Setup keeps. Its state is connected, not_working or unknown (the key was
  *       neither accepted nor refused), and ok is true only when connected. A key saved in Setup that does not open,
@@ -239,7 +239,11 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
         }
         return { ok: true, message: `${name} accepted the key and ${lists}.`, models };
     }
-    return { ok: false, authorization: authorizationOf(r), message: refused(name, r) };
+    // The model list itself answered. 402 is the key let through to an empty account (DeepSeek), as the key check and
+    // the control above read it: accepted, and the test passes with the balance said. Any other 4xx (404 at a wrong
+    // address, 400, 422) checked no key, so it proves nothing either way; only 401/403 refuse it.
+    if (r.status === 402) return { ok: true, authorization: 'accepted', message: refused(name, r) };
+    return { ok: false, authorization: r.status === 401 || r.status === 403 ? 'refused' : 'unknown', message: refused(name, r) };
 }
 
 /**
@@ -256,7 +260,8 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
  *   staged        the newest proposed revision, not active yet, that changes this key or its address (never tested)
  *   availability  whether routing may send work to the provider now, apart from its key: available | limited (some of
  *                 its eligible models are paused, the others still route) | unavailable (turned off, every eligible
- *                 model paused, or no model left that routing may use) | unknown (its health could not be read, or
+ *                 model paused, no model left that routing may use, or a chat provider with no catalogue model at
+ *                 all) | unknown (its health could not be read, or
  *                 reads a state routing does not name, so nothing is claimed), with the reason in plain words. A
  *                 model's own open circuit pauses that model only, as routing reads it (providers/index.js
  *                 health(key, model)).
@@ -267,15 +272,39 @@ async function providerKeyState({ store, key, provider, own, pool = null, regist
     const saved = own ? 'in_use' : marker && marker.fingerprint ? 'locked' : 'not_saved';
     const revision = saved === 'not_saved' ? null : await savedRevision(store, key, active);
     let staged = null;
-    try {
-        const origin = key.replace(/\.key$/, '.origin');
-        for (const s of store ? await store.history({ limit: 20 }) : []) {
-            if (s.state !== 'proposed' || (active != null && s.revision <= active)) continue;
-            const changes = await store.changes(null, { revision: s.revision });
-            if (changes.includes(key) || changes.includes(origin)) { staged = { revision: s.revision }; break; }
-        }
-    } catch { staged = null; }
+    try { staged = store ? await stagedRevision(store, key, active) : null; } catch { staged = null; }
     return { active, revision, saved, staged, availability: await availabilityOf(provider, { pool, registry }) };
+}
+
+/**
+ * Every row of the store's history from the newest down, a page at a time, until visit answers true or the history
+ * ends. No page cap: a cap would leave an old enough row unread and the answer wrong. The store pages by revision
+ * (newest first, below `before`), so a page that does not move below the last one ends the walk instead of looping.
+ */
+async function walkHistory(store, visit, before = null) {
+    for (;;) {
+        const rows = await store.history({ limit: 200, before });
+        if (!rows.length) return;
+        for (const s of rows) {
+            if (before != null && !(s.revision < before)) return;
+            before = s.revision;
+            if (await visit(s)) return;
+        }
+    }
+}
+
+/** The newest proposed revision above the active one that changes this key or its address, or null (never tested). */
+async function stagedRevision(store, key, active) {
+    const origin = key.replace(/\.key$/, '.origin');
+    let staged = null;
+    await walkHistory(store, async (s) => {
+        if (active != null && s.revision <= active) return true;   // every row from here down is older than the active one
+        if (s.state !== 'proposed') return false;
+        const changes = await store.changes(null, { revision: s.revision });
+        if (changes.includes(key) || changes.includes(origin)) { staged = { revision: s.revision }; return true; }
+        return false;
+    });
+    return staged;
 }
 
 // The states a revision is in once it took effect: active now, or active once and replaced since.
@@ -291,26 +320,23 @@ async function savedRevision(store, key, active) {
     const print = (v) => (v && typeof v === 'object' && v.redacted === true && typeof v.fingerprint === 'string' ? v.fingerprint : null);
     let want;
     let found = null;
-    let before = active + 1;
     try {
-        for (let page = 0; page < 10; page++) {
-            const rows = await store.history({ limit: 200, before });
-            if (!rows.length) return found;
-            for (const s of rows) {
-                before = s.revision;
-                if (s.revision > active || !IN_EFFECT.has(s.state)) continue;
-                const f = print(s.values && s.values[key]);
-                if (want === undefined) want = f;
-                if (!f || f !== want) return found;
-                found = s.revision;
-            }
-        }
+        await walkHistory(store, (s) => {
+            if (s.revision > active || !IN_EFFECT.has(s.state)) return false;
+            const f = print(s.values && s.values[key]);
+            if (want === undefined) want = f;
+            if (!f || f !== want) return true;
+            found = s.revision;
+            return false;
+        }, active + 1);
         return found;
     } catch { return active; }
 }
 
 // The circuit states routing names (providers/index.js circuitBlock): closed and half-open route, open is paused.
 const ROUTED = new Set(['closed', 'half_open']);
+// The chat adapters (providers/index.js build): routing offers them only as catalogue models.
+const CATALOGUE_ROUTED = new Set(['openai', 'responses', 'anthropic', 'gemini']);
 
 /** Whether routing can send work to the provider now, read the way routing reads it; unknown when it cannot be read. */
 async function availabilityOf(provider, { pool, registry }) {
@@ -329,6 +355,12 @@ async function availabilityOf(provider, { pool, registry }) {
     // Routing skips a model that is turned off (model_disabled) or withdrawn by its provider (model_gone): a provider
     // whose every catalogue model is one of those has no route left, whatever its circuits say.
     const eligible = models.filter((m) => m && m.status === 'active' && !(m.metadata && m.metadata.missing_since));
+    // A chat provider is offered only through its catalogue models: with none (its model list never synced) routing
+    // has nothing of it to send work to. A search engine (its adapter) and a voice provider (a voice pins its own
+    // offer, row or not) are reached without catalogue models, so for them an empty catalogue says nothing.
+    if (!models.length && CATALOGUE_ROUTED.has(provider.kind)) {
+        return { state: 'unavailable', reason: 'no route: it has no model in the catalogue yet; sync its model list' };
+    }
     if (models.length && !eligible.length) {
         return { state: 'unavailable', reason: `no route: none of its ${models.length} model${models.length === 1 ? ' is' : 's is'} turned on and still offered` };
     }

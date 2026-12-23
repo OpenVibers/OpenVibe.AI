@@ -30,8 +30,8 @@ const owner = { 'X-OV-Subject': OWNER, 'X-OV-Fresh': '1' };
 const cfg = (h, method, path, body) => request(h.base, method, path, { tok: cfgTok, body, headers: owner });
 
 const calls = [];
-// What Key Test answers instead of its usual answer: 429, 'timeout' (no answer in time), 'long401' (a long refusal)
-// or 'open' (its model list opens for any key, a made-up one too).
+// What Key Test answers instead of its usual answer: 429, 402 (an empty account), 404 (a wrong address), 'timeout'
+// (no answer in time), 'long401' (a long refusal) or 'open' (its model list opens for any key, a made-up one too).
 let keytestAnswer = null;
 // The revision that saved BAD_KEY, the key a later move of the provider locks.
 let badAt = null;
@@ -46,6 +46,8 @@ async function fakeFetch(url, init = {}) {
         if (keytestAnswer === 429) return json(429, { error: { message: 'Rate limit reached for requests' } });
         if (keytestAnswer === 'timeout') throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
         if (keytestAnswer === 'open') return json(200, { object: 'list', data: [{ id: 'm-1' }, { id: 'm-2' }] });
+        if (keytestAnswer === 402) return json(402, { error: { message: 'Insufficient Balance' } });
+        if (keytestAnswer === 404) return json(404, { error: { message: 'Not Found' } });
         if (keytestAnswer === 'long401') return json(401, { error: { message: `This key cannot be used here. ${'The provider explains its refusal at great length. '.repeat(5)}` } });
         if (auth.endsWith(ENV_KEY) || auth.endsWith(PANEL_KEY)) return json(200, { object: 'list', data: [{ id: 'm-1' }, { id: 'm-2' }] });
         return json(401, { error: { message: `Incorrect API key provided: ${auth.replace(/^Bearer /, '')}. You can find your key at the dashboard.` } });
@@ -73,6 +75,8 @@ t.test('boot with a KEK, an env key for one provider and an image model', async 
         body: { key: 'keytest', display_name: 'Key Test', kind: 'openai', status: 'active', base_url: 'https://keytest.example/v1', auth_mode: 'bearer', secret_ref: 'env:KEYTEST_API_KEY', capabilities: ['chat'], timeout_ms: 5000 },
     });
     assert.strictEqual(created.status, 201, created.text);
+    // Its two catalogue models: a chat provider with none has no route at all (that case is tested on its own).
+    for (const m of ['m-1', 'm-2']) await h.registry.upsertModel({ provider_key: 'keytest', model_key: m, type: 'chat', status: 'active' }, { actor: 'service:test' });
     await h.settings.providerKeys.refresh();
 });
 
@@ -271,6 +275,68 @@ t.test('accepted, refused and unknown stay apart: a timeout, a 429 or a key any 
     const r = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key');
     assert.deepStrictEqual([r.body.ok, r.body.state, r.body.authorization], [true, 'connected', 'accepted'], 'the same key, answered, is accepted');
     assert.ok(logs.some((line) => /\[config\] test ai\.provider_keys keytest\.key: unknown$/.test(line)), 'the log names the unknown outcome');
+});
+
+t.test('on a plain model list, 402 is an accepted key on an empty account (Connected) and any other 4xx proves nothing', async () => {
+    keytestAnswer = 402;
+    let empty;
+    try { empty = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key'); } finally { keytestAnswer = null; }
+    assert.strictEqual(empty.status, 200, empty.text);
+    assert.deepStrictEqual([empty.body.ok, empty.body.state, empty.body.authorization], [true, 'connected', 'accepted'], empty.text);
+    assert.match(empty.body.message, /^Key Test accepted the key but says the account has no balance \(402\): Insufficient Balance/);
+    assert.ok(!empty.body.message.includes('Unknown'), empty.body.message);
+    keytestAnswer = 404;
+    let lost;
+    try { lost = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key'); } finally { keytestAnswer = null; }
+    assert.deepStrictEqual([lost.body.ok, lost.body.state, lost.body.authorization], [false, 'unknown', 'unknown'], `a wrong address checked no key: ${lost.text}`);
+    assert.match(lost.body.message, /^Key Test answered 404: Not Found\b.*Unknown: the key was neither accepted nor refused\./);
+});
+
+t.test('the saved revision and a staged one are found however long the history: no cap on the walk', async () => {
+    const { providerKeyState } = require('../server/owner-inputs');
+    const key = 'old.key';
+    // 2,500 active-then-superseded revisions that all hold the same saved key (another provider's key moved each time),
+    // and 30 proposed ones above them: only the oldest of those, just above the active one, changes this key.
+    const active = 2500;
+    const rows = [];
+    for (let r = 1; r <= active; r++) rows.push({ revision: r, state: r === active ? 'active' : 'superseded', values: { [key]: { redacted: true, fingerprint: 'fp-same' } } });
+    for (let r = active + 1; r <= active + 30; r++) rows.push({ revision: r, state: 'proposed', values: {} });
+    rows.reverse();
+    const pages = [];
+    const store = {
+        revision: () => active,
+        secretMarker: async () => ({ fingerprint: 'fp-same' }),
+        history: async ({ limit = 20, before = null } = {}) => {
+            pages.push(limit);
+            const n = Math.min(200, Math.max(1, limit));
+            return rows.filter((s) => before == null || s.revision < before).slice(0, n);
+        },
+        changes: async (values, { revision }) => (revision === active + 1 ? [key] : ['other.key']),
+    };
+    const state = await providerKeyState({ store, key, provider: { key: 'old', status: 'active' }, own: 'the-opened-value' });
+    assert.strictEqual(state.revision, 1, 'the revision that saved the key, 2,500 rows back');
+    assert.deepStrictEqual(state.staged, { revision: active + 1 }, 'the staged change 30 rows down');
+    assert.ok(pages.every((l) => l <= 200), 'every page within what the store serves');
+
+    // A store that answers the same page again ends the walk instead of looping.
+    const stuck = { ...store, history: async () => rows.slice(0, 5) };
+    const again = await providerKeyState({ store: stuck, key, provider: { key: 'old', status: 'active' }, own: 'the-opened-value' });
+    assert.strictEqual(again.staged, null);
+});
+
+t.test('a chat provider with no catalogue model has no route; a search engine or a voice provider is reached without one', async () => {
+    const { providerKeyState } = require('../server/owner-inputs');
+    const pool = { health: async () => ({ state: 'closed', circuits: [] }) };
+    const registry = { listModels: async () => [] };
+    const of = async (provider) => (await providerKeyState({ store: null, key: `${provider.key}.key`, provider, own: null, pool, registry })).availability;
+    assert.deepStrictEqual(await of({ key: 'deepseek', kind: 'openai', status: 'active' }),
+        { state: 'unavailable', reason: 'no route: it has no model in the catalogue yet; sync its model list' });
+    assert.strictEqual((await of({ key: 'claude', kind: 'anthropic', status: 'active' })).state, 'unavailable');
+    assert.deepStrictEqual(await of({ key: 'parallel', kind: 'http', status: 'active', metadata: { search_adapters: ['parallel'] } }), { state: 'available', reason: null });
+    assert.deepStrictEqual(await of({ key: 'polly', kind: 'polly', status: 'active' }), { state: 'available', reason: null });
+    const report = require('../server/owner-inputs').providerKeyReport('DeepSeek', { ok: true, authorization: 'accepted', source: 'env',
+        state: { active: 1, revision: null, saved: 'not_saved', staged: null, availability: await of({ key: 'deepseek', kind: 'openai', status: 'active' }) } });
+    assert.ok(report.line.endsWith('Routing skips DeepSeek now: no route: it has no model in the catalogue yet; sync its model list.'), report.line);
 });
 
 t.test('availability is shown apart from the key: a turned-off provider whose key works is still skipped by routing', async () => {
