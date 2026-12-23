@@ -77,6 +77,21 @@ function viewOffer(step, offer, { providers, models, configured, recommended = f
     const provider = providers.get(offer.provider) || null;
     const model = models.get(`${offer.provider}/${offer.model}`) || null;
     const price = priceOfModel(model, step) || offer.price;
+    const keyless = Boolean(offer.keyless);
+    const needsAddress = keyless && Boolean(offer.needs_address);
+    // A keyless offer (OpenVibe Search, a local model) is ready as it is only without a provider row; one that names
+    // a provider still needs that provider active. Only an offer that needs an address of yours (SearXNG) waits for it;
+    // a local facility such as whisper.cpp runs on the machine itself and has none to give.
+    const ready = keyless
+        ? (!provider || (provider.key !== 'stub' && provider.status === 'active' && (!needsAddress || Boolean(provider.base_url))))
+        : Boolean(configured);
+    let unavailable = null;
+    if (!ready) {
+        if (!provider) unavailable = 'provider_missing';
+        else if (provider.key === 'stub' || provider.status !== 'active') unavailable = 'provider_disabled';
+        else if (needsAddress && !provider.base_url) unavailable = 'missing_address';
+        else unavailable = 'missing_credentials';
+    }
     return {
         provider: offer.provider,
         provider_name: (provider && provider.display_name) || offer.provider,
@@ -89,10 +104,9 @@ function viewOffer(step, offer, { providers, models, configured, recommended = f
         source: offer.source || null,
         checked: offer.checked || null,
         recommended,
-        keyless: Boolean(offer.keyless),
-        // A keyless offer (OpenVibe Search, a local model) is ready as it is: it never asks for a key. One that needs an
-        // address of yours (SearXNG) is ready once its provider has one.
-        configured: Boolean(configured) || (Boolean(offer.keyless) && (!provider || Boolean(provider.base_url))),
+        keyless,
+        configured: ready,
+        unavailable_reason: unavailable,
         key_page: offer.key_page || keyPageOf(provider),
         // What else this provider can do: SVG and icons for the icon studio, reranking for a search
         // that has too many candidates. A flag is a fact about the provider, never a promise the
