@@ -147,7 +147,7 @@ function createContents({ prepare, execute, llm = null, now = () => Date.now(), 
             const cap = BigInt(Math.round(v.max_cost_usd * 1e9));
             if (cap < ceilingNano) ceilingNano = cap;
         }
-        return { contents: true, kind: 'contents', v, subject: ctx.subject || null, reader, candidates: runnable, ceilingNano, ceiling: usdOf(ceilingNano) };
+        return { contents: true, kind: 'contents', v, subject: ctx.subject || null, account: ctx.account || ctx.subject || null, reader, candidates: runnable, ceilingNano, ceiling: usdOf(ceilingNano) };
     }
 
     async function executeContents(plan, budgetUsd = Infinity) {
@@ -180,7 +180,7 @@ function createContents({ prepare, execute, llm = null, now = () => Date.now(), 
                 return { error: reason };
             }
             // A kept read is the account's own, for the same purpose: one never answers another account or another purpose.
-            const key = JSON.stringify([plan.subject || null, purposeOf(v.asks), target]);
+            const key = JSON.stringify([plan.account || null, purposeOf(v.asks), target]);
             const hit = v.asks.private ? null : kept.get(key);   // a private read neither takes from the kept pages nor adds to them
             if (hit && v.maxAge !== 0 && (v.maxAge === -1 || now() - hit.at <= v.maxAge * 3600000)) {
                 reads.push({ url, status: 'ok', kept: true, cost_usd: 0, time_ms: now() - t0, ...(subpage ? { subpage: true } : {}) });
@@ -191,8 +191,8 @@ function createContents({ prepare, execute, llm = null, now = () => Date.now(), 
             held += ceiling;
             try {
                 const page = await within(execute(sub, usdOf(ceiling)), readTimeoutMs);
-                charged += chargeOf(page, CHARGE);
-                reads.push({ url, status: 'ok', engine: page.receipt && page.receipt.engine, cost_usd: usd(chargeOf(page, CHARGE)), time_ms: now() - t0, ...(subpage ? { subpage: true } : {}) });
+                charged += chargeOf(page, CHARGE); open += openOf(page);   // a reader before it may have failed without a count
+                reads.push(mark({ url, status: 'ok', engine: page.receipt && page.receipt.engine, cost_usd: 0, time_ms: now() - t0, ...(subpage ? { subpage: true } : {}) }, usd, chargeOf(page, CHARGE), openOf(page)));
                 if (!v.asks.private) keepRead(key, page);
                 return { page, snapshot };
             } catch (err) {

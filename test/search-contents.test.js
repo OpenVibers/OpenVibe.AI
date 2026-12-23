@@ -5,7 +5,7 @@
 const assert = require('node:assert/strict');
 const { createSearch, CHARGE } = require('../server/search');
 const { inputOf, createContents } = require('../server/search/contents');
-const { LATE, settledCharge } = require('../server/search/late-read');
+const { LATE, OPEN, settledCharge } = require('../server/search/late-read');
 
 const html = (title, body, extra = '') => `<html><head><title>${title}</title>${extra}</head><body>${body}</body></html>`;
 const PAGES = {
@@ -140,6 +140,25 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         }
     }
     ok('a read that ends after the answer: its late success or refusal settles the charge');
+
+    // A paid reader that fails without a count is booked at its ceiling, and every receipt above says that nobody confirmed
+    // it: on a read nobody answered, and on one another reader then did (the review of 3148d0ff).
+    {
+        const paid = createSearch({ env: { SEARCH_JINA_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, fetchImpl: async (url, init) => {
+            if (new URL(url).hostname === 'r.jina.ai') throw Object.assign(new Error('took too long'), { name: 'TimeoutError' });
+            return fetchImpl(url, init);
+        } });
+        const { receipt } = await paid.contents({ urls: ['https://example.org/lisbon', 'https://example.org/gone'] });
+        assert.deepEqual([receipt.cost_usd, receipt.unresolved_usd], [0.005, 0.005], 'the most it may have cost, and that nobody confirmed it');
+        assert.deepEqual(receipt.reads.map((r) => [r.status, r.cost_usd || 0, r.unresolved_usd || 0]).sort(), [['error', 0.005, 0.005], ['ok', 0, 0]]);
+
+        const CH = Symbol('charge');
+        const execute = async () => Object.defineProperties({ text: 'Read by the second reader.', title: 'Second' }, { [CH]: { value: 0.0051 }, [OPEN]: { value: 0.005 } });
+        const c = createContents({ prepare: async (kind, b) => ({ candidates: [{ ceilingNano: 10000000n }], b }), execute, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, log: { warn() {} } });
+        const out = await c.executeContents(await c.prepareContents({ urls: ['https://a.example/second'] }));
+        assert.deepEqual([out[CH], out.receipt.unresolved_usd, out.receipt.reads[0].status, out.receipt.reads[0].unresolved_usd], [0.0051, 0.005, 'ok', 0.005]);
+    }
+    ok('a paid reader that fails without a count stays unconfirmed on the receipt');
 
     const subs = await s.contents({ urls: ['https://example.org/lisbon'], subpages: 1, subpage_target: ['tour'], text: { max_characters: 400 }, max_age_hours: 0 });
     assert.deepEqual(subs.results[0].subpages.map((x) => [x.url, x.title]), [['https://example.org/lisbon/tours', 'Tours']], 'the same site\'s link that matches the target, not another site');

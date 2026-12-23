@@ -265,7 +265,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             engines: plan.engines.map((c) => c.a.id), extra: (plan.extra || []).map((c) => c.a.id), include: v.include, exclude: v.exclude,
             from: v.from, reads: v.reads, limit: v.limit, single: v.single, free: v.free_only,
             // Whose search it is: an answer with its engines' results and the pages read for it never answers another account.
-            subject: plan.subject || null,
+            account: plan.account || null,
             x: [v.category, v.highlights, v.text, v.summary, v.mustHave, v.mustNot, v.to, v.objective, v.similar, v.decisions] };
         return require('crypto').createHash('sha256').update(JSON.stringify(shape)).digest('hex');
     }
@@ -338,7 +338,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             if (cap < ceilingNano) ceilingNano = cap;
         }
         return {
-            multi: true, kind, v, b: body, subject: ctx.subject || null, caller: ctx.caller || null, engines, extra, cheap, reader,
+            multi: true, kind, v, b: body, subject: ctx.subject || null, account: ctx.account || ctx.subject || null, caller: ctx.caller || null, engines, extra, cheap, reader,
             // The key's minimum check reads candidates: the cheapest engine is the least a v2 search needs.
             candidates: engines, ceilingNano, ceiling: usdOf(ceilingNano),
         };
@@ -443,8 +443,8 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 if (timeoutMs) running = within(running, timeoutMs);
                 const out = await (ceiling === 0n ? untilStop(running) : running);
                 const cost = chargeOf(out, CHARGE);
-                charged += cost;
-                calls.push({ engine: c.a.id, query, status: 'ok', results: out.results.length, cost_usd: usd(cost), time_ms: now() - t0, ...(out.receipt && out.receipt.cache && out.receipt.cache.hit ? { cache: true } : {}) });
+                charged += cost; open += openOf(out);
+                calls.push({ engine: c.a.id, query, status: 'ok', results: out.results.length, ...mark({ cost_usd: 0 }, usd, cost, openOf(out)), time_ms: now() - t0, ...(out.receipt && out.receipt.cache && out.receipt.cache.hit ? { cache: true } : {}) });
                 return { engine: c.a.id, query, results: out.results };
             } catch (err) {
                 const entry = { engine: c.a.id, query, status: 'error', reason: (err && err.code) || 'upstream_error', results: 0, cost_usd: 0, time_ms: now() - t0 };
@@ -514,8 +514,8 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 try {
                     const sub = await prepare('fetch', { url: v.similar, ...asksOf(v) }, ctx);
                     const page = await within(execute(sub, usdOf(ceiling)), READ_TIMEOUT_MS * 2);
-                    charged += chargeOf(page, CHARGE);
-                    reads.push({ url: v.similar, status: 'ok', engine: page.receipt && page.receipt.engine, cost_usd: usd(chargeOf(page, CHARGE)), time_ms: now() - t0, for: 'similar_to' });
+                    charged += chargeOf(page, CHARGE); open += openOf(page);
+                    reads.push(mark({ url: v.similar, status: 'ok', engine: page.receipt && page.receipt.engine, cost_usd: 0, time_ms: now() - t0, for: 'similar_to' }, usd, chargeOf(page, CHARGE), openOf(page)));
                     // The reader answers text, not always a title: the page's first line stands in.
                     const firstLine = String(page.text || '').split('\n').map((x) => x.replace(/^#+\s*/, '').trim()).find((x) => x.length >= 3) || '';
                     similar = { url: v.similar, title: String(page.title || firstLine).slice(0, 200), text: String(page.text || '').slice(0, 6000) };
@@ -654,14 +654,14 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                     const sub = await prepare('fetch', { url: String(r.url).replace(/^http:\/\//i, 'https://'), ...asksOf(v) }, ctx);
                     const reading = within(execute(sub, usdOf(ceiling)), READ_TIMEOUT_MS);
                     const page = await (ceiling === 0n ? untilStop(reading) : reading);
-                    charged += chargeOf(page, CHARGE);
+                    charged += chargeOf(page, CHARGE); open += openOf(page);
                     const passage = passageOf(page.text, v.queries[0]);
                     if (passage) r.excerpt = passage;
                     // Kept for the highlights, the page text, the summaries and the text filters (never answered as is).
                     Object.defineProperty(r, '_page', { value: String(page.text || '').slice(0, PAGE_KEEP), enumerable: false, configurable: true });
                     if (v.highlights) r.highlights = passagesOf(page.text, `${v.queries.join(' ')} ${v.objective || ''}`, { max: v.highlights.max });
                     if (v.text) r.text = String(page.text || '').slice(0, v.text.max);
-                    reads.push({ url: r.url, status: 'ok', engine: page.receipt && page.receipt.engine, cost_usd: usd(chargeOf(page, CHARGE)), time_ms: now() - t0 });
+                    reads.push(mark({ url: r.url, status: 'ok', engine: page.receipt && page.receipt.engine, cost_usd: 0, time_ms: now() - t0 }, usd, chargeOf(page, CHARGE), openOf(page)));
                 } catch (err) {
                     const entry = { url: r.url, status: 'error', reason: (err && err.code) || 'read_failed', time_ms: now() - t0 };
                     charged += owed(err, ceiling, entry);

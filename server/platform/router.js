@@ -93,6 +93,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     r.delete('/api/v1/exchange/presets/:name', exchangePerson, wrap(req => presets.remove(owner(req), req.params.name)));
     const searchContext = req => ({
         subject: req.principal?.kind === 'user' ? req.principal.subject.id : null,
+        // Whose kept pages and answers these are: a person's, an app project's or a service's own, never one another's.
+        account: ownerOf(req),
         plan: req.searchPlan, budget: req.searchBudget,
         // Who asked, for the resale gate on the search's model steps (the answer, the rewrites): OpenVibe's own service,
         // a person on Exchange's own search page (their forwarded site session), or an outside caller. An Exchange key's

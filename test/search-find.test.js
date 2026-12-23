@@ -3,7 +3,7 @@
 // and releases). First the rules that decide when sources agree, alone; then the whole run over a fake web and a fake
 // model: a boot sold by raffle in Japan, whose maker says 150 pairs while a news page says 30.
 const assert = require('node:assert/strict');
-const { boot } = require('./helpers');
+const { boot, token } = require('./helpers');
 const { createKeys } = require('../server/platform/keys');
 const { createSearch, CHARGE } = require('../server/search');
 const { inputOf, STEP_USD, createFind } = require('../server/search/find');
@@ -453,6 +453,18 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             const r = await fetch(h.base + path, { method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${key.secret}`, ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
             return [r.status, await r.json()];
         };
+        // Over the route too: an app's project and a service each keep their own, never one another's.
+        const project = (id) => ({ secret: token('app', ['ai.app.run'], { sub: `app:app_${id}`, actorType: 'app', ns: [`prj_${id}`, `app.prj_${id}.*`], extra: { project_id: `prj_${id}`, env: 'production' } }) });
+        const a = project('01JQ8Z3K4M5N6P7Q8R9S0T1V2W'), b = project('01JQ8Z3K4M5N6P7Q8R9S0T1V2X');
+        const [one, two] = ['one', 'two'].map((slug) => ({ secret: token(slug, ['ai.run.create']) }));
+        await call(rich, '/v1/search', { q: 'warming up', depth: 'fast' });   // an engine that fails here is left out of the searches after it
+        const memory = [];
+        for (const who of [a, a, b, one, one, two]) {
+            const [code, out] = await call(who, '/v1/search', { q: 'Sonic Timberland lottery', depth: 'fast' });
+            assert.equal(code, 200, JSON.stringify(out));
+            memory.push(Boolean(out.receipt.cache));
+        }
+        assert.deepEqual(memory, [false, true, false, false, true, false], 'from memory only for whoever searched it');
         const [status, listed] = await call(rich, '/v1/find/profiles');
         assert.deepEqual([status, listed.data.map((p) => p.id)], [200, Object.keys(PROFILES)]);
         assert.equal((await call(rich, '/v1/find', { q: 'x', depht: 'fast' }))[0], 422);

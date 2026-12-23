@@ -198,13 +198,13 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
         if (v.max_cost_usd != null && v.max_cost_usd < STEP_USD.facts) throw invalid(`max_cost_usd must be at least ${STEP_USD.facts} for a find`);
         let ceilingNano = parts.reduce((n, p) => n + p.ceilingNano, BigInt(Math.round(steps * 1e9)));
         if (v.max_cost_usd != null) { const cap = BigInt(Math.round(v.max_cost_usd * 1e9)); if (cap < ceilingNano) ceilingNano = cap; }
-        return { find: true, kind: 'find', v, blocked, subject: ctx.subject || null, caller: ctx.caller || null, candidates: [{ ceilingNano: least }], ceilingNano, ceiling: usdOf(ceilingNano) };
+        return { find: true, kind: 'find', v, blocked, subject: ctx.subject || null, account: ctx.account || ctx.subject || null, caller: ctx.caller || null, candidates: [{ ceilingNano: least }], ceilingNano, ceiling: usdOf(ceilingNano) };
     }
 
     async function executeFind(plan, budget = Infinity, { signal = null } = {}) {
         const started = now(), { v } = plan, llm = withCaller(baseLlm, plan.caller), profile = PROFILES[v.profile];
         const limit = Math.min(plan.ceiling, budget == null ? Infinity : Number(budget));
-        const ctx = { subject: plan.subject, caller: plan.caller };
+        const ctx = { subject: plan.subject, account: plan.account, caller: plan.caller };
         const steps = [], gaps = [], blocked = plan.blocked || {};
         // What every model step is told: what the find is for, and, when it is private, that only an offer that keeps nothing may answer.
         const modelCtx = { ...(v.pass.private === true ? PRIVATE_CALL : {}), purpose: v.pass.purpose || 'interactive_display' };

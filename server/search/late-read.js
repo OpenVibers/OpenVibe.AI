@@ -108,4 +108,4 @@ function costOfFailure(err) {
     return err && UNASKED.has(err.code) ? 0 : null;
 }
 
-module.exports = { costOfFailure, within, createLate, seal, settledCharge, chargeOf, openOf, mark, LATE, LATE_WAIT_MS };
+module.exports = { costOfFailure, within, createLate, seal, settledCharge, chargeOf, openOf, mark, LATE, OPEN, LATE_WAIT_MS };
