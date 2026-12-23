@@ -175,7 +175,7 @@ const isLocalProvider = (p) => p.kind === 'whisper' || Boolean(p.metadata && p.m
  * rule, so a preview never lists an offer the run would refuse (12-21: under Auto the preview listed image models and
  * unverified providers that a chat run never dispatches to).
  */
-function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstParty = false }) {
+function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstParty = false, named = false }) {
     const { managedAccessAllowed } = require('../providers/model-catalog');
     const { canonicalOf } = require('./catalog');
     const dynamic = DYNAMIC.includes(model);
@@ -192,7 +192,8 @@ function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstPart
         if (isPrivateAlias(model) && !isLocalProvider(provider)) continue;
         // A listed id routes in every form the lists show it (12-07: /v1/models listed gemini/gemma-4-26b-a4b-it, the
         // provider's own key and model, and asking for it answered 404 because only the canonical id matched).
-        if (!dynamic && ![canonicalOf(row, provider), row.metadata?.id, `${row.provider_key}/${row.model_key}`].includes(model)) continue;
+        // `named`: a model by its provider's own name, as the catalog's select takes it on the Chat route (model-catalog.js).
+        if (!dynamic && ![canonicalOf(row, provider), row.metadata?.id, `${row.provider_key}/${row.model_key}`, ...(named ? [row.model_key] : [])].includes(model)) continue;
         if (row.metadata?.hidden || row.metadata?.synthetic || row.metadata?.restricted || row.metadata?.byok) continue;
         const access = row.provider_access || row.metadata?.provider_access;
         if (access === 'CUSTOMER_BYOK' || (access === 'RESTRICTED' && !firstParty)) continue;
@@ -241,6 +242,19 @@ async function selectGroups(list, offers, policy, facts) {
         excluded: excluded.filter((x) => !taken.has(offerKey(x)) && !reported.has(offerKey(x)) && reported.add(offerKey(x))),
     };
 }
+/**
+ * Whether Chat Completions and Messages route this body compatibly (input.compat_routing) rather than by the model
+ * catalog's route: a provider object, a models list, a variant, or a provider/model id that is neither an openvibe
+ * alias, a preset nor an exact id. The endpoints and the routing preview share it, so a preview never describes a
+ * route the run does not take (12-23: { model: "gpt-4o" } with the catalog off previewed model_not_found while the run
+ * ignored the name and answered from the router's pick).
+ */
+function takesCompatRouting(b) {
+    const { EXACT_ID } = require('../providers/model-catalog');
+    return b.provider !== undefined || b.models !== undefined
+        || (typeof b.model === 'string' && /:(free|floor|nitro)$/.test(b.model))
+        || (typeof b.model === 'string' && b.model.includes('/') && !b.model.startsWith('@preset/') && !b.model.startsWith('openvibe') && !EXACT_ID.test(b.model));
+}
 // Validated once at admission, retained in the run input and never forwarded upstream.
 function request(body) {
     if (body.models !== undefined && (!Array.isArray(body.models) || !body.models.length || body.models.length > 8))
@@ -253,4 +267,4 @@ function request(body) {
     const policy = normalize(body.provider);
     return { entries, policy };
 }
-module.exports = { normalize, policyFor, modelName, select, selectGroups, request, eligibleOffers, DYNAMIC };
+module.exports = { normalize, policyFor, modelName, select, selectGroups, request, eligibleOffers, takesCompatRouting, DYNAMIC };

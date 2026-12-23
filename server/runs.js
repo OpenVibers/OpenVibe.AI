@@ -512,10 +512,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const askedDataPolicy = body.data_policy != null ? body.data_policy
             : (options && options.data_policy != null ? options.data_policy : null);
         if (askedDataPolicy != null) {
-            const wanted = String(askedDataPolicy).trim().toLowerCase();
-            if (!['private', 'anonymized', 'community'].includes(wanted)) throw new AiError(422, 'input.invalid', 'data_policy must be private, anonymized or community');
-            presetPolicy = { ...(presetPolicy || {}), data_policy: wanted };
-            presetName = presetName || `caller data policy: ${wanted}`;
+            presetPolicy = require('./exchange/presets').withCallerDataPolicy(presetPolicy, askedDataPolicy);
+            presetName = presetName || `caller data policy: ${presetPolicy.data_policy}`;
         }
         if (presetPolicy && typeof presetPolicy.community === 'boolean') communityOptIn = presetPolicy.community;
         if (projectProvider) {

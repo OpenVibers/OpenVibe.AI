@@ -265,4 +265,16 @@ async function resolveRequest({ presets, principal, body = {} } = {}) {
     return { name: resolved ? resolved.name : (name || 'request'), scope, policy };
 }
 
-module.exports = { createPresets, normalizePolicy, checkName, ownersOf, resolveRequest, BUILTINS, builtinNames, isBuiltin, NAME_RE, OBJECTIVES, FLOORS, DATA_POLICIES, REGIONS, PRESET_MODEL_PREFIX, DEFAULT_PRESET };
+/**
+ * The caller's own data policy (2026-11-10) laid over a preset's rules: private means a person's private data, so no
+ * offer that trains on or retains a prompt may answer it; anonymized (or community) marks work that is not sensitive.
+ * The run (runs.js) and the routing preview both keep it this way. An absent one leaves the policy as it is.
+ */
+function withCallerDataPolicy(policy, asked) {
+    if (asked == null) return policy;
+    const wanted = String(asked).trim().toLowerCase();
+    if (!['private', 'anonymized', 'community'].includes(wanted)) throw new AiError(422, 'input.invalid', 'data_policy must be private, anonymized or community');
+    return { ...(policy || {}), data_policy: wanted };
+}
+
+module.exports = { createPresets, normalizePolicy, checkName, ownersOf, resolveRequest, withCallerDataPolicy, BUILTINS, builtinNames, isBuiltin, NAME_RE, OBJECTIVES, FLOORS, DATA_POLICIES, REGIONS, PRESET_MODEL_PREFIX, DEFAULT_PRESET };

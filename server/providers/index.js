@@ -1618,6 +1618,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return { order, explain, placement: result, rateCards: rest.rateCards || [], states: rest.states || [] };   // placement: the platform.placement-result@1 explain is built from (pool routes)
     }
 
+    /** describeCandidate for a provider record and model row the caller already has (priceFor: rateCardsFor's cards). */
+    function knownCandidate(c, { row = null, record = null }) {
+        const model = c.model || (record && record.default_model) || null;
+        const cards = cardsOf(record, row, model);
+        const prices = cards ? rates.pricesOf(cards) : { in: 0, out: 0 };
+        return { provider: c.provider, model, caps: capabilitiesOf(row, record), row, record, priceIn: Number(prices.in) || 0, priceOut: Number(prices.out) || 0 };
+    }
+
     /**
      * What the catalogue knows about one candidate (L36 Y7): its capabilities, its prices, its strength tier.
      */
@@ -1696,8 +1704,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * catalogue's tier, its quantization, the region it runs in and its privacy class. Everything is read from the
      * catalogue, the rate cards and the provider's own record: nothing is guessed.
      */
-    async function constraintFacts(c) {
-        const d = await describeCandidate(c);
+    // `known` ({ row, record }): the rows the routing preview already has, described as describeCandidate does without
+    // reading the registry again, so its routing preset and data policy are judged on the facts a run judges them on.
+    async function constraintFacts(c, known = null) {
+        const d = known ? knownCandidate(c, known) : await describeCandidate(c);
         const meta = (d.row && d.row.metadata) || {};
         const artifact = d.row ? modelCatalog.artifactOf(d.row, d.record) : null;
         const declared = exchangePrivacy.dataPolicyOf(d.record);
@@ -2931,7 +2941,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };
