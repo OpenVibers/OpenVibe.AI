@@ -11,7 +11,7 @@
  * kept ten minutes per provider; the key never leaves this module (it is sent only to the provider's own address).
  *
  *   GET /api/v1/admin/console/provider-balances   ai.config.manage   { providers: [{ provider, name, currency, balance,
- *                                                                      gift, paid, state, note, checked_at }] }
+ *                                                                      gift, paid, state, basis, note, checked_at }] }
  */
 const { providerSecret } = require('../util');
 
@@ -21,7 +21,7 @@ const num = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round
 
 const READERS = {
     deepseek: {
-        name: 'DeepSeek', url: 'https://api.deepseek.com/user/balance',
+        name: 'DeepSeek', basis: 'verified', url: 'https://api.deepseek.com/user/balance',
         read(j) {
             const infos = Array.isArray(j && j.balance_infos) ? j.balance_infos : [];
             const b = infos.find((x) => x && x.currency === 'USD') || infos[0];
@@ -31,7 +31,7 @@ const READERS = {
         },
     },
     openrouter: {
-        name: 'OpenRouter', url: 'https://openrouter.ai/api/v1/credits',
+        name: 'OpenRouter', basis: 'estimated', url: 'https://openrouter.ai/api/v1/credits',
         read(j) {
             const d = j && j.data;
             if (!d || !Number.isFinite(Number(d.total_credits))) return null;
@@ -39,7 +39,7 @@ const READERS = {
         },
     },
     kimi: {
-        name: 'Moonshot (Kimi)', url: 'https://api.moonshot.ai/v1/users/me/balance',
+        name: 'Moonshot (Kimi)', basis: 'verified', url: 'https://api.moonshot.ai/v1/users/me/balance',
         read(j) {
             const d = j && j.data;
             if (!d || !Number.isFinite(Number(d.available_balance))) return null;
@@ -55,7 +55,7 @@ function createProviderBalances({ registry, fetchImpl = globalThis.fetch, clock 
         const hit = kept.get(key);
         if (hit && clock.now() - hit.at < KEEP_MS) return hit.row;
         const at = new Date(clock.now()).toISOString();
-        const base = { provider: key, name: reader.name, currency: 'USD', balance: null, gift: null, paid: null, checked_at: at };
+        const base = { provider: key, name: reader.name, currency: 'USD', balance: null, gift: null, paid: null, state: 'unread', basis: 'unread', checked_at: at };
         let row;
         const p = await registry.getProvider(key).catch(() => null);
         const secret = p ? providerSecret(p, env) : '';
@@ -68,7 +68,7 @@ function createProviderBalances({ registry, fetchImpl = globalThis.fetch, clock 
                 else if (!r.ok) row = { ...base, state: 'unavailable', note: `The provider answered ${r.status}` };
                 else {
                     const got = reader.read(await r.json());
-                    row = got ? { ...base, ...got, state: 'read', note: got.note } : { ...base, state: 'unavailable', note: 'The provider sent no balance' };
+                    row = got ? { ...base, ...got, state: 'read', basis: reader.basis || 'verified', note: got.note } : { ...base, state: 'unavailable', basis: 'unread', note: 'The provider sent no balance' };
                 }
             } catch (err) {
                 log.warn && log.warn(`[balances] ${key}: ${String(err && err.message || err).slice(0, 80)}`);
