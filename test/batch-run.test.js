@@ -296,8 +296,9 @@ t.test('past deadline_hours the run re-routes to the background class once, and 
 });
 
 t.test('a route with no batch provider runs in the background class at once and says it was clamped', async () => {
-    const stub = await stubProvider();
-    const h = await bootWith(stub, { priced: false });
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    await h.db.prepare('UPDATE models SET cost_in_per_mtok = NULL, cost_out_per_mtok = NULL, cost_cached_per_mtok = NULL WHERE provider_key = ? AND model_key = ?').run('shared', MODEL);
     try {
         const res = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: tok(), body: body() });
         assert.strictEqual(res.status, 201, `no provider can batch, so the run answers (${res.text})`);
@@ -305,7 +306,7 @@ t.test('a route with no batch provider runs in the background class at once and 
         assert.deepStrictEqual(res.body.run.latency_clamped, { asked: 'batch', used: 'background' });
         assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM batch_queue').get()).n, 0, 'nothing waits for a batch');
         assert.strictEqual(JSON.parse(JSON.stringify(res.body.run.output)).text, 'the ordinary path answered');
-    } finally { await h.stop(); await stub.close(); }
+    } finally { }
 });
 
 t.test('the ordinary payer is charged the batch price, and the Balance is checked when the run is queued', async () => {

@@ -9,19 +9,32 @@
  * never waits on Events. Payloads carry ids, the workflow, the requester, usage and counts, never
  * the input, the output or a prompt. Every ai.run.* event is internal (runs are private).
  *
- * Off unless EVENTS_URL and OV_OAUTH_CLIENT_SECRET are set (EVENTS_PUBLISH=off disables it).
+ * Alongside, a succeeded verified-public run also queues one INTERNAL raw ai.activity
+ * (plan-ai-activity-1217; pinned ai.activity@1): kind, site, minute-rounded time and counts only —
+ * never an actor, a requester, a prompt or a target id. Raw events are never public (the schema
+ * forbids it): Network's consumer rolls them into cohort-floored aggregates. A service principal,
+ * a finished run and its plain references do not prove publication. Only a trusted, server-wired
+ * authority can confirm that the exact run was public. Nothing reads that decision from the request.
+ *
+ * The ordinary outbox stays off unless EVENTS_URL and OV_OAUTH_CLIENT_SECRET are set
+ * (EVENTS_PUBLISH=off disables it). Activity separately requires AI_ACTIVITY_PUBLISH=on AND that
+ * authority. No production authority is wired here; keep it off until one is deployed, Events#523
+ * enforces internal envelopes, and Network's aggregation is ready.
  */
+const crypto = require('crypto');
 const { createServiceOutbox } = require('openvibe-sdk/events');
 
 let svc = null;     // openvibe-sdk/events createServiceOutbox (event_outbox) while publishing is on
 let dbRef = null;   // the handle a run change commits through (its afterCommit kicks the relay)
 let pruneTimer = null;
+let publicWork = null; // optional trusted server dependency, not a run request field
 let queued = 0;
 const PRUNE_EVERY_MS = 6 * 60 * 60 * 1000;
 
 /** Starts the relay and returns the PostgreSQL outbox under it (null while publishing is off). */
 function init(db, { eventsUrl = process.env.EVENTS_URL, clientSecret = process.env.OV_OAUTH_CLIENT_SECRET, clientId = process.env.OV_OAUTH_CLIENT_ID || 'ai',
-    networkUrl = process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000', fetchImpl, intervalMs, log = console } = {}) {
+    networkUrl = process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000', fetchImpl, intervalMs, log = console,
+    activityEnabled = process.env.AI_ACTIVITY_PUBLISH === 'on', verifyPublicWork } = {}) {
     if (svc) return svc.outbox;
     dbRef = db;
     if (process.env.EVENTS_PUBLISH === 'off' || !eventsUrl || !clientSecret) return null;
@@ -30,6 +43,7 @@ function init(db, { eventsUrl = process.env.EVENTS_URL, clientSecret = process.e
         db, source: 'ai', eventsUrl: String(eventsUrl).replace(/\/+$/, ''), networkInternalUrl: networkUrl, clientId, clientSecret,
         intervalMs: intervalMs || 2000, fetch: fetchImpl, log,
     });
+    publicWork = activityEnabled && typeof verifyPublicWork === 'function' ? verifyPublicWork : null;
     svc.start();
     pruneTimer = setInterval(() => { if (svc) svc.outbox.prune().catch((err) => log.warn('[Events] outbox prune failed:', err && err.message)); }, PRUNE_EVERY_MS);
     if (pruneTimer.unref) pruneTimer.unref();
@@ -67,6 +81,45 @@ function payloadOf(row) {
     };
 }
 
+const PUBLIC_WORK_TIMEOUT_MS = 500;
+const minuteOf = (v) => {
+    if (!v) return null;
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) return null;
+    d.setUTCSeconds(0, 0);
+    return d.toISOString();
+};
+
+/** Only the authoritative publication state of this exact finished service run can qualify it.
+ *  The verifier receives persisted routing identity only: no input/output or caller-supplied proof.
+ *  Its result must bind both the run and source service; unknown or unavailable means no event. */
+async function activityOf(row, verify) {
+    if (typeof verify !== 'function' || !row || row.status !== 'succeeded'
+        || (row.synthetic !== 0 && row.synthetic !== false)
+        || row.requester_type !== 'service' || !row.requester_id || row.source_service !== row.requester_id
+        || row.on_behalf_of != null || !row.id) return null;
+    const at = minuteOf(row.finished_at);
+    if (!at) return null;
+
+    const identity = { run_id: row.id, service: row.source_service, workflow: row.workflow_key };
+    const controller = new AbortController();
+    let timer;
+    try {
+        const result = await Promise.race([
+            new Promise(resolve => {
+                timer = setTimeout(() => { resolve(null); controller.abort(); }, PUBLIC_WORK_TIMEOUT_MS);
+            }),
+            Promise.resolve().then(() => verify({ ...identity, signal: controller.signal })),
+        ]);
+        if (result?.visibility !== 'public' || result.run_id !== identity.run_id || result.service !== identity.service) return null;
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+    return { kind: 'ai_run', site: 'ai', at, counts: { actions: 1 }, actor: null };
+}
+
 /**
  * Queue the event for a run's new status. MUST be awaited inside the transaction that changed it; a no-op
  * while publishing is off, and for states without an event (running, cancelled).
@@ -83,6 +136,26 @@ async function runChanged(row) {
         payload: payloadOf(row),
     });
     queued++;
+    const activity = publicWork && (await activityOf(row, publicWork));
+    if (activity) {
+        // Raw events stay internal (pinned schema: never publish or replay them publicly) — a
+        // public per-run envelope would expose individual run ids, timing and below-floor counts.
+        // Network's consumer aggregates these internally into its cohort-floored summary.
+        await svc.emitIn(dbRef, {
+            event_type: 'ai.activity',
+            // Events enforces service-only metadata for ai.activity (Events#523 rollout): actor and subject
+            // are this service itself, never the run — a run id there would identify it in internal reads,
+            // replay and delivery. The preset trace_id keeps the row unlinkable to its ai.run.* sibling
+            // when the SDK stamps batch traces (Blog/Bot producers do the same).
+            actor: { type: 'service', id: 'ai' },
+            subject: { type: 'service', id: 'ai' },
+            trace_id: crypto.randomBytes(16).toString('hex'),
+            visibility: 'internal',
+            priority: 'low',
+            payload: activity,
+        });
+        queued++;
+    }
     // Relay once the change (and its event) committed.
     dbRef.afterCommit(() => svc && svc.kick());
     return env;
@@ -221,10 +294,11 @@ async function stop() {
     pruneTimer = null;
     const o = svc;
     svc = null;
+    publicWork = null;
     if (o) await o.stop();
 }
-function _reset() { if (svc) svc.stop(); svc = null; queued = 0; }
+function _reset() { if (svc) svc.stop(); svc = null; publicWork = null; queued = 0; }
 
-module.exports = { init, runChanged, credentialFailed, callRecorded, deepDiveUpdated, videoAnalysisUpdated, callPayload, payloadOf, status, stop, _reset };
+module.exports = { init, runChanged, credentialFailed, callRecorded, deepDiveUpdated, videoAnalysisUpdated, callPayload, payloadOf, activityOf, status, stop, _reset };
 
 
