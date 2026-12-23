@@ -215,14 +215,15 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
             }
             const window = windowOf(req, res);
             if (!window) return undefined;
-            // ?limit= and ?cursor= page the models (at most 500 a page); without them the whole catalogue, as before.
-            // count, families and kinds stay those of the whole catalogue.
+            // ?limit= and ?cursor= page the models (at most 500 a page, in slug order: the full list's order follows
+            // live traffic, so a position would repeat or skip a model between two pages); without them the whole
+            // catalogue, as before. count, families and kinds stay those of the whole catalogue.
             let page;
             try { page = pageOf(req.query); } catch (err) { return http.sendProblem(res, 422, err.code, { detail: err.detail || err.message, ctx: req.ov }); }
             const out = await allFor(kind, window);
             if (!page) return res.json(out);
             const { rows, next_cursor } = pageList(out.models, page);
-            return res.json({ ...out, models: rows, cursor: String(page.offset), limit: page.limit, next_cursor });
+            return res.json({ ...out, models: rows, cursor: page.cursor, limit: page.limit, next_cursor });
         } catch (err) { return next(err); }
     });
 

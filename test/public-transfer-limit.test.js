@@ -5,7 +5,7 @@
 const assert = require('assert');
 const express = require('express');
 const { boot, request, suite } = require('./helpers');
-const { pageOf, MAX_PAGE } = require('../server/transfer-limit');
+const { pageOf, pageList, cursorOf, MAX_PAGE } = require('../server/transfer-limit');
 
 const t = suite('public-transfer-limit');
 const quiet = () => { const lines = []; return { lines, log() {}, info() {}, error() {}, warn(line) { lines.push(String(line)); } }; };
@@ -14,10 +14,11 @@ const sizes = {};
 t.test('a page is 1 to 500 rows, and no page asked means the whole list', () => {
     assert.equal(pageOf({}), null);
     assert.equal(pageOf({ limit: '', cursor: '' }), null);
-    assert.deepStrictEqual(pageOf({ limit: '5' }), { limit: 5, offset: 0 });
-    assert.deepStrictEqual(pageOf({ cursor: '7' }), { limit: 100, offset: 7 });
-    assert.deepStrictEqual(pageOf({ limit: String(MAX_PAGE) }), { limit: 500, offset: 0 });
-    for (const bad of [{ limit: '501' }, { limit: '0' }, { limit: '-1' }, { limit: '2.5' }, { limit: ['1', '2'] }, { cursor: 'x' }, { cursor: '1e3' }]) {
+    assert.deepStrictEqual(pageOf({ limit: '5' }), { limit: 5, after: null, cursor: null });
+    const c = cursorOf('meta/muse-spark-1.3');
+    assert.deepStrictEqual(pageOf({ cursor: c }), { limit: 100, after: 'meta/muse-spark-1.3', cursor: c });
+    assert.deepStrictEqual(pageOf({ limit: String(MAX_PAGE) }), { limit: 500, after: null, cursor: null });
+    for (const bad of [{ limit: '501' }, { limit: '0' }, { limit: '-1' }, { limit: '2.5' }, { limit: ['1', '2'] }, { cursor: 'x' }, { cursor: '1e3' }, { cursor: 'a+b/' }, { cursor: [c, c] }]) {
         assert.throws(() => pageOf(bad), (e) => e.status === 422 && e.code === 'exchange.page_invalid', JSON.stringify(bad));
     }
 });
@@ -32,7 +33,7 @@ t.test('with the default limit the catalogue reads as before, and pages add up t
         assert(!('next_cursor' in full.body) && !('limit' in full.body), 'a read that does not page has the same shape as before');
 
         const slugs = [];
-        let cursor = '0';
+        let cursor = '';
         let first = null;
         while (cursor !== null) {
             const page = await request(h.base, 'GET', `/api/v1/exchange/catalog?limit=1&cursor=${cursor}`);
@@ -43,11 +44,11 @@ t.test('with the default limit the catalogue reads as before, and pages add up t
             slugs.push(page.body.models[0].slug);
             cursor = page.body.next_cursor;
         }
-        assert.deepStrictEqual(slugs, full.body.models.map((m) => m.slug));
-        const past = await request(h.base, 'GET', `/api/v1/exchange/catalog?limit=5&cursor=${full.body.models.length}`);
+        assert.deepStrictEqual(slugs, full.body.models.map((m) => m.slug).sort(), 'a page is in slug order');
+        const past = await request(h.base, 'GET', `/api/v1/exchange/catalog?limit=5&cursor=${cursorOf(slugs[slugs.length - 1])}`);
         assert.deepStrictEqual([past.status, past.body.models, past.body.next_cursor], [200, [], null]);
 
-        for (const q of ['limit=501', 'limit=0', 'cursor=abc', 'limit=1&limit=2']) {
+        for (const q of ['limit=501', 'limit=0', 'cursor=abc', 'cursor=0', 'limit=1&limit=2']) {
             const bad = await request(h.base, 'GET', `/api/v1/exchange/catalog?${q}`);
             assert.equal(bad.status, 422, q);
             assert.equal(bad.body.code, 'exchange.page_invalid', q);
@@ -57,6 +58,51 @@ t.test('with the default limit the catalogue reads as before, and pages add up t
         const status = await request(h.base, 'GET', '/api/v1/exchange/metrics/status');
         assert.equal(status.status, 200);
     } finally { await h.stop(); }
+});
+
+t.test('a reader who pages while traffic reorders the catalogue sees every model once', async () => {
+    let nowMs = Date.now();
+    const h = await boot({ log: quiet(), clock: { now: () => nowMs } });
+    try {
+        const before = (await request(h.base, 'GET', '/api/v1/exchange/catalog')).body.models;
+        assert(before.length >= 3, 'the seeded catalogue has three models');
+        const first = await request(h.base, 'GET', '/api/v1/exchange/catalog?limit=1');
+        assert.equal(first.status, 200);
+        const seen = first.body.models.map((m) => m.slug);
+        // Between two pages the model that was read first in slug order is outrun by traffic on the last one, and
+        // the half-minute catalogue cache runs out: the full list's order is not the one the first page came from.
+        const last = [...before].sort((a, b) => (a.slug < b.slug ? 1 : -1))[0];
+        const offer = last.offers[0];
+        const at = new Date(nowMs).toISOString();
+        for (let i = 0; i < 30; i++) {
+            await h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, status, requester_type, requester_id, input, input_hash,
+                synthetic, provider_key, model_key, created_at) VALUES (?, 'ai.complete', 1, 'succeeded', 'service', 'svc:test', '{}', 'h', 0, ?, ?, ?)`)
+                .run(`run_reorder_${i}`, offer.provider, offer.model, at);
+            await h.db.prepare(`INSERT INTO requests (run_id, seq, operation, provider_key, model_key, status, tokens_out, latency_ms, created_at)
+                VALUES (?, 0, 'chat', ?, ?, 'ok', 1, 100, ?)`).run(`run_reorder_${i}`, offer.provider, offer.model, at);
+        }
+        nowMs += 301_000;
+        const after = (await request(h.base, 'GET', '/api/v1/exchange/catalog')).body.models.map((m) => m.slug);
+        assert.equal(after[0], last.slug, 'the traffic moved the last model to the top of the full list');
+        assert.notDeepStrictEqual(after, before.map((m) => m.slug));
+        let cursor = first.body.next_cursor;
+        while (cursor !== null) {
+            const page = await request(h.base, 'GET', `/api/v1/exchange/catalog?limit=1&cursor=${cursor}`);
+            assert.equal(page.status, 200, page.text.slice(0, 200));
+            seen.push(...page.body.models.map((m) => m.slug));
+            cursor = page.body.next_cursor;
+        }
+        assert.deepStrictEqual(seen, before.map((m) => m.slug).sort(), 'no model twice, none skipped');
+    } finally { await h.stop(); }
+});
+
+t.test('a page of a list keeps going after the last key sent, whatever moved before it', () => {
+    const rows = ['c', 'a', 'd', 'b'].map((slug) => ({ slug }));
+    const one = pageList(rows, { limit: 2, after: null });
+    assert.deepStrictEqual(one.rows.map((r) => r.slug), ['a', 'b']);
+    // 'b' is gone and 'aa' arrived before the cursor: the next page is still c, d.
+    const two = pageList([{ slug: 'd' }, { slug: 'aa' }, { slug: 'a' }, { slug: 'c' }], pageOf({ limit: '2', cursor: one.next_cursor }));
+    assert.deepStrictEqual([two.rows.map((r) => r.slug), two.next_cursor], [['c', 'd'], null]);
 });
 
 t.test('over the ceiling the catalogue is refused with a way to ask for less, and a page still reads', async () => {
