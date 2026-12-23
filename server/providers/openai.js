@@ -211,7 +211,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                     if (finish === 'length' || reasoning > 0) return usageParser.withFirst(usageParser.openAiCompatibleUsage(j.usage || {}, { baseUrl }), () => chat({ ...req, thinkRoom: REASONING_HEADROOM * 3, retryEffort: 'low' }));
                 }
                 if (refused && jsonMode !== 'strict' && jsonMode !== 'schema' && req.model && noSchema.size < 500) noSchema.set(fallbackKey, jsonMode);
-                return { text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, model: j.model || req.model, serviceTier: j.service_tier || null, usage: usageParser.openAiCompatibleUsage(j.usage || {}, { baseUrl }) };
+                return { text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, finishReason: finish, model: j.model || req.model, serviceTier: j.service_tier || null, usage: usageParser.openAiCompatibleUsage(j.usage || {}, { baseUrl }) };
             } catch (e) {
                 // Gateways without structured-output support: schema -> json_object -> prose.
                 if (e instanceof ProviderError && e.status === 400 && jsonMode && /response_format|json_schema|schema|strict/i.test(e.message)) {

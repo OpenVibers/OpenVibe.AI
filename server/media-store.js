@@ -11,6 +11,7 @@
  */
 const crypto = require('crypto');
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
+const { readCapped } = require('./capped-body');
 
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
@@ -173,13 +174,30 @@ function createMediaStore({ config, env = process.env, fetchImpl = globalThis.fe
         });
     }
 
-    /** The object's bytes (maxBytes cap): the bytes are private, the signed URL is the only way in. */
+    /**
+     * The object's bytes (maxBytes cap): the bytes are private, the signed URL is the only way in. The cap bounds
+     * the transfer, not only the answer: a larger object (a whole VOD behind a frame's id) is refused on its
+     * Content-Length, or the read stops once it passes the cap (server/capped-body.js).
+     */
     async function bytes(mediaId, { owner = null, maxBytes = 20 * 1024 * 1024, signal = null } = {}) {
         const url = await downloadUrl(mediaId, { owner });
-        const res = await fetchImpl(url, { signal: signal || AbortSignal.timeout(30000) });
+        // A transfer that breaks off (a reset socket, the deadline) is Media being unavailable, said in our words: the
+        // routes answer err.code and err.message, and a socket's own code or text is not an answer. A caller's own
+        // abort (a cancelled run) is passed on as it is.
+        const interrupted = (err) => {
+            if (signal && signal.aborted) return err;
+            return Object.assign(new Error(`Media did not send the object: ${err && err.name === 'TimeoutError' ? 'timeout' : 'the transfer was interrupted'}`), { status: 503, code: 'media.unavailable' });
+        };
+        let res;
+        try { res = await fetchImpl(url, { signal: signal || AbortSignal.timeout(30000) }); }
+        catch (err) { throw interrupted(err); }
         if (!res.ok) throw Object.assign(new Error(`Media bytes answered ${res.status}`), { status: 503, code: 'media.unavailable' });
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length > maxBytes) throw Object.assign(new Error('the object is larger than the read cap'), { status: 413, code: 'media.too_large' });
+        let buf;
+        try { buf = await readCapped(res, maxBytes); }
+        catch (err) {
+            if (err && err.code === 'body.too_large') throw Object.assign(new Error('the object is larger than the read cap'), { status: 413, code: 'media.too_large' });
+            throw interrupted(err);
+        }
         return { buffer: buf, mime: res.headers.get('content-type') || 'image/png' };
     }
 

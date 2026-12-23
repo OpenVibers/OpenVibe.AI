@@ -163,7 +163,7 @@ function createAnthropicProvider(record, { apiKey = '', fetchImpl = globalThis.f
         }
         if (tool && tool.input) { jsonOut = tool.input; if (!text) text = JSON.stringify(tool.input); }
         if (!jsonOut && req.json && (!jsonMode || jsonMode === 'format') && isCurrentClaude(req.model)) { try { jsonOut = JSON.parse(text); } catch { /* the engine repairs it */ } }
-        return { text, json: jsonOut, model: j.model || req.model, usage: usageParser.anthropicUsage(j.usage || {}) };
+        return { text, json: jsonOut, finishReason: j.stop_reason, model: j.model || req.model, usage: usageParser.anthropicUsage(j.usage || {}) };
     }
 
     /** POST /v1/messages as the caller wrote it → { message, text, model, usage }. */
