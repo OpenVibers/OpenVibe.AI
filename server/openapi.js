@@ -125,7 +125,7 @@ const creationList = {
 };
 route('get', '/creations', {
     operationId: 'listCreations', summary: 'What AI can make: every creation that is live now', tags: ['creations'], security: [],
-    description: 'Public, cached for five minutes and open to every origin (Access-Control-Allow-Origin: *). One entry per thing AI can make, built from the registered workflows and tasks (ai.creation-list@1): the product, a plain name, what the person gives it and what comes back, the workflow or task behind it, who may use it, whether it can cost coins and where to start. Only a workflow whose status is active is listed. The same list as Markdown is GET /api/v1/creations.md, or this path with ?format=markdown, and it is in /llms.txt.',
+    description: 'Public, cached for five minutes and open to every origin (Access-Control-Allow-Origin: *). Each answer carries an ETag over what it says (generated_at and the "as of" time in the Markdown left out); send it back in If-None-Match and an unchanged list answers 304 with no body. One entry per thing AI can make, built from the registered workflows and tasks (ai.creation-list@1): the product, a plain name, what the person gives it and what comes back, the workflow or task behind it, who may use it, whether it can cost coins and where to start. Only a workflow whose status is active is listed. The same list as Markdown is GET /api/v1/creations.md, or this path with ?format=markdown, and it is in /llms.txt.',
     responses: { 200: json('The live catalogue', creationList), ...errors([429]) },
 });
 route('get', '/creations.md', {
