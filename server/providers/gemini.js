@@ -60,7 +60,10 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         // thinking and the answer came back empty (12-05: 64 tokens, 61 of them thoughts, "the provider answered with
         // nothing" on every vision test). The caller's limit is for the answer, so thinking gets headroom on top.
         const thinks = /^gemini-([34]|.*-latest$)/.test(model(req));
-        if (thinks && req.maxTokens) {
+        // A spend cap's hard limit (req.hardMaxTokens) is all it may write, thinking included: no room on top, no second ask.
+        const hard = Number.isSafeInteger(Number(req.hardMaxTokens)) && Number(req.hardMaxTokens) >= 1 ? Number(req.hardMaxTokens) : null;
+        if (hard) { body.generationConfig = body.generationConfig || {}; body.generationConfig.maxOutputTokens = Math.min(hard, Number(body.generationConfig.maxOutputTokens) || hard); }
+        if (thinks && req.maxTokens && !hard) {
             const level = String((((body.generationConfig || {}).thinkingConfig || {}).thinkingLevel) || '').toLowerCase();
             body.generationConfig = body.generationConfig || {};
             if (!level) body.generationConfig.thinkingConfig = { ...(body.generationConfig.thinkingConfig || {}), thinkingLevel: 'LOW' };
@@ -72,12 +75,18 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         const textOf = (x) => (((x.candidates && x.candidates[0] && x.candidates[0].content && x.candidates[0].content.parts) || [])
             .map((p) => p && p.text ? p.text : '').join('').trim());
         // Still cut off before any answer: once more with four times the room.
-        if (!textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
+        // The cut-off answer was billed too: its tokens go with the second one's.
+        let first = null;
+        if (!hard && !textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
+            first = usage.geminiUsage(j.usageMetadata || {});
             body.generationConfig.maxOutputTokens *= 4;
-            j = await postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+            try { j = await postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl }); } catch (e) {
+                if (e && typeof e === 'object') e.usageSoFar = usage.addUsage(first, e.usageSoFar);
+                throw e;
+            }
         }
         const text = textOf(j);
-        const u = usage.geminiUsage(j.usageMetadata || {});
+        const u = usage.addUsage(first, usage.geminiUsage(j.usageMetadata || {}));
         return { text, json: null, model: j.modelVersion || model(req), usage: u };
     }
 
