@@ -67,7 +67,7 @@ t.test('with the cache off, decisions close together are counted by how close th
     await pool.providerStates(AB, { readOnly: true });
     assert.deepStrictEqual(stateOf(pool).rereads, { '1s': 0, '5s': 1, '15s': 2, '60s': 2 }, 'a read that also needs a provider not read lately is not a repeat');
 
-    clock.at -= 2000;
+    clock.at = START - 1000; // behind every read so far: a cache whose total is from the future drops it and reads
     await pool.providerStates(A, { readOnly: true });
     assert.deepStrictEqual(stateOf(pool).rereads, { '1s': 0, '5s': 1, '15s': 2, '60s': 2 }, 'a clock that moved back counts nothing');
     clock.at = START + 60000;
@@ -150,6 +150,39 @@ t.test('with the cache on, totals answered from memory are counted, and the gaug
     assert.match(text, /ai_routing_usage_reads_total\{kind="allowance",result="failed"\} 0\n/);
     assert.match(text, /ai_routing_usage_rereads_total\{kind="state",within="15s"\} 1\n/);
     assert.match(text, /ai_routing_usage_rereads_total\{kind="state",within="5s"\} 0\n/);
+});
+
+t.test('steady traffic: each length predicts the reads that length of the real cache skips, not every read since the last', async () => {
+    // A decision every 3 s for a minute. With the cache off, rereads{within} must equal what the real cache set to that
+    // length saves: a 5 s cache still reads every second decision, a 15 s one every fifth, a 60 s one only the first.
+    const windows = { '1s': 1000, '5s': 5000, '15s': 15000, '60s': 60000 };
+    const DECISIONS = 20;
+    const readsWith = async (usageCacheMs) => {
+        const hooks = { reads: 0 };
+        hooks.during = () => { hooks.reads++; };
+        const pool = poolOver(rdb.db, hooks, usageCacheMs);
+        for (let i = 0; i < DECISIONS; i++) {
+            clock.at = START + i * 3000;
+            await pool.providerStates(A, { readOnly: true });
+            await pool.allowanceUsed('rr-a', ALLOWANCE);
+        }
+        return { pool, reads: hooks.reads / 2 };
+    };
+    const off = await readsWith(0);
+    assert.strictEqual(stateOf(off.pool).reads, DECISIONS);
+    for (const [label, ms] of Object.entries(windows)) {
+        const saved = DECISIONS - (await readsWith(ms)).reads;
+        assert.strictEqual(stateOf(off.pool).rereads[label], saved, `state: a ${label} cache saves ${saved} of ${DECISIONS}`);
+        assert.strictEqual(allowanceOf(off.pool).rereads[label], saved, `allowance: a ${label} cache saves ${saved} of ${DECISIONS}`);
+    }
+    assert.deepStrictEqual(stateOf(off.pool).rereads, { '1s': 0, '5s': 10, '15s': 16, '60s': 19 });
+
+    // With the cache on at 5 s (reads at 0, 6, 12 … 54 s, memory at 3, 9 … 57 s), a longer length's cache still follows
+    // the memory hits: a 15 s cache filled at 0 refills at the 15 s and 45 s hits, so it skips every read but 0 and 30 s.
+    const on = await readsWith(5000);
+    assert.strictEqual(stateOf(on.pool).reads, 10);
+    assert.strictEqual(stateOf(on.pool).cached, 10);
+    assert.deepStrictEqual(stateOf(on.pool).rereads, { '1s': 0, '5s': 0, '15s': 8, '60s': 9 });
 });
 
 t.test('shutdown', async () => { if (rdb) await rdb.close(); });

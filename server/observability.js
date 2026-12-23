@@ -161,7 +161,7 @@ function registerAiGauges(registry, { runs, registry: ai, pool, balance = null, 
         collect: () => usageStats().flatMap((u) => ['read', 'failed', 'cached'].map((result) => ({ labels: { kind: u.kind, result }, value: u[result === 'read' ? 'reads' : result] }))),
     });
     registry.gauge({
-        name: 'ai_routing_usage_rereads_total', help: 'Routing usage reads a usage cache of this length would have skipped: every total in them read as recently, with no run recorded since', labelNames: ['kind', 'within'],
+        name: 'ai_routing_usage_rereads_total', help: 'Routing usage reads a usage cache of this length would have skipped: every total in them still held by such a cache (filled within this length, no run recorded since)', labelNames: ['kind', 'within'],
         collect: () => usageStats().flatMap((u) => Object.entries(u.rereads).map(([within, value]) => ({ labels: { kind: u.kind, within }, value }))),
     });
     registry.gauge({
