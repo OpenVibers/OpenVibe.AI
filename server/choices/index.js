@@ -199,7 +199,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     const { memo } = require('../api/exchange');
     const catalogs = new Map();
     const catalogFor = (kind) => {
-        if (!catalogs.has(kind)) catalogs.set(kind, memo(() => catalog.models({ kind, imagePrices: kind === 'image' }), 30_000, clock));
+        if (!catalogs.has(kind)) catalogs.set(kind, memo(() => catalog.models({ kind, imagePrices: kind === 'image', offerVision: kind === 'chat' }), 30_000, clock));
         return catalogs.get(kind)();
     };
     let cachedAt = 0;
@@ -463,11 +463,14 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         const { managedCatalogOfferAllowed } = require('../providers/model-catalog');
         for (const m of raw.models) {
             if (m.uncensored && !adult) continue;
-            if (resolved.task.kind === 'vision' && !(m.capabilities && m.capabilities.vision)) continue;
+            // A vision task needs a deployment that sees images, read on each offer: the group's vision flag says only
+            // that some deployment does, and it may be one managed routing cannot use while a text-only one is priced.
+            const capable = resolved.task.kind === 'vision' ? m.offers.filter((o) => o.vision === true) : m.offers;
+            if (!capable.length) continue;
             // OpenVibe's own supply is what managed routing may run: offers the network may resell (12-11: Actor's
             // picker offered Free Gemma 4 26B from an UNVERIFIED provider, and the run answered "No requested model is
             // available"). The person's own key still reaches every offer of its provider (the Keys group below).
-            const managed = m.offers.filter(managedCatalogOfferAllowed);
+            const managed = capable.filter(managedCatalogOfferAllowed);
             // One picture for images; 1,000 input and 1,000 output tokens for text, code and vision.
             const prices = managed.map((o) => resolved.task.kind === 'image' ? o.price_per_image_usd
                 : o.price && (o.price.in + o.price.out) / 1000).filter(Number.isFinite);
@@ -481,7 +484,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
                 adult: Boolean(m.uncensored),
             };
             if (managed.length) options.openvibe.push(row);
-            if (keys.some((key) => m.offers.some((o) => o.provider === key.provider))) options.keys.push({ ...row, source: 'keys', price_estimate_usd: 0 });
+            if (keys.some((key) => capable.some((o) => o.provider === key.provider))) options.keys.push({ ...row, source: 'keys', price_estimate_usd: 0 });
         }
         // A machine's model is offered only for what it does (12-13, UI note #693): text, code and vision tasks take its
         // chat models, an image task its image models; an embedding model answers neither.

@@ -13,7 +13,7 @@
  * attaches anything: a Media id is a candidate an editor chooses.
  */
 const { AiError, sha256 } = require('../util');
-const { canonicalOf } = require('../exchange/catalog');
+const { canonicalOf, publicIdOf } = require('../exchange/catalog');
 
 const MODES = ['find', 'make'];
 const SOURCES = ['commons', 'openverse'];
@@ -138,8 +138,9 @@ function createPictures({ registry, pool, fetcher, config = {}, db = null, clock
             if (row.type !== 'image' || row.status !== 'active') continue;
             const provider = byKey.get(row.provider_key);
             if (!provider || provider.status !== 'active') continue;
-            const id = canonicalOf(row, provider);
-            if (!dynamic && id !== picked.model && row.model_key !== picked.model) continue;
+            // The id the picker listed (the real upstream for a pooled `shared` deployment), or the internal one.
+            const id = publicIdOf(row, provider);
+            if (!dynamic && id !== picked.model && canonicalOf(row, provider) !== picked.model && row.model_key !== picked.model) continue;
             const adult = Boolean(row.metadata && row.metadata.uncensored) || /uncensor|abliterat/i.test(`${id} ${(row.metadata && row.metadata.variant) || ''}`);
             if (dynamic && adult) continue;
             const price = perImagePrice(row);

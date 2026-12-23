@@ -70,6 +70,16 @@ function canonicalOf(row, provider) {
     return `${ORG_BY_FAMILY[family] || provider.key}/${key}`;
 }
 
+/**
+ * The id the catalogue lists a registry row under, and so the id a picker saves as a pin: the row's canonical
+ * under its real upstream (`openai/dall-e-3` for the pooled `shared` record behind OpenAI), never the router's
+ * internal key. A record whose upstream is unknown keeps its own key; the catalogue lists none of those.
+ */
+function publicIdOf(row, provider) {
+    const up = upstream.upstreamOf(provider);
+    return canonicalOf(row, up ? { key: up.key, display_name: up.name } : provider);
+}
+
 const slugOf = (canonical) => String(canonical)
     .toLowerCase()
     .split('/')
@@ -166,8 +176,10 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
      *   cache_hit_share_7d) are there on the week only; every window has requests and cached.
      * kind: only models of this kind (chat, embedding, stt, image); null for every kind.
      * imagePrices: internal model-sheet view, with the registry's per-picture card (never a token-rate proxy).
+     * offerVision: internal model-sheet view, with whether this exact deployment sees images. The group's
+     *   capabilities say only that some deployment does, so access and vision must be read on the same offer.
      */
-    async function models({ days = 7, kind = null, window = null, imagePrices = false } = {}) {
+    async function models({ days = 7, kind = null, window = null, imagePrices = false, offerVision = false } = {}) {
         const week = Number(days) === 7;
         const now = clock.now();
         const providers = await registry.listProviders();
@@ -249,7 +261,7 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
 
             // The catalog shows the real upstream, never the router's internal key ("shared").
             const shown = { key: up.key, display_name: up.name };
-            const canonical = canonicalOf(row, shown);
+            const canonical = publicIdOf(row, provider);
             const slug = slugOf(canonical);
             if (!slug) continue;
             const cards = await pool.rateCardsFor(provider.key, row.model_key);
@@ -326,6 +338,7 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
                 const picturePrice = typeof raw === 'number' || (typeof raw === 'string' && raw.trim()) ? Number(raw) : NaN;
                 offer.price_per_image_usd = provider.kind === 'local' ? 0 : Number.isFinite(picturePrice) && picturePrice >= 0 ? picturePrice : null;
             }
+            if (offerVision) offer.vision = capabilitiesOf(row).vision;
             if (!groups.has(slug)) {
                 groups.set(slug, {
                     slug, canonical,
@@ -456,11 +469,11 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
         return all.models.find((m) => m.slug === String(slug || '').toLowerCase()) || null;
     }
 
-    return { models, model, policyOf, canonicalOf, slugOf };
+    return { models, model, policyOf, canonicalOf, publicIdOf, slugOf };
 }
 
 createCatalog.dayOf = dayOf;
 createCatalog.slugOf = slugOf;
 createCatalog.familyOf = familyOf;
 createCatalog.kindOf = kindOf;
-module.exports = { createCatalog, slugOf, canonicalOf, dayOf, kindOf, policyOf, KINDS };
+module.exports = { createCatalog, slugOf, canonicalOf, publicIdOf, dayOf, kindOf, policyOf, KINDS };

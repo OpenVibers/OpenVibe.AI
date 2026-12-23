@@ -406,6 +406,69 @@ for (const kind of ['image','text','code','vision']) {
  });
 }
 
+// The picker lists a pooled deployment under its real upstream (openai/dall-e-3 for `shared`); saving that
+// option and running it must reach the same deployment, through a task run and through the picture task.
+t.test('a pooled-only pin saved from the picker runs on its deployment',async()=>{
+ const {createCatalog}=require('../server/exchange/catalog');
+ const {createPictures}=require('../server/workflows/pictures');
+ const person='usr_01ARZ3NDEKTSV4RRFFQ69G5FAY';
+ const providers=[{key:'shared',kind:'openai',status:'active',auth_mode:'none',provider_access:'AUTHORIZED_WHOLESALE',metadata:{provider_name:'openai'}}];
+ const rows=[{provider_key:'shared',model_key:'dall-e-3',status:'active',type:'image',metadata:{price_per_image_usd:0.04},supports:{},cost:{}}];
+ const registry={...h.registry,listProviders:async()=>providers,listModels:async()=>rows,getProvider:async(k)=>providers.find(p=>p.key===k)||null};
+ const catalog=createCatalog({db:h.db,registry,pool:{rateCardsFor:async()=>null},env:{}});
+ const store=createChoices({db:h.db,registry,catalog});
+ const name='design.pooled-image-pin';
+ await store.register({name,kind:'image',sentence:'Make a picture.',default:c('openvibe/auto'),workflow:'ai.generate'},'design');
+ const sheet=await store.get(name);
+ assert.deepEqual(sheet.options.openvibe.map(o=>[o.model,o.price_estimate_usd]),[['openai/dall-e-3',0.04]]);
+ await store.save(person,name,c(sheet.options.openvibe[0].model));
+ const plan=await store.resolve(name,{subject:person});
+ assert.deepEqual([plan.why,plan.choice],['saved',c('openai/dall-e-3')]);
+ const seen=[];
+ const answer=await executeChoice({registry,poolRates:async()=>null,route:{},operation:'image',req:{prompt:'a goose'},
+  ctx:{taskChoice:plan,choiceBudget:{used:0}},execute:async(route,op,req,ctx)=>{seen.push(ctx.exact);return {model:'dall-e-3'};}});
+ assert.deepEqual(seen,[{id:'openai/dall-e-3',offers:[{provider:'shared',model:'dall-e-3'}]}]);
+ assert.deepEqual(answer.explain.task_choice.requested,c('openai/dall-e-3'));
+ const pictures=createPictures({registry,pool:{execute:async()=>{throw new Error('a dry run never calls the provider');}},
+  config:{pictures:{defaultDailyCap:24}},db:{prepare:()=>({get:async()=>({n:0})})}});
+ const quote=await pictures.step({},{mode:'make',prompt:'a goose',dry_run:true},{},{},
+  {taskChoice:{...plan,image_model:null,daily_cap:null},onBehalfOf:{type:'user',id:person}});
+ assert.deepEqual(quote.output.estimate,{model:'openai/dall-e-3',source:'openvibe',images:1,per_image_usd:0.04,price_usd:0.04});
+});
+
+// Vision and managed access must hold on the same deployment: a verified text-only deployment does not make an
+// unverified vision one usable, and its price is never the vision task's price.
+t.test('a vision task prices only deployments that both see images and may be resold',async()=>{
+ const {createCatalog}=require('../server/exchange/catalog');
+ const person='usr_01ARZ3NDEKTSV4RRFFQ69G5FAZ';
+ const providers=[
+  {key:'shared',kind:'openai',status:'active',auth_mode:'none',provider_access:'UNVERIFIED',metadata:{provider_name:'openrouter'}},
+  {key:'own-fixture',kind:'openai',status:'active',auth_mode:'none',provider_access:'OWN_DEPLOYMENT',metadata:{}},
+ ];
+ const key=label=>'vision-fixture/'+label;
+ // [provider, registry model, public id, type, price]; 'both' has a text-only and a vision deployment on one provider.
+ const costs=[['shared','seeing','seeing','vision',1],['own-fixture','seeing','seeing','chat',2],
+  ['own-fixture','both-text','both','chat',1],['own-fixture','both-vision','both','vision',3],['own-fixture','eyes','eyes','vision',5]];
+ const rows=costs.map(([provider_key,model,label,type])=>({provider_key,model_key:model,status:'active',type,metadata:{id:key(label)},supports:{},cost:{}}));
+ const prices=new Map(costs.map(([source,model,,,price])=>[source+'/'+model,price]));
+ const registry={...h.registry,listProviders:async()=>providers,listModels:async()=>rows};
+ const rateCardsFor=async(source,model)=>{const price=prices.get(source+'/'+model);return {in:{unit_price_usd:price},out:{unit_price_usd:price},cached:{unit_price_usd:0}};};
+ const catalog=createCatalog({db:h.db,registry,pool:{rateCardsFor},env:{}});
+ const store=createChoices({db:h.db,registry,catalog,credentials:{listSelf:async()=>[{provider:'own-fixture'}]}});
+ const per=price=>price*2/1000;
+ const view=sheet=>Object.fromEntries(sheet.options.openvibe.map(o=>[o.model,o.price_estimate_usd]));
+ for(const kind of ['vision','text']) await store.register({name:'design.vision-access-'+kind,kind,sentence:'Look.',default:c('openvibe/auto'),workflow:'ai.generate'},'design');
+ const text=await store.get('design.vision-access-text');
+ assert.deepEqual(view(text),{[key('seeing')]:per(2),[key('both')]:per(1),[key('eyes')]:per(5)});
+ const auto=await store.get('design.vision-access-vision');
+ assert.deepEqual(view(auto),{[key('both')]:per(3),[key('eyes')]:per(5)},'the text-only deployment neither lists nor prices a vision model');
+ assert.deepEqual(auto.catalog_estimate,{basis:'lowest_priced_standard_offer',model:key('both'),price_estimate_usd:per(3)});
+ await store.save(person,'design.vision-access-vision',c('openvibe/cheapest'));
+ const cheapest=await store.get('design.vision-access-vision',{subject:person});
+ assert.deepEqual(cheapest.catalog_estimate,{basis:'lowest_priced_standard_offer',model:key('both'),price_estimate_usd:per(3)});
+ assert.deepEqual(cheapest.options.keys.map(o=>o.model).sort(),[key('both'),key('eyes')],'a key reaches a vision model only through a deployment that sees');
+});
+
 t.test('missing access never qualifies via a matching display record, including category ratings',async()=>{
  const {createCategoryModel}=require('../server/choices/ratings');
  const yes='AUTHORIZED_WHOLESALE', no='UNVERIFIED';

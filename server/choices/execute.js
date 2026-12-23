@@ -5,7 +5,7 @@
  * or a content-floor refusal ends the run, because a second voice after the first one's words would be a lie.
  */
 const { AiError } = require('../util');
-const { canonicalOf } = require('../exchange/catalog');
+const { canonicalOf, publicIdOf } = require('../exchange/catalog');
 const { pricesOf } = require('../providers/rate-cards');
 
 async function reserveTaskOffers({ offers, maxCost, budget, req, registry, poolRates, maxAttempts }) {
@@ -72,8 +72,10 @@ async function executeChoice({ execute, registry, poolRates, maxAttempts = 1, ro
                         continue;
                     }
                     if (isImage ? row.type !== 'image' : row.type === 'image') continue;
-                    const id = canonicalOf(row, provider);
-                    if (!dynamic && id !== picked.model && row.model_key !== picked.model) continue;
+                    // A pin is the id the picker listed: the catalogue names a pooled deployment by its real upstream
+                    // (openai/dall-e-3 for `shared`), so that id must match here too. The internal id still matches.
+                    const id = publicIdOf(row, provider);
+                    if (!dynamic && id !== picked.model && canonicalOf(row, provider) !== picked.model && row.model_key !== picked.model) continue;
                     const adult = Boolean(row.metadata?.uncensored) || /uncensor|abliterat/i.test(`${id} ${row.metadata?.variant || ''}`);
                     // A dynamic choice picks among the standard offers; an uncensored model is never chosen in silence.
                     if (dynamic && adult) continue;
