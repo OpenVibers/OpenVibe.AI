@@ -18,5 +18,13 @@ open PR. Verified against `origin/main` of each repo on the date above (Run clai
 
 Reading: rows 1, 2, 4, 5 (base), 6 are the stages that exist on main today. Rows 3, 7, 8 were the
 audit's named gaps; each is closed by the open PR in its row and moves to "on main" when that PR
-merges — this table should be updated then, not before. Nothing here decides prices, rental caps or
-payouts: those stay the owner's switches (`exchange_supply_settings`, plan ceilings, Billing).
+merges, not before. Nothing here decides prices, rental caps or payouts: those stay the owner's
+switches (`exchange_supply_settings`, plan ceilings, Billing).
+
+Who updates the table: `test/stages-matrix.test.js` ties the AI rows to code, offline. Row 5's
+AI#959 note follows `latencyPenalty` in `server/community/index.js`. Row 7 follows `markSpendable`
+there, and while row 7 is open, nothing in `server/` may set `requesterChargeId`. So AI#959 and
+AI#960 fail their own CI, once they merge main, until they update their row in the same PR. Rows 3
+and 8 are Run work this repo cannot see. The test only stops them from being marked "On main"
+early. The Run#491 author updates them, together with that test check, in a follow-up AI PR once
+Run#491 merges.
