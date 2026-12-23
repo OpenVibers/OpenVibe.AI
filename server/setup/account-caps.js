@@ -1,0 +1,60 @@
+'use strict';
+/**
+ * Cap control for a Setup account row (plan item 36, "Set and verify provider spending limits").
+ *
+ * An account row (Vertex AI: a Google Cloud service account, project and region) can pass its Setup test while no
+ * AI provider sends a single call through it. AI's spend caps are held per provider (provider_spend_caps) and per
+ * route (task_kind_caps), so an account with no provider has no cap control in AI at all: anything it spends is
+ * spent outside AI and only the company's own limits hold it. A healthy test must never be read as cap coverage.
+ *
+ * A provider is counted when it is switched on and its base URL's host is one of the row's provider_hosts (or a
+ * regional name of one, us-central1-aiplatform.googleapis.com). That a provider exists says only where a cap in AI
+ * could be set: it is not a claim that a cap is set, nor that the provider charges this same project.
+ * Only names and addresses are read here, never a key.
+ */
+
+/** The host of a URL, lower case, or '' when it is not one. */
+function hostOf(url) {
+    try { return new URL(String(url || '')).hostname.toLowerCase(); } catch { return ''; }
+}
+
+/** True when the host is the account's host or a regional or sub name of it. */
+function hostMatches(host, accountHost) {
+    const h = String(accountHost || '').toLowerCase();
+    if (!host || !h) return false;
+    return host === h || host.endsWith('.' + h) || host.endsWith('-' + h);
+}
+
+/**
+ * What AI can do to hold the account's spend.
+ * @param account    a row of setup/hosts ACCOUNTS
+ * @param providers  registry.listProviders() rows (key, status, base_url)
+ * @returns { state: 'none' | 'provider', providers: [key], note, message }: note is short enough to follow a Setup
+ *          test's own line (the answer is one line of 200 characters), message is the whole sentence.
+ */
+function accountCapControl(account, providers = []) {
+    const name = (account && account.name) || 'This account';
+    const where = (account && account.billed_by) || 'the account itself';
+    const hosts = (account && account.provider_hosts) || [];
+    const keys = (providers || [])
+        .filter((p) => p && p.status === 'active' && hosts.some((h) => hostMatches(hostOf(p.base_url), h)))
+        .map((p) => p.key)
+        .sort();
+    if (!keys.length) {
+        return {
+            state: 'none',
+            providers: [],
+            note: 'No cap control in AI: no AI provider sends calls here, so no AI spend cap covers it.',
+            message: `No cap control in AI: no AI provider sends calls to ${name}, so no spend cap in AI covers it. A working test is not a cap. Any limit has to be set on ${where}.`,
+        };
+    }
+    const list = keys.join(', ');
+    return {
+        state: 'provider',
+        providers: keys,
+        note: `AI sends its calls through ${list}; only a cap set there holds them.`,
+        message: `AI sends ${name} calls through ${list}. A spend cap in AI holds only what ${keys.length === 1 ? 'that provider sends' : 'those providers send'}, and only if one is set.`,
+    };
+}
+
+module.exports = { accountCapControl, hostMatches, hostOf };

@@ -304,6 +304,10 @@ const ACCOUNTS = Object.freeze([
         // 12-10 (Codex on the real project): the v1 project path answers 404; the publisher list is v1beta1, read with the
         // project as the quota project (x-goog-user-project), and two models are enough to prove the key.
         test: { url: 'https://{region}-aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=2', auth: 'google-jwt', quota_project: true, name: 'Vertex AI', list: 'publisher models', list_path: 'publisherModels' },
+        // The address an AI provider that sends Vertex AI calls has (us-central1-aiplatform.googleapis.com and the
+        // global one). With none, a spend cap in AI never holds this account (plan item 36): setup/account-caps.js.
+        provider_hosts: ['aiplatform.googleapis.com'],
+        billed_by: 'the Google Cloud project',
         price: null,
     },
 ]);
