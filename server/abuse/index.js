@@ -497,7 +497,10 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
     let readSequence = 0;
     let publishedSequence = 0;
     let publishedVersion = -1;
-    let reviewCountsCache = {};
+    // The last published counts and the clock time of the read behind them; null until one read succeeded, so an
+    // unread or unreadable queue is never shown as an empty one.
+    let reviewCountsCache = null;
+    let reviewCountsAt = null;
     let refreshSettled = null;
     let settleRefresh = null;
 
@@ -536,7 +539,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
             const refresh = refreshQueued;
             refreshQueued = false;
             refreshing = refresh;
-            const stamp = { version: reviewVersion, sequence: ++readSequence };
+            const stamp = { version: reviewVersion, sequence: ++readSequence, at: now() };
             let stale = false;
             reviewWorker = (refresh
                 ? optionalReview(readReviewCounts).then((counts) => { stale = !publishCounts(counts, stamp) && publishedVersion !== reviewVersion; })
@@ -585,9 +588,10 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         return Object.fromEntries((rows || []).map((r) => [r.status, Number(r.n) || 0]));
     }
 
-    function publishCounts(counts, { version, sequence }) {
+    function publishCounts(counts, { version, sequence, at }) {
         if (version !== reviewVersion || sequence <= publishedSequence) return false;
         reviewCountsCache = counts;
+        reviewCountsAt = at;
         publishedSequence = sequence;
         publishedVersion = version;
         return true;
@@ -616,7 +620,10 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         return refreshSettled;
     }
 
-    /** Wait a bounded moment for the refresh; a slow or busy review database leaves the last counts. */
+    /**
+     * Wait a bounded moment for the refresh; a slow, busy or failing review database leaves the last counts, with the
+     * time they were read. Before any read succeeded the counts are null (unknown), not {} (no cases).
+     */
     async function freshReviewCounts() {
         const settled = refreshReviewCounts();
         if (settled) {
@@ -625,7 +632,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
             await Promise.race([settled, new Promise((resolve) => { timer = setTimeout(resolve, REVIEW_WAIT_MS); })]);
             clearTimeout(timer);
         }
-        return reviewCountsCache;
+        return { counts: reviewCountsCache, at: reviewCountsAt };
     }
 
     async function reviewCases({ status = null, limit = 100 } = {}) {
@@ -634,7 +641,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         const rows = status
             ? await db.prepare('SELECT * FROM abuse_review_cases WHERE status = ? AND folded_into IS NULL ORDER BY last_at DESC, id DESC LIMIT ?').all(status, lim)
             : await db.prepare("SELECT * FROM abuse_review_cases WHERE folded_into IS NULL ORDER BY (status = 'open') DESC, last_at DESC, id DESC LIMIT ?").all(lim);
-        const stamp = { version: reviewVersion, sequence: ++readSequence };
+        const stamp = { version: reviewVersion, sequence: ++readSequence, at: now() };
         const counts = await readReviewCounts(db);
         publishCounts(counts, stamp);
         return { cases: (rows || []).map((r) => ({ id: Number(r.id), kind: r.kind, reason: r.reason, asn: r.asn == null ? null : Number(r.asn),
@@ -700,7 +707,8 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
             pow: Number(pow && pow.n) || 0,
             asn_table: asn.status(),
             signals: signals.enabled,
-            review,
+            review: review.counts,
+            review_as_of: review.at == null ? null : iso(review.at),
         };
     }
 
