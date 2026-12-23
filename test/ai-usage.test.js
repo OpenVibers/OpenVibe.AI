@@ -45,6 +45,12 @@ t.test('every adapter reads its own cached tokens, and never counts them twice',
     assert.strictEqual(gemini.cached, 4000, 'the Gemini cached content');
     assert.strictEqual(gemini.reasoning, 150, 'the Gemini thinking');
     assert.strictEqual(usageParsers.uncachedInput(gemini), 1000, 'the Gemini uncached input');
+    // Google counts the thinking and the tools' prompts beside the candidates and the prompt, never inside them.
+    assert.deepStrictEqual([gemini.output, usageParsers.geminiUsage({ promptTokenCount: 5000, toolUsePromptTokenCount: 300 }).input], [400, 5300], 'the whole answer, and the tools\' prompts');
+    // Its OpenAI-shaped address gives the thinking only in the total.
+    const shaped = { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1500 };
+    assert.strictEqual(usageParsers.openAiCompatibleUsage(shaped, { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' }).reasoning, 300);
+    assert.strictEqual(usageParsers.openAiCompatibleUsage(shaped, { baseUrl: 'https://googleapis.com.example.org/v1' }).reasoning, 0, 'nobody else\'s total is read so');
 
     // The Responses API counts its cached tokens apart too.
     const responses = usageParsers.responsesUsage({ input_tokens: 1000, output_tokens: 200, input_tokens_details: { cached_tokens: 800 } });
