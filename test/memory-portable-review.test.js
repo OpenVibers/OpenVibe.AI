@@ -8,6 +8,7 @@
  */
 const assert = require('assert');
 const crypto = require('crypto');
+const { createDb } = require('openvibe-sdk/db');
 const { boot, request, suite, privateKey, ISSUER, trimProviders } = require('./helpers');
 
 const t = suite('memory-portable-review');
@@ -247,14 +248,20 @@ t.test('a failure late in a large file writes nothing, and the same approval suc
         const pre = await request(h.base, 'POST', '/api/v1/memory/import:preview', { tok: userToken(A), body: doc });
         assert.deepStrictEqual(pre.body.counts, { new: 204, same: 0, conflict: 1, skip: 0 }, pre.text);
         const body = reviewed(doc, pre, doc.items.map((_, i) => i));
-        // The store refuses the last item (past the first 200), the way a storage error would.
-        await h.db.prepare("ALTER TABLE memory_items ADD CONSTRAINT memory_review_test_refuse CHECK (machine IS DISTINCT FROM 'refused-host') NOT VALID").run();
+        // The store refuses the last item (past the first 200), the way a storage error would. On PostgreSQL the
+        // service role may not change the table, so the fixture is set up and taken down by the schema's owner.
+        const { directUrl, schema } = h.testdb;
+        const owner = directUrl ? createDb({ url: directUrl, service: 'memory-review-fault-fixture', max: 1 }) : h.db;
+        const table = schema ? `${schema}.memory_items` : 'memory_items';
         let failed;
         try {
-            failed = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body });
-        } finally {
-            await h.db.prepare('ALTER TABLE memory_items DROP CONSTRAINT IF EXISTS memory_review_test_refuse').run();
-        }
+            await owner.query(`ALTER TABLE ${table} ADD CONSTRAINT memory_review_test_refuse CHECK (machine IS DISTINCT FROM 'refused-host') NOT VALID`);
+            try {
+                failed = await request(h.base, 'POST', '/api/v1/memory/import', { tok: userToken(A), body });
+            } finally {
+                await owner.query(`ALTER TABLE ${table} DROP CONSTRAINT IF EXISTS memory_review_test_refuse`);
+            }
+        } finally { if (owner !== h.db) await owner.close(); }
         assert.ok(failed.status >= 500, failed.text);
         const after = await rowsOf(h);
         assert.deepStrictEqual(after.map((r) => [r.id, r.status, r.conflict_with]), [[oldId, 'active', null]], 'nothing of the failed import was written or marked');
