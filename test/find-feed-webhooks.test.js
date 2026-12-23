@@ -101,4 +101,34 @@ t.test('switched on, each event is its own type and reaches only the receivers t
     } finally { await dbh.close(); }
 });
 
+t.test('switched off after a find.feed delivery was queued, the retry worker does not send it; other events still go', async () => {
+    const dbh = await testDb();
+    try {
+        let now = ms;
+        const moved = { now: () => now };
+        const calls = [];
+        let answer = 503;
+        const transport = async (send) => { calls.push(send); return { status: answer, headers: {}, body: '' }; };
+        const on = createWebhooks({ db: dbh.db, config: { webhooks: { ...base, findFeeds: true } }, clock: moved, log: silent, transport });
+        await on.create({ owner: OWNER, input: { url: 'https://hooks.example.com/all' } });
+        assert.strictEqual(await on.findFeed({ owner: OWNER, feed, event: changed, thing }), 1);
+        // The receiver is down: the delivery waits for its retry.
+        assert.deepStrictEqual(await on.deliverDue(), { sent: 1, delivered: 0, failed: 0 });
+        assert.strictEqual(calls.length, 1);
+
+        // The service restarts with Find feeds switched off; the receiver is back and the retry falls due.
+        answer = 200;
+        now += 3600000;
+        const off = createWebhooks({ db: dbh.db, config: { webhooks: base }, clock: moved, log: silent, transport });
+        assert.strictEqual(await off.emit({ owner: OWNER, type: 'usage', source: 'run_1', data: { run_id: 'run_1' } }), 1);
+        assert.deepStrictEqual(await off.deliverDue(), { sent: 1, delivered: 1, failed: 0 });
+        assert.deepStrictEqual(calls.slice(1).map((c) => c.headers['X-OpenVibe-Event']), ['usage'], 'no find.feed event is sent while switched off');
+
+        // Switched on again, the waiting delivery goes out as it was.
+        const again = createWebhooks({ db: dbh.db, config: { webhooks: { ...base, findFeeds: true } }, clock: moved, log: silent, transport });
+        assert.deepStrictEqual(await again.deliverDue(), { sent: 1, delivered: 1, failed: 0 });
+        assert.strictEqual(calls[2].headers['X-OpenVibe-Event'], 'find.feed.changed');
+    } finally { await dbh.close(); }
+});
+
 t.run();

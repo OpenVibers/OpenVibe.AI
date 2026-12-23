@@ -254,9 +254,11 @@ function createWebhooks({ db, config = null, clock = { now: () => Date.now() }, 
         if (!enabled) return { sent: 0, delivered: 0, failed: 0 };
         const due = iso(clock.now());
         const lease = iso(clock.now() + Math.max(30000, timeoutMs + 30000));
+        // Find feeds switched off: a find.feed.* delivery queued while they were on waits, unsent, until they are on again.
+        const held = findFeeds ? '' : ` AND d.event_type NOT IN (${FIND_FEED_EVENTS.map((e) => `'${e}'`).join(', ')})`;
         const rows = await db.prepare(`SELECT d.*, e.url, e.secret FROM exchange_webhook_deliveries d
             JOIN exchange_webhook_endpoints e ON e.id = d.endpoint_id
-            WHERE d.status = 'pending' AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?)
+            WHERE d.status = 'pending' AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?)${held}
             ORDER BY d.next_attempt_at NULLS FIRST, d.created_at LIMIT ?`).all(due, Math.max(1, Math.min(100, Number(limit) || 25)));
         let sent = 0;
         let delivered = 0;
