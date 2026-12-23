@@ -198,9 +198,12 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
      * list, a kind not offered, no in or out price after the owner's override) or `open: false` when the provider's own
      * gates close every model. `waiting: true` counts every pending price change of each model (never a capped list);
      * false leaves the waiting rank out and `pending` null (unknown). `q` matches the name or key, ASCII case-insensitive.
+     * `closedOf(model)`: routeOf's own answer, for the few rows SQL cannot read the way JavaScript does (an owner's price
+     * that is not a JSON number, such as "2" or true, which Number() and so routeOf and billing take as a price; or a
+     * number out of a double's range); only those rows are read whole.
      * → { rows: [{ model, pending }], total (the provider's models), found (those matching q), page, pages }
      */
-    async function modelPage({ provider, q = '', page = 1, perPage, open = false, kinds = [], waiting = false } = {}) {
+    async function modelPage({ provider, q = '', page = 1, perPage, open = false, kinds = [], waiting = false, closedOf = null } = {}) {
         const limit = Math.max(1, Math.floor(Number(perPage)) || 1);
         const needle = String(q || '').replace(/[A-Z]/g, (c) => c.toLowerCase());
         const like = `%${needle.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
@@ -229,13 +232,26 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
             OR COALESCE(${md} -> 'missing_since', 'null'::jsonb) NOT IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb)
             OR COALESCE(NULLIF(m.type, ''), 'chat') NOT IN (${kindList})
             OR NOT ${known('in_per_mtok')} OR NOT ${known('out_per_mtok')})`;
+        // A value whose reading in SQL could differ from JavaScript's: not a number or null, or a number a double cannot hold.
+        const odd = (v) => `(jsonb_typeof(${v}) NOT IN ('number', 'null') OR (jsonb_typeof(${v}) = 'number' AND NOT pg_input_is_valid(${v} #>> '{}', 'float8')))`;
+        const oddRow = `(${odd(priced('in_per_mtok'))} OR ${odd(priced('out_per_mtok'))}
+            OR (jsonb_typeof(${md} -> 'missing_since') = 'number' AND NOT pg_input_is_valid(${md} -> 'missing_since' #>> '{}', 'float8')))`;
+        const oddClosed = [];
+        const oddOpen = [];
+        if (open && typeof closedOf === 'function') {
+            for (const r of (await db.prepare(`SELECT m.* FROM models m WHERE m.provider_key = ? AND ${match} AND ${oddRow}`).all(provider, ...matchArgs)) || []) {
+                (closedOf(decodeModel(r)) ? oddClosed : oddOpen).push(r.model_key);
+            }
+        }
         const join = waiting
             ? `LEFT JOIN (SELECT model_key, COUNT(*) AS n FROM price_changes WHERE status = 'pending' AND provider_key = ? GROUP BY model_key) w ON w.model_key = m.model_key`
             : '';
         const rows = await db.prepare(`SELECT m.*, ${waiting ? 'COALESCE(w.n, 0)' : 'NULL'} AS pending_n FROM models m ${join}
             WHERE m.provider_key = ? AND ${match}
-            ORDER BY CASE WHEN ${waiting ? 'COALESCE(w.n, 0) > 0' : 'FALSE'} THEN 0 WHEN ${closed} THEN 1 ELSE 2 END, m.model_key
-            LIMIT ? OFFSET ?`).all(...(waiting ? [provider] : []), provider, ...matchArgs, ...kinds, limit, (at - 1) * limit);
+            ORDER BY CASE WHEN ${waiting ? 'COALESCE(w.n, 0) > 0' : 'FALSE'} THEN 0
+                WHEN jsonb_exists(?::jsonb, m.model_key) THEN 1 WHEN jsonb_exists(?::jsonb, m.model_key) THEN 2
+                WHEN ${closed} THEN 1 ELSE 2 END, m.model_key
+            LIMIT ? OFFSET ?`).all(...(waiting ? [provider] : []), provider, ...matchArgs, JSON.stringify(oddClosed), JSON.stringify(oddOpen), ...kinds, limit, (at - 1) * limit);
         return { rows: (rows || []).map((r) => ({ model: decodeModel(r), pending: waiting ? Number(r.pending_n) || 0 : null })), total, found, page: at, pages };
     }
     async function upsertModel(input, { actor = 'system', trace = null } = {}) {

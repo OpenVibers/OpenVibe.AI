@@ -380,4 +380,52 @@ t.test('upstream-escapes (database): a model list string jsonb refuses never fai
     } finally { await h.stop(); }
 });
 
+
+t.test('owner-price-not-a-number (database): a price Number() reads but jsonb does not is ranked as routeOf ranks it', async () => {
+    const READ = token('console', ['ai.usage.read']);
+    const WRITE = token('console', ['ai.provider.manage']);
+    const h = await boot({ env: { TEST_ODD_KEY: 'test-only-key' } });
+    try {
+        await h.registry.upsertProvider({ key: 'odd', display_name: 'Odd prices test', kind: 'openai', status: 'active', base_url: 'https://api.example.test/v1',
+            auth_mode: 'bearer', secret_ref: 'env:TEST_ODD_KEY', capabilities: ['chat'], provider_access: 'UNVERIFIED' }, { actor: 'test' });
+        // The model PATCH merges `metadata` as sent, so an owner's price can be stored as a string, a boolean or an array.
+        // routeOf (and billing) read it with Number(): "2", " 2 ", true, false, [2] and [] are prices; "abc", "" and
+        // "Infinity" are not.
+        const overrides = { 'p-string': { in_per_mtok: '2', out_per_mtok: '3' }, 'p-spaces': { in_per_mtok: ' 2 ', out_per_mtok: '0x10' },
+            'p-bool': { in_per_mtok: true, out_per_mtok: false }, 'p-array': { in_per_mtok: [2], out_per_mtok: [] },
+            'q-text': { in_per_mtok: 'abc', out_per_mtok: '3' }, 'q-empty': { in_per_mtok: '', out_per_mtok: '3' }, 'q-infinity': { in_per_mtok: 'Infinity', out_per_mtok: '3' } };
+        for (const key of ['a-unpriced', 'z-live', ...Object.keys(overrides)]) {
+            await h.registry.upsertModel({ provider_key: 'odd', model_key: key, display_name: key, type: 'chat', status: 'active',
+                cost: key === 'z-live' ? { in_per_mtok: 1, out_per_mtok: 3 } : {}, supports: { json: false, tools: false, streaming: true, vision: false }, metadata: {} }, { actor: 'test' });
+            if (!overrides[key]) continue;
+            const res = await request(h.base, 'PATCH', `/api/v1/models/odd/${key}`, { tok: WRITE, body: { metadata: { owner_override: { cost: overrides[key], reason: 'test' } } } });
+            assert.strictEqual(res.status, 200, res.text);
+        }
+        // Numbers a double cannot hold, written straight to the row: 1e400 parses to Infinity (no price), -1e-400 to -0
+        // (a price), and a missing_since of 1e-400 to 0 (still listed).
+        const insert = (key, metadata) => h.db.prepare(`INSERT INTO models (provider_key, model_key, display_name, type, status, cost_in_per_mtok, cost_out_per_mtok, metadata, created_at, updated_at)
+            VALUES ('odd', ?, ?, 'chat', 'active', 1, 3, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`).run(key, key, metadata);
+        await insert('r-huge', '{"owner_override":{"cost":{"in_per_mtok":1e400},"reason":"test"}}');
+        await insert('r-tiny-negative', '{"owner_override":{"cost":{"out_per_mtok":-1e-400},"reason":"test"}}');
+        await insert('r-tiny-missing', '{"missing_since":1e-400}');
+
+        const owner = await h.registry.getProvider('odd');
+        const ranked = (await h.registry.listModels({ provider: 'odd' }))
+            .map((m) => ({ key: m.model_key, rank: rankOf(routeOf({ provider: owner, model: m, pending: 0, env: h.env })) }))
+            .sort((a, b) => a.rank - b.rank || (a.key < b.key ? -1 : 1));
+        assert.deepStrictEqual(ranked.filter((r) => r.rank === 1).map((r) => r.key), ['a-unpriced', 'q-empty', 'q-infinity', 'q-text', 'r-huge'], 'the reference');
+        const pages = [];
+        for (let at = 1; at <= 4; at++) {
+            const res = await request(h.base, 'GET', `/api/v1/admin/console/models?per_page=4&provider=odd&page=${at}`, { tok: READ });
+            assert.strictEqual(res.status, 200, res.text);
+            pages.push(res.body);
+        }
+        assert.deepStrictEqual(pages.slice(0, 3).flatMap((b) => b.models.map((m) => m.model_key)), ranked.map((r) => r.key), 'the pages rank as routeOf does');
+        assert.ok(pages.slice(0, 3).flatMap((b) => b.models).every((m) => m.route.live === (ranked.find((r) => r.key === m.model_key).rank === 2)));
+        assert.deepStrictEqual(pages[3].models.map((m) => m.model_key), pages[2].models.map((m) => m.model_key), 'a page past the end is the last page');
+        const search = await request(h.base, 'GET', '/api/v1/admin/console/models?per_page=10&provider=odd&q=p-', { tok: READ });
+        assert.deepStrictEqual(search.body.models.map((m) => m.model_key), ['p-array', 'p-bool', 'p-spaces', 'p-string'], 'a search keeps the same reading');
+    } finally { await h.stop(); }
+});
+
 t.run();
