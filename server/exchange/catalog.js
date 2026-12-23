@@ -373,6 +373,8 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
         // Most calls are not streamed, so a first token is rarely recorded (2 of 49,525 receipts in a week on 11-14):
         // the median reply, the whole answer's time on the same answered attempts, is the figure that is measured.
         const replies = measured.latencies.map((r) => Number(r.latency_ms)).filter(Number.isFinite).sort((a, b) => a - b);
+        // The successful, non-empty provider answers each offer gave in the window (cached answers made no call).
+        const answeredBy = new Map(drafts.map((d) => [d.offer, measuredStats.get(d).succeeded]));
         let models = [...groups.values()];
         if (kind) models = models.filter((m) => m.kind === kind);
         for (const m of models) {
@@ -403,8 +405,12 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
             m.activity = [...activity].sort(([a],[b])=>a.localeCompare(b)).map(([day,requests])=>({day,requests}));
             m.community = m.offers.some((o) => o.trust === 'community');
             m.priced = m.offers.some((o) => o.price);
-            // Free right now: a free-tier offer whose provider can answer (not exhausted, not down).
-            for (const o of m.offers) o.free_now = Boolean(o.free_tier) && (o.status === 'up' || o.status === 'degraded');
+            // Free right now: a free-tier offer whose provider can answer (not exhausted, not down) and that has
+            // really answered in the window. "up" alone is no evidence: an offer with no traffic reads up, and an
+            // empty answer or one that spent every token is not a success (server/exchange/observed.js).
+            for (const o of m.offers) {
+                o.free_now = Boolean(o.free_tier) && (o.status === 'up' || o.status === 'degraded') && (answeredBy.get(o) || 0) > 0;
+            }
             m.free_now = m.offers.some((o) => o.free_now);
             delete m.offers_listed;
         }
