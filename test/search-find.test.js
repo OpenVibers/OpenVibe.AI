@@ -391,11 +391,13 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             const m = createMulti({ prepare, execute, llm, CHARGE: CH, usdOf, log });
             return m.executeMulti(await m.prepareMulti('web', body), Infinity, signal ? { signal } : {});
         };
-        const findWith = async (search) => {
+        const findWith = async (search, signal) => {
             const llm = { call: async (req) => ({ json: req.schemaName === 'find_plan' ? { queries: ['sonic boot'] } : { things: [] }, model: 'fake', cost_usd: 0 }) };
             const f = createFind({ prepare: async () => ({ ceilingNano: 1000000n }), search, contents: async () => priced({ results: [] }, 0), llm, CHARGE: CH, usdOf, log });
-            return f.executeFind(await f.prepareFind({ q: 'Sonic Timberland boot', profile: 'shoe_release' }));
+            return f.executeFind(await f.prepareFind({ q: 'Sonic Timberland boot', profile: 'shoe_release' }), Infinity, signal ? { signal } : {});
         };
+        // a receipt as the caller gets it: the total, the open part, and whether that may still go down
+        const sent = (x) => { const r = JSON.parse(JSON.stringify(x)).receipt; return [r.cost_usd, r.unresolved_usd, r.provisional]; };
         const quiet = { call: async () => ({ json: { queries: [] }, model: 'fake', cost_usd: 0 }) };
 
         const ranks = { ...quiet, embed: async (texts) => ({ vectors: texts.map(() => [1, 0]), model: 'fake', ...part }) };
@@ -405,6 +407,7 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         const found = await findWith(searchWith(ranks));
         both(found.receipt.steps.find((x) => x.step === 'search'), 'the search inside a find');
         assert.deepEqual([found.receipt.cost_usd, found.receipt.unresolved_usd, openOf(found)], [0.00035, 0.0002, 0.0002], 'the find');
+        assert.deepEqual([sent(ranked), sent(found)], [[0.00035, 0.0002, undefined], [0.00035, 0.0002, undefined]], 'nothing runs on: the receipts are final');
 
         for (const [why, ending] of [['a late success', (ok_) => ok_({ json: { queries: [] }, model: 'fake', ...part })],
             ['a late failure', (_, fail) => fail(Object.assign(new Error('refused'), { code: 'provider.refused', ...part }))]]) {
@@ -413,11 +416,22 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             const slow = { call: () => { ac.abort('stopped'); return new Promise((a, b) => { ok_ = a; fail = b; }); } };
             const got = await findWith(async () => { search = await searchWith(slow, ac.signal)(); return search; });
             assert.ok(got[LATE] instanceof Promise && openOf(got) === 0.003 && got[CH] === 0.003, `${why}: its limit is booked, all of it open, while it runs`);
+            assert.deepEqual([sent(got), sent(search)], [[0.003, 0.003, true], [0.003, 0.003, true]], `${why}: the receipts that go out say they are not final`);
             ending(ok_, fail);
             await got[LATE];
             both(search.receipt.steps.find((x) => x.step === 'variants'), `${why}: the step`);
             both(got.receipt.steps.find((x) => x.step === 'search'), `${why}: the search inside a find`);
             assert.deepEqual([got[CH], openOf(got)], [0.00035, 0.0002], `${why}: the find`);
+            assert.deepEqual([sent(got), sent(search)], [[0.00035, 0.0002, undefined], [0.00035, 0.0002, undefined]], `${why}: and the receipts say what it did cost`);
+
+            // the same when the caller leaves after the search: the find throws, and its charge follows the search's
+            const left = new AbortController(), ac2 = new AbortController();
+            const slow2 = { call: () => { ac2.abort('stopped'); return new Promise((a, b) => { ok_ = a; fail = b; }); } };
+            const gone = await findWith(async () => { const x = await searchWith(slow2, ac2.signal)(); x.results = [{ url: 'https://s9.example/boot', title: 'Sonic Timberland boot', snippet: 'A boot.' }]; left.abort('gone'); return x; }, left.signal).then(() => null, (e) => e);
+            assert.deepEqual([gone && gone.code, gone[CH], openOf(gone)], ['search.cancelled', 0.003, 0.003], `${why}, the caller gone: the limit is booked`);
+            ending(ok_, fail);
+            await gone[LATE];
+            assert.deepEqual([gone[CH], openOf(gone)], [0.00035, 0.0002], `${why}, the caller gone: charged what it did cost`);
         }
     }
     ok('what a broken line may have cost stays marked as unconfirmed, in time, late, and through a find');

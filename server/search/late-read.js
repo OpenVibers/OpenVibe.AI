@@ -12,7 +12,7 @@
  *   within(work, ms)               → what work answers; past ms, throws { code: 'timeout', late: work }
  *   createLate()                   → { track(work, fn), nested(x, CHARGE, fn), pending(), done() }
  *   seal(target, CHARGE, charge, late, open) → target with [CHARGE] read from charge(), its unconfirmed part from open()
- *                                    and, while work runs, [LATE]
+ *                                    and, while work runs, [LATE]; its receipt says the same, `provisional` until then
  *   openOf(x), mark(line, usd, cost, open) → the unconfirmed part of a charge, and a receipt line that says so
  *   settledCharge(x, CHARGE, { waitMs }) → x's charge once its late work has ended (or waitMs passed)
  *   costOfFailure(err)             → what a failed model step cost, or null when nobody can say
@@ -68,11 +68,20 @@ function createLate() {
     return late;
 }
 
+/** The receipt's own money: what charge() and open() say now. While paid work still runs it is `provisional`: the most it may come to. */
+function bill(receipt, charge, open, running) {
+    receipt.cost_usd = charge();
+    if (open() > 0) receipt.unresolved_usd = open(); else delete receipt.unresolved_usd;
+    if (running) receipt.provisional = true; else delete receipt.provisional;
+}
+
 /** target's charge is what charge() says when it is read, open() the part nobody confirmed; with work still running, target[LATE] waits for it. */
 function seal(target, CHARGE, charge, late, open = () => 0) {
     Object.defineProperty(target, CHARGE, { get: charge, configurable: true });
     Object.defineProperty(target, OPEN, { get: open, configurable: true });
-    if (late && late.pending()) Object.defineProperty(target, LATE, { value: late.done(), configurable: true });
+    const running = Boolean(late && late.pending()), receipt = target.receipt || null;
+    if (receipt) bill(receipt, charge, open, running);
+    if (running) Object.defineProperty(target, LATE, { value: late.done().then(() => { if (receipt) bill(receipt, charge, open, false); }), configurable: true });
     return target;
 }
 

@@ -207,6 +207,8 @@ or adds your own.
   charge becomes what it did cost (nothing, for a refusal), and the key's hold settles then (at most a minute later; past
   that, at the ceiling still booked). An attempt whose line broke before the count stays booked at the most it could cost:
   `unresolved_usd`, on its step, on the search around it and on the whole receipt, is that part of `cost_usd`.
+  A receipt that goes out while such work still runs says `provisional: true`: its `cost_usd` is the most the answer can
+  come to, and what is charged in the end (never more) is on the key's usage. Without it, the amounts are final.
 - **`purpose` and `private`** reach every reader, engine and model, and anything else for them is a 422. One whose terms
   don't allow it is left out and `gaps` says so; when nothing is left to go by, the answer is `search.terms` (422). No
   model's terms here were reviewed for an AI-use purpose (`model_evaluation`, `model_training`, …), so a find for one is

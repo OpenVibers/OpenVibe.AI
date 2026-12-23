@@ -355,7 +355,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             const hit = remembered.get(cacheKey);
             if (hit && now() - hit.at < hit.ttl) {
                 const out = { ...hit.out, receipt: { ...hit.out.receipt, cost_usd: 0, time_ms: now() - started, cache: true, calls: [], cached_at: new Date(hit.at).toISOString() } };
-                delete out.receipt.reads; delete out.receipt.steps; delete out.receipt.unresolved_usd;
+                delete out.receipt.reads; delete out.receipt.steps; delete out.receipt.unresolved_usd; delete out.receipt.provisional;
                 if (onEvent) {
                     try { onEvent('results', { stage: 'merged', results: out.results, queries: { asked: out.queries.asked } }); } catch { /* a listener never fails it */ }
                     if (out.answer) try { onEvent('answer', { answer: out.answer }); } catch { /* */ }
