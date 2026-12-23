@@ -24,7 +24,7 @@ const path = require('path');
 const childProcess = require('child_process');
 const express = require('express');
 const { CAPS } = require('../auth');
-const { AiError, sendError, providerSecret } = require('../util');
+const { AiError, sendError, providerSecret, sha256 } = require('../util');
 const { STEPS, stepById, offersOf, keyPageOf } = require('../setup/catalog');
 const { KINDS } = require('../decisions/config');
 const { perThousand } = require('../search/rate-cards');
@@ -207,13 +207,34 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         } catch { return null; }
     }
 
-    async function healthOf() {
+    /**
+     * The open circuits, read the way the router reads them (server/providers/index.js health): a provider whose
+     * circuits were opened under another key than the one it has now has them reset, so none of them counts; once a
+     * provider has per-model circuits, its provider-level roll-up (provider_health) is not a failure of a model
+     * without one of its own. Only a provider with no per-model rows still answers to its legacy provider_health row.
+     */
+    async function healthOf(providers) {
         const out = new Set();
+        const withRows = new Set();
         try {
-            for (const row of await db.prepare("SELECT provider_key, model_key FROM provider_circuits WHERE state = 'open'").all()) out.add(`${row.provider_key}/${row.model_key || ''}`);
+            const byProvider = new Map();
+            for (const row of await db.prepare('SELECT provider_key, model_key, state, key_stamp FROM provider_circuits').all()) {
+                if (!byProvider.has(row.provider_key)) byProvider.set(row.provider_key, []);
+                byProvider.get(row.provider_key).push(row);
+            }
+            for (const [key, rows] of byProvider) {
+                withRows.add(key);
+                const p = providers.get(key) || null;
+                const secret = p && p.auth_mode !== 'none' ? providerSecret(p, env) : null;
+                const stamp = secret ? sha256(secret) : null;
+                if (!rows.every((row) => (row.key_stamp || null) === stamp)) continue;
+                for (const row of rows) if (row.state === 'open') out.add(`${key}/${row.model_key || ''}`);
+            }
         } catch { /* no circuit table yet: not failing */ }
         try {
-            for (const row of await db.prepare("SELECT provider_key FROM provider_health WHERE state = 'open'").all()) out.add(`${row.provider_key}/`);
+            for (const row of await db.prepare("SELECT provider_key FROM provider_health WHERE state = 'open'").all()) {
+                if (!withRows.has(row.provider_key)) out.add(`${row.provider_key}/`);
+            }
         } catch { /* older database: no provider health */ }
         return out;
     }
@@ -386,10 +407,11 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
     }
 
     async function state() {
-        const [providers, models, routes, health, searchEngines] = await Promise.all([
-            providersOf(), modelsOf(), routesOf(), healthOf(),
+        const [providers, models, routes, searchEngines] = await Promise.all([
+            providersOf(), modelsOf(), routesOf(),
             search ? search.engines().catch(() => []) : Promise.resolve([]),
         ]);
+        const health = await healthOf(providers);
         const steps = [];
         for (const step of STEPS) steps.push(await stepView(step, { providers, models, routes, health, searchEngines }));
         return {
@@ -673,7 +695,8 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
     // Only a working recommendation moves a route: one whose provider is off, has no key or is failing leaves the
     // route as it was (12-05: an empty DeepSeek account left Chat and Vision failing), and the answer says why.
     r.post('/api/v1/setup/recommended', write, wrap(async (req) => {
-        const [providers, routes, health] = await Promise.all([providersOf(), routesOf(), healthOf()]);
+        const [providers, routes] = await Promise.all([providersOf(), routesOf()]);
+        const health = await healthOf(providers);
         const applied = [];
         for (const step of STEPS) {
             if (!step.route) continue;

@@ -69,4 +69,56 @@ t.test('a failing or keyless recommendation keeps the working route; a working o
     }
 });
 
+t.test('a circuit opened under an older key does not block the recommendation: the router has reset it', async () => {
+    // DeepSeek's account was empty under the old key, so its chat model's balance circuit is open under that key. The
+    // owner saves a new key: the router reads every circuit of an older key as closed (it resets them on the next
+    // request), so the recommendation works and fills the route.
+    const h = await boot({ env: { AI_USER_MODULES: 'off', OV_R305_NEW_KEY: 'r305-deepseek-new-key-0003' } });
+    try {
+        await h.registry.upsertProvider({ key: 'deepseek', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_R305_NEW_KEY', base_url: 'https://api.deepseek.com' }, { actor: 'test' });
+        await h.db.prepare(`INSERT INTO provider_circuits (provider_key, model_key, state, failure_class, consecutive_failures, opened_at, retry_at, backoff_ms, key_stamp, last_error)
+            VALUES ('deepseek', 'deepseek-flash', 'open', 'balance', 3, ?, ?, 0, ?, 'insufficient balance')`).run(Date.now(), Date.now() + 3600000, sha256('r305-deepseek-old-key-0001'));
+        await h.db.prepare("INSERT INTO provider_health (provider_key, state, consecutive_failures, opened_at) VALUES ('deepseek', 'open', 3, ?)").run(Date.now());
+        assert.strictEqual((await h.pool.health('deepseek', 'deepseek-flash', { readOnly: true })).state, 'closed', 'the router reads the old key\'s circuit as reset');
+
+        const view = (await request(h.base, 'GET', '/api/v1/setup', { tok: owner })).body;
+        const chat = view.steps.find((s) => s.id === 'chat');
+        assert.deepStrictEqual([chat.recommended.failing, chat.recommended.working], [false, true], 'the new key\'s DeepSeek is a working recommendation');
+        const r = await request(h.base, 'POST', '/api/v1/setup/recommended', { tok: owner });
+        assert.strictEqual(r.status, 200, r.text);
+        const applied = r.body.applied.find((x) => x.step === 'chat');
+        assert.strictEqual(applied.ok, true, JSON.stringify(applied));
+        assert.strictEqual((await h.registry.getRoute('default.chat')).constraints.model, 'deepseek-flash');
+    } finally {
+        await h.stop();
+    }
+});
+
+t.test('one model\'s open circuit blocks that model only, not another model of the same provider', async () => {
+    // DeepSeek's code model (deepseek-chat) failed three times in a row; its own circuit is open and the provider-level
+    // roll-up says open. The router keeps deepseek-flash, which has no failure of its own, so Chat and Decisions are
+    // filled while Code keeps its route.
+    const h = await boot({ env: { AI_USER_MODULES: 'off', OV_R305_DS_KEY: 'r305-deepseek-key-0004' } });
+    try {
+        await h.registry.upsertProvider({ key: 'deepseek', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_R305_DS_KEY', base_url: 'https://api.deepseek.com' }, { actor: 'test' });
+        await h.db.prepare(`INSERT INTO provider_circuits (provider_key, model_key, state, failure_class, consecutive_failures, opened_at, retry_at, backoff_ms, key_stamp, last_error)
+            VALUES ('deepseek', 'deepseek-chat', 'open', 'transient', 3, ?, ?, 30000, ?, '503')`).run(Date.now(), Date.now() + 3600000, sha256('r305-deepseek-key-0004'));
+        await h.db.prepare("INSERT INTO provider_health (provider_key, state, consecutive_failures, opened_at) VALUES ('deepseek', 'open', 3, ?)").run(Date.now());
+        assert.strictEqual((await h.pool.health('deepseek', 'deepseek-flash', { readOnly: true })).state, 'closed', 'the router still routes deepseek-flash');
+        assert.strictEqual((await h.pool.health('deepseek', 'deepseek-chat', { readOnly: true })).state, 'open');
+
+        const view = (await request(h.base, 'GET', '/api/v1/setup', { tok: owner })).body;
+        assert.strictEqual(view.steps.find((s) => s.id === 'chat').recommended.working, true, 'deepseek-flash works');
+        assert.strictEqual(view.steps.find((s) => s.id === 'code').recommended.failing, true, 'deepseek-chat is failing');
+        const r = await request(h.base, 'POST', '/api/v1/setup/recommended', { tok: owner });
+        assert.strictEqual(r.status, 200, r.text);
+        const by = (id) => r.body.applied.find((x) => x.step === id);
+        assert.strictEqual(by('chat').ok, true, JSON.stringify(by('chat')));
+        assert.strictEqual(by('decide').ok, true, JSON.stringify(by('decide')));
+        assert.deepStrictEqual([by('code').ok, by('code').reason], [false, 'provider_failing'], JSON.stringify(by('code')));
+    } finally {
+        await h.stop();
+    }
+});
+
 t.run();
