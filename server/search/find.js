@@ -33,7 +33,7 @@
 const { AiError } = require('../util');
 const floor = require('../policy/floor');
 const { siteOf } = require('./fusion');
-const { PROFILES, TYPES } = require('./find-profiles');
+const { PROFILES, TYPES, FIND_TIME_MS } = require('./find-profiles');
 const { agreeOn } = require('./find-agree');
 const { decodeImage } = require('./transport');
 const { downscale } = require('../fetcher');
@@ -164,10 +164,16 @@ const HOW = {
 };
 
 /**
- *   createFind({ prepare, search, contents, llm, withCaller, fetchImpl, targetGuard, now, CHARGE, usdOf, log })
+ *   createFind({ prepare, search, contents, llm, withCaller, fetchImpl, targetGuard, now, after, timeLimitMs, CHARGE, usdOf, log })
  *     → { prepareFind(body, ctx) → plan (ceiling, candidates), executeFind(plan, budget, { signal }) → the answer with [CHARGE] }
+ *
+ * A find answers within timeLimitMs (FIND_TIME_MS): then no step starts, the model step and the search still running are
+ * stopped, and the answer is what was found by then, charged for what ran (12-23, the review of the api.openvibe.exchange
+ * route: the proxy in front gives up after 180 s, and a find with no limit was charged for an answer it never sent).
+ * after(ms, fn) → cancel is the timer, a seam for tests.
  */
-function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller = (llm) => llm, fetchImpl, targetGuard, now = () => Date.now(), CHARGE, usdOf, log = console }) {
+const timer = (ms, fn) => { const t = setTimeout(fn, ms); if (t.unref) t.unref(); return () => clearTimeout(t); };
+function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller = (llm) => llm, fetchImpl, targetGuard, now = () => Date.now(), after = timer, timeLimitMs = FIND_TIME_MS, CHARGE, usdOf, log = console }) {
     const searchBody = (v, queries) => ({
         q: queries[0], ...(queries.length > 1 ? { queries: queries.slice(1, 6) } : {}), depth: v.depth, limit: Math.min(20, v.sources + 4),
         text: { max_characters: PAGE_CHARS }, steps: { pages_read: v.sources, rewrites: 0, second_round: 0 }, ...(v.free_only ? { free_only: true } : {}), ...v.pass,
@@ -214,6 +220,15 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
         const room = () => limit - charged;
         const spare = () => Math.max(0, room() - STEP_USD.facts);   // everything before the facts leaves the facts paid for
         const stopIfAsked = () => { if (signal && signal.aborted) throw new AiError(499, 'search.cancelled', 'The caller left'); };
+        // The time limit: what still runs at its end is stopped (work: the caller's signal or the limit's), and nothing starts after it.
+        const outOfTime = new AbortController();
+        const ends = started + timeLimitMs;
+        const stopTimer = after(Math.max(0, ends - now()), () => outOfTime.abort('time'));
+        const work = signal ? AbortSignal.any([signal, outOfTime.signal]) : outOfTime.signal;
+        let ranOut = false;
+        const timeUp = () => { if (outOfTime.signal.aborted || now() >= ends) ranOut = true; return ranOut; };
+        const byLimit = () => outOfTime.signal.aborted && !(signal && signal.aborted);   // stopped by the limit, not by the caller
+        const noTime = (name) => { steps.push({ step: name, status: 'skipped', reason: 'time' }); return null; };
         /**
          * One model step; null (and a note on the receipt) when it could not run. What it may cost is a hard limit on the call
          * itself, over every model it tries: all that is left for the facts, three times the usual for the steps before them.
@@ -221,19 +236,21 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
          */
         async function step(name, request) {
             stopIfAsked();
+            if (timeUp()) return noTime(name);
             const most = name === 'facts' ? room() : Math.min(spare(), STEP_USD[name] * 3);
             if (most + 1e-12 < STEP_USD[name]) { steps.push({ step: name, status: 'skipped', reason: 'budget' }); return null; }
             const t0 = now();
             try {
-                const r = await llm.call({ routeKey: 'default.json', schemaName: `find_${name}`, temperature: 0.1, ...(name === 'look' ? {} : { prefer: PREFER }), signal, maxCostUsd: most, ...request, ctx: request.image ? { ...modelCtx, ...PRIVATE_CALL } : modelCtx });
+                const r = await llm.call({ routeKey: 'default.json', schemaName: `find_${name}`, temperature: 0.1, ...(name === 'look' ? {} : { prefer: PREFER }), signal: work, maxCostUsd: most, ...request, ctx: request.image ? { ...modelCtx, ...PRIVATE_CALL } : modelCtx });
                 charged += Number(r.cost_usd) || 0; open += openOf(r);
                 steps.push(mark({ step: name, status: 'ok', model: r.model || null, cost_usd: 0, time_ms: now() - t0 }, usd, r.cost_usd, openOf(r)));
                 return r.json;
             } catch (err) {
                 const told = costOfFailure(err), cost = told == null ? most : told, unsure = told == null ? cost : openOf(err);   // a line that broke with no count stays booked
                 charged += cost; open += unsure;
-                const poor = Boolean(err && err.code === 'ai.over_budget');
-                const entry = { step: name, status: poor ? 'skipped' : 'error', reason: poor ? 'budget' : (err && err.code) || 'model_error', time_ms: now() - t0 };
+                const poor = Boolean(err && err.code === 'ai.over_budget'), slow = byLimit();
+                if (slow) ranOut = true;
+                const entry = { step: name, status: poor ? 'skipped' : 'error', reason: poor ? 'budget' : slow ? 'time' : (err && err.code) || 'model_error', time_ms: now() - t0 };
                 steps.push(cost ? mark(entry, usd, cost, unsure) : entry);
                 return null;
             }
@@ -300,7 +317,8 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
 
             // 3. Search, and read the best pages.
             stopIfAsked();
-            const found = queries.length ? await part('search', () => search('web', { ...searchBody(v, queries), ...(limit < Infinity ? { max_cost_usd: spare() } : {}) }, { ...ctx, budget: spare(), signal })) : null;
+            const found = !queries.length ? null : timeUp() ? noTime('search')
+                : await part('search', () => search('web', { ...searchBody(v, queries), ...(limit < Infinity ? { max_cost_usd: spare() } : {}) }, { ...ctx, budget: spare(), signal: work }));
             for (const r of (found && found.results) || []) if (pool.length < v.sources + (given ? 1 : 0)) add({ ...r, text: r.text || r.excerpt || r.snippet });
 
             // 4. The facts, each with the pages that give it.
@@ -310,6 +328,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
                 user: `Fields:\n${v.fields.map((f) => `${f.name}: ${f.about} (${HOW[f.type]}${f.many ? '; one row each' : ''})`).join('\n')}\n\n${start ? `Asked about:\n${start.slice(0, 1200)}\n\n` : ''}Today is ${new Date(now()).toISOString().slice(0, 10)}.\n\nPages:\n${pool.map((s, i) => `[${i + 1}] ${s.title}\n${s.url}${s.published ? `\n${String(s.published).slice(0, 10)}` : ''}\n${s.text}`).join('\n\n')}`,
             }) : null;
             if (pool.length && !json) gaps.push('The pages were found, but their facts could not be read just now.');
+            if (timeUp()) gaps.push(`The find ran out of time (${Math.round(timeLimitMs / 1000)} s): this is what it found by then.`);
 
             // 5. What agrees, in code.
             let dropped = 0;
@@ -325,7 +344,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             if (!things.length && !gaps.length) gaps.push('No page said enough about it.');
 
             // 6. The same thing on OpenVibe's own sites: free, and never waited for long.
-            await Promise.all(things.map(async (t) => { t.matches = await ours(t.name, asks(v), ctx, signal); }));
+            await Promise.all(things.map(async (t) => { t.matches = timeUp() ? [] : await ours(t.name, asks(v), ctx, work); }));
 
             const out = {
                 things, ...(seen ? { seen } : {}),
@@ -339,7 +358,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
         } catch (err) {
             if (err && typeof err === 'object' && err[CHARGE] == null) seal(err, CHARGE, () => usd(charged), late, () => usd(open));
             throw err;
-        }
+        } finally { stopTimer(); }
     }
 
     /**

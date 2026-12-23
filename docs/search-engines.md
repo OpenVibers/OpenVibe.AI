@@ -195,6 +195,9 @@ or adds your own.
   (`receipt.facts_dropped`). A field of your own takes only `name`, `type`, `about` and `many` (true or false).
 - **Photos** are read once, never kept, and never used to name a person. A photo that shows nothing with a name says so.
 - **Posts behind a sign-in** (many Instagram posts) can't be read: `gaps` asks for a photo or a few words.
+- **Time.** A find answers within 150 s (`FIND_TIME_MS`): then nothing more starts, the model step or search still running
+  is stopped (`reason: "time"` on its step), and the answer is what was found by then, charged for what ran, with a gap
+  that says so. api.openvibe.exchange waits 180 s for it and the MCP tool 170 s, so the answer always reaches the caller.
 - **Money.** Held at each step's ceiling, at least $0.02 allowed; `sources: 0` reads only what you gave. Each model step has
   a hard limit over every model it tries (`server/providers/spend-cap.js`): an offer that doesn't fit is passed over, a
   step no offer fits is skipped, and the provider is asked for no more tokens than the money left buys, its thinking

@@ -7,7 +7,7 @@ const { boot, token } = require('./helpers');
 const { createKeys } = require('../server/platform/keys');
 const { createSearch, CHARGE } = require('../server/search');
 const { inputOf, STEP_USD, createFind } = require('../server/search/find');
-const { PROFILES, TYPES } = require('../server/search/find-profiles');
+const { PROFILES, TYPES, FIND_TIME_MS } = require('../server/search/find-profiles');
 const { read, same, carries, support, voices, ownSite, agreeOn } = require('../server/search/find-agree');
 const { createMulti } = require('../server/search/multi');
 const { LATE, createLate, seal, openOf } = require('../server/search/late-read');
@@ -459,6 +459,67 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         assert.ok(paidAsks > 0, 'without it, the paid reader is asked for a page the free one cannot open');
     }
     ok('free_only: the link itself is only read by a free reader');
+
+    // A find has a time limit under the proxy's wait (12-23, the review of the api.openvibe.exchange route: nginx gives up on
+    // /v1/find after 180 s, the MCP tool after less, and a find with none went on, so its caller got a 504 and was charged for
+    // the answer it never got). DeepSeek, the steps' first choice, may take 90 s a try. A moved clock, the timer fired by hand.
+    {
+        assert.ok(FIND_TIME_MS > 0 && FIND_TIME_MS + 10000 <= 180000, 'the limit leaves room under nginx\'s 180 s');
+        const CH = Symbol('charge');
+        let t = 1e9, timer = null;
+        const after = (ms, fn) => { const me = { at: t + ms, fn }; timer = me; return () => { if (timer === me) timer = null; }; };
+        const move = (ms) => { t += ms; if (timer && t >= timer.at) { const { fn } = timer; timer = null; fn(); } };
+        const page = { url: 'https://shop.example/sonic', title: 'Sonic boot', text: 'Sonic Timberland boot, 150 pairs.' };
+        const findWith = async (llm, search, signal) => {
+            const f = createFind({ prepare: async () => ({ ceilingNano: 1000000n }), search, contents: async () => ({}), llm, now: () => t, after, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, log: { warn() {} } });
+            return f.executeFind(await f.prepareFind({ q: 'Sonic Timberland boot', profile: 'shoe_release' }), Infinity, signal ? { signal } : {});
+        };
+        const searched = [];
+        const search = async (kind, body, ctx) => { searched.push(ctx.signal); move(20000); return Object.defineProperty({ results: [page] }, CH, { value: 0.001 }); };
+        const nearly = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} is not ${b}`);
+        const slowFacts = (planMs) => ({ call: (req) => {
+            if (req.schemaName === 'find_plan') { move(planMs); return Promise.resolve({ json: { queries: ['sonic boot'] }, model: 'fake', cost_usd: 0.001 }); }
+            // the facts: an upstream that has not answered when the limit comes, and tells what the try cost when it is stopped
+            return new Promise((_, no) => {
+                if (req.signal) req.signal.addEventListener('abort', () => no(Object.assign(new Error('stopped'), { name: 'AbortError', cost_usd: 0.0004 })), { once: true });
+                move(60000);
+            });
+        } });
+
+        // The model is still writing the facts at the limit: it is stopped, and the caller gets what was found, at what ran.
+        const t0 = t;
+        const got = await findWith(slowFacts(90000), search);
+        const facts = got.receipt.steps.find((x) => x.step === 'facts');
+        assert.deepEqual([facts.status, facts.reason, facts.cost_usd], ['error', 'time', 0.0004], JSON.stringify(got.receipt.steps));
+        assert.ok(got.gaps.some((g) => /ran out of time/.test(g)), JSON.stringify(got.gaps));
+        assert.deepEqual(got.sources.map((x) => x.url), [page.url], 'what it found by then');
+        assert.ok(t - t0 <= FIND_TIME_MS + 30000 && got.receipt.time_ms === t - t0, `answered at ${t - t0} ms`);
+        nearly(got[CH], 0.001 + 0.001 + 0.0004, 'the plan, the search and the stopped try');
+        assert.equal(timer, null, 'the timer is gone');
+
+        // The plan alone outlasts the limit: nothing starts after it, not the search, not the facts.
+        searched.length = 0;
+        const late = await findWith(slowFacts(FIND_TIME_MS + 10000), search);
+        assert.deepEqual([searched.length, late.receipt.steps.map((x) => `${x.step}:${x.reason || x.status}`)], [0, ['plan:ok', 'search:time']], JSON.stringify(late.receipt.steps));
+        assert.ok(late.gaps.some((g) => /ran out of time/.test(g)));
+        nearly(late[CH], 0.001, 'only the plan ran');
+
+        // A quick find is not touched: the limit's timer goes when it answers, and the search is told the caller's stop and the limit's.
+        searched.length = 0;
+        const quick = { call: async (req) => ({ json: req.schemaName === 'find_plan' ? { queries: ['sonic boot'] } : { things: [] }, model: 'fake', cost_usd: 0.001 }) };
+        const fast = await findWith(quick, search);
+        assert.ok(!fast.gaps.some((g) => /ran out of time/.test(g)) && fast.receipt.steps.every((x) => x.reason !== 'time') && timer === null, JSON.stringify(fast));
+        assert.ok(searched[0] && searched[0].aborted === false);
+        move(FIND_TIME_MS * 2);
+        assert.equal(searched[0].aborted, false, 'a finished find stops nothing later');
+
+        // The caller leaving is still the caller leaving (499), not a time out.
+        const gone = new AbortController();
+        const left = await findWith({ call: (req) => { if (req.schemaName === 'find_plan') gone.abort('gone'); return quick.call(req); } }, search, gone.signal).then(() => null, (e) => e);
+        assert.equal(left && left.code, 'search.cancelled');
+        assert.equal(timer, null);
+    }
+    ok('a find answers within its time limit with what it found, charged for what ran, and nothing starts after it');
 
     // ── Over HTTP, on an Exchange key ──
     const h = await boot({ env: { SEARCH_BRAVE_KEY: 'k' }, searchFetch: fetchImpl });
