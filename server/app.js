@@ -188,6 +188,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     if (webhooks) app.use(require('./api/webhooks').webhooksRouter({ webhooks, auth, log }));
     // The half-price batches: many prompts submitted at once, answered later (server/batch/).
     if (batches) app.use(require('./api/batches').batchesRouter({ batches, auth, config, clock, log }));
+    // The resource index (ADR-048, plan 212): OpenVibe.Services lists AI's batches as ai.batch metadata.
+    app.use(require('./api/resources').resourcesRouter({ db, auth, log }));
     // GET /release.json (ADR-016) and POST /release-metrics (open tabs' update reports into /metrics).
     release.mount(app, { registry: metrics.registry });
 
