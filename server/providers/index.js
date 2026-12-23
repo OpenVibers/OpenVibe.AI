@@ -1767,19 +1767,18 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const result = await machines.chat({ machine: cred.machine, subject: cred.subject, model, messages, maxTokens: req.maxTokens, temperature: req.temperature, signal: ctx.signal, timeoutMs: Math.max(5000, Math.min(req.timeoutMs || 120000, 300000)),
                 ...(tools ? { tools, toolChoice: o.tool_choice === 'none' ? 'none' : 'auto' } : {}) });
             const usage = result.usage;
-            const reportedModel = result.model || model;   // presentation only; verification reads the machine's own word
             const latency = Date.now() - t0;
-            if (ctx.logRequest) ctx.logRequest({ ...base, model_key: reportedModel, status: 'ok', output_hash: sha256(result.text || ''), tokens_in: usage.input, tokens_out: usage.output, tokens_cached: 0, tokens_estimated: 0, cost_usd: 0, latency_ms: latency });
+            if (ctx.logRequest) ctx.logRequest({ ...base, model_key: result.model, status: 'ok', output_hash: sha256(result.text || ''), tokens_in: usage.input, tokens_out: usage.output, tokens_cached: 0, tokens_estimated: 0, cost_usd: 0, latency_ms: latency });
             const message = result.message || { role: 'assistant', content: result.text };
             const out = completing
-                ? { completion: { choices: [{ index: 0, message, finish_reason: result.finish || (message.tool_calls ? 'tool_calls' : 'stop') }], system_fingerprint: null }, text: result.text, json: null, model: reportedModel, usage }
-                : { text: result.text, json: null, model: reportedModel, usage };
-            return { result: out, provider: cred.providerKey, providerKind: 'link', model: reportedModel, fallbackUsed: false, usage, cost: 0, latencyMs: latency, synthetic: false, tried: [], startedAt: t0,
+                ? { completion: { choices: [{ index: 0, message, finish_reason: result.finish || (message.tool_calls ? 'tool_calls' : 'stop') }], system_fingerprint: null }, text: result.text, json: null, model: result.model, usage }
+                : { text: result.text, json: null, model: result.model, usage };
+            return { result: out, provider: cred.providerKey, providerKind: 'link', model: result.model, fallbackUsed: false, usage, cost: 0, latencyMs: latency, synthetic: false, tried: [], startedAt: t0,
                 explain: { objective: 'own-machine', reasons: [cred.machine === 'any' ? 'the fastest of the person\'s own machines that answered, by their choice' : 'the person\'s own machine, by their choice'],
                     paid_by: 'your machine',
-                    selected: { provider: 'link', machine: result.machine || cred.machine, model: reportedModel },
+                    selected: { provider: 'link', machine: result.machine || cred.machine, model: result.model },
                     candidates: (result.tried || []).map((x) => ({ provider: 'link', machine: x.machine, skipped: x.error })),
-                    attempts: [{ key: 'your machine', provider: 'link', model: reportedModel, why: 'your own machine', status: 'ok', error: null }],
+                    attempts: [{ key: 'your machine', provider: 'link', model: result.model, why: 'your own machine', status: 'ok', error: null }],
                     openvibe: ownFacts } };
         } catch (err) {
             if (ctx.logRequest) ctx.logRequest({ ...base, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: classifyFailure(err)?.class || null });
