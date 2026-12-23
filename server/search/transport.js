@@ -47,4 +47,14 @@ async function publicTarget(input) {
     await new Promise((resolve, reject) => safeLookup(url.hostname, { all: true }, (e) => e ? reject(e) : resolve()));
     return url.href;
 }
-module.exports = { requestFor, post, bearer, query, since, web, publicTarget, recencyOf };
+/** A picture sent inside a request (a base64 data URL, 5 MB at most): its bytes and type. */
+function decodeImage(data) {
+    const match = /^data:(image\/(?:png|jpe?g|gif|bmp|tiff|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(data));
+    if (!match) throw Object.assign(new Error('Image upload must be a base64 image data URL'), { unbilled: true });
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length < 128) throw Object.assign(new Error('Image upload is too small'), { unbilled: true });
+    if (buffer.length > 5 * 1024 * 1024) throw Object.assign(new Error('Image upload is larger than 5 MB'), { unbilled: true });
+    const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    return { buffer, mime, extension: mime.split('/')[1].replace('jpeg', 'jpg') };
+}
+module.exports = { requestFor, post, bearer, query, since, web, publicTarget, recencyOf, decodeImage };
