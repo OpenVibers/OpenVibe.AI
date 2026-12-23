@@ -309,6 +309,12 @@ route('post', '/memory/services/{provider}/sync', {
     parameters: [path('provider', str({ enum: ['mem0', 'letta', 'zep'] }))],
     responses: { 200: json('What the sync found and imported', { type: 'object', additionalProperties: true }), 502: problem, 503: problem, ...errors([401, 403]) },
 });
+route('get', '/memory/discover', {
+    operationId: 'discoverMemory', summary: 'See what the named memory services hold, without writing anything', tags: ['memory'], security: memorySecurity,
+    description: 'ai.memory.read, the person’s own token only. Read-only and opt-in per source: only the services named in sources are read, and nothing is written (no item, no sync time, no connection health). Per source: found, new, same (already in the store) and skipped (only a secret) counts, and up to 200 redacted notes with their change. A source that is not connected or fails is reported on its own.',
+    parameters: [query('sources', str({ description: 'Comma-separated: mem0, letta, zep. Required; nothing is read unless named.' }))],
+    responses: { 200: json('What each named source holds', { type: 'object', additionalProperties: true }), 404: problem, 422: problem, 503: problem, ...errors([401, 403]) },
+});
 route('get', '/memory/export', {
     operationId: 'exportMemory', summary: 'The one portable memory file (ai.memory-export@1)', tags: ['memory'], security: memorySecurity,
     description: 'ai.memory.read. The person’s own items decrypted for their own export, at most 10,000, with no id, owner, merge link or conflict pair. The body is the person’s plaintext: answer it no-store.',

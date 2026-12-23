@@ -31,6 +31,7 @@
  *   PUT    /api/v1/memory/services/:provider  store or replace mem0/Letta/Zep's key, sealed, then test it (M5)
  *   DELETE /api/v1/memory/services/:provider  forget the key (M5)
  *   POST   /api/v1/memory/services/:provider/sync  read the service and put its notes in the store (M5)
+ *   GET    /api/v1/memory/discover?sources=  read only the named services and show what is new; writes nothing
  *   GET    /api/v1/memory/export           the one portable file (ai.memory-export@1), decrypted for its owner (M5)
  *   POST   /api/v1/memory/import           import that same file, redacted and deduped again (M5)
  *   GET    /api/v1/memory/shared           the stores other people shared with this person (M5)
@@ -676,6 +677,13 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         return { deleted };
     }
 
+    /** Which of these text MACs the owner already holds in one scope (any status): a discovery's `same`. */
+    async function knownMacs(owner, scope, macs) {
+        if (!macs.length) return new Set();
+        const rows = await q('SELECT DISTINCT text_mac FROM memory_items WHERE owner = $1 AND scope = $2 AND text_mac = ANY($3::text[])').all(owner, scope, [...new Set(macs)]);
+        return new Set(rows.map((r) => r.text_mac));
+    }
+
     /** Items from one scope, active only: what a profile is built from and what an agent may see. */
     async function activeRows(owner, scope) {
         return await q("SELECT * FROM memory_items WHERE owner = $1 AND scope = $2 AND status = 'active' ORDER BY updated_at DESC LIMIT " + PROFILE_ITEMS).all(owner, scope);
@@ -1000,7 +1008,7 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
 
     return {
         assertConfigured, batch, list, get, patch, remove, removeBySource, profile, search, exportFor, reads,
-        split, settle, aadFor, macOf, seal, open,
+        split, settle, aadFor, macOf, seal, open, knownMacs,
         // M5: the one portable file, its import, and the read of a store somebody shared.
         portableExport, importPortable, sharedList,
         // The store's own maintenance (server/memory/jobs.js) drives the store through these.
@@ -1112,6 +1120,12 @@ function memoryRouter({ memory, memoryImport = null, services = null, sharing = 
     r.post('/api/v1/memory/services/:provider/sync', guard(WRITE_CAP), personOnly, run(async (req) => {
         if (!services) unavailable('the memory-service connections');
         return await services.sync(subjectOf(req), String(req.params.provider));
+    }));
+
+    // Discovery: read-only and opt-in per source. Only the services the person names are read, and nothing is written.
+    r.get('/api/v1/memory/discover', guard(READ_CAP), personOnly, run(async (req) => {
+        if (!services) unavailable('the memory-service connections');
+        return await services.discover(subjectOf(req), req.query.sources);
     }));
 
     // The one portable file. Person-only: it is the person's own plaintext, decrypted for their own export.
