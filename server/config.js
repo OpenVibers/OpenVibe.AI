@@ -228,6 +228,9 @@ function load(env = process.env) {
         // L36 Y7: the task-aware router's fallback chain tries at most this many providers.
         routing: {
             maxAttempts: Math.max(1, int(env.AI_ROUTING_MAX_ATTEMPTS, 3)),
+            // Plan 241: how long placement keeps a provider's usage totals in memory (per provider and period start,
+            // cleared whenever a run's usage is recorded). 0, the default, reads usage_daily on every decision.
+            usageCacheMs: Math.max(0, Math.min(60000, int(env.AI_ROUTING_USAGE_CACHE_MS, 0))),
         },
         // AI Exchange P7 (PLAN §D/§E): alias routes ranked by measured evidence. Off by default; with the flag
         // off nothing is written and no order changes. The EWMA alpha, the minimum sample count below which

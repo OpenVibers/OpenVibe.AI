@@ -56,6 +56,10 @@ const rates = require('./rate-cards');
 const tiers = require('./tiers');
 const traits = require('./traits');
 const latency = require('../latency');
+const { tokensAbout } = require('./spend-cap');
+const usageParser = require('./usage');
+/** How an attempt ends without the provider ever saying what it billed. */
+const LOST = new Set(['provider.timeout', 'provider.unreachable', 'provider.stream_broken', 'provider.cancelled']);
 const { detectTask, capabilitiesOf, hardNeeds, rank, reasonFor, workKind, leadingText, preferredTarget, preferMatches } = require('./task');
 const modelCatalog = require('./model-catalog');
 const { createWarmCache } = require('./warm-cache');
@@ -1092,6 +1096,25 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * A tier nobody priced is priced at the standard rate. The network never claims a saving it cannot
      * see: a provider that does not say which tier it served is priced at the list price.
      */
+    /**
+     * What an attempt that gave no usable answer cost, told to ctx.onFailedSpend({ cost_usd, unresolved, provider, model }).
+     * The provider's own count when it had answered (nothing in it, a refused answer), or had one answer billed before it was
+     * asked again (usageSoFar). A refusal or an error of the provider's costs nothing, nor does a request that never left.
+     * One that ended with no count (the caller left, it took too long, the line broke) may still be billed: `unresolved`,
+     * with what it had read as the estimate; a spend cap books the most it could cost instead (providers/spend-cap.js).
+     */
+    async function failedSpend(ctx, { p, c, model, sent, answered, err }) {
+        try {
+            if (!p || isFreeProvider(p)) return;
+            const told = answered && answered.usage && (answered.usage.input || answered.usage.output || answered.usage.reasoning) ? answered.usage : null;
+            const unresolved = !told && (Boolean(answered) || (Boolean(ctx.signal && ctx.signal.aborted) || LOST.has(err && err.code)) && !(err && err.notSent));
+            const read = Array.isArray(sent.input) ? sent.input.join(' ') : `${(sent.system || []).map((x) => x.text).join('')}${JSON.stringify(sent.messages || [])}`;
+            const usage = told || usageParser.addUsage(err && err.usageSoFar, unresolved ? { input: tokensAbout(read) + (sent.image ? 1000 : 0), output: 0, cached: 0 } : null);
+            if (!usage) return;
+            const { cost } = await costOnTier({ providerKey: c.provider, model: (answered && answered.model) || model, usage, tier: 'standard', p });
+            if (cost > 0 || unresolved) ctx.onFailedSpend({ cost_usd: cost, ...(unresolved ? { unresolved: true } : {}), provider: c.provider, model });
+        } catch (e) { log.warn(`[ai] what a failed attempt cost could not be told: ${e.message}`); }
+    }
     async function costOnTier({ providerKey, model, usage, tier, p }) {
         const cards = await rateCardsFor(providerKey, model);
         if (!cards) return { cost: 0, standard: 0, saved: 0 };
@@ -1124,6 +1147,34 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         FROM unnest(?::text[], ?::text[]) AS b(provider_key, since)
         JOIN usage_daily u ON u.provider_key = b.provider_key AND u.day >= b.since
         GROUP BY u.provider_key, u.day, u.model_key`);
+    // Plan 241 (next): the usage placement reads, kept a short while in memory so routing decisions close together do
+    // not reread it. An entry is keyed by its provider AND the period start it was read from (the cards' first day, or
+    // the free allowance's), so another period never reuses it and each card still trims to its own period. A run's
+    // recorded usage clears it (quotas.account() calls forgetUsage), and a read that started before that clear is not
+    // kept. Off unless AI_ROUTING_USAGE_CACHE_MS is above zero.
+    const USAGE_CACHE_MAX = 2000;
+    const usageCache = new Map();
+    let usageGeneration = 0;
+    const usageCacheMs = () => Math.max(0, Number(config.routing && config.routing.usageCacheMs) || 0);
+    function cachedUsage(key) {
+        const ttl = usageCacheMs();
+        const hit = ttl ? usageCache.get(key) : undefined;
+        if (!hit) return undefined;
+        const age = clock.now() - hit.at;
+        if (age < 0 || age >= ttl) { usageCache.delete(key); return undefined; }
+        return hit.value;
+    }
+    function keepUsage(key, value, generation) {
+        if (!usageCacheMs() || generation !== usageGeneration) return;
+        if (usageCache.size >= USAGE_CACHE_MAX) usageCache.clear();
+        usageCache.set(key, { at: clock.now(), value });
+    }
+    /** Drop every cached usage total: a run's usage was just recorded. */
+    function forgetUsage() {
+        usageGeneration++;
+        usageCache.clear();
+    }
+
     /** One state per provider over the cards the plan uses (cards: { provider: [card, ...] }); each card counts its own period. */
     async function providerStates(cardsByProvider, { readOnly = false } = {}) {
         const now = clock.now();
@@ -1131,9 +1182,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const rowsOf = new Map(keys.map(key => [key, []]));
         if (keys.length) {
             const since = keys.map(key => rates.usageSince(cardsByProvider[key], now));
-            for (const r of await getPeriodUsage.all(keys, since)) {
-                const list = rowsOf.get(r.provider_key);
-                if (list) list.push({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) });
+            const cacheKey = (i) => `state\u0000${keys[i]}\u0000${since[i]}`;
+            const read = [];
+            keys.forEach((key, i) => {
+                const hit = cachedUsage(cacheKey(i));
+                if (hit) rowsOf.set(key, hit.slice());
+                else read.push(i);
+            });
+            if (read.length) {
+                const generation = usageGeneration;
+                for (const r of await getPeriodUsage.all(read.map(i => keys[i]), read.map(i => since[i]))) {
+                    const list = rowsOf.get(r.provider_key);
+                    if (list) list.push({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) });
+                }
+                for (const i of read) keepUsage(cacheKey(i), rowsOf.get(keys[i]).slice(), generation);
             }
         }
         const out = [];
@@ -1259,9 +1321,15 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     async function allowanceUsed(providerKey, record) {
         try {
             const since = traits.allowancePeriodStart(record, clock.now());
+            const key = `allowance\u0000${providerKey}\u0000${since || ''}`;
+            const hit = cachedUsage(key);
+            if (hit !== undefined) return hit;
+            const generation = usageGeneration;
             const row = since ? await getAllowanceUsage.get(providerKey, since)
                 : await db.prepare('SELECT COALESCE(SUM(tokens_in + tokens_out), 0)::bigint AS t FROM usage_daily WHERE provider_key = ?').get(providerKey);
-            return Number((row && row.t) || 0);
+            const used = Number((row && row.t) || 0);
+            keepUsage(key, used, generation);
+            return used;
         } catch { return 0; }
     }
     /** The request's latency class, as the router will use it. */
@@ -2637,6 +2705,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const started = clock.now();
                 const t0 = Date.now();
                 attemptStart = t0;
+                let sent = null, answered = null;   // for what a failed attempt cost (ctx.onFailedSpend)
                 // The disclosure is known before the call starts, so a streamed answer can carry it as its first
                 // SSE comment without waiting for the run to finish (server/api/{openai,messages}.js).
                 const attemptFacts = await modelCatalog.facts({
@@ -2684,6 +2753,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const localMax = Math.max(1, (config.localLlm && config.localLlm.maxTokens) || 512);
                     callReq = { ...callReq, maxTokens: Math.min(Number(callReq.maxTokens) || localMax, localMax) };
                 }
+                // A hard limit (a spend cap, providers/spend-cap.js): the provider is asked for no more tokens than were paid
+                // for, its thinking included, and the adapter adds no room of its own nor asks again with more.
+                if (routed && routed.hard && Number.isSafeInteger(Number(callReq.maxTokens)) && Number(callReq.maxTokens) >= 1) callReq = { ...callReq, hardMaxTokens: Number(callReq.maxTokens) };
                 // The service tier travels with the request (BA1): a Flex tier is slower and cheaper.
                 if (askedTier === 'flex') callReq = { ...callReq, serviceTier: 'flex' };
                 // OpenRouter's provider routing, from the offer's own settings (only/order/sort, max_price,
@@ -2704,7 +2776,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     // too-slow tier gives way to the standard one in time (ctx.flexBudgetMs, server/runs.js).
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
                     const attemptTimeout = flexCapped ? Math.max(1000, Math.min(timeoutMs, Number(ctx.flexBudgetMs))) : timeoutMs;
+                    sent = callReq;
                     const result = await fn({ ...callReq, ...(onDelta ? { onDelta } : {}), model, signal: ctx.signal, timeoutMs: attemptTimeout });
+                    answered = result;
                     if (operation === 'embed' && (!Array.isArray(result.vectors) || result.vectors.length !== req.input.length
                         || result.vectors.some(v => !Array.isArray(v) || !v.length || v.some(n => typeof n !== 'number' || !Number.isFinite(n)))))
                         throw new ProviderError('embedding response has invalid vectors', { code: 'provider.output' });
@@ -2779,6 +2853,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage, cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
                 } catch (err) {
                     lastErr = err;
+                    if (sent && typeof ctx.onFailedSpend === 'function') await failedSpend(ctx, { p, c, model, sent, answered, err });
                     if (ctx.signal && ctx.signal.aborted) {
                         if (ctx.logRequest) ctx.logRequest({ ...base, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });
                         throw new AiError(409, 'run.cancelled', 'run was cancelled');
@@ -2865,7 +2940,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence, localShare: localShare.snapshot, localShareReport: localShare.report, flushLocalShare: localShare.flush };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, stats, statFor, candidates, machines, routingEvidence, localShare: localShare.snapshot, localShareReport: localShare.report, flushLocalShare: localShare.flush };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };
