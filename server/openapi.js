@@ -444,9 +444,9 @@ route('get', '/runs/{id}', {
 });
 route('post', '/runs/{id}/cancel', {
     operationId: 'cancelRun', summary: 'Cancel a queued or running run (owner)', tags: ['runs'], security: SERVICE,
-    description: 'ai.run.create. A batch-class run that was not yet sent to the provider is cancelled and not charged (error.detail says so). One already sent to the provider\'s batch cannot be taken back: the answer is 409 run.batch_sent, and the run finishes and is charged.',
+    description: 'ai.run.create. A batch-class run that was not yet sent to the provider is cancelled and not charged (error.detail says so). One already sent to the provider\'s batch cannot be taken back: the answer is 409 run.batch_sent, and the run finishes and is charged. When the service cannot tell which it is, the answer is 503 run.cancel_unavailable and nothing is cancelled.',
     parameters: [path('id', str())],
-    responses: { 200: json('The run', { type: 'object', required: ['run'], properties: { run: ref('Run') } }), ...errors([401, 403, 404, 409, 429]) },
+    responses: { 200: json('The run', { type: 'object', required: ['run'], properties: { run: ref('Run') } }), ...errors([401, 403, 404, 409, 429, 503]) },
 });
 route('post', '/runs/{id}/retry', {
     operationId: 'retryRun', summary: 'Retry a failed run as a new run (owner)', tags: ['runs'], security: SERVICE,

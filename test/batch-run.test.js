@@ -472,6 +472,36 @@ t.test('a send that fails with no cancel gives the run back to the queue, and it
     } finally { await h.stop(); await stub.close(); }
 });
 
+t.test('a cancel whose batch lookup fails changes nothing: a run already sent is never cancelled for free', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    const realPrepare = h.db.prepare.bind(h.db);
+    try {
+        // Only this test's provider batch is polled (the shared boot keeps the batches earlier tests sent).
+        await h.db.prepare('DELETE FROM provider_batches').run();
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+        // The batch queue cannot be read for this one request (a lock timeout, a dropped connection).
+        h.db.prepare = (sql) => (/batch_queue WHERE run_id/.test(sql)
+            ? (() => { const boom = () => Promise.reject(new Error('canceling statement due to lock timeout')); return { all: boom, get: boom, run: boom }; })()
+            : realPrepare(sql));
+        let cancel;
+        try { cancel = await request(h.base, 'POST', `/api/v1/runs/${res.body.run.id}/cancel`, { tok: tok() }); } finally { h.db.prepare = realPrepare; }
+        assert.strictEqual(cancel.status, 503, cancel.text);
+        assert.strictEqual(cancel.body.code, 'run.cancel_unavailable');
+        assert.doesNotMatch(cancel.body.detail, /not charged/);
+        assert.strictEqual((await h.db.prepare('SELECT status FROM runs WHERE id = ?').get(res.body.run.id)).status, 'queued', 'nothing was cancelled');
+        // The provider answers the work it was given: the run finishes and carries the cost.
+        stub.answer(stub.state.batches.keys().next().value, { text: 'the answer it paid for' });
+        await h.batcher.pollOnce();
+        const run = await h.db.prepare('SELECT status, cost_usd FROM runs WHERE id = ?').get(res.body.run.id);
+        assert.strictEqual(run.status, 'succeeded');
+        assert.ok(Number(run.cost_usd) > 0, 'the batch cost is on the run');
+    } finally { h.db.prepare = realPrepare; await h.stop(); await stub.close(); }
+});
+
 t.test('deadline_hours is 1 to 72', async () => {
     const stub = await sharedStub();
     const h = await bootShared(stub);

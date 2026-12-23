@@ -1547,19 +1547,26 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // goes on, finishes and is charged, and the caller is told so instead of being told it was free.
         // An item claimed for a send still open keeps the cancel (a send that fails then cancels the run). A send
         // that hands an item back between two of these statements is met by looking again.
+        // A lookup that fails is never read as "no batch item": the run could already be with the provider, and
+        // cancelling it then drops the answer the provider charges for. Nothing is changed and the caller may ask again.
         let unsent = [];
         let sending = [];
         let sent = null;
-        for (let pass = 0; pass < 3; pass++) {
-            unsent = await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL RETURNING id").all(id).catch(() => []);
-            if (unsent && unsent.length) break;
-            sending = await db.prepare("UPDATE batch_queue SET error_code = ?, updated_at = ? WHERE run_id = ? AND status = 'queued' AND job_id IS NOT NULL RETURNING id")
-                .all(BATCH_CANCEL_REQUESTED, iso(clock.now()), id).catch(() => []);
-            if (sending && sending.length) break;
-            sent = await db.prepare("SELECT id FROM batch_queue WHERE run_id = ? AND job_id IS NOT NULL AND status IN ('submitted', 'settling') LIMIT 1").get(id).catch(() => null);
-            if (sent) break;
-            const left = await db.prepare("SELECT id FROM batch_queue WHERE run_id = ? AND status = 'queued' LIMIT 1").get(id).catch(() => null);
-            if (!left) break;
+        try {
+            for (let pass = 0; pass < 3; pass++) {
+                unsent = await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL RETURNING id").all(id);
+                if (unsent && unsent.length) break;
+                sending = await db.prepare("UPDATE batch_queue SET error_code = ?, updated_at = ? WHERE run_id = ? AND status = 'queued' AND job_id IS NOT NULL RETURNING id")
+                    .all(BATCH_CANCEL_REQUESTED, iso(clock.now()), id);
+                if (sending && sending.length) break;
+                sent = await db.prepare("SELECT id FROM batch_queue WHERE run_id = ? AND job_id IS NOT NULL AND status IN ('submitted', 'settling') LIMIT 1").get(id);
+                if (sent) break;
+                const left = await db.prepare("SELECT id FROM batch_queue WHERE run_id = ? AND status = 'queued' LIMIT 1").get(id);
+                if (!left) break;
+            }
+        } catch (err) {
+            log.warn(`[runs] ${id}: the cancel could not read the batch queue: ${(err && err.message) || err}`);
+            throw new AiError(503, 'run.cancel_unavailable', 'Could not tell whether this run was already sent to the provider, so nothing was cancelled. Try again.', { retry_after_seconds: QUEUE_RETRY_AFTER_S });
         }
         if (sent || (sending && sending.length)) {
             await registry.audit(principal.sub, 'run.cancel_refused', 'run', id, { trace, metadata: { from: row.status, reason: sent ? 'batch.sent' : 'batch.sending' } });
