@@ -22,6 +22,7 @@ const { AiError, sendError } = require('../util');
 const { http } = require('openvibe-contracts');
 const { createCatalog, KINDS: catalogKinds } = require('../exchange/catalog');
 const { createUsage } = require('../exchange/usage');
+const { conditional } = require('../conditional');
 
 const CATALOG_MS = 30_000;
 
@@ -85,7 +86,8 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
     const r = express.Router();
     r.use(require('./measured-metrics').measuredMetricsRouter({ db, clock, log }));
 
-    const publicCache = (seconds) => (req, res, next) => { res.set('Cache-Control', `public, max-age=${seconds}`); next(); };
+    // A public read: cached for `seconds`, and tagged so a reader who has this answer gets a 304 (plan 238).
+    const publicCache = (seconds) => [(req, res, next) => { res.set('Cache-Control', `public, max-age=${seconds}`); next(); }, conditional()];
 
     // A caller that may run may read the presets; the same guard writes them (a preset is the caller's own).
     const read = auth.appOrCap(CAPS.appRun, CAPS.runCreate, CAPS.runRead);

@@ -115,7 +115,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // §2.1.8: the provider free allowance per subject, priced off the pool's own rate cards (server/free-allowance.js);
     // with the tiers on, its counter is in their Valkey store.
     const freeAllowance = createFreeAllowance(db, { cardsFor: pool.rateCardsFor, clock, store: tiers.freeStore, bonusFor: (subject) => community.kudosBonus(subject) });
-    const quotas = createQuotas(db, { clock, registry, freeAllowance, tiers });
+    const quotas = createQuotas(db, { clock, registry, freeAllowance, tiers, onUsage: pool.forgetUsage });
     // The budget a Codes run token carries (Codes C3), and what that run has spent.
     const runBudgets = createRunBudgets(db, { clock });
     const cache = createCache(db, { clock });
