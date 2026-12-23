@@ -75,7 +75,8 @@ function failingOffer(offer, health) {
 
 /**
  * Whether an offer can answer now: `ready` (on, with its key or address) and `working` (ready and its circuit is not
- * open, 12-05: DeepSeek's empty account answered 402 while it stayed the recommended chat provider).
+ * open, 12-05: DeepSeek's empty account answered 402 while it stayed the recommended chat provider). When the circuits
+ * could not be read (`health` null), `failing` is null and the offer is not called working: unknown is not healthy.
  */
 function readinessOf(offer, { providers, configured, health }) {
     const provider = providers.get(offer.provider) || null;
@@ -94,8 +95,8 @@ function readinessOf(offer, { providers, configured, health }) {
         else if (needsAddress && !provider.base_url) unavailable = 'missing_address';
         else unavailable = 'missing_credentials';
     }
-    const failing = ready && failingOffer(offer, health);
-    return { provider, keyless, ready, unavailable, failing, working: ready && !failing };
+    const failing = !ready ? false : health ? failingOffer(offer, health) : null;
+    return { provider, keyless, ready, unavailable, failing, working: ready && failing === false };
 }
 
 /** Plain words for why the recommended set left a step's route as it was. */
@@ -105,6 +106,7 @@ const KEPT_BECAUSE = Object.freeze({
     missing_credentials: 'the recommended provider has no key yet',
     missing_address: 'the recommended provider needs its address',
     provider_failing: 'the recommended provider is failing right now',
+    health_unknown: 'the providers\' health could not be read just now; nothing was changed, try again',
 });
 
 /** An offer with the registry's price and display name when it has them. */
@@ -212,6 +214,8 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
      * circuits were opened under another key than the one it has now has them reset, so none of them counts; once a
      * provider has per-model circuits, its provider-level roll-up (provider_health) is not a failure of a model
      * without one of its own. Only a provider with no per-model rows still answers to its legacy provider_health row.
+     * A read that fails answers null, never an empty set: a failed read is not "nothing is failing" (both tables are
+     * made by the migrations at boot, so there is no older database without them).
      */
     async function healthOf(providers) {
         const out = new Set();
@@ -230,12 +234,13 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
                 if (!rows.every((row) => (row.key_stamp || null) === stamp)) continue;
                 for (const row of rows) if (row.state === 'open') out.add(`${key}/${row.model_key || ''}`);
             }
-        } catch { /* no circuit table yet: not failing */ }
-        try {
             for (const row of await db.prepare("SELECT provider_key FROM provider_health WHERE state = 'open'").all()) {
                 if (!withRows.has(row.provider_key)) out.add(`${row.provider_key}/`);
             }
-        } catch { /* older database: no provider health */ }
+        } catch (err) {
+            log.warn && log.warn('[setup] provider health unreadable:', scrub(err && err.message));
+            return null;
+        }
         return out;
     }
 
@@ -339,6 +344,11 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         const failingOffers = routedOffers.filter((o) => failingOffer(o, health));
         const failing = Boolean(route && !route.disabled && routedOffers.length && failingOffers.length === routedOffers.length)
             || Boolean(route && route.disabled);
+        // The router leaves an offer with an open circuit out of the route's offers, so a route pinned to a provider
+        // that is failing has no offer left that answers: that step is failing, not "not set" (the step's dot reads
+        // `state`; 12-05: DeepSeek's empty account).
+        const pinnedFailing = Boolean(route && !route.disabled && current.provider && !readyOffer
+            && readinessOf({ provider: current.provider, model: current.model }, { providers, configured: configured(providers.get(current.provider)), health }).failing);
 
         let searchState = null;
         if (step.id === 'search') {
@@ -357,6 +367,7 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         else if (step.id === 'search') state = searchState.ready ? 'ready' : failing ? 'failing' : 'not_set';
         else if (failing) state = 'failing';
         else if (route && !route.disabled && readyOffer) state = 'ready';
+        else if (pinnedFailing) state = 'failing';
         else if (route && !route.disabled && routedOffers.length) state = 'not_set';
 
         const spend = step.route ? await spendOf(step.route) : { calls_30d: 0, cost_30d: 0, calls_month: 0, cost_month: 0 };
@@ -703,7 +714,7 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
             const offer = step.routeOffer || step.recommended;
             const readiness = readinessOf(offer, { providers, configured: configured(providers.get(offer.provider)), health });
             if (!readiness.working) {
-                const reason = readiness.unavailable || 'provider_failing';
+                const reason = readiness.unavailable || (readiness.failing === null ? 'health_unknown' : 'provider_failing');
                 applied.push({ step: step.id, ok: false, kept: true, reason, error: KEPT_BECAUSE[reason], provider: offer.provider, model: offer.model, current: currentOf(routes.get(step.route) || null) });
                 continue;
             }

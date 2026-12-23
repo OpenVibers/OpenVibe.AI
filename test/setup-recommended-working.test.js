@@ -121,4 +121,71 @@ t.test('one model\'s open circuit blocks that model only, not another model of t
     }
 });
 
+t.test('a circuit read that fails keeps every route: unknown health is not a working recommendation', async () => {
+    // The owner's own chat route works; DeepSeek, the recommendation, has an open balance circuit. The read of the
+    // circuits fails (a statement timeout): that is not "nothing is failing", so no route is moved.
+    const h = await boot({ env: { AI_USER_MODULES: 'off', OV_R305_DS_KEY: 'r305-deepseek-key-0005', OV_R305_OWN_KEY: 'r305-own-key-0006' } });
+    try {
+        await h.registry.upsertProvider({
+            key: 'r305-own', display_name: 'Own chat', kind: 'openai', status: 'active', base_url: 'https://own.example/v1',
+            auth_mode: 'bearer', secret_ref: 'env:OV_R305_OWN_KEY', default_model: 'own-model', capabilities: ['chat'],
+        }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'r305-own', model_key: 'own-model', display_name: 'Own model', type: 'chat', status: 'active' }, { actor: 'test' });
+        const pin = await request(h.base, 'PUT', '/api/v1/setup/routes/chat', { tok: owner, body: { provider: 'r305-own', model: 'own-model' } });
+        assert.strictEqual(pin.status, 200, pin.text);
+        await h.registry.upsertProvider({ key: 'deepseek', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_R305_DS_KEY', base_url: 'https://api.deepseek.com' }, { actor: 'test' });
+        await h.db.prepare(`INSERT INTO provider_circuits (provider_key, model_key, state, failure_class, consecutive_failures, opened_at, retry_at, backoff_ms, key_stamp, last_error)
+            VALUES ('deepseek', 'deepseek-flash', 'open', 'balance', 3, ?, ?, 0, ?, 'insufficient balance')`).run(Date.now(), Date.now() + 3600000, sha256('r305-deepseek-key-0005'));
+
+        const prepare = h.db.prepare.bind(h.db);
+        h.db.prepare = (sql) => (/^SELECT provider_key, model_key, state, key_stamp FROM provider_circuits$/.test(String(sql).trim())
+            ? { all: async () => { throw new Error('canceling statement due to statement timeout'); } }
+            : prepare(sql));
+        let r;
+        let view;
+        try {
+            view = (await request(h.base, 'GET', '/api/v1/setup', { tok: owner })).body;
+            r = await request(h.base, 'POST', '/api/v1/setup/recommended', { tok: owner });
+        } finally {
+            h.db.prepare = prepare;
+        }
+        const chat = view.steps.find((s) => s.id === 'chat');
+        assert.deepStrictEqual([chat.recommended.configured, chat.recommended.failing, chat.recommended.working], [true, null, false], 'unknown, not working');
+        assert.strictEqual(r.status, 200, r.text);
+        const applied = r.body.applied.find((x) => x.step === 'chat');
+        assert.deepStrictEqual([applied.ok, applied.kept, applied.reason], [false, true, 'health_unknown'], JSON.stringify(applied));
+        const route = await h.registry.getRoute('default.chat');
+        assert.strictEqual(route.constraints.authority, 'r305-own:own-model', 'the working route is not repointed at a provider whose health is unknown');
+    } finally {
+        await h.stop();
+    }
+});
+
+t.test('a route pinned to a provider whose circuit is open is failing, not "not set": the step dot reads state', async () => {
+    // Chat is pinned to DeepSeek and its account is empty (an open balance circuit under the key it has now). The router
+    // leaves that offer out, so nothing on the route answers: the step is set but failing.
+    const h = await boot({ env: { AI_USER_MODULES: 'off', OV_R305_DS_KEY: 'r305-deepseek-key-0007' } });
+    try {
+        await h.registry.upsertProvider({ key: 'deepseek', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_R305_DS_KEY', base_url: 'https://api.deepseek.com' }, { actor: 'test' });
+        const pin = await request(h.base, 'PUT', '/api/v1/setup/routes/chat', { tok: owner, body: { provider: 'deepseek', model: 'deepseek-flash' } });
+        assert.strictEqual(pin.status, 200, pin.text);
+        let chat = (await request(h.base, 'GET', '/api/v1/setup', { tok: owner })).body.steps.find((s) => s.id === 'chat');
+        assert.deepStrictEqual([chat.state, chat.ready], ['ready', true], 'a working pin is ready');
+
+        await h.db.prepare(`INSERT INTO provider_circuits (provider_key, model_key, state, failure_class, consecutive_failures, opened_at, retry_at, backoff_ms, key_stamp, last_error)
+            VALUES ('deepseek', 'deepseek-flash', 'open', 'balance', 3, ?, ?, 0, ?, 'insufficient balance')`).run(Date.now(), Date.now() + 3600000, sha256('r305-deepseek-key-0007'));
+        assert.strictEqual((await h.pool.health('deepseek', 'deepseek-flash', { readOnly: true })).state, 'open');
+        chat = (await request(h.base, 'GET', '/api/v1/setup', { tok: owner })).body.steps.find((s) => s.id === 'chat');
+        assert.deepStrictEqual(chat.current, { provider: 'deepseek', model: 'deepseek-flash' });
+        assert.deepStrictEqual([chat.state, chat.ready], ['failing', false], JSON.stringify({ state: chat.state, offers: chat.offers }));
+
+        // Topped up: the circuit closes and the step is ready again.
+        await h.db.prepare("DELETE FROM provider_circuits WHERE provider_key = 'deepseek'").run();
+        chat = (await request(h.base, 'GET', '/api/v1/setup', { tok: owner })).body.steps.find((s) => s.id === 'chat');
+        assert.deepStrictEqual([chat.state, chat.ready], ['ready', true]);
+    } finally {
+        await h.stop();
+    }
+});
+
 t.run();
