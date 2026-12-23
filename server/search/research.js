@@ -16,6 +16,7 @@
 const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
 const extras = require('./extras');
+const { settledCharge } = require('./late-read');   // a search's charge once the paid work it gave up on has ended
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 const notFound = (id) => new AiError(404, 'search.research_not_found', `no research run ${String(id).slice(0, 40)}`);
@@ -152,7 +153,7 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
         const per = Math.min(room, e.usd / Math.max(2, e.questions));
         const body = { q: q.slice(0, 500), depth: e.depth, output: 'answer', limit: 8, objective: spec.instructions.slice(0, 1000), ...(paid ? { max_cost_usd: per } : { free_only: true }) };
         const out = await search.search('web', body, { subject: r.owner_subject, ...(paid ? { budget: per } : {}) });
-        await addCost(r, Number(out[CHARGE]) || 0);
+        await addCost(r, await settledCharge(out, CHARGE));
         const a = out.answer || null;
         return { question: q, answer: a ? a.text : null, citations: a ? a.citations : [], results: (out.results || []).slice(0, 5).map((x) => ({ title: x.title, url: x.url })) };
     }

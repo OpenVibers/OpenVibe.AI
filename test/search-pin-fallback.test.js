@@ -7,14 +7,16 @@
  *   - the pool alone: the pinned route tries only the pin and fails; with ctx.pinFallback the other model answers,
  *     the pin goes last, and the explain says so with the pin's price ceiling (4x its output price, at least $2/Mtok);
  *   - the search model helper: off by default (the step fails as before); on, a write step (pinFallback) answers from
- *     the other model; a step that does not ask, and a cancelled one, still fail.
+ *     the other model; a step that does not ask, and a cancelled one, still fail;
+ *   - one spend limit over the whole call (providers/spend-cap.js, from main): the fallback spends what the pin's
+ *     attempts left of the step's maxCostUsd, never a new limit, and its cost_usd counts the pin's paid attempts too.
  */
 const assert = require('assert');
 const { boot, suite, seamServer, trimProviders } = require('./helpers');
 const { createLlm } = require('../server/deep-dive/llm');
 
 const t = suite('search-pin-fallback');
-let h; let pinSrv; let pin2Srv; let otherSrv; let dearSrv; let route;
+let h; let pinSrv; let pin2Srv; let pin3Srv; let otherSrv; let dearSrv; let route;
 const ANSWER = { type: 'object', required: ['answer'], properties: { answer: { type: 'string', minLength: 1 } } };
 const quiet = { log() {}, warn() {}, error() {} };
 const step = (extra = {}) => ({ routeKey: 'test.search-pin', schemaName: 'search_answer', schema: ANSWER, maxTokens: 200, system: 'Answer from the sources.', user: 'Question: when does it open?', ...extra });
@@ -134,11 +136,47 @@ t.test('research: a run cancelled while its pin is asked gets no other model\'s 
     assert.strictEqual(otherSrv.calls, n);
 });
 
+t.test('one limit over the call: the fallback spends what the pin left of maxCostUsd, and its cost counts the pin', async () => {
+    // A pin that answers a shape the step cannot use, twice, and is billed for both (3000 tokens out at $2/Mtok each).
+    pin3Srv = await seamServer(() => ({ text: 'no idea', model: 'pin3-m', usage: { input: 10, output: 3000 } }));
+    const r = h.registry;
+    await r.upsertProvider({ key: 'pin3p', kind: 'http', status: 'active', base_url: pin3Srv.url, auth_mode: 'none', timeout_ms: 3000, capabilities: ['chat', 'json'], default_model: 'pin3-m' });
+    await r.upsertModel({ provider_key: 'pin3p', model_key: 'pin3-m', type: 'chat', status: 'active', cost: { in_per_mtok: 1, out_per_mtok: 2 } });
+    await r.createRouteVersion('test.search-pin3', { capability: 'chat', primary: { provider: 'pin3p', model: 'pin3-m' },
+        constraints: { model: 'pin3-m', authority: 'pin3p:pin3-m', objective: 'correctness' }, timeout_ms: 3000 }, { actor: 'test' });
+    const llm = createLlm({ registry: r, pool: h.pool, config: { ...h.config, searchPinFallback: true }, log: quiet });
+    const pinPart = 2 * (10 * 1e-6 + 3000 * 2e-6);
+    const otherPart = 5 * 0.2e-6 + 7 * 0.5e-6;
+    const near = (a, b, what) => assert.ok(Math.abs(a - b) < 1e-9, `${what}: ${a} vs ${b}`);
+    // Without a limit the other model answers, and the call's cost is all of it: the pin's two paid answers beside it.
+    let asked = pin3Srv.calls;
+    const got = await llm.call(step({ routeKey: 'test.search-pin3', pinFallback: true }));
+    assert.strictEqual(got.provider, 'otherp');
+    assert.strictEqual(pin3Srv.calls, asked + 2, 'the pin answered twice');
+    near(got.cost_usd, pinPart + otherPart, 'the pin\'s paid attempts are in the cost');
+    // With a limit the pin's attempts nearly used up, the fallback gets only what is left: no offer fits, nothing more is
+    // asked, and the error says what the call cost. (A new limit of its own would have let the other model answer.)
+    asked = pin3Srv.calls;
+    const before = otherSrv.calls;
+    await assert.rejects(llm.call(step({ routeKey: 'test.search-pin3', pinFallback: true, maxCostUsd: pinPart + 0.00001 })), (err) => {
+        near(err.cost_usd, pinPart, 'the error carries what the pin cost');
+        return err.cost_usd <= pinPart + 0.00001;
+    });
+    assert.strictEqual(pin3Srv.calls, asked + 2, 'the pin was asked within the limit');
+    assert.strictEqual(otherSrv.calls, before, 'the fallback is never asked past the limit');
+    // Inside a limit that leaves room, the fallback answers and the whole call stays within it.
+    const fits = await llm.call(step({ routeKey: 'test.search-pin3', pinFallback: true, maxCostUsd: 0.05 }));
+    assert.strictEqual(fits.provider, 'otherp');
+    near(fits.cost_usd, pinPart + otherPart, 'all of it, within the limit');
+    await r.upsertProvider({ key: 'pin3p', kind: 'http', status: 'disabled', base_url: pin3Srv.url, auth_mode: 'none', timeout_ms: 3000, capabilities: ['chat', 'json'], default_model: 'pin3-m' });
+});
+
 t.test('close', async () => {
     if (h) await h.stop();
     if (pinSrv) await pinSrv.close();
     if (otherSrv) await otherSrv.close();
     if (dearSrv) await dearSrv.close();
     if (pin2Srv) await pin2Srv.close();
+    if (pin3Srv) await pin3Srv.close();
 });
 t.run();
