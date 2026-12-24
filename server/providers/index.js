@@ -2535,7 +2535,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // The plan ends here, before any candidate is tried: no provider request, no request-log row, no hold.
         if (ctx.planOnly) return { planOnly: true, order: await planOrder(list, explain, ranked), explain, maxAttempts };
         // A person who waits (an interactive run the router may move on) is not kept on one slow model: is there a later
-        // offer that may still take this run? Read-only, the same checks the loop makes first (12-23, Gemma 4 on Gemini).
+        // offer that may still take this run? Read-only, every check the loop below makes before it calls an offer, in
+        // its order (12-23, Gemma 4 on Gemini): a later offer the loop would skip (its concurrency cap reached by another
+        // request, over the person's price ceiling, no payer) cannot take the run, so the slow one keeps its time.
         // A route that outlasts the provider's timeout (an image, space.build, wiki.write) takes its time by design.
         const quick = operation !== 'image' && !(route.options && route.options.outlast_provider_timeout);
         const personWaits = quick && latencyClass === latency.DEFAULT && !exact;
@@ -2545,9 +2547,25 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 for (const other of list.slice(i + 1)) {
                     const next = await adapter(other.provider);
                     const r = next && next.record;
-                    if (!r || (freeSources && !allowsProvider(other.provider, r, freeSources))) continue;
-                    if (isLocalModel(r) && !localCanServe(route, operation, req)) continue;
-                    if (!await skipReason(r, next.adapter, features, other.model || r.default_model || null, { readOnly: true })) return true;
+                    if (!r) continue;
+                    const otherModel = other.model || r.default_model || null;
+                    const row = otherModel ? await registry.getModel(r.key, otherModel) : null;
+                    if (!traits.latencyAllows(r, row, latencyClass, 'standard', { allowLimitedInteractive, allowFlexInteractive })) continue;
+                    if (!allowPrivateTraining && traits.isPrivateRequest(ctx) && traits.trainsOrRetains(r)) continue;
+                    const otherCap = traits.concurrencyOf(r);
+                    if (otherCap != null && (activeCalls.get(other.provider) || 0) >= otherCap) continue;
+                    if (freeSources && !allowsProvider(other.provider, r, freeSources)) continue;
+                    if (ceiling != null) {
+                        const cards = await rateCardsFor(other.provider, otherModel);
+                        if ((cards ? Number(rates.pricesOf(cards).out) || 0 : 0) > Number(ceiling)) continue;
+                    }
+                    if (ctx.creditsRequired && !isFreeProvider(r)) {
+                        const card = row ? modelCatalog.retailRate(row, r) : null;
+                        if (card && card.version) continue;
+                    }
+                    if (await skipReason(r, next.adapter, features, otherModel, { readOnly: true })) continue;
+                    if (isLocalModel(r) && (!localCanServe(route, operation, req) || localActive >= localLimit)) continue;
+                    return true;
                 }
             } catch (err) { log.warn(`[ai] could not tell whether another offer can answer: ${String(err && err.message || err).slice(0, 160)}`); }
             return false;   // unknown is no: the offer keeps its whole time, as before

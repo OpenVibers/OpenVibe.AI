@@ -90,6 +90,50 @@ t.test('a background run of the same slow model keeps its room and is answered b
     assert.ok(r.ms >= 1400, `${r.ms} ms`);
 });
 
+// The next model "can take the run" only when the loop would really call it. A next offer at its concurrency cap (another
+// request holds it) or over the person's price ceiling is skipped by the loop, so cutting the slow one there left the
+// person with no answer at all where the slow model would have given one.
+async function slowThen(key, fallback) {
+    const r = await request(h.base, 'POST', `/api/v1/routes/${key}/versions`, { tok: admin, body: { primary: { provider: 'slowfree', model: 'gemma-sim' }, fallbacks: [{ provider: fallback }], timeout_ms: 2000 } });
+    assert.strictEqual(r.status, 201, r.text);
+    return await h.registry.resolveRoute(key);
+}
+const askHi = (route, ctx = {}) => h.pool.execute(route, 'generate', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 20 }, { routeKey: route.key, latencyClass: 'interactive', ...ctx });
+
+t.test('a next model at its concurrency cap cannot take the run: the slow model keeps its time and answers', async () => {
+    mode = 'answer';
+    let release, entered;
+    const inside = new Promise((r) => { entered = r; });
+    const held = new Promise((r) => { release = r; });
+    const capped = await seamServer(async () => { entered(); await held; return { text: 'capped answer', model: 'capped-sim', usage: { input: 3, output: 2 } }; });
+    const p = await request(h.base, 'POST', '/api/v1/providers', { tok: admin, body: { key: 'capped', kind: 'http', auth_mode: 'none', base_url: capped.url, capabilities: ['chat', 'generate', 'json'], timeout_ms: 2000, metadata: { traits: { concurrency: 1 } } } });
+    assert.strictEqual(p.status, 201, p.text);
+    const only = await request(h.base, 'POST', '/api/v1/routes/test.capped-only/versions', { tok: admin, body: { primary: { provider: 'capped' }, timeout_ms: 2000 } });
+    assert.strictEqual(only.status, 201, only.text);
+    const busy = askHi(await h.registry.resolveRoute('test.capped-only'));   // another person's request holds the one slot
+    await inside;
+    try {
+        const out = await askHi(await slowThen('test.slow-capped', 'capped'));
+        assert.strictEqual(out.provider, 'slowfree', JSON.stringify(out.tried));
+        assert.strictEqual(out.result.text, 'slow answer');
+    } finally { release(); }
+    assert.strictEqual((await busy).provider, 'capped');
+    await capped.close();
+});
+
+t.test('a next model over the person\'s price ceiling cannot take the run: the slow model keeps its time and answers', async () => {
+    mode = 'answer';
+    const p = await request(h.base, 'POST', '/api/v1/providers', { tok: admin, body: { key: 'pricey', kind: 'http', auth_mode: 'none', base_url: fast.url, capabilities: ['chat', 'generate', 'json'], timeout_ms: 2000, default_model: 'pricey-m' } });
+    assert.strictEqual(p.status, 201, p.text);
+    const m = await request(h.base, 'POST', '/api/v1/models', { tok: admin, body: { provider_key: 'pricey', model_key: 'pricey-m', type: 'chat', status: 'active', cost: { in_per_mtok: 2, out_per_mtok: 30 } } });
+    assert.strictEqual(m.status, 201, m.text);
+    const quickBefore = fast.calls;
+    const out = await askHi(await slowThen('test.slow-pricey', 'pricey'), { selfSubject: 'user:1', selfPreferences: { only_my_keys: false, free_first: false, price_ceiling_usd_per_mtok: 20 } })
+        .catch((e) => { throw new Error(`${e.message}: ${JSON.stringify(e.extra && e.extra.explain && e.extra.explain.attempts)}`); });
+    assert.strictEqual(out.provider, 'slowfree', JSON.stringify(out.tried));
+    assert.strictEqual(fast.calls, quickBefore, 'the model over the ceiling was never called');
+});
+
 t.test('real timeouts in a row rest the model for minutes; other failures keep the 30 s pause', async () => {
     const route = await routeTo('default.json', 'gemma-31b-sim');
     mode = 'hang';
