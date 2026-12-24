@@ -107,10 +107,10 @@ function fixture({ budgets = 'games=10', concurrency = 2, windowS = 3600, retrie
         pool, store, calls,
         advance: (ms) => { time += ms; },
         at: () => time,
-        provider(key, respond, { kind = 'http' } = {}) {
+        provider(key, respond, { kind = 'http', local = true } = {}) {
             offers.set(key, { key, status: 'active', kind, auth_mode: 'none', capabilities: ['chat'],
                 default_model: key + '-model', billing_profile: 'free', timeout_ms: 8000,
-                base_url: 'https://provider.fixture.invalid/' + key, updated_at: '2026-11-13T10:00:30.000Z', metadata: { local: true } });
+                base_url: 'https://provider.fixture.invalid/' + key, updated_at: '2026-11-13T10:00:30.000Z', metadata: local ? { local: true } : { data_policy: { trains: false } } });
             responses.set(key, respond);
         },
         /** One request for the local model only (private work: it waits for its turn when the lanes are full). */
@@ -187,6 +187,45 @@ t.test('a decimal budget is spent at exactly its time (16.1 s after 16 100 ms), 
     assert.strictEqual(share.within(held.ticket), false, 'no retry once 16.1 s are held');
     share.settle(held.ticket);
     assert.strictEqual(share.claim(GAMES).ok, false, 'its 16.1 s are used up');
+});
+
+t.test('a person who waits keeps the retry of a timed-out model when the only other one is the local model its budget has spent', async () => {
+    // main #1083: an interactive run does not retry a timed-out offer while another model can answer. A local offer the
+    // caller's budget has spent is skipped by the loop, so it cannot answer: the retry stays (else the run fails).
+    const f = fixture({ budgets: 'games=1', retries: 1 });
+    const model = heldModel(f);
+    const spend = model.hold();
+    const spent = f.run(GAMES);
+    await reached(spend.arrived, spent, 'games holding the local model');
+    f.advance(1000);
+    spend.release();
+    await spent;
+    assert.strictEqual(f.pool.localShare().find((r) => r.caller === 'games').window_seconds, 1, 'games has spent its 1 s');
+    let remoteCalls = 0;
+    f.provider('remote', async () => {
+        remoteCalls += 1;
+        if (remoteCalls === 1) throw Object.assign(new Error('fictional timeout'), { name: 'TimeoutError' });
+        return 200;
+    }, { local: false });
+    const refusedBefore = f.row('games').refused;
+    const route = { key: 'test.remote-then-local', primary: { provider: 'remote' }, fallbacks: [{ provider: 'local' }] };
+    // A remote offer that states it never trains keeps its place ahead of the local one (orderFreeAllowance).
+    const plan = await f.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'fictional plan' }] }, { ...GAMES, latencyClass: 'interactive', planOnly: true });
+    assert.deepStrictEqual(plan.order.map((c) => c.provider), ['remote', 'local']);
+    const out = await f.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'fictional request after a timeout' }] }, { ...GAMES, latencyClass: 'interactive' });
+    assert.strictEqual(out.provider, 'remote', 'the timed-out model was asked again and answered');
+    assert.strictEqual(remoteCalls, 2, 'one retry');
+    assert.strictEqual(f.calls.get('local'), 1, 'the spent local model was not called');
+    assert.strictEqual(f.row('games').refused, refusedBefore, 'asking whether the local model could answer counts no refusal');
+
+    // With budget left, the local model can answer: main's rule holds, no retry, the local model answers instead.
+    const g = fixture({ budgets: 'games=10', retries: 1 });
+    heldModel(g);
+    let gCalls = 0;
+    g.provider('remote', async () => { gCalls += 1; throw Object.assign(new Error('fictional timeout'), { name: 'TimeoutError' }); }, { local: false });
+    const moved = await g.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'fictional request after a timeout' }] }, { ...GAMES, latencyClass: 'interactive' });
+    assert.strictEqual(moved.provider, 'local', 'the next model answered');
+    assert.strictEqual(gCalls, 1, 'the timed-out model was not asked again');
 });
 
 t.test('a queued call handed the slot after its sibling settled over the cap is refused, and the slot goes on', async () => {
