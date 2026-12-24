@@ -299,6 +299,9 @@ function withoutPromptCache(req) {
     return out;
 }
 
+/** A refusal of a person's own daily limit on one key: reached, or its day's use unreadable (server/key-day-limit.js). */
+const isKeyDayLimit = require('../key-day-limit').isLimitRefusal;
+
 function createProviderPool({ db, registry, config, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, env = process.env, log = console, credentialFetch = null, machineModels = null, community = null, bench = null, variantEvidence = null, adultStatus = null, offPeak = null, creditGrants = null, ownerNotify = null, ownerConfig = null, autoDecision = null }) {
     const rateGate = require('./rate-gate').createRateGate({ now: () => clock.now() });
     // A person's own machine as their model (credential provider node, server/machines.js).
@@ -1998,6 +2001,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         let streamed = false;
         const onDelta = (completing || messaging) && typeof req.onDelta === 'function' ? (d) => { streamed = true; req.onDelta(d); } : null;
         let lastErr = null;
+        // The person's "Stop at $X a day" on this key (server/key-day-limit.js), taken right before the request is
+        // sent and given back once its answer is in the request log: at the limit this request is refused, and one
+        // already running is never stopped. A retry below is the same request, not a new one.
+        // On a key with a limit the requests take turns; a run cancelled while it waits stops waiting.
+        const dayHold = typeof cred.holdDay === 'function' ? await cred.holdDay({ signal: ctx.signal || null }) : null;
+        let logged = null;
+        let charge = null;
+        try {
         for (let attempt = 0; attempt <= config.providerRetries; attempt++) {
             if (ctx.signal && ctx.signal.aborted) throw new AiError(409, 'run.cancelled', 'run was cancelled');
             if (typeof ctx.onRoute === 'function') await ctx.onRoute(ownFacts);
@@ -2008,8 +2019,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 // Priced on the provider's own disjoint counts: costOfUsage bills the reasoning beside the output.
                 const cost = rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: result.model || model, pricing: config.pricing, flat: false }), result.usage || usage);
                 const latency = Date.now() - t0;
+                charge = { model: result.model || model, cost, tokensIn: usage.input || 0, tokensOut: usage.output || 0 };
                 if (ctx.logRequest) {
-                    ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0, tokens_reasoning: usage.reasoning || 0,
+                    logged = ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0, tokens_reasoning: usage.reasoning || 0,
                         tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: cost, latency_ms: latency });
                 }
                 return { result, provider: cred.providerKey, providerKind: cred.provider, model: result.model || model, fallbackUsed: false, usage: result.usage || usage, cost, latencyMs: latency, synthetic: false, tried: [],
@@ -2026,6 +2038,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (streamed) throw new AiError(502, 'provider.stream_broken', `the answer broke off after it began streaming: ${scrub(err && err.message || err).slice(0, 200)}`);
                 if (attempt < config.providerRetries && retryable(err)) { await sleep(config.retryDelayMs, ctx.signal).catch(() => {}); continue; }
                 break;
+            }
+        }
+        } finally {
+            // The next request on the key must see this one's cost, so the hold ends after the log row is written.
+            // An answer whose log row could not be written (or that nothing logs) is still counted, so the next request
+            // on the key sees what the provider charged for it.
+            if (dayHold) {
+                let written = Boolean(logged);
+                await Promise.resolve(logged).catch(() => { written = false; });
+                if (charge && !written) log.warn(`[ai] the request log has no row for an answer on a person's ${cred.provider} key with a daily limit; the limit counts it from memory`);
+                await dayHold.done({ charge, logged: written });
             }
         }
         throw new AiError(502, 'credential.provider_failed', `the person's own provider did not answer: ${scrub(lastErr && lastErr.message || lastErr).slice(0, 200)}`);
@@ -2215,6 +2238,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         let freeCeilingSkipped = false;   // every capable offer was dearer than the free ceiling
         let freeProviderSkipped = false;  // every capable offer came from a source the free tier may not use
         const selfAttempts = [];
+        let dayLimited = null;
         // The adult tier is network supply only: a person's own provider key is not an offer marked uncensored, and
         // only such an offer may answer an uncensored request. Their key is still used for every standard request.
         const selfList = uncensored || ctx.compatRouting || ctx.routePin ? [] : (Array.isArray(ctx.selfCredentials) ? ctx.selfCredentials : []);
@@ -2264,10 +2288,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 } catch (err) {
                     // A breach is the request's, not the key's: never fall back to another provider to get it answered.
                     if (err && err.code === 'policy.floor_refused') throw err;
+                    if (isKeyDayLimit(err) && !dayLimited) dayLimited = err;
                     const detail = String(err && (err.detail || err.message) || err).slice(0, 300);
                     selfAttempts.push({ key, provider: cred.provider, model: pick.model, why: pick.why, status: 'failed', error: detail });
                 }
             }
+            // A key stopped by the person's own daily limit, and no other key of theirs answered: the request says so
+            // and is not handed to the network, which could charge them in a way they did not choose.
+            if (dayLimited) throw dayLimited;
             if (prefs.only_my_keys) {
                 const providers = await servingProviders(route, features, operation, req, selfList);
                 const names = providers.length ? providers.join(', ') : 'any provider that can serve this request';
