@@ -7,13 +7,17 @@
  *
  *   - a provider cap (provider_spend_caps, migration 0072) skips ONE provider over its day/month amount, counted
  *     from usage_daily for that provider (owner-config capHit). Two providers that send the same key charge the
- *     same key, yet a cap on one never skips the other.
+ *     same key, yet a cap on one never skips the other. It is checked only where the router chooses among offers
+ *     (providers/index.js applyOwner): a run pinned to one exact offer skips it, and every speech run is pinned to
+ *     its voice's offer (workflows/engine.js speakStep). What such a run spends is still counted toward the cap.
  *   - a Setup cap per step (task_kind_caps; server/setup/caps.js) is checked on the route a run resolves to, and
  *     counts that route's own month (setup/caps monthSpend): its runs plus runs recorded under any key that ever was
  *     its direct alias, in any route version. Every route of the kind is its own count, each allowed the whole
  *     amount. An alias that is switched off, missing, or now leads to a route of another kind is not held by the
  *     cap; a key that was an alias before and now leads elsewhere is still counted; spend recorded under a key the
- *     count does not read is not counted.
+ *     count does not read is not counted. It is checked only when a run is created (runs.js): AI's own model calls
+ *     that create no run (a deep dive's, a search answer's, a video analysis's, memory's) use the same routes and are
+ *     neither refused nor counted.
  *
  * A provider is judged the way the router judges it (server/providers/index.js): its class from billingProfile()
  * (a missing profile is metered), isLocalProvider() and metadata.paid; whether it can run at all from the key it
@@ -27,6 +31,10 @@
  * compares. Only names and yes/no are read here, never a secret value.
  */
 const { kindOfRoute } = require('../setup/caps');
+const { VOICES } = require('../providers/speech');
+
+/** How many speech voices each provider serves: speakStep pins every voice to its provider's exact offer. */
+const VOICES_BY_PROVIDER = Object.values(VOICES).reduce((m, v) => m.set(v.provider, (m.get(v.provider) || 0) + 1), new Map());
 
 /** The registry's per-call profiles (registry BILLING_PROFILES minus the prepaid ones). */
 const PAID = new Set(['metered', 'payg']);
@@ -160,6 +168,12 @@ function capCoverage({ providers = [], providerCaps = [], providerSpend = {}, cr
             const rows = members.sort((a, b) => byText(a.p.key, b.p.key)).map(({ p, row }) => {
                 const out = { provider: p.key, display_name: p.display_name || p.key, class: row.class, availability: row.availability, vendor: vendorOf(p.base_url), cap: row.cap, ...(row.why ? { why: row.why } : {}) };
                 if (!row.cap) return out;
+                // The router reads this cap only while it chooses among offers (applyOwner); a run pinned to one exact
+                // offer, which every speech run is, never meets it.
+                out.exact_runs_held = false;
+                const voices = VOICES_BY_PROVIDER.get(p.key) || 0;
+                gaps.push({ kind: 'exact_runs_not_held', provider: p.key, voices,
+                    text: `The cap on ${p.key} is checked only when the router chooses among offers: a run pinned to one exact offer of ${p.key}${voices ? `, as every speech run in one of its ${voices} voices is,` : ', such as a request that names its model,'} is never stopped by it, though what it spends still counts toward it.` });
                 const s = providerSpend ? providerSpend[p.key] : null;
                 if (!s) {
                     failed(`provider_spend:${p.key}`, `What ${p.key} spent could not be read, so whether its cap is reached is unknown.`);
@@ -281,7 +295,10 @@ function capCoverage({ providers = [], providerCaps = [], providerSpend = {}, cr
                 text: `$${shown(uncounted.reduce((n, u) => n + u.cost_usd, 0))} spent this month on ${list(uncounted.map((u) => u.route_key))} is not counted by the ${kind} cap.` });
             if (sameWork.length) gaps.push({ kind: 'route_outside_cap', task_kind: kind, routes: sameWork,
                 text: `The ${kind} cap ($${amount} a month) does not count ${list(sameWork)}, which ${sameWork.length > 1 ? 'do' : 'does'} the same work.` });
-            return { task_kind: kind, monthly_usd: amount, counts: bucketRows, not_held: notHeld.sort((a, b) => byText(a.route, b.route)),
+            // check() runs when a run is created (runs.js); AI's own calls that create no run never reach it or its count.
+            if (bucketRows.length) gaps.push({ kind: 'calls_outside_runs_not_held', task_kind: kind, routes: bucketRows.map((b) => b.route),
+                text: `The ${kind} cap is checked, and counts spend, only for runs: AI's own model calls that create no run (a deep dive's, a search answer's, a video analysis's, memory's) may use ${list(bucketRows.map((b) => b.route))} too, and are neither stopped by it nor counted in it.` });
+            return { task_kind: kind, monthly_usd: amount, calls_outside_runs_held: false, counts: bucketRows, not_held: notHeld.sort((a, b) => byText(a.route, b.route)),
                 recorded_not_counted: uncounted, same_work_not_counted: sameWork };
         });
     }

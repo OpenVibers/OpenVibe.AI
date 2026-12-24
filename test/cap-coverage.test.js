@@ -20,6 +20,9 @@ const { capCoverage, vendorOf } = require('../server/budget/cap-coverage');
 const { createOwnerConfig } = require('../server/owner-config');
 const setupCaps = require('../server/setup/caps');
 const vaultKeys = require('../server/vault');
+const http = require('node:http');
+const { VOICES } = require('../server/providers/speech');
+const { createLlm } = require('../server/deep-dive/llm');
 
 const t = suite('cap-coverage');
 const P = (key, extra = {}) => ({ key, display_name: key, kind: 'openai', status: 'active', auth_mode: 'bearer', billing_profile: 'metered', base_url: 'https://api.example.com', metadata: {}, ...extra });
@@ -86,6 +89,27 @@ t.test('providers are grouped by the key they really send, never a billing accou
     assert.equal(company[0].verified, false, 'AI cannot see the billing project, so it never claims a shared cap');
     assert.deepEqual(company[0].providers, ['gemini', 'gemini-tts', 'gemini-voice', 'google-tts']);
     assert.match(company[0].text, /may bill one project; AI cannot see that, and each cap still holds only its own provider/);
+});
+
+t.test('exact-offer: a provider cap is never claimed for a run pinned to one exact offer, and a Setup cap never for calls that create no run', () => {
+    const out = capCoverage({ providers: PROVIDERS, providerCaps: PROVIDER_CAPS, credentials: CREDS(PROVIDERS, { none: ['nokey'] }),
+        providerSpend: { 'google-tts': { today: 1, month: 10 }, gemini: { today: 0, month: 0 }, w1: { today: 0, month: 0 } },
+        routeCaps: [{ task_kind: 'vision', monthly_cap_usd: 3 }, { task_kind: 'image', monthly_cap_usd: 0 }],
+        routes: [R('default.json', { capability: 'chat' }), R('pics.vision', { alias_of: 'default.json' })],
+        routeCounts: { 'default.json': 0 }, routeSpend: [], aliasHistory: [] });
+    const exact = out.gaps.filter((g) => g.kind === 'exact_runs_not_held');
+    assert.deepEqual(exact.map((g) => [g.provider, g.voices]).sort(), [['gemini', 0], ['google-tts', Object.values(VOICES).filter((v) => v.provider === 'google-tts').length], ['w1', 0]],
+        'every capped provider, none uncapped; a speech provider with the number of voices speakStep pins to its exact offer');
+    assert.ok(exact.find((g) => g.provider === 'google-tts').voices > 0);
+    assert.match(exact.find((g) => g.provider === 'google-tts').text, /checked only when the router chooses among offers: a run pinned to one exact offer of google-tts, as every speech run in one of its \d+ voices is, is never stopped by it/);
+    const rows = out.keys.flatMap((k) => k.providers);
+    assert.deepEqual(rows.filter((r) => 'exact_runs_held' in r).map((r) => [r.provider, r.exact_runs_held]).sort(), [['gemini', false], ['google-tts', false], ['w1', false]]);
+
+    const vision = out.route_caps.find((c) => c.task_kind === 'vision');
+    assert.equal(vision.calls_outside_runs_held, false);
+    const outside = out.gaps.filter((g) => g.kind === 'calls_outside_runs_not_held');
+    assert.deepEqual(outside.map((g) => [g.task_kind, g.routes]), [['vision', ['default.json']]], 'a 0 cap is no cap and claims nothing');
+    assert.match(outside[0].text, /checked, and counts spend, only for runs: AI's own model calls that create no run .* may use default\.json too, and are neither stopped by it nor counted in it/);
 });
 
 t.test('effective-class: the router\'s class and availability, locked or missing keys are not keys, unknown kept distinct', () => {
@@ -373,6 +397,60 @@ t.test('injected-outage-under-runtime-role: each lookup fails in turn, through t
     assert.ok(r.body.route_caps.every((c) => c.counts.every((x) => x.spent_usd === null && x.reached === null)));
     // And it is healthy again once the handle is restored.
     assert.equal((await read(h)).body.complete, true);
+});
+
+t.test('exact-offer against the router: a speech run passes a reached Google TTS cap, and the read says so', async () => {
+    let calls = 0;
+    const google = http.createServer((req, res) => {
+        req.resume();
+        req.on('end', () => { calls++; res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ audioContent: Buffer.from('ID3 capcov').toString('base64') })); });
+    });
+    await new Promise((resolve) => google.listen(0, '127.0.0.1', resolve));
+    const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_GOOGLE_TTS_API_KEY: 'capcov-google-key', AI_GOOGLE_TTS_BASE_URL: `http://127.0.0.1:${google.address().port}` } });
+    try {
+        const speak = () => request(h.base, 'POST', '/v1/audio/speech', { tok: token('exchange', ['ai.app.run', 'ai.run.create', 'ai.run.read']), body: { model: 'tts-1', input: 'hello world', voice: 'gc_neural_chad' } });
+        const first = await speak();
+        assert.equal(first.status, 200, first.text.slice(0, 300));
+        const oc = createOwnerConfig({ db: h.db, registry: h.registry });
+        await oc.setCap({ provider_key: 'google-tts', daily_usd: 0.0000001, monthly_usd: null }, { actor: 'test' });
+        assert.equal((await oc.capHit('google-tts')).over, true, 'the cap is reached');
+        const before = calls;
+        const second = await speak();
+        assert.equal(second.status, 200, second.text.slice(0, 300));
+        assert.equal(calls - before, 1, 'the router pinned the voice\'s exact offer and never checked the cap: Google was called (when enforcement holds exact runs, this gap goes)');
+        const r = await read(h);
+        assert.equal(r.status, 200, r.text);
+        const row = r.body.keys.flatMap((k) => k.providers).find((p) => p.provider === 'google-tts');
+        assert.deepEqual([row.over, row.exact_runs_held], [true, false]);
+        const gap = r.body.gaps.find((g) => g.kind === 'exact_runs_not_held' && g.provider === 'google-tts');
+        assert.ok(gap && gap.voices > 0, 'the read names the gap the speech run went through');
+    } finally {
+        await h.stop();
+        await new Promise((resolve) => google.close(resolve));
+    }
+});
+
+t.test('calls-outside-runs against the real caller: a reached vision cap refuses a run on default.json, a deep dive\'s call still runs there, and the read says so', async () => {
+    const h = await shared();
+    const at = new Date().toISOString();
+    await h.db.prepare('INSERT INTO task_kind_caps (task_kind, monthly_cap_usd, updated_at, updated_by) VALUES (\'vision\', 1, ?, \'test\')').run(at);
+    await h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, route_key, status, requester_type, requester_id, input, input_hash, cost_usd, created_at)
+        VALUES ('run_capcov_json', 'capcov', 1, 'default.json', 'succeeded', 'service', 'test', '{}', 'x', 2, ?)`).run(at);
+    try {
+        await assert.rejects(setupCaps.check({ db: h.db, routeKey: 'default.json' }), (err) => err.code === 'cap.reached', 'a run on default.json is refused');
+        const seen = [];
+        const pool = Object.assign(Object.create(h.pool), { execute: (route, ...rest) => { seen.push(route.key); return h.pool.execute(route, ...rest); } });
+        await createLlm({ registry: h.registry, pool }).call({ routeKey: 'default.json', system: 's', user: 'u', retry: false }).catch(() => null);
+        assert.deepEqual(seen, ['default.json'], 'the deep dive / search call reached the provider pool on the capped route: check() never ran for it');
+        const r = await read(h);
+        const vision = r.body.route_caps.find((c) => c.task_kind === 'vision');
+        assert.equal(vision.counts.find((b) => b.route === 'default.json').reached, true);
+        assert.equal(vision.calls_outside_runs_held, false);
+        assert.ok(r.body.gaps.some((g) => g.kind === 'calls_outside_runs_not_held' && g.task_kind === 'vision' && g.routes.includes('default.json')));
+    } finally {
+        await h.db.prepare('DELETE FROM runs WHERE id = \'run_capcov_json\'').run();
+        await h.db.prepare('DELETE FROM task_kind_caps WHERE task_kind = \'vision\'').run();
+    }
 });
 
 t.test('shutdown', async () => { if (H) await H.stop(); });
