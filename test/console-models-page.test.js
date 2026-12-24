@@ -347,4 +347,52 @@ t.test('large-selected-provider-first-later-search-ties (database): a 50-row pag
     }
 });
 
+t.test('odd-metadata-ranked-like-the-route (database): a row the SQL cannot read like routeOf is ranked by routeOf, never a 500', async () => {
+    const READ = token('console', ['ai.usage.read']);
+    const WRITE = token('console', ['ai.provider.manage']);
+    const h = await boot({ env: { TEST_ODD_KEY: 'test-only-key' } });
+    try {
+        await h.registry.upsertProvider({ key: 'odd', display_name: 'Odd test', kind: 'openai', status: 'active', base_url: 'https://api.example.test/v1',
+            auth_mode: 'bearer', secret_ref: 'env:TEST_ODD_KEY', capabilities: ['chat'], provider_access: 'UNVERIFIED' }, { actor: 'test' });
+        const add = (model_key, extra = {}) => h.registry.upsertModel({ provider_key: 'odd', model_key, display_name: model_key, type: 'chat', status: 'active',
+            cost: { in_per_mtok: 1, out_per_mtok: 3 }, supports: {}, metadata: {}, ...extra }, { actor: 'test' });
+        const patch = async (model, body) => {
+            const res = await request(h.base, 'PATCH', `/api/v1/models/odd/${model}`, { tok: WRITE, body });
+            assert.strictEqual(res.status, 200, res.text);
+        };
+        await add('a-live');
+        // The owner's override reason is cut at 500 characters, here through an emoji: a lone surrogate jsonb cannot hold.
+        await add('b-reason-split', { cost: { in_per_mtok: null, out_per_mtok: 3 } });
+        await patch('b-reason-split', { owner_override: { cost: { in_per_mtok: 2 }, reason: `${'r'.repeat(499)}\u{1F600}` } });
+        // A \u0000 in a note; the model is gone from the provider's list.
+        await add('c-nul-gone', { metadata: { note: 'x\u0000y', missing_since: '2026-12-01T00:00:00Z' } });
+        // A price the router reads as a number although it was stored as a string (PATCH metadata is not coerced).
+        await add('d-string-price', { cost: { in_per_mtok: null, out_per_mtok: 3 } });
+        await patch('d-string-price', { metadata: { owner_override: { cost: { in_per_mtok: '2' }, reason: 'typed' } } });
+        await add('g-off', { status: 'disabled' });
+        // Numbers JSON.parse rounds to zero: -1e-400 is -0 (a price), 1e-400 as missing_since is 0 (not gone).
+        await add('e-tiny-negative');
+        await add('f-tiny-gone');
+        await h.db.prepare(`UPDATE models SET cost_out_per_mtok = NULL, metadata = '{"owner_override":{"cost":{"out_per_mtok":-1e-400},"reason":"t"}}' WHERE provider_key = 'odd' AND model_key = 'e-tiny-negative'`).run();
+        await h.db.prepare(`UPDATE models SET metadata = '{"missing_since":1e-400}' WHERE provider_key = 'odd' AND model_key = 'f-tiny-gone'`).run();
+
+        const owner = await h.registry.getProvider('odd');
+        const ranked = (await h.registry.listModels({ provider: 'odd' }))
+            .map((m) => ({ key: m.model_key, live: routeOf({ provider: owner, model: m, pending: 0, env: h.env }).live }))
+            .map((r) => ({ ...r, rank: r.live ? 2 : 1 }))
+            .sort((a, b) => a.rank - b.rank || (a.key < b.key ? -1 : 1));
+        assert.deepStrictEqual(ranked.filter((r) => !r.live).map((r) => r.key), ['c-nul-gone', 'g-off'], 'the reference: routeOf');
+
+        const res = await request(h.base, 'GET', '/api/v1/admin/console/models?per_page=50&provider=odd', { tok: READ });
+        assert.strictEqual(res.status, 200, res.text);
+        assert.deepStrictEqual(res.body.models.map((m) => m.model_key), ranked.map((r) => r.key), 'ranked as routeOf ranks them');
+        assert.deepStrictEqual(res.body.models.map((m) => m.route.live), ranked.map((r) => r.live));
+        // The same across a page cut inside the odd rows, and with a search.
+        const second = await request(h.base, 'GET', '/api/v1/admin/console/models?per_page=3&provider=odd&page=2', { tok: READ });
+        assert.deepStrictEqual(second.body.models.map((m) => m.model_key), ranked.slice(3, 6).map((r) => r.key));
+        const search = await request(h.base, 'GET', '/api/v1/admin/console/models?per_page=50&provider=odd&q=-', { tok: READ });
+        assert.deepStrictEqual(search.body.models.map((m) => m.model_key), ranked.map((r) => r.key));
+    } finally { await h.stop(); }
+});
+
 t.run();

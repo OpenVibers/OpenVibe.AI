@@ -198,9 +198,10 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
      * list, a kind not offered, no in or out price after the owner's override) or `open: false` when the provider's own
      * gates close every model. `waiting: true` counts every pending price change of each model (never a capped list);
      * false leaves the waiting rank out and `pending` null (unknown). `q` matches the name or key, ASCII case-insensitive.
+     * `closedOf(model)`: whether routeOf leaves the model off the route, asked only of the rows the SQL cannot rank alike.
      * → { rows: [{ model, pending }], total (the provider's models), found (those matching q), page, pages }
      */
-    async function modelPage({ provider, q = '', page = 1, perPage, open = false, kinds = [], waiting = false } = {}) {
+    async function modelPage({ provider, q = '', page = 1, perPage, open = false, kinds = [], waiting = false, closedOf = null } = {}) {
         const limit = Math.max(1, Math.floor(Number(perPage)) || 1);
         const needle = String(q || '').replace(/[A-Z]/g, (c) => c.toLowerCase());
         const like = `%${needle.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
@@ -213,23 +214,45 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         const pages = Math.max(1, Math.ceil(found / limit));
         const at = Math.min(pages, Math.max(1, Math.floor(Number(page)) || 1));
         if (!found) return { rows: [], total, found, page: at, pages };
-        // The metadata is JSON text; a row whose text is not a JSON object has no override and no missing_since.
-        const md = `(CASE WHEN m.metadata IS JSON OBJECT THEN m.metadata::jsonb ELSE '{}'::jsonb END)`;
-        const priced = (field) => `(CASE WHEN jsonb_typeof(${md} -> 'owner_override' -> 'cost') = 'object' AND ${md} -> 'owner_override' -> 'cost' -> '${field}' IS NOT NULL
-            THEN ${md} -> 'owner_override' -> 'cost' -> '${field}' ELSE to_jsonb(m.cost_${field}) END)`;
+        // The metadata is JSON text, parsed once per row. A row whose text is not a JSON object has no override and no
+        // missing_since (as decodeModel reads it). Text jsonb cannot hold although JSON.parse reads it (a \u0000 or a lone
+        // surrogate escape, e.g. an override reason cut through an emoji) is '{}' here, never an error for the whole page.
+        const parsed = `CROSS JOIN LATERAL (SELECT CASE WHEN m.metadata IS JSON OBJECT AND pg_input_is_valid(m.metadata, 'jsonb')
+            THEN m.metadata::jsonb ELSE '{}'::jsonb END AS md) x`;
+        const override = (field) => `(CASE WHEN jsonb_typeof(x.md -> 'owner_override' -> 'cost') = 'object' THEN x.md -> 'owner_override' -> 'cost' -> '${field}' END)`;
+        const priced = (field) => `COALESCE(${override(field)}, to_jsonb(m.cost_${field}))`;
         const known = (field) => `(CASE WHEN jsonb_typeof(${priced(field)}) = 'number' THEN (${priced(field)} #>> '{}')::numeric >= 0 ELSE FALSE END)`;
+        // A number JSON.parse rounds (past a double's range, or to zero) reads differently in JS than in numeric.
+        const rounded = (v) => `(CASE WHEN jsonb_typeof(${v}) = 'number'
+            THEN ABS((${v} #>> '{}')::numeric) >= 1e300 OR (ABS((${v} #>> '{}')::numeric) < 1e-300 AND (${v} #>> '{}')::numeric <> 0) ELSE FALSE END)`;
+        const oddPrice = (field) => `(COALESCE(jsonb_typeof(${override(field)}) NOT IN ('number', 'null'), FALSE) OR ${rounded(override(field))})`;
+        // The rows this SQL would not rank the way offers.routeOf does: metadata only JSON.parse reads, a price the router
+        // reads with Number() (a string, a boolean, …), a numeric missing_since, a number JSON.parse rounds. closedOf (the
+        // route itself) ranks them; there are none in a catalogue written through the API's own coercions.
+        const odd = `((m.metadata IS JSON OBJECT AND NOT pg_input_is_valid(m.metadata, 'jsonb'))
+            OR COALESCE(jsonb_typeof(x.md -> 'missing_since') = 'number', FALSE)
+            OR ${oddPrice('in_per_mtok')} OR ${oddPrice('out_per_mtok')})`;
+        const byRoute = { closed: [], live: [] };
+        if (typeof closedOf === 'function') {
+            for (const r of await db.prepare(`SELECT m.* FROM models m ${parsed} WHERE m.provider_key = ? AND ${match} AND ${odd}`).all(provider, ...matchArgs)) {
+                const model = decodeModel(r);
+                byRoute[closedOf(model) ? 'closed' : 'live'].push(model.model_key);
+            }
+        }
         const kindList = kinds.length ? kinds.map(() => '?').join(', ') : 'NULL';
         const closed = `(${open ? 'FALSE' : 'TRUE'} OR m.status <> 'active'
-            OR COALESCE(${md} -> 'missing_since', 'null'::jsonb) NOT IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb)
+            OR COALESCE(x.md -> 'missing_since', 'null'::jsonb) NOT IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb)
             OR COALESCE(NULLIF(m.type, ''), 'chat') NOT IN (${kindList})
             OR NOT ${known('in_per_mtok')} OR NOT ${known('out_per_mtok')})`;
+        const routed = (keys, rank) => (keys.length ? `WHEN m.model_key IN (SELECT jsonb_array_elements_text(?::jsonb)) THEN ${rank} ` : '');
+        const routedArgs = [byRoute.closed, byRoute.live].filter((keys) => keys.length).map((keys) => JSON.stringify(keys));
         const join = waiting
             ? `LEFT JOIN (SELECT model_key, COUNT(*) AS n FROM price_changes WHERE status = 'pending' AND provider_key = ? GROUP BY model_key) w ON w.model_key = m.model_key`
             : '';
-        const rows = await db.prepare(`SELECT m.*, ${waiting ? 'COALESCE(w.n, 0)' : 'NULL'} AS pending_n FROM models m ${join}
+        const rows = await db.prepare(`SELECT m.*, ${waiting ? 'COALESCE(w.n, 0)' : 'NULL'} AS pending_n FROM models m ${join} ${parsed}
             WHERE m.provider_key = ? AND ${match}
-            ORDER BY CASE WHEN ${waiting ? 'COALESCE(w.n, 0) > 0' : 'FALSE'} THEN 0 WHEN ${closed} THEN 1 ELSE 2 END, m.model_key
-            LIMIT ? OFFSET ?`).all(...(waiting ? [provider] : []), provider, ...matchArgs, ...kinds, limit, (at - 1) * limit);
+            ORDER BY CASE WHEN ${waiting ? 'COALESCE(w.n, 0) > 0' : 'FALSE'} THEN 0 ${routed(byRoute.closed, 1)}${routed(byRoute.live, 2)}WHEN ${closed} THEN 1 ELSE 2 END, m.model_key
+            LIMIT ? OFFSET ?`).all(...(waiting ? [provider] : []), provider, ...matchArgs, ...routedArgs, ...kinds, limit, (at - 1) * limit);
         return { rows: (rows || []).map((r) => ({ model: decodeModel(r), pending: waiting ? Number(r.pending_n) || 0 : null })), total, found, page: at, pages };
     }
     async function upsertModel(input, { actor = 'system', trace = null } = {}) {
