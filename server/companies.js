@@ -136,8 +136,9 @@ function merge(a, b) {
 function says(kind, f) {
     if (kind === 'own') return 'OpenVibe runs it on its own machines: what you send does not leave them.';
     const head = kind === 'community' ? 'A person\'s machine on the network runs it and sees what you send. ' : '';
-    const where = REGIONS[f.region] && f.keeps.answer !== 'no' ? ` It keeps it in ${REGIONS[f.region]}.` : '';
-    if (f.keeps.answer === 'unknown' && f.trains.answer === 'unknown') return `${head}We don't know if it keeps what you send or trains on it.${where}`;
+    // Where it is kept is said only of a company that says it keeps it: "we don't know if it keeps it" and "it keeps it in …" never stand together.
+    const where = REGIONS[f.region] && f.keeps.answer === 'yes' ? ` It keeps it in ${REGIONS[f.region]}.` : '';
+    if (f.keeps.answer === 'unknown' && f.trains.answer === 'unknown') return `${head}We don't know if it keeps what you send or trains on it.`;
     const keeps = f.keeps.answer === 'no' ? 'Keeps nothing you send'
         : f.keeps.answer === 'unknown' ? 'We don\'t know if it keeps what you send'
             : f.keeps.days ? `Keeps what you send for ${f.keeps.days} day${f.keeps.days === 1 ? '' : 's'}`

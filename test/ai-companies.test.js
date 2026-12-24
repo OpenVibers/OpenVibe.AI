@@ -223,6 +223,7 @@ t.test('what the companies\' own pages answer, read 12-23, with the page; what t
     // Half known: what the page says is said, and only the other half is "we don't know".
     const half = (data_policy) => companiesFrom({ providers: [{ key: 'half', display_name: 'Half Co', kind: 'openai', status: 'active', auth_mode: 'none', capabilities: ['chat'], metadata: { data_policy } }], env: {} })[0];
     assert.strictEqual(half({ trains: false }).says, 'We don\'t know if it keeps what you send, and does not train on it.');
+    assert.deepStrictEqual([half({ region: 'singapore' }).says, half({ trains: true, region: 'china' }).says], ['We don\'t know if it keeps what you send or trains on it.', 'We don\'t know if it keeps what you send, and trains on it.'], 'a place is named only when it is said to be kept');
     assert.deepStrictEqual([half({ retention_days: 30, region: 'eu' }).says, half({ retention_days: 30 }).trains.answer], ['Keeps what you send for 30 days, and we don\'t know if it trains on it. It keeps it in the European Union.', 'unknown']);
 });
 
