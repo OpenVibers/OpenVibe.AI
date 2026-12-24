@@ -99,6 +99,16 @@ function pausedUntil(circuit, now = Date.now()) {
     return Number(circuit.retry_at);
 }
 
+/**
+ * Whether a circuit is open for the provider's usage limit (its last words name the date access comes back), whether
+ * that date is still ahead or has passed. Such a limit stops the key, so it holds for every model of the provider.
+ */
+function datedLimit(circuit) {
+    if (!circuit || circuit.state === 'closed') return false;
+    const failureClass = circuit.failure_class || (circuit.exhausted_at ? 'balance' : null);
+    return failureClass === 'balance' && limitUntil({ message: String(circuit.last_error || '') }) != null;
+}
+
 /** A moment in plain words: "2027-01-01 00:00 UTC". */
 const whenOf = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
@@ -146,4 +156,4 @@ function offerStatus({ circuit = null, measured = null, now = Date.now() } = {})
     return { status: 'up', status_reason: null, status_since: null, status_class: null };
 }
 
-module.exports = { CLASSES, classifyFailure, detailOf, reasonForClass, circuitStatus, offerStatus, pausedUntil, whenOf, iso };
+module.exports = { CLASSES, classifyFailure, detailOf, reasonForClass, circuitStatus, offerStatus, pausedUntil, datedLimit, whenOf, iso };

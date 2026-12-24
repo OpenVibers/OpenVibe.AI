@@ -118,7 +118,8 @@ function wordsOf(err) {
 const LIMIT_RE = /reached\s+(your|its|the)\s+(specified\s+)?(workspace\s+|organi[sz]ation\s+|monthly\s+)?(api\s+)?(usage|spend(ing)?)\s+limits?|regain\s+access|(usage|spend(ing)?)\s+limits?\s+(has\s+been\s+|have\s+been\s+)?(reached|exceeded)/i;
 const QUOTA_RE = /quota\s+(has\s+been\s+)?(exceeded|reached|used\s+up)|(exceeded|reached|used\s+up)\s+(your|its|the)\s+([a-z]+\s+){0,2}quota/i;
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-const DATE_RE = /\b(\d{4})-(\d{2})-(\d{2})(?:(?:T|\s+at\s+|\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?)?/;
+// A date glued to a name is part of that name (gpt-4o-2024-08-06), and one after "version" names an API version: neither says when access returns.
+const DATE_RE = /(?<![\w.:/-])(?<!version\s{1,3})(\d{4})-(\d{2})-(\d{2})(?:(?:T|\s+at\s+|\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?)?/;
 const WORD_DATE_RE = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?:,?\s+(?:at\s+)?(\d{1,2}):(\d{2}))?/i;
 
 /**

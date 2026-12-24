@@ -31,7 +31,7 @@ const placement = require('openvibe-sdk/placement');
 const contracts = require('openvibe-contracts');
 const { AiError, providerSecret, sha256 } = require('../util');
 const { retryable, sleep, ProviderError, schemaInstruction, insufficientBalance } = require('./common');
-const { classifyFailure, reasonForClass, circuitStatus, offerStatus, pausedUntil, whenOf, iso } = require('./failure');
+const { classifyFailure, reasonForClass, circuitStatus, offerStatus, pausedUntil, datedLimit, whenOf, iso } = require('./failure');
 const { createOwnerNotifier } = require('./owner-notify');
 const { sourcesOf, ceilingOf, allowsProvider, allowsCommunity } = require('../free-tier');
 const { isRoutingExcludedModel } = require('./pool-providers');
@@ -303,8 +303,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     const probesInFlight = new Set();
     const legacyProbeKey = (key) => `${key}\0`;
     const offerProbeKey = (key, model) => `${key}\0model\0${String(model || '')}`;
+    // A usage limit stops the key: once its date has passed, one call at a time (whichever model makes it) learns
+    // whether the key works again.
+    const limitProbeKey = (key) => `${key}\0limit`;
     function releaseProbe(holder) {
         if (holder.key) { probesInFlight.delete(holder.key); holder.key = null; }
+        if (holder.limit) { probesInFlight.delete(holder.limit); holder.limit = null; }
     }
     let localActive = 0;
     // Work only the local model may do waits its turn (2026-12-06): private data has nowhere else to go, and another model's vectors cannot be
@@ -765,9 +769,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return legacy ? legacyView(legacy) : { ...CLOSED, provider_key: key, status: 'up', status_reason: null, status_since: null, circuits: [] };
     }
 
-    async function recordSuccess(key, model = '', { stamp } = {}) {
+    async function recordSuccess(key, model = '', { stamp, sentAt = null } = {}) {
         const modelKey = String(model || '');
         const row = await getCircuit.get(key, modelKey);
+        const sent = sentAt == null ? null : Number(sentAt);
+        // A call sent before the provider said the account cannot pay (or its usage limit) answered late: it says nothing
+        // about now, so the pause stays as it is and the owner is not told again when the next call reopens it.
+        if (row && row.state === 'open' && row.failure_class === 'balance' && sent != null && Number(row.opened_at) > sent) {
+            countAnswer(key, modelKey, false);
+            return;
+        }
         const wasOpen = row && row.state && row.state !== 'closed';
         if (wasOpen) await registry.audit('system', 'provider.circuit_closed', 'provider', key, { metadata: { after_failures: Number(row.consecutive_failures) || 0, model: modelKey } });
         const current = stamp !== undefined ? stamp : await keyStamp(key);
@@ -777,6 +788,18 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             opened_at: null, retry_at: null, backoff_ms: 0, key_stamp: current,
             last_error: prev.last_error || null, last_success_at: clock.now(), last_failure_at: prev.last_failure_at || null, notified_at: null,
         });
+        // The key answered, so a usage limit it named on another of its models is over too (sent after that pause opened).
+        for (const other of await listCircuits.all(key)) {
+            if ((other.model_key || '') === modelKey || other.state !== 'open' || !datedLimit(other)) continue;
+            if (sent != null && Number(other.opened_at) > sent) continue;
+            await registry.audit('system', 'provider.circuit_closed', 'provider', key, { metadata: { after_failures: Number(other.consecutive_failures) || 0, model: other.model_key || '', by: modelKey } });
+            await putCircuit.run({
+                provider_key: key, model_key: other.model_key || '', state: 'closed', failure_class: null, consecutive_failures: 0,
+                opened_at: null, retry_at: null, backoff_ms: 0, key_stamp: other.key_stamp == null ? current : other.key_stamp,
+                last_error: other.last_error || null, last_success_at: other.last_success_at == null ? null : Number(other.last_success_at),
+                last_failure_at: other.last_failure_at == null ? null : Number(other.last_failure_at), notified_at: null,
+            });
+        }
         await syncProviderHealth(key);
         countAnswer(key, modelKey, false);
     }
@@ -1812,7 +1835,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // models are skipped too instead of each spending a call to hear the same answer.
         if (model !== undefined) {
             const all = await health(p.key, undefined, options);
-            if ((all.circuits || []).some((v) => v.paused_until)) return 'provider_paused';
+            const circuits = all.circuits || [];
+            if (circuits.some((v) => v.paused_until)) return 'provider_paused';
+            // The limit's date has passed but the key has not answered since: another model waits while it is still
+            // paused, and once the pause is over a single call at a time tries the key, whichever model it is for.
+            const mine = String(model || '');
+            if (circuits.some((v) => (v.model_key || '') !== mine && v.state === 'open' && datedLimit(v))) return 'provider_paused';
+            if (circuits.some((v) => v.state === 'half_open' && datedLimit(v))) {
+                const limit = limitProbeKey(p.key);
+                if (probesInFlight.has(limit)) return 'provider_paused';
+                if (probeHolder && !readOnly) { probesInFlight.add(limit); probeHolder.limit = limit; }
+            }
         }
         // During a legacy probe, the provider stays reserved even as it gains its
         // first per-model row. Other modern offers still have independent probes.
@@ -2816,7 +2849,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         : await costOnTier({ providerKey: c.provider, model: result.model || model, usage, tier: ranOn, p });
                     const cost = priced.cost;
                     statFor(c.provider).ok++;
-                    await recordSuccess(c.provider, model);
+                    await recordSuccess(c.provider, model, { sentAt: started });
                     if (ctx.logRequest) {
                         ctx.logRequest({
                             ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || result.vectors || result.segments || result.images || ''),

@@ -18,7 +18,7 @@ const observed = require('./observed');
 const privacy = require('./privacy');
 const traits = require('../providers/traits');
 const { allowsOffer } = require('../free-tier');
-const { offerStatus, pausedUntil } = require('../providers/failure');
+const { offerStatus, pausedUntil, datedLimit } = require('../providers/failure');
 
 const FAMILY_BY_PREFIX = [
     ['deepseek', 'DeepSeek'], ['qwen', 'Qwen'], ['qwq', 'Qwen'], ['kimi', 'Kimi'], ['moonshot', 'Kimi'],
@@ -177,7 +177,11 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
         // Measured failures are folded in below: over 5% of at least 10 requests in the last hour is degraded.
         const circuits = await db.prepare('SELECT * FROM provider_circuits').all().catch(() => []);
         const circuitBy = new Map((circuits || []).map((c) => [`${c.provider_key}/${c.model_key || ''}`, c]));
-        const pausedBy = new Map((circuits || []).filter((c) => pausedUntil(c, now)).map((c) => [c.provider_key, c]));
+        // A usage limit stops the key, as the router reads it (server/providers/index.js skipReason): while one offer's
+        // limit holds, before its date or in the pause after a probe that heard it again, the provider's offers are down.
+        const keyPaused = (c) => Boolean(pausedUntil(c, now)) || (c.state === 'open' && Number(c.retry_at) > now && datedLimit(c));
+        const pausedBy = new Map();
+        for (const c of (circuits || []).filter(keyPaused)) if (!pausedBy.has(c.provider_key) || pausedUntil(c, now)) pausedBy.set(c.provider_key, c);
         const healthRows = await db.prepare('SELECT provider_key, state, opened_at, exhausted_at FROM provider_health').all().catch(() => []);
         const healthByKey = new Map((healthRows || []).map((h) => [h.provider_key, h]));
         const hourAgo = new Date(now - 3600000).toISOString();
@@ -195,7 +199,7 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
             const key = `${providerKey}/${modelKey || ''}`;
             let circuit = circuitBy.get(key) || circuitBy.get(`${providerKey}/`) || null;
             // A usage limit with a date stops the provider's key, so every offer of that provider reads as paused.
-            if (!pausedUntil(circuit, now)) circuit = pausedBy.get(providerKey) || circuit;
+            if (!circuit || !keyPaused(circuit)) circuit = pausedBy.get(providerKey) || circuit;
             if (!circuit) {
                 const legacy = healthByKey.get(providerKey);
                 if (legacy && legacy.state && legacy.state !== 'closed') {

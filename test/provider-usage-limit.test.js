@@ -183,4 +183,94 @@ t.test('an attempt refused for the account is no sample of the model\'s uptime, 
     } finally { await h.stop(); }
 });
 
+t.test('a dated model name or API version in a per-minute quota is capacity, not a date the key comes back', () => {
+    const err = (status, message) => new ProviderError(message, { status, body: { error: { message } }, code: 'provider.http' });
+    for (const words of ['Quota exceeded for gpt-4o-2024-08-06. Please retry in 20s.', 'Quota exceeded under API version 2024-02-01 for this deployment; retry after 20 seconds.']) {
+        const said = err(429, words);
+        assert.strictEqual(limitUntil(said), null, words);
+        assert.strictEqual(classifyFailure(said).class, 'rate_limit', `${words}: one request moves on, nobody's offer is closed for an hour`);
+    }
+    assert.strictEqual(limitUntil(err(429, 'Daily quota exceeded. Access resumes on 2027-01-05.')), Date.UTC(2027, 0, 5), 'a date standing on its own still counts');
+});
+
+t.test('a call sent before the pause that answers late keeps the pause; after the date one call at a time tries the key, and its answer frees every model', async () => {
+    let release = null;
+    let mode = 'works';
+    let slowNext = false;
+    const seam = await seamServer(async (body) => {
+        if (slowNext) {
+            slowNext = false;
+            await new Promise((r) => { release = r; });
+            return { text: 'late', model: body.model, usage: { input: 1, output: 1 } };
+        }
+        if (mode === 'works') return { text: `from ${body.model}`, model: body.model, usage: { input: 1, output: 1 } };
+        return anthropicLimit;
+    });
+    const other = await seamServer(() => ({ text: 'from other', model: 'model-c', usage: { input: 3, output: 2 } }));
+    let now = Date.UTC(2026, 11, 18, 1, 39);
+    const heard = [];
+    const h = await boot({ clock: { now: () => now }, ownerNotify: async (x) => { heard.push(x); return true; }, env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '5' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
+    try {
+        await provider(h, { key: 'anth', base_url: seam.url });
+        await provider(h, { key: 'other', base_url: other.url });
+        await model(h, 'anth', 'sonnet');
+        await model(h, 'anth', 'haiku');
+        await model(h, 'other', 'model-c');
+        // haiku has answered before: it has a closed circuit of its own.
+        const haikuFirst = await route(h, { provider: 'anth', model: 'haiku' }, [{ provider: 'other', model: 'model-c' }]);
+        assert.strictEqual((await ask(h, haikuFirst)).provider, 'anth');
+        const r = await route(h, { provider: 'anth', model: 'sonnet' }, [{ provider: 'other', model: 'model-c' }]);
+
+        // A slow call is on its way when the next one hears the limit; the slow one answers after the pause opened.
+        mode = 'limit';
+        slowNext = true;
+        const slow = ask(h, r);
+        while (!release) await new Promise((res) => setImmediate(res));
+        now += 1000;
+        assert.strictEqual((await ask(h, r)).provider, 'other');
+        assert.strictEqual((await h.pool.health('anth', 'sonnet')).paused_until, '2027-01-01T00:00:00.000Z');
+        release();
+        assert.strictEqual((await slow).provider, 'anth', 'the slow call still delivers its answer');
+        const held = await h.pool.health('anth', 'sonnet');
+        assert.strictEqual(held.state, 'open', 'an answer to a call sent before the pause does not lift it');
+        assert.strictEqual(held.paused_until, '2027-01-01T00:00:00.000Z');
+        now += 60000;
+        const before = seam.calls;
+        assert.strictEqual((await ask(h, r)).provider, 'other');
+        assert.strictEqual(seam.calls, before, 'the paused key is not called again');
+        assert.strictEqual(heard.length, 1, 'the owner hears it once, not again on every reopening');
+
+        // The date passes while the key is still limited: four requests at once spend one call between both models.
+        const both = await route(h, { provider: 'anth', model: 'sonnet' }, [{ provider: 'anth', model: 'haiku' }, { provider: 'other', model: 'model-c' }]);
+        now = JAN1 + 1000;
+        const atDate = seam.calls;
+        const logs = [];
+        const four = await Promise.all([ask(h, both, logs), ask(h, both, logs), ask(h, both, logs), ask(h, both, logs)]);
+        for (const out of four) assert.strictEqual(out.provider, 'other');
+        assert.strictEqual(seam.calls, atDate + 1, `one call tries the key after its date: ${logs.filter((e) => e.provider_key === 'anth').map((e) => `${e.model_key}:${e.skip_reason || e.status}`).join(' ')}`);
+        // It said the limit again with its date now past: an hour of our own, and the key's other model waits it out too.
+        const again = await h.pool.health('anth', 'sonnet');
+        assert.strictEqual(again.state, 'open');
+        assert.strictEqual(again.retry_at, now + HOUR);
+        const skipped = [];
+        await ask(h, (await route(h, { provider: 'anth', model: 'haiku' }, [{ provider: 'other', model: 'model-c' }])), skipped);
+        assert.strictEqual(seam.calls, atDate + 1, 'haiku is not called while the key is paused');
+        assert.ok(skipped.some((e) => e.model_key === 'haiku' && e.skip_reason === 'provider_paused'));
+        const catalog = await request(h.base, 'GET', '/api/v1/exchange/catalog');
+        assert.strictEqual(catalog.status, 200, catalog.text);
+        const haikuOffer = catalog.body.models.find((m) => m.slug === 'anth/haiku').offers.find((o) => o.provider === 'anth');
+        assert.strictEqual(haikuOffer.status, 'down', 'the catalog says what the router does');
+
+        // The hour passes and the key works: haiku's call answers, and sonnet is free at once, not after a probe of its own.
+        mode = 'works';
+        now += HOUR + 1000;
+        const haikuAgain = await route(h, { provider: 'anth', model: 'haiku' }, [{ provider: 'other', model: 'model-c' }]);
+        assert.strictEqual((await ask(h, haikuAgain)).provider, 'anth');
+        assert.strictEqual((await h.pool.health('anth', 'sonnet')).state, 'closed', 'the key answered, so its limit is over for every model');
+        const many = await Promise.all([ask(h, haikuAgain), ask(h, haikuAgain), ask(h, haikuAgain)]);
+        for (const out of many) assert.strictEqual(out.provider, 'anth', 'a key that works again is not held to one call at a time');
+    } finally { await h.stop(); await seam.close(); await other.close(); }
+});
+
 t.run();
