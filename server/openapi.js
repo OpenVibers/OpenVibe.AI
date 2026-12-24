@@ -1188,6 +1188,23 @@ route('get', '/actions', {
     responses: { 200: json('common.action-list-result@1', { type: 'object', required: ['items'], properties: { items: arrayOf(ref('ActionItem')) } }), ...errors([400, 401, 403, 429]) },
 });
 
+// ── The resource index (ADR-048, plan 212) ───────────────────────────────────────────────────
+route('get', '/resources', {
+    operationId: 'listResources', summary: 'AI\'s resource index: every batch as ai.batch metadata', tags: ['batches'], security: SERVICE,
+    description: 'ai.resource.read (first-party service; OpenVibe.Services). A page of common.resource-summary@1 (common.resource-list-result@1): kind ai.batch, the bat_ id, its size as the name, its status as the state, its owner, and an app\'s project_id. Never a prompt, an answer, a model or a price. An unknown kind matches nothing.',
+    parameters: [
+        query('project', str({ pattern: '^prj_[0-9A-HJKMNP-TV-Z]{26}$' })), query('owner', str(), 'usr_ or app_ id, or a service id'),
+        query('kind', str()), query('cursor', str(), 'next_cursor of the previous page'), query('limit', integer({ minimum: 1, maximum: 1000 })),
+    ],
+    responses: { 200: json('common.resource-list-result@1', { type: 'object', required: ['resources', 'next_cursor'], properties: { resources: arrayOf({ type: 'object' }), next_cursor: { type: ['string', 'null'] } } }), ...errors([400, 401, 403]) },
+});
+route('get', '/resources/{ovrn}', {
+    operationId: 'getResource', summary: 'One resource by its OVRN: always 404, since a batch has no OVRN', tags: ['batches'], security: SERVICE,
+    description: 'ai.resource.read. A bat_ id is not a ULID, so no batch carries an OVRN and every name answers 404.',
+    parameters: [path('ovrn', str())],
+    responses: { 404: problem, ...errors([401, 403]) },
+});
+
 // ── People's own controls (2026-11-11) ───────────────────────────────────────────────────────
 const layoutPart = {
     type: 'object', additionalProperties: false, required: ['id', 'visible', 'place', 'style', 'bindings'],

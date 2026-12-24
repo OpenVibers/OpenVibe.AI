@@ -18,6 +18,7 @@
 const { IMAGE, MEDIA_REF, SOURCES } = require('./common-schemas');
 const { heroActivitiesSchema } = require('./hero-activities');
 const VIEWER_V3 = require('./viewer-plan-v3');
+const { sceneTagProperties } = require('./scene-tags');
 
 const ROLES = ['chat', 'vision', 'director', 'summary', 'legacy'];
 const LANG = { type: 'string', pattern: '^(auto|[a-z]{2})$' };
@@ -363,7 +364,7 @@ const structured = [
     {
         key: 'live.stream.describe_frame', name: 'Describe a live-stream frame (moment detection)', namespace: 'live',
         input_schema: TEXT_OUT({ image: IMAGE, sources: SOURCES(0, 5) }, ['image']),
-        output_schema: TEXT_OUT({ description: STR(400), tags: { type: 'array', items: STR(200), maxItems: 6 }, worthy: { type: 'boolean' }, title: STR(80) }, ['description', 'tags', 'worthy', 'title']),
+        output_schema: TEXT_OUT({ description: STR(400), tags: { type: 'array', items: STR(200), maxItems: 6 }, worthy: { type: 'boolean' }, title: STR(80), ...sceneTagProperties }, ['description', 'tags', 'worthy', 'title']),
         steps: [{ kind: 'llm', template: 'live.stream.describe_frame', operation: 'generate', output: 'text', image: 'image', image_max_width: 768, postprocess: 'live.stream.describe_frame', params: { max_tokens: 240 } }],
         cache_mode: 'none',
     },

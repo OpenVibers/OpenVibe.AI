@@ -56,9 +56,25 @@ const rates = require('./rate-cards');
 const tiers = require('./tiers');
 const traits = require('./traits');
 const latency = require('../latency');
+const { tokensAbout } = require('./spend-cap');
+const usageParser = require('./usage');
+/**
+ * The first-answer limit (server/providers/slow-offers.js): aborts the attempt after `ms` unless cleared, which the first
+ * streamed delta does. The caller's own signal still cancels it. → { signal, fired, clear() }
+ */
+function firstAnswerCut(ms, outer) {
+    const ctl = new AbortController();
+    const cut = { fired: false, signal: outer ? AbortSignal.any([outer, ctl.signal]) : ctl.signal, clear: () => clearTimeout(timer) };
+    const timer = setTimeout(() => { cut.fired = true; ctl.abort(); }, ms);
+    if (timer.unref) timer.unref();
+    return cut;
+}
+/** How an attempt ends without the provider ever saying what it billed. */
+const LOST = new Set(['provider.timeout', 'provider.unreachable', 'provider.stream_broken', 'provider.cancelled']);
 const { detectTask, capabilitiesOf, hardNeeds, rank, reasonFor, workKind, leadingText, preferredTarget, preferMatches } = require('./task');
 const modelCatalog = require('./model-catalog');
 const { createWarmCache } = require('./warm-cache');
+const { createSlowOffers } = require('./slow-offers');
 const { createProviderMetrics } = require('./metrics');
 const { createVariantEvidence } = require('./bench-variant');
 const { createRoutingEvidence, POLICIES: EVIDENCE_POLICIES } = require('./evidence');
@@ -768,6 +784,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         });
         await syncProviderHealth(key);
         countAnswer(key, modelKey, false);
+        slowOffers.answered(key, modelKey);
     }
 
     // ── The empty-answer breaker (plan §V.1 item 6a: "above 20% empty answers in 15 minutes a model leaves the route
@@ -778,6 +795,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     // 'empty', and the owner hears it once. In memory per process: a restart starts the window again.
     const EMPTY_WINDOW_MS = 15 * 60000, EMPTY_MIN_ANSWERS = 10, EMPTY_RATE = 0.2, EMPTY_OFF_MS = 60 * 60000;
     const answerWindows = new Map();   // provider|model → [{ at, empty }]
+    // Offers too slow for a person who waits, and real timeouts in a row (server/providers/slow-offers.js).
+    const slowOffers = createSlowOffers({ clock, limitMs: () => config.routing && config.routing.firstAnswerMs });
     /** Counts one answer; → { answers, empty } when this one put the offer past the rate, else null. */
     function countAnswer(key, model, empty) {
         const k = `${key}|${model || ''}`, now = clock.now();
@@ -817,6 +836,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const failure = classifyFailure(err);
         if (!failure) return null;
         const now = clock.now();
+        // Real timeouts in a row (never our own first-answer cut, which does not come here): past the threshold the
+        // offer rests for timeoutRestMs instead of the first 30 s pause. Any other failure ends the run.
+        const timeoutsInRow = err && err.code === 'provider.timeout' ? slowOffers.timedOut(key, String(model || '')) : (slowOffers.answered(key, String(model || '')), 0);
         // Our own policy refusing an answer is not the provider failing: it produced one.
         const counts = err && err.code !== 'policy.floor_refused';
         if (counts) await putFailureCount.run({ provider_key: key, failure_class: failure.class, updated_at: now });
@@ -872,6 +894,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const initial = config.breaker.transientBackoffMs;
             const max = config.breaker.transientMaxMs;
             backoff = wasOpen ? Math.min(max, Math.max(initial, (Number(row.backoff_ms) || initial) * 2)) : initial;
+            const rest = Number(config.breaker.timeoutRestMs) || 0;
+            if (!wasOpen && timeoutsInRow >= config.breaker.failureThreshold && rest > backoff) backoff = Math.min(max, rest);
             openedAt = wasOpen && !probing && row.opened_at ? Number(row.opened_at) : now;
             retryAt = now + backoff;
         }
@@ -1087,6 +1111,25 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * A tier nobody priced is priced at the standard rate. The network never claims a saving it cannot
      * see: a provider that does not say which tier it served is priced at the list price.
      */
+    /**
+     * What an attempt that gave no usable answer cost, told to ctx.onFailedSpend({ cost_usd, unresolved, provider, model }).
+     * The provider's own count when it had answered (nothing in it, a refused answer), or had one answer billed before it was
+     * asked again (usageSoFar). A refusal or an error of the provider's costs nothing, nor does a request that never left.
+     * One that ended with no count (the caller left, it took too long, the line broke) may still be billed: `unresolved`,
+     * with what it had read as the estimate; a spend cap books the most it could cost instead (providers/spend-cap.js).
+     */
+    async function failedSpend(ctx, { p, c, model, sent, answered, err }) {
+        try {
+            if (!p || isFreeProvider(p)) return;
+            const told = answered && answered.usage && (answered.usage.input || answered.usage.output || answered.usage.reasoning) ? answered.usage : null;
+            const unresolved = !told && (Boolean(answered) || (Boolean(ctx.signal && ctx.signal.aborted) || LOST.has(err && err.code)) && !(err && err.notSent));
+            const read = Array.isArray(sent.input) ? sent.input.join(' ') : `${(sent.system || []).map((x) => x.text).join('')}${JSON.stringify(sent.messages || [])}`;
+            const usage = told || usageParser.addUsage(err && err.usageSoFar, unresolved ? { input: tokensAbout(read) + (sent.image ? 1000 : 0), output: 0, cached: 0 } : null);
+            if (!usage) return;
+            const { cost } = await costOnTier({ providerKey: c.provider, model: (answered && answered.model) || model, usage, tier: 'standard', p });
+            if (cost > 0 || unresolved) ctx.onFailedSpend({ cost_usd: cost, ...(unresolved ? { unresolved: true } : {}), provider: c.provider, model });
+        } catch (e) { log.warn(`[ai] what a failed attempt cost could not be told: ${e.message}`); }
+    }
     async function costOnTier({ providerKey, model, usage, tier, p }) {
         const cards = await rateCardsFor(providerKey, model);
         if (!cards) return { cost: 0, standard: 0, saved: 0 };
@@ -1112,17 +1155,68 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
 
     // ── Provider state: platform.provider-state@1 per provider, from usage_daily and the breaker ──
-    const getPeriodUsage = db.prepare(`SELECT day, model_key, SUM(tokens_in)::bigint AS tokens_in, SUM(tokens_out)::bigint AS tokens_out, SUM(tokens_cached)::bigint AS tokens_cached
-        FROM usage_daily WHERE provider_key = ? AND day >= ? GROUP BY day, model_key`);
+    // One read for every candidate per placement, each provider bounded in SQL by its own cards' first day (the
+    // keys and days are paired arrays), so a no-reset card's long window never widens a day or month candidate's
+    // scan; providerState then trims each metric to its own card's period, so sharing the read changes no total.
+    const getPeriodUsage = db.prepare(`SELECT u.provider_key, u.day, u.model_key, SUM(u.tokens_in)::bigint AS tokens_in, SUM(u.tokens_out)::bigint AS tokens_out, SUM(u.tokens_cached)::bigint AS tokens_cached
+        FROM unnest(?::text[], ?::text[]) AS b(provider_key, since)
+        JOIN usage_daily u ON u.provider_key = b.provider_key AND u.day >= b.since
+        GROUP BY u.provider_key, u.day, u.model_key`);
+    // Plan 241 (next): the usage placement reads, kept a short while in memory so routing decisions close together do
+    // not reread it. An entry is keyed by its provider AND the period start it was read from (the cards' first day, or
+    // the free allowance's), so another period never reuses it and each card still trims to its own period. A run's
+    // recorded usage clears it (quotas.account() calls forgetUsage), and a read that started before that clear is not
+    // kept. Off unless AI_ROUTING_USAGE_CACHE_MS is above zero.
+    const USAGE_CACHE_MAX = 2000;
+    const usageCache = new Map();
+    let usageGeneration = 0;
+    const usageCacheMs = () => Math.max(0, Number(config.routing && config.routing.usageCacheMs) || 0);
+    function cachedUsage(key) {
+        const ttl = usageCacheMs();
+        const hit = ttl ? usageCache.get(key) : undefined;
+        if (!hit) return undefined;
+        const age = clock.now() - hit.at;
+        if (age < 0 || age >= ttl) { usageCache.delete(key); return undefined; }
+        return hit.value;
+    }
+    function keepUsage(key, value, generation) {
+        if (!usageCacheMs() || generation !== usageGeneration) return;
+        if (usageCache.size >= USAGE_CACHE_MAX) usageCache.clear();
+        usageCache.set(key, { at: clock.now(), value });
+    }
+    /** Drop every cached usage total: a run's usage was just recorded. */
+    function forgetUsage() {
+        usageGeneration++;
+        usageCache.clear();
+    }
+
     /** One state per provider over the cards the plan uses (cards: { provider: [card, ...] }); each card counts its own period. */
     async function providerStates(cardsByProvider, { readOnly = false } = {}) {
         const now = clock.now();
+        const keys = Object.keys(cardsByProvider);
+        const rowsOf = new Map(keys.map(key => [key, []]));
+        if (keys.length) {
+            const since = keys.map(key => rates.usageSince(cardsByProvider[key], now));
+            const cacheKey = (i) => `state\u0000${keys[i]}\u0000${since[i]}`;
+            const read = [];
+            keys.forEach((key, i) => {
+                const hit = cachedUsage(cacheKey(i));
+                if (hit) rowsOf.set(key, hit.slice());
+                else read.push(i);
+            });
+            if (read.length) {
+                const generation = usageGeneration;
+                for (const r of await getPeriodUsage.all(read.map(i => keys[i]), read.map(i => since[i]))) {
+                    const list = rowsOf.get(r.provider_key);
+                    if (list) list.push({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) });
+                }
+                for (const i of read) keepUsage(cacheKey(i), rowsOf.get(keys[i]).slice(), generation);
+            }
+        }
         const out = [];
         for (const [key, cards] of Object.entries(cardsByProvider)) {
-            const usageRows = (await getPeriodUsage.all(key, rates.usageSince(cards, now)))
-                .map(r => ({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) }));
             const p = await registry.getProvider(key);
-            out.push(rates.providerState({ provider: key, cards, usageRows, breaker: (await health(key, undefined, { readOnly })).state, reserve: p && p.metadata ? p.metadata.reserve : null, now }));
+            out.push(rates.providerState({ provider: key, cards, usageRows: rowsOf.get(key), breaker: (await health(key, undefined, { readOnly })).state, reserve: p && p.metadata ? p.metadata.reserve : null, now }));
         }
         return out;
     }
@@ -1242,9 +1336,15 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     async function allowanceUsed(providerKey, record) {
         try {
             const since = traits.allowancePeriodStart(record, clock.now());
+            const key = `allowance\u0000${providerKey}\u0000${since || ''}`;
+            const hit = cachedUsage(key);
+            if (hit !== undefined) return hit;
+            const generation = usageGeneration;
             const row = since ? await getAllowanceUsage.get(providerKey, since)
                 : await db.prepare('SELECT COALESCE(SUM(tokens_in + tokens_out), 0)::bigint AS t FROM usage_daily WHERE provider_key = ?').get(providerKey);
-            return Number((row && row.t) || 0);
+            const used = Number((row && row.t) || 0);
+            keepUsage(key, used, generation);
+            return used;
         } catch { return 0; }
     }
     /** The request's latency class, as the router will use it. */
@@ -2434,6 +2534,24 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         }
         // The plan ends here, before any candidate is tried: no provider request, no request-log row, no hold.
         if (ctx.planOnly) return { planOnly: true, order: await planOrder(list, explain, ranked), explain, maxAttempts };
+        // A person who waits (an interactive run the router may move on) is not kept on one slow model: is there a later
+        // offer that may still take this run? Read-only, the same checks the loop makes first (12-23, Gemma 4 on Gemini).
+        // A route that outlasts the provider's timeout (an image, space.build, wiki.write) takes its time by design.
+        const quick = operation !== 'image' && !(route.options && route.options.outlast_provider_timeout);
+        const personWaits = quick && latencyClass === latency.DEFAULT && !exact;
+        const anotherCanAnswer = async (i) => {
+            if (!personWaits || attemptsMade >= maxAttempts) return false;
+            try {
+                for (const other of list.slice(i + 1)) {
+                    const next = await adapter(other.provider);
+                    const r = next && next.record;
+                    if (!r || (freeSources && !allowsProvider(other.provider, r, freeSources))) continue;
+                    if (isLocalModel(r) && !localCanServe(route, operation, req)) continue;
+                    if (!await skipReason(r, next.adapter, features, other.model || r.default_model || null, { readOnly: true })) return true;
+                }
+            } catch (err) { log.warn(`[ai] could not tell whether another offer can answer: ${String(err && err.message || err).slice(0, 160)}`); }
+            return false;   // unknown is no: the offer keeps its whole time, as before
+        };
         candidate:
         for (let i = 0; i < list.length; i++) {
             const c = list[i];
@@ -2578,6 +2696,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const cap = (outlast || waiting) ? Math.max(own, Number(route.timeout_ms) || 0, room, operation === 'image' ? 600000 : 0) : (own || 600000);
             const timeoutMs = Math.max(1000, Math.min(req.timeoutMs || route.timeout_ms || own || DEFAULT_PROVIDER_TIMEOUT_MS, cap));
             const retries = ordered ? 0 : config.providerRetries;
+            // An offer measured slow gets a short first answer when a person waits and another model can take the run.
+            const firstAnswerMs = personWaits && slowOffers.slow(c.provider, model) && slowOffers.limit() < timeoutMs
+                && await anotherCanAnswer(i) ? slowOffers.limit() : 0;
             // BA1: the tier this candidate runs on. A background run asks for the cheaper tier the
             // provider sells. A refusal of that tier (a Flex tier with no capacity, or a model that does
             // not serve it) sends the same run once more on the standard tier: the refusal is counted and
@@ -2597,6 +2718,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const started = clock.now();
                 const t0 = Date.now();
                 attemptStart = t0;
+                let sent = null, answered = null;   // for what a failed attempt cost (ctx.onFailedSpend)
+                let cut = null;                       // the first-answer limit of a slow offer while a person waits
                 // The disclosure is known before the call starts, so a streamed answer can carry it as its first
                 // SSE comment without waiting for the run to finish (server/api/{openai,messages}.js).
                 const attemptFacts = await modelCatalog.facts({
@@ -2644,6 +2767,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const localMax = Math.max(1, (config.localLlm && config.localLlm.maxTokens) || 512);
                     callReq = { ...callReq, maxTokens: Math.min(Number(callReq.maxTokens) || localMax, localMax) };
                 }
+                // A hard limit (a spend cap, providers/spend-cap.js): the provider is asked for no more tokens than were paid
+                // for, its thinking included, and the adapter adds no room of its own nor asks again with more.
+                if (routed && routed.hard && Number.isSafeInteger(Number(callReq.maxTokens)) && Number(callReq.maxTokens) >= 1) callReq = { ...callReq, hardMaxTokens: Number(callReq.maxTokens) };
                 // The service tier travels with the request (BA1): a Flex tier is slower and cheaper.
                 if (askedTier === 'flex') callReq = { ...callReq, serviceTier: 'flex' };
                 // OpenRouter's provider routing, from the offer's own settings (only/order/sort, max_price,
@@ -2657,7 +2783,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     // too-slow tier gives way to the standard one in time (ctx.flexBudgetMs, server/runs.js).
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
                     const attemptTimeout = flexCapped ? Math.max(1000, Math.min(timeoutMs, Number(ctx.flexBudgetMs))) : timeoutMs;
-                    const result = await fn({ ...callReq, ...(onDelta ? { onDelta } : {}), model, signal: ctx.signal, timeoutMs: attemptTimeout });
+                    sent = callReq;
+                    cut = firstAnswerMs ? firstAnswerCut(firstAnswerMs, ctx.signal) : null;
+                    const attemptDelta = cut && onDelta ? (d) => { cut.clear(); onDelta(d); } : onDelta;
+                    const result = await fn({ ...callReq, ...(attemptDelta ? { onDelta: attemptDelta } : {}), model, signal: cut ? cut.signal : ctx.signal, timeoutMs: attemptTimeout });
+                    if (cut) cut.clear();
+                    answered = result;
                     if (operation === 'embed' && (!Array.isArray(result.vectors) || result.vectors.length !== req.input.length
                         || result.vectors.some(v => !Array.isArray(v) || !v.length || v.some(n => typeof n !== 'number' || !Number.isFinite(n)))))
                         throw new ProviderError('embedding response has invalid vectors', { code: 'provider.output' });
@@ -2674,6 +2805,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     }
                     if (uncensored) { result.policy = 'uncensored'; result.label = tier.LABEL; }
                     const latency = Date.now() - t0;
+                    if (quick) slowOffers.note(c.provider, model, latency);
                     const usage = result.usage || { input: 0, output: 0, cached: 0 };
                     await recordEvidence({ provider: c.provider, model, ok: true, timeout: false, ttftMs, latencyMs: latency,
                         outputTokens: usage.output || 0, inputTokens: usage.input || 0, cachedTokens: usage.cached || 0 });
@@ -2730,8 +2862,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (wantedTier !== 'standard') explain.requested_tier = wantedTier;
                     if (priced.saved > 0) explain.saved_usd = priced.saved;
                     return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage, cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
-                } catch (err) {
+                } catch (caught) {
+                    let err = caught;
+                    // Our own first-answer limit ended the attempt (not the caller): a timeout the next model answers past.
+                    if (cut) {
+                        cut.clear();
+                        if (cut.fired && !(ctx.signal && ctx.signal.aborted)) err = Object.assign(new ProviderError(`no first answer within ${Math.round(firstAnswerMs / 1000)}s while a person waits; the next model answers`, { code: 'provider.timeout' }), { firstAnswerCut: true });
+                    }
+                    if (quick && err && err.code === 'provider.timeout') slowOffers.note(c.provider, model, Infinity);
                     lastErr = err;
+                    if (sent && typeof ctx.onFailedSpend === 'function') await failedSpend(ctx, { p, c, model, sent, answered, err });
                     if (ctx.signal && ctx.signal.aborted) {
                         if (ctx.logRequest) ctx.logRequest({ ...base, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });
                         throw new AiError(409, 'run.cancelled', 'run was cancelled');
@@ -2767,6 +2907,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         log.warn(`[ai] ${c.provider}: ${why}; the same run goes again on the standard tier`);
                         continue;
                     }
+                    // A person who waits is not kept on a model that just timed out: the next one answers instead of a retry.
+                    if (err && err.code === 'provider.timeout' && (err.firstAnswerCut || await anotherCanAnswer(i))) break;
                     if (attempt < retries && !insufficientBalance(err) && retryable(err) && !(operation === 'image' && err.code === 'provider.timeout')) { attempt += 1; await sleep(config.retryDelayMs + Math.floor(Math.random() * Math.min(700, config.retryDelayMs)), ctx.signal).catch(() => {}); continue; }
                     break;
                 }
@@ -2778,7 +2920,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             if (lastErr && lastErr.code === 'media.unreadable') unreadable = lastErr;
             // classifyFailure decides what a failure means: balance/auth open at once, a run of transient
             // failures opens for a doubling backoff, a 429 or a malformed request never opens a circuit.
-            const failedAs = await recordFailure(c.provider, model, lastErr);
+            // Our own cut says the offer is slow for a person, not that it is down: no circuit, background runs keep it.
+            const failedAs = lastErr && lastErr.firstAnswerCut ? { ...classifyFailure(lastErr), opened: false } : await recordFailure(c.provider, model, lastErr);
             tried.push({ provider: c.provider, error: String(lastErr && lastErr.message || lastErr).slice(0, 200), error_class: failedAs && failedAs.class });
             attempts.push({ key: 'openvibe', provider: c.provider, model: lastErr && lastErr.model || model, why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: lastErr && lastErr.code === 'provider.timeout' ? 'timeout' : 'failed', error: String(lastErr && lastErr.message || lastErr).slice(0, 300), error_class: failedAs && failedAs.class });
             log.warn(`[ai] ${operation} via ${c.provider}/${model || '-'} failed: ${lastErr && lastErr.message}`);
@@ -2817,7 +2960,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, stats, statFor, candidates, machines, routingEvidence };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, stats, statFor, candidates, machines, routingEvidence };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

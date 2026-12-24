@@ -72,7 +72,7 @@ function estimatePercentile(hist, q) {
     return LATENCY_BUCKETS_MS[LATENCY_BUCKETS_MS.length - 1];
 }
 
-function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAllowance = null, tiers = null } = {}) {
+function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAllowance = null, tiers = null, onUsage = null } = {}) {
     const nowSec = () => Math.floor(clock.now() / 1000);
     const windowStart = (w, t = nowSec()) => Math.floor(t / WINDOWS[w]) * WINDOWS[w];
 
@@ -356,6 +356,8 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
             }
             await recordStats(day, attempts);
         });
+        // usage_daily changed: whoever keeps usage totals in memory (the router's placement, plan 241) drops them.
+        if (writeUsage && typeof onUsage === 'function') { try { onUsage(); } catch { /* a cache, never the run */ } }
         if (tiers && hold) {
             // Confirmed unbilled (10:40): nothing reached a billable provider call, so the
             // hold goes back (release) instead of committing a zero settle that keeps the
