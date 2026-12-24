@@ -53,7 +53,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     const publicCorsPaths = new Set(['/stats', '/release.json']);
     // The creation catalogue is public data for every origin: an app or a page may read it without a
     // token, so it answers `*` rather than the exact-origin list above.
-    const openCorsPaths = new Set(['/api/v1/creations', '/api/v1/creations.md', '/api/v1/decisions/models']);
+    const openCorsPaths = new Set(['/api/v1/creations', '/api/v1/creations.md', '/api/v1/decisions/models', '/api/v1/ai-companies']);
     const corsOrigins = new Set((config.cors && config.cors.origins) || []);
     app.use((req, res, next) => {
         if (openCorsPaths.has(req.path)) {
@@ -130,6 +130,9 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     };
     app.get('/api/v1/creations', sendCreations(false));
     app.get('/api/v1/creations.md', sendCreations(true));
+    // The AI companies OpenVibe sends work to now (server/companies.js): public, cached for five minutes, read by
+    // Network's /privacy and the shared How it works page. No key, price, spend or internal name leaves it.
+    app.get('/api/v1/ai-companies', require('./companies').companiesRoute({ registry, env, clock, log }));
     // The public price table (plan §AB.10, §AB.17): what a GPU hour and an agent desktop cost, read from the
     // providers themselves. Cached for an hour; no token, and nothing here spends anything.
     app.use('/api/v1/prices', require('./api/prices').pricesRouter({ settings, gpuMarket, fetchImpl, clock, log }));
@@ -188,6 +191,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     if (webhooks) app.use(require('./api/webhooks').webhooksRouter({ webhooks, auth, log }));
     // The half-price batches: many prompts submitted at once, answered later (server/batch/).
     if (batches) app.use(require('./api/batches').batchesRouter({ batches, auth, config, clock, log }));
+    // The resource index (ADR-048, plan 212): OpenVibe.Services lists AI's batches as ai.batch metadata.
+    app.use(require('./api/resources').resourcesRouter({ db, auth, log }));
     // GET /release.json (ADR-016) and POST /release-metrics (open tabs' update reports into /metrics).
     release.mount(app, { registry: metrics.registry });
 
