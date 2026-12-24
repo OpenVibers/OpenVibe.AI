@@ -1324,7 +1324,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // measured answer is settled on the cancelled run exactly once, and the run is never started again. The
         // claim (attempts 0 -> n) is written in the same transaction as the run's usage and its request rows
         // (below), so a failure before that commit leaves the answer to be settled again by the batcher's replay.
-        const settleCancelled = Boolean(row && row.status === 'cancelled' && ctx.settleCancelled && ctx.batchAnswer && Number(row.attempts) === 0);
+        const cancelledUnsettled = (r) => Boolean(r && r.status === 'cancelled' && ctx.settleCancelled && ctx.batchAnswer && Number(r.attempts) === 0);
+        let settleCancelled = cancelledUnsettled(row);
         // BA2: the batcher's replay of a settle that stopped after the run was started (the worker died): the
         // batcher holds the item's claim again, the run's usage and request rows were never committed (they
         // commit with its terminal status), so the same receipt finishes it now.
@@ -1335,7 +1336,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const started = takeover
                 ? await db.prepare("UPDATE runs SET started_at = COALESCE(started_at, ?) WHERE id = ? AND status = 'running'").run(iso(startedAt), id)
                 : await db.prepare("UPDATE runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'").run(iso(startedAt), id);
-            if (!started.changes) { inflight.delete(id); return; }
+            // A cancel that landed between the read above and this start: the provider's batch answer is still
+            // charged, so it is settled on the cancelled run (once), as an earlier cancel's is.
+            if (!started.changes) {
+                settleCancelled = cancelledUnsettled(await getRow(id));
+                if (!settleCancelled) { inflight.delete(id); return; }
+            }
         }
         const wf = await registry.getWorkflow(row.workflow_key, row.workflow_version);
         const opts = parseJson(row.options, {});

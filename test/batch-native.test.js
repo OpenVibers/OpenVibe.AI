@@ -392,6 +392,40 @@ t.test('a customer run cancelled after the provider took it settles the provider
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
+t.test('a cancel that lands while the provider\'s answer starts its run still settles that answer once, and the run stays cancelled', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, CREDIT_ENV(billing));
+    try {
+        const sent = await customerItemSent(h, stub);
+        stub.answer(sent.providerBatch);
+        const admin = { sub: 'svc:test', subject: { type: 'service', id: 'test' } };
+        // The caller's cancel arrives after the run was read for the answer and before it is started.
+        const prepare = h.db.prepare;
+        let cancelled = 0;
+        h.db.prepare = function (sql, ...rest) {
+            const stmt = prepare.call(this, sql, ...rest);
+            if (!cancelled && /UPDATE runs SET status = 'running', started_at = \? WHERE id = \? AND status = 'queued'/.test(sql)) {
+                return { ...stmt, run: async (...args) => {
+                    cancelled++;
+                    assert.strictEqual((await h.runs.cancel(sent.runId, admin, { principalHas: () => true })).status, 'cancelled');
+                    return stmt.run(...args);
+                } };
+            }
+            return stmt;
+        };
+        try { assert.strictEqual((await h.batcher.pollOnce()).status, 'completed'); } finally { h.db.prepare = prepare; }
+        assert.strictEqual(cancelled, 1, 'the cancel landed between the read and the start');
+        const cost = (100 * 1000 + 50 * 2000) / 2 / 1e9;
+        const run = await h.db.prepare('SELECT status, output, tokens_in, tokens_out, cost_usd, attempts FROM runs WHERE id = ?').get(sent.runId);
+        assert.deepStrictEqual([run.status, run.output, Number(run.tokens_in), Number(run.tokens_out), Number(run.cost_usd), Number(run.attempts)],
+            ['cancelled', null, 100, 50, cost, 1]);
+        assert.strictEqual(billing.state.settlements.length, 1, 'the provider\'s charge is settled');
+        const requests = await h.db.prepare('SELECT status, tokens_in, tokens_out, cost_usd FROM requests WHERE run_id = ?').all(sent.runId);
+        assert.deepStrictEqual(requests.map((r) => [r.status, Number(r.tokens_in), Number(r.tokens_out), Number(r.cost_usd)]), [['ok', 100, 50, cost]]);
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
 t.test('a cancelled run whose settle failed for a moment is settled by the replay, once, and stays cancelled', async () => {
     const stub = await stubProvider();
     const billing = await fakeBilling();

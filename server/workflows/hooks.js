@@ -34,6 +34,16 @@ function normalizeCategory(c) {
     return map[t] || null;
 }
 
+/**
+ * Quotes around the whole reply are a wrapper (a JSON string, a quoted line or object), unless the closing quote
+ * also stands inside it: "spicy mayo" or "regular" is one chat line that quotes two things.
+ */
+function wrapper(text, close) {
+    if (text[0] === '"') { try { JSON.parse(text); return true; } catch { /* not a JSON string */ } }
+    const inside = text.slice(1, -1).trim();
+    return /^(?:[{\[]|```)/.test(inside) || !inside.includes(close);
+}
+
 /** The empty text result is a valid decision to stay quiet. Null means the answer was unusable. */
 function viewerReply(raw) {
     if (typeof raw !== 'string') return null;
@@ -55,7 +65,7 @@ function viewerReply(raw) {
             if (!fence || fence[1].includes('```')) return null;
             labeledProse = null;
             text = fence[1].trim();
-        } else if (text.length >= 2 && quotes[text[0]] === text.at(-1)) {
+        } else if (text.length >= 2 && quotes[text[0]] === text.at(-1) && wrapper(text, quotes[text[0]])) {
             // Decode JSON string escapes when present. Models also put literal quotes around an object.
             let inside = text.slice(1, -1);
             if (text[0] === '"') {
@@ -63,7 +73,8 @@ function viewerReply(raw) {
             }
             labeledProse = null;
             text = inside.trim();
-        } else if (/^[{\[]/.test(text) || /^[^{}\[\]\n]+(?:\{\s*"|:\s*[{\[])/.test(text)) {
+        } else if (/^[{\[]/.test(text) || /^[^{}\[\]\n]+(?:\{\s*"|:\s*\[\s*[{"\]])/.test(text)) {
+            // JSON after prose only when JSON really follows: "nooo :[" and "that face :{" are chat.
             const start = text.search(/[\[{]/);
             let object;
             try { object = JSON.parse(text.slice(start)); } catch { return null; }

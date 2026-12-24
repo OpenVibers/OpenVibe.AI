@@ -58,6 +58,17 @@ t.test('whole assistant controls are quiet and sentences that mention them remai
     }
 });
 
+t.test('chat lines with an emoticon or quoted words stay chat, as written', () => {
+    for (const text of ['nooo :[', 'that face :{', 'ok but :[ why', 'mood: [crying]', 'Reply: rip :{',
+        '"spicy mayo" or "regular"', '“blue pot” and “blue lid”', "'cause it's hot, it's 'fine'"]) {
+        assert.deepEqual(reply(text), { text }, text);
+    }
+    // JSON after prose is still read as JSON, and a broken one is still unusable.
+    assert.deepEqual(reply('Here you go: {"skip":true}'), { text: '' });
+    assert.equal(reply('Output JSON: [{"text":"x"}]'), null);
+    assert.equal(reply('Here you go: {"text":"cut'), null);
+});
+
 t.test('viewer replies reject truncated or refused text from the native provider formats', async () => {
     const { createAnthropicProvider } = require('../server/providers/anthropic');
     const { createGeminiProvider } = require('../server/providers/gemini');
