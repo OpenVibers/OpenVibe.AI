@@ -23,6 +23,8 @@ async function fakeFetch(url) {
     if (u === 'http://billing.test/api/v1/prices') {
         reads.push(u);
         if (!book.up) throw new Error('connect ECONNREFUSED');
+        // A Billing that answers, but not with its price list (a maintenance page, another service on the port).
+        if (book.other) return new Response(JSON.stringify({ error: 'maintenance' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
         return new Response(JSON.stringify({ rule: 'x', current: book.rows }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     return new Response(JSON.stringify({ error: 'not here' }), { status: 404, headers: { 'Content-Type': 'application/json' } });
@@ -91,6 +93,28 @@ t.test('two raises at once: neither ends above the book', async () => {
     const [a, b] = await Promise.all([save(h, { markup_percent: 3 }), save(h, { markup_percent: 5 })]);
     assert.deepStrictEqual([a.status, b.status], [200, 422], a.text + ' ' + b.text);
     assert.strictEqual(margin(), 3);
+});
+
+t.test('Billing answering something other than its price list is an unread book, not one without the row', async () => {
+    setBook(h, { up: true, other: true, rows: [{ item: 'ai.gpu', kind: 'margin_percent', unit: null, value: '6' }] });
+    let r = await save(h, { markup_percent: 4 });
+    assert.strictEqual(r.status, 503, r.text);
+    assert.strictEqual(r.body.code, 'ai.price_book_unreadable');
+    assert.strictEqual(margin(), 3);
+    // Billing is back: the odd answer was not kept as the book, so the raise the book allows goes through now.
+    book.other = false;
+    r = await save(h, { markup_percent: 4 });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(margin(), 4);
+});
+
+t.test('a raise is checked against the book in force now, not the one read a minute ago', async () => {
+    // The owner's lower row takes effect in Billing (its own new row, or one dated for today) after AI read the book.
+    book.rows = [{ item: 'ai.gpu', kind: 'margin_percent', unit: null, value: '3' }];
+    const r = await save(h, { markup_percent: 5 });
+    assert.strictEqual(r.status, 422, r.text);
+    assert.match(r.text, /above the 3 % in Billing's price book/);
+    assert.strictEqual(margin(), 4);
 });
 
 t.test('stop', async () => { await h.stop(); });

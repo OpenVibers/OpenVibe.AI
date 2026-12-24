@@ -16,14 +16,16 @@ const TTL_MS = 5 * 60 * 1000;
 function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { now: () => Date.now() }, log = console } = {}) {
     let cached = null;
     let at = 0;
-    async function current() {
+    async function current({ fresh = false } = {}) {
         if (!billingUrl || typeof fetchImpl !== 'function') return null;
-        if (cached && clock.now() - at < TTL_MS) return cached;
+        if (!fresh && cached && clock.now() - at < TTL_MS) return cached;
         try {
             const res = await fetchImpl(`${String(billingUrl).replace(/\/+$/, '')}/api/v1/prices`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(3000) });
             if (!res.ok) throw new Error(`Billing answered ${res.status}`);
             const body = await res.json();
-            cached = new Map((Array.isArray(body.current) ? body.current : []).map((p) => [p.item, p]));
+            // An answer that is not the price list (no `current` list) is an unread book, not an empty one.
+            if (!body || !Array.isArray(body.current)) throw new Error('Billing\'s answer is not a price list');
+            cached = new Map(body.current.map((p) => [p.item, p]));
             at = clock.now();
             return cached;
         } catch (err) {
@@ -41,10 +43,12 @@ function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { n
     /**
      * The book's margin for one item, an unreadable book told apart from one without the row (a guard that must not
      * read a failed lookup as "no limit"): { read: false } when Billing could not be read (or no Billing is set),
-     * { read: true, value: null } when the book has no such margin row, { read: true, value: n } otherwise.
+     * { read: true, value: null } when the book has no such margin row, { read: true, value: n } otherwise. Always a
+     * fresh read: the guard runs only when the owner raises the margin.
      */
     async function margin(item) {
-        const book = await current();
+        // Read now, not from the 5-minute copy: a row that took effect since (a lower margin) is the limit at once.
+        const book = await current({ fresh: true });
         if (!book) return { read: false, value: null };
         const row = book.get(item);
         const n = row && row.kind === 'margin_percent' ? Number(row.value) : NaN;
