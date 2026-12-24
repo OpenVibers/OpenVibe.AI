@@ -15,6 +15,8 @@
  * the same model run by another company is "Not checked yet" until its license is read. A closed model's company rules
  * hold wherever it is offered, except for a model marked open and for the company's own open models (`open_models`:
  * OpenAI's gpt-oss and Whisper), which hold only on the company's own service (`served_by`) until their license is read.
+ * A license that has been read is its own entry (`open: true`), placed before its company's: the first match wins, so
+ * gpt-oss follows its Apache 2.0 license and usage policy, whoever runs it.
  * Model sync never marks a row open_weights, so an open model is known by its slug here, not by that mark alone.
  */
 const NOT_CHECKED = 'Not checked yet';
@@ -32,9 +34,12 @@ const P = {
     deepseekPlatform: 'https://cdn.deepseek.com/policies/en-US/deepseek-open-platform-terms-of-service.html',
     mistralConsumer: 'https://legal.mistral.ai/terms/row-consumer-terms', mistralCommercial: 'https://legal.mistral.ai/terms/commercial-terms-of-service',
     mistralUsage: 'https://legal.mistral.ai/terms/usage-policy',
+    llama31: 'https://www.llama.com/llama3_1/license/', llama31Use: 'https://www.llama.com/llama3_1/use-policy/',
+    llama32: 'https://www.llama.com/llama3_2/license/', llama32Use: 'https://www.llama.com/llama3_2/use-policy/',
     llama33: 'https://www.llama.com/llama3_3/license/', llama33Use: 'https://www.llama.com/llama3_3/use-policy/',
     llama4: 'https://www.llama.com/llama4/license/', llama4Use: 'https://www.llama.com/llama4/use-policy/',
     qwen3: 'https://huggingface.co/Qwen/Qwen3-235B-A22B/blob/main/LICENSE',
+    gptOss: 'https://huggingface.co/openai/gpt-oss-120b/blob/main/LICENSE', gptOssUse: 'https://huggingface.co/openai/gpt-oss-120b/blob/main/USAGE_POLICY',
     xaiTerms: 'https://x.ai/legal/terms-of-service', xaiUsage: 'https://x.ai/legal/acceptable-use-policy',
     minimax: 'https://platform.minimax.io/protocol/terms-of-service',
 };
@@ -46,9 +51,19 @@ const LLAMA_WHO = (license) => ({
     business: r('Private or business; a product with over 700 million monthly users needs Meta\'s own license.', license),
 });
 const LLAMA_NOT = (use) => [r('Not for military, warfare, nuclear or spying uses.', use)];
+// A Llama version by its slug, as the providers name it: "llama-3.1-8b-instant" (Groq), "llama3.1-8b" (Cerebras),
+// "meta-llama-3.1-8b-instruct-turbo" (Together). "3.1" is not "3.10".
+const llama = (v) => new RegExp(`^meta(-llama)?/(meta-)?llama-?${v.replace('.', '\\.')}(?![0-9])`);
+// Llama 3.2's and Llama 4's use policies: their multimodal models' rights are not granted to people or companies based in the EU.
+const LLAMA_EU = (use) => r('Its picture-reading models are not licensed to people or companies based in the EU (people using a product built on them may).', use);
 
 /** The companies' rules. `pages` are the company's own sites: a line's page must be on one of them. */
 const COMPANIES = [
+    // gpt-oss's own license and usage policy, before OpenAI's service terms (which never covered it run elsewhere).
+    { id: 'openai-gpt-oss', company: 'OpenAI', pages: ['huggingface.co/openai/'], match: /^openai\/gpt-oss/, open: true,
+        age: null, places: r('Its license (Apache 2.0) sets no place.', P.gptOss),
+        business: r('Private or business, under the Apache 2.0 license.', P.gptOss),
+        may_not: [r('Its usage policy asks only that you follow the law; keep its license notice.', P.gptOssUse)] },
     { id: 'openai', company: 'OpenAI', pages: ['openai.com'], match: /^openai\//, open_models: /^openai\/(gpt-oss|whisper)/, served_by: ['openai'],
         age: r('13 or older; under 18 only with a parent\'s or guardian\'s permission.', P.openaiTerms),
         places: r('Only from the countries and territories on its list.', P.openaiCountries),
@@ -89,11 +104,15 @@ const COMPANIES = [
         places: null,
         business: r('Businesses sign its commercial terms; people use its consumer terms.', P.mistralCommercial),
         may_not: [r('No weapons development, military or warfare content.', P.mistralUsage)] },
-    { id: 'meta-llama-3.3', company: 'Meta', pages: ['llama.com'], match: /^meta(-llama)?\/llama-3\.3/, open: true,
+    { id: 'meta-llama-3.1', company: 'Meta', pages: ['llama.com'], match: llama('3.1'), open: true,
+        ...LLAMA_WHO(P.llama31), may_not: LLAMA_NOT(P.llama31Use) },
+    { id: 'meta-llama-3.2', company: 'Meta', pages: ['llama.com'], match: llama('3.2'), open: true,
+        ...LLAMA_WHO(P.llama32), places: LLAMA_EU(P.llama32Use), may_not: LLAMA_NOT(P.llama32Use) },
+    { id: 'meta-llama-3.3', company: 'Meta', pages: ['llama.com'], match: llama('3.3'), open: true,
         ...LLAMA_WHO(P.llama33), may_not: LLAMA_NOT(P.llama33Use) },
     { id: 'meta-llama-4', company: 'Meta', pages: ['llama.com'], match: /^meta(-llama)?\/llama-4/, open: true,
         ...LLAMA_WHO(P.llama4),
-        places: r('Its picture-reading models are not licensed to people or companies based in the EU (people using a product built on them may).', P.llama4Use),
+        places: LLAMA_EU(P.llama4Use),
         may_not: LLAMA_NOT(P.llama4Use) },
     { id: 'qwen3', company: 'Qwen', pages: ['huggingface.co/Qwen/'], match: /^qwen\/qwen3-235b-a22b/, open: true,
         age: null, places: r('Its license (Apache 2.0) sets no place.', P.qwen3),
