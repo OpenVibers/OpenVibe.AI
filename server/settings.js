@@ -480,7 +480,7 @@ const classify = (key) => (String(key).endsWith('.key') ? 'secret' : 'internal')
  * The ai.provider_keys store, with the schema rebuilt when a provider is added. `store` is a Proxy so the admin
  * routes, mounted once, keep using the current store; the vault cache is refreshed in onActivate.
  */
-function createProviderKeys({ db, registry, env = process.env, log = console, onChange, imageModel = '' }) {
+function createProviderKeys({ db, registry, env = process.env, clock = { now: () => Date.now() }, log = console, onChange, imageModel = '' }) {
     const vault = require('./vault');
     let store = null;
     let names = [];
@@ -495,10 +495,26 @@ function createProviderKeys({ db, registry, env = process.env, log = console, on
             if (k.endsWith('.key') && (!prev || prev[k] !== v)) changed.add(k.slice(0, -4));
         }
         for (const k of Object.keys(prev || {})) if (k.endsWith('.key') && !(values && Object.prototype.hasOwnProperty.call(values, k))) changed.add(k.slice(0, -4));
+        if (!changed.size) return;
+        const at = new Date(clock.now()).toISOString();
         for (const key of changed) {
-            if (!await registry.getProvider(key)) continue;
+            const prevRow = await registry.getProvider(key);
+            if (!prevRow) continue;
             // The pool's adapter cache stamps itself with updated_at: bumping it rebuilds the adapter with the new key.
-            await registry.upsertProvider({ key }, { actor: `service:${SERVICE}`, origin: 'settings' }).catch((err) => log.warn(`[config] ${PROVIDER_KEYS_NAMESPACE}: ${key} adapter refresh failed: ${err.message}`));
+            // The day the key was set goes with it: a reading of our account's training switch taken before is of the old
+            // key's account (server/providers/account-training.js).
+            await registry.upsertProvider({ key, metadata: { ...(prevRow.metadata || {}), key_changed_at: at } }, { actor: `service:${SERVICE}`, origin: 'settings' })
+                .catch((err) => {
+                    log.warn(`[config] ${PROVIDER_KEYS_NAMESPACE}: ${key} adapter refresh failed: ${err.message}`);
+                    // A reading that would outlive its key is refused with the key: the revision is rejected and the old key restored.
+                    if (prevRow.metadata && prevRow.metadata.account_training) throw err;
+                });
+        }
+        // A record that reads another record's key slot (Gemini's voices read vault:gemini) is on the new key too.
+        for (const p of await registry.listProviders()) {
+            const slot = /^vault:(.+)$/.exec(String(p.secret_ref || ''));
+            if (changed.has(p.key) || !slot || !changed.has(slot[1]) || !p.metadata || !p.metadata.account_training) continue;
+            await registry.upsertProvider({ key: p.key, metadata: { ...p.metadata, key_changed_at: at } }, { actor: `service:${SERVICE}`, origin: p.origin });
         }
     }
 
@@ -739,7 +755,7 @@ async function createSettings({ db, config, registry, clock = { now: () => Date.
         },
     });
     applyExchange(config, exchange.get());
-    const providerKeys = createProviderKeys({ db, registry, env, log, onChange, imageModel: (config.image && config.image.model) || '' });
+    const providerKeys = createProviderKeys({ db, registry, env, clock, log, onChange, imageModel: (config.image && config.image.model) || '' });
     await providerKeys.refresh();
     const batches = await createBatchesSettings({ db, env, log, onChange });
     applyBatches(config, batches.values());
