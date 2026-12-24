@@ -20,7 +20,7 @@ const { createOpenAiProvider } = require('../server/providers/openai');
 const { createResponsesProvider } = require('../server/providers/responses');
 const { createAnthropicProvider } = require('../server/providers/anthropic');
 const { AiError } = require('../server/util');
-const { ProviderError, insufficientBalance, scrubKey, retryable, postJson } = require('../server/providers/common');
+const { ProviderError, insufficientBalance, scrubKey, retryable, postJson, limitUntil } = require('../server/providers/common');
 const { classifyFailure } = require('../server/providers/failure');
 
 const t = suite('provider-openai-key-scrub');
@@ -366,6 +366,27 @@ t.test('a hostile refusal page is redacted in linear time (a person\'s own endpo
         assert.ok(e.message.includes('Incorrect API key provided: [redacted]'), `${label}: ${e.message.slice(0, 80)}`);
         assert.ok(e.message.length <= 510, `${label}: the message is cut`);
         assert.equal(classifyFailure(e).class, 'auth', label);
+    }
+});
+
+t.test('a usage limit that echoes the key is still a dated pause (main\'s limitUntil, fitted to the class read from raw words)', async () => {
+    // origin/main (#1081) reads a usage limit's date ("You will regain access on …") into the balance class's `until`, and
+    // the circuit stays open until it. The class an upstream refusal carries (failureClass) returned before that and lost
+    // the date, so a key echoed in a limit answer was retried after the hour's cooldown instead of paused until the date.
+    const LIMIT = `You have reached your specified workspace API usage limits for ${KEY}. You will regain access on 2027-01-01 at 00:00 UTC.`;
+    const body = { type: 'error', error: { type: 'invalid_request_error', message: LIMIT } };
+    const openai = createOpenAiProvider({ key: 'own', kind: 'openai', capabilities: ['chat'] }, { apiKey: KEY, fetchImpl: answer(400, body) });
+    const anth = createAnthropicProvider({ key: 'anthropic', base_url: 'https://api.anthropic.com/v1' }, { apiKey: KEY, fetchImpl: answer(400, body) });
+    for (const [label, call] of [['openai chat', () => openai.chat(req())], ['anthropic chat', () => anth.chat(req({ model: 'claude-haiku-5-5' }))]]) {
+        const e = await call().catch(x => x);
+        assert.ok(e instanceof ProviderError, `${label}: ${e}`);
+        assert.ok(!everything(e).includes(KEY), `${label}: kept the key`);
+        assert.equal(e.failureClass, 'balance', label);
+        const c = classifyFailure(e);
+        assert.equal(c.class, 'balance', label);
+        assert.equal(c.until, Date.UTC(2027, 0, 1), `${label}: the named date is lost`);
+        // What the circuit keeps as last_error (providers/index.js) still names the date, so pausedUntil() agrees.
+        assert.equal(limitUntil({ message: String(c.message).slice(0, 500) }), Date.UTC(2027, 0, 1), label);
     }
 });
 
