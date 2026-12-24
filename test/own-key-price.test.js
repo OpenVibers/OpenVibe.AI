@@ -1,0 +1,137 @@
+'use strict';
+// An answer on a person's own key from a model AI_PRICING_JSON does not price (change list 14, "Stop at $X a day"):
+//   - is priced from the catalog (the models row of that provider, as typed), when the key reaches that provider;
+//   - is priced at the cost the provider's answer reported (OpenRouter's usage.cost), which wins over the catalog;
+//   - so the key's daily limit counts what it really cost, and stops the next request at the limit;
+//   - a key pointed at another host, or a catalog row with no output price, never prices it from the catalog (it
+//     still counts at the standard rates);
+//   - a catalog that cannot be read is not taken for free by the limit;
+//   - a model AI_PRICING_JSON prices keeps that price.
+const assert = require('assert');
+const { boot, request, token, suite, ALL } = require('./helpers');
+const { openAiCompatibleUsage, addUsage } = require('../server/providers/usage');
+
+const t = suite('own-key-price');
+const KEY = 'cd'.repeat(32);
+const API_KEY = 'sk-test-price-0123456789WXYZ';
+const people = { ana: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC1', ben: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC2', cy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC3', di: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC4', ed: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC6' };
+const tok = (who) => token(who, ALL, { sub: people[who], actorType: 'user' });
+const logs = [];
+const capture = { log: (...a) => logs.push(a.join(' ')), info: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) };
+let h;
+
+// The provider: every answer used 100 prompt tokens; OpenRouter also says what it cost.
+const sent = [];
+const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+const credentialFetch = async (url, init = {}) => {
+    if (String(url).endsWith('/models')) return json({ data: [{ id: 'cat-model' }] });
+    const body = JSON.parse(String(init.body || '{}'));
+    sent.push(String(url));
+    const usage = { prompt_tokens: 100, completion_tokens: 0, ...(/openrouter\.ai/.test(String(url)) ? { cost: 0.25 } : {}) };
+    return json({ model: body.model, choices: [{ message: { role: 'assistant', content: 'from your own key' } }], usage });
+};
+
+const addKey = async (who, provider, model, extra = {}) => {
+    const r = await request(h.base, 'PUT', `/api/v1/me/credentials/${provider}`, { tok: tok(who), body: { provider, key: API_KEY, models: { chat: model }, ...extra } });
+    assert.strictEqual(r.status, 200, r.text);
+};
+const setLimit = async (who, provider, usd) => {
+    const r = await request(h.base, 'PUT', `/api/v1/me/credentials/${provider}/limit`, { tok: tok(who), body: { usd_per_day: usd } });
+    assert.strictEqual(r.status, 200, r.text);
+};
+const ownRun = (who) => request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: tok(who), body: { workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'say hi' }] } } });
+const limitOf = async (who, provider) => {
+    const r = await request(h.base, 'GET', '/api/v1/me/credentials', { tok: tok(who) });
+    assert.strictEqual(r.status, 200, r.text);
+    return r.body.credentials.find((c) => c.provider === provider).limit;
+};
+const costs = async (who, provider) => (await h.db.prepare("SELECT cost_usd FROM requests WHERE provider_key = ? AND status = 'ok' ORDER BY created_at").all(`byo:self:${people[who]}:${provider}`)).map((r) => Number(r.cost_usd));
+const near = (a, b) => Math.abs(a - b) < 1e-9;
+
+t.test('boot', async () => {
+    // Only 'listed' has an AI_PRICING_JSON entry (no default); the standard rates are $3 / $15 per million tokens.
+    h = await boot({ env: { AI_CREDENTIALS_KEY: KEY, AI_FREE_PROVIDERS: 'stub', AI_PRICING_JSON: JSON.stringify({ listed: { in: 2000, out: 0 } }), AI_INPUT_COST_PER_MTOK: '3', AI_OUTPUT_COST_PER_MTOK: '15' }, credentialFetch, log: capture });
+    for (const [provider, base] of [['openai', 'https://api.openai.com/v1'], ['openrouter', 'https://openrouter.ai/api/v1']]) {
+        if (!await h.registry.getProvider(provider)) await h.registry.upsertProvider({ key: provider, kind: 'openai', status: 'disabled', base_url: base }, { origin: 'admin' });
+        // The catalog's list price: $1000 per million input tokens, so 100 tokens cost $0.10.
+        for (const model of ['cat-model', 'listed']) await h.registry.upsertModel({ provider_key: provider, model_key: model, type: 'chat', status: 'active', cost: { in_per_mtok: 1000, out_per_mtok: 0 } });
+    }
+    // A row with an input price and no output price is not a whole price.
+    await h.registry.upsertModel({ provider_key: 'openai', model_key: 'half-model', type: 'chat', status: 'active', cost: { in_per_mtok: 1000 } });
+});
+
+t.test('a model with no AI_PRICING_JSON entry is priced from the catalog, and the limit counts it', async () => {
+    await addKey('ana', 'openai', 'cat-model');
+    await setLimit('ana', 'openai', 0.15);
+    let r = await ownRun('ana');
+    assert.strictEqual(r.body.run.status, 'succeeded', r.text.slice(0, 600));
+    assert.deepStrictEqual(await costs('ana', 'openai'), [0.1], 'the catalog price, no markup');
+    let limit = await limitOf('ana', 'openai');
+    assert.ok(near(limit.used_usd_today, 0.1), JSON.stringify(limit));
+    assert.strictEqual(limit.unpriced_today, 0, 'a priced answer is not counted as unpriced');
+    assert.strictEqual((await ownRun('ana')).body.run.status, 'succeeded', '$0.10 of $0.15: the next one goes');
+    const before = sent.length;
+    r = await ownRun('ana');
+    assert.strictEqual(r.body.run.status, 'failed', 'at $0.20 of $0.15 the limit stops the next request');
+    assert.strictEqual(r.body.run.error.code, 'quota.exceeded');
+    assert.match(r.body.run.error.detail, /\$0\.20 of \$0\.15 today/);
+    assert.strictEqual(sent.length, before, 'nothing was sent on the key');
+});
+
+t.test('the cost OpenRouter reports is the price', async () => {
+    await addKey('ben', 'openrouter', 'cat-model');
+    const r = await ownRun('ben');
+    assert.strictEqual(r.body.run.status, 'succeeded', r.text.slice(0, 600));
+    assert.deepStrictEqual(await costs('ben', 'openrouter'), [0.25], 'what the provider said, over the catalog\'s $0.10');
+    assert.ok(near((await limitOf('ben', 'openrouter')).used_usd_today, 0.25));
+});
+
+t.test('a key pointed at another host is not priced from that provider\'s catalog', async () => {
+    await addKey('cy', 'openai', 'cat-model', { base_url: 'https://gateway.example/v1' });
+    assert.strictEqual((await ownRun('cy')).body.run.status, 'succeeded');
+    assert.deepStrictEqual(await costs('cy', 'openai'), [0]);
+    const limit = await limitOf('cy', 'openai');
+    assert.strictEqual(limit.unpriced_today, 1);
+    assert.ok(near(limit.used_usd_today, 100 * 3 / 1e6), 'still counted at the standard rates, never free');
+});
+
+t.test('a catalog row without an output price does not price the answer', async () => {
+    await addKey('fay', 'openai', 'half-model');
+    assert.strictEqual((await ownRun('fay')).body.run.status, 'succeeded');
+    assert.deepStrictEqual(await costs('fay', 'openai'), [0]);
+    assert.strictEqual((await limitOf('fay', 'openai')).unpriced_today, 1, 'counted at the standard rates instead');
+});
+
+t.test('a catalog that cannot be read is not taken for free', async () => {
+    await addKey('di', 'openai', 'cat-model');
+    const real = h.registry.getModel;
+    h.registry.getModel = async () => { throw new Error('the database went away'); };
+    try {
+        const r = await ownRun('di');
+        assert.strictEqual(r.body.run.status, 'succeeded', 'the answer is still delivered');
+    } finally { h.registry.getModel = real; }
+    assert.deepStrictEqual(await costs('di', 'openai'), [0]);
+    assert.ok(logs.some((l) => /catalog price of an answer on a person's openai key could not be read/.test(l)), logs.slice(-5).join('\n'));
+    assert.ok(near((await limitOf('di', 'openai')).used_usd_today, 100 * 3 / 1e6), 'counted at the standard rates');
+});
+
+t.test('a model AI_PRICING_JSON prices keeps that price', async () => {
+    await addKey('ed', 'openai', 'listed');
+    assert.strictEqual((await ownRun('ed')).body.run.status, 'succeeded');
+    assert.deepStrictEqual(await costs('ed', 'openai'), [0.2], 'the AI_PRICING_JSON price, not the catalog\'s');
+    for (const l of logs) assert.ok(!l.includes(API_KEY), 'the key is in no log line');
+});
+
+t.test('OpenRouter\'s reported cost is read only from OpenRouter, and two answers report it only when both did', () => {
+    const u = { prompt_tokens: 10, completion_tokens: 5, cost: 0.01, cost_details: { upstream_inference_cost: 0.02 } };
+    assert.ok(near(openAiCompatibleUsage(u, { baseUrl: 'https://openrouter.ai/api/v1' }).reported_usd, 0.03), 'its fee and the linked key\'s cost');
+    assert.strictEqual(openAiCompatibleUsage(u, { baseUrl: 'https://api.example.com/v1' }).reported_usd, undefined, 'another gateway\'s cost field is not read');
+    assert.strictEqual(openAiCompatibleUsage({ ...u, cost: 'lots' }, { baseUrl: 'https://openrouter.ai/api/v1' }).reported_usd, undefined);
+    assert.ok(near(addUsage({ input: 1, reported_usd: 0.1 }, { input: 1, reported_usd: 0.2 }).reported_usd, 0.3));
+    assert.strictEqual(addUsage({ input: 1, reported_usd: 0.1 }, { input: 1 }).reported_usd, undefined, 'half a bill is not the bill');
+    assert.strictEqual(addUsage({ input: 1 }, { input: 1, reported_usd: 0.2 }).reported_usd, undefined);
+});
+
+t.test('shutdown', async () => { if (h) await h.stop(); });
+
+t.run();

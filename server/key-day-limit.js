@@ -4,10 +4,12 @@
  *
  * The limit is budget_usd_day on the key's subject_credentials row (null or 0: no limit, and the key behaves as it
  * always did). Today's use is what the provider's answers on that key said was used: the request log's cost_usd for
- * the key's spend key (tokens from the answer's usage, priced by AI_PRICING_JSON), counted from midnight in the time
- * zone the person saved with the limit (budget_tz; a row saved before it has none and counts the UTC day). An answer
- * from a model AI_PRICING_JSON does not price (no entry, no default) is never taken for free: the limit counts its
- * tokens at the standard rates (AI_INPUT_COST_PER_MTOK / AI_OUTPUT_COST_PER_MTOK); a model priced at 0 counts 0.
+ * the key's spend key (tokens from the answer's usage, priced by AI_PRICING_JSON; a model it does not price, by the
+ * cost the provider reported or the catalog's price: server/providers/index.js ownKeyCost), counted from midnight in
+ * the time zone the person saved with the limit (budget_tz; a row saved before it has none and counts the UTC day). An
+ * answer still logged at 0 from a model AI_PRICING_JSON does not price (no entry, no default) is never taken for free:
+ * the limit counts its tokens at the standard rates (AI_INPUT_COST_PER_MTOK / AI_OUTPUT_COST_PER_MTOK); a model
+ * AI_PRICING_JSON prices at 0 counts 0.
  *
  * hold() is taken right before a request is sent on the key and given back once its answer is logged:
  *   - at or over the limit, the request is refused with "Your daily limit for this key is reached" (429);
