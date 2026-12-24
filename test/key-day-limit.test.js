@@ -13,7 +13,6 @@
 const assert = require('assert');
 const { boot, request, token, suite, ALL, fixedClock } = require('./helpers');
 const { dayWindow, createKeyDayLimit } = require('../server/key-day-limit');
-const { createDb } = require('openvibe-sdk/db');
 
 const t = suite('key-day-limit');
 const KEY = 'ef'.repeat(32);
@@ -316,23 +315,27 @@ t.test('an answer whose request-log row could not be written still counts agains
     await addKey('kim');
     assert.strictEqual((await setLimit('kim', { usd_per_day: 1.5 })).status, 200);
     assert.strictEqual((await run('kim')).body.run.status, 'succeeded');   // $1, logged
-    // The next answer's log row is refused by the database; the provider has charged for it all the same.
+    // The next answer's log row is refused by the database; the provider has charged for it all the same. The refusal
+    // is a stand-in on the service's own handle, not a constraint on the table: on PostgreSQL the service's role is
+    // not the table's owner and may not ALTER it (12-24: "must be owner of table requests"). runs.js prepares the
+    // insert once at boot, and a prepared statement calls db.query on each run, so the stand-in sits there.
     const spendKey = `byo:self:${people.kim}:openai`;
-    // The constraint is DDL: on PostgreSQL the service role may not alter its tables, so the table's owner adds it
-    // (PGlite has one role, the owner, and no direct URL).
-    const { directUrl } = h.testdb;
-    const schema = directUrl ? createDb({ url: directUrl, service: 'kdl-fault-fixture', max: 1 }) : h.db;
+    const query = h.db.query;
+    let refused = 0;
+    h.db.query = function (text, values) {
+        if (/^\s*INSERT INTO requests\b/.test(String(text)) && Array.isArray(values) && values.includes(spendKey) && values.includes('ok')) {
+            refused++;
+            return Promise.reject(new Error('the request log refused the row (the test\'s stand-in)'));
+        }
+        return query.call(this, text, values);
+    };
     let r;
     try {
-        await schema.exec(`ALTER TABLE requests ADD CONSTRAINT kdl_log_fails CHECK (provider_key <> '${spendKey}' OR status <> 'ok') NOT VALID`);
-        try {
-            r = await run('kim');
-        } finally {
-            await schema.exec('ALTER TABLE requests DROP CONSTRAINT kdl_log_fails');
-        }
+        r = await run('kim');
     } finally {
-        if (schema !== h.db) await schema.close();
+        h.db.query = query;
     }
+    assert.strictEqual(refused, 1, 'the answer\'s log row was refused once');
     assert.strictEqual(r.body.run.status, 'succeeded', 'the answer the provider gave is still the run\'s');
     assert.ok(logs.some((l) => /the request log has no row for an answer on a person's openai key with a daily limit/.test(l)), 'the lost row is said in the log');
     const before = answered.length;

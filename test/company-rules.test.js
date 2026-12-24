@@ -3,11 +3,16 @@
 // not be used for, and with whose key it runs here. Every line has the company's own page and the day it was read; a
 // line without one is refused; a company nobody has read, or an open model run by another company, says "Not checked yet".
 const assert = require('assert');
-const { boot, request, suite } = require('./helpers');
+const { boot, request, suite, fixedClock } = require('./helpers');
 const { rulesFor, checkTable, COMPANIES, NOT_CHECKED } = require('../server/company-rules');
+const pool = require('../server/providers/pool-providers');
+// Every offer of every model the catalog listed on 2026-12-24 (https://api.openvibe.exchange/api/v1/exchange/catalog).
+const CALLABLE = require('./fixtures/exchange-catalog/callable-2026-12-24.json');
 
 const t = suite('company-rules');
 let h;
+// The catalog is kept 30 seconds and served stale up to 300: the walk moves this clock past both, to read what it registered.
+const clock = fixedClock(new Date().toISOString());
 const NC = { says: NOT_CHECKED, source: null, read_on: null };
 const entry = (over = {}) => ({
     id: 'acme', company: 'Acme', pages: ['acme.example'], match: /^acme\//,
@@ -16,9 +21,9 @@ const entry = (over = {}) => ({
 });
 const lineOf = (over) => ({ says: 'No racing.', source: 'https://acme.example/use', read_on: '2026-12-01', ...over });
 
-t.test('the nine companies are read, every line with its own page and day', () => {
+t.test('the ten companies are read, every line with its own page and day', () => {
     const names = new Set(COMPANIES.map((c) => c.company));
-    for (const n of ['OpenAI', 'Anthropic', 'Google', 'DeepSeek', 'Mistral AI', 'Meta', 'Qwen', 'xAI', 'MiniMax']) assert.ok(names.has(n), n);
+    for (const n of ['OpenAI', 'Anthropic', 'Google', 'DeepSeek', 'Mistral AI', 'Meta', 'Qwen', 'xAI', 'MiniMax', 'BAAI']) assert.ok(names.has(n), n);
     assert.doesNotThrow(() => checkTable(COMPANIES));
     const claude = rulesFor({ slug: 'anthropic/claude-sonnet-4-5', providers: ['openrouter'] });
     assert.strictEqual(claude.company, 'Anthropic');
@@ -93,7 +98,7 @@ t.test('gpt-oss and Llama 3.1 and 3.2 follow their own licenses, whoever runs th
         assert.strictEqual(oss.company, 'OpenAI', slug);
         assert.deepStrictEqual(oss.places, { says: 'Its license (Apache 2.0) sets no place.', source: `${GPT_OSS}LICENSE`, read_on: '2026-12-24' });
         assert.deepStrictEqual(oss.may_not, [{ says: 'Its usage policy asks only that you follow the law; keep its license notice.', source: `${GPT_OSS}USAGE_POLICY`, read_on: '2026-12-24' }]);
-        assert.deepStrictEqual(oss.age, NC, 'Apache 2.0 sets no age');
+        assert.deepStrictEqual(oss.age, { says: 'Its license (Apache 2.0) sets no age.', source: `${GPT_OSS}LICENSE`, read_on: '2026-12-24' }, 'no age is an answer');
         assert.strictEqual(oss.key.answer, 'open', 'gpt-oss with no open_weights mark is still an open model');
         assert.ok(!oss.may_not.some((l) => /political|gambling/.test(l.says)), 'OpenAI\'s API usage policy is not gpt-oss\'s');
     }
@@ -115,8 +120,39 @@ t.test('gpt-oss and Llama 3.1 and 3.2 follow their own licenses, whoever runs th
     assert.strictEqual(rulesFor({ slug: 'meta-llama/llama-3.3-70b-versatile', providers: ['groq'] }).places.says, NOT_CHECKED);
 });
 
+t.test('Gemma 4, Muse, Whisper, CLIP and BGE follow their own makers\' pages; DeepSeek says where', () => {
+    for (const slug of ['google/gemma-4-26b-a4b-it', 'google/gemma-4-31b-it']) {
+        const g = rulesFor({ slug, providers: ['gemini'] });
+        assert.strictEqual(g.company, 'Google', slug);
+        assert.deepStrictEqual(g.age, { says: 'Its license (Apache 2.0) sets no age.', source: 'https://gemma.ai/resources/apache-2/', read_on: '2026-12-24' });
+        assert.ok(g.may_not.every((l) => l.source === 'https://gemma.ai/resources/terms/'), 'Gemma 4\'s license, not the Gemini API terms');
+        assert.ok(!g.may_not.some((l) => /compete with Gemini|clinical/.test(l.says)), slug);
+        assert.strictEqual(g.key.answer, 'open');
+    }
+    assert.strictEqual(rulesFor({ slug: 'google/gemma-40-x', providers: ['gemini'] }).company, null, 'Gemma 40 is not Gemma 4');
+    assert.strictEqual(rulesFor({ slug: 'google/gemini-2.5-flash', providers: ['gemini'] }).age.source, 'https://ai.google.dev/gemini-api/terms');
+    for (const slug of ['meta/muse-ember-1.0', 'meta/muse-spark-1.3']) {
+        const m = rulesFor({ slug, providers: ['meta'] });
+        assert.strictEqual(m.company, 'Meta', slug);
+        assert.match(m.age.says, /^18 or older/);
+        assert.strictEqual(m.places.source, 'https://dev.meta.ai/legal/geographic-use-policy');
+        assert.ok(m.may_not.some((l) => /model aggregator/.test(l.says) && l.source === 'https://dev.meta.ai/legal/terms-of-service'), 'its no-resale line');
+        assert.strictEqual(m.key.answer, 'ours');
+    }
+    for (const [slug, company, page] of [['whisper/whisper.cpp', 'OpenAI', 'https://github.com/openai/whisper/blob/main/LICENSE'],
+        ['clip/clip-vit-b-32', 'OpenAI', 'https://github.com/openai/CLIP/blob/main/LICENSE'], ['local/bge-small-en-v1.5', 'BAAI', 'https://huggingface.co/BAAI/bge-small-en-v1.5']]) {
+        const own = rulesFor({ slug, providers: [slug.split('/')[0]], own: true });
+        assert.strictEqual(own.company, company, slug);
+        assert.deepStrictEqual(own.places, { says: 'Its license (MIT) sets no place.', source: page, read_on: '2026-12-24' });
+        assert.deepStrictEqual(own.key, { answer: 'open', says: 'An open model, run on machines OpenVibe runs: no key is needed, yours or anyone\'s.' });
+    }
+    const ds = rulesFor({ slug: 'deepseek/deepseek-flash', providers: ['deepseek'] });
+    assert.strictEqual(ds.places.source, 'https://cdn.deepseek.com/policies/en-US/deepseek-open-platform-terms-of-service.html');
+    assert.match(ds.places.says, /sanctions/);
+});
+
 t.test('boot', async () => {
-    h = await boot({ env: { AI_STUB_FALLBACK: 'false', DEEPSEEK_KEY: 'test-deepseek-key', DEEPSEEK_API_KEY: 'test-deepseek-key', ACME_LAB_KEY: 'test-acme-key' } });
+    h = await boot({ env: { AI_STUB_FALLBACK: 'false', DEEPSEEK_KEY: 'test-deepseek-key', DEEPSEEK_API_KEY: 'test-deepseek-key', ACME_LAB_KEY: 'test-acme-key', EVERY_MODEL_KEY: 'test-every-key' }, clock });
 });
 
 t.test('the models API gives each model its company\'s rules', async () => {
@@ -138,7 +174,7 @@ t.test('the models API gives each model its company\'s rules', async () => {
     assert.strictEqual(ds.status, 200, ds.text);
     assert.strictEqual(ds.body.rules.company, 'DeepSeek');
     assert.deepStrictEqual(ds.body.rules.age, { says: 'Under 18 only with a legal guardian\'s consent.', source: 'https://cdn.deepseek.com/policies/en-US/deepseek-terms-of-use.html', read_on: '2026-12-24' });
-    assert.deepStrictEqual(ds.body.rules.places, NC);
+    assert.strictEqual(ds.body.rules.places.source, 'https://cdn.deepseek.com/policies/en-US/deepseek-open-platform-terms-of-service.html');
 
     const acme = await request(h.base, 'GET', '/api/v1/exchange/models/acmelab/acme-one');
     assert.strictEqual(acme.status, 200, acme.text);
@@ -162,6 +198,43 @@ t.test('the models API gives each model its company\'s rules', async () => {
     const list = await request(h.base, 'GET', '/api/v1/exchange/catalog');
     assert.strictEqual(list.status, 200, list.text);
     assert.ok(list.body.models.every((m) => m.rules && m.rules.key && Array.isArray(m.rules.may_not)), 'the list gives the same rules');
+});
+
+t.test('every model the catalog lists carries its company and a page and day on every line', async () => {
+    // The providers of the 12-24 catalog, as it named them, and every model the seed gives them (a model added there is
+    // walked with today's); whisper.cpp, CLIP and the local server run on our own machines, with no key.
+    const access = new Map(CALLABLE.offers.map((o) => [o.provider, o.access]));
+    for (const [key, a] of access) {
+        const own = a === 'OWN_DEPLOYMENT';
+        await h.registry.upsertProvider({
+            key, display_name: key, kind: { whisper: 'whisper', clip: 'machine-embed' }[key] || 'openai', status: 'active',
+            auth_mode: own ? 'none' : 'bearer', secret_ref: own ? null : 'env:EVERY_MODEL_KEY', base_url: own ? null : `https://api.${key}.test`,
+            capabilities: ['chat'], provider_access: a,
+        });
+        for (const m of (pool.byKey.get(key) || {}).models || []) {
+            await h.registry.upsertModel({ provider_key: key, model_key: m.model_key, type: m.type || 'chat', cost: { in_per_mtok: 1, out_per_mtok: 1 } });
+        }
+    }
+    for (const o of CALLABLE.offers) await h.registry.upsertModel({ provider_key: o.provider, model_key: o.model, type: o.type, cost: { in_per_mtok: 1, out_per_mtok: 1 } });
+
+    clock.advance(301_000);
+    const list = await request(h.base, 'GET', '/api/v1/exchange/catalog');
+    assert.strictEqual(list.status, 200, list.text);
+    const ours = list.body.models.filter((m) => m.offers.some((o) => access.has(o.provider)));
+    for (const slug of new Set(CALLABLE.offers.map((o) => o.slug))) assert.ok(ours.some((m) => m.slug === slug), `the catalog lists ${slug}`);
+    const gaps = [];
+    for (const m of ours) {
+        if (!m.rules.company) gaps.push(`${m.slug}: no company`);
+        const lines = [['age', m.rules.age], ['places', m.rules.places], ['business', m.rules.business], ...m.rules.may_not.map((l, i) => [`may_not[${i}]`, l])];
+        for (const [field, l] of lines) if (!l.source || !l.read_on || l.says === NOT_CHECKED) gaps.push(`${m.slug}: ${field} has no page`);
+    }
+    assert.deepStrictEqual(gaps, [], 'every callable model has its rules');
+    const bySlug = new Map(ours.map((m) => [m.slug, m]));
+    for (const slug of ['whisper/whisper.cpp', 'clip/clip-vit-b-32', 'local/bge-small-en-v1.5']) {
+        assert.match(bySlug.get(slug).rules.key.says, /machines OpenVibe runs/, `${slug} runs on our machines, on no one's key`);
+    }
+    assert.match(bySlug.get('google/gemma-4-31b-it').rules.key.says, /a provider runs it on OpenVibe's own key/);
+    assert.strictEqual(bySlug.get('meta/muse-spark-1.3').rules.key.answer, 'ours');
 });
 
 t.run();

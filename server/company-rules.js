@@ -8,7 +8,8 @@
  *
  * Every line is the company's own words, shortened, with the company's own page and the day it was read. A line with
  * no page on the company's site, or no real day, is refused when this file loads, so it can never ship. A model whose
- * company nobody has read, and a line nobody has read, says "Not checked yet": never a guess.
+ * company nobody has read, and a line nobody has read, says "Not checked yet": never a guess. A license read that sets no
+ * age, place or business rule says so ("Its license (MIT) sets no age."), with its page: that is an answer.
  *
  * A model is matched by its catalog slug ("<org>/<model>"). An open model follows its license, so the terms of a
  * company's own service (`served_by`: its provider keys) hold only for a model every offer of which that service runs;
@@ -42,8 +43,20 @@ const P = {
     gptOss: 'https://huggingface.co/openai/gpt-oss-120b/blob/main/LICENSE', gptOssUse: 'https://huggingface.co/openai/gpt-oss-120b/blob/main/USAGE_POLICY',
     xaiTerms: 'https://x.ai/legal/terms-of-service', xaiUsage: 'https://x.ai/legal/acceptable-use-policy',
     minimax: 'https://platform.minimax.io/protocol/terms-of-service',
+    // Gemma 4's license link (ai.google.dev/gemma/docs/gemma_4_license) leads to Apache 2.0 on gemma.ai; Gemma's terms say
+    // they cover the models in their appendix, "For Gemma 4 terms, see the Gemma 4 license".
+    gemma4: 'https://gemma.ai/resources/apache-2/', gemmaTerms: 'https://gemma.ai/resources/terms/',
+    metaTerms: 'https://dev.meta.ai/legal/terms-of-service', metaUse: 'https://dev.meta.ai/legal/acceptable-use-policy',
+    metaPlaces: 'https://dev.meta.ai/legal/geographic-use-policy',
+    whisper: 'https://github.com/openai/whisper/blob/main/LICENSE', whisperCard: 'https://github.com/openai/whisper/blob/main/model-card.md',
+    clip: 'https://github.com/openai/CLIP/blob/main/LICENSE', clipCard: 'https://github.com/openai/CLIP/blob/main/model-card.md',
+    bge: 'https://huggingface.co/BAAI/bge-small-en-v1.5',
 };
 const r = (says, source, read_on = READ) => ({ says, source, read_on });
+// A license that sets no age, no place and no business rule says so, each line with its own page.
+const FREE_LICENSE = (name, page, business = `Private or business, under the ${name} license.`) => ({
+    age: r(`Its license (${name}) sets no age.`, page), places: r(`Its license (${name}) sets no place.`, page), business: r(business, page),
+});
 
 const LLAMA_WHO = (license) => ({
     age: r('Anyone of the age the law sets to agree to a contract.', license),
@@ -61,9 +74,18 @@ const LLAMA_EU = (use) => r('Its picture-reading models are not licensed to peop
 const COMPANIES = [
     // gpt-oss's own license and usage policy, before OpenAI's service terms (which never covered it run elsewhere).
     { id: 'openai-gpt-oss', company: 'OpenAI', pages: ['huggingface.co/openai/'], match: /^openai\/gpt-oss/, open: true,
-        age: null, places: r('Its license (Apache 2.0) sets no place.', P.gptOss),
-        business: r('Private or business, under the Apache 2.0 license.', P.gptOss),
+        ...FREE_LICENSE('Apache 2.0', P.gptOss),
         may_not: [r('Its usage policy asks only that you follow the law; keep its license notice.', P.gptOssUse)] },
+    // OpenAI's MIT releases that run on machines OpenVibe runs: whisper.cpp runs Whisper's own weights, and CLIP ViT-B/32.
+    { id: 'openai-whisper', company: 'OpenAI', pages: ['github.com/openai/whisper/'], match: /^whisper\/whisper\.cpp$/, open: true,
+        ...FREE_LICENSE('MIT', P.whisper),
+        may_not: [r('Its license adds no use bans; its model card warns against transcribing people recorded without their consent, and against high-stakes decisions.', P.whisperCard)] },
+    { id: 'openai-clip', company: 'OpenAI', pages: ['github.com/openai/CLIP/'], match: /^(clip|local)\/clip-vit-b-32$/, open: true,
+        ...FREE_LICENSE('MIT', P.clip),
+        may_not: [
+            r('Its license adds no use bans; its model card says surveillance and face recognition are always out of scope.', P.clipCard),
+            r('Its model card calls any deployed use, commercial or not, out of scope without thorough testing for that use.', P.clipCard),
+        ] },
     { id: 'openai', company: 'OpenAI', pages: ['openai.com'], match: /^openai\//, open_models: /^openai\/(gpt-oss|whisper)/, served_by: ['openai'],
         age: r('13 or older; under 18 only with a parent\'s or guardian\'s permission.', P.openaiTerms),
         places: r('Only from the countries and territories on its list.', P.openaiCountries),
@@ -83,6 +105,10 @@ const COMPANIES = [
             r('Not to train another AI model on its answers without Anthropic\'s permission.', P.claudeUsage),
             r('Advice or decisions on health, law, money, work or housing need a qualified person accountable, and the person told AI was used.', P.claudeUsage),
         ] },
+    // Gemma 4 is Apache 2.0: Gemma's Prohibited Use Policy belongs to the older Gemma terms, and the Gemini API's terms to Gemini.
+    { id: 'google-gemma-4', company: 'Google', pages: ['gemma.ai'], match: /^google\/gemma-4(-|$)/, open: true,
+        ...FREE_LICENSE('Apache 2.0', P.gemma4),
+        may_not: [r('Its license adds no use bans: Gemma\'s terms and Prohibited Use Policy cover the older Gemma models, not Gemma 4.', P.gemmaTerms)] },
     { id: 'google', company: 'Google', pages: ['ai.google.dev', 'google.com'], match: /^google\/gemini/,
         age: r('18 or older, and not in an app made for, or likely used by, people under 18.', P.gemini),
         places: r('Only in its available regions; for people in the EEA, Switzerland or the UK only its paid tier.', P.gemini),
@@ -93,7 +119,7 @@ const COMPANIES = [
         ] },
     { id: 'deepseek', company: 'DeepSeek', pages: ['deepseek.com'], match: /^deepseek(-ai)?\//, served_by: ['deepseek'],
         age: r('Under 18 only with a legal guardian\'s consent.', P.deepseekTerms),
-        places: null,
+        places: r('It names no countries, but not in or for a country under full sanctions, and it may not be offered everywhere.', P.deepseekPlatform),
         business: r('For developers, alone or for a company.', P.deepseekPlatform),
         may_not: [
             r('No sexual chatbots.', P.deepseekTerms),
@@ -114,15 +140,28 @@ const COMPANIES = [
         ...LLAMA_WHO(P.llama4),
         places: LLAMA_EU(P.llama4Use),
         may_not: LLAMA_NOT(P.llama4Use) },
+    // Meta's own models on its Model API (closed): its terms, use policy and places policy hold wherever they are offered.
+    { id: 'meta-muse', company: 'Meta', pages: ['dev.meta.ai'], match: /^meta\/muse-/,
+        age: r('18 or older, for you and everyone using what you build; nothing made for people under 18.', P.metaTerms),
+        places: r('Only where Meta has turned it on, and never from its restricted list (among them China, Russia, Iran and Pakistan).', P.metaPlaces),
+        business: r('For commercial use, unless Meta offers it for personal use.', P.metaTerms),
+        may_not: [
+            r('Not to be resold, or offered through a model aggregator, API gateway or proxy, without Meta\'s written permission.', P.metaTerms),
+            r('Not to train, fine-tune or distill a model that competes with Meta\'s.', P.metaTerms),
+            r('Not for military, warfare, nuclear or spying uses.', P.metaUse),
+            r('No face recognition or tracking a person by their body without a lawful basis and consent.', P.metaUse),
+        ] },
     { id: 'qwen3', company: 'Qwen', pages: ['huggingface.co/Qwen/'], match: /^qwen\/qwen3-235b-a22b/, open: true,
-        age: null, places: r('Its license (Apache 2.0) sets no place.', P.qwen3),
-        business: r('Private or business, under the Apache 2.0 license.', P.qwen3),
+        ...FREE_LICENSE('Apache 2.0', P.qwen3),
         may_not: [r('Its license adds no use bans; keep its license notice.', P.qwen3)] },
     { id: 'xai', company: 'xAI', pages: ['x.ai'], match: /^x-?ai\//,
         age: r('13 or older; 13 to 17 only with a parent\'s permission.', P.xaiTerms),
         places: r('Only where it offers the service.', P.xaiUsage),
         business: r('Its API is under its enterprise terms, for developers and businesses.', P.xaiTerms),
         may_not: [r('No high-stakes automated decisions about a person\'s safety or rights.', P.xaiUsage)] },
+    { id: 'baai-bge', company: 'BAAI', pages: ['huggingface.co/BAAI/'], match: /^(local|baai)\/bge-small-en-v1\.5(?![0-9])/, open: true,
+        ...FREE_LICENSE('MIT', P.bge, 'Private or business: its card says the models may be used commercially, free of charge.'),
+        may_not: [r('Its license adds no use bans; keep its license notice.', P.bge)] },
     { id: 'minimax', company: 'MiniMax', pages: ['minimax.io'], match: /^minimax(ai)?\//, served_by: ['minimax'],
         age: null, places: null,
         business: r('Accounts must pass its real-name check.', P.minimax),
@@ -170,10 +209,14 @@ checkTable(COMPANIES);
 const notChecked = () => ({ says: NOT_CHECKED, source: null, read_on: null });
 const copy = (line) => (line ? { says: line.says, source: line.source, read_on: line.read_on } : notChecked());
 
-/** With whose key a model runs here: an open model, or ours (the catalog never lists a model only your own key runs). */
-function keyOf(open) {
-    return open ? { answer: 'open', says: 'An open model: its license lets others run it, and here OpenVibe runs it for you.' }
-        : { answer: 'ours', says: 'It runs here on OpenVibe\'s own key: you need no key of your own.' };
+/**
+ * With whose key a model runs here: an open model (on machines OpenVibe runs, or a provider's on our key), or ours. The
+ * catalog never lists a model only your own key runs. `own`: every offer runs on our own machines (OWN_DEPLOYMENT).
+ */
+function keyOf(open, own) {
+    if (open && own) return { answer: 'open', says: 'An open model, run on machines OpenVibe runs: no key is needed, yours or anyone\'s.' };
+    if (open) return { answer: 'open', says: 'An open model: its license lets others run it, and here a provider runs it on OpenVibe\'s own key: you need no key of your own.' };
+    return { answer: 'ours', says: 'It runs here on OpenVibe\'s own key: you need no key of your own.' };
 }
 
 /** Is this model open: a row marked open, an open company's model, or a closed company's open model by its slug? */
@@ -193,7 +236,7 @@ function holds(c, slug, openWeights, providers) {
 }
 
 /** A model's rules, by its catalog slug and the providers of its offers. A company nobody has read: "Not checked yet". */
-function rulesFor({ slug, open_weights: openWeights = false, providers = [] } = {}, table = COMPANIES) {
+function rulesFor({ slug, open_weights: openWeights = false, providers = [], own = false } = {}, table = COMPANIES) {
     const s = String(slug || '').toLowerCase();
     const c = table.find((x) => x.match.test(s)) || null;
     const entry = c && holds(c, s, Boolean(openWeights), providers) ? c : null;
@@ -202,7 +245,7 @@ function rulesFor({ slug, open_weights: openWeights = false, providers = [] } = 
         age: copy(entry && entry.age), places: copy(entry && entry.places), business: copy(entry && entry.business),
         may_not: entry && entry.may_not.length ? entry.may_not.map(copy) : [notChecked()],
         // The same open-model test as the terms: Whisper or gpt-oss run by another company is open even with no mark.
-        key: keyOf(isOpen(c, s, openWeights)),
+        key: keyOf(isOpen(c, s, openWeights), Boolean(own)),
     };
 }
 
