@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.489.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.494.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -144,6 +144,7 @@ idempotent replay):
 | `POST /api/v1/{chat,generate,summarize,classify,extract,embed,image}` (no `enrich`), `GET /runs/:id` (the app's own runs) | `ai.app.run` for a developer-app token ([Developer apps](#developer-apps)) |
 | `GET /api/v1/runs`, `GET /runs/:id` (+ citations, request-log metadata), `GET /runs/:id/citations` | `ai.run.read` (own runs) |
 | `GET /api/v1/actions?subject=usr_…` — one person's Action Center items (`common.action-list-result@1`, runs whose `on_behalf_of` is that person) | `ai.actions.read` (first-party service) |
+| `GET /api/v1/resources` (`?project=&owner=&kind=&cursor=&limit=`) — the resource index: every batch as an `ai.batch` `common.resource-summary@1` (size, status, owner, an app's project; never a prompt, answer, model or price). `GET /api/v1/resources/:ovrn` answers 404: a batch has no OVRN | `ai.resource.read` (first-party service; planned in Contracts until a release makes it active) |
 | `POST /api/v1/memory/items:batch`, `GET/PATCH/DELETE /api/v1/memory/items[/:id]`, `DELETE /api/v1/memory/items?source=`, `GET /api/v1/memory/profile` | `ai.memory.read` / `ai.memory.write` (the person's own token, or a service acting `on_behalf_of` them) |
 | `GET /api/v1/memory/search?q=&scopes=` — active items only, at most 8, in the grant's scopes, audited | `ai.memory.read` plus `on_behalf_of` |
 | `GET/PUT/DELETE /api/v1/me/credentials[/:provider]`, `POST /api/v1/me/credentials/:provider/test`, `GET/PUT /api/v1/me/ai/preferences` | `ai.me.read` / `ai.me.manage` — the person's own token or AI-site session only; a service token or `on_behalf_of` is refused. A site session token (audience `openvibe.network`) may read these hints and settings but never write them: a write needs a token whose `aud` includes `openvibe.ai`, or AI's own same-origin session |
@@ -587,8 +588,11 @@ failure. A failure is classified as `balance` (402, `insufficient_quota`, "credi
 OpenRouter's 402 credits), `auth` (401/403), `rate_limit` (429), `transient` (timeout, 5xx, broken
 stream) or `request` (400/413/422 and context too long). The circuit is per provider+model
 (`provider_circuits`, migrations/0060, survives a restart): balance and auth open it at once and are
-never retried; a run of transient failures opens it for 30 s doubling to 10 min; rate limits and
-malformed requests never open it. A balance/auth circuit may probe the next real request after
+never retried; a run of transient failures opens it for 30 s doubling to 10 min (a run of real timeouts for
+`AI_BREAKER_TIMEOUT_REST_MS`, 5 min); rate limits and malformed requests never open it. A person who waits is
+not kept on a slow model: an interactive run gives an offer whose median answer is over `AI_FIRST_ANSWER_MS`
+(10 s) only that long, and does not retry a timeout, while another model can take the run
+(`test/slow-offer-first-answer.test.js`). A balance/auth circuit may probe the next real request after
 `AI_BREAKER_EXHAUSTED_COOLDOWN_MS` (15 minutes) and closes on a success or when the provider's key
 changes. The catalogue reports `up`, `degraded` (over 5% of at least 10 requests in the last hour) or
 `down`, with `status_reason`, `status_since` and `status_class`. When nothing can serve, the run answers `ai.resting`; a fallback that answers is
@@ -839,7 +843,8 @@ data policy), `exchange_chat` (one completion on the person's allowance, or thei
 `queries` merged and deduplicated, `output` results/answer/structured, sites and a date; each result names the engines
 that agreed and carries the passage that answers, and the receipt names any call the budget left out),
 `exchange_fetch` (one public https page as text, cut at 60,000 characters), `exchange_contents` (up to 20 pages at
-once: text, key passages, summaries, links, a past version), `exchange_research` (instructions in, a cited report or a
+once: text, key passages, summaries, links, a past version), `exchange_find` (what a link, a photo or a few words are
+about: the facts by profile, each with the pages that say so, confirmed or reported), `exchange_research` (instructions in, a cited report or a
 filled schema out; it waits up to `wait_s`, else answers the run's id to read later with `{ id }`), `exchange_list`
 (a list found on the web or given as `candidates`, each checked against conditions with its sources, columns filled;
 waits the same way) and `exchange_usage` (the person's own
@@ -1029,6 +1034,9 @@ mix vectors from different providers (re-embed when the provider changes).
 | Guarantee | Test |
 |---|---|
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
+| `GET /api/v1/ai-companies` lists every company the router may send work to now (on, with its key; hidden ones too) and Google whenever `POST /api/v1/decisions` can call its Decisions API (its record on or off), with what it keeps and whether it trains, each fact with its page, "we don't know" when nobody recorded it, the weaker reading when two records share a company (whichever was read first), a name that never folds a provider into OpenVibe's own, community or unnamed line, a 503 (never an empty list) when the read fails, and no key, base URL, price or internal name; one line per company by its own name (Google for the Gemini key and both voices, Amazon for Polly, OpenRouter, Cloudflare), CLIP on OpenVibe's node on its own line and on a person's on the community one, a record's use from its capabilities when it has no model rows (and no line when it has none), where the company keeps the data when its page says, Anthropic, DeepSeek and Cloudflare (Workers AI's own models only) read from their own pages on 2026-12-23, and that reading reaching a Setup row that held the old placeholder | `test/ai-companies.test.js` |
+| Where a company trains unless the account turns it off, the list (`our_account`) and the Exchange catalog's `data_policy.trains` say which side our account is on: Google's Gemini API paid tier (seen in AI Studio's billing on 2026-12-13) and the AWS AI services opt-out policy (not checked yet, so Amazon may train); "does not train" only from a reading with proof, an https page and a day at most 90 days old, never from one that is missing, broken (2026-02-30 too), future-dated or older, nor from one taken before the record's key was set again (Setup, the console, the settings; Gemini's voices on the same key too), and a key whose stamp cannot be written is refused; the router's own facts unchanged; a row made before the field gets it from the seed and a later owner reading stays | `test/ai-account-training.test.js` |
+| The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
 | 402/insufficient-quota opens the long exhausted circuit, never retries, fails over, then `ai.resting` | `test/provider-exhausted.test.js` |
@@ -1165,7 +1173,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.489.0
-- openvibe-sdk: v0.237.0
-- openvibe-shared: v4.491.0
+- openvibe-contracts: v0.494.0
+- openvibe-sdk: v0.243.0
+- openvibe-shared: v4.507.0
 <!-- versions:end -->

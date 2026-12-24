@@ -34,6 +34,15 @@
  */
 const crypto = require('crypto');
 const { ProviderError } = require('./common');
+const { readCapped, LIMITS } = require('../capped-body');
+
+/** A provider's audio, whole, or a provider.output error once it passes the set limit (plan 238). */
+async function audioOf(res, who, signal = null) {
+    try { return await readCapped(res, LIMITS.providerAudio, { signal }); } catch (err) {
+        if (err && err.code === 'body.too_large') throw new ProviderError(`${who} answered more than ${LIMITS.providerAudio} bytes of audio`, { status: res.status, code: 'provider.output' });
+        throw err;
+    }
+}
 
 const GOOGLE_ENDPOINT = 'https://texttospeech.googleapis.com/v1/text:synthesize';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -333,7 +342,7 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             const url = pollyBase ? `${pollyBase}/v1/speech` : `https://${host}/v1/speech`;
             const res = await fetchImpl(url, { method: 'POST', headers,
                 body, signal: signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal });
-            const buf = Buffer.from(await res.arrayBuffer());
+            const buf = await audioOf(res, 'polly');
             if (!res.ok) throw new ProviderError(`polly HTTP ${res.status}: ${buf.toString('utf8').slice(0, 300)}`,
                 { status: res.status, code: res.status === 429 ? 'provider.rate_limited' : res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http' });
             // An empty answer stays empty (the step refuses it as no audio), never a header without samples.
@@ -394,22 +403,36 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             ...(speed && Number(speed) !== 1 ? { voice_settings: { speed: Number(speed) } } : {}),
         });
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), Math.max(1000, Number(timeoutMs) || 60000));
-        let res;
+        const timeout = Math.max(1000, Number(timeoutMs) || 60000);
+        const timer = setTimeout(() => ctrl.abort(), timeout);
+        const both = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal;
+        // The deadline holds until the audio is read, not only until the headers: a body that trickles would
+        // otherwise be read with no end (plan 238).
         try {
-            res = await fetchImpl(`${elevenBase}/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${f.elevenlabs}`, {
-                method: 'POST', headers: { 'xi-api-key': apiKey, 'Content-Type': 'application/json', accept: 'audio/mpeg' },
-                body, signal: signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal,
-            });
-        } catch (err) {
-            throw new ProviderError(`elevenlabs request failed: ${String((err && err.message) || err).slice(0, 200)}`, { code: err && err.name === 'AbortError' ? 'provider.timeout' : 'provider.unreachable' });
+            let res;
+            try {
+                res = await fetchImpl(`${elevenBase}/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${f.elevenlabs}`, {
+                    method: 'POST', headers: { 'xi-api-key': apiKey, 'Content-Type': 'application/json', accept: 'audio/mpeg' },
+                    body, signal: both,
+                });
+            } catch (err) {
+                throw new ProviderError(`elevenlabs request failed: ${String((err && err.message) || err).slice(0, 200)}`, { code: err && err.name === 'AbortError' ? 'provider.timeout' : 'provider.unreachable' });
+            }
+            if (!res.ok) {
+                const raw = await res.text().catch(() => '');
+                throw new ProviderError(`elevenlabs HTTP ${res.status}: ${raw.slice(0, 300)}`, { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http' });
+            }
+            try {
+                const audio = await audioOf(res, 'elevenlabs', both);
+                // pcm_44100 is headerless: a wav request gets a RIFF WAV file. An empty answer stays empty.
+                return { audio: f.elevenlabs === 'pcm_44100' && audio.length ? wavFromPcm(audio, ELEVEN_PCM_RATE) : audio, mimeType: f.mime };
+            } catch (err) {
+                if (err instanceof ProviderError) throw err;
+                if (signal && signal.aborted) throw new ProviderError('cancelled', { code: 'provider.cancelled' });
+                if (ctrl.signal.aborted) throw new ProviderError(`elevenlabs audio not read within ${Math.round(timeout / 1000)}s`, { code: 'provider.timeout' });
+                throw new ProviderError(`elevenlabs audio read failed: ${String((err && err.message) || err).slice(0, 200)}`, { code: 'provider.unreachable' });
+            }
         } finally { clearTimeout(timer); }
-        if (!res.ok) {
-            const raw = await res.text().catch(() => '');
-            throw new ProviderError(`elevenlabs HTTP ${res.status}: ${raw.slice(0, 300)}`, { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http' });
-        }
-        const audio = Buffer.from(await res.arrayBuffer());
-        return { audio: f.elevenlabs === 'pcm_44100' && audio.length ? wavFromPcm(audio, ELEVEN_PCM_RATE) : audio, mimeType: f.mime };
     }
 
     /**

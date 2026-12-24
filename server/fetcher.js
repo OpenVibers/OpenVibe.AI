@@ -331,4 +331,4 @@ async function downscale(buf, type, maxWidth) {
     }
 }
 
-module.exports = { createFetcher, isPublicAddress, safeLookup, hostAllowed };
+module.exports = { createFetcher, isPublicAddress, safeLookup, hostAllowed, downscale };

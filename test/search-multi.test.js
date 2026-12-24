@@ -139,7 +139,7 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
         throw new Error('unexpected step ' + req.schemaName);
     } };
     const env = { SEARCH_BRAVE_KEY: 'k', SEARCH_DEEPSEEK_KEY: 'k', SEARCH_SERPER_KEY: 'k', SEARCH_JINA_KEY: 'k' };
-    const s = createSearch({ env, fetchImpl, llm, log: { warn() {}, log() {}, error() {} } });
+    const s = createSearch({ targetGuard: async () => {}, env, fetchImpl, llm, log: { warn() {}, log() {}, error() {} } });
 
     const v1 = await s.search('web', { q: 'lanterns' });
     assert.equal(v1.receipt.engine === 'multi', false, 'a plain q is still one engine, as before');
@@ -176,7 +176,7 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
     // after, then the answer; the returned answer is the same as without stream.
     asked.length = 0; llmCalls.length = 0;
     const events = [];
-    const fresh = createSearch({ env, fetchImpl, llm, log: { warn() {}, log() {}, error() {} } });
+    const fresh = createSearch({ targetGuard: async () => {}, env, fetchImpl, llm, log: { warn() {}, log() {}, error() {} } });
     const streamed = await fresh.search('web', { q: 'lantern makers Lisbon', depth: 'standard', output: 'answer', stream: true }, { onEvent: (event, data) => events.push([event, data, asked.length]) });
     assert.deepEqual(events.map(([e, d]) => d.stage ? `${e}:${d.stage}` : e), ['results:first', 'results:merged', 'results:read', 'answer']);
     assert.equal(events[0][2], 3, 'the first list goes out when the three engines answered, before any rewrite is searched');
@@ -192,7 +192,7 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
     // one closest to the question, so it rises; the step is on the receipt with its cost; fast is never reranked.
     const embedded = [];
     const ranking = { ...llm, embed: async (texts) => { embedded.push(texts); return { vectors: texts.map((t, i) => (i === 0 || /Brave only/.test(t) ? [1, 0] : [0, 1])), cost_usd: 0.00002, model: 'fake/embed' }; } };
-    const ranked = await createSearch({ env, fetchImpl, llm: ranking, log: { warn() {}, log() {}, error() {} } }).search('web', { q: 'lantern makers Lisbon', depth: 'standard', excerpts: false });
+    const ranked = await createSearch({ targetGuard: async () => {}, env, fetchImpl, llm: ranking, log: { warn() {}, log() {}, error() {} } }).search('web', { q: 'lantern makers Lisbon', depth: 'standard', excerpts: false });
     assert.match(ranked.results[0].title, /^Brave only/, `the closest in meaning rises (${ranked.results.map((r) => r.title).join(' | ')})`);
     assert.equal(ranked.results[0].relevance, 1);
     assert.equal(embedded[0][0], 'lantern makers Lisbon', 'the question is embedded first');
@@ -200,10 +200,10 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
     const rr = ranked.receipt.steps.find((x) => x.step === 'rerank');
     assert.deepEqual([rr.status, rr.model, rr.cost_usd], ['ok', 'fake/embed', 0.00002]);
     embedded.length = 0;
-    await createSearch({ env, fetchImpl, llm: ranking, log: { warn() {}, log() {}, error() {} } }).search('web', { q: 'lantern makers Lisbon', depth: 'fast' });
+    await createSearch({ targetGuard: async () => {}, env, fetchImpl, llm: ranking, log: { warn() {}, log() {}, error() {} } }).search('web', { q: 'lantern makers Lisbon', depth: 'fast' });
     assert.equal(embedded.length, 0, 'fast is not reranked');
     const broken = { ...llm, embed: async () => { throw Object.assign(new Error('down'), { code: 'provider.down' }); } };
-    const kept = await createSearch({ env, fetchImpl, llm: broken, log: { warn() {}, log() {}, error() {} } }).search('web', { q: 'lantern makers Lisbon', depth: 'standard', excerpts: false });
+    const kept = await createSearch({ targetGuard: async () => {}, env, fetchImpl, llm: broken, log: { warn() {}, log() {}, error() {} } }).search('web', { q: 'lantern makers Lisbon', depth: 'standard', excerpts: false });
     assert.ok(kept.results.length > 0 && kept.receipt.steps.find((x) => x.step === 'rerank').status === 'error', 'a failed ranking keeps the merged order');
     ok('rerank: standard and deep order the top results by meaning; the step is on the receipt; a failure keeps the merged order');
 
@@ -237,15 +237,15 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
     ok('the hold is the sum of every step; max_cost_usd caps it, and nothing past it is called');
 
     // A model that names its sources but leaves the marks out of the text (production, 11-20): the marks are added.
-    const bare = createSearch({ env, fetchImpl, log: { warn() {}, log() {}, error() {} }, llm: { call: async (req) => (req.schemaName === 'search_variants' ? { json: { queries: [] }, cost_usd: 0 } : { json: { answer: 'Five makers open this winter.', cited: [1] }, model: 'fake', cost_usd: 0.001 }) } });
+    const bare = createSearch({ targetGuard: async () => {}, env, fetchImpl, log: { warn() {}, log() {}, error() {} }, llm: { call: async (req) => (req.schemaName === 'search_variants' ? { json: { queries: [] }, cost_usd: 0 } : { json: { answer: 'Five makers open this winter.', cited: [1] }, model: 'fake', cost_usd: 0.001 }) } });
     const marked = await bare.search('web', { q: 'lantern makers Lisbon', depth: 'standard', output: 'answer', excerpts: false });
     assert.equal(marked.answer.text, 'Five makers open this winter. [1]');
     assert.equal(marked.answer.citations[0].n, 1);
     ok('an answer always carries its marks: added after it when the model listed sources without them');
 
-    const down = createSearch({ env, llm, fetchImpl: async () => json({}, 503), log: { warn() {}, log() {}, error() {} } });
+    const down = createSearch({ targetGuard: async () => {}, env, llm, fetchImpl: async () => json({}, 503), log: { warn() {}, log() {}, error() {} } });
     await assert.rejects(down.search('web', { q: 'x', depth: 'fast' }), (err) => err.status === 503 && /No engine answered/.test(err.message));
-    const noModel = createSearch({ env, fetchImpl });
+    const noModel = createSearch({ targetGuard: async () => {}, env, fetchImpl });
     await assert.rejects(noModel.search('web', { q: 'x', output: 'answer' }), /answers need a model/);
     ok('no engine answering is a 503 with every call in it; an answer with no model here says so');
 
