@@ -18,6 +18,7 @@ const observed = require('./observed');
 const privacy = require('./privacy');
 const traits = require('../providers/traits');
 const { accountTraining } = require('../providers/account-training');
+const companyRules = require('../company-rules');
 const { allowsOffer } = require('../free-tier');
 const { offerStatus, pausedUntil, datedLimit } = require('../providers/failure');
 
@@ -428,6 +429,8 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
             // Free right now: a free-tier offer whose provider can answer (not exhausted, not down).
             for (const o of m.offers) o.free_now = Boolean(o.free_tier) && (o.status === 'up' || o.status === 'degraded');
             m.free_now = m.offers.some((o) => o.free_now);
+            // The company's rules on the model (server/company-rules.js): who may use it, what for, and with whose key.
+            m.rules = companyRules.rulesFor({ slug: m.slug, open_weights: m.open_weights, providers: [...new Set(m.offers.map((o) => o.provider))] });
             delete m.offers_listed;
         }
         models.sort((a, b) => b.requests_7d - a.requests_7d || b.requests_today - a.requests_today || a.name.localeCompare(b.name));

@@ -760,6 +760,8 @@ const exchangeOffer = {
         updated_at: nullable('string'),
     },
 };
+// One of a company's rules on its model: its words, its own page and the day it was read (both null: not checked yet).
+const ruleLine = { type: 'object', additionalProperties: false, required: ['says', 'source', 'read_on'], properties: { says: str(), source: nullable('string', { format: 'uri' }), read_on: nullable('string', { format: 'date' }) } };
 const exchangeModel = {
     type: 'object', required: ['slug', 'name', 'family', 'kind', 'uncensored', 'offers'],
     properties: {
@@ -775,6 +777,14 @@ const exchangeModel = {
         cached_7d: integer({ minimum: 0 }), cached_today: integer({ minimum: 0 }), community: { type: 'boolean' },
         cache_hit_share_7d: nullable('number', { minimum: 0, maximum: 1, description: 'The prompt-cache share over this model\'s offers in the window (cached prompt tokens / reported prompt tokens). Null when no offer has enough attempts to measure one.' }),
         offers: arrayOf(exchangeOffer),
+        rules: {
+            type: 'object', additionalProperties: false, required: ['company', 'age', 'places', 'business', 'may_not', 'key'],
+            description: 'The model\'s own company\'s rules, each line with the company\'s page and the day it was read; a line nobody has read says "Not checked yet" with no page or day. What is kept or trained on is each offer\'s data_policy.',
+            properties: {
+                company: nullable('string'), age: ruleLine, places: ruleLine, business: ruleLine, may_not: arrayOf(ruleLine),
+                key: { type: 'object', additionalProperties: false, required: ['answer', 'says'], properties: { answer: str({ enum: ['ours', 'yours', 'open'] }), says: str() } },
+            },
+        },
     },
 };
 route('get', '/exchange/market', {
