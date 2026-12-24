@@ -200,7 +200,7 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
     }
 
     // "Stop at $X a day" (server/key-day-limit.js): today's use is counted in the person's own day.
-    const dayLimit = createKeyDayLimit({ db, clock, keyOf: (row) => row.spend_key || providerKeyFor(row.owner, row.subject) });
+    const dayLimit = createKeyDayLimit({ db, clock, pricing: (config && config.pricing) || {}, keyOf: (row) => row.spend_key || providerKeyFor(row.owner, row.subject) });
     async function spentToday(row) {
         return (await dayLimit.usage(row)).used;
     }

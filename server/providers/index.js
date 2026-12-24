@@ -2001,7 +2001,6 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // already running is never stopped. A retry below is the same request, not a new one.
         const dayHold = typeof cred.holdDay === 'function' ? await cred.holdDay() : null;
         let logged = null;
-        let spent = 0;
         try {
         for (let attempt = 0; attempt <= config.providerRetries; attempt++) {
             if (ctx.signal && ctx.signal.aborted) throw new AiError(409, 'run.cancelled', 'run was cancelled');
@@ -2012,7 +2011,6 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const usage = result.usage || { input: 0, output: 0, cached: 0 };
                 const cost = rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: result.model || model, pricing: config.pricing, flat: false }), usage);
                 const latency = Date.now() - t0;
-                spent = cost;
                 if (ctx.logRequest) {
                     logged = ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0,
                         tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: cost, latency_ms: latency });
@@ -2037,7 +2035,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // The next request on the key must see this one's cost, so the hold ends after the log row is written.
             if (dayHold) {
                 await Promise.resolve(logged).catch(() => {});
-                await dayHold.done(spent);
+                await dayHold.done();
             }
         }
         throw new AiError(502, 'credential.provider_failed', `the person's own provider did not answer: ${scrub(lastErr && lastErr.message || lastErr).slice(0, 200)}`);

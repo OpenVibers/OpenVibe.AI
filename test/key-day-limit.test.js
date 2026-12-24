@@ -7,12 +7,13 @@
 //   - re-saving the key keeps its limit, and the key is never in an answer or a log line.
 const assert = require('assert');
 const { boot, request, token, suite, ALL, fixedClock } = require('./helpers');
-const { dayWindow } = require('../server/key-day-limit');
+const { dayWindow, createKeyDayLimit } = require('../server/key-day-limit');
 
 const t = suite('key-day-limit');
 const KEY = 'ef'.repeat(32);
 const API_KEY = 'sk-test-limit-0123456789QRST';
-const people = { erin: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ1', dana: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ2', fred: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ3', gina: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ4' };
+const people = { erin: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ1', dana: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ2', fred: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ3', gina: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ4',
+    hank: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ5', ivy: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ6' };
 // 17:30 on 24 December in New York (UTC-5): the person's day began at 05:00 UTC and ends at 05:00 UTC tomorrow.
 const clock = fixedClock('2026-12-24T22:30:00.000Z');
 // Some checks read the service's clock (which the test moves past midnight) and some the wall clock: valid on both.
@@ -28,6 +29,7 @@ let h;
 
 // The provider: each answer says it used `tokens` prompt tokens, priced at $0.01 each. `gate` holds answers back.
 let tokens = 100;
+let answerModel = 'm-one';   // the model the provider says answered (what the answer is priced as)
 let gate = null;
 let arrived = [];
 const answered = [];
@@ -36,10 +38,11 @@ const credentialFetch = async (url) => {
     if (String(url).endsWith('/models')) return json({ data: [{ id: 'm-one' }] });
     answered.push(String(url));
     const used = tokens;
+    const said = answerModel;
     const wait = gate;
     for (const notify of arrived.splice(0)) notify();
     if (wait) await wait;
-    return json({ model: 'm-one', choices: [{ message: { role: 'assistant', content: 'from your own key' } }], usage: { prompt_tokens: used, completion_tokens: 0 } });
+    return json({ model: said, choices: [{ message: { role: 'assistant', content: 'from your own key' } }], usage: { prompt_tokens: used, completion_tokens: 0 } });
 };
 const nextArrival = () => new Promise((resolve) => arrived.push(resolve));
 let release = () => {};
@@ -61,7 +64,7 @@ const setLimit = (who, body) => request(h.base, 'PUT', '/api/v1/me/credentials/o
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 
 t.test('boot', async () => {
-    h = await boot({ env: { AI_CREDENTIALS_KEY: KEY, AI_FREE_PROVIDERS: 'stub', AI_PRICING_JSON: JSON.stringify({ 'm-one': { in: 10000, out: 0 } }) }, credentialFetch, clock, log: capture });
+    h = await boot({ env: { AI_CREDENTIALS_KEY: KEY, AI_FREE_PROVIDERS: 'stub', AI_PRICING_JSON: JSON.stringify({ 'm-one': { in: 10000, out: 0 }, 'm-zero': { in: 0, out: 0 } }), AI_INPUT_COST_PER_MTOK: '3', AI_OUTPUT_COST_PER_MTOK: '15' }, credentialFetch, clock, log: capture });
 });
 
 t.test('the person\'s day is counted from their own midnight', () => {
@@ -197,6 +200,81 @@ t.test('re-saving the key keeps its limit; an empty limit means none; bad input 
     r = await setLimit('dana', { usd_per_day: '' });
     assert.deepStrictEqual([r.status, r.body.limit.usd_per_day], [200, null]);
     assert.strictEqual((await run('dana')).body.run.status, 'succeeded');
+});
+
+t.test('a request whose read of the day is slow still sees one that ended meanwhile: two at once never both pass', async () => {
+    // The service's own database, with one read held back after it has read: it answers what was there when it asked.
+    let slow = null;
+    const slowDb = { prepare: (sql) => {
+        const st = h.db.prepare(sql);
+        const late = (method) => async (...args) => {
+            const out = await st[method](...args);
+            const wait = slow;
+            slow = null;
+            if (wait) { wait.read(); await wait.gate; }
+            return out;
+        };
+        return { get: late('get'), all: late('all'), run: (...args) => st.run(...args) };
+    } };
+    const spendKey = `byo:self:${people.hank}:race`;
+    const lim = createKeyDayLimit({ db: slowDb, clock, keyOf: () => spendKey, pricing: { table: {}, inputPerMtok: 3, outputPerMtok: 15 } });
+    const row = { owner: 'self', subject: people.hank, provider: 'openai', budget_usd_day: 10, budget_tz: 'UTC' };
+    const logged = (cost) => h.db.prepare("INSERT INTO requests (operation, provider_key, model_key, status, tokens_in, tokens_out, cost_usd, created_at) VALUES ('chat', ?, 'm-one', 'ok', 900, 0, ?, ?)")
+        .run(spendKey, cost, new Date(clock.now()).toISOString());
+    await logged(9);                                  // $9 of $10 today
+    const first = await lim.hold(row);                // none running: it goes
+    let open;
+    let read;
+    slow = { gate: new Promise((r) => { open = r; }), read: () => read() };
+    const asked = new Promise((r) => { read = r; });
+    const second = lim.hold(row).then(() => 'went', (err) => err);
+    await asked;                                      // the second has read $9 while the first still runs
+    await logged(9);                                  // the first answers ($9) ...
+    await first.done();                               // ... and ends
+    open();                                           // only now does the second's read come back
+    const out = await second;
+    assert.ok(out instanceof Error, 'the second must not start: the first was running when it asked');
+    assert.strictEqual(out.code, 'quota.exceeded');
+});
+
+test('an answer from a model with no price is counted at the standard rates, never as free', async () => {
+    await addKey('ivy');
+    assert.strictEqual((await setLimit('ivy', { usd_per_day: 0.5 })).status, 200);
+    answerModel = 'gpt-nobody-priced';
+    tokens = 100000;                                   // $0.30 a request at $3 a million input tokens
+    try {
+        for (let i = 0; i < 2; i++) assert.strictEqual((await run('ivy')).body.run.status, 'succeeded');
+        const key = await keyOf('ivy');
+        assert.ok(near(key.limit.used_usd_today, 0.6), JSON.stringify(key.limit));
+        assert.deepStrictEqual([key.limit.unpriced_today, key.limit.reached], [2, true]);
+        const r = await run('ivy');
+        assert.strictEqual(r.body.run.status, 'failed', 'the limit stops an unpriced model too');
+        assert.match(r.body.run.error.detail, /^Your daily limit for this key is reached: \$0\.60 of \$0\.50 today/);
+        // A model the owner priced at 0 costs 0: it is not counted at the standard rates.
+        assert.strictEqual((await setLimit('ivy', { usd_per_day: 1000 })).status, 200);
+        answerModel = 'm-zero';
+        assert.strictEqual((await run('ivy')).body.run.status, 'succeeded');
+        assert.ok(near((await keyOf('ivy')).limit.used_usd_today, 0.6));
+    } finally {
+        answerModel = 'm-one';
+        tokens = 100;
+    }
+});
+
+test('two requests side by side that pass 80 percent between them give the day\'s notice', async () => {
+    await addKey('hank');
+    assert.strictEqual((await setLimit('hank', { usd_per_day: 10 })).status, 200);
+    for (let i = 0; i < 6; i++) assert.strictEqual((await run('hank')).body.run.status, 'succeeded');   // $6 of $10, $1 each
+    const open = hold();
+    const both = [nextArrival(), nextArrival()];
+    const runs = [run('hank'), run('hank')];
+    await Promise.all(both);
+    assert.strictEqual((await keyOf('hank')).limit.notice, null, 'not at 80 percent yet');
+    open();
+    for (const r of await Promise.all(runs)) assert.strictEqual(r.body.run.status, 'succeeded');
+    const key = await keyOf('hank');
+    assert.ok(near(key.limit.used_usd_today, 8), JSON.stringify(key.limit));
+    assert.strictEqual(key.limit.notice, "You have used 80% of today's limit for this key.");
 });
 
 t.test('the key is never in an answer or a log line', async () => {
