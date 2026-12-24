@@ -72,7 +72,7 @@ function estimatePercentile(hist, q) {
     return LATENCY_BUCKETS_MS[LATENCY_BUCKETS_MS.length - 1];
 }
 
-function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAllowance = null, tiers = null } = {}) {
+function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAllowance = null, tiers = null, onUsage = null } = {}) {
     const nowSec = () => Math.floor(clock.now() / 1000);
     const windowStart = (w, t = nowSec()) => Math.floor(t / WINDOWS[w]) * WINDOWS[w];
 
@@ -355,6 +355,8 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
             }
             await recordStats(day, attempts);
         });
+        // usage_daily changed: whoever keeps usage totals in memory (the router's placement, plan 241) drops them.
+        const forgetUsage = () => { if (writeUsage && typeof onUsage === 'function') { try { onUsage(); } catch { /* a cache, never the run */ } } };
         const settleTiers = async () => {
             if (!(tiers && hold)) return;
             // Confirmed unbilled (10:40): nothing reached a billable provider call, so the
@@ -365,7 +367,10 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         };
         // Called inside a caller's transaction (a batch answer's accounting commits with its run): the tier
         // budget is another service, told only once that transaction has committed.
-        if (deferTiers) return { settleTiers };
+        // The usage cache is dropped now and again once that transaction has committed: a read between the two would
+        // otherwise keep the totals from before this run's usage.
+        forgetUsage();
+        if (deferTiers) return { settleTiers: async () => { forgetUsage(); await settleTiers(); } };
         await settleTiers();
     }
 

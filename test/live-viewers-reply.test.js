@@ -330,4 +330,58 @@ t.test('cancelling after a measured response keeps one matching run, receipt and
     } finally { await h.stop(); await seam.close(); }
 });
 
+// Merged with main's second-ask accounting (providers/usage.js withFirst): an OpenAI-shaped answer cut off with nothing
+// in it is asked again with more room, and when that second ask fails, the first answer's billed tokens (usageSoFar) stay
+// on the attempt's row and in the run's totals, as a Gemini one's do.
+t.test('a failed second ask after a measured empty OpenAI answer keeps that spend on its row and its run', async () => {
+    const empty = { choices: [{ message: { content: '' }, finish_reason: 'length' }],
+        usage: { prompt_tokens: 31, completion_tokens: 2, completion_tokens_details: { reasoning_tokens: 2 } } };
+    let script = [];
+    const seam = await seamServer(() => script.shift() || { status: 500, body: { error: { message: 'unscripted' } } });
+    const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    try {
+        const tok = token('live', ALL);
+        await viewerRoute(h, seam, tok, 'openai', 'gpt-5-nano');
+        script = [empty, { status: 503, body: { error: { message: 'fixture overloaded' } } }];
+        const res = await request(h.base, 'POST', '/api/v1/runs?wait=30000', { tok,
+            body: { workflow: 'live.viewers.clone', input: { name: 'goose' }, attribution: { service: 'live', type: 'user', id: '42' } } });
+        assert.equal(res.status, 201, res.text);
+        const run = res.body.run;
+        assert.deepEqual([run.status, seam.calls, script.length], ['failed', 2, 0]);
+        assert.match(JSON.stringify(run.error), /fixture overloaded/, 'the provider\'s own failure, not a masked one');
+        const rows = await h.db.prepare("SELECT status, tokens_in, tokens_out, cost_usd, error FROM requests WHERE run_id = ? AND status <> 'skipped' ORDER BY seq").all(run.id);
+        // 31 prompt tokens at $1 and 2 reasoning tokens at $2 per million, priced once.
+        assert.deepEqual(rows.map(r => [r.status, r.tokens_in, r.tokens_out, Math.round(r.cost_usd * 1e9)]), [['error', 31, 2, 35000]]);
+        assert.match(rows[0].error, /fixture overloaded/);
+        const read = (await request(h.base, 'GET', '/api/v1/runs/' + run.id, { tok })).body.run;
+        for (const r of [run, read]) assert.deepEqual([r.usage.tokens_in, r.usage.tokens_out, Math.round(r.usage.cost_usd * 1e9)], [31, 2, 35000]);
+    } finally { await h.stop(); await seam.close(); }
+});
+
+// Merged with main's spend cap (ctx.onFailedSpend, providers/spend-cap.js): a Gemini attempt whose first, cut-off call
+// was answered by another model tells the cap both calls, each at the model that ran it.
+t.test('a failed attempt tells a spend cap both measured Gemini calls, each at its own model', async () => {
+    const ran = 'gemini-3.8-flash';
+    const cutOff = { modelVersion: ran, candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 0, thoughtsTokenCount: 4 } };
+    const blank = { modelVersion: 'gemini-3-flash', candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 0, thoughtsTokenCount: 6 } };
+    let script = [];
+    const seam = await seamServer(() => script.shift() || { status: 500, body: { error: { message: 'unscripted' } } });
+    const h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0' } });
+    try {
+        const tok = token('live', ALL);
+        await viewerRoute(h, seam, tok, 'openai', 'gemini-3-flash');
+        await h.registry.upsertModel({ provider_key: 'seam', model_key: ran, type: 'chat', status: 'active',
+            cost: { in_per_mtok: 4, out_per_mtok: 8, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
+        await h.db.prepare("UPDATE providers SET kind = 'gemini' WHERE key = 'seam'").run();
+        const route = await h.registry.createRouteVersion('test.viewer-gemini', { capability: 'chat', primary: { provider: 'seam', model: 'gemini-3-flash' }, fallbacks: [], timeout_ms: 3000 }, { actor: 'test' });
+        script = [cutOff, blank];
+        const told = [];
+        await assert.rejects(h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'hi chat' }], maxTokens: 64, timeoutMs: 3000 },
+            { routeKey: route.key, routeVersion: route.version, onFailedSpend: (x) => told.push(x) }));
+        assert.equal(script.length, 0);
+        // 31 + 4 tokens at $4 and $8 (the model that ran the first call), and 31 + 6 at $1 and $2.
+        assert.deepEqual([told.length, Math.round(told.reduce((n, x) => n + x.cost_usd, 0) * 1e9)], [1, 156000 + 43000]);
+    } finally { await h.stop(); await seam.close(); }
+});
+
 t.run();

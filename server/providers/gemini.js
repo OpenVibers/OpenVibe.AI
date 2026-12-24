@@ -61,7 +61,10 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         // thinking and the answer came back empty (12-05: 64 tokens, 61 of them thoughts, "the provider answered with
         // nothing" on every vision test). The caller's limit is for the answer, so thinking gets headroom on top.
         const thinks = /^gemini-([34]|.*-latest$)/.test(model(req));
-        if (thinks && req.maxTokens) {
+        // A spend cap's hard limit (req.hardMaxTokens) is all it may write, thinking included: no room on top, no second ask.
+        const hard = Number.isSafeInteger(Number(req.hardMaxTokens)) && Number(req.hardMaxTokens) >= 1 ? Number(req.hardMaxTokens) : null;
+        if (hard) { body.generationConfig = body.generationConfig || {}; body.generationConfig.maxOutputTokens = Math.min(hard, Number(body.generationConfig.maxOutputTokens) || hard); }
+        if (thinks && req.maxTokens && !hard) {
             const level = String((((body.generationConfig || {}).thinkingConfig || {}).thinkingLevel) || '').toLowerCase();
             body.generationConfig = body.generationConfig || {};
             if (!level) body.generationConfig.thinkingConfig = { ...(body.generationConfig.thinkingConfig || {}), thinkingLevel: 'LOW' };
@@ -76,19 +79,25 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         const textOf = (x) => (((x.candidates && x.candidates[0] && x.candidates[0].content && x.candidates[0].content.parts) || [])
             .map((p) => p && !p.thought && p.text ? p.text : '').join('').trim());
         // Still cut off before any answer: once more with four times the room.
-        if (req.retryEmpty !== false && !textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
+        // A spend cap's hard limit was paid for once, and a caller that takes an empty answer as it is (req.retryEmpty
+        // false) is not asked again either. The cut-off answer was billed too: its tokens go with the second one's.
+        if (req.retryEmpty !== false && !hard && !textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
             body.generationConfig.maxOutputTokens *= 4;
             // The first call was answered and billed, by the model Google says answered it (the alias moves).
-            // When the second one fails, the failure still stands and carries that measured spend and its
-            // model, so the pool logs and prices it on this attempt (and only there).
+            // When the second one fails, the failure still stands and carries that measured spend: as usageSoFar
+            // (what a spend cap counts) and, with its model, as measuredUsage, so the pool logs and prices it on
+            // this attempt (and only there).
             const first = { ...u, model: j.modelVersion || model(req) };
             try { j = await call(); } catch (err) {
-                if (err && typeof err === 'object' && !err.measuredUsage) err.measuredUsage = first;
+                if (err && typeof err === 'object') {
+                    err.usageSoFar = usage.addUsage(u, err.usageSoFar);
+                    if (!err.measuredUsage) err.measuredUsage = first;
+                }
                 throw err;
             }
             const retry = usage.geminiUsage(j.usageMetadata || {});
             if ((j.modelVersion || model(req)) === first.model) {
-                for (const field of ['input', 'output', 'reasoning', 'cached']) u[field] += retry[field];
+                u = usage.addUsage(u, retry);
             } else {
                 // Another model answered the second call: each call is priced at its own model.
                 measured = first;

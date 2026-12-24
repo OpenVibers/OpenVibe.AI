@@ -17,6 +17,7 @@ const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
 const { canonicalUrl } = require('./fusion');
 const { inputOf: checkSearch } = require('./multi');
+const { settledCharge } = require('./late-read');   // a search's charge once the paid work it gave up on has ended
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 const notFound = (id) => new AiError(404, 'search.monitor_not_found', `no monitor ${String(id).slice(0, 40)}`);
@@ -152,10 +153,10 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 }
             } else body.free_only = true;
             out = await search.search('web', body, { subject: m.owner_subject, ...(hold ? { budget: hold.amount } : {}) });
-            cost = Number(out[CHARGE]) || 0;
+            cost = await settledCharge(out, CHARGE);
         } catch (err) {
             error = (err && err.message) ? String(err.message).slice(0, 300) : 'the search failed';
-            if (err && err[CHARGE] != null) cost = Number(err[CHARGE]) || 0;
+            if (err && err[CHARGE] != null) cost = await settledCharge(err, CHARGE);
         } finally {
             if (hold) await hold.settle({ cost_usd: cost }).catch((e) => log.warn(`[monitors] settle ${m.id}: ${e.message}`));
         }

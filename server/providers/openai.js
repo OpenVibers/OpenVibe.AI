@@ -19,7 +19,7 @@
 const textStatus = require('./text-status');
 const fs = require('fs');
 const path = require('path');
-const { AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction } = require('./common');
+const { unreachable, AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction } = require('./common');
 const { sseEvents, createAccumulator } = require('./stream');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
@@ -88,6 +88,9 @@ function providerRouting(routing) {
     return Object.keys(out).length ? out : null;
 }
 
+/** The most a capped attempt may write, thinking included (req.hardMaxTokens, set by the pool from a spend cap), or null. */
+function hardLimit(req) { const n = Number(req && req.hardMaxTokens); return Number.isSafeInteger(n) && n >= 1 ? n : null; }
+
 function buildBody(req, jsonMode) {
     const { model, system, messages, image, json, maxTokens, temperature, cacheKey, baseUrl, serviceTier, routing } = req;
     const msgs = [];
@@ -103,15 +106,17 @@ function buildBody(req, jsonMode) {
         } else msgs.push({ role: m.role, content: Array.isArray(m.content) ? m.content : String(m.content || '') });
     });
     const body = { model, messages: msgs };
+    // A spend cap's hard limit (providers/spend-cap.js) is all the model may write, its thinking included: no room on top.
+    const hard = hardLimit(req);
     if (isReasoningModel(model)) {
         // A reasoning model thinks out of the same allowance it answers from. 512 tokens of headroom left nothing to
         // answer with on a longer prompt (2026-11-10 to 11-13: gpt-5-nano answered "ok" with no text on ~80% of the
         // background routes' calls). The allowance is a cap: only the tokens used are billed.
-        body.max_completion_tokens = Math.max(maxTokens, 256) + (req.thinkRoom || REASONING_HEADROOM);
+        body.max_completion_tokens = hard || Math.max(maxTokens, 256) + (req.thinkRoom || REASONING_HEADROOM);
         // Gemma thinks without a level: Gemini answers 400 "Thinking level is not supported" (12-05).
         if (!/^(models\/)?gemma-/i.test(model)) body.reasoning_effort = req.retryEffort || (/^gpt-5/i.test(model) ? 'minimal' : 'low');
     } else {
-        body.max_tokens = thinksInMaxTokens(model) && req.thinkRoom && maxTokens ? maxTokens + req.thinkRoom : maxTokens;
+        body.max_tokens = hard || (thinksInMaxTokens(model) && req.thinkRoom && maxTokens ? maxTokens + req.thinkRoom : maxTokens);
         if (temperature != null) body.temperature = temperature;
     }
     // 'strict': a loose schema (strict: false) converted so the answer is decoded against it (./strict-schema.js); a
@@ -146,11 +151,13 @@ function buildCompleteBody(req = {}) {
         // room and effort as chat() (buildBody): 1024 tokens of room and low effort left gpt-5-nano no text on a picture
         // with a long question (2026-11-17: every Vision UI review answered "length" with 0 characters, even at 2000).
         // A caller's own effort still wins (effortPolicy.apply below); with tools, low, as before.
-        if (maxTokens) body.max_completion_tokens = Math.max(maxTokens, 256) + (req.thinkRoom || REASONING_HEADROOM);
+        if (hardLimit(req)) body.max_completion_tokens = hardLimit(req);
+        else if (maxTokens) body.max_completion_tokens = Math.max(maxTokens, 256) + (req.thinkRoom || REASONING_HEADROOM);
         if (!/^(models\/)?gemma-/i.test(model)) body.reasoning_effort = req.retryEffort || (/^gpt-5/i.test(model) && !body.tools ? 'minimal' : 'low');
         for (const k of ['top_p', 'presence_penalty', 'frequency_penalty']) delete body[k];
     } else {
-        if (maxTokens) body.max_tokens = thinksInMaxTokens(model) && req.thinkRoom ? maxTokens + req.thinkRoom : maxTokens;
+        if (hardLimit(req)) body.max_tokens = hardLimit(req);
+        else if (maxTokens) body.max_tokens = thinksInMaxTokens(model) && req.thinkRoom ? maxTokens + req.thinkRoom : maxTokens;
         if (temperature != null) body.temperature = temperature;
     }
     if (serviceTier) body.service_tier = String(serviceTier);
@@ -196,14 +203,16 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 const msg = j.choices && j.choices[0] && j.choices[0].message;
                 const text = withoutThoughts(msg && typeof msg.content === 'string' ? msg.content : '').trim();
                 const finish = j.choices && j.choices[0] && j.choices[0].finish_reason;
-                if (req.retryEmpty !== false && !text && (isReasoningModel(req.model) || thinksInMaxTokens(req.model)) && !req.thinkRoom) {
+                // A hard limit was paid for once: no second ask with more room (the pool's next offer answers instead).
+                if (req.retryEmpty !== false && !text && (isReasoningModel(req.model) || thinksInMaxTokens(req.model)) && !req.thinkRoom && !hardLimit(req)) {
                     // Nothing to show: say why once, then give the model room to finish its thinking and answer.
                     const reasoning = (j.usage && j.usage.completion_tokens_details && j.usage.completion_tokens_details.reasoning_tokens) || 0;
                     emptyLog(`[ai] ${req.model}: an empty answer (finish ${finish || '?'}, ${reasoning} reasoning of ${(j.usage && j.usage.completion_tokens) || 0} completion tokens); trying once with more room`);
-                    if (finish === 'length' || reasoning > 0) return chat({ ...req, thinkRoom: REASONING_HEADROOM * 3, retryEffort: 'low' });
+                    // The empty answer was billed too: its tokens go with the second one's, on its answer or its error.
+                    if (finish === 'length' || reasoning > 0) return usageParser.withFirst(usageParser.openAiCompatibleUsage(j.usage || {}, { baseUrl }), () => chat({ ...req, thinkRoom: REASONING_HEADROOM * 3, retryEffort: 'low' }));
                 }
                 if (refused && jsonMode !== 'strict' && jsonMode !== 'schema' && req.model && noSchema.size < 500) noSchema.set(fallbackKey, jsonMode);
-                return { ...textStatus.openAi(j.choices?.[0]), text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, finishReason: finish, model: j.model || req.model, serviceTier: j.service_tier || null, usage: usageParser.openAiCompatibleUsage(j.usage || {}) };
+                return { ...textStatus.openAi(j.choices?.[0]), text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, finishReason: finish, model: j.model || req.model, serviceTier: j.service_tier || null, usage: usageParser.openAiCompatibleUsage(j.usage || {}, { baseUrl }) };
             } catch (e) {
                 // Gateways without structured-output support: schema -> json_object -> prose.
                 if (e instanceof ProviderError && e.status === 400 && jsonMode && /response_format|json_schema|schema|strict/i.test(e.message)) {
@@ -238,7 +247,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         try {
             res = await fetchImpl(`${baseUrl}/audio/transcriptions`, { method: 'POST', headers: headers(), body: form, signal: deadline(req.signal, req.timeoutMs) });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || unreachable(err);
         }
         const raw = await res.text();
         if (!res.ok) throw new ProviderError(`Transcribe HTTP ${res.status}: ${raw.slice(0, 300)}`, { status: res.status, code: 'provider.http' });
@@ -328,7 +337,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             text: typeof msg.content === 'string' ? msg.content : '',
             model: j.model || req.model,
             serviceTier: j.service_tier || null,
-            usage: usageParser.openAiCompatibleUsage(u),
+            usage: usageParser.openAiCompatibleUsage(u, { baseUrl }),
         };
     }
 
@@ -347,7 +356,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 signal: deadline(req.signal, req.timeoutMs), stream: true,
             });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || unreachable(err);
         }
         if (!res.ok) {
             const text = await res.text().catch(() => '');
@@ -386,7 +395,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             completion: { choices, system_fingerprint: fingerprint },
             text: typeof first.content === 'string' ? first.content : '',
             model,
-            usage: { ...usageParser.openAiCompatibleUsage(estimated ? { prompt_tokens: inTok, completion_tokens: outTok } : u), ...(estimated ? { estimated: true } : {}) },
+            usage: { ...usageParser.openAiCompatibleUsage(estimated ? { prompt_tokens: inTok, completion_tokens: outTok } : u, { baseUrl }), ...(estimated ? { estimated: true } : {}) },
         };
     }
 
@@ -405,4 +414,5 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     return effortPolicy.wrapAdapter(adapter, { ...record, base_url: baseUrl });
 }
 
-module.exports = { createOpenAiProvider, buildBody, buildCompleteBody, fitted, withoutThoughts, geminiAspect, DEFAULT_BASE_URL };
+module.exports = {
+    hardLimit, createOpenAiProvider, buildBody, buildCompleteBody, fitted, withoutThoughts, geminiAspect, DEFAULT_BASE_URL };
