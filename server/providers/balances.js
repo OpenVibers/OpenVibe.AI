@@ -107,6 +107,7 @@ function estimateRow(provider, name, e, { now, linkedAt = 0, maxAgeMs = ESTIMATE
     const gift = val(e.promotional), paid = val(e.purchased);
     if (gift == null || paid == null) return { ...none, state: 'unavailable', note: 'No estimate yet from your recorded credits' };
     if (atMs == null) return { ...none, state: 'stale', note: 'The estimate is out of date' };
+    if (linkedAt == null) return { ...none, state: 'stale', note: 'Could not check when this key was linked: no estimate shown' };
     if (atMs < linkedAt) return { ...none, state: 'stale', note: 'Linked again since the last estimate: no estimate yet for this key' };
     // Credits are recorded per provider, not per key: after a relink, credits recorded before it are the former account's.
     const recorded = typeof e.recorded_at === 'string' ? Date.parse(e.recorded_at) : NaN;
@@ -170,13 +171,14 @@ function createProviderBalances({ registry, creditGrants = null, vault = null, e
         const seen = links.get(p.key);
         if (!seen || seen.fp !== fp) links.set(p.key, { fp, since: seen ? clock.now() : 0 });
     }
-    function linkedAt(p, hints) {
-        let since = links.has(p.key) ? links.get(p.key).since : 0;
-        const from = hints ? vaultName(p) : null;
-        const h = from ? hints.get(from) : null;
-        const set = h && h.updated_at ? Date.parse(h.updated_at) : NaN;
-        if (Number.isFinite(set)) since = Math.max(since, set);
-        return since;
+    /** null when the key is the vault's and the vault could not say when it was linked: then nothing binds an estimate. */
+    function linkedAt(p, since) {
+        let at = links.has(p.key) ? links.get(p.key).since : 0;
+        const from = vaultName(p);
+        if (from && since === null) return null;
+        const set = from && since && since.get(from) ? Date.parse(since.get(from)) : NaN;
+        if (Number.isFinite(set)) at = Math.max(at, set);
+        return at;
     }
     /**
      * The linked accounts with no balance read, one row an account: an active provider with a key, not one whose key a
@@ -187,7 +189,11 @@ function createProviderBalances({ registry, creditGrants = null, vault = null, e
     async function others() {
         const providers = registry.listProviders ? await registry.listProviders().catch(() => []) : [];
         const estimates = new Map((creditGrants && creditGrants.values ? creditGrants.values() : []).filter((v) => v && v.provider).map((v) => [v.provider, v]));
-        const hints = vault && vault.hints ? await vault.hints().catch(() => null) : null;
+        // A failed look-up is not "never linked again": the vault's accounts then show no estimate (linkedAt null).
+        const since = vault && vault.linkedSince ? await vault.linkedSince().catch((err) => {
+            log.warn && log.warn(`[balances] key link times: ${String(err && err.message || err).slice(0, 80)}`);
+            return null;
+        }) : new Map();
         const now = clock.now();
         const covered = new Set();   // key fingerprints already listed: the read providers' first
         for (const key of Object.keys(READERS)) {
@@ -215,7 +221,7 @@ function createProviderBalances({ registry, creditGrants = null, vault = null, e
             for (const m of members) {
                 const e = estimates.get(m.key);
                 if (!e) continue;
-                const r = estimateRow(m.key, String(m.display_name || m.key), e, { now, linkedAt: linkedAt(m, hints), maxAgeMs: estimateMaxAgeMs });
+                const r = estimateRow(m.key, String(m.display_name || m.key), e, { now, linkedAt: linkedAt(m, since), maxAgeMs: estimateMaxAgeMs });
                 if (!best || better(r, best)) best = r;
             }
             const p = members[0];

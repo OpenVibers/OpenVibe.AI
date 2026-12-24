@@ -203,7 +203,7 @@ t.test('a relink never shows the former balance; an expired estimate is stale', 
     try {
         const fresh = { provider: 'anthropic', promotional: 3, purchased: 0, source: 'Admin API', at: now - 60000 };
         const v = createProviderBalances({ registry, creditGrants: { values: () => [fresh] }, fetchImpl, clock: { now: () => now }, env,
-            vault: { hints: async () => new Map([['anthropic', { hint: '…ault', updated_at: new Date(now - 1000).toISOString() }]]) }, log: { warn() {} } });
+            vault: { linkedSince: async () => new Map([['anthropic', new Date(now - 1000).toISOString()]]) }, log: { warn() {} } });
         const r = (await v.list()).find((x) => x.provider === 'anthropic');
         assert.deepEqual([r.state, r.balance], ['stale', null], 'a key linked in the vault after the estimate: stale, even on a fresh process');
     } finally { vaultKeys.delete('anthropic'); }
@@ -329,6 +329,63 @@ t.test('active-aliases: one eligible account per key, shown by its best current 
     const oa = rows.filter((r) => r.provider.startsWith('openai'));
     assert.deepEqual(oa.map((r) => [r.provider, r.state, r.balance]), [['openai-mini', 'stale', null]], 'of two stale estimates the newer speaks, with no number');
     assert.deepEqual(rows.map((r) => r.provider), ['deepseek', 'openrouter', 'kimi', 'deepseek-r', 'anthropic-batch', 'openai-mini']);
+});
+
+t.test('key-link-time: another key saved keeps an estimate; a relink shows none', async () => {
+    const { createCreditGrants } = require('../server/providers/credit-grants');
+    const h = await boot({ env: { AI_USER_MODULES: 'off' } });
+    try {
+        await h.registry.upsertProvider({ key: 'anthropic', status: 'active' });
+        await h.vault.put('anthropic', 'sk-ant-first-account-1');
+        const linked = Date.parse((await h.vault.linkedSince()).get('anthropic'));
+        let cnow = linked;
+        const credits = createCreditGrants({ db: h.db, env: {}, clock: { now: () => cnow } });
+        await credits.add({ provider_key: 'anthropic', kind: 'purchased', amount_usd: 50, as_of: new Date(cnow).toISOString() });
+        await credits.poll();
+        const quiet = { warn() {} };
+        const fetchImpl = async () => { throw new Error('no balance reads here'); };
+        const make = (vault) => createProviderBalances({ registry: h.registry, creditGrants: credits, vault, env: {}, fetchImpl, log: quiet });
+        const an = async (b) => (await b.list()).find((r) => r.provider === 'anthropic');
+        const b = make(h.vault);
+        assert.deepEqual([(await an(b)).state, (await an(b)).balance], ['estimated', 50], 'credits recorded for the linked key: an estimate');
+        // Every provider key and origin is one settings store: saving Groq's key is a new revision of all of them.
+        await h.vault.put('groq', 'sk-groq-other-account-2');
+        assert.equal(Date.parse((await h.vault.hints()).get('anthropic').updated_at) > linked, true, 'the store-wide set time moved');
+        assert.equal(Date.parse((await h.vault.linkedSince()).get('anthropic')), linked, 'Anthropic\'s own link time did not');
+        cnow = Date.now(); await credits.poll();
+        const kept = await an(b);
+        assert.deepEqual([kept.state, kept.basis, kept.balance], ['estimated', 'estimated', 50], 'another provider\'s key saved: the estimate stays');
+        assert.deepEqual([(await an(make(h.vault))).state, (await an(make(h.vault))).balance], ['estimated', 50], 'on a fresh process too');
+        await h.vault.put('anthropic', 'sk-ant-second-account-3');
+        const relinkedAt = Date.parse((await h.vault.linkedSince()).get('anthropic'));
+        assert.ok(relinkedAt > linked, 'a new key is a new link time');
+        cnow = Date.now(); await credits.poll();
+        const relinked = await an(make(h.vault));
+        assert.deepEqual([relinked.state, relinked.basis, relinked.balance], ['stale', 'unread', null], 'the former account\'s credits after a relink: no number');
+        await h.vault.put('anthropic', 'sk-ant-first-account-1');
+        assert.ok(Date.parse((await h.vault.linkedSince()).get('anthropic')) > relinkedAt, 'back to the first key is a link again, not its first time');
+    } finally { await h.close(); }
+});
+
+t.test('key-link-time: a vault that cannot say when its key was linked binds no estimate', async () => {
+    const now = Date.parse('2026-12-23T10:00:00Z');
+    const list = [{ key: 'anthropic', display_name: 'Anthropic', status: 'active', auth_mode: 'x-api-key', secret_ref: 'vault:anthropic' }];
+    const registry = { getProvider: async (k) => list.find((p) => p.key === k) || null, listProviders: async () => list };
+    // Credits recorded a day ago, for whichever account was linked then; the key in the vault now may be another's.
+    const estimate = { provider: 'anthropic', promotional: 0, purchased: 50, source: 'Admin API', at: now - 60000, recorded_at: new Date(now - 86400000).toISOString() };
+    const vaultKeys = require('../server/vault')._keys;
+    vaultKeys.set('anthropic', 'sk-ant-in-the-vault');
+    try {
+        const broken = async () => { throw new Error('settings store down'); };
+        const b = createProviderBalances({ registry, creditGrants: { values: () => [estimate] }, vault: { hints: broken, linkedSince: broken },
+            fetchImpl: async () => { throw new Error('no reads'); }, clock: { now: () => now }, env: {}, log: { warn() {} } });
+        const r = (await b.list()).find((x) => x.provider === 'anthropic');
+        assert.deepEqual([r.state, r.basis, r.balance, r.gift, r.paid], ['stale', 'unread', null, null, null], 'a failed link-time look-up is not "never linked again": no number');
+        assert.match(r.note, /Could not check when this key was linked/);
+        const ok = createProviderBalances({ registry, creditGrants: { values: () => [estimate] }, vault: { linkedSince: async () => new Map([['anthropic', new Date(now - 2 * 86400000).toISOString()]]) },
+            fetchImpl: async () => { throw new Error('no reads'); }, clock: { now: () => now }, env: {}, log: { warn() {} } });
+        assert.equal((await ok.list()).find((x) => x.provider === 'anthropic').balance, 50, 'linked before the credits were recorded: the estimate shows');
+    } finally { vaultKeys.delete('anthropic'); }
 });
 
 t.test('the route is the owner\'s (ai.config.manage)', async () => {
