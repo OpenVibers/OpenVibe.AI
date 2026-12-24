@@ -37,6 +37,8 @@ const MIN_MS = 60_000;
 const RING_CAP = 2000;
 const REVIEW_BACKLOG_CAP = 256;
 const REVIEW_REFRESH_MS = 5000;
+// How long the operator's overview waits for a fresh count before it answers the last one it has.
+const REVIEW_WAIT_MS = 250;
 const COOKIE_MAX_AGE_S = 365 * 24 * 3600;
 
 function isLoopback(address) {
@@ -494,7 +496,13 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
     let reviewVersion = 0;
     let readSequence = 0;
     let publishedSequence = 0;
-    let reviewCountsCache = {};
+    let publishedVersion = -1;
+    // The last published counts and the clock time of the read behind them; null until one read succeeded, so an
+    // unread or unreadable queue is never shown as an empty one.
+    let reviewCountsCache = null;
+    let reviewCountsAt = null;
+    let refreshSettled = null;
+    let settleRefresh = null;
 
     // The dedicated PostgreSQL pool does not borrow a foreground connection, including one held
     // by an ambient transaction. Keep both row-lock and query work bounded at the database as well.
@@ -531,13 +539,18 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
             const refresh = refreshQueued;
             refreshQueued = false;
             refreshing = refresh;
-            const stamp = { version: reviewVersion, sequence: ++readSequence };
+            const stamp = { version: reviewVersion, sequence: ++readSequence, at: now() };
+            let stale = false;
             reviewWorker = (refresh
-                ? optionalReview(readReviewCounts).then((counts) => publishCounts(counts, stamp))
+                ? optionalReview(readReviewCounts).then((counts) => { stale = !publishCounts(counts, stamp) && publishedVersion !== reviewVersion; })
                     .catch(() => log.warn('[abuse] review counts unreadable'))
                 : persistReview(reviewBacklog.shift(), optionalReview)).finally(() => {
                 if (reviewBacklog.length < REVIEW_BACKLOG_CAP / 2) backlogFull = false;
                 refreshing = false;
+                // A case changed during the read and no newer count is published: read again for the views waiting on it,
+                // rather than settle them with the counts from before (none at all after a restart).
+                if (refresh && stale && !reviewStopping) refreshQueued = true;
+                else if (refresh) endRefresh();
                 reviewWorker = null;
                 scheduleReview();
             });
@@ -564,6 +577,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         if (reviewWake) clearImmediate(reviewWake);
         reviewWake = null;
         refreshQueued = false;
+        endRefresh();
         if (reviewWorker) await reviewWorker;
         if (reviewBacklog.length) log.warn('[abuse] pending review cases not written before shutdown; legacy audit is unchanged');
         reviewBacklog.length = 0;
@@ -574,18 +588,51 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         return Object.fromEntries((rows || []).map((r) => [r.status, Number(r.n) || 0]));
     }
 
-    function publishCounts(counts, { version, sequence }) {
-        if (version !== reviewVersion || sequence <= publishedSequence) return;
+    function publishCounts(counts, { version, sequence, at }) {
+        if (version !== reviewVersion || sequence <= publishedSequence) return false;
         reviewCountsCache = counts;
+        reviewCountsAt = at;
         publishedSequence = sequence;
+        publishedVersion = version;
+        return true;
     }
 
+    function endRefresh() {
+        if (settleRefresh) settleRefresh();
+        settleRefresh = null;
+        refreshSettled = null;
+    }
+
+    /**
+     * Ask the review worker for fresh counts; the promise settles when that read ends. The rate cap holds only while
+     * nothing changed since the last published count: a case written, disposed or pruned asks again. Without this the
+     * overview answered the counts read at the previous page view (none at all after a restart) as if they were now.
+     */
     function refreshReviewCounts() {
         const at = Date.now();
-        if (!reviewDb || reviewStopping || refreshQueued || refreshing || at < refreshDue) return;
+        if (!reviewDb || reviewStopping) return null;
+        if (refreshQueued || refreshing) return refreshSettled;
+        if (at < refreshDue && publishedVersion === reviewVersion) return null;
         refreshDue = at + REVIEW_REFRESH_MS;
         refreshQueued = true;
+        refreshSettled = new Promise((resolve) => { settleRefresh = resolve; });
         scheduleReview();
+        return refreshSettled;
+    }
+
+    /**
+     * Wait a bounded moment for the refresh; a slow, busy or failing review database leaves the last counts, with the
+     * time they were read. Before any read succeeded the counts are null (unknown), not {} (no cases).
+     */
+    async function freshReviewCounts() {
+        const settled = refreshReviewCounts();
+        if (settled) {
+            let timer;
+            // Not unref'd: a waiting view keeps the process up for its bounded wait, or the unref'd worker never runs.
+            await Promise.race([settled, new Promise((resolve) => { timer = setTimeout(resolve, REVIEW_WAIT_MS); })]);
+            clearTimeout(timer);
+        }
+        return { counts: reviewCountsCache, at: reviewCountsAt };
     }
 
     async function reviewCases({ status = null, limit = 100 } = {}) {
@@ -594,7 +641,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         const rows = status
             ? await db.prepare('SELECT * FROM abuse_review_cases WHERE status = ? AND folded_into IS NULL ORDER BY last_at DESC, id DESC LIMIT ?').all(status, lim)
             : await db.prepare("SELECT * FROM abuse_review_cases WHERE folded_into IS NULL ORDER BY (status = 'open') DESC, last_at DESC, id DESC LIMIT ?").all(lim);
-        const stamp = { version: reviewVersion, sequence: ++readSequence };
+        const stamp = { version: reviewVersion, sequence: ++readSequence, at: now() };
         const counts = await readReviewCounts(db);
         publishCounts(counts, stamp);
         return { cases: (rows || []).map((r) => ({ id: Number(r.id), kind: r.kind, reason: r.reason, asn: r.asn == null ? null : Number(r.asn),
@@ -649,7 +696,7 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
         const shared = await db.prepare('SELECT COUNT(*) AS n FROM (SELECT device_hash FROM abuse_devices GROUP BY device_hash HAVING COUNT(*) > 3) x').get();
         const network = await db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(hosting), 0) AS hosting FROM abuse_network_seen WHERE expires_at > ?').get(iso(at));
         const pow = await db.prepare('SELECT COUNT(*) AS n FROM abuse_pow WHERE used_at IS NULL AND expires_at > ?').get(iso(at));
-        refreshReviewCounts();
+        const review = await freshReviewCounts();
         return {
             day,
             events: events.map((e) => ({ id: Number(e.id), at: e.at, action: e.action, target: e.target_id, metadata: parseJson(e.metadata, {}) })),
@@ -660,7 +707,8 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
             pow: Number(pow && pow.n) || 0,
             asn_table: asn.status(),
             signals: signals.enabled,
-            review: reviewCountsCache,
+            review: review.counts,
+            review_as_of: review.at == null ? null : iso(review.at),
         };
     }
 
