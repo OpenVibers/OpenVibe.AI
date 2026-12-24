@@ -2569,6 +2569,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const next = await adapter(other.provider);
                     const r = next && next.record;
                     if (!r || (freeSources && !allowsProvider(other.provider, r, freeSources))) continue;
+                    // An offer the caller excluded (it already wrote for this request) is never asked: it is no other.
+                    if (isExcluded(other.provider, other.model, other.model || r.default_model)) continue;
                     if (isLocalModel(r) && !localCanServe(route, operation, req)) continue;
                     if (!await skipReason(r, next.adapter, features, other.model || r.default_model || null, { readOnly: true })) return true;
                 }
