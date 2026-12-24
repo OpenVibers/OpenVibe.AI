@@ -622,13 +622,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
           exhausted_at = excluded.exhausted_at, last_error = excluded.last_error, last_success_at = excluded.last_success_at, last_failure_at = excluded.last_failure_at`);
     const getCircuit = db.prepare('SELECT * FROM provider_circuits WHERE provider_key = ? AND model_key = ?');
     const listCircuits = db.prepare('SELECT * FROM provider_circuits WHERE provider_key = ? ORDER BY model_key');
+    // Two requests that fail together may both read the circuit closed: the later write must not clear the claim the
+    // earlier one made on the same open circuit (announceOnce), or the owner hears it twice.
     const putCircuit = db.prepare(`INSERT INTO provider_circuits
             (provider_key, model_key, state, failure_class, consecutive_failures, opened_at, retry_at, backoff_ms, key_stamp, last_error, last_success_at, last_failure_at, notified_at)
         VALUES (@provider_key, @model_key, @state, @failure_class, @consecutive_failures, @opened_at, @retry_at, @backoff_ms, @key_stamp, @last_error, @last_success_at, @last_failure_at, @notified_at)
         ON CONFLICT(provider_key, model_key) DO UPDATE SET
             state = excluded.state, failure_class = excluded.failure_class, consecutive_failures = excluded.consecutive_failures,
             opened_at = excluded.opened_at, retry_at = excluded.retry_at, backoff_ms = excluded.backoff_ms, key_stamp = excluded.key_stamp,
-            last_error = excluded.last_error, last_success_at = excluded.last_success_at, last_failure_at = excluded.last_failure_at, notified_at = excluded.notified_at`);
+            last_error = excluded.last_error, last_success_at = excluded.last_success_at, last_failure_at = excluded.last_failure_at,
+            notified_at = CASE WHEN excluded.notified_at IS NULL AND excluded.state = 'open' AND provider_circuits.state = 'open'
+                AND provider_circuits.failure_class = excluded.failure_class AND excluded.failure_class IN ('balance', 'auth') THEN provider_circuits.notified_at ELSE excluded.notified_at END`);
     const putFailureCount = db.prepare(`INSERT INTO provider_failure_counts (provider_key, failure_class, count, updated_at)
         VALUES (@provider_key, @failure_class, 1, @updated_at)
         ON CONFLICT(provider_key, failure_class) DO UPDATE SET count = provider_failure_counts.count + excluded.count, updated_at = excluded.updated_at`);

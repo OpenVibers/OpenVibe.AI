@@ -273,4 +273,35 @@ t.test('a call sent before the pause that answers late keeps the pause; after th
     } finally { await h.stop(); await seam.close(); await other.close(); }
 });
 
+t.test('two requests that both read the key as working before either saved its pause tell the owner once', async () => {
+    const seam = await seamServer(() => anthropicLimit);
+    const other = await seamServer(() => ({ text: 'from other', model: 'model-c', usage: { input: 3, output: 2 } }));
+    const now = Date.UTC(2026, 11, 18, 1, 39);
+    const heard = [];
+    // Each failure waits before it saves the open circuit until both have read it closed; the second saves only once
+    // the first has claimed and sent its message: the order that told the owner twice.
+    const waiting = [];
+    const h = await boot({ clock: { now: () => now }, ownerNotify: async (n) => { heard.push(n); if (waiting[1]) waiting[1](); return true; }, env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '5' } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
+    const audit = h.registry.audit.bind(h.registry);
+    try {
+        await provider(h, { key: 'anth', base_url: seam.url });
+        await provider(h, { key: 'other', base_url: other.url });
+        await model(h, 'anth', 'sonnet');
+        await model(h, 'other', 'model-c');
+        const r = await route(h, { provider: 'anth', model: 'sonnet' }, [{ provider: 'other', model: 'model-c' }]);
+        h.registry.audit = async (...args) => {
+            if (args[1] === 'provider.circuit_opened') await new Promise((go) => { waiting.push(go); if (waiting.length === 2) waiting[0](); });
+            return audit(...args);
+        };
+        const both = await Promise.all([ask(h, r), ask(h, r)]);
+        for (const out of both) assert.strictEqual(out.provider, 'other');
+        assert.strictEqual(seam.calls, 2, 'both requests sent their first call');
+        assert.strictEqual(heard.length, 1, 'the owner hears it once');
+        assert.ok((await h.pool.health('anth', 'sonnet')).notified_at != null, 'the claim stays on the circuit');
+        assert.strictEqual(await h.pool.notifyOpenCircuits(), 0, 'nothing is left to announce');
+        assert.strictEqual(heard.length, 1);
+    } finally { h.registry.audit = audit; await h.stop(); await seam.close(); await other.close(); }
+});
+
 t.run();
