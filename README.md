@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.491.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.494.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -1034,6 +1034,8 @@ mix vectors from different providers (re-embed when the provider changes).
 | Guarantee | Test |
 |---|---|
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
+| `GET /api/v1/ai-companies` lists every company the router may send work to now (on, with its key; hidden ones too) and Google whenever `POST /api/v1/decisions` can call its Decisions API (its record on or off), with what it keeps and whether it trains, each fact with its page, "we don't know" when nobody recorded it, the weaker reading when two records share a company (whichever was read first), a name that never folds a provider into OpenVibe's own, community or unnamed line, a 503 (never an empty list) when the read fails, and no key, base URL, price or internal name; one line per company by its own name (Google for the Gemini key and both voices, Amazon for Polly, OpenRouter, Cloudflare), CLIP on OpenVibe's node on its own line and on a person's on the community one, a record's use from its capabilities when it has no model rows (and no line when it has none), where the company keeps the data when its page says, Anthropic, DeepSeek and Cloudflare (Workers AI's own models only) read from their own pages on 2026-12-23, and that reading reaching a Setup row that held the old placeholder | `test/ai-companies.test.js` |
+| Where a company trains unless the account turns it off, the list (`our_account`) and the Exchange catalog's `data_policy.trains` say which side our account is on: Google's Gemini API paid tier (seen in AI Studio's billing on 2026-12-13) and the AWS AI services opt-out policy (not checked yet, so Amazon may train); "does not train" only from a reading with proof, an https page and a day at most 90 days old, never from one that is missing, broken (2026-02-30 too), future-dated or older, nor from one taken before the record's key was set again (Setup, the console, the settings; Gemini's voices on the same key too), and a key whose stamp cannot be written is refused; the router's own facts unchanged; a row made before the field gets it from the seed and a later owner reading stays | `test/ai-account-training.test.js` |
 | The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
@@ -1171,7 +1173,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.491.0
-- openvibe-sdk: v0.240.0
-- openvibe-shared: v4.495.0
+- openvibe-contracts: v0.494.0
+- openvibe-sdk: v0.243.0
+- openvibe-shared: v4.506.0
 <!-- versions:end -->
