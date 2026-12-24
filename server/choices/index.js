@@ -338,6 +338,25 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         }));
     }
 
+    /** The task's category model (measured, else the owner's), as resolution would pick it with no personal choice, or null. */
+    async function categoryChoice(t) {
+        const model = (await categoryModel(t.category))?.model || (await categoryDefaults())[t.category]?.model;
+        return model ? built(model) : null;
+    }
+
+    /**
+     * What the sheet recommends: what the task runs on without the person's own choice (a run's, a saved or a kind
+     * choice). That is the resolved choice when nothing personal picked it; else the owner's task default as resolution
+     * reads it (an image task's image_model first), else the category model, else the built-in.
+     */
+    async function recommendation(resolved, subject) {
+        if (['owner', 'category', 'builtin'].includes(resolved.why)) return resolved.choice;
+        const t = resolved.task;
+        const owner = (await defaults())[t.name];
+        const fromOwner = owner && (t.kind === 'image' && owner.image_model ? owner.image_model : subject ? owner.signed_in : owner.signed_out);
+        return fromOwner || await categoryChoice(t) || t.default;
+    }
+
     async function taskQuality(name, knownTask, workflow) {
         const t = knownTask || await task(name);
         if (!t) return null;
@@ -442,7 +461,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         const resolved = await resolve(name, { subject });
         if (resolved.task.kind === 'search') {
             return {
-                ...resolved, recommended: resolved.choice, adult: false,
+                ...resolved, recommended: await recommendation(resolved, subject), adult: false,
                 options: {
                     openvibe: ENGINES.map((engine) => ({ model: `search/${engine}`, source: 'openvibe', name: engine, maker: null, price_estimate_usd: engine === 'deepseek' ? null : 0, speed_ms: null, quality: null, adult: false })),
                     keys: [], machines: [],
@@ -493,8 +512,9 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
                 options.machines.push({ model, source: 'machines', machine: machine.id, name: model, maker: null, machine_name: machine.name, price_estimate_usd: 0, speed_ms: null, quality: null, adult: false });
             }
         }
-        const owner = (await defaults())[name];
-        const recommended = owner ? (subject ? owner.signed_in : owner.signed_out) : resolved.why === 'category' ? resolved.choice : resolved.task.default;
+        // A saved or kind choice must not move the recommendation from the category's model to the built-in (Auto would
+        // show the cheapest model as Recommended), nor an image task's from the owner's image model to Auto.
+        const recommended = await recommendation(resolved, subject);
         // A dynamic choice (openvibe/auto, openvibe/cheapest) shows the cheapest priced model it may use, so the chip
         // names a real model before it runs; the run itself still goes through the router.
         const priced = options.openvibe.filter((o) => o.price_estimate_usd != null && !o.adult).sort((a, b) => a.price_estimate_usd - b.price_estimate_usd);

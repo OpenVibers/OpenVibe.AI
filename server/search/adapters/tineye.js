@@ -1,5 +1,5 @@
 'use strict';
-const { requestFor, query } = require('../transport');
+const { requestFor, query, decodeImage } = require('../transport');
 
 // TinEye's own reverse-image index: an image URL or a multipart upload in, its matches and the pages that
 // carry them out. It is a reverse_image operation, never a keyword search, and it is explicit selection only.
@@ -64,14 +64,4 @@ function safePage(value) {
         const u = new URL(String(value));
         return ['https:', 'http:'].includes(u.protocol) && !u.username && !u.password ? u.href : null;
     } catch { return null; }
-}
-
-function decodeImage(data) {
-    const match = /^data:(image\/(?:png|jpe?g|gif|bmp|tiff|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(data));
-    if (!match) throw Object.assign(new Error('Image upload must be a base64 image data URL'), { unbilled: true });
-    const buffer = Buffer.from(match[2], 'base64');
-    if (buffer.length < 128) throw Object.assign(new Error('Image upload is too small'), { unbilled: true });
-    if (buffer.length > 5 * 1024 * 1024) throw Object.assign(new Error('Image upload is larger than 5 MB'), { unbilled: true });
-    const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
-    return { buffer, mime, extension: mime.split('/')[1].replace('jpeg', 'jpg') };
 }

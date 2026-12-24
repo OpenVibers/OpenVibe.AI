@@ -707,6 +707,7 @@ const exchangeOffer = {
         status: { type: 'string', enum: ['up', 'degraded', 'down'], description: 'Measured, never guessed: down while this offer\'s circuit is open; degraded when more than 5% of at least 10 requests in the last hour failed; up otherwise.' },
         status_reason: nullable('string', { description: 'Plain words for a degraded or down offer: "the provider says the account is out of credit", "the key was refused" or "too many errors in the last hour"' }),
         status_since: nullable('string', { description: 'When the current status began (ISO 8601)' }),
+        paused_until: nullable('string', { description: 'The provider stopped this offer until this moment (ISO 8601), e.g. its usage limit; the offer is skipped until then and tried once after' }),
         status_class: nullable('string', { enum: ['balance', 'auth', 'rate_limit', 'transient', 'request'], description: 'The failure class behind a degraded or down status' }),
         price: nullable('object', { properties: { in: { type: 'number' }, out: { type: 'number' }, cached: { type: 'number' }, per: str(), currency: str() } }),
         price_source: nullable('string', { description: 'The price page the card was read from, when recorded' }),
@@ -1186,6 +1187,23 @@ route('get', '/actions', {
     description: 'ai.actions.read: a service token names one usr_ subject and gets only the runs whose on_behalf_of is that person — queued and running, then done and failed from the last 30 days, at most 50.',
     parameters: [query('subject', str({ pattern: '^usr_[0-9A-HJKMNP-TV-Z]{26}$' }), 'Required')],
     responses: { 200: json('common.action-list-result@1', { type: 'object', required: ['items'], properties: { items: arrayOf(ref('ActionItem')) } }), ...errors([400, 401, 403, 429]) },
+});
+
+// ── The resource index (ADR-048, plan 212) ───────────────────────────────────────────────────
+route('get', '/resources', {
+    operationId: 'listResources', summary: 'AI\'s resource index: every batch as ai.batch metadata', tags: ['batches'], security: SERVICE,
+    description: 'ai.resource.read (first-party service; OpenVibe.Services). A page of common.resource-summary@1 (common.resource-list-result@1): kind ai.batch, the bat_ id, its size as the name, its status as the state, its owner, and an app\'s project_id. Never a prompt, an answer, a model or a price. An unknown kind matches nothing.',
+    parameters: [
+        query('project', str({ pattern: '^prj_[0-9A-HJKMNP-TV-Z]{26}$' })), query('owner', str(), 'usr_ or app_ id, or a service id'),
+        query('kind', str()), query('cursor', str(), 'next_cursor of the previous page'), query('limit', integer({ minimum: 1, maximum: 1000 })),
+    ],
+    responses: { 200: json('common.resource-list-result@1', { type: 'object', required: ['resources', 'next_cursor'], properties: { resources: arrayOf({ type: 'object' }), next_cursor: { type: ['string', 'null'] } } }), ...errors([400, 401, 403]) },
+});
+route('get', '/resources/{ovrn}', {
+    operationId: 'getResource', summary: 'One resource by its OVRN: always 404, since a batch has no OVRN', tags: ['batches'], security: SERVICE,
+    description: 'ai.resource.read. A bat_ id is not a ULID, so no batch carries an OVRN and every name answers 404.',
+    parameters: [path('ovrn', str())],
+    responses: { 404: problem, ...errors([401, 403]) },
 });
 
 // ── People's own controls (2026-11-11) ───────────────────────────────────────────────────────
