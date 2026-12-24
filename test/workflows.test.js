@@ -288,7 +288,7 @@ t.test('unversioned scheduled/Preview and explicit old pins keep viewer replies,
                 'Open conversations:\n- thread #23 (bot to viewer, goosebot & fixtureviewer)',
                 !regular ? 'Must handle now:\n- streamer: goosebot, did the build pass?' : '',
             ].filter(Boolean).join('\n\n') };
-            const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok, body: { workflow: key, ...(pinned ? { version: wf.version } : {}), input } });
+            const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: requestToken(), body: { workflow: key, ...(pinned ? { version: wf.version } : {}), input } });
             assert.strictEqual(r.status, 201, r.text);
             assert.strictEqual(r.body.run.status, 'succeeded', r.text);
             assert.deepStrictEqual(r.body.run.output, { skip: false, notes: '', lines: regular ? [line] : [reply, line], threads_close: ['19'] }, path);
@@ -296,7 +296,7 @@ t.test('unversioned scheduled/Preview and explicit old pins keep viewer replies,
             assert.match(seen.at(-1).messages[0].content, /fixtureviewer: did it compile/);
         }
         // Fully shaped V3 JSON still cannot opt into the new director via a legacy task key.
-        const stillOld = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok, body: { workflow: key, input: {
+        const stillOld = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: requestToken(), body: { workflow: key, input: {
             stable: JSON.stringify(viewerV3.scheduled.stable), volatile: JSON.stringify(viewerV3.scheduled.volatile), max_lines: 2,
         } } });
         assert.strictEqual(stillOld.status, 201, stillOld.text);
@@ -307,7 +307,7 @@ t.test('unversioned scheduled/Preview and explicit old pins keep viewer replies,
 
 t.test('V3 is used only on explicit scoped calls; quiet and rejected inputs do not reach a provider', async () => {
     const { KEY, scheduled, preview } = viewerV3;
-    const run = (input) => request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok, body: { workflow: KEY, input } });
+    const run = (input) => request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: requestToken(), body: { workflow: KEY, input } });
     const saved = h.pool.execute;
     const prompts = [];
     h.pool.execute = async (route, op, req, ctx) => {
