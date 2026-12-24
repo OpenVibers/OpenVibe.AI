@@ -271,6 +271,9 @@ function createBatchService({ db, runs, registry = null, community = null, price
      * is cancelled and charged nothing, and its batch can close. An item whose queue row is still there (sent,
      * being settled, re-routed) is left to its own path, which charges what the provider did. Run on every
      * tick, so an item left 'running' by an older release (or a cancel that stopped half way) closes too.
+     * Only a prompt on the provider's batch API is closed here: its item is 'running' and its run's class is
+     * 'batch'. An item of the ordinary path (runItem) went to the provider at once; its cancelled run leaves
+     * it 'waiting' with that run's id, and it is tried again as before, never called unsent or uncharged.
      * A failed query throws: it never counts as "nothing to close" with half a write.
      * → the number of items cancelled.
      */
@@ -278,8 +281,8 @@ function createBatchService({ db, runs, registry = null, community = null, price
         const at = iso();
         const rows = await db.prepare(`UPDATE batch_items SET status = 'cancelled', reason = ?, charged_nano_usd = 0, waiting_reason = NULL,
                 claimed_until = NULL, claimed_by = NULL, updated_at = ?
-            WHERE status IN ('waiting', 'running') AND run_id IS NOT NULL ${runId ? 'AND run_id = ?' : ''}
-                AND run_id IN (SELECT id FROM runs WHERE status = 'cancelled')
+            WHERE status = 'running' AND run_id IS NOT NULL ${runId ? 'AND run_id = ?' : ''}
+                AND run_id IN (SELECT id FROM runs WHERE status = 'cancelled' AND latency_class = 'batch')
                 AND NOT EXISTS (SELECT 1 FROM batch_queue q WHERE q.run_id = batch_items.run_id)
             RETURNING batch_id`).all(RUN_CANCELLED_REASON, at, ...(runId ? [String(runId)] : []));
         const ids = [...new Set((rows || []).map((r) => r.batch_id))];

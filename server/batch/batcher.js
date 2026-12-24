@@ -332,6 +332,10 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         if (running) return { skipped: 'running' };
         running = true;
         try {
+            // A queued row whose run was cancelled (while the provider refused its group, say) is never sent
+            // nor re-routed: the batch service closes its customer item, uncharged (closeCancelledRuns).
+            await db.prepare(`DELETE FROM batch_queue WHERE status = 'queued'
+                AND run_id IN (SELECT id FROM runs WHERE status = 'cancelled')`).run();
             // BA3: an item whose deadline passed before the provider took it is never sent: it re-routes
             // to the ordinary (background) path now, exactly once.
             const rerouted = await reroutePending('the deadline passed before the provider took the batch');
@@ -355,9 +359,17 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
 
     /** Send one group to the provider's own batch API, as one file and one batch. */
     async function submitGroup(providerKey, modelKey) {
-        const items = await db.prepare(`SELECT * FROM batch_queue WHERE provider = ? AND model = ? AND status = 'queued'
+        const picked = await db.prepare(`SELECT * FROM batch_queue WHERE provider = ? AND model = ? AND status = 'queued'
             AND deadline_at > ?::timestamptz ORDER BY created_at LIMIT ?`).all(providerKey, modelKey, iso(), Number(settings.maxItemsPerGroup));
-        if (!items || !items.length) return null;
+        if (!picked || !picked.length) return null;
+        // The rows are taken before the provider is given them: while the provider is answering, a run's cancel
+        // (which deletes only a 'queued' row) leaves them, so a row the provider has is never taken for unsent.
+        // A worker that dies here gives them back to the queue when the claim is old (pollOnce).
+        const claimed = await db.prepare(`UPDATE batch_queue SET status = 'settling', updated_at = ?
+            WHERE id IN (${picked.map(() => '?').join(',')}) AND status = 'queued' RETURNING id`).all(iso(), ...picked.map((i) => i.id));
+        const taken = new Set((claimed || []).map((r) => r.id));
+        const items = picked.filter((i) => taken.has(i.id));
+        if (!items.length) return null;
         const adapter = await adapterFor(providerKey);
         const cfg = batchProviderFor(providerKey, await registry.getProvider(providerKey), env);
         const jobId = `pb_${crypto.randomBytes(10).toString('hex')}`;
@@ -374,7 +386,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ? WHERE id = ?`)
                 .run(String((err && err.code) || 'batch.provider_error').slice(0, 80), String((err && err.message) || '').slice(0, 300), iso(), iso(), jobId);
             for (const item of items) {
-                await db.prepare(`UPDATE batch_queue SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'queued'`).run(iso(), item.id);
+                await db.prepare(`UPDATE batch_queue SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'settling' AND job_id IS NULL`).run(iso(), item.id);
             }
             log.warn(`[batch] the provider refused a batch: ${String((err && err.message) || err)}`);
             return null;

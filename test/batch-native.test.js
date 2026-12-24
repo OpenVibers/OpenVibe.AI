@@ -48,7 +48,12 @@ async function stubProvider() {
                 if (path === '/v1/batches' && req.method === 'POST') {
                     const id = `batch_${++state.seq}`;
                     state.batches.set(id, { input_file_id: body.input_file_id, status: 'in_progress', output_file_id: null, error_file_id: null });
-                    return send(200, { id, object: 'batch', status: 'in_progress' });
+                    const answer = () => send(200, { id, object: 'batch', status: 'in_progress' });
+                    // A slow provider: it has the batch, and answers when the test opens the gate.
+                    const reply = state.failBatches ? () => send(500, { error: { message: 'the provider is down' } }) : answer;
+                    if (state.gate) { const gate = state.gate; state.gate = null; gate.arrived(); return void gate.open.then(reply); }
+                    if (state.failBatches) return reply();
+                    return answer();
                 }
                 if (path.startsWith('/v1/batches/')) {
                     const id = path.split('/')[3];
@@ -388,6 +393,104 @@ t.test('an item left running by an older release, with its unsent run cancelled,
         const again = await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok });
         assert.strictEqual(again.body.batch.items[1].status, 'cancelled', 'the tick closes it');
         assert.strictEqual(again.body.batch.status, 'cancelled');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a run cancelled while its group is being sent stays with the provider: it is not told it was not charged', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const { tok, id, items } = await personNativeBatch(h, ['a prompt the provider is taking']);
+        await h.db.prepare('UPDATE batch_queue SET created_at = ?').run(new Date(Date.now() - 120000).toISOString());
+        // The provider is slow to answer the batch it was given: the owner cancels the run meanwhile.
+        let arrived;
+        let open;
+        stub.state.gate = { arrived: () => arrived(), open: new Promise((r) => { open = r; }) };
+        const there = new Promise((r) => { arrived = r; });
+        const sending = h.batcher.submitOnce();
+        await there;
+        const cancel = await request(h.base, 'POST', `/api/v1/runs/${items[0].run_id}/cancel`, { tok });
+        assert.strictEqual(cancel.status, 200, cancel.text);
+        open();
+        const sent = await sending;
+        assert.strictEqual(sent.sent, 1, JSON.stringify(sent));
+        await h.batches.runOnce();
+        const row = await h.db.prepare('SELECT status, job_id FROM batch_queue WHERE run_id = ?').get(items[0].run_id);
+        assert.ok(row && row.status === 'submitted' && row.job_id, `the provider has the work, and the queue keeps it to settle (${JSON.stringify(row)})`);
+        const got = await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok });
+        assert.strictEqual(got.body.batch.items[0].status, 'running', 'the item stays open until the answer comes');
+        assert.doesNotMatch(String(got.body.batch.items[0].reason || ''), /not charged/i, 'and nobody is told it was not charged');
+        assert.notStrictEqual(got.body.batch.status, 'cancelled');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a run cancelled while the provider refused its group is never sent later, and its item closes uncharged', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const { tok, id, items } = await personNativeBatch(h, ['a prompt the provider refuses']);
+        await h.db.prepare('UPDATE batch_queue SET created_at = ?').run(new Date(Date.now() - 120000).toISOString());
+        // The provider takes its time, then fails: the owner cancels the run while it waits.
+        let arrived;
+        let open;
+        stub.state.gate = { arrived: () => arrived(), open: new Promise((r) => { open = r; }) };
+        const there = new Promise((r) => { arrived = r; });
+        stub.state.failBatches = true;
+        const sending = h.batcher.submitOnce();
+        await there;
+        await request(h.base, 'POST', `/api/v1/runs/${items[0].run_id}/cancel`, { tok });
+        open();
+        assert.strictEqual((await sending).sent, 0, 'the provider refused the group');
+        stub.state.failBatches = false;
+        const before = stub.state.calls.filter((c) => c.path === '/v1/batches').length;
+        await h.batcher.submitOnce();
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/batches').length, before, 'the cancelled run is never sent again');
+        await h.batches.runOnce();
+        const got = await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok });
+        assert.strictEqual(got.body.batch.items[0].status, 'cancelled', 'its item closes');
+        assert.strictEqual(String(got.body.batch.items[0].charged_nano_usd), '0');
+        assert.strictEqual(got.body.batch.status, 'cancelled');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a cancelled run whose queue row was left behind is neither re-routed nor sent when its deadline passes', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const { tok, id, items } = await personNativeBatch(h, ['a prompt nobody needs now']);
+        // The run's cancel could not delete its queue row (the database failed for a moment), and the deadline passes.
+        await h.db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled' WHERE id = ?").run(items[0].run_id);
+        await h.db.prepare('UPDATE batch_queue SET deadline_at = ?').run(new Date(Date.now() - 1000).toISOString());
+        const pass = await h.batcher.submitOnce();
+        assert.ok(!pass.rerouted, `a cancelled run is not re-routed to the ordinary path (${JSON.stringify(pass)})`);
+        await h.batches.runOnce();
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/chat/completions' || c.path === '/v1/batches').length, 0, 'nothing was sent');
+        const got = await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok });
+        assert.strictEqual(got.body.batch.items[0].status, 'cancelled', 'its item closes');
+        assert.strictEqual(String(got.body.batch.items[0].charged_nano_usd), '0');
+        assert.strictEqual(got.body.batch.status, 'cancelled');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a cancelled run of the ordinary path does not make its waiting item "cancelled before it was sent"', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const tok = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+        const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: ['an ordinary prompt'], model: MODEL } });
+        assert.strictEqual(made.status, 201, made.text);
+        const id = made.body.batch.id;
+        // The ordinary path's run (runItem): it went to the provider at once and its owner cancelled it.
+        const ran = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok, body: { workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'an ordinary prompt' }] } } });
+        assert.ok(ran.body && ran.body.run && ran.body.run.id, ran.text);
+        const runId = ran.body.run.id;
+        await h.db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled' WHERE id = ?").run(runId);
+        // What runItem and release() write for it: the item waits again with that run's id, to be tried again.
+        await h.db.prepare("UPDATE batch_items SET status = 'waiting', run_id = ?, error_code = 'run.cancelled' WHERE batch_id = ?").run(runId, id);
+        assert.strictEqual(await h.batches.closeCancelledRuns(), 0, 'its work was sent: it is not closed as never sent');
+        const item = await h.db.prepare('SELECT * FROM batch_items WHERE batch_id = ?').get(id);
+        assert.strictEqual(item.status, 'waiting', 'it waits to be tried again, as before');
+        assert.doesNotMatch(String(item.reason || ''), /not charged/i, 'and nobody is told it was not charged');
     } finally { await h.stop(); await stub.close(); }
 });
 
