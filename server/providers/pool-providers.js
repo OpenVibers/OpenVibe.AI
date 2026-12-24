@@ -253,6 +253,13 @@ const FREE_TIERS = {
     },
 };
 
+// The Gemini key (vault:gemini) serves this record and Gemini's voices (server/workflows/seed.js): one project, one switch.
+const GEMINI_ACCOUNT = Object.freeze({
+    switch: 'on the Gemini API paid tier', on: true,
+    proof: 'AI Studio\'s billing page showed our project on Paid tier 1, with a billing account linked and prepaid credit.',
+    source: 'https://ai.google.dev/gemini-api/terms#data-use-paid', checked: '2026-12-13',
+});
+
 const PROVIDERS = [
     {
         key: 'qwen',
@@ -934,6 +941,12 @@ const PROVIDERS = [
             retention_note: 'unpaid quota: Google uses the prompts and answers to improve its products and machine learning',
             terms: 'https://ai.google.dev/gemini-api/terms', checked: '2026-11-12',
         }),
+        // Our account's side of Google's training switch, which the public pages say (server/providers/account-training.js):
+        // a billing account was linked to the project on 2026-12-10 and AI Studio's billing page showed it on Paid tier 1
+        // with prepaid credit on 2026-12-13, so the terms' paid-services use applies ("Google doesn't use your prompts ...
+        // or responses to improve our products"). The label and data_policy above stay the free tier's, which the router
+        // reads, until the owner moves them. The reading lapses after 90 days unless someone checks again.
+        account_training: GEMINI_ACCOUNT,
         // Gemini's Batch and Flex tiers are half the list price, but no multiplier is recorded: the Gemini batch adapter
         // stays disabled until its endpoint is read (server/batch/providers/gemini.js), and the network never offers a
         // tier it cannot run. Priority (1.8x) is above the list price, which no tier here is.
@@ -1464,4 +1477,4 @@ function isRoutingExcludedModel(modelKey, model = null) {
     return /-contributor$/i.test(String(modelKey || '')) || Boolean(model && model.metadata && model.metadata.routing_excluded === true);
 }
 
-module.exports = { PROVIDERS, PROVIDER_KEYS, CHECKED, byKey, priceOf, isUncensored, isRoutingExcludedModel, leaf, DEEPSEEK_POLICY, DEEPSEEK_PRIVACY };
+module.exports = { PROVIDERS, PROVIDER_KEYS, CHECKED, byKey, priceOf, isUncensored, isRoutingExcludedModel, leaf, DEEPSEEK_POLICY, DEEPSEEK_PRIVACY, GEMINI_ACCOUNT };
