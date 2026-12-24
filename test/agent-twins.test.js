@@ -66,8 +66,38 @@ t.test('an Accept that refuses Markdown (text/markdown;q=0) gets the HTML page, 
     assert.strictEqual(location(md), `${EXCHANGE}/models.md`, 'a weighted but accepted Markdown still gets the twin');
 });
 
+t.test('an Accept that weighs HTML above Markdown gets the HTML page, as Exchange decides it', async () => {
+    for (const [p, to] of [['/stats', '/models'], ['/updates', '/status'], ['/', '/']]) {
+        const r = await request(h.base, 'GET', p, { headers: { accept: 'text/html, text/markdown;q=0.1' }, redirect: 'manual' });
+        assert.strictEqual(r.status, 301, p);
+        assert.strictEqual(location(r), `${EXCHANGE}${to}`, `${p} with text/html, text/markdown;q=0.1`);
+        const head = await request(h.base, 'HEAD', p, { headers: { accept: 'text/html, text/markdown;q=0.1' }, redirect: 'manual' });
+        assert.strictEqual(location(head), `${EXCHANGE}${to}`, `HEAD ${p} with text/html, text/markdown;q=0.1`);
+    }
+    const md = await request(h.base, 'GET', '/updates', { headers: { accept: 'text/html;q=0.2, text/markdown' }, redirect: 'manual' });
+    assert.strictEqual(location(md), `${EXCHANGE}/status.md`, 'Markdown weighed above HTML still gets the twin');
+});
+
+t.test('the home keeps its query when it moves', async () => {
+    const page = await request(h.base, 'GET', '/?ref=docs', { headers: { accept: BROWSER }, redirect: 'manual' });
+    assert.strictEqual(page.status, 301);
+    assert.strictEqual(location(page), `${EXCHANGE}/?ref=docs`);
+    const twin = await request(h.base, 'GET', '/?ref=docs', { headers: { accept: 'text/markdown' }, redirect: 'manual' });
+    assert.strictEqual(location(twin), `${EXCHANGE}/index.md?ref=docs`);
+});
+
 t.test('the Gemini and Exa API paths are API paths: GET or HEAD from a browser is a 404 here, never a move', async () => {
     for (const p of ['/v1beta/models/gemini-pro:generateContent', '/v1beta', '/exa/search', '/exa/answer?q=1']) {
+        for (const method of ['GET', 'HEAD']) {
+            const r = await request(h.base, method, p, { headers: { accept: BROWSER }, redirect: 'manual' });
+            assert.strictEqual(r.status, 404, `${method} ${p}: ${r.status} ${location(r)}`);
+            assert.strictEqual(location(r), '', `${method} ${p} is not sent to Exchange`);
+        }
+    }
+});
+
+t.test('a mixed-case API path that misses its handler is a 404 here, never sent to Exchange', async () => {
+    for (const p of ['/API/v1/nope?key=1', '/Api/v1/runs-nope', '/V1/nope', '/V1BETA/models/gemini-pro:generateContent', '/Exa/search?q=1', '/Internal/nope', '/Metrics/x']) {
         for (const method of ['GET', 'HEAD']) {
             const r = await request(h.base, method, p, { headers: { accept: BROWSER }, redirect: 'manual' });
             assert.strictEqual(r.status, 404, `${method} ${p}: ${r.status} ${location(r)}`);
