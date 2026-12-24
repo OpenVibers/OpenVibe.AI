@@ -1119,7 +1119,7 @@ function memoryRouter({ memory, memoryImport = null, services = null, sharing = 
     }));
     r.post('/api/v1/memory/services/:provider/sync', guard(WRITE_CAP), personOnly, run(async (req) => {
         if (!services) unavailable('the memory-service connections');
-        return await services.sync(subjectOf(req), String(req.params.provider));
+        return await services.sync(subjectOf(req), String(req.params.provider), req.body);
     }));
 
     // Discovery: read-only and opt-in per source. Only the services the person names are read, and nothing is written.

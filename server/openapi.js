@@ -305,13 +305,17 @@ route('delete', '/memory/services/{provider}', {
 });
 route('post', '/memory/services/{provider}/sync', {
     operationId: 'syncMemoryService', summary: 'Read a connected service and put its notes in the store', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. The key is opened for this call only. Up to 1,000 records are read; the store redacts each item again and dedupes by its text MAC. The answer is counts, never text.',
+    description: 'ai.memory.write. The key is opened for this call only. Up to 1,000 records are read; the store redacts each item again and dedupes by its text MAC. The answer is counts, never text. A reviewed sync sends keep (the index of each note ticked in a discovery) and that source’s discovery_hash: only those notes are written, and nothing (409 memory.discovery_changed) when the service now holds other notes than the discovery showed. Without either field every note is synced, as before. A service disconnected during the sync gets nothing more written (409 memory.service_disconnected).',
     parameters: [path('provider', str({ enum: ['mem0', 'letta', 'zep'] }))],
-    responses: { 200: json('What the sync found and imported', { type: 'object', additionalProperties: true }), 502: problem, 503: problem, ...errors([401, 403]) },
+    requestBody: body({ type: 'object', properties: {
+        keep: { ...arrayOf(integer({ minimum: 0, maximum: 199 })), maxItems: 200, description: 'The notes to write, by their index in the discovery' },
+        discovery_hash: str({ description: 'The discovery_hash that discovery answered for this source' }),
+    } }, false),
+    responses: { 200: json('What the sync found and imported', { type: 'object', additionalProperties: true }), 409: problem, 422: problem, 502: problem, 503: problem, ...errors([401, 403]) },
 });
 route('get', '/memory/discover', {
     operationId: 'discoverMemory', summary: 'See what the named memory services hold, without writing anything', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.read, the person’s own token only. Read-only and opt-in per source: only the services named in sources are read, and nothing is written (no item, no sync time, no connection health). Per source: found, new, same (already in the store) and skipped (only a secret) counts, and up to 200 redacted notes with their change. A source that is not connected or fails is reported on its own.',
+    description: 'ai.memory.read, the person’s own token only. Read-only and opt-in per source: only the services named in sources are read, and nothing is written (no item, no sync time, no connection health). Per source: found, new, same (already in the store) and skipped (only a secret) counts, and up to 200 redacted notes with their index and change, and a discovery_hash of exactly those notes for a reviewed sync. A source that is not connected or fails is reported on its own.',
     parameters: [query('sources', str({ description: 'Comma-separated: mem0, letta, zep. Required; nothing is read unless named.' }))],
     responses: { 200: json('What each named source holds', { type: 'object', additionalProperties: true }), 404: problem, 422: problem, 503: problem, ...errors([401, 403]) },
 });

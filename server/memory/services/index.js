@@ -5,7 +5,9 @@
  *   GET    /api/v1/memory/services                 the connections, without any key (the last four characters only)
  *   PUT    /api/v1/memory/services/:provider       store or replace the key, then test it
  *   DELETE /api/v1/memory/services/:provider       forget the key
- *   POST   /api/v1/memory/services/:provider/sync  read the service and put what it has into the store
+ *   POST   /api/v1/memory/services/:provider/sync  read the service and put what it has into the store; with
+ *          { keep: [indexes], discovery_hash } only the notes the person ticked in a discovery, and only if the
+ *          service still holds exactly what that discovery showed
  *   GET    /api/v1/memory/discover?sources=a,b     read only the named services and show what is new; writes nothing
  *
  * The key is sealed (server/memory/services/keys.js) and opened only for the duration of one probe or sync. It is
@@ -13,6 +15,7 @@
  * they are redacted again there, deduped by the same text MAC and scoped to the person who connected the service.
  */
 
+const crypto = require('crypto');
 const { redact, onlySecret } = require('openvibe-sdk/redact');
 const { AiError } = require('../../util');
 const { createServiceKeys } = require('./keys');
@@ -143,17 +146,64 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
     }
 
     /**
-     * Read one connected service and put its notes in the person's store. The adapter sees the decrypted key for this
-     * call only; the store's batch does the redaction, the dedupe and the suggestion rule again.
+     * The items, their redacted text as a discovery shows it, and the hash of exactly the notes it shows (the first
+     * DISCOVER_ITEMS, in order). A reviewed sync recomputes this from a fresh read, so it writes only what was seen.
      */
-    async function sync(subject, provider) {
+    function shownOf(found, provider) {
+        const { items, skipped } = toItems(found, provider);
+        const clean = items.map((it) => ({ ...it, text: redact(it.text).text }));
+        const shown = clean.slice(0, DISCOVER_ITEMS).map((it) => [it.text, it.kind || null, it.source_ref || null, it.seen_at || null]);
+        const hash = crypto.createHash('sha256').update(JSON.stringify([provider, shown])).digest('hex');
+        return { items, clean, skipped, hash };
+    }
+
+    /**
+     * A reviewed sync's choice, judged before anything is read. Naming `keep` or `discovery_hash` makes it reviewed:
+     * a malformed one is refused, never read as "sync everything".
+     */
+    function reviewOf(body) {
+        const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+        const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
+        if (!has('keep') && !has('discovery_hash')) return null;
+        if (!Array.isArray(b.keep) || b.keep.length > DISCOVER_ITEMS || !b.keep.every((i) => Number.isInteger(i) && i >= 0 && i < DISCOVER_ITEMS)) {
+            throw new AiError(422, 'input.invalid', `keep must be a list of the note indexes a discovery showed (0 to ${DISCOVER_ITEMS - 1})`);
+        }
+        if (typeof b.discovery_hash !== 'string' || !/^[0-9a-f]{64}$/.test(b.discovery_hash)) {
+            throw new AiError(422, 'input.invalid', 'a reviewed sync needs the discovery_hash its discovery showed');
+        }
+        return { keep: [...new Set(b.keep)].sort((x, y) => x - y), hash: b.discovery_hash };
+    }
+
+    /**
+     * Read one connected service and put its notes in the person's store. The adapter sees the decrypted key for this
+     * call only; the store's batch does the redaction, the dedupe and the suggestion rule again. A reviewed sync
+     * (`keep` + `discovery_hash`) writes only the ticked notes, and nothing when the service's notes have changed.
+     */
+    async function sync(subject, provider, body) {
+        const review = reviewOf(body);
         const owner = `user:${subject}`;
         const found = await readService(subject, provider);
-        const { items, skipped } = toItems(found, provider);
+        const view = shownOf(found, provider);
+        const { skipped } = view;
+        let items = view.items;
+        if (review) {
+            const a = Buffer.from(view.hash);
+            const b = Buffer.from(review.hash);
+            if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+                throw new AiError(409, 'memory.discovery_changed', 'the service holds different notes now than when you looked: discover again, then choose');
+            }
+            const shown = Math.min(items.length, DISCOVER_ITEMS);
+            if (review.keep.some((i) => i >= shown)) throw new AiError(422, 'input.invalid', 'one of the chosen notes is not in that discovery');
+            items = review.keep.map((i) => items[i]);
+        }
         let created = 0;
         let deduped = 0;
         for (let i = 0; i < items.length; i += BATCH) {
             const chunk = items.slice(i, i + BATCH);
+            // Disconnected while this sync read or wrote: the person took the source back, so nothing more is written.
+            if (!(await keys.list(subject)).some((r) => r.provider === provider)) {
+                throw new AiError(409, 'memory.service_disconnected', 'the service was disconnected during the sync; nothing more was written');
+            }
             const out = await memory.batch({
                 principal: { kind: 'user', subject: { type: 'user', id: subject }, claims: {} },
                 body: { items: chunk },
@@ -162,7 +212,7 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
             deduped += Number(out.deduped) || 0;
         }
         await keys.markSync(subject, provider, items.length);
-        return { provider, found: found.length, imported: created, deduped, skipped };
+        return { provider, found: found.length, ...(review ? { reviewed: true, kept: items.length } : {}), imported: created, deduped, skipped };
     }
 
     /**
@@ -184,20 +234,19 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
                 out.push({ source: provider, status: err.code === 'memory.service_not_found' ? 'not_connected' : 'failed', code: err.code, detail: err.detail || err.message });
                 continue;
             }
-            const { items, skipped } = toItems(found, provider);
-            const clean = items.map((it) => ({ ...it, text: redact(it.text).text }));
+            const { clean, skipped, hash } = shownOf(found, provider);
             const macs = clean.map((it) => memory.macOf(it.text));
             const known = await memory.knownMacs(owner, 'user', macs);
             const seen = new Set();
             const notes = clean.map((it, i) => {
                 const change = known.has(macs[i]) || seen.has(macs[i]) ? 'same' : 'new';
                 seen.add(macs[i]);
-                return { text: it.text, kind: it.kind, change, ...(it.source_ref ? { source_ref: it.source_ref } : {}), ...(it.seen_at ? { seen_at: it.seen_at } : {}) };
+                return { index: i, text: it.text, kind: it.kind, change, ...(it.source_ref ? { source_ref: it.source_ref } : {}), ...(it.seen_at ? { seen_at: it.seen_at } : {}) };
             });
             const fresh = notes.filter((n) => n.change === 'new').length;
             out.push({
                 source: provider, status: 'read', found: found.length, new: fresh, same: notes.length - fresh, skipped,
-                items: notes.slice(0, DISCOVER_ITEMS), truncated: notes.length > DISCOVER_ITEMS,
+                items: notes.slice(0, DISCOVER_ITEMS), truncated: notes.length > DISCOVER_ITEMS, discovery_hash: hash,
             });
         }
         return { read_only: true, sources: out };
