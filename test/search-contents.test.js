@@ -4,7 +4,8 @@
 // Archive kept it, and a read kept here answered again for free within max_age_hours. Over a fake web and a fake model.
 const assert = require('node:assert/strict');
 const { createSearch, CHARGE } = require('../server/search');
-const { inputOf } = require('../server/search/contents');
+const { inputOf, createContents } = require('../server/search/contents');
+const { LATE, OPEN, settledCharge } = require('../server/search/late-read');
 
 const html = (title, body, extra = '') => `<html><head><title>${title}</title>${extra}</head><body>${body}</body></html>`;
 const PAGES = {
@@ -13,6 +14,10 @@ const PAGES = {
     'example.org/lisbon/shop': html('Shop', '<p>Buy a lantern.</p>'),
     'www.example.com/porto': html('Porto lanterns', '<p>Porto has two lantern workshops, both near the river.</p>'),
 };
+
+// A check still waiting when the process ends (a promise nothing will settle) must fail the file, never pass it in silence.
+let finished = false;
+process.on('exit', (code) => { if (!finished && code === 0) { console.error('ended before its last check'); process.exitCode = 1; } });
 
 (async () => {
     let pass = 0;
@@ -73,6 +78,105 @@ const PAGES = {
     assert.match(String(only.message), /None of the pages could be read/);
     ok('max_age_hours: a kept read is free; 0 reads now; -1 never reads');
 
+    // A kept read is the account's own, for its own purpose (the review of 3faab0dd: "cached reads cross accounts or purposes").
+    const first = reads;
+    await s.contents({ urls: ['https://www.example.com/porto'] }, { subject: 'alice' });
+    await s.contents({ urls: ['https://www.example.com/porto'] }, { subject: 'alice' });
+    assert.equal(reads, first + 1, 'kept for its own account');
+    await s.contents({ urls: ['https://www.example.com/porto'] }, { subject: 'bob' });
+    assert.equal(reads, first + 2, 'never another account\'s');
+    await s.contents({ urls: ['https://www.example.com/porto'], purpose: 'answer_grounding' }, { subject: 'alice' });
+    assert.equal(reads, first + 3, 'never another purpose\'s');
+    await assert.rejects(s.contents({ urls: ['https://www.example.com/porto'], summary: true, purpose: 'model_evaluation' }, { subject: 'alice' }), (e) => e.code === 'search.terms');
+    assert.equal(reads, first + 3, 'a summary for a purpose no model\'s terms allow is refused before any read');
+    ok('a kept read never answers another account or another purpose');
+
+    // A read given up on for time still runs and may still be charged (the review of 3faab0dd: "timed-out reads settled at zero
+    // despite later charges"): it costs its ceiling until it ends, and what it did cost when it ends before the answer.
+    {
+        const CH = Symbol('charge');
+        const priced = (x, usd) => Object.defineProperty(x, CH, { value: usd });
+        const near = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} is not ${b}`);
+        let finish = null;
+        const late = new Promise((done) => { finish = done; });
+        const execute = (sub) => (sub.b.url.endsWith('/slow') ? late : sub.b.url.endsWith('/stuck') ? new Promise(() => {}) : Promise.resolve(priced({ text: 'A page that answered.', title: 'Fast' }, 0.0002)));
+        const prepare = async (kind, b) => ({ candidates: [{ ceilingNano: 1000000n }], b });
+        const summaries = { call: async () => {
+            finish(priced({ text: 'late', title: 'Slow' }, 0.0004));   // the slow read ends while the summaries are written
+            await new Promise((next) => setImmediate(next));
+            return { json: { items: [] }, model: 'fake', cost_usd: 0.001 };
+        } };
+        const c = createContents({ prepare, execute, llm: summaries, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, readTimeoutMs: 1, log: { warn() {} } });
+        const ended = await c.executeContents(await c.prepareContents({ urls: ['https://a.example/slow', 'https://a.example/fast'], summary: true }));
+        near(ended[CH], 0.0002 + 0.0004 + 0.001, 'what the late read did cost');
+        const slow = ended.receipt.reads.find((r) => r.url.endsWith('/slow'));
+        assert.deepEqual([slow.reason, slow.cost_usd, Boolean(slow.unresolved)], ['timeout', 0.0004, false]);
+        const never = await c.executeContents(await c.prepareContents({ urls: ['https://a.example/stuck', 'https://a.example/fast-2'] }));
+        near(never[CH], 0.0002 + 0.001, 'a read still running when the answer is settled costs its ceiling');
+        assert.deepEqual(never.receipt.reads.filter((r) => r.unresolved).map((r) => [r.url, r.cost_usd]), [['https://a.example/stuck', 0.001]]);
+    }
+    ok('a read given up on for time is charged what it may cost, and what it did cost when it ends in time');
+
+    // …and when it ends after the answer went out (the review of 4c09aec7: "late success or refusal cannot reconcile booked
+    // spend after response"): the answer's charge follows it, and whoever settles the money waits for it (LATE).
+    {
+        const CH = Symbol('charge');
+        const priced = (x, usd) => Object.defineProperty(x, CH, { value: usd });
+        const near = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} is not ${b}`);
+        const prepare = async (kind, b) => ({ candidates: [{ ceilingNano: 1000000n }], b });
+        for (const [ending, cost, why] of [[(ok) => ok(priced({ text: 'late', title: 'Late' }, 0.0003)), 0.0003, 'a late success'], [(_, no) => no(priced(Object.assign(new Error('refused'), { status: 503 }), 0)), 0, 'a late refusal'],
+            [(_, no) => no(new Error('the line broke')), 0.001, 'a late break with no count: its ceiling stays booked']]) {
+            let ok = null, no = null;
+            const execute = (sub) => (sub.b.url.endsWith('/late') ? new Promise((a, b) => { ok = a; no = b; }) : Promise.resolve(priced({ text: 'A page that answered.', title: 'Fast' }, 0.0002)));
+            const c = createContents({ prepare, execute, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, readTimeoutMs: 1, log: { warn() {} } });
+            const out = await c.executeContents(await c.prepareContents({ urls: ['https://a.example/late', 'https://a.example/fast'] }));
+            near(out[CH], 0.0002 + 0.001, `${why}: its ceiling is booked while it runs`);
+            assert.ok(out[LATE] instanceof Promise, `${why}: the answer says work still runs`);
+            const settling = settledCharge(out, CH);
+            ending(ok, no);
+            near(await settling, 0.0002 + cost, `${why}: settled at what it did cost`);
+            near(out[CH], 0.0002 + cost, why);
+            assert.deepEqual(out.receipt.reads.find((r) => r.url.endsWith('/late')).cost_usd, cost);
+        }
+    }
+    ok('a read that ends after the answer: its late success or refusal settles the charge');
+
+    // A paid reader that fails without a count is booked at its ceiling, and every receipt above says that nobody confirmed
+    // it: on a read nobody answered, and on one another reader then did (the review of 3148d0ff).
+    {
+        const paid = createSearch({ env: { SEARCH_JINA_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, fetchImpl: async (url, init) => {
+            if (new URL(url).hostname === 'r.jina.ai') throw Object.assign(new Error('took too long'), { name: 'TimeoutError' });
+            return fetchImpl(url, init);
+        } });
+        const { receipt } = await paid.contents({ urls: ['https://example.org/lisbon', 'https://example.org/gone'] });
+        assert.deepEqual([receipt.cost_usd, receipt.unresolved_usd], [0.005, 0.005], 'the most it may have cost, and that nobody confirmed it');
+        assert.deepEqual(receipt.reads.map((r) => [r.status, r.cost_usd || 0, r.unresolved_usd || 0]).sort(), [['error', 0.005, 0.005], ['ok', 0, 0]]);
+
+        const CH = Symbol('charge');
+        const execute = async () => Object.defineProperties({ text: 'Read by the second reader.', title: 'Second' }, { [CH]: { value: 0.0051 }, [OPEN]: { value: 0.005 } });
+        const c = createContents({ prepare: async (kind, b) => ({ candidates: [{ ceilingNano: 10000000n }], b }), execute, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, log: { warn() {} } });
+        const out = await c.executeContents(await c.prepareContents({ urls: ['https://a.example/second'] }));
+        assert.deepEqual([out[CH], out.receipt.unresolved_usd, out.receipt.reads[0].status, out.receipt.reads[0].unresolved_usd], [0.0051, 0.005, 'ok', 0.005]);
+    }
+    ok('a paid reader that fails without a count stays unconfirmed on the receipt');
+
+    // free_only: the paid reader is there and would answer; it is never asked, also when the free one cannot read the page.
+    {
+        let paidAsks = 0;
+        const both = createSearch({ env: { SEARCH_JINA_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, fetchImpl: async (url, init) => {
+            if (new URL(url).hostname === 'r.jina.ai') { paidAsks++; throw Object.assign(new Error('took too long'), { name: 'TimeoutError' }); }
+            return fetchImpl(url, init);
+        } });
+        const urls = ['https://example.org/lisbon', 'https://example.org/gone'];
+        const { receipt } = await both.contents({ urls, free_only: true });
+        assert.deepEqual([paidAsks, receipt.cost_usd, receipt.unresolved_usd || 0, receipt.reads.map((r) => r.status).sort()], [0, 0, 0, ['error', 'ok']]);
+        assert.equal((await both.prepare('contents', { urls, free_only: true })).ceiling, 0, 'nothing to hold');
+        await both.contents({ urls });
+        assert.ok(paidAsks > 0, 'without it, the paid reader does get the page the free one could not read');
+        await assert.rejects(both.contents({ urls, free_only: 'yes' }), /free_only must be true or false/);
+    }
+    ok('free_only never falls back to a paid page reader');
+
     const subs = await s.contents({ urls: ['https://example.org/lisbon'], subpages: 1, subpage_target: ['tour'], text: { max_characters: 400 }, max_age_hours: 0 });
     assert.deepEqual(subs.results[0].subpages.map((x) => [x.url, x.title]), [['https://example.org/lisbon/tours', 'Tours']], 'the same site\'s link that matches the target, not another site');
     assert.match(subs.results[0].subpages[0].text, /11:00 and 15:00/);
@@ -91,5 +195,6 @@ const PAGES = {
     assert.equal(capped.ceiling, 0.001);
     ok('the hold: every read\'s ceiling and the model step, capped by max_cost_usd');
 
+    finished = true;
     console.log(`search contents: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });
