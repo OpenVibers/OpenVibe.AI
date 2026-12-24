@@ -246,4 +246,7 @@ function cacheOf(id) {
     return DEFAULT_CACHE;
 }
 
-module.exports = { PURPOSES, AI_PURPOSES, TERMS, CACHE_ONLY, CACHE_SCOPES, DEFAULT_CACHE, purposeOf, termsOf, denial, cacheOf };
+/** A model call for a private request: only an offer that keeps nothing and trains on nothing may answer (providers/index.js). */
+const PRIVATE_CALL = Object.freeze({ private: true, presetPolicy: Object.freeze({ data_policy: 'private' }) });
+
+module.exports = { PRIVATE_CALL, PURPOSES, AI_PURPOSES, TERMS, CACHE_ONLY, CACHE_SCOPES, DEFAULT_CACHE, purposeOf, termsOf, denial, cacheOf };
