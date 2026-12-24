@@ -111,25 +111,87 @@ t.test('rows are matched by their leading number only: a cell ending in "8" is n
     assert.deepStrictEqual(Object.keys(rowsOf(extra)).sort((a, b) => a - b), ['1', '2', '3', '4', '5', '6', '7', '8', '9', '13', '17']);
 });
 
-t.test('when an AI sibling PR lands its code, the stale row fails here (in that PR\'s own CI)', async () => {
-    const doc = read('docs/stages-matrix.md');
-    const community = read('server/community/index.js');
-    const server = serverSource();
+// The matrix as this PR recorded it (2026-12-19), with code that has none of the sibling PRs' markers.
+// The stale-row examples below run against this fixed pre-merge state, never against the live files:
+// once AI#959 or AI#960 lands its code and updates its row, the live matrix is no longer stale, and an
+// example built from it would turn that sibling's CI red for doing exactly what it was asked to.
+const PRE_MERGE_DOC = [
+    '| # | Stage claim | Where it lives | Status |',
+    '|---|---|---|---|',
+    '| 1 | Compute pools auto-scale (opt-in), rentals capped | Run `docs/compute-broker.md`; `server/compute/` broker + reconciler | On main |',
+    '| 2 | Provider snapshot/image inputs (prepared E2B/Daytona images) | Run `docs/compute-broker.md` ("prepared `image`") | On main |',
+    '| 3 | Durable session snapshots (capture + restore a desk session) | Run `server/sessions/service.js` — still the `available: false` stub on main | Implemented in Run#491 (open PR), not yet on main |',
+    '| 4 | Policy admission for managed supply (who may use which tier) | AI `server/policy/tier.js` | On main |',
+    '| 5 | Community verification: canaries, fingerprint, reputation | AI `server/community/index.js`, `docs/community-offers.md` | On main; declared-quantization strictness + latency reputation factor in AI#959 (open PR) |',
+    '| 6 | Demand-gated GPU supply planner (rent only when measured demand beats reselling) | AI `server/platform/supply.js` (`decide`), asked by the provisioner tick in `server/gpu/provisioner.js`; owner ceilings enforced at rent time | On main |',
+    '| 7 | Earned community credits become spendable | AI `server/community/index.js` — earnings recorded `pending`; on main nothing flips them (no caller ever set `ctx.requesterChargeId`) | Settlement trigger implemented in AI#960 (open PR), not yet on main |',
+    '| 8 | Per-user compute cost reporting | Run broker user report | Implemented in Run#491 (open PR) alongside #3 |',
+].join('\n');
+const PRE_MERGE_CODE = { community: 'function fingerprintMatches() {}\n', server: 'function fingerprintMatches() {}\n' };
+const withRow = (doc, n, line) => doc.split('\n').map((l) => (l.startsWith(`| ${n} |`) ? line : l)).join('\n');
+const ROW7_SETTLED = '| 7 | Earned community credits become spendable | AI `server/community/index.js` `markSpendable` | On main |';
+const ROW5_LATENCY = '| 5 | Community verification: canaries, fingerprint, reputation, latency factor | AI `server/community/index.js` (`latencyPenalty`) | On main |';
+
+/** The stale-row examples. They read no file: each one starts from the pre-merge fixture. */
+function siblingLandingExamples() {
+    const doc = PRE_MERGE_DOC;
+    const { community, server } = PRE_MERGE_CODE;
+    assert.deepStrictEqual(matrixProblems(doc, { community, server }), [], 'the pre-merge fixture is consistent');
     // AI#960 merged into a branch with this test: markSpendable exists, row 7 still says open PR.
     const with960 = `${community}\nfunction markSpendable() {}\n`;
     assert.ok(matrixProblems(doc, { community: with960, server }).some((p) => p.startsWith('row 7: markSpendable is on main')));
     // ... and once the row is updated, it passes.
-    const doc7 = doc.split('\n').map((l) => (l.startsWith('| 7 |') ? '| 7 | Earned community credits become spendable | AI `server/community/index.js` `markSpendable` | On main |' : l)).join('\n');
-    assert.deepStrictEqual(matrixProblems(doc7, { community: with960, server }), []);
+    assert.deepStrictEqual(matrixProblems(withRow(doc, 7, ROW7_SETTLED), { community: with960, server }), []);
     // A caller starting to set ctx.requesterChargeId contradicts row 7's claim.
     assert.ok(matrixProblems(doc, { community, server: `${server}\nconst ctx = { requesterChargeId: hold.id };\n` })
         .some((p) => p.includes('requesterChargeId')));
     // AI#959 merged: latencyPenalty exists, row 5 still names AI#959 as open.
     const with959 = `${community}\nfunction latencyPenalty() {}\n`;
     assert.ok(matrixProblems(doc, { community: with959, server }).some((p) => p.startsWith('row 5: latencyPenalty is on main')));
+    // ... and once the row is updated, it passes.
+    assert.deepStrictEqual(matrixProblems(withRow(doc, 5, ROW5_LATENCY), { community: with959, server }), []);
     // Rows 3 and 8 can't be marked On main early.
     const doc3 = doc.split('\n').map((l) => (l.startsWith('| 3 |') ? l.replace(/\| [^|]+ \|$/, '| On main |') : l)).join('\n');
     assert.ok(matrixProblems(doc3, { community, server }).some((p) => p.startsWith('row 3 marked On main')));
+}
+
+/** Run fn while fs.readFileSync returns the live repo files with patch[rel] applied: a sibling's merged state. */
+function withLiveFiles(patch, fn) {
+    const real = fs.readFileSync;
+    fs.readFileSync = function patched(file, ...rest) {
+        const out = real.call(fs, file, ...rest);
+        const rel = path.relative(root, String(file)).split(path.sep).join('/');
+        return patch[rel] ? patch[rel](String(out)) : out;
+    };
+    try { return fn(); } finally { fs.readFileSync = real; }
+}
+
+t.test('when an AI sibling PR lands its code, the stale row fails here (in that PR\'s own CI)', async () => {
+    siblingLandingExamples();
+});
+
+t.test('the stale-row examples still pass in AI#960 and AI#959 once each updates its row', async () => {
+    const merged = {
+        'AI#960': {
+            'server/community/index.js': (src) => `${src}\nfunction markSpendable() {}\n`,
+            'docs/stages-matrix.md': (doc) => withRow(doc, 7, ROW7_SETTLED),
+        },
+        'AI#959': {
+            'server/community/index.js': (src) => `${src}\nfunction latencyPenalty() {}\n`,
+            'docs/stages-matrix.md': (doc) => withRow(doc, 5, ROW5_LATENCY),
+        },
+    };
+    for (const [pr, patch] of Object.entries(merged)) {
+        withLiveFiles(patch, () => {
+            // The simulated branch is a correct update: the live check agrees with it ...
+            const live = matrixProblems(read('docs/stages-matrix.md'), {
+                community: read('server/community/index.js'), server: serverSource(),
+            });
+            assert.deepStrictEqual(live, [], `${pr} simulated as correctly updated`);
+            // ... so the examples must not fail there either.
+            assert.doesNotThrow(siblingLandingExamples, `${pr}: the stale-row examples depend on the live files`);
+        });
+    }
 });
 
 t.test('the suite stays offline: fetch and gh are refused in this process', async () => {
