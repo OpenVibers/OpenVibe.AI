@@ -32,8 +32,18 @@ const uiLayout = require('./ui-layout');
 const decide = require('./decide');
 const avatar = require('./avatar');
 const poolSeed = require('../providers/pool-seed');
-const { DEEPSEEK_POLICY, DEEPSEEK_PRIVACY } = require('../providers/pool-providers');
+const { DEEPSEEK_POLICY, DEEPSEEK_PRIVACY, GEMINI_ACCOUNT } = require('../providers/pool-providers');
 const { resolveSecret } = require('../util');
+
+// Amazon Polly "may store and use text inputs ... to improve and develop the quality of Amazon Polly and other Amazon
+// machine-learning/artificial-intelligence technologies"; an AWS Organizations AI services opt-out policy stops that
+// (https://aws.amazon.com/polly/faqs/, read 2026-12-24). Whether one covers our account is not checked yet: the AWS
+// Organizations policies are read with the root sign-in and its security key, which only the owner holds. Until a
+// reading with proof is recorded here, the list says Amazon may train on it (server/providers/account-training.js).
+const POLLY_ACCOUNT = Object.freeze({
+    switch: 'under an AWS AI services opt-out policy', on: null, proof: null,
+    source: 'https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_ai-opt-out.html', checked: null,
+});
 
 const ROLE_TIMEOUT = { chat: 20000, vision: 30000, director: 25000, summary: 30000, legacy: 30000 };
 const HISTORICAL_ROUTES = ['wiki.generate', 'blog.draft', 'news.summarize', 'reviews.summarize', 'deals.enrich', 'coupons.extract', 'trade.summarize', 'codes.generate_docs', 'games.generate_lore', 'moderation.classify', 'tools.describe', 'food.suggest', 'rent.screen'];
@@ -131,9 +141,10 @@ function speechProviderRecords(config, env) {
         auth_mode: 'bearer', secret_ref: config.speech ? config.speech.pollyKeyRef : 'env:AI_POLLY_ACCESS_KEY_ID',
         default_model: 'pl_joanna_std', capabilities: ['speak'],
         timeout_ms: (config.speech && config.speech.timeoutMs) || 60000, priority: 20, provider_access: 'AUTHORIZED_WHOLESALE',
-        metadata: { configured_by: 'AI_POLLY_ACCESS_KEY_ID', provider_name: 'polly', billing_profile: 'metered' } });
+        metadata: { configured_by: 'AI_POLLY_ACCESS_KEY_ID', provider_name: 'polly', billing_profile: 'metered', account_training: POLLY_ACCOUNT } });
     // Gemini's voices (2026-12-05): the Gemini API key (vault:gemini) speaks too, 30 natural multilingual voices, on the
-    // free tier while it lasts. Active whenever that key is set.
+    // free tier while it lasts. Active whenever that key is set. The key's project is the Gemini record's, so its side of
+    // Google's training switch is that record's too.
     const gmkey = resolveSecret('vault:gemini', env) || resolveSecret('env:AI_GEMINI_API_KEY', env);
     out.push({ key: 'gemini-tts', display_name: 'Gemini voices', kind: 'gemini-tts',
         status: gmkey ? 'active' : 'disabled',
@@ -141,7 +152,7 @@ function speechProviderRecords(config, env) {
         auth_mode: 'x-api-key', secret_ref: 'vault:gemini',
         default_model: 'gm_kore', capabilities: ['speak'],
         timeout_ms: (config.speech && config.speech.timeoutMs) || 60000, priority: 15, provider_access: 'AUTHORIZED_WHOLESALE',
-        metadata: { configured_by: 'the Gemini key', provider_name: 'gemini-tts', billing_profile: 'metered' } });
+        metadata: { configured_by: 'the Gemini key', provider_name: 'gemini-tts', billing_profile: 'metered', account_training: GEMINI_ACCOUNT } });
     // ElevenLabs (2026-11-13): the third voice. The key is the owner's (AI_ELEVENLABS_API_KEY in the
     // server's settings, or the key the guided setup stores in ai.provider_keys). UNVERIFIED until the
     // owner reads its terms, so it serves the network's own work and stays out of paid managed routes.
