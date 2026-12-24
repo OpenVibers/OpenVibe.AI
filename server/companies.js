@@ -23,8 +23,26 @@ const decisions = require('./api/decisions');
 const USES = {
     chat: 'chat and writing', vision: 'reading pictures', embedding: 'matching search', stt: 'speech to text',
     image: 'making pictures', video: 'video', speech: 'reading aloud', rerank: 'ranking search results',
-    decisions: 'answering yes/no and multiple-choice questions',
+    decisions: 'answering yes/no and multiple-choice questions', search: 'searching the web', 'image-search': 'finding pictures on the web',
+    'embed-image': 'matching pictures',
 };
+// A record with no model rows: what its capabilities let the router send it. A capability with no use here (json, tools)
+// sends it nothing of its own, and a record with none of these is not listed: nothing on the sites can send it work.
+const CAPABILITY_USES = {
+    chat: USES.chat, complete: USES.chat, messages: USES.chat, generate: USES.chat, summarize: USES.chat, classify: USES.chat,
+    extract: USES.chat, enrich: USES.chat, vision: USES.vision, embed: USES.embedding, embed_image: USES['embed-image'],
+    transcribe: USES.stt, image: USES.image, video: USES.video, speech: USES.speech, speak: USES.speech, rerank: USES.rerank,
+    'web-search': USES.search, 'image-search': USES['image-search'],
+};
+// The company behind a record whose name is a product's or the record's own ("Gemini voices", "Amazon Polly"), by the
+// record's key, or by the upstream a shared key resolves to. Any other name loses a trailing "(…)": "OpenRouter (the
+// last fallback)" is OpenRouter.
+const COMPANY = {
+    gemini: 'Google', google: 'Google', 'gemini-tts': 'Google', 'google-tts': 'Google', cloudflare: 'Cloudflare',
+    polly: 'Amazon', meta: 'Meta', nebius: 'Nebius', mistral: 'Mistral AI',
+};
+// Where a company says it keeps what it is sent, in words (data_policy.region). A value not here is not printed.
+const REGIONS = { eu: 'the European Union', us: 'the United States', uk: 'the United Kingdom', ca: 'Canada', ch: 'Switzerland', china: 'China', singapore: 'Singapore' };
 // The ids of the lines that are not one upstream company. A company's own name never takes one: a provider called
 // "Own" or "Community" would otherwise be folded into OpenVibe's own line ("does not leave them") or the community one.
 const RESERVED = new Set(['own', 'community', 'unnamed']);
@@ -40,8 +58,11 @@ function inUse(p, env) {
     try { return Boolean(providerSecret(p, env)); } catch { return false; }
 }
 
-const ownDeployment = (p) => p.kind === 'whisper' || Boolean(p.metadata && p.metadata.local === true);
-const community = (p) => Boolean(p.metadata && p.metadata.community === true);
+// A machine reached over Link (CLIP): OpenVibe's own when the record says it is its own deployment, else a person's.
+const ownDeployment = (p) => p.kind === 'whisper' || Boolean(p.metadata && p.metadata.local === true)
+    || (p.kind === 'machine-embed' && p.provider_access === 'OWN_DEPLOYMENT');
+const community = (p) => Boolean(p.metadata && p.metadata.community === true) || p.kind === 'machine-embed';
+const plainName = (name) => String(name).replace(/\s*\([^)]*\)\s*$/, '').trim() || String(name);
 const httpsUrl = (v) => (typeof v === 'string' && /^https:\/\/[^\s]+$/i.test(v) ? v : null);
 const day = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null);
 const slug = (s) => String(s).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
@@ -62,20 +83,24 @@ function companyOf(p) {
     if (ownDeployment(p)) return { name: 'OpenVibe (its own machines)', kind: 'own' };
     if (community(p)) return { name: 'Community machines', kind: 'community' };
     const up = upstream.upstreamOf(p);
-    return up ? { name: up.name, kind: 'provider' } : { name: 'A provider we have not named', kind: 'unnamed' };
+    return up ? { name: COMPANY[up.key] || plainName(up.name), kind: 'provider' } : { name: 'A provider we have not named', kind: 'unnamed' };
 }
 
-/** One record's facts: what it keeps and whether it trains, each with the page it came from. */
-function factsOf(p, kind) {
+/**
+ * One record's facts: what it keeps and whether it trains, each with the page it came from. `scope` is a reading that
+ * holds for some of the record's models only (data_policy.scoped): it gives those models' keeps and trains; the label
+ * stays the record's, the one the router reads.
+ */
+function factsOf(p, kind, scope = null) {
     if (kind === 'own') {
         return { label: 'private', keeps: { answer: 'no', days: 0, source: null }, trains: { answer: 'no', source: null }, region: null, wording: null, policy_url: null, checked_on: null };
     }
     const meta = p.metadata || {};
     const dp = (meta.data_policy && typeof meta.data_policy === 'object') ? meta.data_policy : {};
     const pv = (meta.privacy && typeof meta.privacy === 'object') ? meta.privacy : {};
-    const read = kind === 'unnamed' ? null : policyOf(p);
+    const read = kind === 'unnamed' ? null : policyOf(scope ? { metadata: { data_policy: scope } } : p);
     const policyUrl = kind === 'unnamed' ? null : (httpsUrl(dp.terms_url) || httpsUrl(pv.terms_url));
-    const source = kind === 'unnamed' ? null : (httpsUrl(dp.source) || policyUrl);
+    const source = kind === 'unnamed' ? null : (httpsUrl(scope && scope.source) || httpsUrl(dp.source) || policyUrl);
     let keeps = { answer: 'unknown', days: null, source };
     if (read && read.retention_days === 0) keeps = { answer: 'no', days: 0, source };
     else if (read && read.retention_days > 0) keeps = { answer: 'yes', days: read.retention_days, source };
@@ -87,7 +112,7 @@ function factsOf(p, kind) {
         region: read && read.region ? read.region : null,
         wording: kind === 'unnamed' || typeof pv.wording !== 'string' ? null : pv.wording.slice(0, 500),
         policy_url: policyUrl,
-        checked_on: kind === 'unnamed' ? null : (day(dp.checked) || day(pv.checked)),
+        checked_on: kind === 'unnamed' ? null : (day(scope && scope.checked) || day(dp.checked) || day(pv.checked)),
     };
 }
 
@@ -111,13 +136,15 @@ function merge(a, b) {
 function says(kind, f) {
     if (kind === 'own') return 'OpenVibe runs it on its own machines: what you send does not leave them.';
     const head = kind === 'community' ? 'A person\'s machine on the network runs it and sees what you send. ' : '';
+    // Where it is kept is said only of a company that says it keeps it: "we don't know if it keeps it" and "it keeps it in …" never stand together.
+    const where = REGIONS[f.region] && f.keeps.answer === 'yes' ? ` It keeps it in ${REGIONS[f.region]}.` : '';
     if (f.keeps.answer === 'unknown' && f.trains.answer === 'unknown') return `${head}We don't know if it keeps what you send or trains on it.`;
     const keeps = f.keeps.answer === 'no' ? 'Keeps nothing you send'
         : f.keeps.answer === 'unknown' ? 'We don\'t know if it keeps what you send'
             : f.keeps.days ? `Keeps what you send for ${f.keeps.days} day${f.keeps.days === 1 ? '' : 's'}`
                 : f.keeps.how === 'limited' ? 'Keeps what you send for a short time' : 'Keeps what you send';
     const trains = f.trains.answer === 'no' ? 'does not train on it' : f.trains.answer === 'yes' ? 'trains on it' : 'we don\'t know if it trains on it';
-    return `${head}${keeps}, and ${trains}.`;
+    return `${head}${keeps}, and ${trains}.${where}`;
 }
 
 /**
@@ -129,9 +156,29 @@ function directUses(providers, env) {
     const out = [];
     const gemini = providers.find((p) => p && p.key === 'gemini') || null;
     if (decisions.geminiKey(gemini, env)) {
-        out.push({ p: gemini || { key: 'gemini', display_name: 'Google Gemini', kind: 'openai', metadata: {} }, names: [decisions.GEMINI_MODEL], uses: [USES.decisions] });
+        out.push({ p: gemini || { key: 'gemini', display_name: 'Google Gemini', kind: 'openai', metadata: {} }, scope: null, names: [decisions.GEMINI_MODEL], uses: [USES.decisions] });
     }
     return out;
+}
+
+/**
+ * A record's lines: its models (or, with no model rows, the model it answers with and the uses its capabilities give it),
+ * one line per reading that covers them. A record with no use gives none.
+ */
+function linesOf(p, rows) {
+    const entries = rows.length ? rows.map((m) => ({ key: m.model_key, name: m.display_name || m.model_key, uses: [USES[m.type] || m.type] }))
+        : [{ key: p.default_model || '', name: p.default_model || null, uses: (p.capabilities || []).map((c) => CAPABILITY_USES[c]).filter(Boolean) }];
+    const dp = p.metadata && p.metadata.data_policy;
+    const scopes = dp && Array.isArray(dp.scoped) ? dp.scoped.filter((s) => s && typeof s.model_prefix === 'string' && s.model_prefix) : [];
+    const groups = new Map();
+    for (const e of entries) {
+        const scope = scopes.find((s) => String(e.key).startsWith(s.model_prefix)) || null;
+        if (!groups.has(scope)) groups.set(scope, { p, scope, names: [], uses: [] });
+        const g = groups.get(scope);
+        if (e.name) g.names.push(e.name);
+        g.uses.push(...e.uses);
+    }
+    return [...groups.values()].filter((g) => g.uses.length);
 }
 
 /** The list, from the registry's provider and model rows. Pure: the route and the tests call it the same way. */
@@ -140,17 +187,13 @@ function companiesFrom({ providers = [], models = [], env = process.env } = {}) 
     const lines = [];
     for (const p of providers) {
         if (!inUse(p, env)) continue;
-        const rows = models.filter((m) => m.provider_key === p.key && m.status === 'active' && !(m.metadata && m.metadata.missing_since));
-        const names = rows.map((m) => m.display_name || m.model_key);
-        if (!rows.length && p.default_model) names.push(p.default_model);
-        const uses = rows.length ? rows.map((m) => USES[m.type] || m.type) : ((p.capabilities || []).includes('chat') ? [USES.chat] : []);
-        lines.push({ p, names, uses });
+        lines.push(...linesOf(p, models.filter((m) => m.provider_key === p.key && m.status === 'active' && !(m.metadata && m.metadata.missing_since))));
     }
     lines.push(...directUses(providers, env));
-    for (const { p, names, uses } of lines) {
+    for (const { p, scope, names, uses } of lines) {
         const who = companyOf(p);
         const id = who.kind === 'provider' ? companyId(who.name) : who.kind;
-        const facts = factsOf(p, who.kind);
+        const facts = factsOf(p, who.kind, scope);
         const prev = byCompany.get(id);
         if (!prev) byCompany.set(id, { id, company: who.name, kind: who.kind, models: new Set(names), uses: new Set(uses), facts });
         else { names.forEach((n) => prev.models.add(n)); uses.forEach((u) => prev.uses.add(u)); prev.facts = merge(prev.facts, facts); }

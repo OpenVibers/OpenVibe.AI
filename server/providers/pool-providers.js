@@ -112,6 +112,18 @@ const traits = (o) => ({
     checked: o.checked || NEW_CHECKED,
 });
 
+/** DeepSeek's own pages, read 2026-12-23: shared with the DeepSeek record its key seeds (server/workflows/seed.js). */
+const DEEPSEEK_PRIVACY = privacy({
+    label: 'anonymized', terms_url: 'https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html', checked: '2026-12-23',
+    wording: 'It collects "text input, ... prompt, uploaded files" and uses them "to train and improve our technology", keeps input "for as long as you have an account", and "we directly collect, process and store your Personal Data in People\'s Republic of China" (privacy policy). An account may opt out of training.',
+});
+const DEEPSEEK_POLICY = policy({
+    trains: true, retention: 'standard', trust: 'first-party', region: 'china',
+    retention_note: 'input is kept for as long as the account exists; training may use it, de-identified, unless the account opts out',
+    terms: 'https://cdn.deepseek.com/policies/en-US/deepseek-open-platform-terms-of-service.html',
+    source: 'https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html', checked: '2026-12-23',
+});
+
 /**
  * What each provider gives away without a paid plan, read from the provider's own pages on 2026-11-12. The limits are
  * the published numbers, null where the provider prints none; `card_required` and `trains_on_free` are null when the
@@ -871,10 +883,28 @@ const PROVIDERS = [
         ],
     },
     { key: 'deepseek', keys_url: 'https://platform.deepseek.com/api_keys', display_name: 'DeepSeek', base_url: 'https://api.deepseek.com/v1', default_model: 'deepseek-flash',
-        docs_url: 'https://api-docs.deepseek.com/', capabilities: ['chat', 'vision', 'tools', 'web-search'], search_adapters: ['deepseek'] },
+        docs_url: 'https://api-docs.deepseek.com/', capabilities: ['chat', 'vision', 'tools', 'web-search'], search_adapters: ['deepseek'],
+        // Read 2026-12-23: the open platform terms (effective 2026-04-29) say nothing about keeping or training, and point
+        // to the privacy policy (updated 2026-02-10) and the training page, which answer both and where the data is kept.
+        // The policy lets an account opt out of training; nothing on this record says ours did, so it may train.
+        privacy: DEEPSEEK_PRIVACY,
+        data_policy: DEEPSEEK_POLICY },
     { key: 'anthropic', keys_url: 'https://console.anthropic.com/settings/keys', display_name: 'Anthropic', kind: 'anthropic', base_url: 'https://api.anthropic.com/v1', auth_mode: 'x-api-key',
         docs_url: 'https://platform.claude.com/docs/en/api/overview', capabilities: ['chat', 'messages', 'vision', 'tools'],
         default_model: 'claude-opus-5-5',
+        // Read 2026-12-23: the API retention page and the commercial retention article say API inputs and outputs are
+        // deleted within 30 days (longer only for content flagged under the Usage Policy, or by law); the commercial terms
+        // say Anthropic may not train models on Customer Content. Standard retention: no zero-retention agreement is recorded.
+        privacy: privacy({
+            label: 'anonymized', terms_url: 'https://www.anthropic.com/legal/commercial-terms', checked: '2026-12-23',
+            wording: '"For Anthropic API users, we automatically delete inputs and outputs on our backend within 30 days of receipt or generation", except content flagged under its Usage Policy (up to 2 years) or kept by law; "Anthropic may not train models on Customer Content from Services."',
+        }),
+        data_policy: policy({
+            trains: false, retention: 'standard', retention_days: 30, trust: 'first-party', region: null,
+            retention_note: 'deleted within 30 days; flagged content up to 2 years',
+            terms: 'https://www.anthropic.com/legal/commercial-terms',
+            source: 'https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data', checked: '2026-12-23',
+        }),
         // Design's signed-in icon task names this model. The provider remains disabled and UNVERIFIED until
         // the owner supplies a key and confirms the commercial access and retail price.
         models: [{
@@ -1322,8 +1352,15 @@ const PROVIDERS = [
         base_url: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID', default_model: '@cf/black-forest-labs/flux-1-schnell',
         keys_url: 'https://dash.cloudflare.com/profile/api-tokens', docs_url: 'https://developers.cloudflare.com/ai-gateway/usage/rest-api/',
         models_endpoint: null, capabilities: ['image'], timeout_ms: 120000, provider_access: 'UNVERIFIED',
-        privacy: privacy({ label: 'anonymized', wording: 'the model pages read on 2026-12-11 mark some third-party models Zero data retention (Recraft, Grok Imagine, Nano Banana); the others and Workers AI were not read for retention or training', checked: '2026-12-11' }),
-        data_policy: policy({ trains: null, retention: null, checked: '2026-12-11' }),
+        // Read 2026-12-23: Workers AI's data page says it keeps no inputs or outputs of a plain request and does not train
+        // on them. That page covers Workers AI's own models (@cf/…) only: a third-party model is its maker's to keep, under
+        // its own terms. So the record's own facts stay unknown (the router reads them for every model it serves) and only
+        // the @cf/ models carry the reading, in `scoped` (server/companies.js).
+        privacy: privacy({ label: 'anonymized', terms_url: 'https://developers.cloudflare.com/workers-ai/platform/data-usage/', checked: '2026-12-23',
+            wording: 'Workers AI: "Cloudflare does not retain inputs or outputs after they are no longer needed to process the request" and "does not use Customer Content processed by Workers AI to train AI models." A third-party model reached through AI Gateway "may process and retain the content under its own terms."' }),
+        data_policy: { ...policy({ trains: null, retention: null, terms: 'https://developers.cloudflare.com/workers-ai/platform/data-usage/', checked: '2026-12-23' }),
+            scoped: [{ model_prefix: '@cf/', trains: false, training: false, retention: 'none', retention_days: 0,
+                source: 'https://developers.cloudflare.com/workers-ai/platform/data-usage/', checked: '2026-12-23' }] },
     },
     {
         // 12-11 (the owner: "implement all the image models we can"): Replicate's official image models (FLUX schnell, dev
@@ -1427,4 +1464,4 @@ function isRoutingExcludedModel(modelKey, model = null) {
     return /-contributor$/i.test(String(modelKey || '')) || Boolean(model && model.metadata && model.metadata.routing_excluded === true);
 }
 
-module.exports = { PROVIDERS, PROVIDER_KEYS, CHECKED, byKey, priceOf, isUncensored, isRoutingExcludedModel, leaf };
+module.exports = { PROVIDERS, PROVIDER_KEYS, CHECKED, byKey, priceOf, isUncensored, isRoutingExcludedModel, leaf, DEEPSEEK_POLICY, DEEPSEEK_PRIVACY };
