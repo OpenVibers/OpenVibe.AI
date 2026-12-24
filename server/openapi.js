@@ -117,6 +117,26 @@ const creation = {
             properties: { guest: { type: 'boolean' }, signed_in: { type: 'boolean' }, floor_18: { type: 'boolean' } },
         },
         costs_coins: { type: 'boolean' }, start_url: str({ format: 'uri' }),
+        // The typed fields of ai.creation@1 1.1.0: optional, so an entry written before them is still a creation.
+        artifact_type: str({ enum: ['post', 'article', 'outline', 'image', 'icon', 'caption', 'alt_text', 'summary', 'comparison', 'analysis', 'documentation', 'app', 'recipe', 'check', 'text'] }),
+        prerequisites: arrayOf({
+            type: 'object', additionalProperties: false, required: ['code', 'text'],
+            properties: { code: str({ enum: ['sign_in', 'age_18', 'coins', 'product_role', 'connected_account', 'own_item'] }), text: str({ maxLength: 160 }) },
+        }),
+        destination: {
+            type: 'object', additionalProperties: false, required: ['product', 'lands_as'],
+            properties: {
+                product: str({ enum: ['ai', 'blog', 'codes', 'community', 'design', 'food', 'games', 'live', 'media', 'meme', 'news', 'pics', 'quest', 'rent', 'reviews', 'space', 'tools', 'trade', 'wiki'] }),
+                lands_as: str({ enum: ['draft', 'proposal', 'saved', 'shown'] }), place: str({ maxLength: 80 }), url: str({ format: 'uri' }),
+            },
+        },
+        evidence: {
+            type: 'object', additionalProperties: false, required: ['status'],
+            properties: {
+                status: str({ enum: ['verified', 'uncertain'] }), check: str({ maxLength: 200 }), result_contract: str(),
+                checked_at: str({ format: 'date-time' }), note: str({ maxLength: 200 }),
+            },
+        },
     },
 };
 const creationList = {
