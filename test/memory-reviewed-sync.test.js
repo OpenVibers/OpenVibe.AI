@@ -152,4 +152,39 @@ t.test('a service disconnected while the sync reads it gets nothing written, rev
     } finally { await h.stop(); }
 });
 
+t.test('a service disconnected and connected again with another key while the sync reads it gets nothing written', async () => {
+    const stub = mem0Stub();
+    const h = await start(stub);
+    try {
+        const seen = await discover(h);
+        for (const body of [{ keep: [0, 1], discovery_hash: seen.discovery_hash }, undefined]) {
+            const put = await request(h.base, 'PUT', '/api/v1/memory/services/mem0', { tok: userToken(A), body: { key: MEM0, base_url: 'https://mem0.example' } });
+            assert.strictEqual(put.status, 200, put.text);
+            // The notes being read came with the old key; the person withdraws it and connects another account.
+            stub.once(async () => {
+                const del = await request(h.base, 'DELETE', '/api/v1/memory/services/mem0', { tok: userToken(A) });
+                assert.strictEqual(del.status, 200, del.text);
+                const other = await request(h.base, 'PUT', '/api/v1/memory/services/mem0', { tok: userToken(A), body: { key: 'mem0-other-account-key', base_url: 'https://mem0.example' } });
+                assert.strictEqual(other.status, 200, other.text);
+            });
+            const r = await sync(h, body);
+            assert.strictEqual(r.status, 409, `${JSON.stringify(body)}: ${r.text}`);
+            assert.strictEqual(r.body.code, 'memory.service_disconnected');
+            assert.deepStrictEqual(await texts(h), [], `${JSON.stringify(body)}: the withdrawn key's notes were written`);
+            const conn = (await request(h.base, 'GET', '/api/v1/memory/services', { tok: userToken(A) })).body.providers.find((p) => p.provider === 'mem0');
+            assert.strictEqual(conn.last_sync_at, null, 'the new connection was marked as synced by the old key\'s sync');
+        }
+        // Nothing ticked, so nothing to write: the sync answers, but the connection made during it is not marked synced.
+        stub.once(async () => {
+            await request(h.base, 'DELETE', '/api/v1/memory/services/mem0', { tok: userToken(A) });
+            await request(h.base, 'PUT', '/api/v1/memory/services/mem0', { tok: userToken(A), body: { key: 'mem0-third-account-key', base_url: 'https://mem0.example' } });
+        });
+        const none = await sync(h, { keep: [], discovery_hash: seen.discovery_hash });
+        assert.strictEqual(none.status, 200, none.text);
+        assert.strictEqual(none.body.kept, 0);
+        const conn = (await request(h.base, 'GET', '/api/v1/memory/services', { tok: userToken(A) })).body.providers.find((p) => p.provider === 'mem0');
+        assert.strictEqual(conn.last_sync_at, null, 'a connection made during the sync was marked as synced');
+    } finally { await h.stop(); }
+});
+
 t.run();

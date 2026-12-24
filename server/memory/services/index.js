@@ -99,11 +99,27 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
         return { removed: 1 };
     }
 
+    /** What a read used: the key and the host stored with it. Only a fingerprint; the key itself is never kept. */
+    const sourceOf = (key, baseUrl) => crypto.createHash('sha256').update(JSON.stringify([String(key), baseUrl || null])).digest('hex');
+
+    /**
+     * Whether the connection still holds the key and host a sync read with. Disconnected, or disconnected and
+     * connected again with another key or host, is not the source the notes came from. A lookup that fails throws.
+     */
+    async function sameSource(subject, provider, source) {
+        let now;
+        try { now = await keys.openFor(subject, provider); } catch (err) {
+            if (err instanceof AiError && err.code === 'memory.service_not_found') return false;
+            throw err;
+        }
+        return sourceOf(now.key, now.row.base_url) === source;
+    }
+
     /**
      * Read one connected service with its key, for this call only. `record` is false for a discovery, which writes
-     * nothing at all, not even the connection's health.
+     * nothing at all, not even the connection's health. `onSource` is told the fingerprint of what was read with.
      */
-    async function readService(subject, provider, { record = true } = {}) {
+    async function readService(subject, provider, { record = true, onSource = null } = {}) {
         const adapter = adapterOf(provider);
         const view = (await keys.list(subject)).find((r) => r.provider === provider);
         if (!view) throw new AiError(404, 'memory.service_not_found', 'that memory service is not connected');
@@ -114,6 +130,7 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
         // The key goes only to the host stored with it: when the person replaced both while this host was judged, the
         // opened row's own host is judged instead (nothing is sent before that), never the one read a moment earlier.
         if ((opened.row.base_url || null) !== (view.base_url || null)) base = await baseFor(opened.row, adapter);
+        if (onSource) onSource(sourceOf(key, opened.row.base_url));
         try {
             return await adapter.list({ key, baseUrl: base, request: guarded.get, limit: MAX_SYNC });
         } catch (err) {
@@ -182,7 +199,8 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
     async function sync(subject, provider, body) {
         const review = reviewOf(body);
         const owner = `user:${subject}`;
-        const found = await readService(subject, provider);
+        let source = null;
+        const found = await readService(subject, provider, { onSource: (s) => { source = s; } });
         const view = shownOf(found, provider);
         const { skipped } = view;
         let items = view.items;
@@ -200,8 +218,9 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
         let deduped = 0;
         for (let i = 0; i < items.length; i += BATCH) {
             const chunk = items.slice(i, i + BATCH);
-            // Disconnected while this sync read or wrote: the person took the source back, so nothing more is written.
-            if (!(await keys.list(subject)).some((r) => r.provider === provider)) {
+            // Disconnected (or connected again with another key or host) while this sync read or wrote: the person took
+            // the source back, so nothing more is written.
+            if (!(await sameSource(subject, provider, source))) {
                 throw new AiError(409, 'memory.service_disconnected', 'the service was disconnected during the sync; nothing more was written');
             }
             const out = await memory.batch({
@@ -211,7 +230,8 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
             created += Number(out.created) || 0;
             deduped += Number(out.deduped) || 0;
         }
-        await keys.markSync(subject, provider, items.length);
+        // A connection made after this read did not sync: it is not marked as synced.
+        if (await sameSource(subject, provider, source)) await keys.markSync(subject, provider, items.length);
         return { provider, found: found.length, ...(review ? { reviewed: true, kept: items.length } : {}), imported: created, deduped, skipped };
     }
 

@@ -60,7 +60,8 @@ A **reviewed sync** writes only what the person ticked in a discovery: `POST …
 - Sent twice, the second answer dedupes: the note is stored once. `keep: []` writes nothing.
 - Without `keep` or `discovery_hash` a sync writes every note, as before (OpenVibe.Codes' *Sync now* sends neither).
 - A service disconnected while a sync reads it gets nothing more written, reviewed or not: 409
-  `memory.service_disconnected`.
+  `memory.service_disconnected`. Connected again with another key or host during the sync counts as disconnected:
+  the notes came with the key the person took back, and the new connection is not marked as synced.
 
 ### Discovery
 
