@@ -222,17 +222,29 @@ function upstreamError(status, text, secrets) {
     return err;
 }
 
+/** What says that a request never left: no address, no route, no connection. Nothing was asked, so nothing can be billed. */
+const NEVER_SENT = /^(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EADDRNOTAVAIL|ERR_INVALID_URL|UND_ERR_CONNECT_TIMEOUT)$/;
+/**
+ * A line that broke, as this service's error; notSent when the request certainly never left (else it may still be billed).
+ * The words are the runtime's, and can carry what was sent (a key in a URL or a header): sanitized like any refusal.
+ */
+function unreachable(err, what = 'connection failed', secrets = []) {
+    const e = new ProviderError(`${what}: ${sanitize(err && err.message, secrets, 300) ?? REDACTED}`, { code: 'provider.unreachable' });
+    if (NEVER_SENT.test(String((err && err.cause && err.cause.code) || (err && err.code) || ''))) e.notSent = true;
+    return e;
+}
+
 async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, secrets = [] } = {}) {
     const hidden = [...secretsOf(headers), ...secretList(secrets)];
     let res;
     try {
         res = await fetchImpl(url, { method: 'POST', headers: { 'User-Agent': AGENT, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body), signal: deadline(signal, timeoutMs) });
     } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`connection failed: ${sanitize(err && err.message, hidden, 300) ?? REDACTED}`, { code: 'provider.unreachable' });
+        throw describeAbort(err, signal, timeoutMs) || unreachable(err, undefined, hidden);
     }
     let text;
     try { text = await res.text(); } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`read failed: ${sanitize(err && err.message, hidden, 300) ?? REDACTED}`, { code: 'provider.unreachable' });
+        throw describeAbort(err, signal, timeoutMs) || unreachable(err, 'read failed', hidden);
     }
     if (!res.ok) throw upstreamError(res.status, text, hidden);
     let j = {};
@@ -250,11 +262,11 @@ async function getJson(url, headers = {}, { signal, timeoutMs = 30000, fetchImpl
     try {
         res = await fetchImpl(url, { method: 'GET', headers: { 'User-Agent': AGENT, Accept: 'application/json', ...headers }, signal: deadline(signal, timeoutMs) });
     } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`connection failed: ${sanitize(err && err.message, hidden, 300) ?? REDACTED}`, { code: 'provider.unreachable' });
+        throw describeAbort(err, signal, timeoutMs) || unreachable(err, undefined, hidden);
     }
     let text;
     try { text = await res.text(); } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`read failed: ${sanitize(err && err.message, hidden, 300) ?? REDACTED}`, { code: 'provider.unreachable' });
+        throw describeAbort(err, signal, timeoutMs) || unreachable(err, 'read failed', hidden);
     }
     if (!res.ok) throw upstreamError(res.status, text, hidden);
     let j = {};
@@ -380,6 +392,6 @@ function schemaInstruction(json) {
     return `Answer with one JSON object that matches this JSON Schema exactly: every required property present, no other properties, and the types and limits it gives.\n${text}`;
 }
 
-module.exports = {
+module.exports = { unreachable,
     AGENT,
     schemaInstruction, ProviderError, scrubKey, redact, sanitize, token, secretsOf, upstreamError, deadline, describeAbort, postJson, getJson, retryable, approxTokens, estimateUsage, sleep, insufficientBalance };

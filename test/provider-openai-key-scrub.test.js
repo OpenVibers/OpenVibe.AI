@@ -87,6 +87,32 @@ t.test('transcribe: the upstream text in the error is redacted', async () => {
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+t.test('a connection that never left: the key is redacted and the error still says nothing was sent', async () => {
+    // main's unreachable() (common.js) marks a request that never left (ECONNREFUSED, ENOTFOUND …) notSent, so the pool
+    // does not count it as possibly billed; this branch keeps the runtime's words clean of the key. Both hold together.
+    const refused = async () => { throw Object.assign(new Error(`fetch failed for https://x.invalid/v1?key=${KEY} with ${KEY}`), { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) }); };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-scrub-'));
+    const file = path.join(dir, 'a.wav');
+    fs.writeFileSync(file, Buffer.from('RIFF....WAVEfmt '));
+    try {
+        const p = createOpenAiProvider({ key: 'o' }, { apiKey: KEY, fetchImpl: refused });
+        const calls = {
+            chat: () => p.chat(req()),
+            streamed: () => p.complete(req({ openai: {}, onDelta: () => {} })),
+            transcribe: () => p.transcribe({ filePath: file, model: 'whisper-1', timeoutMs: 3000 }),
+            postJson: () => postJson('https://x.invalid/v1', { Authorization: `Bearer ${KEY}` }, {}, { fetchImpl: refused, timeoutMs: 3000 }),
+        };
+        for (const [label, call] of Object.entries(calls)) {
+            const e = await call().then(() => null, x => x);
+            assertClean(e, label);
+            assert.equal(e.code, 'provider.unreachable', label);
+            assert.equal(e.notSent, true, `${label}: a refused connection never left`);
+            assert.match(e.message, /^connection failed: .*\[redacted\]/, label);
+            assert.equal(retryable(e), true, label);
+        }
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 t.test('a balance refusal that echoes the key is still a balance refusal', async () => {
     const p = createOpenAiProvider({ key: 'o' }, { apiKey: KEY, fetchImpl: answer(429, { error: { message: `key ${KEY}: You exceeded your current quota`, code: 'insufficient_quota' } }) });
     const e = await p.chat(req()).then(() => null, x => x);
