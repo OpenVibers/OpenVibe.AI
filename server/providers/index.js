@@ -298,6 +298,9 @@ function withoutPromptCache(req) {
     return out;
 }
 
+/** A refusal of a person's own daily limit on one key: reached, or its day's use unreadable (server/key-day-limit.js). */
+const isKeyDayLimit = require('../key-day-limit').isLimitRefusal;
+
 function createProviderPool({ db, registry, config, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, env = process.env, log = console, credentialFetch = null, machineModels = null, community = null, bench = null, variantEvidence = null, adultStatus = null, offPeak = null, creditGrants = null, ownerNotify = null, ownerConfig = null, autoDecision = null }) {
     const rateGate = require('./rate-gate').createRateGate({ now: () => clock.now() });
     // A person's own machine as their model (credential provider node, server/machines.js).
@@ -1244,6 +1247,60 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     function forgetUsage() {
         usageGeneration++;
         usageCache.clear();
+        for (const m of filledAt.values()) m.clear();
+    }
+    // Plan 241 (next): how many usage reads a cache of each length would have saved, counted whether the cache is on
+    // or not, so AI_ROUTING_USAGE_CACHE_MS can be chosen from production's own traffic (ai_routing_usage_rereads_total
+    // beside ai_routing_usage_reads_total on /metrics). Each length keeps its own simulated cache, with the real cache's
+    // rule: a total is kept from the read that filled it (same provider and period start) until that length has passed
+    // or a run is recorded, and a fresh total is not refilled by a later read. A read counts as a repeat for a length
+    // only when every total it asked for was fresh in that length's cache, so steady traffic is not counted against
+    // the last read (a read every 3 s is not all saved by a 5 s cache: every second one still reads). A failed read is
+    // counted as failed, never as a repeat or as a read.
+    const USAGE_WINDOWS = [['1s', 1000], ['5s', 5000], ['15s', 15000], ['60s', 60000]];
+    const filledAt = new Map(USAGE_WINDOWS.map(([label]) => [label, new Map()]));
+    const usageCounts = new Map();
+    const countUsage = (kind, name, n = 1) => { const k = `${kind}\u0000${name}`; usageCounts.set(k, (usageCounts.get(k) || 0) + n); };
+    /** For each length, which keys its cache holds fresh now, taken before the read starts. */
+    function usageFresh(keys) {
+        const now = clock.now();
+        return USAGE_WINDOWS.map(([label, ms]) => keys.map((key) => {
+            const at = filledAt.get(label).get(key);
+            return at !== undefined && now - at >= 0 && now - at < ms;
+        }));
+    }
+    /** Fill each length's cache with the keys it did not hold fresh (a read just made, or a real cache hit). */
+    function fillUsage(keys, fresh) {
+        const at = clock.now();
+        USAGE_WINDOWS.forEach(([label], w) => {
+            const m = filledAt.get(label);
+            keys.forEach((key, i) => {
+                if (fresh[w][i]) return;
+                if (m.size >= USAGE_CACHE_MAX) m.clear();
+                m.set(key, at);
+            });
+        });
+    }
+    function countUsageRead(kind, keys, fresh, generation) {
+        countUsage(kind, 'read');
+        USAGE_WINDOWS.forEach(([label], w) => { if (fresh[w].every(Boolean)) countUsage(kind, `within:${label}`); });
+        if (generation !== usageGeneration) return;
+        fillUsage(keys, fresh);
+    }
+    /** A total the real cache answered: each simulated cache that no longer holds it would have read it now. */
+    function countUsageHit(kind, key) {
+        countUsage(kind, 'cached');
+        fillUsage([key], usageFresh([key]));
+    }
+    /** The counts since this process started: reads, failed reads, totals answered from memory, repeats per window. */
+    function usageReadStats() {
+        return ['state', 'allowance'].map((kind) => ({
+            kind,
+            reads: usageCounts.get(`${kind}\u0000read`) || 0,
+            failed: usageCounts.get(`${kind}\u0000failed`) || 0,
+            cached: usageCounts.get(`${kind}\u0000cached`) || 0,
+            rereads: Object.fromEntries(USAGE_WINDOWS.map(([label]) => [label, usageCounts.get(`${kind}\u0000within:${label}`) || 0])),
+        }));
     }
 
     /** One state per provider over the cards the plan uses (cards: { provider: [card, ...] }); each card counts its own period. */
@@ -1257,15 +1314,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const read = [];
             keys.forEach((key, i) => {
                 const hit = cachedUsage(cacheKey(i));
-                if (hit) rowsOf.set(key, hit.slice());
+                if (hit) { rowsOf.set(key, hit.slice()); countUsageHit('state', cacheKey(i)); }
                 else read.push(i);
             });
             if (read.length) {
                 const generation = usageGeneration;
-                for (const r of await getPeriodUsage.all(read.map(i => keys[i]), read.map(i => since[i]))) {
+                const readKeys = read.map(cacheKey);
+                const fresh = usageFresh(readKeys);
+                let rows;
+                try { rows = await getPeriodUsage.all(read.map(i => keys[i]), read.map(i => since[i])); } catch (e) { countUsage('state', 'failed'); throw e; }
+                for (const r of rows) {
                     const list = rowsOf.get(r.provider_key);
                     if (list) list.push({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) });
                 }
+                countUsageRead('state', readKeys, fresh, generation);
                 for (const i of read) keepUsage(cacheKey(i), rowsOf.get(keys[i]).slice(), generation);
             }
         }
@@ -1394,11 +1456,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const since = traits.allowancePeriodStart(record, clock.now());
             const key = `allowance\u0000${providerKey}\u0000${since || ''}`;
             const hit = cachedUsage(key);
-            if (hit !== undefined) return hit;
+            if (hit !== undefined) { countUsageHit('allowance', key); return hit; }
             const generation = usageGeneration;
-            const row = since ? await getAllowanceUsage.get(providerKey, since)
-                : await db.prepare('SELECT COALESCE(SUM(tokens_in + tokens_out), 0)::bigint AS t FROM usage_daily WHERE provider_key = ?').get(providerKey);
+            const fresh = usageFresh([key]);
+            let row;
+            try {
+                row = since ? await getAllowanceUsage.get(providerKey, since)
+                    : await db.prepare('SELECT COALESCE(SUM(tokens_in + tokens_out), 0)::bigint AS t FROM usage_daily WHERE provider_key = ?').get(providerKey);
+            } catch (e) { countUsage('allowance', 'failed'); throw e; }
             const used = Number((row && row.t) || 0);
+            countUsageRead('allowance', [key], fresh, generation);
             keepUsage(key, used, generation);
             return used;
         } catch { return 0; }
@@ -1948,6 +2015,38 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         }
     }
 
+    /**
+     * What one answer on a person's own key cost the key, for its request-log row and so its daily limit (the run's own
+     * cost is not this: see executeWithCredential). A model AI_PRICING_JSON prices keeps that price, as before. Any other
+     * model (12-24, change list 14: a limited key must not spend uncounted): the cost the provider's answer reported
+     * (OpenRouter's usage.cost), else the catalog's price for that model at that provider (its models row as typed: no
+     * markup, no override), only when the key reaches that provider's own host; else 0, which the key's daily limit
+     * still counts at the standard rates (server/key-day-limit.js). A catalog that cannot be read is logged and leaves 0.
+     */
+    async function ownKeyCost(cred, operation, models, usage, reported) {
+        const names = [...new Set(models.filter(Boolean))];
+        const answered = names[0] || null;
+        if (rates.tableEntry((config.pricing || {}).table, answered)) {
+            return rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: answered, pricing: config.pricing, flat: false }), usage);
+        }
+        if (reported != null) return reported;
+        if (operation === 'image') return 0;   // a picture is not priced per token: never guessed from a token card
+        try {
+            const p = await registry.getProvider(cred.provider);
+            const host = (u) => { try { return new URL(u).host.toLowerCase(); } catch { return null; } };
+            if (!p || !p.base_url || !cred.base_url || host(p.base_url) !== host(cred.base_url)) return 0;
+            for (const name of names) {
+                const row = await registry.getModel(p.key, name);
+                if (row && row.cost && Number.isFinite(row.cost.in_per_mtok) && Number.isFinite(row.cost.out_per_mtok)) {
+                    return rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: name, row }), usage);
+                }
+            }
+        } catch (err) {
+            log.warn(`[ai] the catalog price of an answer on a person's ${cred.provider} key could not be read: ${err && err.message}`);
+        }
+        return 0;
+    }
+
     async function executeWithCredential(cred, operation, req, ctx = {}) {
         if (cred.provider === 'link') return await executeOnMachine(cred, operation, req, ctx);
         // Text operations are all chat completions on the person's provider (templated workflows use generate).
@@ -1993,6 +2092,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         let streamed = false;
         const onDelta = (completing || messaging) && typeof req.onDelta === 'function' ? (d) => { streamed = true; req.onDelta(d); } : null;
         let lastErr = null;
+        // The person's "Stop at $X a day" on this key (server/key-day-limit.js), taken right before the request is
+        // sent and given back once its answer is in the request log: at the limit this request is refused, and one
+        // already running is never stopped. A retry below is the same request, not a new one.
+        // On a key with a limit the requests take turns; a run cancelled while it waits stops waiting.
+        const dayHold = typeof cred.holdDay === 'function' ? await cred.holdDay({ signal: ctx.signal || null }) : null;
+        let logged = null;
+        let charge = null;
+        try {
         for (let attempt = 0; attempt <= config.providerRetries; attempt++) {
             if (ctx.signal && ctx.signal.aborted) throw new AiError(409, 'run.cancelled', 'run was cancelled');
             if (typeof ctx.onRoute === 'function') await ctx.onRoute(ownFacts);
@@ -2000,11 +2107,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             try {
                 const result = await call({ ...req, ...(onDelta ? { onDelta } : {}), model, signal: ctx.signal, timeoutMs });
                 const usage = result.usage || { input: 0, output: 0, cached: 0 };
+                // The run's cost stays what it was (AI_PRICING_JSON only): the Setup page's monthly caps, an Exchange key's
+                // monthly cap and the supply report read it as what OpenVibe spent, and an own key's answer costs OpenVibe
+                // nothing. What the key spent (keyCost) goes on the key's request-log row, which its daily limit reads.
                 const cost = rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: result.model || model, pricing: config.pricing, flat: false }), usage);
+                const keyCost = await ownKeyCost(cred, operation, [result.model, model], usage, usage.reported_usd ?? null);
                 const latency = Date.now() - t0;
+                charge = { model: result.model || model, cost: keyCost, tokensIn: usage.input || 0, tokensOut: usage.output || 0 };
                 if (ctx.logRequest) {
-                    ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0,
-                        tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: cost, latency_ms: latency });
+                    logged = ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0,
+                        tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: keyCost, latency_ms: latency });
                 }
                 return { result, provider: cred.providerKey, providerKind: cred.provider, model: result.model || model, fallbackUsed: false, usage, cost, latencyMs: latency, synthetic: false, tried: [],
                     startedAt: t0, explain: { ...explain, selected: `${cred.provider}/${result.model || model}`, openvibe: ownFacts } };
@@ -2020,6 +2132,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (streamed) throw new AiError(502, 'provider.stream_broken', `the answer broke off after it began streaming: ${scrub(err && err.message || err).slice(0, 200)}`);
                 if (attempt < config.providerRetries && retryable(err)) { await sleep(config.retryDelayMs, ctx.signal).catch(() => {}); continue; }
                 break;
+            }
+        }
+        } finally {
+            // The next request on the key must see this one's cost, so the hold ends after the log row is written.
+            // An answer whose log row could not be written (or that nothing logs) is still counted, so the next request
+            // on the key sees what the provider charged for it.
+            if (dayHold) {
+                let written = Boolean(logged);
+                await Promise.resolve(logged).catch(() => { written = false; });
+                if (charge && !written) log.warn(`[ai] the request log has no row for an answer on a person's ${cred.provider} key with a daily limit; the limit counts it from memory`);
+                await dayHold.done({ charge, logged: written });
             }
         }
         throw new AiError(502, 'credential.provider_failed', `the person's own provider did not answer: ${scrub(lastErr && lastErr.message || lastErr).slice(0, 200)}`);
@@ -2209,6 +2332,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         let freeCeilingSkipped = false;   // every capable offer was dearer than the free ceiling
         let freeProviderSkipped = false;  // every capable offer came from a source the free tier may not use
         const selfAttempts = [];
+        let dayLimited = null;
         // The adult tier is network supply only: a person's own provider key is not an offer marked uncensored, and
         // only such an offer may answer an uncensored request. Their key is still used for every standard request.
         const selfList = uncensored || ctx.compatRouting || ctx.routePin ? [] : (Array.isArray(ctx.selfCredentials) ? ctx.selfCredentials : []);
@@ -2258,10 +2382,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 } catch (err) {
                     // A breach is the request's, not the key's: never fall back to another provider to get it answered.
                     if (err && err.code === 'policy.floor_refused') throw err;
+                    if (isKeyDayLimit(err) && !dayLimited) dayLimited = err;
                     const detail = String(err && (err.detail || err.message) || err).slice(0, 300);
                     selfAttempts.push({ key, provider: cred.provider, model: pick.model, why: pick.why, status: 'failed', error: detail });
                 }
             }
+            // A key stopped by the person's own daily limit, and no other key of theirs answered: the request says so
+            // and is not handed to the network, which could charge them in a way they did not choose.
+            if (dayLimited) throw dayLimited;
             if (prefs.only_my_keys) {
                 const providers = await servingProviders(route, features, operation, req, selfList);
                 const names = providers.length ? providers.join(', ') : 'any provider that can serve this request';
@@ -3033,7 +3161,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, stats, statFor, candidates, machines, routingEvidence };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };
