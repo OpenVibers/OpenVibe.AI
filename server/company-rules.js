@@ -18,7 +18,6 @@
  * Model sync never marks a row open_weights, so an open model is known by its slug here, not by that mark alone.
  */
 const NOT_CHECKED = 'Not checked yet';
-const DAY_MS = 86400000;
 const FIELDS = ['age', 'places', 'business'];
 
 // The pages, as read on 2026-12-24.
@@ -124,11 +123,11 @@ function ownPage(url, pages) {
     return pages.some((p) => (p.includes('/') ? `${u.host}${u.pathname}`.startsWith(p) : u.host === p || u.host.endsWith(`.${p}`)));
 }
 
-/** Refuses a line with no words, no page on the company's site, or no real day (or a day still to come). */
+/** Refuses a line with no words, no page on the company's site, or no real day (or a day still to come: after today, UTC). */
 function checkRule(line, pages, where, now = Date.now()) {
     if (!line || typeof line.says !== 'string' || !line.says.trim() || line.says.length > 300) throw new Error(`company rules: ${where} says nothing`);
     if (typeof line.source !== 'string' || !ownPage(line.source, pages)) throw new Error(`company rules: ${where} has no page of the company's own`);
-    if (!realDay(line.read_on) || Date.parse(`${line.read_on}T00:00:00Z`) > now + DAY_MS) throw new Error(`company rules: ${where} has no day it was read`);
+    if (!realDay(line.read_on) || line.read_on > new Date(now).toISOString().slice(0, 10)) throw new Error(`company rules: ${where} has no day it was read`);
     return line;
 }
 
@@ -158,6 +157,11 @@ function keyOf(open) {
         : { answer: 'ours', says: 'It runs here on OpenVibe\'s own key: you need no key of your own.' };
 }
 
+/** Is this model open: a row marked open, an open company's model, or a closed company's open model by its slug? */
+function isOpen(c, slug, openWeights) {
+    return Boolean(openWeights || (c && (c.open || (c.open_models && c.open_models.test(slug)))));
+}
+
 /** Do this company's rules hold for this model, as it is offered here? */
 function holds(c, slug, openWeights, providers) {
     if (c.open) return true;
@@ -165,7 +169,7 @@ function holds(c, slug, openWeights, providers) {
     // Every model of the company is open (DeepSeek, Mistral, MiniMax): its service terms hold only on its service.
     if (c.served_by && !c.open_models) return ownService;
     // A closed company's open model (by its slug, or a row marked open): another company runs it under its license.
-    if (openWeights || (c.open_models && c.open_models.test(slug))) return ownService;
+    if (isOpen(c, slug, openWeights)) return ownService;
     return true;
 }
 
@@ -178,7 +182,8 @@ function rulesFor({ slug, open_weights: openWeights = false, providers = [] } = 
         company: entry ? entry.company : null,
         age: copy(entry && entry.age), places: copy(entry && entry.places), business: copy(entry && entry.business),
         may_not: entry && entry.may_not.length ? entry.may_not.map(copy) : [notChecked()],
-        key: keyOf(Boolean(openWeights || (entry && entry.open))),
+        // The same open-model test as the terms: Whisper or gpt-oss run by another company is open even with no mark.
+        key: keyOf(isOpen(c, s, openWeights)),
     };
 }
 

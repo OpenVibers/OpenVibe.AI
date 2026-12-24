@@ -35,6 +35,9 @@ t.test('a rule without a page, a day, or a page of the company\'s own is refused
     assert.throws(() => checkTable([entry({ may_not: [lineOf({ read_on: undefined })] })]), /acme\.may_not\[0\] has no day/);
     assert.throws(() => checkTable([entry({ may_not: [lineOf({ read_on: '2026-02-30' })] })]), /has no day/);
     assert.throws(() => checkTable([entry({ may_not: [lineOf({ read_on: '2027-03-01' })] })], Date.parse('2026-12-24T00:00:00Z')), /has no day/);
+    // Tomorrow has not come yet: a line cannot say it was read on it. Today, at any hour of it, is a real day.
+    assert.throws(() => checkTable([entry({ may_not: [lineOf({ read_on: '2026-12-25' })] })], Date.parse('2026-12-24T23:59:59Z')), /acme\.may_not\[0\] has no day/);
+    assert.doesNotThrow(() => checkTable([entry({ may_not: [lineOf({ read_on: '2026-12-24' })] })], Date.parse('2026-12-24T00:00:00Z')));
     assert.throws(() => checkTable([entry({ may_not: [lineOf({ says: ' ' })] })]), /says nothing/);
     assert.throws(() => checkTable([entry(), entry()]), /not a whole entry/, 'one entry per company id');
     assert.throws(() => checkTable([entry({ open_models: /^acme\/open/ })]), /not a whole entry/, 'an open model needs the service its terms hold on');
@@ -76,8 +79,12 @@ t.test('a closed company\'s open model run by another company is not under that 
         assert.strictEqual(w.company, null, providers.join(','));
         assert.deepStrictEqual(w.age, NC);
         assert.deepStrictEqual(w.may_not, [NC]);
+        assert.strictEqual(w.key.answer, 'open', `Whisper is an open model, not run on our key as OpenAI's service (${providers.join(',')})`);
     }
-    assert.strictEqual(rulesFor({ slug: 'openai/gpt-oss-120b', providers: ['cerebras'] }).company, null);
+    const oss = rulesFor({ slug: 'openai/gpt-oss-120b', providers: ['cerebras'] });
+    assert.strictEqual(oss.company, null);
+    assert.strictEqual(oss.key.answer, 'open', 'gpt-oss with no open_weights mark is still an open model');
+    assert.strictEqual(rulesFor({ slug: 'openai/gpt-4o', providers: ['openrouter'] }).key.answer, 'ours', 'a closed model stays on our key');
     assert.strictEqual(rulesFor({ slug: 'openai/gpt-oss-120b', open_weights: true, providers: ['gpu.runpod'] }).company, null);
     // On OpenAI's own API the same model is OpenAI's service, and its terms hold; a closed model holds wherever it is offered.
     assert.strictEqual(rulesFor({ slug: 'openai/whisper-1', providers: ['openai'] }).company, 'OpenAI');
@@ -118,6 +125,7 @@ t.test('the models API gives each model its company\'s rules', async () => {
     assert.strictEqual(whisper.body.rules.company, null, 'Acme Lab runs Whisper\'s open weights: OpenAI\'s API terms are not its rules');
     assert.deepStrictEqual(whisper.body.rules.places, NC);
     assert.deepStrictEqual(whisper.body.rules.may_not, [NC]);
+    assert.strictEqual(whisper.body.rules.key.answer, 'open', 'Whisper\'s weights are open, even when model sync leaves open_weights unset');
 
     const list = await request(h.base, 'GET', '/api/v1/exchange/catalog');
     assert.strictEqual(list.status, 200, list.text);
