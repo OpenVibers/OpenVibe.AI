@@ -159,6 +159,9 @@ The feature is off while **any** of the three is missing, and the public
 The status also carries `markup_percent`, OpenVibe's margin on the GPU's cost (`ai.gpus` `markup_percent`), never
 shown above the `ai.gpu` margin in Billing's price book (the book in force, or the last one read when Billing fails);
 `markup_checked` is false when the book has never been read, so the margin shown is the setting unchecked.
+A rent's hold uses the same top (the lower of the setting, the person's locked margin and the book's), so no one is
+charged a margin above the one shown; when neither the book nor the person's prices were ever read, nothing is held
+and nothing rented.
 
 The first two are `x-owner-input` fields (group `GPUs`, `x-required-for: "own endpoints"`) so the admin
 panel's Setup tab lists them with what they turn on and where to get them.

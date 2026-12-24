@@ -10,8 +10,8 @@
  *     cannot be read (then the setting is not limited here, and the refusal would only stop the owner's own work).
  *   bound('ai.gpu') → the margin a charge to a person may not pass: the book's row in force now, or the last book read
  *     well when a newer read fails (a stale book only ever lowers a price here); null when the book has no such row or
- *     no Billing is configured; it throws when Billing has never been read, so a person is not charged a margin that
- *     no book confirmed.
+ *     no Billing is configured; it throws when Billing has never been read (or the row's value is not a number), so a
+ *     person is not charged a margin that no book confirmed.
  */
 const TTL_MS = 5 * 60 * 1000;
 
@@ -50,7 +50,12 @@ function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { n
         if (!billingUrl || typeof fetchImpl !== 'function') return null;
         const book = (await current()) || last;
         if (!book) throw new Error('Billing\'s price list could not be read');
-        return margin(book, item);
+        // A margin row whose value is not a number is a book that could not be read, not a book without the row.
+        const row = book.get(item);
+        if (!row || row.kind !== 'margin_percent') return null;
+        const n = row.value == null || String(row.value).trim() === '' ? NaN : Number(row.value);
+        if (!Number.isFinite(n) || n < 0) throw new Error(`Billing's ${item} margin is not a number`);
+        return n;
     }
     return { ceiling, bound, reset: () => { cached = null; at = 0; last = null; } };
 }

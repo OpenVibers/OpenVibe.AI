@@ -229,7 +229,7 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
             if (!ownEndpoints) return res.status(503).json({ error: 'GPU quotes unavailable' });
             const model = String(req.params.model);
             const strategy = String(req.query.strategy || 'cheapest');
-            if (!(await ownEndpoints.status()).models.some(m => m.key === model) || !['automatic','cheapest','fastest','private','own'].includes(strategy)) return res.status(422).json({ error: 'unknown model or strategy' });
+            if (!ownEndpoints.baseStatus().models.some(m => m.key === model) || !['automatic','cheapest','fastest','private','own'].includes(strategy)) return res.status(422).json({ error: 'unknown model or strategy' });
             const key = model + ':' + strategy;
             let entry = gpuQuotes.get(key);
             if (!entry || entry.until < clock.now()) {

@@ -306,10 +306,29 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         // The owner's monthly cap stays on what the GPUs cost (the provisioner checks it on the cost itself).
         let markup = Math.max(0, Math.min(100, Math.trunc(Number(gpuConfig().markup_percent) || 0)));
         // A person whose GPU margin is locked lower (Billing's price book: the prices in force when they joined are the
-        // most they pay) gets the lower one. Unreadable: today's.
+        // most they pay) gets the lower one.
+        let locked = null;
         if (markup > 0 && typeof mgr.lockedMargin === 'function') {
-            const locked = await mgr.lockedMargin({ type: 'user', id: row.subject }, 'ai.gpu').catch(() => null);
+            locked = await mgr.lockedMargin({ type: 'user', id: row.subject }, 'ai.gpu').catch(() => null);
             if (locked != null && locked < markup) markup = Math.max(0, Math.trunc(locked));
+        }
+        // The book's ai.gpu margin (the one in force, or the last one read when Billing's list fails now) is the top for
+        // everyone, the same one status() shows, so no rent is charged above the margin on the page. No book row: the
+        // setting. No book ever read and no locked margin either: nothing is held and nothing rented, since no one
+        // confirmed the margin.
+        if (markup > 0 && priceBook && typeof priceBook.bound === 'function') {
+            let top = null;
+            try {
+                top = await priceBook.bound('ai.gpu');
+            } catch (err) {
+                log.warn && log.warn(`[own-endpoints] ${row.id}: the GPU margin could not be checked against Billing's price book: ${err && err.message}`);
+                if (locked == null) throw new AiError(503, 'billing.unavailable', 'Your prices could not be read from Billing, so nothing was held and no GPU was rented. Try again in a minute.');
+            }
+            const n = top == null ? NaN : Number(top);
+            if (Number.isFinite(n) && n >= 0 && n < markup) {
+                log.warn && log.warn(`[own-endpoints] ${row.id}: the GPU margin ${markup} % is above the price book's ${n} %; the hold uses ${Math.trunc(n)} %`);
+                markup = Math.max(0, Math.trunc(n));
+            }
         }
         const costHourly = hourly;
         hourly = money.withMarkup(hourly, markup);
@@ -546,7 +565,7 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         return { status: res.status, contentType: res.headers.get('content-type') || 'application/json', body: res.body };
     }
 
-    return { status, create, list, get, stop, tick, specFor, ready, afterDestroy, forward, describe, settle, preview: (key, options) => gpus.preview(key, options) };
+    return { status, baseStatus, create, list, get, stop, tick, specFor, ready, afterDestroy, forward, describe, settle, preview: (key, options) => gpus.preview(key, options) };
 }
 
 module.exports = { createOwnEndpoints, MAX_ACTIVE, MAX_IDLE_MINUTES, MAX_RUNTIME_MINUTES, BILLING_OFF, plainGpuReason, reasonText };

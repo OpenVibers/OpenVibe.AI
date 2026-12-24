@@ -28,7 +28,7 @@ let billingServer = null;
 let billingState = null;
 let billingUrl = null;
 async function fakeBilling({ balance = 10_000_000_000n } = {}) {
-    billingState = { balance, held: 0n, holds: new Map(), settlements: new Map(), releases: [], calls: [], gpuLocked: null };
+    billingState = { balance, held: 0n, holds: new Map(), settlements: new Map(), releases: [], calls: [], gpuLocked: null, bookGpu: null, bookDown: false };
     if (!billingServer) {
         billingServer = http.createServer((req, res) => {
             const state = billingState;
@@ -70,6 +70,9 @@ async function fakeBilling({ balance = 10_000_000_000n } = {}) {
                 // Billing's price book (12-08): one person's prices, the GPU margin locked as the test says.
                 m = /^\/internal\/credits\/prices\/([^/]+)$/.exec(path);
                 if (m) return send(200, { subject: decodeURIComponent(m[1]), prices: state.gpuLocked == null ? [] : [{ item: 'ai.gpu', kind: 'margin_percent', value: String(state.gpuLocked) }] });
+                // The public price list: the book's current rows (ai.gpu only when the test sets it).
+                if (path === '/api/v1/prices' && state.bookDown) return send(503, { code: 'billing.unavailable' });
+                if (path === '/api/v1/prices') return send(200, { current: state.bookGpu == null ? [] : [{ item: 'ai.gpu', kind: 'margin_percent', unit: null, value: String(state.bookGpu) }] });
                 m = /^\/internal\/credits\/holds\/([^/]+)\/release$/.exec(path);
                 if (m) {
                     const id = decodeURIComponent(m[1]);
@@ -378,6 +381,75 @@ t.test('a person whose GPU margin is locked lower pays that one (Billing\'s pric
         assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 102n + 99n) / 100n), 'the hold is the cost +2 %, not +5 %');
         assert.strictEqual((await h.ownEndpoints.get(PERSON, created.body.endpoint.id)).markup_percent, 2);
         assert.ok(billing.calls.some((c) => c.path === `/internal/credits/prices/${PERSON}`), 'Billing was asked for the person\'s prices');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+/** A fresh boot (the person's prices and the book are cached five minutes), margin 5 %, and one rent ticked. */
+async function rentAtFive(billing) {
+    const m = marketplace(billing);
+    now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    await setGpus(h, { cap: '50000000000', idle: 1 });
+    await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+    const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+    assert.strictEqual(created.status, 201, created.text);
+    await h.ownEndpoints.tick();
+    return { h, m, id: created.body.endpoint.id };
+}
+
+t.test('the setting is above the price book\'s ai.gpu margin: the hold is the book\'s margin, the one the status shows', async () => {
+    const billing = await fakeBilling();
+    billing.bookGpu = 3;
+    const { h, id } = await rentAtFive(billing);
+    try {
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(id);
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.ok(hold, 'the rent took its hold');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 103n + 99n) / 100n), 'the hold is the cost +3 % (the book), not +5 % (the setting)');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).markup_percent, 3, 'the rent keeps 3 %, so the settle charges 3 %');
+        const pub = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(pub.body.markup_percent, 3, 'the status shows the margin the rent is charged');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('a person\'s locked GPU margin above the book\'s: the hold still keeps to the book', async () => {
+    const billing = await fakeBilling();
+    billing.gpuLocked = 4;
+    billing.bookGpu = 3;
+    const { h, id } = await rentAtFive(billing);
+    try {
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(id);
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 103n + 99n) / 100n), 'the cost +3 %, not the locked +4 %');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).markup_percent, 3);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('the book never read and no locked margin: no hold and no rent at a margin nobody confirmed', async () => {
+    const billing = await fakeBilling();
+    billing.bookDown = true;
+    billing.bookGpu = 3;
+    const { h, m, id } = await rentAtFive(billing);
+    try {
+        assert.ok(billing.calls.some((c) => c.path === '/api/v1/prices'), 'the price list was asked');
+        assert.ok(!billing.calls.some((c) => c.path === '/internal/credits/holds'), 'no hold at the unchecked +5 %');
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
+        const cur = await h.ownEndpoints.get(PERSON, id);
+        assert.strictEqual(cur.status, 'refused');
+        assert.match(String(cur.error || ''), /prices could not be read/i);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('the book never read but the person\'s locked margin is: the rent goes ahead at the locked margin', async () => {
+    const billing = await fakeBilling();
+    billing.bookDown = true;
+    billing.gpuLocked = 2;
+    const { h, id } = await rentAtFive(billing);
+    try {
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(id);
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.ok(hold, 'Billing confirmed this person\'s margin, so the hold is taken');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 102n + 99n) / 100n));
     } finally { await h.stop(); await billing.close(); }
 });
 

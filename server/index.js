@@ -208,7 +208,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // Billing hold before it starts and the exact seconds settled when it stops. It is off until the owner has
     // a GPU key and a monthly cap AND Balance billing is on; the public status says which one is missing.
     const ownEndpoints = require('./gpu/endpoints').createOwnEndpoints({ db, gpus, credits: creditsRef, config, clock, fetchImpl, log,
-        // Billing's public price list: the most GPU margin the own-endpoints status may show.
+        // Billing's public price list: the most GPU margin the own-endpoints status may show and a rent's hold may take.
         priceBook: require('./price-book').createPriceBook({ billingUrl: config.credits && config.credits.billingUrl, fetchImpl, clock, log }) });
     gpus.attachEndpoints(ownEndpoints);
     // BA3: the runs and the batcher need each other (a batch-class run is created first, then queued), so

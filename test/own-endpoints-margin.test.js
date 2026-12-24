@@ -107,6 +107,28 @@ t.test('the book has no ai.gpu row: the setting shows, checked', async () => {
     assert.strictEqual(st.markup_checked, true);
 });
 
+t.test('a GPU quote reads only the models, never Billing\'s price list (a slow Billing does not hold it up)', async () => {
+    billing.up = true;
+    billing.gpu = 3;
+    shift += 6 * 60 * 1000;   // past the book's five minutes, so a status read would ask Billing again
+    const before = billing.reads;
+    const r = await request(h.base, 'GET', '/api/v1/exchange/gpu-quotes/no-such-model');
+    assert.strictEqual(r.status, 422, r.text);
+    assert.strictEqual(billing.reads, before, 'the quote did not wait on Billing');
+});
+
+t.test('the book\'s ai.gpu row has a value that is not a number: read as unchecked, not as a book without the row', async () => {
+    billing.up = true;
+    billing.gpu = 'n/a';
+    shift += 6 * 60 * 1000;
+    await setMargin(5);
+    const st = await shown();
+    assert.strictEqual(st.markup_percent, 5);
+    assert.strictEqual(st.markup_checked, false, 'the margin shown was not checked against any book');
+    const book = require('../server/price-book').createPriceBook({ billingUrl: BILLING, fetchImpl, log: { warn() {} } });
+    await assert.rejects(book.bound('ai.gpu'), /not a number/, 'bound() refuses the row');
+});
+
 // The suite exits through process.exit: stop the boot and close the shared database first, and fail on a failed close.
 const realExit = process.exit.bind(process);
 process.exit = (code) => {
