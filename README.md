@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.490.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.491.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -588,8 +588,11 @@ failure. A failure is classified as `balance` (402, `insufficient_quota`, "credi
 OpenRouter's 402 credits), `auth` (401/403), `rate_limit` (429), `transient` (timeout, 5xx, broken
 stream) or `request` (400/413/422 and context too long). The circuit is per provider+model
 (`provider_circuits`, migrations/0060, survives a restart): balance and auth open it at once and are
-never retried; a run of transient failures opens it for 30 s doubling to 10 min; rate limits and
-malformed requests never open it. A balance/auth circuit may probe the next real request after
+never retried; a run of transient failures opens it for 30 s doubling to 10 min (a run of real timeouts for
+`AI_BREAKER_TIMEOUT_REST_MS`, 5 min); rate limits and malformed requests never open it. A person who waits is
+not kept on a slow model: an interactive run gives an offer whose median answer is over `AI_FIRST_ANSWER_MS`
+(10 s) only that long, and does not retry a timeout, while another model can take the run
+(`test/slow-offer-first-answer.test.js`). A balance/auth circuit may probe the next real request after
 `AI_BREAKER_EXHAUSTED_COOLDOWN_MS` (15 minutes) and closes on a success or when the provider's key
 changes. The catalogue reports `up`, `degraded` (over 5% of at least 10 requests in the last hour) or
 `down`, with `status_reason`, `status_since` and `status_class`. When nothing can serve, the run answers `ai.resting`; a fallback that answers is
@@ -1168,7 +1171,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.490.0
-- openvibe-sdk: v0.239.0
+- openvibe-contracts: v0.491.0
+- openvibe-sdk: v0.240.0
 - openvibe-shared: v4.495.0
 <!-- versions:end -->
