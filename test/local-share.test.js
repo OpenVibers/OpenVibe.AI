@@ -72,7 +72,7 @@ function fixture({ budgets = 'games=10', concurrency = 2, windowS = 3600, retrie
                     const [caller, windowMs, windowStart, heldMs] = args;
                     const key = `${caller}|${windowMs}|${windowStart}`;
                     const row = store.get(key) || { caller, window_ms: windowMs, window_start: windowStart, held_ms: 0 };
-                    row.held_ms += heldMs;
+                    row.held_ms = Math.max(row.held_ms, heldMs);   // as the SQL: GREATEST(held_ms, excluded.held_ms)
                     store.set(key, row);
                 }
                 return { changes: 1 };
@@ -409,7 +409,7 @@ t.test('a ledger write that fails is kept and written again; flush() rejects unt
                 if (writeDown) throw new Error('fictional insert failure');
                 const key = `${caller}|${windowMs}|${windowStart}`;
                 const row = rows.get(key) || { caller, window_ms: windowMs, window_start: windowStart, held_ms: 0 };
-                row.held_ms += heldMs;
+                row.held_ms = Math.max(row.held_ms, heldMs);   // as the SQL: GREATEST(held_ms, excluded.held_ms)
                 rows.set(key, row);
                 return { changes: 1 };
             },
@@ -501,9 +501,75 @@ t.test('after a restart over the same database games is still over its budget', 
     assert.match(JSON.stringify(again.body), /games has used its 10 s of the local model/);
 });
 
+// A write that landed although its reply was lost (the database client's query timeout) is sent again: on the real
+// table it must not count the same time twice, or a restart refuses a caller that still has time left.
+t.test('a ledger write that landed but whose reply was lost is not counted twice when it is sent again', async () => {
+    let lose = 1;
+    const db = { prepare(sql) {
+        const st = h.db.prepare(sql);
+        return { all: (...a) => st.all(...a), get: (...a) => st.get(...a), async run(...a) {
+            const out = await st.run(...a);
+            if (sql.startsWith('INSERT INTO ai_local_model_usage') && lose-- > 0) throw new Error('fictional query read timeout');
+            return out;
+        } };
+    } };
+    const SEARCH = { requesterType: 'service', requesterId: 'search' };
+    let now = Date.parse('2027-01-05T10:00:30.000Z');
+    const open = () => createLocalShare({ budgets: 'search=2', now: () => now, db, log: { warn() {}, error() {}, info() {} } });
+    const row = async () => Number((await h.db.prepare('SELECT held_ms FROM ai_local_model_usage WHERE caller = ? AND window_ms = ? AND window_start = ?')
+        .get('search', 3600000, Date.parse('2027-01-05T10:00:00.000Z'))).held_ms);
+    const share = open();
+    await share.ready();
+    const held = share.claim(SEARCH);
+    now += 1050;
+    share.settle(held.ticket);
+    await share.flush();
+    assert.strictEqual(lose, -1, 'the first write landed and its reply was lost');
+    assert.strictEqual(await row(), 1050, 'the time is in the ledger once');
+
+    const fresh = open();                  // a restart in the same window: 0.95 s left
+    await fresh.ready();
+    const more = fresh.claim(SEARCH);
+    assert.strictEqual(more.ok, true, `search still has 0.95 s: ${more.why || ''}`);
+    now += 500;
+    fresh.settle(more.ticket);
+    await fresh.flush();
+    assert.strictEqual(await row(), 1550, 'the restart adds its own time to what it read back');
+    const view = await fresh.report();
+    assert.deepStrictEqual([view.ledger, view.unwritten_seconds, view.callers.find((r) => r.caller === 'search').left_seconds], ['read', 0, 0.45]);
+});
+
 t.test('shutdown', async () => {
     await h.stop();
     await llm.close();
+});
+
+// A service's search (POST /v1/search) reranks on the local embedding model: that time is the service's, under its own
+// budget, not `other` (server/platform/router.js and server/search/multi.js say which service asked).
+t.test('a service\'s search steps on the local model count as that service, not `other`', async () => {
+    const embedded = [];
+    const seam = await seamServer(async (body) => {
+        const input = Array.isArray(body.input) ? body.input : [body.input];
+        embedded.push(input.length);
+        return { object: 'list', model: body.model, data: input.map((x, i) => ({ object: 'embedding', index: i, embedding: [1, i + 1, String(x).length] })), usage: { prompt_tokens: 3, total_tokens: 3 } };
+    });
+    const results = [1, 2, 3, 4, 5, 6].map((n) => ({ title: `Lantern ${n}`, url: `https://example.org/lantern-${n}`, description: `A fictional lantern number ${n}` }));
+    const s = await boot({
+        env: { SEARCH_BRAVE_KEY: 'brave-fixture', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_LOCAL_LLM_URL: `${seam.url}/v1`,
+            AI_LOCAL_LLM_MODEL: 'qwen-test', AI_LOCAL_EMBED_MODEL: 'embed-test', AI_LOCAL_LLM_CALLER_BUDGETS: 'games=600' },
+        searchFetch: async (url) => new Response(JSON.stringify(new URL(url).hostname === 'api.search.brave.com' ? { web: { results } } : {})),
+    });
+    try {
+        const r = await request(s.base, 'POST', '/v1/search', { tok: games, body: { q: 'fictional lantern', depth: 'standard', engines: ['brave'], output: 'results' } });
+        assert.strictEqual(r.status, 200, r.text);
+        assert.ok(r.body.receipt.steps.some((x) => x.step === 'rerank' && x.status === 'ok'), JSON.stringify(r.body.receipt.steps));
+        assert.ok(embedded.length >= 1, 'the local embedding model reranked');
+        const view = await s.pool.localShareReport();
+        assert.deepStrictEqual(view.callers.map((c) => [c.caller, c.calls > 0, c.budget_seconds]), [['games', true, 600]], JSON.stringify(view.callers));
+    } finally {
+        await s.stop();
+        await seam.close();
+    }
 });
 
 t.run();

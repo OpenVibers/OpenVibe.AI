@@ -99,7 +99,11 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         // Who asked, for the resale gate on the search's model steps (the answer, the rewrites): OpenVibe's own service,
         // a person on Exchange's own search page (their forwarded site session), or an outside caller. An Exchange key's
         // search arrives with its plan already made, without this, and stays an outside caller.
-        caller: { requesterType: req.principal?.subject?.type || null, siteSession: req.principal?.siteSession === true },
+        // A service also says which one (svc:live -> live): the shared local model's budget is per service (plan new 243,
+        // server/budget/local-share.js), so its search steps count as that service, not `other`. People and apps never
+        // carry an id here.
+        caller: { requesterType: req.principal?.subject?.type || null, siteSession: req.principal?.siteSession === true,
+            ...(req.principal?.subject?.type === 'service' && req.principal.subject.id ? { requesterId: String(req.principal.subject.id) } : {}) },
     });
     // Searches that can be stopped (search v2): id -> { stop, owner }. One process serves the API, so the stop call
     // finds the search here. Only whoever started a search may stop it.

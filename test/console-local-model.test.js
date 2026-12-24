@@ -31,7 +31,7 @@ function ledgerDb(store) {
                 if (!sql.startsWith('INSERT INTO ai_local_model_usage')) return { changes: 0 };
                 const key = `${caller}|${windowMs}|${windowStart}`;
                 const row = store.rows.get(key) || { caller, window_ms: windowMs, window_start: windowStart, held_ms: 0 };
-                row.held_ms += heldMs;
+                row.held_ms = Math.max(row.held_ms, heldMs);   // as the SQL: GREATEST(held_ms, excluded.held_ms)
                 store.rows.set(key, row);
                 return { changes: 1 };
             },
