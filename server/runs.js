@@ -589,7 +589,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             && (Boolean(runPerson) || (anonymousTryIt && wf.key === 'ai.complete'));
         // The injected run record names the person a user runs for, so preferences and cache scope follow them.
         if (runPerson && !personSubject) body = { ...body, on_behalf_of: { type: 'user', id: runPerson } };
-        const selfKeys = taskChoice?.choice.source === 'machines' || Boolean((!taskChoice || taskChoice.choice.source !== 'openvibe') && credentials && runPerson && credentialSubject === null && !projectProvider && !pinned && await credentials.hasSelf(runPerson));
+        // A service naming the person may use only the keys the person allowed that service (L55 C3); their own token, all.
+        const keyService = requester.type === 'user' && requester.id === runPerson ? null : String(requester.id || '') || 'unknown';
+        const keyRoute = Boolean((!taskChoice || taskChoice.choice.source !== 'openvibe') && credentials && runPerson && credentialSubject === null && !projectProvider && !pinned);
+        const selfKeys = taskChoice?.choice.source === 'machines' || Boolean(keyRoute && await credentials.hasSelf(runPerson, { service: keyService }));
+        // Keys the person holds but did not allow this service: not used, and the run is not exempt as an own-key run,
+        // yet their own preferences still bind it (only_my_keys: no network answer instead).
+        const keysNotAllowed = !selfKeys && keyService !== null && keyRoute && await credentials.hasSelf(runPerson);
         // The budget a Codes run token carries (Codes C3): a run that is over its budget is refused before
         // any provider call. The budget lives here, not in the token, so the holder of the token cannot raise it.
         if (runBudgets && principal.jti) {
@@ -684,7 +690,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             options: JSON.stringify({ effort_policy: effortPolicy, ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: Boolean(options.debug), input_retained: kept.full,
                 ...(options.latency_clamped ? { latency_clamped: options.latency_clamped } : {}),
                 ...(credentialSubject !== null ? { credential_subject: credentialSubject } : {}), ...(credentialProvider !== null ? { credential_provider: credentialProvider } : {}),
-                ...((selfKeys || taskChoice && runPerson) ? { self_subject: runPerson } : {}),
+                ...((selfKeys || keysNotAllowed || taskChoice && runPerson) ? { self_subject: runPerson } : {}),
                 ...(runPerson ? { person_pays: personPays } : {}),
                 ...(wf.key === 'live.media.transcribe' ? { media_viewer: viewer } : {}),
                 ...(projectProvider ? { project_provider: projectProvider } : {}),
@@ -1299,7 +1305,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // L36 Y1/Y8: the person's own keys, and what their preferences say about the network fallback. A provider
             // refusing one (401/403) marks it failing and publishes ai.credential.failed, never the key.
             const selfSubject = opts.self_subject || null;
-            const selfCredentials = selfSubject && credentials ? await credentials.selfForAllRuns(selfSubject) : null;
+            // Read from the run's own requester columns, so a run queued before this rule follows it too, and a grant
+            // taken back while the run waited is not used.
+            const selfService = row.requester_type === 'user' && row.requester_id === selfSubject ? null : String(row.requester_id || '') || 'unknown';
+            const selfCredentials = selfSubject && credentials ? await credentials.selfForAllRuns(selfSubject, { service: selfService }) : null;
             const selfPreferences = selfSubject && personPreferences ? await personPreferences.get(selfSubject) : null;
             const onCredentialFailed = credentials ? async (failure) => {
                 if (!failure || !failure.owner || !failure.subject || !failure.provider) return;
