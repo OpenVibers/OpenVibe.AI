@@ -259,7 +259,10 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         if (value.length < 8 || value.length > 400) throw new AiError(422, 'ai.invalid', 'the provider key must be 8-400 characters');
         const who = { actor: actor(req), trace: req.ov && req.ov.traceId };
         await vault.put(provider.key, value, who);
-        await registry.upsertProvider({ key: provider.key, secret_ref: `vault:${provider.key}`, metadata: { ...provider.metadata, last_check: null } }, { ...who, origin: 'admin' });
+        // Read again: storing the key stamped the record (metadata.key_changed_at, server/settings.js), and the copy read
+        // before it would write that stamp away, so a training-switch reading of the old key would count for the new one.
+        const stored = (await registry.getProvider(provider.key)) || provider;
+        await registry.upsertProvider({ key: provider.key, secret_ref: `vault:${provider.key}`, metadata: { ...stored.metadata, last_check: null } }, { ...who, origin: 'admin' });
         await registry.audit(who.actor, 'provider.key_replaced', 'provider', provider.key, { trace: who.trace });
         return { ok: true, provider: provider.key };
     }));

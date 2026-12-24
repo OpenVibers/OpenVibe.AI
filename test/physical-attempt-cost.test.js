@@ -223,6 +223,30 @@ async function main() {
                 await h.quotas.upsert({ ...quota, status: 'disabled' });
             }
         });
+        await check('managed admission applies when the person allowed this service their key', async () => {
+            // Since main's L55 C3 a service uses a person's key only with their grant; a capped run still never does.
+            const allowed = await request(h.base, 'PUT', '/api/v1/me/key-apps/actor', {
+                tok: token('person', ALL, { sub: person, actorType: 'user' }), body: { provider: 'openai' } });
+            assert.equal(allowed.status, 200, allowed.text);
+            const quota = { scope_type: 'global', scope_id: '*', window: 'day', max_requests: 0 };
+            await h.quotas.upsert(quota);
+            const before = snapshot();
+            const admit = h.tiers.admit;
+            let admissions = 0;
+            h.tiers.admit = (...args) => { admissions++; return admit(...args); };
+            try {
+                const r = await post({ max_cost_usd: '0.03', on_behalf_of: { type: 'user', id: person } },
+                    { 'x-openvibe-pay': 'person' }, undefined, service);
+                assert.equal(r.status, 429, r.text);
+                assert.equal(r.body.error.code, 'quota.exceeded');
+                assert.equal(admissions, 1);
+                assert.deepEqual(snapshot(), before);
+            } finally {
+                h.tiers.admit = admit;
+                await h.quotas.upsert({ ...quota, status: 'disabled' });
+                await request(h.base, 'DELETE', '/api/v1/me/key-apps/actor', { tok: token('person', ALL, { sub: person, actorType: 'user' }) });
+            }
+        });
         await check('a configured Link adapter never receives a capped prompt', async () => {
             await pin(await define('local'));
             assert.ok((await h.pool.adapter('local')).adapter.machine);
