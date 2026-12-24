@@ -78,7 +78,7 @@ async function main() {
                 assert.equal(holds.at(-1)?.max_nano_usd, String(attempt.reserved_nano), 'hold is the full high-tier bound');
             }
         }
-        return spec.answer(body, h);
+        return spec.answer(body, h, init);
     };
     let machineCalls = 0;
     const machineModels = { chat: async () => {
@@ -475,6 +475,52 @@ async function main() {
             assert.equal(drained.sent, 1);
             assert.equal(paid.at(-1).idempotency_key, bill.idempotency_key);
             assert.equal(commits.size, committed, 'an already committed charge is not paid again after lost acknowledgement');
+        });
+        await check('the first-answer cut on a slow offer never turns an unconfirmed capped charge into a timeout', async () => {
+            // Main's rule (#1083): a person who waits gets the next model once an offer is measured slow. A capped attempt
+            // that was already dispatched and answered 200 but whose body the cut ended has an unknown charge: that ends
+            // the run (billing.charge_unknown), it is not relabelled a timeout that buys another offer's attempt.
+            const LIMIT = 4321;
+            const slowOffer = await define('slowcap');
+            const next = await define('nextcap');
+            await pin(slowOffer, next);
+            const route = await h.registry.resolveRoute('default.chat');
+            const realNow = Date.now, realSetTimeout = global.setTimeout, limitWas = h.config.routing.firstAnswerMs;
+            let skew = 0, fire = null;
+            Date.now = () => realNow() + skew;
+            h.config.routing.firstAnswerMs = LIMIT;
+            try {
+                // Measured slow: four ordinary answers that each took (by the clock) longer than the limit.
+                offers.get('slowcap').answer = req => { skew += 2 * LIMIT; return json(200, ok(req)); };
+                for (let i = 0; i < 4; i++) {
+                    const out = await h.pool.execute(route, 'complete', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 8 }, { routeKey: route.key, latencyClass: 'interactive' });
+                    assert.equal(out.provider, 'slowcap');
+                }
+                // The capped attempt: dispatched, 200 headers, then the cut fires while its body is read.
+                offers.get('slowcap').answer = (req, _h, init) => new Response(new ReadableStream({ pull(controller) {
+                    assert.ok(fire, 'the slow offer runs under the first-answer limit');
+                    fire();
+                    controller.error(init.signal.reason || new DOMException('aborted', 'AbortError'));
+                } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                global.setTimeout = (fn, ms, ...rest) => {
+                    if (ms !== LIMIT) return realSetTimeout(fn, ms, ...rest);
+                    fire = fn;
+                    return realSetTimeout(() => {}, 2 ** 31 - 1);
+                };
+                const before = snapshot();
+                const r = await post({ max_cost_usd: '1' });
+                global.setTimeout = realSetTimeout;
+                assert.ok(fire, 'the cut was armed');
+                assert.equal(r.status, 503, r.text);
+                assert.equal(r.body.error.code, 'billing.charge_unknown');
+                assert.deepEqual(providerCalls.slice(before.called).map(x => x.key), ['slowcap'], 'the next offer is never dispatched');
+                assert.deepEqual((await attempts(r)).map(x => x.state), ['unknown']);
+                assert.equal(snapshot().released, before.released, 'an unconfirmed charge is not released');
+            } finally {
+                global.setTimeout = realSetTimeout;
+                Date.now = realNow;
+                h.config.routing.firstAnswerMs = limitWas;
+            }
         });
         await check('a missing cap or streaming mode never sends a provider request', async () => {
             const before = snapshot();
