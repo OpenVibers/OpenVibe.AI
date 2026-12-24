@@ -10,8 +10,9 @@
  *
  * Per company: its public name, what it is used for and which models, what it does with what it is sent (keeps it
  * and for how long, trains on it), each fact with the page it was read from, its policy link and the day it was
- * checked. A fact nobody recorded is "unknown", never a guess. Nothing internal leaves: no provider key, secret
- * reference, base URL, price, spend or balance.
+ * checked. Where the company trains unless an account turns it off, which side our account is on, with what was seen
+ * and the day (server/providers/account-training.js). A fact nobody recorded is "unknown", never a guess. Nothing
+ * internal leaves: no provider key, secret reference, base URL, price, spend or balance.
  */
 const { http } = require('openvibe-contracts');
 const { policyOf } = require('./exchange/catalog');
@@ -19,6 +20,7 @@ const privacy = require('./exchange/privacy');
 const upstream = require('./providers/upstream');
 const { providerSecret, sha256 } = require('./util');
 const decisions = require('./api/decisions');
+const { accountTraining } = require('./providers/account-training');
 
 const USES = {
     chat: 'chat and writing', vision: 'reading pictures', embedding: 'matching search', stt: 'speech to text',
@@ -91,9 +93,9 @@ function companyOf(p) {
  * holds for some of the record's models only (data_policy.scoped): it gives those models' keeps and trains; the label
  * stays the record's, the one the router reads.
  */
-function factsOf(p, kind, scope = null) {
+function factsOf(p, kind, scope = null, now = Date.now()) {
     if (kind === 'own') {
-        return { label: 'private', keeps: { answer: 'no', days: 0, source: null }, trains: { answer: 'no', source: null }, region: null, wording: null, policy_url: null, checked_on: null };
+        return { label: 'private', keeps: { answer: 'no', days: 0, source: null }, trains: { answer: 'no', source: null }, accounts: [], region: null, wording: null, policy_url: null, checked_on: null };
     }
     const meta = p.metadata || {};
     const dp = (meta.data_policy && typeof meta.data_policy === 'object') ? meta.data_policy : {};
@@ -105,10 +107,13 @@ function factsOf(p, kind, scope = null) {
     if (read && read.retention_days === 0) keeps = { answer: 'no', days: 0, source };
     else if (read && read.retention_days > 0) keeps = { answer: 'yes', days: read.retention_days, source };
     else if (read && (read.retention === 'limited' || read.retention === 'standard')) keeps = { answer: 'yes', days: null, source, how: read.retention };
-    const trains = { answer: !read || read.trains == null ? 'unknown' : (read.trains ? 'yes' : 'no'), source };
+    // A company that trains unless the account turns it off: our account's side decides, not the page's default.
+    const account = kind === 'provider' ? accountTraining(p, now) : null;
+    const trains = account ? { answer: account.trains ? 'yes' : 'no', source: account.source || source }
+        : { answer: !read || read.trains == null ? 'unknown' : (read.trains ? 'yes' : 'no'), source };
     const label = kind === 'unnamed' ? 'anonymized' : privacy.labelFor({ record: p }).label;
     return {
-        label: kind === 'community' ? 'community' : label, keeps, trains,
+        label: kind === 'community' ? 'community' : label, keeps, trains, accounts: account ? [account] : [],
         region: read && read.region ? read.region : null,
         wording: kind === 'unnamed' || typeof pv.wording !== 'string' ? null : pv.wording.slice(0, 500),
         policy_url: policyUrl,
@@ -125,12 +130,27 @@ function merge(a, b) {
             how: x.how === y.how ? x.how : undefined, source: x.source || y.source }));
     return {
         label: privacy.labelRank(b.label) > privacy.labelRank(a.label) ? b.label : a.label,
-        keeps: worse(a.keeps, b.keeps), trains: worse(a.trains, b.trains),
+        keeps: worse(a.keeps, b.keeps), trains: worse(a.trains, b.trains), accounts: mergeAccounts(a.accounts, b.accounts),
         region: a.region === b.region ? a.region : null,
         wording: a.wording || b.wording, policy_url: a.policy_url || b.policy_url,
         checked_on: !a.checked_on || !b.checked_on ? null : (a.checked_on < b.checked_on ? a.checked_on : b.checked_on),
     };
 }
+
+/** One reading per switch; two records naming the same switch keep the weaker (not checked, then trains, then not). */
+function mergeAccounts(a, b) {
+    const rank = (x) => (x.on === null ? 2 : (x.on ? 0 : 1));
+    const out = new Map();
+    for (const x of [...a, ...b]) {
+        const kept = out.get(x.switch);
+        if (!kept || rank(x) > rank(kept) || (rank(x) === rank(kept) && x.checked_on && kept.checked_on && x.checked_on < kept.checked_on)) out.set(x.switch, x);
+    }
+    return [...out.values()];
+}
+
+/** Our account's side of each switch, in words: what was checked and when, or that nobody has. */
+const accountSays = (x) => (x.on === null ? ` We have not checked if our account is ${x.switch}.`
+    : ` Our account is ${x.on ? '' : 'not '}${x.switch} (checked ${x.checked_on}).`);
 
 /** The company's line, in plain words: what it does with what you send. */
 function says(kind, f) {
@@ -138,13 +158,14 @@ function says(kind, f) {
     const head = kind === 'community' ? 'A person\'s machine on the network runs it and sees what you send. ' : '';
     // Where it is kept is said only of a company that says it keeps it: "we don't know if it keeps it" and "it keeps it in …" never stand together.
     const where = REGIONS[f.region] && f.keeps.answer === 'yes' ? ` It keeps it in ${REGIONS[f.region]}.` : '';
-    if (f.keeps.answer === 'unknown' && f.trains.answer === 'unknown') return `${head}We don't know if it keeps what you send or trains on it.`;
+    const account = f.accounts.map(accountSays).join('');
+    if (f.keeps.answer === 'unknown' && f.trains.answer === 'unknown') return `${head}We don't know if it keeps what you send or trains on it.${account}`;
     const keeps = f.keeps.answer === 'no' ? 'Keeps nothing you send'
         : f.keeps.answer === 'unknown' ? 'We don\'t know if it keeps what you send'
             : f.keeps.days ? `Keeps what you send for ${f.keeps.days} day${f.keeps.days === 1 ? '' : 's'}`
                 : f.keeps.how === 'limited' ? 'Keeps what you send for a short time' : 'Keeps what you send';
     const trains = f.trains.answer === 'no' ? 'does not train on it' : f.trains.answer === 'yes' ? 'trains on it' : 'we don\'t know if it trains on it';
-    return `${head}${keeps}, and ${trains}.${where}`;
+    return `${head}${keeps}, and ${trains}.${where}${account}`;
 }
 
 /**
@@ -182,7 +203,7 @@ function linesOf(p, rows) {
 }
 
 /** The list, from the registry's provider and model rows. Pure: the route and the tests call it the same way. */
-function companiesFrom({ providers = [], models = [], env = process.env } = {}) {
+function companiesFrom({ providers = [], models = [], env = process.env, now = Date.now() } = {}) {
     const byCompany = new Map();
     const lines = [];
     for (const p of providers) {
@@ -193,7 +214,7 @@ function companiesFrom({ providers = [], models = [], env = process.env } = {}) 
     for (const { p, scope, names, uses } of lines) {
         const who = companyOf(p);
         const id = who.kind === 'provider' ? companyId(who.name) : who.kind;
-        const facts = factsOf(p, who.kind, scope);
+        const facts = factsOf(p, who.kind, scope, now);
         const prev = byCompany.get(id);
         if (!prev) byCompany.set(id, { id, company: who.name, kind: who.kind, models: new Set(names), uses: new Set(uses), facts });
         else { names.forEach((n) => prev.models.add(n)); uses.forEach((u) => prev.uses.add(u)); prev.facts = merge(prev.facts, facts); }
@@ -205,6 +226,8 @@ function companiesFrom({ providers = [], models = [], env = process.env } = {}) 
         uses: [...c.uses].sort(), models: [...c.models].sort((a, b) => a.localeCompare(b)),
         keeps: { answer: c.facts.keeps.answer, days: c.facts.keeps.days, source: c.facts.keeps.source },
         trains: { answer: c.facts.trains.answer, source: c.facts.trains.source },
+        our_account: c.facts.accounts.map((x) => ({ switch: x.switch, on: x.on, proof: x.proof, source: x.source, checked_on: x.checked_on }))
+            .sort((x, y) => x.switch.localeCompare(y.switch)),
         region: c.facts.region, wording: c.facts.wording, policy_url: c.facts.policy_url, checked_on: c.facts.checked_on,
     }));
 }
@@ -215,7 +238,7 @@ function companiesRoute({ registry, env, clock = { now: () => Date.now() }, log 
         let list;
         try {
             const [providers, models] = await Promise.all([registry.listProviders(), registry.listModels()]);
-            list = companiesFrom({ providers, models, env });
+            list = companiesFrom({ providers, models, env, now: clock.now() });
         } catch (err) {
             log.warn(`[ai] ai-companies read failed: ${err && err.code ? err.code : 'error'}`);
             res.setHeader('Cache-Control', 'no-store');

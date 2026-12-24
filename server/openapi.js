@@ -139,7 +139,7 @@ route('get', '/creations.md', {
 const answer = str({ enum: ['yes', 'no', 'unknown'] });
 const aiCompany = {
     type: 'object', additionalProperties: false,
-    required: ['id', 'company', 'label', 'says', 'uses', 'models', 'keeps', 'trains', 'region', 'wording', 'policy_url', 'checked_on'],
+    required: ['id', 'company', 'label', 'says', 'uses', 'models', 'keeps', 'trains', 'our_account', 'region', 'wording', 'policy_url', 'checked_on'],
     properties: {
         id: str({ pattern: '^[a-z0-9-]{1,80}$' }), company: str(),
         label: str({ enum: ['private', 'anonymized', 'community'] }),
@@ -147,6 +147,15 @@ const aiCompany = {
         uses: arrayOf(str()), models: arrayOf(str()),
         keeps: { type: 'object', additionalProperties: false, required: ['answer', 'days', 'source'], properties: { answer, days: nullable('integer'), source: nullable('string', { format: 'uri' }) } },
         trains: { type: 'object', additionalProperties: false, required: ['answer', 'source'], properties: { answer, source: nullable('string', { format: 'uri' }) } },
+        our_account: arrayOf({
+            type: 'object', additionalProperties: false, required: ['switch', 'on', 'proof', 'source', 'checked_on'],
+            description: 'Where the company trains unless an account turns it off: which side our account is on. on is null when nobody checked in the last 90 days, and then it may train.',
+            properties: {
+                switch: str({ description: 'The side where it does not train, in words ("on the Gemini API paid tier")' }), on: nullable('boolean'),
+                proof: nullable('string', { description: 'What was seen on our account, and where' }), source: nullable('string', { format: 'uri' }),
+                checked_on: nullable('string', { format: 'date' }),
+            },
+        }),
         region: nullable('string'), wording: nullable('string', { description: 'The company\'s own words, as read on its page' }),
         policy_url: nullable('string', { format: 'uri' }), checked_on: nullable('string', { format: 'date' }),
     },
