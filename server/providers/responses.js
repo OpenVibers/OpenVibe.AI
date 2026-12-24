@@ -44,11 +44,14 @@ function buildBody(req, jsonMode) {
     const hint = json && jsonMode !== 'schema' && jsonMode !== 'strict' ? schemaInstruction(json) : '';
     const sysText = [...(system || []).map(x => x.text), hint].filter(Boolean).join('\n\n');
     if (sysText) body.instructions = sysText;
+    // A spend cap's hard limit (req.hardMaxTokens, providers/spend-cap.js) is all the model may write, its billed reasoning
+    // included: no room on top of it, nor a floor under it.
+    const hard = Number.isSafeInteger(Number(req.hardMaxTokens)) && Number(req.hardMaxTokens) >= 1 ? Number(req.hardMaxTokens) : null;
     if (isReasoningModel(model)) {
-        body.max_output_tokens = Math.max(maxTokens, 256) + 512;
+        body.max_output_tokens = hard || Math.max(maxTokens, 256) + 512;
         body.reasoning = { effort: /^gpt-5/i.test(model) ? 'minimal' : 'low' };
     } else {
-        body.max_output_tokens = maxTokens;
+        body.max_output_tokens = hard || maxTokens;
         if (temperature != null) body.temperature = temperature;
     }
     // 'strict': a loose schema converted so the answer is decoded against it, as in ./openai.js.
