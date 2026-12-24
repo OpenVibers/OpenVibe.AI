@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.490.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.493.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -588,8 +588,11 @@ failure. A failure is classified as `balance` (402, `insufficient_quota`, "credi
 OpenRouter's 402 credits), `auth` (401/403), `rate_limit` (429), `transient` (timeout, 5xx, broken
 stream) or `request` (400/413/422 and context too long). The circuit is per provider+model
 (`provider_circuits`, migrations/0060, survives a restart): balance and auth open it at once and are
-never retried; a run of transient failures opens it for 30 s doubling to 10 min; rate limits and
-malformed requests never open it. A balance/auth circuit may probe the next real request after
+never retried; a run of transient failures opens it for 30 s doubling to 10 min (a run of real timeouts for
+`AI_BREAKER_TIMEOUT_REST_MS`, 5 min); rate limits and malformed requests never open it. A person who waits is
+not kept on a slow model: an interactive run gives an offer whose median answer is over `AI_FIRST_ANSWER_MS`
+(10 s) only that long, and does not retry a timeout, while another model can take the run
+(`test/slow-offer-first-answer.test.js`). A balance/auth circuit may probe the next real request after
 `AI_BREAKER_EXHAUSTED_COOLDOWN_MS` (15 minutes) and closes on a success or when the provider's key
 changes. The catalogue reports `up`, `degraded` (over 5% of at least 10 requests in the last hour) or
 `down`, with `status_reason`, `status_since` and `status_class`. When nothing can serve, the run answers `ai.resting`; a fallback that answers is
@@ -1032,6 +1035,7 @@ mix vectors from different providers (re-embed when the provider changes).
 |---|---|
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
 | Deals and Coupons drafts keep unknowns unknown: a price no given source is cited for is empty, an uncited code is left out, an expiry or price time that is not an ISO date is unknown, each said in gaps (before the model's own); a version whose step does not name the check (pinned, queued before, admin-edited) is checked too and never answered from the cache; the cached repeat carries the same checked draft; a caller without the capability or namespace is refused before any model call | `test/product-unknowns.test.js` |
+| `GET /api/v1/ai-companies` lists every company the router may send work to now (on, with its key; hidden ones too) and Google whenever `POST /api/v1/decisions` can call its Decisions API (its record on or off), with what it keeps and whether it trains, each fact with its page, "we don't know" when nobody recorded it, the weaker reading when two records share a company (whichever was read first), a name that never folds a provider into OpenVibe's own, community or unnamed line, a 503 (never an empty list) when the read fails, and no key, base URL, price or internal name | `test/ai-companies.test.js` |
 | The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
@@ -1169,7 +1173,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.490.0
-- openvibe-sdk: v0.239.0
-- openvibe-shared: v4.495.0
+- openvibe-contracts: v0.493.0
+- openvibe-sdk: v0.240.0
+- openvibe-shared: v4.500.0
 <!-- versions:end -->
