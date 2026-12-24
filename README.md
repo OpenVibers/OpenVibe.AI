@@ -1036,7 +1036,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
 | A request refused with 422 once its workflow is known has a refusal receipt (`status: refused`, no run, no provider call, $0, never the input): `receipt_id` in the problem and `x-openvibe-receipt-id` on `/api/v1/runs` (stream too), `/v1/chat/completions` and `/v1/messages`; one key, one receipt; the key stays free for the corrected request; a failed write leaves the refusal as it was | `test/runs-refusal-receipt.test.js` |
 | Every route that makes a run names a refusal receipt in `x-openvibe-receipt-id`: the direct operations and research, `/v1/embeddings`, `/v1/images/generations`, `/v1/rerank`, `/v1/audio/speech` and the audio lines, whatever their error shape | `test/runs-refusal-receipt-routes.test.js` |
-| `GET /api/v1/ai-companies` lists every company the router may send work to now (on, with its key; hidden ones too) and Google whenever `POST /api/v1/decisions` can call its Decisions API (its record on or off), with what it keeps and whether it trains, each fact with its page, "we don't know" when nobody recorded it, the weaker reading when two records share a company (whichever was read first), a name that never folds a provider into OpenVibe's own, community or unnamed line, a 503 (never an empty list) when the read fails, and no key, base URL, price or internal name | `test/ai-companies.test.js` |
+| `GET /api/v1/ai-companies` lists every company the router may send work to now (on, with its key; hidden ones too) and Google whenever `POST /api/v1/decisions` can call its Decisions API (its record on or off), with what it keeps and whether it trains, each fact with its page, "we don't know" when nobody recorded it, the weaker reading when two records share a company (whichever was read first), a name that never folds a provider into OpenVibe's own, community or unnamed line, a 503 (never an empty list) when the read fails, and no key, base URL, price or internal name; one line per company by its own name (Google for the Gemini key and both voices, Amazon for Polly, OpenRouter, Cloudflare), CLIP on OpenVibe's node on its own line and on a person's on the community one, a record's use from its capabilities when it has no model rows (and no line when it has none), where the company keeps the data when its page says, Anthropic, DeepSeek and Cloudflare (Workers AI's own models only) read from their own pages on 2026-12-23, and that reading reaching a Setup row that held the old placeholder | `test/ai-companies.test.js` |
 | The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
@@ -1175,6 +1175,6 @@ The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, pro
 
 <!-- versions:start -->
 - openvibe-contracts: v0.493.0
-- openvibe-sdk: v0.240.0
+- openvibe-sdk: v0.242.0
 - openvibe-shared: v4.500.0
 <!-- versions:end -->

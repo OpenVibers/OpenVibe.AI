@@ -6,6 +6,8 @@
 const assert = require('assert');
 const { boot, request, suite, token } = require('./helpers');
 const { companiesFrom } = require('../server/companies');
+const pool = require('../server/providers/pool-providers');
+const poolSeed = require('../server/providers/pool-seed');
 
 const t = suite('ai-companies');
 let h;
@@ -32,7 +34,7 @@ const fetchImpl = async (url, opts) => {
     return globalThis.fetch(url, opts);
 };
 
-t.test('boot', async () => { h = await boot({ fetchImpl, env: { ACME_KEY: SECRET, GEMINI_DECIDE_TEST_KEY: 'g-key', AI_USER_MODULES: 'off' } }); });
+t.test('boot', async () => { h = await boot({ fetchImpl, env: { ACME_KEY: SECRET, GEMINI_DECIDE_TEST_KEY: 'g-key', DEEPSEEK_API_KEY: 'ds-key', AI_USER_MODULES: 'off' } }); });
 
 t.test('a provider switched on with its key is listed, each fact with its page', async () => {
     await h.registry.upsertProvider(provider('acme', { display_name: 'Acme AI', metadata: {
@@ -123,12 +125,12 @@ t.test('Google is listed whenever the Decisions API can be sent words, even with
     assert.strictEqual(d.status, 200, d.text);
     assert.deepStrictEqual(google, ['a person\'s words'], 'yet the Decisions API is sent their words');
     r = await get();
-    const g = named(r, row.display_name);
-    assert.ok(g, 'so the list names the company that got them');
+    const g = named(r, 'Google');
+    assert.ok(g, 'so the list names the company that got them, by its name, not the record\'s');
     assert.deepStrictEqual([g.models, g.uses], [['gemini-decision-1'], ['answering yes/no and multiple-choice questions']]);
     // With no gemini record, the Decisions API takes GEMINI_API_KEY: still listed, and every fact unknown.
     const [only] = companiesFrom({ providers: [], env: { GEMINI_API_KEY: 'k' } });
-    assert.deepStrictEqual([only.company, only.models, only.says], ['Google Gemini', ['gemini-decision-1'], 'We don\'t know if it keeps what you send or trains on it.']);
+    assert.deepStrictEqual([only.company, only.models, only.says], ['Google', ['gemini-decision-1'], 'We don\'t know if it keeps what you send or trains on it.']);
     assert.deepStrictEqual(companiesFrom({ providers: [], env: {} }), []);
 });
 
@@ -160,6 +162,93 @@ t.test('the merged reading does not depend on which record was read first', () =
     assert.strictEqual(says([short, year]), 'Keeps what you send, and does not train on it.', 'a year beside "a short time" is not a short time');
     assert.strictEqual(says([year, short]), says([short, year]));
     assert.strictEqual(says([short, rec('twin-short2', { trains: false, retention: 'limited' })]), 'Keeps what you send for a short time, and does not train on it.');
+});
+
+// A catalogued record as the registry keeps it: on, with its key, and the catalogue's own facts.
+const catalogued = (key, extra = {}) => {
+    const p = pool.byKey.get(key);
+    return { key, display_name: p.display_name, kind: p.kind, status: 'active', auth_mode: 'none', capabilities: p.capabilities,
+        default_model: p.default_model || null, metadata: { data_policy: p.data_policy, privacy: p.privacy }, ...extra };
+};
+const voice = (key, display_name) => ({ key, display_name, kind: key, status: 'active', auth_mode: 'none', capabilities: ['speak'], default_model: `${key}-voice`, metadata: {} });
+
+t.test('company names, not record names: one line per company', () => {
+    const list = companiesFrom({ providers: [
+        catalogued('gemini'), voice('gemini-tts', 'Gemini voices'), voice('google-tts', 'Google Cloud Text-to-Speech'),
+        { ...catalogued('gemini', { key: 'shared', display_name: 'shared' }), metadata: { provider_name: 'google' } },
+        catalogued('openrouter'), catalogued('cloudflare'), voice('polly', 'Amazon Polly'),
+        { key: 'clip', display_name: 'CLIP on the shared node (Link)', kind: 'machine-embed', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', capabilities: ['embed_image'], default_model: 'clip-vit-b-32', metadata: {} },
+        { key: 'clip2', display_name: 'CLIP on Sam\'s node (Link)', kind: 'machine-embed', status: 'active', auth_mode: 'none', provider_access: 'UNVERIFIED', capabilities: ['embed_image'], default_model: 'clip-sam', metadata: {} },
+    ], env: {} });
+    assert.deepStrictEqual(list.map((c) => c.company), ['Amazon', 'Cloudflare', 'Community machines', 'Google', 'OpenRouter', 'OpenVibe (its own machines)']);
+    const by = new Map(list.map((c) => [c.company, c]));
+    assert.deepStrictEqual(by.get('Google').models, ['gemini-tts-voice', 'google-tts-voice']);
+    assert.deepStrictEqual(by.get('Google').uses, ['chat and writing', 'matching search', 'reading aloud', 'reading pictures'], 'the Gemini key, its voices, Cloud voices and a shared key that resolves to Google');
+    assert.strictEqual(by.get('Google').id, 'google');
+    assert.deepStrictEqual([by.get('Amazon').uses, by.get('Amazon').models], [['reading aloud'], ['polly-voice']]);
+    assert.deepStrictEqual(by.get('OpenVibe (its own machines)').models, ['clip-vit-b-32'], 'CLIP on OpenVibe\'s own node is one of our machines');
+    assert.deepStrictEqual([by.get('Community machines').models, by.get('Community machines').uses], [['clip-sam'], ['matching pictures']], 'one on a person\'s node is a community machine');
+    for (const c of list.filter((x) => !['own', 'community'].includes(x.id))) assert.ok(!/\(|CLIP|voices|Polly|Workers AI/.test(c.company), `${c.company}: a company's name`);
+});
+
+t.test('a record with no model rows gets its use in plain words, or leaves the list when nothing can send it work', () => {
+    const list = companiesFrom({ providers: [
+        catalogued('deepgram'), catalogued('exa'), catalogued('tavily'), catalogued('voyage'),
+        { key: 'quiet-tools', display_name: 'Tools Only', kind: 'openai', status: 'active', auth_mode: 'none', capabilities: ['json', 'tools'], metadata: {} },
+    ], env: {} });
+    const uses = Object.fromEntries(list.map((c) => [c.company, c.uses]));
+    assert.deepStrictEqual(uses, {
+        Deepgram: ['speech to text'], Exa: ['searching the web'], Tavily: ['searching the web'],
+        'Voyage AI': ['matching search', 'ranking search results'],
+    }, 'and the record that can do nothing on its own is not listed');
+});
+
+t.test('what the companies\' own pages answer, read 12-23, with the page; what they do not say stays unknown', () => {
+    const by = new Map(companiesFrom({ providers: [catalogued('anthropic'), catalogued('deepseek'), catalogued('cloudflare')], env: {} }).map((c) => [c.company, c]));
+    const a = by.get('Anthropic');
+    assert.deepStrictEqual([a.says, a.keeps, a.trains.answer, a.checked_on, a.policy_url], ['Keeps what you send for 30 days, and does not train on it.',
+        { answer: 'yes', days: 30, source: 'https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data' }, 'no', '2026-12-23', 'https://www.anthropic.com/legal/commercial-terms']);
+    const d = by.get('DeepSeek');
+    assert.deepStrictEqual([d.says, d.region, d.keeps.answer, d.trains, d.checked_on], ['Keeps what you send, and trains on it. It keeps it in China.', 'china', 'yes',
+        { answer: 'yes', source: 'https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html' }, '2026-12-23']);
+    const c = by.get('Cloudflare');
+    assert.deepStrictEqual([c.says, c.label, c.keeps.source, c.checked_on], ['Keeps nothing you send, and does not train on it.', 'anonymized',
+        'https://developers.cloudflare.com/workers-ai/platform/data-usage/', '2026-12-23'], 'Workers AI\'s own model; the router\'s label is unchanged');
+    // A model Cloudflare passes on to its maker is not covered by Workers AI's page: the whole line goes back to unknown.
+    const gateway = companiesFrom({ providers: [catalogued('cloudflare')], env: {}, models: [
+        { provider_key: 'cloudflare', model_key: '@cf/black-forest-labs/flux-1-schnell', display_name: 'FLUX.1 schnell', type: 'image', status: 'active' },
+        { provider_key: 'cloudflare', model_key: 'google/nano-banana', display_name: 'Nano Banana', type: 'image', status: 'active' },
+    ] })[0];
+    assert.deepStrictEqual([gateway.company, gateway.says, gateway.models], ['Cloudflare', 'We don\'t know if it keeps what you send or trains on it.', ['FLUX.1 schnell', 'Nano Banana']]);
+    // Half known: what the page says is said, and only the other half is "we don't know".
+    const half = (data_policy) => companiesFrom({ providers: [{ key: 'half', display_name: 'Half Co', kind: 'openai', status: 'active', auth_mode: 'none', capabilities: ['chat'], metadata: { data_policy } }], env: {} })[0];
+    assert.strictEqual(half({ trains: false }).says, 'We don\'t know if it keeps what you send, and does not train on it.');
+    assert.deepStrictEqual([half({ region: 'singapore' }).says, half({ trains: true, region: 'china' }).says], ['We don\'t know if it keeps what you send or trains on it.', 'We don\'t know if it keeps what you send, and trains on it.'], 'a place is named only when it is said to be kept');
+    assert.deepStrictEqual([half({ retention_days: 30, region: 'eu' }).says, half({ retention_days: 30 }).trains.answer], ['Keeps what you send for 30 days, and we don\'t know if it trains on it. It keeps it in the European Union.', 'unknown']);
+});
+
+t.test('rows made before this change get the reading: the key\'s own DeepSeek row, and a Setup row holding the old placeholder', async () => {
+    const r = await get();
+    assert.strictEqual(named(r, 'DeepSeek').says, 'Keeps what you send, and trains on it. It keeps it in China.', 'the row DEEPSEEK_API_KEY seeds carries it');
+    // Setup made these rows the owner's (origin admin) while they held the catalogue's placeholder.
+    const placeholder = { trains: null, training: null, retention: null, retention_days: null, region: null, anonymized: null, trust: null, checked: '2026-11-10' };
+    const own = { trains: false, training: false, retention: 'none', checked: '2026-12-01' };
+    const rows = new Map([
+        ['anthropic', { ...catalogued('anthropic'), origin: 'admin', metadata: { data_policy: placeholder, privacy: { label: 'anonymized', wording: 'not verified', checked: '2026-11-10' } } }],
+        ['cloudflare', { ...catalogued('cloudflare'), origin: 'admin', metadata: { data_policy: own, privacy: { label: 'private', wording: 'the owner\'s own', checked: '2026-12-01' } } }],
+    ]);
+    const registry = {
+        listProviders: async () => [...rows.values()], listModels: async () => [],
+        getProvider: async (key) => rows.get(key) || null, getModel: async () => null,
+        upsertProvider: async (row, o) => rows.set(row.key, { ...(rows.get(row.key) || {}), ...row, origin: o.origin }),
+        upsertModel: async () => {},
+    };
+    await poolSeed.seedPoolProviders({ registry, env: {} });
+    const [a] = companiesFrom({ providers: [rows.get('anthropic')], env: {} });
+    assert.deepStrictEqual([a.says, rows.get('anthropic').origin], ['Keeps what you send for 30 days, and does not train on it.', 'admin']);
+    assert.match(a.wording, /within 30 days/);
+    const kept = rows.get('cloudflare').metadata;
+    assert.deepStrictEqual([kept.data_policy, kept.privacy], [own, { label: 'private', wording: 'the owner\'s own', checked: '2026-12-01' }], 'an owner\'s own reading stays');
 });
 
 t.test('stop', async () => { await h.stop(); });
