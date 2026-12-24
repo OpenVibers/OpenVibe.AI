@@ -13,6 +13,7 @@
 const assert = require('assert');
 const { boot, request, token, suite, ALL, fixedClock } = require('./helpers');
 const { dayWindow, createKeyDayLimit } = require('../server/key-day-limit');
+const { createDb } = require('openvibe-sdk/db');
 
 const t = suite('key-day-limit');
 const KEY = 'ef'.repeat(32);
@@ -317,12 +318,20 @@ t.test('an answer whose request-log row could not be written still counts agains
     assert.strictEqual((await run('kim')).body.run.status, 'succeeded');   // $1, logged
     // The next answer's log row is refused by the database; the provider has charged for it all the same.
     const spendKey = `byo:self:${people.kim}:openai`;
-    await h.db.exec(`ALTER TABLE requests ADD CONSTRAINT kdl_log_fails CHECK (provider_key <> '${spendKey}' OR status <> 'ok') NOT VALID`);
+    // The constraint is DDL: on PostgreSQL the service role may not alter its tables, so the table's owner adds it
+    // (PGlite has one role, the owner, and no direct URL).
+    const { directUrl } = h.testdb;
+    const schema = directUrl ? createDb({ url: directUrl, service: 'kdl-fault-fixture', max: 1 }) : h.db;
     let r;
     try {
-        r = await run('kim');
+        await schema.exec(`ALTER TABLE requests ADD CONSTRAINT kdl_log_fails CHECK (provider_key <> '${spendKey}' OR status <> 'ok') NOT VALID`);
+        try {
+            r = await run('kim');
+        } finally {
+            await schema.exec('ALTER TABLE requests DROP CONSTRAINT kdl_log_fails');
+        }
     } finally {
-        await h.db.exec('ALTER TABLE requests DROP CONSTRAINT kdl_log_fails');
+        if (schema !== h.db) await schema.close();
     }
     assert.strictEqual(r.body.run.status, 'succeeded', 'the answer the provider gave is still the run\'s');
     assert.ok(logs.some((l) => /the request log has no row for an answer on a person's openai key with a daily limit/.test(l)), 'the lost row is said in the log');
