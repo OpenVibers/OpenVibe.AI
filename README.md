@@ -174,6 +174,9 @@ key fail; provider configuration (an active provider without its credentials, or
 circuit) degrades it. `/metrics` (openvibe-shared/metrics) carries golden signals by route template,
 `ai_runs{state="queued"|"running"}`, `ai_provider_circuit{provider,state}` and the measured
 `ai_provider_circuit_open{provider,model,class}` and `ai_provider_failures_total{provider,class}`.
+`ai_routing_usage_reads_total{kind,result}` and `ai_routing_usage_rereads_total{kind,within}` count the router's
+usage reads since start and how many a usage cache of 1, 5, 15 or 60 s would have skipped, so
+`AI_ROUTING_USAGE_CACHE_MS` can be chosen from real traffic.
 
 Each HTTP request is aggregated by route template, method and status class, never by raw URL; `/shared`
 files, static assets, health, readiness and `/metrics` are not counted. Once a minute one `http.request`
@@ -1046,6 +1049,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Every provider error shape maps to balance/auth/rate_limit/transient/request; per-offer circuits, 30 s doubling backoff, persistence, key reset, catalogue status and the owner alert | `test/provider-circuits.test.js` |
 | An alias's routing plan (`GET /api/v1/admin/console/aliases/:alias/route`): the order and why, no provider request, no table changed (incumbents, metrics, circuits, request log, usage, runs), a dry-run evidence decision equal to the real one, the real call answering from the plan's first eligible offer, staff only | `test/explain-route.test.js` |
 | Hourly DeepSeek balance gauge, no key in logs, off under a drill | `test/provider-balance.test.js` |
+| Routing's usage reads are counted, with the reads a 1/5/15/60 s usage cache would have skipped (same provider and period, no run recorded since or during, failures apart), cache on or off | `test/routing-usage-repeats.test.js` |
 | Run receipts and their sign-in pages send one minified inline stylesheet whose CSP hash covers the bytes sent, under a size budget, with no inline script; the minifier keeps the source on an error | `test/console-inline-size.test.js` |
 | Quotas refuse with 429 + Retry-After **before** any provider call; per-service, attribution, cost caps | `test/quota.test.js` |
 | Free allowance: free up to the card's allowance then fully priced, reset per day/month (never for `none`), per subject, never past the cap under concurrent claims, absent at 0 | `test/free-allowance.test.js` |
