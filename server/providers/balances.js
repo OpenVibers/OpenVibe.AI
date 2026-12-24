@@ -22,11 +22,14 @@
  *
  * A read whose total is missing (null, '' or absent) is 'unavailable', never a verified $0; a real 0 stays a read. An
  * estimate made before the account's key was linked again, counting credits recorded before that link (the former
- * account's), older than two credit checks, or with recorded credits expired since it was made is 'stale' (no number). A
+ * account's), for a key whose link time nothing records (the vault could not say, or an env: key this process never saw
+ * change), older than two credit checks, or with recorded credits expired since it was made is 'stale' (no number). A
  * read counts only for the key still linked when its answer comes: kept for that key alone, and an answer that comes
  * after a relink is dropped, so a relink never shows the former account's balance. Only current linked accounts are
  * listed: active, with a key, each key once; among a key's provider rows the best current evidence is shown (a current
  * estimate before a stale one, the newest first).
+ * A look-up that fails says so ('unavailable', no number): a failed provider look-up is not "not set up", and a failed
+ * listing of the other accounts is one row saying they could not be listed, never an empty list.
  *
  * Read-only: nothing here tops up, buys or changes a setting.
  *
@@ -129,11 +132,15 @@ function createProviderBalances({ registry, creditGrants = null, vault = null, e
         const reader = READERS[key];
         const at = new Date(clock.now()).toISOString();
         const base = { provider: key, name: reader.name, currency: 'USD', balance: null, gift: null, paid: null, state: 'unread', basis: 'unread', checked_at: at };
+        // A look-up that failed is not "not set up": it says so, shows no number and keeps nothing.
         const current = async () => {
-            const p = await registry.getProvider(key).catch(() => null);
-            return { p, secret: eligible(p) ? providerSecret(p, env) : '' };
+            let p;
+            try { p = await registry.getProvider(key); } catch { return { failed: true, p: null, secret: '' }; }
+            return { failed: false, p, secret: eligible(p) ? providerSecret(p, env) : '' };
         };
-        const { p, secret } = await current();
+        const unchecked = { ...base, state: 'unavailable', basis: 'unread', note: 'Could not check this account here' };
+        const { failed, p, secret } = await current();
+        if (failed) return unchecked;
         // Unlinked or turned off: whatever was read with the former key is gone, so linking again never shows the former
         // balance, and a turned-off account's key is not sent.
         if (!p) { kept.delete(key); return { ...base, state: 'not_set_up', basis: 'unread', note: 'Not set up here' }; }
@@ -158,6 +165,7 @@ function createProviderBalances({ registry, creditGrants = null, vault = null, e
         // The answer belongs to the key it was asked with: if another key was linked (or the key removed) while it was
         // on its way, it is the former account's, so it is neither shown nor kept.
         const after = await current();
+        if (after.failed) return unchecked;
         if (!after.secret || fingerprint(after.secret) !== fp) {
             return { ...base, state: 'stale', basis: 'unread', note: 'Linked again while it was read: no read yet for this key' };
         }
@@ -171,14 +179,19 @@ function createProviderBalances({ registry, creditGrants = null, vault = null, e
         const seen = links.get(p.key);
         if (!seen || seen.fp !== fp) links.set(p.key, { fp, since: seen ? clock.now() : 0 });
     }
-    /** null when the key is the vault's and the vault could not say when it was linked: then nothing binds an estimate. */
+    /**
+     * null when nothing can say when the key now in use was linked, and then nothing binds an estimate: the vault could not
+     * answer, or the key is not the vault's (an env: key) and this process never saw it change. An env key is the same for
+     * the whole life of a process, but the key the process before it had, which the credits may have been recorded for, is
+     * known nowhere.
+     */
     function linkedAt(p, since) {
-        let at = links.has(p.key) ? links.get(p.key).since : 0;
+        const seen = links.has(p.key) ? links.get(p.key).since : 0;
         const from = vaultName(p);
-        if (from && since === null) return null;
-        const set = from && since && since.get(from) ? Date.parse(since.get(from)) : NaN;
-        if (Number.isFinite(set)) at = Math.max(at, set);
-        return at;
+        if (!from) return seen > 0 ? seen : null;
+        if (since === null) return null;
+        const set = since.get(from) ? Date.parse(since.get(from)) : NaN;
+        return Number.isFinite(set) ? Math.max(seen, set) : null;
     }
     /**
      * The linked accounts with no balance read, one row an account: an active provider with a key, not one whose key a
@@ -187,8 +200,13 @@ function createProviderBalances({ registry, creditGrants = null, vault = null, e
      * with the best current evidence speaks for it: a current estimate before a stale one, the newest of each first.
      */
     async function others() {
-        const providers = registry.listProviders ? await registry.listProviders().catch(() => []) : [];
+        // A failed listing is not "no other accounts": it throws, and list() says the rest could not be listed.
+        const providers = registry.listProviders ? await registry.listProviders() : [];
         const estimates = new Map((creditGrants && creditGrants.values ? creditGrants.values() : []).filter((v) => v && v.provider).map((v) => [v.provider, v]));
+        const keyed = () => providers.filter((p) => p && !READERS[p.key] && eligible(p)).map((p) => [p, providerSecret(p, env)]).filter(([, s]) => s);
+        // The keys in use before the link times are asked for: one linked while the vault answers is then seen as a
+        // relink (track), never bound to the link time of the key the answer was about.
+        for (const [p, s] of keyed()) track(p, fingerprint(s));
         // A failed look-up is not "never linked again": the vault's accounts then show no estimate (linkedAt null).
         const since = vault && vault.linkedSince ? await vault.linkedSince().catch((err) => {
             log.warn && log.warn(`[balances] key link times: ${String(err && err.message || err).slice(0, 80)}`);
@@ -202,10 +220,7 @@ function createProviderBalances({ registry, creditGrants = null, vault = null, e
             if (s) covered.add(fingerprint(s));
         }
         const accounts = new Map();  // key fingerprint → the account's provider rows, in the registry's order
-        for (const p of providers) {
-            if (!p || READERS[p.key] || !eligible(p)) continue;
-            const s = providerSecret(p, env);
-            if (!s) continue;
+        for (const [p, s] of keyed()) {
             const fp = fingerprint(s);
             track(p, fp);
             if (covered.has(fp)) continue;
@@ -232,8 +247,12 @@ function createProviderBalances({ registry, creditGrants = null, vault = null, e
     }
     async function list() {
         const read = await Promise.all(Object.keys(READERS).map(readOne));
-        let rest = [];
-        try { rest = await others(); } catch (err) { log.warn && log.warn(`[balances] others: ${String(err && err.message || err).slice(0, 80)}`); }
+        let rest;
+        try { rest = await others(); } catch (err) {
+            log.warn && log.warn(`[balances] others: ${String(err && err.message || err).slice(0, 80)}`);
+            rest = [{ provider: null, name: 'Your other accounts', currency: 'USD', balance: null, gift: null, paid: null, state: 'unavailable', basis: 'unread',
+                note: 'Could not be listed right now', checked_at: new Date(clock.now()).toISOString() }];
+        }
         return [...read, ...rest];
     }
     return { list, readers: Object.keys(READERS) };
