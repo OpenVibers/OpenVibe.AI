@@ -1951,6 +1951,38 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         }
     }
 
+    /**
+     * What one answer on a person's own key cost the key, for its request-log row and so its daily limit (the run's own
+     * cost is not this: see executeWithCredential). A model AI_PRICING_JSON prices keeps that price, as before. Any other
+     * model (12-24, change list 14: a limited key must not spend uncounted): the cost the provider's answer reported
+     * (OpenRouter's usage.cost), else the catalog's price for that model at that provider (its models row as typed: no
+     * markup, no override), only when the key reaches that provider's own host; else 0, which the key's daily limit
+     * still counts at the standard rates (server/key-day-limit.js). A catalog that cannot be read is logged and leaves 0.
+     */
+    async function ownKeyCost(cred, operation, models, usage, reported) {
+        const names = [...new Set(models.filter(Boolean))];
+        const answered = names[0] || null;
+        if (rates.tableEntry((config.pricing || {}).table, answered)) {
+            return rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: answered, pricing: config.pricing, flat: false }), usage);
+        }
+        if (reported != null) return reported;
+        if (operation === 'image') return 0;   // a picture is not priced per token: never guessed from a token card
+        try {
+            const p = await registry.getProvider(cred.provider);
+            const host = (u) => { try { return new URL(u).host.toLowerCase(); } catch { return null; } };
+            if (!p || !p.base_url || !cred.base_url || host(p.base_url) !== host(cred.base_url)) return 0;
+            for (const name of names) {
+                const row = await registry.getModel(p.key, name);
+                if (row && row.cost && Number.isFinite(row.cost.in_per_mtok) && Number.isFinite(row.cost.out_per_mtok)) {
+                    return rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: name, row }), usage);
+                }
+            }
+        } catch (err) {
+            log.warn(`[ai] the catalog price of an answer on a person's ${cred.provider} key could not be read: ${err && err.message}`);
+        }
+        return 0;
+    }
+
     async function executeWithCredential(cred, operation, req, ctx = {}) {
         if (cred.provider === 'link') return await executeOnMachine(cred, operation, req, ctx);
         // Text operations are all chat completions on the person's provider (templated workflows use generate).
@@ -2011,12 +2043,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             try {
                 const result = await call({ ...req, ...(onDelta ? { onDelta } : {}), model, signal: ctx.signal, timeoutMs });
                 const usage = result.usage || { input: 0, output: 0, cached: 0 };
+                // The run's cost stays what it was (AI_PRICING_JSON only): the Setup page's monthly caps, an Exchange key's
+                // monthly cap and the supply report read it as what OpenVibe spent, and an own key's answer costs OpenVibe
+                // nothing. What the key spent (keyCost) goes on the key's request-log row, which its daily limit reads.
                 const cost = rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: result.model || model, pricing: config.pricing, flat: false }), usage);
+                const keyCost = await ownKeyCost(cred, operation, [result.model, model], usage, usage.reported_usd ?? null);
                 const latency = Date.now() - t0;
-                charge = { model: result.model || model, cost, tokensIn: usage.input || 0, tokensOut: usage.output || 0 };
+                charge = { model: result.model || model, cost: keyCost, tokensIn: usage.input || 0, tokensOut: usage.output || 0 };
                 if (ctx.logRequest) {
                     logged = ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0,
-                        tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: cost, latency_ms: latency });
+                        tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: keyCost, latency_ms: latency });
                 }
                 return { result, provider: cred.providerKey, providerKind: cred.provider, model: result.model || model, fallbackUsed: false, usage, cost, latencyMs: latency, synthetic: false, tried: [],
                     startedAt: t0, explain: { ...explain, selected: `${cred.provider}/${result.model || model}`, openvibe: ownFacts } };
