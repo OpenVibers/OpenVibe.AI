@@ -14,6 +14,7 @@ const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
 const { inputOf: checkSearch } = require('./multi');
 const { inputOf: checkContents } = require('./contents');
+const { settledCharge } = require('./late-read');   // a search's charge once the paid work it gave up on has ended
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 const notFound = (id) => new AiError(404, 'search.batch_not_found', `no batch ${String(id).slice(0, 40)}`);
@@ -141,10 +142,10 @@ function createBatches({ db, search, keys = null, now = () => Date.now(), log = 
                 if (kind === 'web' && !body.depth) body.depth = 'instant';
                 out = kind === 'contents' ? await search.contents({ ...body, max_cost_usd: 0 }, { subject: batch.owner_subject }) : await search.search('web', body, { subject: batch.owner_subject });
             }
-            cost = Number(out[CHARGE]) || 0;
+            cost = await settledCharge(out, CHARGE);
         } catch (err) {
             error = (err && err.message) ? String(err.message).slice(0, 300) : 'the request failed';
-            if (err && err[CHARGE] != null) cost = Number(err[CHARGE]) || 0;
+            if (err && err[CHARGE] != null) cost = await settledCharge(err, CHARGE);
         } finally {
             if (hold) await hold.settle({ cost_usd: cost }).catch((e) => log.warn(`[batches] settle ${batch.id}: ${e.message}`));
         }

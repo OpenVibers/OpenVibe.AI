@@ -30,6 +30,15 @@ function describeAbort(err, signal, timeoutMs) {
 /** Who is asking. Node's own "node" is refused by some (Featherless answers it 404 "Gone." with a good key, 2026-12-07). */
 const AGENT = 'OpenVibe.AI/0.1 (+https://ai.openvibe.services)';
 
+/** What says that a request never left: no address, no route, no connection. Nothing was asked, so nothing can be billed. */
+const NEVER_SENT = /^(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EADDRNOTAVAIL|ERR_INVALID_URL|UND_ERR_CONNECT_TIMEOUT)$/;
+/** A line that broke, as this service's error; notSent when the request certainly never left (else it may still be billed). */
+function unreachable(err, what = 'connection failed') {
+    const e = new ProviderError(`${what}: ${err && err.message}`, { code: 'provider.unreachable' });
+    if (NEVER_SENT.test(String((err && err.cause && err.cause.code) || (err && err.code) || ''))) e.notSent = true;
+    return e;
+}
+
 async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, physical = null } = {}) {
     const bytes = JSON.stringify(body);
     // The guarded caller owns a ticket for this exact body, never for a logical adapter invocation.
@@ -41,10 +50,10 @@ async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchIm
             res = await fetchImpl(url, { method: 'POST', headers: { 'User-Agent': AGENT, 'Content-Type': 'application/json', ...headers }, body: bytes,
                 signal: deadline(signal, timeoutMs), ...(physical ? { redirect: 'error' } : {}) });
         } catch (e) {
-            throw describeAbort(e, signal, timeoutMs) || new ProviderError(`connection failed: ${e.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(e, signal, timeoutMs) || unreachable(e);
         }
         try { text = await res.text(); } catch (e) {
-            throw describeAbort(e, signal, timeoutMs) || new ProviderError(`read failed: ${e.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(e, signal, timeoutMs) || unreachable(e, 'read failed');
         }
         try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
         if (!res.ok) {
@@ -69,11 +78,11 @@ async function getJson(url, headers = {}, { signal, timeoutMs = 30000, fetchImpl
     try {
         res = await fetchImpl(url, { method: 'GET', headers: { 'User-Agent': AGENT, Accept: 'application/json', ...headers }, signal: deadline(signal, timeoutMs) });
     } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+        throw describeAbort(err, signal, timeoutMs) || unreachable(err);
     }
     let text;
     try { text = await res.text(); } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || new ProviderError(`read failed: ${err.message}`, { code: 'provider.unreachable' });
+        throw describeAbort(err, signal, timeoutMs) || unreachable(err, 'read failed');
     }
     let j = {};
     try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
@@ -140,6 +149,6 @@ function schemaInstruction(json) {
     return `Answer with one JSON object that matches this JSON Schema exactly: every required property present, no other properties, and the types and limits it gives.\n${text}`;
 }
 
-module.exports = {
+module.exports = { unreachable,
     AGENT,
     schemaInstruction, ProviderError, deadline, describeAbort, postJson, getJson, retryable, approxTokens, estimateUsage, sleep, insufficientBalance };
