@@ -13,7 +13,9 @@
  * A model is matched by its catalog slug ("<org>/<model>"). An open model follows its license, so the terms of a
  * company's own service (`served_by`: its provider keys) hold only for a model every offer of which that service runs;
  * the same model run by another company is "Not checked yet" until its license is read. A closed model's company rules
- * hold wherever it is offered, except for a model marked open, which needs an entry for its license (`open`).
+ * hold wherever it is offered, except for a model marked open and for the company's own open models (`open_models`:
+ * OpenAI's gpt-oss and Whisper), which hold only on the company's own service (`served_by`) until their license is read.
+ * Model sync never marks a row open_weights, so an open model is known by its slug here, not by that mark alone.
  */
 const NOT_CHECKED = 'Not checked yet';
 const DAY_MS = 86400000;
@@ -48,7 +50,7 @@ const LLAMA_NOT = (use) => [r('Not for military, warfare, nuclear or spying uses
 
 /** The companies' rules. `pages` are the company's own sites: a line's page must be on one of them. */
 const COMPANIES = [
-    { id: 'openai', company: 'OpenAI', pages: ['openai.com'], match: /^openai\/(?!gpt-oss)/,
+    { id: 'openai', company: 'OpenAI', pages: ['openai.com'], match: /^openai\//, open_models: /^openai\/(gpt-oss|whisper)/, served_by: ['openai'],
         age: r('13 or older; under 18 only with a parent\'s or guardian\'s permission.', P.openaiTerms),
         places: r('Only from the countries and territories on its list.', P.openaiCountries),
         business: r('Its API is under its business terms, for businesses and developers.', P.openaiTerms),
@@ -134,7 +136,8 @@ function checkRule(line, pages, where, now = Date.now()) {
 function checkTable(table, now = Date.now()) {
     const ids = new Set();
     for (const c of table) {
-        if (!c || typeof c.id !== 'string' || ids.has(c.id) || !(c.match instanceof RegExp) || !Array.isArray(c.pages) || !c.pages.length) {
+        if (!c || typeof c.id !== 'string' || ids.has(c.id) || !(c.match instanceof RegExp) || !Array.isArray(c.pages) || !c.pages.length
+            || (c.open_models != null && (!(c.open_models instanceof RegExp) || !Array.isArray(c.served_by) || !c.served_by.length))) {
             throw new Error(`company rules: ${c && c.id} is not a whole entry`);
         }
         ids.add(c.id);
@@ -156,17 +159,21 @@ function keyOf(open) {
 }
 
 /** Do this company's rules hold for this model, as it is offered here? */
-function holds(c, openWeights, providers) {
+function holds(c, slug, openWeights, providers) {
     if (c.open) return true;
-    if (c.served_by) return providers.length > 0 && providers.every((p) => c.served_by.includes(p));
-    return !openWeights;
+    const ownService = Array.isArray(c.served_by) && providers.length > 0 && providers.every((p) => c.served_by.includes(p));
+    // Every model of the company is open (DeepSeek, Mistral, MiniMax): its service terms hold only on its service.
+    if (c.served_by && !c.open_models) return ownService;
+    // A closed company's open model (by its slug, or a row marked open): another company runs it under its license.
+    if (openWeights || (c.open_models && c.open_models.test(slug))) return ownService;
+    return true;
 }
 
 /** A model's rules, by its catalog slug and the providers of its offers. A company nobody has read: "Not checked yet". */
 function rulesFor({ slug, open_weights: openWeights = false, providers = [] } = {}, table = COMPANIES) {
     const s = String(slug || '').toLowerCase();
     const c = table.find((x) => x.match.test(s)) || null;
-    const entry = c && holds(c, Boolean(openWeights), providers) ? c : null;
+    const entry = c && holds(c, s, Boolean(openWeights), providers) ? c : null;
     return {
         company: entry ? entry.company : null,
         age: copy(entry && entry.age), places: copy(entry && entry.places), business: copy(entry && entry.business),

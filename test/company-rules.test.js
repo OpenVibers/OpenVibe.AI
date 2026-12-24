@@ -37,6 +37,7 @@ t.test('a rule without a page, a day, or a page of the company\'s own is refused
     assert.throws(() => checkTable([entry({ may_not: [lineOf({ read_on: '2027-03-01' })] })], Date.parse('2026-12-24T00:00:00Z')), /has no day/);
     assert.throws(() => checkTable([entry({ may_not: [lineOf({ says: ' ' })] })]), /says nothing/);
     assert.throws(() => checkTable([entry(), entry()]), /not a whole entry/, 'one entry per company id');
+    assert.throws(() => checkTable([entry({ open_models: /^acme\/open/ })]), /not a whole entry/, 'an open model needs the service its terms hold on');
     assert.doesNotThrow(() => checkTable([entry({ pages: ['huggingface.co/Acme/'], age: lineOf({ source: 'https://huggingface.co/Acme/m/blob/main/LICENSE' }), may_not: [] })]));
     assert.throws(() => checkTable([entry({ pages: ['huggingface.co/Acme/'], may_not: [lineOf({ source: 'https://huggingface.co/Other/m' })] })]), /has no page/);
 });
@@ -67,6 +68,22 @@ t.test('a service\'s terms hold only where that company runs it; an open model f
     assert.strictEqual(rulesFor({ slug: 'meta-llama/llama-3.1-8b-instruct', providers: ['groq'] }).company, null, 'Llama 3.1\'s license was not read');
 });
 
+t.test('a closed company\'s open model run by another company is not under that company\'s service terms', () => {
+    // Whisper's weights are open (MIT): Together or a GPU host running "openai/whisper-large-v3" is not OpenAI's API,
+    // and model sync never marks such a row open_weights, so the slug alone must not bring OpenAI's terms.
+    for (const providers of [['together'], ['openai', 'together'], []]) {
+        const w = rulesFor({ slug: 'openai/whisper-large-v3', providers });
+        assert.strictEqual(w.company, null, providers.join(','));
+        assert.deepStrictEqual(w.age, NC);
+        assert.deepStrictEqual(w.may_not, [NC]);
+    }
+    assert.strictEqual(rulesFor({ slug: 'openai/gpt-oss-120b', providers: ['cerebras'] }).company, null);
+    assert.strictEqual(rulesFor({ slug: 'openai/gpt-oss-120b', open_weights: true, providers: ['gpu.runpod'] }).company, null);
+    // On OpenAI's own API the same model is OpenAI's service, and its terms hold; a closed model holds wherever it is offered.
+    assert.strictEqual(rulesFor({ slug: 'openai/whisper-1', providers: ['openai'] }).company, 'OpenAI');
+    assert.strictEqual(rulesFor({ slug: 'openai/gpt-4o', providers: ['openrouter'] }).company, 'OpenAI');
+});
+
 t.test('boot', async () => {
     h = await boot({ env: { AI_STUB_FALLBACK: 'false', DEEPSEEK_KEY: 'test-deepseek-key', DEEPSEEK_API_KEY: 'test-deepseek-key', ACME_LAB_KEY: 'test-acme-key' } });
 });
@@ -82,6 +99,8 @@ t.test('the models API gives each model its company\'s rules', async () => {
         base_url: 'https://api.acmelab.test', capabilities: ['chat'], provider_access: 'AUTHORIZED_WHOLESALE',
     });
     await h.registry.upsertModel({ provider_key: 'acmelab', model_key: 'acme-one', type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2 } });
+    // An open OpenAI model as model sync lists it from another company's /models (no open_weights mark).
+    await h.registry.upsertModel({ provider_key: 'acmelab', model_key: 'openai/whisper-large-v3', type: 'stt', cost: { in_per_mtok: 1, out_per_mtok: 1 } });
 
     const ds = await request(h.base, 'GET', '/api/v1/exchange/models/deepseek/deepseek-chat');
     assert.strictEqual(ds.status, 200, ds.text);
@@ -93,6 +112,12 @@ t.test('the models API gives each model its company\'s rules', async () => {
     assert.strictEqual(acme.status, 200, acme.text);
     assert.strictEqual(acme.body.rules.company, null);
     assert.deepStrictEqual(acme.body.rules.may_not, [NC]);
+
+    const whisper = await request(h.base, 'GET', '/api/v1/exchange/models/openai/whisper-large-v3');
+    assert.strictEqual(whisper.status, 200, whisper.text);
+    assert.strictEqual(whisper.body.rules.company, null, 'Acme Lab runs Whisper\'s open weights: OpenAI\'s API terms are not its rules');
+    assert.deepStrictEqual(whisper.body.rules.places, NC);
+    assert.deepStrictEqual(whisper.body.rules.may_not, [NC]);
 
     const list = await request(h.base, 'GET', '/api/v1/exchange/catalog');
     assert.strictEqual(list.status, 200, list.text);
