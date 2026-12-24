@@ -60,12 +60,20 @@ const { tokensAbout } = require('./spend-cap');
 const usageParser = require('./usage');
 /**
  * The first-answer limit (server/providers/slow-offers.js): aborts the attempt after `ms` unless cleared, which the first
- * streamed delta does. The caller's own signal still cancels it. → { signal, fired, clear() }
+ * streamed delta does. The caller's own signal still cancels it. `stillCut()` is asked again when the limit is reached:
+ * what was true when the call started (the next model had a free slot) may not be now, and then the attempt keeps its
+ * whole time rather than be cut for a model that would be skipped. → { signal, fired, clear() }
  */
-function firstAnswerCut(ms, outer) {
+function firstAnswerCut(ms, outer, stillCut = null) {
     const ctl = new AbortController();
-    const cut = { fired: false, signal: outer ? AbortSignal.any([outer, ctl.signal]) : ctl.signal, clear: () => clearTimeout(timer) };
-    const timer = setTimeout(() => { cut.fired = true; ctl.abort(); }, ms);
+    let cleared = false;
+    const cut = { fired: false, signal: outer ? AbortSignal.any([outer, ctl.signal]) : ctl.signal, clear: () => { cleared = true; clearTimeout(timer); } };
+    const timer = setTimeout(async () => {
+        const go = typeof stillCut === 'function' ? await Promise.resolve().then(stillCut).catch(() => false) : true;
+        if (!go || cleared) return;
+        cut.fired = true;
+        ctl.abort();
+    }, ms);
     if (timer.unref) timer.unref();
     return cut;
 }
@@ -2541,6 +2549,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // A route that outlasts the provider's timeout (an image, space.build, wiki.write) takes its time by design.
         const quick = operation !== 'image' && !(route.options && route.options.outlast_provider_timeout);
         const personWaits = quick && latencyClass === latency.DEFAULT && !exact;
+        // The request's own hook (ctx.onRoute) is asked inside the attempt and may refuse a paid offer: a Balance hold that
+        // cannot be extended, a spend cap's over_budget. It holds money, so it cannot be asked ahead: a paid offer under a
+        // hook that may refuse is not one that can take the run. A hook that never refuses says so (mayRefuse: false).
+        const refusingHook = typeof ctx.onRoute === 'function' && ctx.onRoute.mayRefuse !== false;
         const anotherCanAnswer = async (i) => {
             if (!personWaits || attemptsMade >= maxAttempts) return false;
             try {
@@ -2565,6 +2577,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     }
                     if (await skipReason(r, next.adapter, features, otherModel, { readOnly: true })) continue;
                     if (isLocalModel(r) && (!localCanServe(route, operation, req) || localActive >= localLimit)) continue;
+                    if (refusingHook && !isFreeProvider(r)) continue;
                     return true;
                 }
             } catch (err) { log.warn(`[ai] could not tell whether another offer can answer: ${String(err && err.message || err).slice(0, 160)}`); }
@@ -2802,7 +2815,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
                     const attemptTimeout = flexCapped ? Math.max(1000, Math.min(timeoutMs, Number(ctx.flexBudgetMs))) : timeoutMs;
                     sent = callReq;
-                    cut = firstAnswerMs ? firstAnswerCut(firstAnswerMs, ctx.signal) : null;
+                    cut = firstAnswerMs ? firstAnswerCut(firstAnswerMs, ctx.signal, () => anotherCanAnswer(i)) : null;
                     const attemptDelta = cut && onDelta ? (d) => { cut.clear(); onDelta(d); } : onDelta;
                     const result = await fn({ ...callReq, ...(attemptDelta ? { onDelta: attemptDelta } : {}), model, signal: cut ? cut.signal : ctx.signal, timeoutMs: attemptTimeout });
                     if (cut) cut.clear();

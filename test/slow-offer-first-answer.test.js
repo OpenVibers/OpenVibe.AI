@@ -7,12 +7,14 @@
 // cut never opens the circuit for everyone.
 const assert = require('assert');
 const { boot, request, token, suite, seamServer, ALL } = require('./helpers');
+const { createSpendCap, bothRoutes } = require('../server/providers/spend-cap');
 
 const t = suite('slow-offer-first-answer');
 const admin = token('live', ALL);
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let h, slow, fast;
 let mode = 'answer';   // the slow offer: 'answer' (in 1.5 s) | 'hang' (past the 2 s timeout) | 'error' (503)
+let onSlowCall = null;   // called when the slow offer receives a request (the run is waiting on it)
 
 async function routeTo(key, model) {
     const r = await request(h.base, 'POST', `/api/v1/routes/${key}/versions`, { tok: admin, body: { primary: { provider: 'slowfree', model }, fallbacks: [{ provider: 'quick' }], timeout_ms: 2000 } });
@@ -28,6 +30,7 @@ async function ask(route, latencyClass = 'interactive') {
 
 t.test('boot: a slow free offer first, a quick one next', async () => {
     slow = await seamServer(async () => {
+        if (onSlowCall) onSlowCall();
         if (mode === 'error') return { status: 503, body: { error: { message: 'overloaded' } } };
         await wait(mode === 'hang' ? 2600 : 1500);
         return { text: 'slow answer', model: 'gemma-sim', usage: { input: 3, output: 2 } };
@@ -132,6 +135,53 @@ t.test('a next model over the person\'s price ceiling cannot take the run: the s
         .catch((e) => { throw new Error(`${e.message}: ${JSON.stringify(e.extra && e.extra.explain && e.extra.explain.attempts)}`); });
     assert.strictEqual(out.provider, 'slowfree', JSON.stringify(out.tried));
     assert.strictEqual(fast.calls, quickBefore, 'the model over the ceiling was never called');
+});
+
+// The loop also skips an offer the request's money hook refuses (ctx.onRoute: a spend cap's over_budget, a Balance hold
+// that cannot be extended). That cannot be asked ahead (it holds money), so a paid next offer under such a hook cannot
+// be counted on: the slow model keeps its time. A hook that never refuses (Exchange's disclosure) keeps the cut.
+t.test('a next model the request\'s money cannot cover cannot take the run: the slow model keeps its time and answers', async () => {
+    mode = 'answer';
+    const m = await request(h.base, 'POST', '/api/v1/models', { tok: admin, body: { provider_key: 'slowfree', model_key: 'gemma-sim', type: 'chat', status: 'active', cost: { in_per_mtok: 0.1, out_per_mtok: 1 } } });
+    assert.ok([200, 201].includes(m.status), m.text);
+    const route = await slowThen('test.slow-spend', 'pricey');
+    const money = createSpendCap(0.0001, { inputTokens: 10 });   // the slow model's 20 words fit; pricey's at 30/Mtok do not
+    const quickBefore = fast.calls;
+    const out = await askHi(route, { onRoute: bothRoutes(null, money.onRoute) })
+        .catch((e) => { throw new Error(`${e.message}: ${JSON.stringify(e.extra && e.extra.explain && e.extra.explain.attempts)}`); });
+    assert.strictEqual(out.provider, 'slowfree', JSON.stringify(out.tried));
+    assert.strictEqual(out.result.text, 'slow answer');
+    assert.strictEqual(fast.calls, quickBefore, 'the model over the budget was never called');
+
+    // A hook that says it never refuses an offer (the run's disclosure without a Balance session) keeps the cut.
+    const disclose = Object.assign(async () => null, { mayRefuse: false });
+    const cut = await askHi(route, { onRoute: disclose });
+    assert.strictEqual(cut.provider, 'pricey', JSON.stringify(cut.tried));
+    assert.match(cut.tried[0].error, /while a person waits/);
+});
+
+t.test('the next model\'s only slot taken while the slow one waits: no cut, the slow model answers', async () => {
+    mode = 'answer';
+    let release, entered;
+    const inside = new Promise((r) => { entered = r; });
+    const held = new Promise((r) => { release = r; });
+    const capped = await seamServer(async () => { entered(); await held; return { text: 'capped answer', model: 'capped-sim', usage: { input: 3, output: 2 } }; });
+    const p = await request(h.base, 'POST', '/api/v1/providers', { tok: admin, body: { key: 'capped2', kind: 'http', auth_mode: 'none', base_url: capped.url, capabilities: ['chat', 'generate', 'json'], timeout_ms: 2000, metadata: { traits: { concurrency: 1 } } } });
+    assert.strictEqual(p.status, 201, p.text);
+    const only = await request(h.base, 'POST', '/api/v1/routes/test.capped2-only/versions', { tok: admin, body: { primary: { provider: 'capped2' }, timeout_ms: 2000 } });
+    assert.strictEqual(only.status, 201, only.text);
+    const busyRoute = await h.registry.resolveRoute('test.capped2-only');
+    const route = await slowThen('test.slow-capped2', 'capped2');
+    // The slot is free when the slow call starts; another person's request takes it while this one waits for its first word.
+    let busy = null;
+    onSlowCall = () => { onSlowCall = null; busy = askHi(busyRoute); };
+    try {
+        const out = await askHi(route).catch((e) => { throw new Error(`${e.message}: ${JSON.stringify(e.extra && e.extra.explain && e.extra.explain.attempts)}`); });
+        assert.strictEqual(out.provider, 'slowfree', JSON.stringify(out.tried));
+        assert.strictEqual(out.result.text, 'slow answer');
+    } finally { onSlowCall = null; await inside; release(); }
+    assert.strictEqual((await busy).provider, 'capped2');
+    await capped.close();
 });
 
 t.test('real timeouts in a row rest the model for minutes; other failures keep the 30 s pause', async () => {
