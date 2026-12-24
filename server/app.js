@@ -424,8 +424,13 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     };
     app.get('/', (req, res) => {
         res.vary('Accept');
-        const html = req.accepts(['text/plain', 'text/html']) === 'text/html';
-        const markdown = wantsTwin(req);
+        // The home has three answers, so the three formats are weighed together: a separate HTML-against-Markdown
+        // comparison let a wildcard pick Markdown for a client that put text/plain first and refused HTML
+        // (text/plain, text/html;q=0, */*;q=0.1). On a tie the curl index wins, so */* stays plain text; ?format=markdown
+        // still overrides Accept.
+        const pick = req.accepts(['text/plain', 'text/html', 'text/markdown']);
+        const markdown = req.query.format === 'markdown' || pick === 'text/markdown';
+        const html = !markdown && pick === 'text/html';
         if (html || markdown) {
             res.set('Cache-Control', 'public, max-age=300');
             return res.redirect(301, `${EXCHANGE}${markdown ? '/index.md' : '/'}${queryOf(req)}`);

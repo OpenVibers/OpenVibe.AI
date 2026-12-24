@@ -116,6 +116,25 @@ t.test('nothing else is a twin now: the console, the API and the curl index are 
     assert.match(String(index.headers.get('content-type')), /^text\/plain/, 'curl still gets the API index');
 });
 
+t.test('the home weighs plain text, HTML and Markdown together: a client that prefers plain text keeps the curl index', async () => {
+    for (const accept of ['text/plain, text/html;q=0, */*;q=0.1', 'text/plain, text/markdown;q=0.5', '*/*', 'text/*']) {
+        for (const method of ['GET', 'HEAD']) {
+            const r = await request(h.base, method, '/', { headers: { accept }, redirect: 'manual' });
+            assert.strictEqual(r.status, 200, `${method} / with ${accept}: ${r.status} ${location(r)}`);
+            assert.strictEqual(location(r), '', `${method} / with ${accept} is not moved`);
+            assert.match(String(r.headers.get('content-type')), /^text\/plain/, `${method} / with ${accept}`);
+            assert.match(String(r.headers.get('vary') || ''), /\bAccept\b/i, `${method} / with ${accept} varies on Accept`);
+        }
+    }
+    for (const [accept, to] of [['text/markdown, text/plain;q=0.5', '/index.md'], ['text/html, text/plain;q=0.5, text/markdown;q=0.4', '/']]) {
+        const r = await request(h.base, 'GET', '/', { headers: { accept }, redirect: 'manual' });
+        assert.strictEqual(location(r), `${EXCHANGE}${to}`, `/ with ${accept}`);
+    }
+    const format = await request(h.base, 'HEAD', '/?format=markdown', { headers: { accept: 'text/plain, text/html;q=0, */*;q=0.1' }, redirect: 'manual' });
+    assert.strictEqual(format.status, 301, '?format=markdown still overrides Accept');
+    assert.strictEqual(location(format), `${EXCHANGE}/index.md?format=markdown`);
+});
+
 t.test('stop', async () => { await h.stop(); });
 
 t.run();
