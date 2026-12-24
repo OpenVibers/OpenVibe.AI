@@ -12,6 +12,9 @@ const { createLocalShare, parseBudgets, callerOf } = require('../server/budget/l
 
 const t = suite('local-share');
 const games = token('games', ['ai.run.create', 'ai.run.read'], { ns: ['ai.*'] });
+// A Network-shaped developer-app token (test/app-access.test.js): its runs are its project's.
+const PRJ = 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+const app = token('app', ['ai.app.run'], { sub: `app:app_${PRJ.slice(4)}`, actorType: 'app', ns: [PRJ, `app.${PRJ}.*`], extra: { project_id: PRJ, env: 'production' } });
 const chat = token('chat', ['ai.run.create', 'ai.run.read'], { ns: ['ai.*'] });
 const answer = { model: 'qwen-test', choices: [{ message: { content: 'a hero' } }], usage: { prompt_tokens: 3, completion_tokens: 2 } };
 const GAMES = { requesterType: 'service', requesterId: 'games' };
@@ -148,6 +151,9 @@ t.test('the budget spec and callers', () => {
     assert.strictEqual(callerOf({ requesterType: 'service', requesterId: 'Search' }), 'search');
     assert.strictEqual(callerOf({ requesterType: 'user', requesterId: 'usr_123' }), 'person', 'a person is never named');
     assert.strictEqual(callerOf({ requesterType: 'app', requesterId: 'app:app_1' }), 'app');
+    // A developer app's run over HTTP or from the queue is its project's (server/auth.js, server/runs.js).
+    assert.strictEqual(callerOf({ requesterType: 'project', requesterId: 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', appRun: true }), 'app', 'an app run is `app`');
+    assert.strictEqual(callerOf({ requesterType: 'project', requesterId: 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ' }), 'app', 'a project is `app`, never its id');
     assert.strictEqual(callerOf({}), 'other');
 
     let now = 0;
@@ -314,7 +320,7 @@ t.test('a timed-out model keeps its retry when the only next offer is a local mo
 let h; let llm; const dir = tmpDir(); const clock = fixedClock(); const holds = [];
 const env = () => ({
     AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0',
-    AI_LOCAL_LLM_URL: `${llm.url}/v1`, AI_LOCAL_LLM_MODEL: 'qwen-test', AI_LOCAL_LLM_CALLER_BUDGETS: 'games=10',
+    AI_LOCAL_LLM_URL: `${llm.url}/v1`, AI_LOCAL_LLM_MODEL: 'qwen-test', AI_LOCAL_LLM_CALLER_BUDGETS: 'games=10,app=0',
 });
 t.test('boot with one local model and a budget for games', async () => {
     llm = await seamServer(async () => {
@@ -369,6 +375,17 @@ t.test('after a restart over the same database games is still over its budget', 
     const again = await pinned(games, 'one more hero');
     assert.strictEqual(llm.calls, calls, 'the restart did not give games a fresh window');
     assert.match(JSON.stringify(again.body), /games has used its 10 s of the local model/);
+});
+
+// An app may not pin a route; the routing pool sends its run to the local model, where `app=0` holds it.
+t.test('a developer app is counted as `app`, and a budget for apps holds on its runs', async () => {
+    const calls = llm.calls;
+    const r = await request(h.base, 'POST', '/api/v1/generate?wait=5000', { tok: app, body: { prompt: 'name this app', max_tokens: 20, options: { cache: false } } });
+    assert.strictEqual(llm.calls, calls, `the local model was not called for the app: ${r.text}`);
+    assert.match(JSON.stringify(r.body), /app has used its 0 s of the local model/);
+    const m = await get(h.base, '/metrics');
+    assert.strictEqual(metric(m.body, /\nai_local_model_budget_refused\{caller="app"\} (\d+)\n/), 1);
+    assert.doesNotMatch(m.body, /caller="(other|prj_[^"]*)"/, 'the app is neither `other` nor named by its project');
 });
 
 t.test('shutdown', async () => {

@@ -38,11 +38,13 @@ function parseBudgets(spec) {
 
 function callerOf(ctx = {}) {
     const type = ctx && ctx.requesterType;
+    // A developer app's run is its project's (server/auth.js: requester { type: 'project' }, ctx.appRun); a batch's
+    // principal says 'app'. Both are `app`, so a budget for apps holds on every path.
+    if ((ctx && ctx.appRun) || type === 'project' || type === 'app') return 'app';
     if (type === 'service') {
         const id = String(ctx.requesterId || '').toLowerCase();
         return SERVICE_ID_RE.test(id) ? id : 'other';
     }
-    if (type === 'app') return 'app';
     if (type === 'user') return 'person';
     return 'other';
 }
