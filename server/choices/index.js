@@ -339,6 +339,24 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         }));
     }
 
+    /** The task's category model (measured, else the owner's), as resolution would pick it with no personal choice, or null. */
+    async function categoryChoice(t) {
+        const model = (await categoryModel(t.category))?.model || (await categoryDefaults())[t.category]?.model;
+        return model ? built(model) : null;
+    }
+
+    /**
+     * What the sheet recommends: what the task runs on without the person's own choice (a run's, a saved or a kind
+     * choice). That is the resolved choice when nothing personal picked it; else the owner's task default as resolution
+     * reads it (an image task's image_model first), else the category model, else the built-in.
+     */
+    async function recommendation(resolved, subject) {
+        if (['owner', 'category', 'builtin'].includes(resolved.why)) return resolved.choice;
+        const t = resolved.task;
+        const owner = (await defaults())[t.name];
+        return ownerPick(t, owner, subject) || await categoryChoice(t) || t.default;
+    }
+
     async function taskQuality(name, knownTask, workflow) {
         const t = knownTask || await task(name);
         if (!t) return null;
@@ -441,8 +459,9 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     /** What the chip's sheet shows: the resolved choice, why, and the options grouped by source. */
     async function get(name, { subject = null } = {}) {
         const resolved = await resolve(name, { subject });
-        const recommended = ownerPick(resolved.task, (await defaults())[name], subject)
-            || (resolved.why === 'category' ? resolved.choice : resolved.task.default);
+        // A saved or kind choice must not move the recommendation from the category's model to the built-in (Auto would
+        // show the cheapest model as Recommended), nor an image task's from the owner's image model to Auto.
+        const recommended = await recommendation(resolved, subject);
         if (resolved.task.kind === 'search') {
             return {
                 ...resolved, picked: resolved.choice, recommended, recommended_pick: recommended, catalog_estimate: null, adult: false,

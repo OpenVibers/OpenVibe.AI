@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.487.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.491.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -144,6 +144,7 @@ idempotent replay):
 | `POST /api/v1/{chat,generate,summarize,classify,extract,embed,image}` (no `enrich`), `GET /runs/:id` (the app's own runs) | `ai.app.run` for a developer-app token ([Developer apps](#developer-apps)) |
 | `GET /api/v1/runs`, `GET /runs/:id` (+ citations, request-log metadata), `GET /runs/:id/citations` | `ai.run.read` (own runs) |
 | `GET /api/v1/actions?subject=usr_…` — one person's Action Center items (`common.action-list-result@1`, runs whose `on_behalf_of` is that person) | `ai.actions.read` (first-party service) |
+| `GET /api/v1/resources` (`?project=&owner=&kind=&cursor=&limit=`) — the resource index: every batch as an `ai.batch` `common.resource-summary@1` (size, status, owner, an app's project; never a prompt, answer, model or price). `GET /api/v1/resources/:ovrn` answers 404: a batch has no OVRN | `ai.resource.read` (first-party service; planned in Contracts until a release makes it active) |
 | `POST /api/v1/memory/items:batch`, `GET/PATCH/DELETE /api/v1/memory/items[/:id]`, `DELETE /api/v1/memory/items?source=`, `GET /api/v1/memory/profile` | `ai.memory.read` / `ai.memory.write` (the person's own token, or a service acting `on_behalf_of` them) |
 | `GET /api/v1/memory/search?q=&scopes=` — active items only, at most 8, in the grant's scopes, audited | `ai.memory.read` plus `on_behalf_of` |
 | `GET/PUT/DELETE /api/v1/me/credentials[/:provider]`, `POST /api/v1/me/credentials/:provider/test`, `GET/PUT /api/v1/me/ai/preferences` | `ai.me.read` / `ai.me.manage` — the person's own token or AI-site session only; a service token or `on_behalf_of` is refused. A site session token (audience `openvibe.network`) may read these hints and settings but never write them: a write needs a token whose `aud` includes `openvibe.ai`, or AI's own same-origin session |
@@ -515,7 +516,9 @@ A person's provider keys and supported browser session cookies are managed at [Y
 §3.10). It shows one run's status, workflow, model, cost, created/started/finished times and the
 output or the error — never the stored input, the request log, the trace or another person's run.
 It is server-rendered with the console's classes and CSP (no script, no form, no external resource),
-`noindex`, `no-store`, `Referrer-Policy: no-referrer`.
+`noindex`, `no-store`, `Referrer-Policy: no-referrer`. Its one inline stylesheet is minified once at
+load (`openvibe-shared/minify`, which keeps the source if it fails), the CSP hash covers the minified
+bytes, and a test holds it under a size budget.
 
 A person signs in through the same Network OAuth client and callback as the console, but
 `GET /auth/person/login` marks the flow as a person flow: the callback stores a read-only session
@@ -585,8 +588,11 @@ failure. A failure is classified as `balance` (402, `insufficient_quota`, "credi
 OpenRouter's 402 credits), `auth` (401/403), `rate_limit` (429), `transient` (timeout, 5xx, broken
 stream) or `request` (400/413/422 and context too long). The circuit is per provider+model
 (`provider_circuits`, migrations/0060, survives a restart): balance and auth open it at once and are
-never retried; a run of transient failures opens it for 30 s doubling to 10 min; rate limits and
-malformed requests never open it. A balance/auth circuit may probe the next real request after
+never retried; a run of transient failures opens it for 30 s doubling to 10 min (a run of real timeouts for
+`AI_BREAKER_TIMEOUT_REST_MS`, 5 min); rate limits and malformed requests never open it. A person who waits is
+not kept on a slow model: an interactive run gives an offer whose median answer is over `AI_FIRST_ANSWER_MS`
+(10 s) only that long, and does not retry a timeout, while another model can take the run
+(`test/slow-offer-first-answer.test.js`). A balance/auth circuit may probe the next real request after
 `AI_BREAKER_EXHAUSTED_COOLDOWN_MS` (15 minutes) and closes on a success or when the provider's key
 changes. The catalogue reports `up`, `degraded` (over 5% of at least 10 requests in the last hour) or
 `down`, with `status_reason`, `status_since` and `status_class`. When nothing can serve, the run answers `ai.resting`; a fallback that answers is
@@ -837,7 +843,8 @@ data policy), `exchange_chat` (one completion on the person's allowance, or thei
 `queries` merged and deduplicated, `output` results/answer/structured, sites and a date; each result names the engines
 that agreed and carries the passage that answers, and the receipt names any call the budget left out),
 `exchange_fetch` (one public https page as text, cut at 60,000 characters), `exchange_contents` (up to 20 pages at
-once: text, key passages, summaries, links, a past version), `exchange_research` (instructions in, a cited report or a
+once: text, key passages, summaries, links, a past version), `exchange_find` (what a link, a photo or a few words are
+about: the facts by profile, each with the pages that say so, confirmed or reported), `exchange_research` (instructions in, a cited report or a
 filled schema out; it waits up to `wait_s`, else answers the run's id to read later with `{ id }`), `exchange_list`
 (a list found on the web or given as `candidates`, each checked against conditions with its sources, columns filled;
 waits the same way) and `exchange_usage` (the person's own
@@ -1027,12 +1034,14 @@ mix vectors from different providers (re-embed when the provider changes).
 | Guarantee | Test |
 |---|---|
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
+| The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
 | 402/insufficient-quota opens the long exhausted circuit, never retries, fails over, then `ai.resting` | `test/provider-exhausted.test.js` |
 | Every provider error shape maps to balance/auth/rate_limit/transient/request; per-offer circuits, 30 s doubling backoff, persistence, key reset, catalogue status and the owner alert | `test/provider-circuits.test.js` |
 | An alias's routing plan (`GET /api/v1/admin/console/aliases/:alias/route`): the order and why, no provider request, no table changed (incumbents, metrics, circuits, request log, usage, runs), a dry-run evidence decision equal to the real one, the real call answering from the plan's first eligible offer, staff only | `test/explain-route.test.js` |
 | Hourly DeepSeek balance gauge, no key in logs, off under a drill | `test/provider-balance.test.js` |
+| Run receipts and their sign-in pages send one minified inline stylesheet whose CSP hash covers the bytes sent, under a size budget, with no inline script; the minifier keeps the source on an error | `test/console-inline-size.test.js` |
 | Quotas refuse with 429 + Retry-After **before** any provider call; per-service, attribution, cost caps | `test/quota.test.js` |
 | Free allowance: free up to the card's allowance then fully priced, reset per day/month (never for `none`), per subject, never past the cap under concurrent claims, absent at 0 | `test/free-allowance.test.js` |
 | Billing reading delivery for staff: `held` with no relay, `retrying` after a failed send, `sent`, `unknown` (never `sent`) when the row is gone; the console usage data names the pipe and each allowance's `resets` (`never` for a one-time allowance), only the current terms' period (the counter `claim()` counts, even across a calendar switch; stale rows never fill the limit), the cap with the kudos bonus, unknown as null/`unknown`; a failed or stalled panel is `unavailable` on its own bound and the usage totals and the other panel survive | `test/usage-sample.test.js`, `test/free-allowance.test.js`, `test/console-data.test.js` |
@@ -1049,6 +1058,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Operator console: owner-only pages and controls on Exchange; AI keeps JSON admin APIs and redirects the old paths | Exchange `test/console-merge.test.js`, AI `test/home.test.js` |
 | One placement reads this period's usage once for all its candidate providers, and each rate card still counts only its own period (a day card today, a month card this month), each provider bounded in that one read by its own period so a no-reset card never widens another candidate's scan; no provider's usage reaches another | `test/provider-state-usage.test.js` |
 | Public price/latency page: 200 without auth, rows from seeded stats and rate cards, the empty state, no caller ids, own-key providers, URLs or secrets | `test/stats-page.test.js` |
+| Conditional public reads: the prices, the Exchange catalogue and the measured metrics carry an ETag that leaves out `generated_at`/`cached`; a reader who sends it back (even through fetch(), which adds `Cache-Control: no-cache`) gets a 304 with no body for GET and HEAD, a stale tag gets the body, and an error is never a 304 | `test/public-conditional-reads.test.js` |
 | The OpenAI Responses adapter (`kind: responses`) with a stubbed fetch: request shape, output and usage parsing, `text.format`, error mapping, the key never in an error | `test/provider-responses.test.js` |
 | Ported adapters against fake OpenAI/Anthropic servers, stub determinism, whisper filter, templates | `test/providers.test.js` |
 | OpenAI Chat Completions and Anthropic Messages pass the official-client fixtures (tool call + tool result, JSON response_format / structured tool, multi-turn system prompt, exact id, every alias) in JSON and SSE; usage is present and x_openvibe is top-level only | `test/protocol-compat.test.js` |
@@ -1161,7 +1171,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.487.0
-- openvibe-sdk: v0.237.0
-- openvibe-shared: v4.490.0
+- openvibe-contracts: v0.491.0
+- openvibe-sdk: v0.240.0
+- openvibe-shared: v4.495.0
 <!-- versions:end -->
