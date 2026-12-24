@@ -6,7 +6,9 @@
 //   - a key pointed at another host, or a catalog row with no output price, never prices it from the catalog (it
 //     still counts at the standard rates);
 //   - a catalog that cannot be read is not taken for free by the limit;
-//   - a model AI_PRICING_JSON prices keeps that price.
+//   - a model AI_PRICING_JSON prices keeps that price;
+//   - what the key spent is the key's, not OpenVibe's: the run's own cost stays as before, so the Setup page's monthly
+//     cap and an Exchange key's monthly cap do not count it.
 const assert = require('assert');
 const { boot, request, token, suite, ALL } = require('./helpers');
 const { openAiCompatibleUsage, addUsage } = require('../server/providers/usage');
@@ -14,7 +16,7 @@ const { openAiCompatibleUsage, addUsage } = require('../server/providers/usage')
 const t = suite('own-key-price');
 const KEY = 'cd'.repeat(32);
 const API_KEY = 'sk-test-price-0123456789WXYZ';
-const people = { ana: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC1', ben: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC2', cy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC3', di: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC4', ed: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC6' };
+const people = { ana: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC1', ben: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC2', cy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC3', di: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC4', ed: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC6', gus: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC7', hal: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC8' };
 const tok = (who) => token(who, ALL, { sub: people[who], actorType: 'user' });
 const logs = [];
 const capture = { log: (...a) => logs.push(a.join(' ')), info: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) };
@@ -76,6 +78,40 @@ t.test('a model with no AI_PRICING_JSON entry is priced from the catalog, and th
     assert.strictEqual(r.body.run.error.code, 'quota.exceeded');
     assert.match(r.body.run.error.detail, /\$0\.20 of \$0\.15 today/);
     assert.strictEqual(sent.length, before, 'nothing was sent on the key');
+});
+
+t.test('what an own key spent is not OpenVibe\'s spend: the Setup cap and an Exchange key\'s cap do not count it', async () => {
+    const owner = token('network', ['ai.provider.manage']);
+    const cap = await request(h.base, 'PUT', '/api/v1/setup/caps/chat', { tok: owner, body: { cap_usd: 0.05 } });
+    assert.strictEqual(cap.status, 200, cap.text);
+    try {
+        await addKey('gus', 'openai', 'cat-model');
+        const own = await ownRun('gus');
+        assert.strictEqual(own.body.run.status, 'succeeded', own.text.slice(0, 600));
+        assert.deepStrictEqual(await costs('gus', 'openai'), [0.1], 'the key\'s row carries what the key spent');
+        assert.strictEqual(Number((await h.db.prepare('SELECT cost_usd FROM runs WHERE id = ?').get(own.body.run.id)).cost_usd), 0, 'the run\'s own cost is as before');
+        // The owner's $0.05 chat cap is OpenVibe's money: gus's $0.10 on his own key does not use it.
+        const net = await request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: token('network', ['ai.run.create']), body: { workflow: 'ai.generate', input: { prompt: 'a network run' } } });
+        assert.ok([200, 201].includes(net.status), net.text.slice(0, 400));
+        assert.strictEqual(net.body.run.status, 'succeeded');
+        assert.strictEqual((await ownRun('gus')).body.run.status, 'succeeded', 'nor does it stop his own next request');
+    } finally {
+        await request(h.base, 'PUT', '/api/v1/setup/caps/chat', { tok: owner, body: { cap_usd: 0 } });
+    }
+    // An Exchange key's monthly cap is settled at the run's cost: an answer on hal's own key leaves it untouched.
+    await addKey('hal', 'openai', 'cat-model');
+    const { createKeys } = require('../server/platform/keys');
+    const xkey = await createKeys({ db: h.db }).create(people.hal, { name: 'own-key price', monthly_cap_usd: 1, allowed_models: [] });
+    const r = await fetch(h.base + '/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${xkey.secret}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'openvibe/auto', messages: [{ role: 'user', content: 'say hi' }] }) });
+    const body = await r.json();
+    assert.strictEqual(r.status, 200, JSON.stringify(body).slice(0, 400));
+    assert.strictEqual(body.x_openvibe.provider, `byo:self:${people.hal}:openai`, 'answered on hal\'s own key');
+    const settled = async () => (await h.db.prepare('SELECT status FROM exchange_key_usage WHERE key_id = ?').get(xkey.key.id) || {}).status;
+    for (let i = 0; i < 500 && await settled() === 'reserved'; i++) await new Promise((res) => setImmediate(res));
+    assert.strictEqual(await settled(), 'settled');
+    assert.deepStrictEqual(await h.db.prepare('SELECT spent, reserved FROM exchange_key_months WHERE key_id = ?').get(xkey.key.id), { spent: 0, reserved: 0 });
+    assert.deepStrictEqual(await costs('hal', 'openai'), [0.1]);
+    assert.ok(near((await limitOf('hal', 'openai')).used_usd_today, 0.1), 'the key\'s own limit still counts it');
 });
 
 t.test('the cost OpenRouter reports is the price', async () => {
