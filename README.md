@@ -588,8 +588,11 @@ failure. A failure is classified as `balance` (402, `insufficient_quota`, "credi
 OpenRouter's 402 credits), `auth` (401/403), `rate_limit` (429), `transient` (timeout, 5xx, broken
 stream) or `request` (400/413/422 and context too long). The circuit is per provider+model
 (`provider_circuits`, migrations/0060, survives a restart): balance and auth open it at once and are
-never retried; a run of transient failures opens it for 30 s doubling to 10 min; rate limits and
-malformed requests never open it. A balance/auth circuit may probe the next real request after
+never retried; a run of transient failures opens it for 30 s doubling to 10 min (a run of real timeouts for
+`AI_BREAKER_TIMEOUT_REST_MS`, 5 min); rate limits and malformed requests never open it. A person who waits is
+not kept on a slow model: an interactive run gives an offer whose median answer is over `AI_FIRST_ANSWER_MS`
+(10 s) only that long, and does not retry a timeout, while another model can take the run
+(`test/slow-offer-first-answer.test.js`). A balance/auth circuit may probe the next real request after
 `AI_BREAKER_EXHAUSTED_COOLDOWN_MS` (15 minutes) and closes on a success or when the provider's key
 changes. The catalogue reports `up`, `degraded` (over 5% of at least 10 requests in the last hour) or
 `down`, with `status_reason`, `status_since` and `status_class`. When nothing can serve, the run answers `ai.resting`; a fallback that answers is
@@ -1023,6 +1026,8 @@ slot is claimed, so work that waited for its turn is checked again when it is ha
 its settled time plus what its calls still holding a lane have held so far. Windows are fixed (a hold across a boundary
 is split between them), budgeted callers' time is kept in `ai_local_model_usage` so a restart does not reset it, a
 retry on the local model stops once the budget is spent, and a call is counted each time a request is sent to the model.
+When a person waits, a local offer the caller has no budget left for does not count as another model that can take
+the run, so a slow or timed-out model keeps its time and its retry.
 
 Local embeddings are off unless `AI_LOCAL_EMBED_MODEL` names an embedding model the server at `AI_LOCAL_LLM_URL`
 answers at `/embeddings`. Then `local` advertises `embed`, the model is registered as an `embedding` model, and
@@ -1058,7 +1063,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Tier budgets: enforced per subject and per project and reset per window, two concurrent runs never both take the last unit, the free allowance's numbers unchanged on the Valkey store, one reading per accounted run from govern's `onUsage`, Valkey unreachable (paid 503, free admitted), off by default | `test/govern-tiers.test.js` |
 | The cache never crosses requester, actor, target or attribution scope | `test/cache.test.js` |
 | Queue caps: one caller cannot fill the run queue (per-caller and global 429 `queue.full` + Retry-After) | `test/queue.test.js` |
-| The shared local model: each caller's time and calls on `/metrics`, a caller over `AI_LOCAL_LLM_CALLER_BUDGETS` skipped on it while others are served, decided at the claim (a queued hand-off in either order, a spare lane, a running sibling), windows split at their boundary, the ledger kept across a restart, calls counted per request sent (none for a refusal before sending, one per retry), off by default | `test/local-share.test.js` |
+| The shared local model: each caller's time and calls on `/metrics`, a caller over `AI_LOCAL_LLM_CALLER_BUDGETS` skipped on it while others are served, decided at the claim (a queued hand-off in either order, a spare lane, a running sibling), windows split at their boundary, the ledger kept across a restart, calls counted per request sent (none for a refusal before sending, one per retry), a timed-out model keeps its retry when only an over-budget local offer follows, off by default | `test/local-share.test.js` |
 | Idempotency, cancel (running and queued), retry, async polling, audit rows, restart recovery, no raw prompts or inline images kept | `test/runs.test.js` |
 | Media fetched only from allow-listed https OpenVibe hosts; DNS answers and every redirect hop re-checked (a public hop never reaches internal Media); size caps | `test/ssrf.test.js` |
 | The shared compiled-schema cache (caller-supplied schemas) is an LRU bounded by count and bytes, in Ajv too | `test/schemas.test.js` |
@@ -1181,6 +1186,6 @@ The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, pro
 
 <!-- versions:start -->
 - openvibe-contracts: v0.491.0
-- openvibe-sdk: v0.239.0
+- openvibe-sdk: v0.240.0
 - openvibe-shared: v4.495.0
 <!-- versions:end -->

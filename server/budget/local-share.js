@@ -110,13 +110,19 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
         return { ok: false, caller, why };
     }
 
-    function verdict(ctx) {
+    function verdict(ctx, count = true) {
         const caller = callerOf(ctx);
         const budget = budgetOf(caller);
         if (budget == null) return { ok: true, caller, budget };
-        if (!loaded) return refuse(caller, `${caller}'s local model budget cannot be checked: its ledger has not been read`);
-        if (usedMs(caller, now()) >= budget * 1000) return refuse(caller, `${caller} has used its ${budget} s of the local model for this window`);
+        const no = (why) => (count ? refuse(caller, why) : { ok: false, caller, why });
+        if (!loaded) return no(`${caller}'s local model budget cannot be checked: its ledger has not been read`);
+        if (usedMs(caller, now()) >= budget * 1000) return no(`${caller} has used its ${budget} s of the local model for this window`);
         return { ok: true, caller, budget };
+    }
+
+    /** Whether the caller would be admitted now, counting nothing (the router's read-only look ahead). */
+    function would(ctx) {
+        return verdict(ctx, false).ok;
     }
 
     /** A look before waiting for the slot, so a caller already over its budget does not queue for nothing. */
@@ -187,7 +193,7 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
         });
     }
 
-    return { admit, claim, within, dispatched, settle, ready, flush, snapshot, enabled };
+    return { admit, would, claim, within, dispatched, settle, ready, flush, snapshot, enabled };
 }
 
 module.exports = { createLocalShare, parseBudgets, callerOf };

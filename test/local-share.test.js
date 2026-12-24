@@ -103,10 +103,10 @@ function fixture({ budgets = 'games=10', concurrency = 2, windowS = 3600, retrie
         pool, store, calls,
         advance: (ms) => { time += ms; },
         at: () => time,
-        provider(key, respond) {
+        provider(key, respond, { local = true } = {}) {
             offers.set(key, { key, status: 'active', kind: 'http', auth_mode: 'none', capabilities: ['chat'],
                 default_model: key + '-model', billing_profile: 'free', timeout_ms: 8000,
-                base_url: 'https://provider.fixture.invalid/' + key, updated_at: '2026-11-13T10:00:30.000Z', metadata: { local: true } });
+                base_url: 'https://provider.fixture.invalid/' + key, updated_at: '2026-11-13T10:00:30.000Z', metadata: local ? { local: true } : {} });
             responses.set(key, respond);
         },
         /** One request for the local model only (private work: it waits for its turn when the lanes are full). */
@@ -282,6 +282,32 @@ t.test('no retry on the local model once the caller\'s budget is spent', async (
     await assert.rejects(first);
     assert.strictEqual(f.calls.get('local'), 1, 'the failed call was not sent again');
     assert.strictEqual(f.row('games').calls, 1);
+});
+
+// Main's rule (#1083): a person who waits is not kept on a model that timed out while another offer can take the run.
+// A local offer the caller has no budget left for cannot take it, so the timed-out model keeps its retry.
+t.test('a timed-out model keeps its retry when the only next offer is a local model the caller has no budget for', async () => {
+    const f = fixture({ budgets: 'games=0', retries: 1 });
+    let remoteCalls = 0;
+    f.provider('remote', async () => {
+        remoteCalls += 1;
+        if (remoteCalls % 2 === 1) throw Object.assign(new Error('fictional timeout'), { name: 'TimeoutError' });
+        return 200;
+    }, { local: false });
+    heldModel(f);
+    const route = { key: 'test.local-share-wait', primary: { provider: 'remote', model: 'remote-model' }, fallbacks: [{ provider: 'local', model: 'local-model' }] };
+    // The local model goes after the network one (avoidOffers puts an offer last, never out of the list).
+    const run = (ctx) => f.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'fictional request' }] }, { ...ctx, latencyClass: 'interactive', avoidOffers: ['local:local-model'] });
+
+    const out = await run(GAMES);
+    assert.strictEqual(out.provider, 'remote', `the retry answered: ${JSON.stringify(out.tried)}`);
+    assert.strictEqual(remoteCalls, 2, 'the timed-out model was asked again');
+    assert.strictEqual(f.calls.get('local') || 0, 0, 'the local model was not asked');
+    assert.strictEqual((f.row('games') || { refused: 0 }).refused, 0, 'the look ahead counts no refusal');
+
+    const served = await run(CHAT);   // no budget for chat: the local model can take the run, so no retry
+    assert.strictEqual(served.provider, 'local', JSON.stringify(served.tried));
+    assert.strictEqual(remoteCalls, 3, 'chat\'s timed-out attempt was not retried');
 });
 
 // The real service over the real database: the ledger table, /metrics, and a restart.
