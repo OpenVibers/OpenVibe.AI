@@ -62,13 +62,12 @@ t.test('a service\'s terms hold only where that company runs it; an open model f
     assert.strictEqual(elsewhere.company, null, 'another company runs it under its license, which nobody read');
     assert.deepStrictEqual(elsewhere.age, NC);
     assert.strictEqual(rulesFor({ slug: 'deepseek/deepseek-chat', providers: [] }).company, null);
-    assert.strictEqual(rulesFor({ slug: 'openai/gpt-oss-120b', open_weights: true, providers: ['groq'] }).company, null);
     assert.strictEqual(rulesFor({ slug: 'x-ai/grok-2', open_weights: true, providers: ['x'] }).company, null, 'a closed company\'s terms do not cover its open model');
     const llama = rulesFor({ slug: 'meta-llama/llama-3.3-70b-versatile', providers: ['groq'] });
     assert.strictEqual(llama.company, 'Meta');
     assert.strictEqual(llama.key.answer, 'open');
     assert.strictEqual(llama.may_not[0].source, 'https://www.llama.com/llama3_3/use-policy/');
-    assert.strictEqual(rulesFor({ slug: 'meta-llama/llama-3.1-8b-instruct', providers: ['groq'] }).company, null, 'Llama 3.1\'s license was not read');
+    assert.strictEqual(rulesFor({ slug: 'meta-llama/llama-3.10-x', providers: ['groq'] }).company, null, 'a Llama version nobody read');
 });
 
 t.test('a closed company\'s open model run by another company is not under that company\'s service terms', () => {
@@ -81,14 +80,39 @@ t.test('a closed company\'s open model run by another company is not under that 
         assert.deepStrictEqual(w.may_not, [NC]);
         assert.strictEqual(w.key.answer, 'open', `Whisper is an open model, not run on our key as OpenAI's service (${providers.join(',')})`);
     }
-    const oss = rulesFor({ slug: 'openai/gpt-oss-120b', providers: ['cerebras'] });
-    assert.strictEqual(oss.company, null);
-    assert.strictEqual(oss.key.answer, 'open', 'gpt-oss with no open_weights mark is still an open model');
     assert.strictEqual(rulesFor({ slug: 'openai/gpt-4o', providers: ['openrouter'] }).key.answer, 'ours', 'a closed model stays on our key');
-    assert.strictEqual(rulesFor({ slug: 'openai/gpt-oss-120b', open_weights: true, providers: ['gpu.runpod'] }).company, null);
     // On OpenAI's own API the same model is OpenAI's service, and its terms hold; a closed model holds wherever it is offered.
     assert.strictEqual(rulesFor({ slug: 'openai/whisper-1', providers: ['openai'] }).company, 'OpenAI');
     assert.strictEqual(rulesFor({ slug: 'openai/gpt-4o', providers: ['openrouter'] }).company, 'OpenAI');
+});
+
+t.test('gpt-oss and Llama 3.1 and 3.2 follow their own licenses, whoever runs them', () => {
+    const GPT_OSS = 'https://huggingface.co/openai/gpt-oss-120b/blob/main/';
+    for (const [slug, providers] of [['openai/gpt-oss-120b', ['cerebras']], ['openai/gpt-oss-20b', ['groq', 'together']], ['openai/gpt-oss-120b', ['gpu.runpod']]]) {
+        const oss = rulesFor({ slug, providers });
+        assert.strictEqual(oss.company, 'OpenAI', slug);
+        assert.deepStrictEqual(oss.places, { says: 'Its license (Apache 2.0) sets no place.', source: `${GPT_OSS}LICENSE`, read_on: '2026-12-24' });
+        assert.deepStrictEqual(oss.may_not, [{ says: 'Its usage policy asks only that you follow the law; keep its license notice.', source: `${GPT_OSS}USAGE_POLICY`, read_on: '2026-12-24' }]);
+        assert.deepStrictEqual(oss.age, NC, 'Apache 2.0 sets no age');
+        assert.strictEqual(oss.key.answer, 'open', 'gpt-oss with no open_weights mark is still an open model');
+        assert.ok(!oss.may_not.some((l) => /political|gambling/.test(l.says)), 'OpenAI\'s API usage policy is not gpt-oss\'s');
+    }
+    // Groq, Cerebras and Together name the same Llama three ways; each is Meta's license for that version.
+    for (const slug of ['meta-llama/llama-3.1-8b-instant', 'meta-llama/llama3.1-8b', 'meta-llama/meta-llama-3.1-70b-instruct-turbo', 'meta/llama-3.1-405b-instruct']) {
+        const l = rulesFor({ slug, providers: ['groq'] });
+        assert.strictEqual(l.company, 'Meta', slug);
+        assert.strictEqual(l.age.source, 'https://www.llama.com/llama3_1/license/', slug);
+        assert.match(l.business.says, /700 million/);
+        assert.deepStrictEqual(l.may_not, [{ says: 'Not for military, warfare, nuclear or spying uses.', source: 'https://www.llama.com/llama3_1/use-policy/', read_on: '2026-12-24' }]);
+        assert.deepStrictEqual(l.places, NC, 'Llama 3.1\'s license names no place');
+        assert.strictEqual(l.key.answer, 'open');
+    }
+    const vision = rulesFor({ slug: 'meta-llama/llama-3.2-11b-vision-instruct', providers: ['together'] });
+    assert.strictEqual(vision.company, 'Meta');
+    assert.strictEqual(vision.age.source, 'https://www.llama.com/llama3_2/license/');
+    assert.deepStrictEqual(vision.places, { says: 'Its picture-reading models are not licensed to people or companies based in the EU (people using a product built on them may).', source: 'https://www.llama.com/llama3_2/use-policy/', read_on: '2026-12-24' });
+    assert.strictEqual(rulesFor({ slug: 'meta-llama/llama3.3-70b', providers: ['cerebras'] }).age.source, 'https://www.llama.com/llama3_3/license/');
+    assert.strictEqual(rulesFor({ slug: 'meta-llama/llama-3.3-70b-versatile', providers: ['groq'] }).places.says, NOT_CHECKED);
 });
 
 t.test('boot', async () => {
@@ -108,6 +132,7 @@ t.test('the models API gives each model its company\'s rules', async () => {
     await h.registry.upsertModel({ provider_key: 'acmelab', model_key: 'acme-one', type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2 } });
     // An open OpenAI model as model sync lists it from another company's /models (no open_weights mark).
     await h.registry.upsertModel({ provider_key: 'acmelab', model_key: 'openai/whisper-large-v3', type: 'stt', cost: { in_per_mtok: 1, out_per_mtok: 1 } });
+    await h.registry.upsertModel({ provider_key: 'acmelab', model_key: 'openai/gpt-oss-120b', type: 'chat', cost: { in_per_mtok: 0.15, out_per_mtok: 0.6 } });
 
     const ds = await request(h.base, 'GET', '/api/v1/exchange/models/deepseek/deepseek-chat');
     assert.strictEqual(ds.status, 200, ds.text);
@@ -126,6 +151,13 @@ t.test('the models API gives each model its company\'s rules', async () => {
     assert.deepStrictEqual(whisper.body.rules.places, NC);
     assert.deepStrictEqual(whisper.body.rules.may_not, [NC]);
     assert.strictEqual(whisper.body.rules.key.answer, 'open', 'Whisper\'s weights are open, even when model sync leaves open_weights unset');
+
+    // gpt-oss as model sync lists it from another company: its own license, through the models API.
+    const oss = await request(h.base, 'GET', '/api/v1/exchange/models/openai/gpt-oss-120b');
+    assert.strictEqual(oss.status, 200, oss.text);
+    assert.strictEqual(oss.body.rules.company, 'OpenAI');
+    assert.strictEqual(oss.body.rules.places.source, 'https://huggingface.co/openai/gpt-oss-120b/blob/main/LICENSE');
+    assert.strictEqual(oss.body.rules.key.answer, 'open');
 
     const list = await request(h.base, 'GET', '/api/v1/exchange/catalog');
     assert.strictEqual(list.status, 200, list.text);
