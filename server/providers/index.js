@@ -31,7 +31,7 @@ const placement = require('openvibe-sdk/placement');
 const contracts = require('openvibe-contracts');
 const { AiError, providerSecret, sha256 } = require('../util');
 const { retryable, sleep, ProviderError, schemaInstruction, insufficientBalance } = require('./common');
-const { classifyFailure, reasonForClass, circuitStatus, offerStatus, iso } = require('./failure');
+const { classifyFailure, reasonForClass, circuitStatus, offerStatus, pausedUntil, datedLimit, whenOf, iso } = require('./failure');
 const { createOwnerNotifier } = require('./owner-notify');
 const { sourcesOf, ceilingOf, allowsProvider, allowsCommunity } = require('../free-tier');
 const { isRoutingExcludedModel } = require('./pool-providers');
@@ -316,8 +316,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     const probesInFlight = new Set();
     const legacyProbeKey = (key) => `${key}\0`;
     const offerProbeKey = (key, model) => `${key}\0model\0${String(model || '')}`;
+    // A usage limit stops the key: once its date has passed, one call at a time (whichever model makes it) learns
+    // whether the key works again.
+    const limitProbeKey = (key) => `${key}\0limit`;
     function releaseProbe(holder) {
         if (holder.key) { probesInFlight.delete(holder.key); holder.key = null; }
+        if (holder.limit) { probesInFlight.delete(holder.limit); holder.limit = null; }
     }
     let localActive = 0;
     // Work only the local model may do waits its turn (2026-12-06): private data has nowhere else to go, and another model's vectors cannot be
@@ -338,7 +342,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             localQueue.push(settle);
         });
     }
-    const exhaustedCooldownMs = () => Math.max(60000, Number(config.breaker.exhaustedCooldownMs) || 10 * 60000);
+    const exhaustedCooldownMs = () => Math.max(60000, Number(config.breaker.exhaustedCooldownMs) || 60 * 60000);
+    // An out-of-credit pause with no date doubles on every failed probe up to a day; a date the provider names holds
+    // the pause until then, at most 45 days (a typo'd year must not shelve a provider for good).
+    const BALANCE_MAX_MS = 24 * 3600000, NAMED_MAX_MS = 45 * 86400000;
     // L36 Y7: the provider that last answered this prompt, for five minutes (server/providers/warm-cache.js).
     const warm = createWarmCache({ now: () => clock.now() });
     // The owner's inference configuration (server/owner-config.js): spend caps, routing strategy
@@ -616,13 +623,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
           exhausted_at = excluded.exhausted_at, last_error = excluded.last_error, last_success_at = excluded.last_success_at, last_failure_at = excluded.last_failure_at`);
     const getCircuit = db.prepare('SELECT * FROM provider_circuits WHERE provider_key = ? AND model_key = ?');
     const listCircuits = db.prepare('SELECT * FROM provider_circuits WHERE provider_key = ? ORDER BY model_key');
+    // Two requests that fail together may both read the circuit closed: the later write must not clear the claim the
+    // earlier one made on the same open circuit (announceOnce), or the owner hears it twice.
     const putCircuit = db.prepare(`INSERT INTO provider_circuits
             (provider_key, model_key, state, failure_class, consecutive_failures, opened_at, retry_at, backoff_ms, key_stamp, last_error, last_success_at, last_failure_at, notified_at)
         VALUES (@provider_key, @model_key, @state, @failure_class, @consecutive_failures, @opened_at, @retry_at, @backoff_ms, @key_stamp, @last_error, @last_success_at, @last_failure_at, @notified_at)
         ON CONFLICT(provider_key, model_key) DO UPDATE SET
             state = excluded.state, failure_class = excluded.failure_class, consecutive_failures = excluded.consecutive_failures,
             opened_at = excluded.opened_at, retry_at = excluded.retry_at, backoff_ms = excluded.backoff_ms, key_stamp = excluded.key_stamp,
-            last_error = excluded.last_error, last_success_at = excluded.last_success_at, last_failure_at = excluded.last_failure_at, notified_at = excluded.notified_at`);
+            last_error = excluded.last_error, last_success_at = excluded.last_success_at, last_failure_at = excluded.last_failure_at,
+            notified_at = CASE WHEN excluded.notified_at IS NULL AND excluded.state = 'open' AND provider_circuits.state = 'open'
+                AND provider_circuits.failure_class = excluded.failure_class AND excluded.failure_class IN ('balance', 'auth') THEN provider_circuits.notified_at ELSE excluded.notified_at END`);
     const putFailureCount = db.prepare(`INSERT INTO provider_failure_counts (provider_key, failure_class, count, updated_at)
         VALUES (@provider_key, @failure_class, 1, @updated_at)
         ON CONFLICT(provider_key, failure_class) DO UPDATE SET count = provider_failure_counts.count + excluded.count, updated_at = excluded.updated_at`);
@@ -661,6 +672,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const state = row.state === 'open' && Number(row.retry_at || 0) <= clock.now() ? 'half_open' : row.state;
         const failureClass = row.failure_class || (row.exhausted_at ? 'balance' : null);
         const down = state !== 'closed';
+        const until = pausedUntil({ ...row, state, failure_class: failureClass }, clock.now());
         return {
             provider_key: row.provider_key, model_key: row.model_key || '',
             state, failure_class: failureClass, consecutive_failures: Number(row.consecutive_failures) || 0,
@@ -673,8 +685,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             last_failure_at: row.last_failure_at == null ? null : Number(row.last_failure_at),
             notified_at: row.notified_at == null ? null : Number(row.notified_at),
             status: down ? 'down' : 'up',
-            status_reason: down ? reasonForClass(failureClass) : null,
+            status_reason: !down ? null : until ? `paused by the provider until ${whenOf(until)}` : reasonForClass(failureClass),
             status_since: down ? iso(row.opened_at) : null,
+            paused_until: until ? iso(until) : null,
         };
     }
 
@@ -756,9 +769,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const open = views.find((v) => v.state === 'open');
             const half = views.find((v) => v.state === 'half_open');
             const pick = open || half || views[0];
+            const paused = views.find((v) => v.paused_until);
             if (probe) probe.key = offerProbeKey(key, pick.model_key);
             return {
                 ...pick, provider_key: key, model_key: undefined,
+                ...(paused ? { paused_until: paused.paused_until, status_reason: paused.status_reason, retry_at: paused.retry_at } : {}),
                 state: open ? 'open' : half ? 'half_open' : 'closed',
                 consecutive_failures: Math.max(...views.map((v) => v.consecutive_failures || 0)),
                 last_error: views.reduce((a, b) => (Number(b.last_failure_at || 0) > Number(a.last_failure_at || 0) ? b : a), views[0]).last_error,
@@ -771,9 +786,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return legacy ? legacyView(legacy) : { ...CLOSED, provider_key: key, status: 'up', status_reason: null, status_since: null, circuits: [] };
     }
 
-    async function recordSuccess(key, model = '', { stamp } = {}) {
+    async function recordSuccess(key, model = '', { stamp, sentAt = null } = {}) {
         const modelKey = String(model || '');
         const row = await getCircuit.get(key, modelKey);
+        const sent = sentAt == null ? null : Number(sentAt);
+        // A call sent before the provider said the account cannot pay (or its usage limit) answered late: it says nothing
+        // about now, so the pause stays as it is and the owner is not told again when the next call reopens it.
+        if (row && row.state === 'open' && row.failure_class === 'balance' && sent != null && Number(row.opened_at) > sent) {
+            countAnswer(key, modelKey, false);
+            return;
+        }
         const wasOpen = row && row.state && row.state !== 'closed';
         if (wasOpen) await registry.audit('system', 'provider.circuit_closed', 'provider', key, { metadata: { after_failures: Number(row.consecutive_failures) || 0, model: modelKey } });
         const current = stamp !== undefined ? stamp : await keyStamp(key);
@@ -783,6 +805,18 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             opened_at: null, retry_at: null, backoff_ms: 0, key_stamp: current,
             last_error: prev.last_error || null, last_success_at: clock.now(), last_failure_at: prev.last_failure_at || null, notified_at: null,
         });
+        // The key answered, so a usage limit it named on another of its models is over too (sent after that pause opened).
+        for (const other of await listCircuits.all(key)) {
+            if ((other.model_key || '') === modelKey || other.state !== 'open' || !datedLimit(other)) continue;
+            if (sent != null && Number(other.opened_at) > sent) continue;
+            await registry.audit('system', 'provider.circuit_closed', 'provider', key, { metadata: { after_failures: Number(other.consecutive_failures) || 0, model: other.model_key || '', by: modelKey } });
+            await putCircuit.run({
+                provider_key: key, model_key: other.model_key || '', state: 'closed', failure_class: null, consecutive_failures: 0,
+                opened_at: null, retry_at: null, backoff_ms: 0, key_stamp: other.key_stamp == null ? current : other.key_stamp,
+                last_error: other.last_error || null, last_success_at: other.last_success_at == null ? null : Number(other.last_success_at),
+                last_failure_at: other.last_failure_at == null ? null : Number(other.last_failure_at), notified_at: null,
+            });
+        }
         await syncProviderHealth(key);
         countAnswer(key, modelKey, false);
         slowOffers.answered(key, modelKey);
@@ -885,7 +919,26 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         let backoff = 0;
         let notified = row.notified_at == null ? null : Number(row.notified_at);
 
-        if (failure.class === 'balance' || failure.class === 'auth') {
+        if (failure.class === 'balance') {
+            // Out of credit, or a usage limit until a date: the provider's state, shared by every request. The pause
+            // lasts until the date it names, else the long cooldown, doubling on each failed probe up to a day. A late
+            // answer from a call sent before the pause opened neither shortens it nor counts as a probe.
+            state = 'open';
+            const held = wasOpen && !probing;
+            const named = Number(failure.until) > now ? Math.min(Number(failure.until), now + NAMED_MAX_MS) : null;
+            openedAt = held && row.opened_at ? Number(row.opened_at) : now;
+            if (held) {
+                backoff = Number(row.backoff_ms) || 0;
+                retryAt = Math.max(Number(row.retry_at) || openedAt + exhaustedCooldownMs(), named || 0);
+            } else if (named) {
+                retryAt = named;
+            } else {
+                const prev = Number(row.backoff_ms) || 0;
+                backoff = probing && prev > 0 ? Math.min(BALANCE_MAX_MS, prev * 2) : exhaustedCooldownMs();
+                retryAt = now + backoff;
+            }
+            if (!wasOpen) notified = null;
+        } else if (failure.class === 'auth') {
             state = 'open';
             openedAt = wasOpen && !probing && row.opened_at ? Number(row.opened_at) : now;
             retryAt = openedAt + exhaustedCooldownMs();
@@ -917,7 +970,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         await putCircuit.run(saved);
         await syncProviderHealth(key);
         if (state === 'open' && (failure.class === 'balance' || failure.class === 'auth') && !notified) {
-            await announceOnce(key, modelKey, failure.class, now);
+            await announceOnce(key, modelKey, failure.class, now, null, pausedUntil(saved, now));
         }
         return { ...failure, opened: state === 'open', state, opened_at: openedAt, retry_at: retryAt, backoff_ms: backoff };
     }
@@ -926,19 +979,22 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * Announce an open circuit at most once: the database row is claimed before the push, so two
      * requests that fail together cannot both send. A failed push releases the claim for a later try.
      */
-    async function announceOnce(key, model, failureClass, at = clock.now(), counted = null) {
+    async function announceOnce(key, model, failureClass, at = clock.now(), counted = null, until = null) {
         const claimed = await db.prepare('UPDATE provider_circuits SET notified_at = ? WHERE provider_key = ? AND model_key = ? AND notified_at IS NULL')
             .run(at, key, String(model || ''));
         if (!claimed || !claimed.changes) return false;
-        if (await alertOwner(key, model, failureClass, counted)) return true;
+        if (await alertOwner(key, model, failureClass, counted, until)) return true;
         await db.prepare('UPDATE provider_circuits SET notified_at = NULL WHERE provider_key = ? AND model_key = ? AND notified_at = ?')
             .run(key, String(model || ''), at);
         return false;
     }
 
     /** One owner message per open balance/auth circuit, with the provider's own class, never a request body. */
-    async function alertOwner(key, model, failureClass, counted = null) {
+    async function alertOwner(key, model, failureClass, counted = null, until = null) {
         const offer = model ? `${key}/${model}` : key;
+        if (failureClass === 'balance' && until) {
+            return await notifyOwner({ title: 'A provider paused our key', message: `${key} says this key reached its usage limit and works again on ${whenOf(until)}. OpenVibe.AI skips ${key} until then, tries it once after, and uses the other offers meanwhile.` });
+        }
         if (failureClass === 'empty') {
             const said = counted ? ` on ${counted.empty} of its last ${counted.answers} answers` : '';
             return await notifyOwner({ title: 'A model keeps answering with nothing', message: `${offer} answered with nothing${said} in 15 minutes. OpenVibe.AI took it off every route for an hour and is answering with the next offers.` });
@@ -955,7 +1011,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const rows = await db.prepare("SELECT * FROM provider_circuits WHERE state = 'open' AND failure_class IN ('balance', 'auth') AND notified_at IS NULL").all();
         let sent = 0;
         for (const row of rows) {
-            if (await announceOnce(row.provider_key, row.model_key, row.failure_class)) sent++;
+            if (await announceOnce(row.provider_key, row.model_key, row.failure_class, clock.now(), null, pausedUntil(row, clock.now()))) sent++;
         }
         return sent;
     }
@@ -1781,6 +1837,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
 
     function circuitBlock(h) {
         if (h.state !== 'open') return null;
+        if (h.paused_until) return 'provider_paused';
         if (h.failure_class === 'balance' || h.exhausted_at) return 'exhausted';
         if (h.failure_class === 'auth') return 'key_refused';
         return 'circuit_open';
@@ -1803,6 +1860,22 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const h = await health(p.key, model, { ...options, probe: observed });
         const blocked = circuitBlock(h);
         if (blocked) return blocked;
+        // A usage limit stops the key, not one model: while any offer of this provider holds a dated pause, its other
+        // models are skipped too instead of each spending a call to hear the same answer.
+        if (model !== undefined) {
+            const all = await health(p.key, undefined, options);
+            const circuits = all.circuits || [];
+            if (circuits.some((v) => v.paused_until)) return 'provider_paused';
+            // The limit's date has passed but the key has not answered since: another model waits while it is still
+            // paused, and once the pause is over a single call at a time tries the key, whichever model it is for.
+            const mine = String(model || '');
+            if (circuits.some((v) => (v.model_key || '') !== mine && v.state === 'open' && datedLimit(v))) return 'provider_paused';
+            if (circuits.some((v) => v.state === 'half_open' && datedLimit(v))) {
+                const limit = limitProbeKey(p.key);
+                if (probesInFlight.has(limit)) return 'provider_paused';
+                if (probeHolder && !readOnly) { probesInFlight.add(limit); probeHolder.limit = limit; }
+            }
+        }
         // During a legacy probe, the provider stays reserved even as it gains its
         // first per-model row. Other modern offers still have independent probes.
         if (probesInFlight.has(observed.key) || probesInFlight.has(legacyProbeKey(p.key))) return 'circuit_open';
@@ -2645,7 +2718,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             try {
             const why = await skipReason(p, a, features, model, { probeHolder });
             if (why) {
-                if (why === 'exhausted' || why === 'circuit_open' || why === 'key_refused') resting = true;
+                if (why === 'exhausted' || why === 'provider_paused' || why === 'circuit_open' || why === 'key_refused') resting = true;
                 statFor(c.provider).skipped++;
                 tried.push({ provider: c.provider, skipped: why });
                 attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: why });
@@ -2868,7 +2941,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         : await costOnTier({ providerKey: c.provider, model: result.model || model, usage: result.usage || usage, tier: ranOn, p });
                     const cost = priced.cost;
                     statFor(c.provider).ok++;
-                    await recordSuccess(c.provider, model);
+                    await recordSuccess(c.provider, model, { sentAt: started });
                     // The adapter's earlier call on another model (its retry answered): its own row, at its own price.
                     await logEarlier(result);
                     if (ctx.logRequest) {
@@ -3001,7 +3074,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         }
         if (resting) {
             explain.reasons = [...(explain.reasons || []), 'a provider is out of balance or paused; AI is resting'];
-            throw new AiError(503, 'ai.resting', 'AI is resting for a moment', { retry_after_seconds: Math.ceil(exhaustedCooldownMs() / 1000), tried, explain });
+            throw new AiError(503, 'ai.resting', 'AI is resting for a moment', { retry_after_seconds: Math.ceil(Math.min(exhaustedCooldownMs(), 15 * 60000) / 1000), tried, explain });
         }
         // The free allowance / anonymous Try it had capable offers, but every one was outside its sources or
         // above its ceiling. That is not an outage: the caller needs their own key, or their own token so
