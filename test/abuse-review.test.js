@@ -235,13 +235,35 @@ t.test('the single-connection fixture never starts optional case I/O from either
         await admit(); await admit();
         await assert.rejects(admit, (e) => e.code === 'ai.rate_limited');
         await throttleOnce(abuse, 'velocity-fixture');
-        for (let i = 0; i < 2; i++) assert.deepStrictEqual((await abuse.overview()).review, {});
+        for (let i = 0; i < 2; i++) assert.deepStrictEqual((await abuse.overview()).review, null, 'never counted: unknown, not an empty queue');
         assert.strictEqual(optionalQueries, 0, 'neither foreground path issues any optional SQL on the embedded lane');
         assert.deepStrictEqual(audits.map((a) => a[1]), ['abuse.rate_limited', 'abuse.throttled'], 'the legacy audit still records both');
         const real = await abuse.reviewCases();
         assert.deepStrictEqual(real.counts, { open: 2 }, 'the explicit queue flushes and lists both');
         assert.deepStrictEqual((await abuse.overview()).review, real.counts, 'legacy overview uses the published snapshot');
     } finally { await abuse.stopReview?.(); }
+});
+
+// The overview's bounded wait for fresh counts must hold the process up: with an unref'd wait timer and the unref'd
+// review worker, a view with nothing else alive never answered and the process quietly exited 0 mid-suite.
+t.test('a view waiting for fresh counts answers even when nothing else keeps the process up', async () => {
+    await clear();
+    const before = makeAbuse();
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64530 });
+    await before.reviewCases();
+    await before.stopReview();
+    const abuse = makeAbuse({}, { reviewDb: { tx: (fn, options) => tdb.db.tx(fn, options) } });
+    let onDrain;
+    const drained = new Promise((_, fail) => {
+        onDrain = () => { process.exitCode = 1; fail(new Error('the event loop drained while the overview waited')); };
+    });
+    process.once('beforeExit', onDrain);
+    try {
+        // Asked from an immediate callback (as the review worker's own wake-ups run), so the worker's unref'd wake-up
+        // lands in the next loop turn, after the check for anything still keeping the process alive.
+        const view = await Promise.race([new Promise((resolve) => setImmediate(() => resolve(abuse.overview()))), drained]);
+        assert.deepStrictEqual(view.review, { open: 1 });
+    } finally { process.removeListener('beforeExit', onDrain); await abuse.stopReview(); }
 });
 
 t.test('a held optional write and read cannot delay either throttle or a later overview; refreshes coalesce and cannot publish stale counts', async () => {
@@ -279,7 +301,7 @@ t.test('a held optional write and read cannot delay either throttle or a later o
             await admit(); await admit();
             await assert.rejects(admit, (e) => e.code === 'ai.rate_limited');
             await throttleOnce(abuse, 'velocity-while-review-is-busy');
-            assert.deepStrictEqual((await abuse.overview()).review, {});
+            assert.deepStrictEqual((await abuse.overview()).review, null, 'never counted: unknown, not an empty queue');
         })(), 'foreground paths were trapped behind the held optional write');
         assert.strictEqual(writes, 1);
         releaseWrite.resolve();
@@ -295,12 +317,106 @@ t.test('a held optional write and read cannot delay either throttle or a later o
         for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
         const later = (await abuse.overview()).review;
         assert.strictEqual(later.acknowledged, 1, 'the old background snapshot did not overwrite the newer disposition counts');
-        assert.strictEqual(counts, 1);
+        assert.strictEqual(counts, 2, 'cases were written since the last count, so the later view read once more, and only once');
         assert.strictEqual(maxConcurrent, 1);
     } finally {
         releaseWrite.resolve(); releaseRead.resolve();
         await abuse.stopReview?.();
     }
+});
+
+// The recheck of #961: with the dedicated review connection (production), the overview answered the counts read at
+// the previous page view: none at all after a restart, and the old ones for 5 s after a disposition.
+t.test('the overview counts the queue as it is now: the first view after a restart and right after a disposition', async () => {
+    await clear();
+    const before = makeAbuse();
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64510 });
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64511 });
+    const { cases, counts } = await before.reviewCases();
+    assert.deepStrictEqual(counts, { open: 2 });
+    await before.stopReview();
+    const restarted = makeAbuse({}, { reviewDb: { tx: (fn, options) => tdb.db.tx(fn, options) } });
+    try {
+        assert.deepStrictEqual((await restarted.overview()).review, { open: 2 }, 'the first view after a restart shows the open cases');
+        await restarted.disposeCase({ id: cases[0].id, status: 'dismissed', by: 'usr_operator' });
+        assert.deepStrictEqual((await restarted.overview()).review, { open: 1, dismissed: 1 }, 'a view right after a disposition counts it');
+    } finally { await restarted.stopReview(); }
+});
+
+// A disposition that lands while a count is being read makes that read stale and it is not published. A view that
+// joined that read must not answer the older counts (none at all after a restart): the worker reads once more.
+t.test('a view that joins a count read made stale by a disposition answers the counts after it', async () => {
+    await clear();
+    const before = makeAbuse();
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64520 });
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64521 });
+    const { cases } = await before.reviewCases();
+    await before.stopReview();
+    let hold = null;
+    const readDone = pending(), secondAtCounts = pending();
+    const reviewDb = { tx: async (fn, options) => {
+        const out = await tdb.db.tx(fn, options);
+        if (hold) { const gate = hold; hold = null; readDone.resolve(); await gate.promise; }
+        return out;
+    } };
+    let watchPow = false;
+    const db = Object.create(tdb.db);
+    db.prepare = (sql) => {
+        const statement = tdb.db.prepare(sql);
+        if (!watchPow || !/FROM abuse_pow WHERE used_at/.test(sql)) return statement;
+        return { get: async (...args) => { const row = await statement.get(...args); secondAtCounts.resolve(); return row; } };
+    };
+    const restarted = makeAbuse({}, { db, reviewDb });
+    const release = pending();
+    hold = release;
+    try {
+        const first = restarted.overview();
+        await readDone.promise;
+        await restarted.disposeCase({ id: cases[0].id, status: 'dismissed', by: 'usr_operator' });
+        watchPow = true;
+        const second = restarted.overview();
+        await secondAtCounts.promise;
+        await new Promise((resolve) => setImmediate(resolve));
+        release.resolve();
+        assert.deepStrictEqual((await second).review, { open: 1, dismissed: 1 }, 'the view after the disposition counts it, not the stale read');
+        await first;
+    } finally { release.resolve(); await restarted.stopReview(); }
+});
+
+// A count that could not be read is unknown, not zero: after a restart with the review database down (or slower than
+// the overview's wait), the overview answered "review": {}, an empty queue, while cases were open. And the last counts,
+// served when a fresh read does not arrive in time, carry the time they were read rather than passing for now.
+t.test('an unreadable or late count is shown as unknown or dated, never as an empty queue', async () => {
+    await clear();
+    const before = makeAbuse();
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64540 });
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64541 });
+    const { cases } = await before.reviewCases();
+    await before.stopReview();
+    let mode = 'down';
+    const held = pending();
+    const reviewDb = { tx: async (fn, options) => {
+        if (mode === 'down') throw new Error('connect ECONNREFUSED');
+        if (mode === 'held') await held.promise;
+        return await tdb.db.tx(fn, options);
+    } };
+    const restarted = makeAbuse({}, { reviewDb });
+    const start = now;
+    try {
+        const down = await restarted.overview();
+        assert.strictEqual(down.review, null, 'the review database is down after a restart: the counts are unknown, not {}');
+        assert.strictEqual(down.review_as_of, null);
+        mode = 'up';
+        const up = await restarted.overview();
+        assert.deepStrictEqual(up.review, { open: 2 });
+        assert.strictEqual(up.review_as_of, new Date(start).toISOString(), 'fresh counts carry the time they were read');
+        now += 60_000;
+        await restarted.disposeCase({ id: cases[0].id, status: 'dismissed', by: 'usr_operator' });
+        mode = 'held';
+        const late = await restarted.overview();
+        assert.deepStrictEqual(late.review, { open: 2 }, 'the fresh read did not arrive in time: the last counts');
+        assert.strictEqual(late.review_as_of, new Date(start).toISOString(), 'the last counts say when they were read, not now');
+    } finally { now = start + 60_000; held.resolve(); await restarted.stopReview(); }
 });
 
 t.test('the optional backlog is bounded and does not submit parallel work under load or requeue after shutdown', async () => {
