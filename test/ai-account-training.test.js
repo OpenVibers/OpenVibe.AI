@@ -5,7 +5,7 @@
 // 90 days old; anything else (no proof, a future day, a clock moved past 90 days, a broken field) says it may train.
 // Rows made before the field get it from the seed; a reading the owner recorded later stays.
 const assert = require('assert');
-const { boot, request, suite } = require('./helpers');
+const { boot, request, suite, token } = require('./helpers');
 const { accountTraining, MAX_AGE_DAYS } = require('../server/providers/account-training');
 const { companiesFrom } = require('../server/companies');
 const { shownPolicyOf } = require('../server/exchange/catalog');
@@ -36,6 +36,15 @@ t.test('a reading counts only with proof, an https page and a day at most 90 day
     const checked = Date.parse('2026-12-13T00:00:00Z');
     assert.strictEqual(at({}, checked + MAX_AGE_DAYS * DAY).on, true, 'day 90 still counts');
     assert.strictEqual(at({}, checked + MAX_AGE_DAYS * DAY + 1).on, null, 'a clock moved past 90 days: not checked');
+    // A day the calendar does not have: Date.parse reads 2026-02-30 as March 2, so it looked like a fresh reading.
+    assert.deepStrictEqual([at({ checked: '2026-02-30' }, Date.parse('2026-03-05T00:00:00Z')).on, at({ checked: '2026-12-32' }).on], [null, null], 'no such day');
+    assert.strictEqual(at({ checked: '2026-02-28' }, Date.parse('2026-03-05T00:00:00Z')).on, true, 'a real day still counts');
+    // The record's key set again on or after the reading's day: the reading may be of the old key's account.
+    const keyed = (stamp) => accountTraining({ metadata: { account_training: pool.GEMINI_ACCOUNT, key_changed_at: stamp } }, NOW);
+    assert.strictEqual(keyed('2026-12-12T10:00:00.000Z').on, true, 'a key set before the reading\'s day: the reading is of it');
+    for (const stamp of ['2026-12-13T09:00:00.000Z', '2026-12-20T00:00:00.000Z', 'soon', 17]) {
+        assert.deepStrictEqual([keyed(stamp).on, keyed(stamp).trains, keyed(stamp).checked_on], [null, true, null], `key set again: ${stamp}`);
+    }
     assert.strictEqual(accountTraining({ metadata: {} }, NOW), null, 'a record with no switch');
     assert.strictEqual(accountTraining({ metadata: { account_training: { switch: '', on: true } } }, NOW), null);
 });
@@ -89,6 +98,71 @@ t.test('GET /api/v1/ai-companies: Amazon may train until someone checks; Google 
     r = await request(h.base, 'GET', '/api/v1/ai-companies');
     g = google(r.body.companies);
     assert.deepStrictEqual([g.trains.answer, g.our_account[0].on], ['yes', null], 'the route reads its own clock');
+    now = NOW;
+});
+
+t.test('a new Gemini key: the paid-tier reading stops counting on the list and in the catalog, and boot keeps it so', async () => {
+    const { seed } = require('../server/workflows/seed');
+    now = NOW;
+    const owner = token('network', ['ai.provider.manage']);
+    const put = await request(h.base, 'PUT', '/api/v1/setup/providers/gemini/key', { tok: owner, body: { key: 'gemini-key-of-another-project' } });
+    assert.strictEqual(put.status, 200, put.text);
+    const stamp = new Date(NOW).toISOString();
+    const gemini = await h.registry.getProvider('gemini');
+    const tts = await h.registry.getProvider('gemini-tts');
+    assert.deepStrictEqual([gemini.metadata.key_changed_at, tts.metadata.key_changed_at], [stamp, stamp], 'both records on the vault:gemini slot');
+    assert.deepStrictEqual(gemini.metadata.account_training, pool.GEMINI_ACCOUNT, 'the reading itself is kept, it just no longer counts');
+    const r = await request(h.base, 'GET', '/api/v1/ai-companies');
+    assert.strictEqual(r.status, 200, r.text);
+    const g = google(r.body.companies);
+    assert.deepStrictEqual([g.trains.answer, g.our_account.map((x) => [x.on, x.checked_on])], ['yes', [[null, null]]]);
+    assert.match(g.says, /We have not checked if our account is on the Gemini API paid tier\.$/);
+    assert.strictEqual(shownPolicyOf(gemini, NOW).trains, true, 'the Exchange catalog says the same');
+    assert.strictEqual(accountTraining(tts, NOW).on, null, 'Gemini\'s voices too');
+    // The next boot's seed rewrites the seed-owned voices row: the day its key was set stays.
+    await seed({ registry: h.registry, quotas: h.quotas, config: h.config, env: h.env, db: h.db });
+    assert.strictEqual((await h.registry.getProvider('gemini-tts')).metadata.key_changed_at, stamp);
+    assert.strictEqual((await h.registry.getProvider('gemini')).metadata.key_changed_at, stamp);
+    assert.strictEqual(google((await request(h.base, 'GET', '/api/v1/ai-companies')).body.companies).trains.answer, 'yes');
+});
+
+t.test('the console\'s key replace keeps the stamp; a stamp that cannot be written refuses the key', async () => {
+    const express = require('express');
+    const vault = require('../server/vault');
+    const { consoleDataRouter } = require('../server/api/console-data');
+    const auth = { requireCap: () => (req, _res, next) => { req.principal = { sub: 'svc:test' }; req.ov = { traceId: 'trace-test' }; next(); } };
+    const quiet = { log() {}, info() {}, warn() {}, error() {} };
+    const app = express();
+    app.use(consoleDataRouter({ db: h.db, registry: h.registry, pool: h.pool, quotas: h.quotas, cache: {}, runs: {}, ops: {}, auth,
+        clock: { now: () => now }, env: h.env, vault: h.vault, settings: h.settings, log: quiet }));
+    const server = require('http').createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        now = NOW + DAY;
+        // The route stores the key, then writes the record back: it wrote the copy it read before the key was stored.
+        const r = await request(base, 'POST', '/api/v1/admin/console/providers/gemini/key', { body: { api_key: 'gemini-key-of-a-third-project' } });
+        assert.strictEqual(r.status, 200, r.text);
+        const g = await h.registry.getProvider('gemini');
+        assert.deepStrictEqual([g.metadata.key_changed_at, g.metadata.last_check], [new Date(NOW + DAY).toISOString(), null]);
+        assert.strictEqual(accountTraining(g, now).on, null);
+    } finally { await new Promise((resolve) => server.close(resolve)); }
+    // The stamp cannot be written (the database is down): the new key is refused and the old one stays in use.
+    const owner = token('network', ['ai.provider.manage']);
+    const kept = vault.get('gemini');
+    const before = (await h.registry.getProvider('gemini')).metadata.key_changed_at;
+    const real = h.registry.upsertProvider;
+    h.registry.upsertProvider = async (input, o) => {
+        if (input.key === 'gemini' && input.metadata && input.metadata.key_changed_at) throw Object.assign(new Error('database unavailable'), { code: 'db.down' });
+        return real(input, o);
+    };
+    now = NOW + 2 * DAY;
+    try {
+        const r = await request(h.base, 'PUT', '/api/v1/setup/providers/gemini/key', { tok: owner, body: { key: 'gemini-key-that-cannot-be-stamped' } });
+        assert.notStrictEqual(r.status, 200, r.text);
+    } finally { h.registry.upsertProvider = real; }
+    assert.strictEqual(vault.get('gemini'), kept, 'the old key is the one in use');
+    assert.strictEqual((await h.registry.getProvider('gemini')).metadata.key_changed_at, before);
     now = NOW;
 });
 

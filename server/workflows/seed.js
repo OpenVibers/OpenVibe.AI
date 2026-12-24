@@ -217,8 +217,11 @@ async function retire({ registry, db, keys = RETIRED }) {
 
 async function seed({ registry, quotas, config, env = process.env, db }) {
     // Providers
-    for (const p of providerRecords(config, env)) {
-        const prev = await registry.getProvider(p.key);
+    for (const seeded of providerRecords(config, env)) {
+        const prev = await registry.getProvider(seeded.key);
+        // The day its key was set again (server/settings.js) stays: a training-switch reading from before it does not count.
+        const stamp = prev && prev.metadata && prev.metadata.key_changed_at;
+        const p = stamp && seeded.metadata ? { ...seeded, metadata: { ...seeded.metadata, key_changed_at: stamp } } : seeded;
         if (!prev || prev.origin === 'seed') {
             const same = prev && Object.keys(p).every(k => JSON.stringify(p[k] ?? null) === JSON.stringify(prev[k] ?? null));
             if (!same) await registry.upsertProvider({ base_url: null, secret_ref: null, ...p }, { actor: 'seed', origin: 'seed' });

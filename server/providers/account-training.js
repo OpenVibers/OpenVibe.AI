@@ -14,6 +14,9 @@
  * `switch` names the side where the company does not train. A record that names a switch trains unless a reading says
  * our account is on that side. A reading with no proof, no https page, an unreadable or future day, or one older than
  * MAX_AGE_DAYS (anyone with the account can flip the setting) counts as not checked, never as "does not train".
+ * A reading is about the key the record held when it was taken: once the record's key is set again (any key slot it
+ * reads, stamped as metadata.key_changed_at by server/settings.js), a reading from that day or before counts as not
+ * checked too, since the new key may be another project or account.
  * The router's own facts (data_policy, read by server/providers/traits.js) are not changed by it.
  */
 const MAX_AGE_DAYS = 90;
@@ -27,10 +30,15 @@ function accountTraining(record, now = Date.now()) {
     const source = typeof a.source === 'string' && /^https:\/\/[^\s]+$/i.test(a.source) ? a.source : null;
     const proof = typeof a.proof === 'string' && a.proof.trim() ? a.proof.trim().slice(0, 300) : null;
     const day = typeof a.checked === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(a.checked) ? a.checked : null;
-    const at = day ? Date.parse(`${day}T00:00:00Z`) : NaN;
+    let at = day ? Date.parse(`${day}T00:00:00Z`) : NaN;
+    // A day the calendar does not have (2026-02-30 parses as March 2) is a broken day, not a reading.
+    if (Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) !== day) at = NaN;
     // A day ahead is allowed: the reader's day can be ahead of UTC.
     const fresh = Number.isFinite(at) && Number.isFinite(now) && at <= now + DAY_MS && now - at <= MAX_AGE_DAYS * DAY_MS;
-    if (typeof a.on !== 'boolean' || !proof || !source || !fresh) return { switch: name, on: null, trains: true, proof: null, source, checked_on: null };
+    // The key was set again on or after the reading's day (or the stamp is unreadable): the reading may be of another account.
+    const stamp = record.metadata.key_changed_at;
+    const keyChanged = stamp != null && !(typeof stamp === 'string' && Date.parse(stamp) < at);
+    if (typeof a.on !== 'boolean' || !proof || !source || !fresh || keyChanged) return { switch: name, on: null, trains: true, proof: null, source, checked_on: null };
     return { switch: name, on: a.on, trains: !a.on, proof, source, checked_on: day };
 }
 
