@@ -2,7 +2,12 @@
 // "Stop at $X a day" on a person's own provider key (change list 14):
 //   - a key without a limit behaves as before; the key list read carries the limit and today's use;
 //   - the limit stops the next request, never the one running, and is not handed to the network instead;
-//   - two requests at once near the limit: only one goes, so the key never goes past it by more than one request;
+//   - on a key with a limit requests take turns, so it never goes past the limit by more than one request, whatever
+//     each costs (two at once beside $9 of $10 never both go);
+//   - a service using the person's key learns only that the limit is reached: never their amounts, limit or time zone;
+//   - an answer whose log row could not be written still counts, and a day's use that cannot be read refuses the
+//     request: neither is counted as nothing, and neither is handed to the network;
+//   - a service naming the person uses their key only for a provider they allowed that service (L55 C3);
 //   - one notice at 80 percent; the day is the person's own and turns over at their midnight, not UTC's;
 //   - re-saving the key keeps its limit, and the key is never in an answer or a log line.
 const assert = require('assert');
@@ -13,7 +18,8 @@ const t = suite('key-day-limit');
 const KEY = 'ef'.repeat(32);
 const API_KEY = 'sk-test-limit-0123456789QRST';
 const people = { erin: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ1', dana: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ2', fred: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ3', gina: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ4',
-    hank: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ5', ivy: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ6' };
+    hank: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ5', ivy: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ6', jo: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ7', kim: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ8',
+    lou: 'usr_01JAB2C3D4E5F6G7H8J9K0MNQ9' };
 // 17:30 on 24 December in New York (UTC-5): the person's day began at 05:00 UTC and ends at 05:00 UTC tomorrow.
 const clock = fixedClock('2026-12-24T22:30:00.000Z');
 // Some checks read the service's clock (which the test moves past midnight) and some the wall clock: valid on both.
@@ -56,10 +62,20 @@ const keyOf = async (who) => {
     assert.strictEqual(r.status, 200, r.text);
     return r.body.credentials.find((c) => c.provider === 'openai');
 };
-const addKey = async (who) => {
+// The person's key, and (unless told not to) their yes for Live, the service the runs below come from (L55 C3).
+const addKey = async (who, { allowLive = true } = {}) => {
     const r = await request(h.base, 'PUT', '/api/v1/me/credentials/openai', { tok: tok(who), body: { provider: 'openai', key: API_KEY, models: { chat: 'm-one' } } });
     assert.strictEqual(r.status, 200, r.text);
+    if (allowLive) await allow(who);
 };
+const allow = async (who) => {
+    const r = await request(h.base, 'PUT', '/api/v1/me/key-apps/live', { tok: tok(who), body: { provider: 'openai' } });
+    assert.strictEqual(r.status, 200, r.text);
+};
+// The person's own run, with their own token: their key, no grant needed.
+const ownRun = (who) => request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: tok(who), body: { workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'say hi' }] } } });
+const onKey = async (who, runId) => (await h.db.prepare("SELECT count(*)::int AS n FROM requests WHERE run_id = ? AND provider_key = ? AND status = 'ok'").get(runId, `byo:self:${people[who]}:openai`)).n;
+const onNetwork = async (runId) => (await h.db.prepare("SELECT count(*)::int AS n FROM requests WHERE run_id = ? AND provider_key NOT LIKE 'byo:%' AND status = 'ok'").get(runId)).n;
 const setLimit = (who, body) => request(h.base, 'PUT', '/api/v1/me/credentials/openai/limit', { tok: tok(who), body });
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 
@@ -115,7 +131,13 @@ test('the limit stops the next request, not the one running, and never falls bac
     r = await run('dana');
     assert.strictEqual(r.body.run.status, 'failed', JSON.stringify(r.body.run).slice(0, 600));
     assert.strictEqual(r.body.run.error.code, 'quota.exceeded');
-    assert.match(r.body.run.error.detail, /^Your daily limit for this key is reached: \$4\.00 of \$2\.00 today/);
+    // Live asked: it learns that the limit is reached, not what Dana spent, her limit or her time zone.
+    assert.match(r.body.run.error.detail, /^The daily limit on this key is reached for today\./);
+    for (const secret of ['4.00', '2.00', 'America/New_York', 'used_usd_today', 'usd_per_day', 'time_zone', 'resets_at']) {
+        assert.ok(!r.text.includes(secret), `the service's answer carries ${secret}: ${r.text.slice(0, 900)}`);
+    }
+    const seen = await request(h.base, 'GET', `/api/v1/runs/${r.body.run.id}`, { tok: serviceTok() });
+    for (const secret of ['4.00', 'America/New_York', 'used_usd_today']) assert.ok(!seen.text.includes(secret), `the run read carries ${secret}`);
     assert.strictEqual(answered.length, before, 'nothing was sent on the key');
     assert.ok(!r.body.run.explain || r.body.run.explain.paid_by !== 'openvibe', 'not answered by the network instead');
     const fallback = await h.db.prepare("SELECT count(*)::int AS n FROM requests WHERE run_id = ? AND provider_key NOT LIKE 'byo:%' AND status = 'ok'").get(r.body.run.id);
@@ -123,13 +145,18 @@ test('the limit stops the next request, not the one running, and never falls bac
     key = await keyOf('dana');
     assert.deepStrictEqual([key.limit.reached, key.limit.usd_per_day], [true, 2]);
     assert.ok(near(key.limit.used_usd_today, 4));
+    // Dana's own run, with her own token: she is told how much and when it starts again.
+    r = await ownRun('dana');
+    assert.strictEqual(r.body.run.status, 'failed', r.text.slice(0, 600));
+    assert.match(r.body.run.error.detail, /^Your daily limit for this key is reached: \$4\.00 of \$2\.00 today\. It starts again at midnight \(America\/New_York\)/);
+    assert.strictEqual(answered.length, before, 'nothing was sent on the key');
 });
 
 t.test('the day turns over at the person\'s midnight, not UTC\'s', async () => {
     clock.advance(2 * 3600000);   // 00:30 UTC: still 19:30 on the 24th in New York
     let r = await run('dana');
     assert.strictEqual(r.body.run.status, 'failed');
-    assert.match(r.body.run.error.detail, /Your daily limit for this key is reached/);
+    assert.strictEqual(r.body.run.error.code, 'quota.exceeded');
     clock.advance(5 * 3600000);   // 05:30 UTC: 00:30 on the 25th in New York
     let key = await keyOf('dana');
     assert.deepStrictEqual([key.limit.day, key.limit.used_usd_today, key.limit.reached, key.limit.notice], ['2026-12-25', 0, false, null]);
@@ -139,7 +166,7 @@ t.test('the day turns over at the person\'s midnight, not UTC\'s', async () => {
     assert.ok(near(key.limit.used_usd_today, 1));
 });
 
-test('two requests at once near the limit: only one goes past it', async () => {
+test('two requests at once near the limit: the second waits its turn, then the limit stops it', async () => {
     await addKey('fred');
     assert.strictEqual((await setLimit('fred', { usd_per_day: 10, time_zone: 'Europe/Berlin' })).status, 200);
     tokens = 900;   // $9 of $10
@@ -148,25 +175,34 @@ test('two requests at once near the limit: only one goes past it', async () => {
     const arrival = nextArrival();
     const first = run('fred');
     await arrival;
-    const second = await run('fred');
-    assert.strictEqual(second.body.run.status, 'failed', 'the second waits for none: it is refused while the first runs');
-    assert.match(second.body.run.error.detail, /nearly reached and another request on it is still running/);
+    const second = run('fred');
     open();
     assert.strictEqual((await first).body.run.status, 'succeeded');
-    const third = await run('fred');
-    assert.match(third.body.run.error.detail, /Your daily limit for this key is reached: \$18\.00 of \$10\.00/);
+    const late = await second;
+    assert.strictEqual(late.body.run.status, 'failed', 'the second read the day after the first was in it');
+    assert.strictEqual(late.body.run.error.code, 'quota.exceeded');
+    const own = await ownRun('fred');
+    assert.match(own.body.run.error.detail, /^Your daily limit for this key is reached: \$18\.00 of \$10\.00/);
     const sent = await h.db.prepare("SELECT count(*)::int AS n FROM requests WHERE provider_key = ? AND status = 'ok'").get(`byo:self:${people.fred}:openai`);
     assert.strictEqual(sent.n, 2, 'one request before the limit, one past it, none more');
     tokens = 100;
 });
 
-test('far from the limit, requests on one key still run side by side', async () => {
+test('far from the limit, two requests at once both answer; without a limit they run side by side', async () => {
     await addKey('gina');
     assert.strictEqual((await setLimit('gina', { usd_per_day: 100 })).status, 200);
     assert.strictEqual((await run('gina')).body.run.status, 'succeeded');
-    const open = hold();
+    let open = hold();
+    const arrival = nextArrival();
+    let runs = [run('gina'), run('gina')];
+    await arrival;
+    open();
+    for (const r of await Promise.all(runs)) assert.strictEqual(r.body.run.status, 'succeeded', 'the second waited its turn, it was not refused');
+    // Without a limit nothing waits: both reach the provider while the first is held.
+    assert.strictEqual((await setLimit('gina', { usd_per_day: '' })).status, 200);
+    open = hold();
     const both = [nextArrival(), nextArrival()];
-    const runs = [run('gina'), run('gina')];
+    runs = [run('gina'), run('gina')];
     await Promise.all(both);
     open();
     for (const r of await Promise.all(runs)) assert.strictEqual(r.body.run.status, 'succeeded');
@@ -202,39 +238,37 @@ t.test('re-saving the key keeps its limit; an empty limit means none; bad input 
     assert.strictEqual((await run('dana')).body.run.status, 'succeeded');
 });
 
-t.test('a request whose read of the day is slow still sees one that ended meanwhile: two at once never both pass', async () => {
-    // The service's own database, with one read held back after it has read: it answers what was there when it asked.
-    let slow = null;
-    const slowDb = { prepare: (sql) => {
-        const st = h.db.prepare(sql);
-        const late = (method) => async (...args) => {
-            const out = await st[method](...args);
-            const wait = slow;
-            slow = null;
-            if (wait) { wait.read(); await wait.gate; }
-            return out;
-        };
-        return { get: late('get'), all: late('all'), run: (...args) => st.run(...args) };
-    } };
-    const spendKey = `byo:self:${people.hank}:race`;
-    const lim = createKeyDayLimit({ db: slowDb, clock, keyOf: () => spendKey, pricing: { table: {}, inputPerMtok: 3, outputPerMtok: 15 } });
-    const row = { owner: 'self', subject: people.hank, provider: 'openai', budget_usd_day: 10, budget_tz: 'UTC' };
-    const logged = (cost) => h.db.prepare("INSERT INTO requests (operation, provider_key, model_key, status, tokens_in, tokens_out, cost_usd, created_at) VALUES ('chat', ?, 'm-one', 'ok', 900, 0, ?, ?)")
-        .run(spendKey, cost, new Date(clock.now()).toISOString());
-    await logged(9);                                  // $9 of $10 today
-    const first = await lim.hold(row);                // none running: it goes
-    let open;
-    let read;
-    slow = { gate: new Promise((r) => { open = r; }), read: () => read() };
-    const asked = new Promise((r) => { read = r; });
-    const second = lim.hold(row).then(() => 'went', (err) => err);
-    await asked;                                      // the second has read $9 while the first still runs
-    await logged(9);                                  // the first answers ($9) ...
-    await first.done();                               // ... and ends
-    open();                                           // only now does the second's read come back
+t.test('two requests at once beside $9 of $10 never both go, whatever each costs (in memory)', async () => {
+    // The day's use comes from this list, answered at once: what the request log holds for the key.
+    const spent = Array(90).fill(0.1);                // $9 of $10, the largest single request $0.10
+    const total = () => spent.reduce((a, b) => a + b, 0);
+    const memDb = { prepare: (sql) => ({
+        all: async () => (/FROM requests/.test(sql) ? [{ model_key: 'm-one', used: total(), used_flat: 0, largest: Math.max(...spent), largest_flat: Math.max(...spent), unpriced: 0 }] : []),
+        get: async () => null,
+        run: async () => ({ changes: 0 }),
+    }) };
+    const lim = createKeyDayLimit({ db: memDb, clock, keyOf: () => `byo:self:${people.jo}:mem`, pricing: { table: { 'm-one': { in: 10000, out: 0 } } } });
+    const row = { owner: 'self', subject: people.jo, provider: 'openai', budget_usd_day: 10, budget_tz: 'UTC' };
+    const first = await lim.hold(row);
+    const second = lim.hold(row).then((x) => x, (err) => err);
+    await new Promise(setImmediate);                  // every read the second could make has been answered
+    spent.push(2);                                    // the first answers: $2, twenty times the largest before it
+    await first.done();
     const out = await second;
-    assert.ok(out instanceof Error, 'the second must not start: the first was running when it asked');
+    if (!(out instanceof Error)) { spent.push(2); await out.done(); }   // what the old admission let happen
+    assert.ok(out instanceof Error, `the second went too: the key ended at $${total().toFixed(2)} of $10`);
     assert.strictEqual(out.code, 'quota.exceeded');
+    assert.ok(near(total(), 11), 'one request past the limit, none more');
+});
+
+t.test('an answer whose log row was not written is counted all the same (in memory)', async () => {
+    const memDb = { prepare: (sql) => ({ all: async () => (/FROM requests/.test(sql) ? [{ model_key: 'm-one', used: 1, used_flat: 0, largest: 1, largest_flat: 1, unpriced: 0 }] : []), get: async () => null, run: async () => ({ changes: 0 }) }) };
+    const lim = createKeyDayLimit({ db: memDb, clock, keyOf: () => `byo:self:${people.jo}:unlogged`, pricing: { table: { 'm-one': { in: 10000, out: 0 } } } });
+    const row = { owner: 'self', subject: people.jo, provider: 'openai', budget_usd_day: 2.5, budget_tz: 'UTC' };
+    const first = await lim.hold(row);
+    await first.done({ charge: { model: 'm-one', cost: 2, tokensIn: 200, tokensOut: 0 }, logged: false });
+    assert.ok(near((await lim.usage(row)).used, 3), 'the $2 the log never got is in the day');
+    await assert.rejects(lim.hold(row), (err) => err.code === 'quota.exceeded');
 });
 
 test('an answer from a model with no price is counted at the standard rates, never as free', async () => {
@@ -247,7 +281,7 @@ test('an answer from a model with no price is counted at the standard rates, nev
         const key = await keyOf('ivy');
         assert.ok(near(key.limit.used_usd_today, 0.6), JSON.stringify(key.limit));
         assert.deepStrictEqual([key.limit.unpriced_today, key.limit.reached], [2, true]);
-        const r = await run('ivy');
+        const r = await ownRun('ivy');
         assert.strictEqual(r.body.run.status, 'failed', 'the limit stops an unpriced model too');
         assert.match(r.body.run.error.detail, /^Your daily limit for this key is reached: \$0\.60 of \$0\.50 today/);
         // A model the owner priced at 0 costs 0: it is not counted at the standard rates.
@@ -266,15 +300,93 @@ test('two requests side by side that pass 80 percent between them give the day\'
     assert.strictEqual((await setLimit('hank', { usd_per_day: 10 })).status, 200);
     for (let i = 0; i < 6; i++) assert.strictEqual((await run('hank')).body.run.status, 'succeeded');   // $6 of $10, $1 each
     const open = hold();
-    const both = [nextArrival(), nextArrival()];
+    const arrival = nextArrival();
     const runs = [run('hank'), run('hank')];
-    await Promise.all(both);
+    await arrival;
     assert.strictEqual((await keyOf('hank')).limit.notice, null, 'not at 80 percent yet');
     open();
     for (const r of await Promise.all(runs)) assert.strictEqual(r.body.run.status, 'succeeded');
     const key = await keyOf('hank');
     assert.ok(near(key.limit.used_usd_today, 8), JSON.stringify(key.limit));
     assert.strictEqual(key.limit.notice, "You have used 80% of today's limit for this key.");
+});
+
+t.test('an answer whose request-log row could not be written still counts against the limit', async () => {
+    await addKey('kim');
+    assert.strictEqual((await setLimit('kim', { usd_per_day: 1.5 })).status, 200);
+    assert.strictEqual((await run('kim')).body.run.status, 'succeeded');   // $1, logged
+    // The next answer's log row is refused by the database; the provider has charged for it all the same.
+    const spendKey = `byo:self:${people.kim}:openai`;
+    await h.db.exec(`ALTER TABLE requests ADD CONSTRAINT kdl_log_fails CHECK (provider_key <> '${spendKey}' OR status <> 'ok') NOT VALID`);
+    let r;
+    try {
+        r = await run('kim');
+    } finally {
+        await h.db.exec('ALTER TABLE requests DROP CONSTRAINT kdl_log_fails');
+    }
+    assert.strictEqual(r.body.run.status, 'succeeded', 'the answer the provider gave is still the run\'s');
+    assert.ok(logs.some((l) => /the request log has no row for an answer on a person's openai key with a daily limit/.test(l)), 'the lost row is said in the log');
+    const before = answered.length;
+    r = await run('kim');
+    assert.strictEqual(r.body.run.status, 'failed', `the $1 the log never got was counted as nothing: ${JSON.stringify(r.body.run).slice(0, 400)}`);
+    assert.strictEqual(r.body.run.error.code, 'quota.exceeded');
+    assert.strictEqual(answered.length, before, 'nothing was sent on the key');
+    assert.ok(near((await keyOf('kim')).limit.used_usd_today, 2));
+});
+
+t.test('a day\'s use that cannot be read refuses the request, and the network does not answer instead', async () => {
+    await addKey('lou');
+    assert.strictEqual((await setLimit('lou', { usd_per_day: 50 })).status, 200);
+    const prepare = h.db.prepare;
+    h.db.prepare = function (sql) {
+        if (/AS used_flat/.test(String(sql))) throw new Error('connection reset while reading the day');
+        return prepare.call(this, sql);
+    };
+    const before = answered.length;
+    let r;
+    try {
+        r = await run('lou');
+    } finally {
+        h.db.prepare = prepare;
+    }
+    assert.strictEqual(r.body.run.status, 'failed', `a failed read was counted as nothing used: ${JSON.stringify(r.body.run).slice(0, 600)}`);
+    assert.strictEqual(r.body.run.error.code, 'credential.limit_unavailable');
+    assert.strictEqual(answered.length, before, 'nothing was sent on the key');
+    assert.strictEqual(await onNetwork(r.body.run.id), 0, 'no network request answered it');
+    assert.strictEqual((await run('lou')).body.run.status, 'succeeded', 'once the day can be read, the key answers again');
+});
+
+t.test('a service naming the person uses their key only once they allowed that service', async () => {
+    await addKey('jo', { allowLive: false });
+    const before = answered.length;
+    // With only_my_keys on, a key she did not allow Live is not used, and the network does not answer instead.
+    const prefs = (only) => request(h.base, 'PUT', '/api/v1/me/ai/preferences', { tok: tok('jo'), body: { only_my_keys: only, free_first: true, price_ceiling_usd_per_mtok: null, defaults: { text: 'auto', code: 'auto', vision: 'auto', image: 'auto' } } });
+    assert.strictEqual((await prefs(true)).status, 200);
+    let r = await run('jo');
+    assert.strictEqual(r.body.run.status, 'failed', JSON.stringify(r.body.run).slice(0, 400));
+    assert.strictEqual(r.body.run.error.code, 'ai.needs_key');
+    assert.deepStrictEqual([await onKey('jo', r.body.run.id), await onNetwork(r.body.run.id), answered.length], [0, 0, before]);
+    assert.strictEqual((await prefs(false)).status, 200);
+    r = await run('jo');
+    assert.strictEqual(await onKey('jo', r.body.run.id), 0, `Live used Jo's key without her yes: ${JSON.stringify(r.body.run.explain || {}).slice(0, 400)}`);
+    assert.strictEqual(answered.length, before, 'nothing was sent on her key');
+    assert.ok(!r.body.run.explain || !String(r.body.run.explain.paid_by || '').startsWith('your '), 'the run is not paid by her key');
+    // Her own run, with her own token, needs no yes: it is hers.
+    r = await ownRun('jo');
+    assert.strictEqual(r.body.run.status, 'succeeded', r.text.slice(0, 400));
+    assert.strictEqual(await onKey('jo', r.body.run.id), 1);
+    // She allows Live for OpenAI: its runs use her key.
+    await allow('jo');
+    r = await run('jo');
+    assert.strictEqual(r.body.run.status, 'succeeded');
+    assert.strictEqual(await onKey('jo', r.body.run.id), 1);
+    // She takes it back: the next run does not.
+    const gone = await request(h.base, 'DELETE', '/api/v1/me/key-apps/live', { tok: tok('jo') });
+    assert.strictEqual(gone.status, 204, gone.text);
+    const sent = answered.length;
+    r = await run('jo');
+    assert.strictEqual(await onKey('jo', r.body.run.id), 0);
+    assert.strictEqual(answered.length, sent);
 });
 
 t.test('the key is never in an answer or a log line', async () => {

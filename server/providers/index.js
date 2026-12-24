@@ -298,8 +298,8 @@ function withoutPromptCache(req) {
     return out;
 }
 
-/** The refusal of a person's own daily limit on one key (server/key-day-limit.js). */
-const isKeyDayLimit = (err) => Boolean(err && err.code === 'quota.exceeded' && err.extra && err.extra.quota && err.extra.quota.scope === 'credential');
+/** A refusal of a person's own daily limit on one key: reached, or its day's use unreadable (server/key-day-limit.js). */
+const isKeyDayLimit = require('../key-day-limit').isLimitRefusal;
 
 function createProviderPool({ db, registry, config, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, env = process.env, log = console, credentialFetch = null, machineModels = null, community = null, bench = null, variantEvidence = null, adultStatus = null, offPeak = null, creditGrants = null, ownerNotify = null, ownerConfig = null, autoDecision = null }) {
     const rateGate = require('./rate-gate').createRateGate({ now: () => clock.now() });
@@ -1999,8 +1999,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // The person's "Stop at $X a day" on this key (server/key-day-limit.js), taken right before the request is
         // sent and given back once its answer is in the request log: at the limit this request is refused, and one
         // already running is never stopped. A retry below is the same request, not a new one.
-        const dayHold = typeof cred.holdDay === 'function' ? await cred.holdDay() : null;
+        // On a key with a limit the requests take turns; a run cancelled while it waits stops waiting.
+        const dayHold = typeof cred.holdDay === 'function' ? await cred.holdDay({ signal: ctx.signal || null }) : null;
         let logged = null;
+        let charge = null;
         try {
         for (let attempt = 0; attempt <= config.providerRetries; attempt++) {
             if (ctx.signal && ctx.signal.aborted) throw new AiError(409, 'run.cancelled', 'run was cancelled');
@@ -2011,6 +2013,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const usage = result.usage || { input: 0, output: 0, cached: 0 };
                 const cost = rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: result.model || model, pricing: config.pricing, flat: false }), usage);
                 const latency = Date.now() - t0;
+                charge = { model: result.model || model, cost, tokensIn: usage.input || 0, tokensOut: usage.output || 0 };
                 if (ctx.logRequest) {
                     logged = ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0,
                         tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: cost, latency_ms: latency });
@@ -2033,9 +2036,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         }
         } finally {
             // The next request on the key must see this one's cost, so the hold ends after the log row is written.
+            // An answer whose log row could not be written (or that nothing logs) is still counted, so the next request
+            // on the key sees what the provider charged for it.
             if (dayHold) {
-                await Promise.resolve(logged).catch(() => {});
-                await dayHold.done();
+                let written = Boolean(logged);
+                await Promise.resolve(logged).catch(() => { written = false; });
+                if (charge && !written) log.warn(`[ai] the request log has no row for an answer on a person's ${cred.provider} key with a daily limit; the limit counts it from memory`);
+                await dayHold.done({ charge, logged: written });
             }
         }
         throw new AiError(502, 'credential.provider_failed', `the person's own provider did not answer: ${scrub(lastErr && lastErr.message || lastErr).slice(0, 200)}`);

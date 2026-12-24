@@ -65,7 +65,7 @@ function manualMePut(provider, body) {
 }
 const { AiError } = require('./util');
 const { CREDENTIAL_PROVIDERS, credentialProvider } = require('./console/presets');
-const { createKeyDayLimit, validTimeZone } = require('./key-day-limit');
+const { createKeyDayLimit, validTimeZone, unreadable } = require('./key-day-limit');
 
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 /** The reserved owner of a key the person holds themselves (L36 Y1). */
@@ -206,12 +206,16 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
     }
     /**
      * Taken right before each request on the key: the row is read again then, so a limit set, raised or lowered
-     * while the run waited counts, and a key deleted meanwhile is not used.
+     * while the run waited counts, and a key deleted meanwhile is not used. `service`: a service using the person's
+     * own key, whose grant is read again too (taken back while the run waited: the key is not used). `disclose`: the
+     * refusal may carry the amounts, the limit and the time zone (the person's own run, or a service's own key).
      */
-    const holdDayOf = (r) => async () => {
-        const fresh = await getRow(r.owner, r.subject, r.provider);
+    const holdDayOf = (r, { disclose = false, service = null } = {}) => async ({ signal = null } = {}) => {
+        let fresh;
+        try { fresh = await getRow(r.owner, r.subject, r.provider); } catch { throw unreadable(); }
         if (!fresh) throw new AiError(404, 'credential.not_found', `the ${r.provider} credential was deleted`);
-        return await dayLimit.hold(fresh);
+        if (service && !(grants && await grants.allows(r.subject, service, r.provider))) throw new AiError(403, 'ai.credential_not_allowed', allowHint(service, r.provider));
+        return await dayLimit.hold(fresh, { disclose, signal });
     };
 
     async function view(row) {
@@ -352,7 +356,8 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
         }
         if (r.provider === 'link') return;   // the person's own machine: no key, no spend
         secretKey();
-        await dayLimit.check(r);   // checked again right before each request (holdDay)
+        // Checked again right before each request (holdDay). Only the service's own key's refusal says how much.
+        await dayLimit.check(r, { disclose: found.own });
     }
 
     /** The decrypted credential for one execution: { providerKey, owner, provider, base_url, apiKey|machine, models, hint }. */
@@ -363,7 +368,7 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
             // The service holds no credential of its own: the person's own key, if they allowed this service (L55 C3).
             const found = await resolveForRun(owner, subject, provider);
             if (found.row) {
-                const self = await selfForRun(subject, provider);
+                const self = await selfForRun(subject, provider, { service: owner });
                 if (self) return self;
             } else if (found.refused) {
                 throw new AiError(403, 'ai.credential_not_allowed', allowHint(owner, provider));
@@ -374,7 +379,7 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
         const providerKey = r.spend_key || providerKeyFor(owner, subject);
         const hint = String(r.key_hint || '').slice(-4);
         if (r.provider === 'link') return { providerKey, owner: r.owner, subject, provider: 'link', machine: r.machine, models: JSON.parse(r.models || '{}'), hint };
-        return { providerKey, owner: r.owner, subject, provider: r.provider, base_url: r.base_url || PROVIDER_BASE_URL[r.provider] || null, apiKey: await openRow(r), models: JSON.parse(r.models || '{}'), hint, holdDay: holdDayOf(r) };
+        return { providerKey, owner: r.owner, subject, provider: r.provider, base_url: r.base_url || PROVIDER_BASE_URL[r.provider] || null, apiKey: await openRow(r), models: JSON.parse(r.models || '{}'), hint, holdDay: holdDayOf(r, { disclose: true }) };
     }
 
     // ── The person's own keys (owner `self`, L36 Y1) ───────────────────────
@@ -410,8 +415,21 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
         const row = await getRow(SELF_OWNER, subject, provider);
         return { provider, limit: await dayLimit.view(row) };
     }
-    async function hasSelf(subject) {
-        return (await selfRows(subject)).length > 0;
+    /**
+     * The person's own keys a run may choose by itself. `service`: a service runs for the person (not their own
+     * token), and only the keys of the providers the person allowed that service may be used (L55 C3, the owner's
+     * rule L24: nothing uses a person's key by default); with no grants store, none.
+     */
+    async function grantedRows(subject, service = null) {
+        const rows = await selfRows(subject);
+        if (!service) return rows;
+        if (!grants) return [];
+        const out = [];
+        for (const r of rows) if (await grants.allows(subject, service, r.provider)) out.push(r);
+        return out;
+    }
+    async function hasSelf(subject, { service = null } = {}) {
+        return (await grantedRows(subject, service)).length > 0;
     }
 
     /** A person's provider balance, when that provider exposes one; the key stays inside AI. */
@@ -425,7 +443,7 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
     }
 
     /** A person's own credential for one provider (no key returned to the caller; server-side use only). */
-    async function selfForRun(subject, provider) {
+    async function selfForRun(subject, provider, { service = null } = {}) {
         if (provider === 'link') {
             // Their own computer (plan L55 C3): the machine and the model, no key. Only an app they allowed reaches it.
             const n = await getRow(SELF_OWNER, subject, 'link');
@@ -441,15 +459,15 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
             providerKey: r.spend_key || providerKeyFor(SELF_OWNER, subject, provider), owner: SELF_OWNER, subject,
             provider: r.provider, base_url: r.base_url || PROVIDER_BASE_URL[r.provider] || null,
             apiKey: await openRow(r), models: JSON.parse(r.models || '{}'), hint: String(r.key_hint || '').slice(-4), status: r.status,
-            holdDay: holdDayOf(r),
+            holdDay: holdDayOf(r, { disclose: !service, service }),
         };
     }
     /** Every self credential a run may try first (L36 Y6). A row whose key cannot be opened is skipped, never fatal. */
-    async function selfForAllRuns(subject) {
+    async function selfForAllRuns(subject, { service = null } = {}) {
         const out = [];
-        for (const r of await selfRows(subject)) {
+        for (const r of await grantedRows(subject, service)) {
             try {
-                const cred = await selfForRun(subject, r.provider);
+                const cred = await selfForRun(subject, r.provider, { service });
                 if (cred) out.push(cred);
             } catch { /* a broken row must not take the person's other keys with it */ }
         }

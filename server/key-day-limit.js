@@ -9,23 +9,29 @@
  * from a model AI_PRICING_JSON does not price (no entry, no default) is never taken for free: the limit counts its
  * tokens at the standard rates (AI_INPUT_COST_PER_MTOK / AI_OUTPUT_COST_PER_MTOK); a model priced at 0 counts 0.
  *
- * hold() is taken right before a request is sent on the key and given back once its answer is logged. Its place among
- * the running requests is taken before today's use is read, so a request that ends while that read is out is in the
- * read or counted as running, never neither:
+ * hold() is taken right before a request is sent on the key and given back once its answer is logged:
  *   - at or over the limit, the request is refused with "Your daily limit for this key is reached" (429);
  *   - a request already running is never stopped: the limit stops the next one;
- *   - several at once: a request may start beside running ones only while the day's use plus every running request,
- *     each counted as the largest single request seen on the key this week, stays under the limit. Otherwise only one
- *     runs at a time, so at most one request ever goes past the limit.
- * At 80 percent of the limit the key is marked once for that day (limit_notice_day), which the key list shows; when a
- * request ends the day's use is read again, so requests that ran side by side are all in it.
- * The running count lives in this process: OpenVibe.AI runs as one service process (openvibe-ai.service).
+ *   - on a key with a limit, requests take turns: the next one waits until the running one's answer is in the day's
+ *     use, then reads it. Nothing known before an answer bounds what it costs, so this is the only way that at most
+ *     one request ever goes past the limit (a key without a limit runs requests side by side, as before);
+ *   - the day's use that cannot be read refuses the request (503, credential.limit_unavailable): never counted as
+ *     nothing used, and, like the limit, never handed to the network instead;
+ *   - an answer whose request-log row could not be written is still counted, from this process's memory, for its day.
+ * Only the person sees their amounts, their limit and their time zone in a refusal (disclose: true for their own run
+ * and for a service's own key, whose limit that service set); a service using the person's key reads only that the
+ * limit is reached.
+ * At 80 percent of the limit the key is marked once for that day (limit_notice_day), which the key list shows.
+ * The turns and the unlogged answers live in this process: OpenVibe.AI runs as one service process
+ * (openvibe-ai.service).
  */
 const { AiError } = require('./util');
 const { tableEntry } = require('./providers/rate-cards');
 
 const NOTICE_SHARE = 0.8;
-const WEEK_MS = 7 * 86400000;
+// The longest a request waits for its turn on a limited key before it is refused (a running request's own timeouts
+// end it well before this).
+const TURN_WAIT_MS = 5 * 60000;
 const iso = (ms) => new Date(ms).toISOString();
 
 function validTimeZone(tz) {
@@ -65,48 +71,67 @@ function dayWindow(ms, tz) {
 const money = (n) => `$${Number(n).toFixed(2)}`;
 const round6 = (n) => Math.round(Number(n) * 1e6) / 1e6;
 
-function createKeyDayLimit({ db, clock = { now: () => Date.now() }, keyOf, pricing = {} }) {
-    const running = new Map();   // spend key -> requests on it that hold() let start and that have not ended
+/** The refusal when the day's use of the key cannot be read: nothing is sent on it, and nothing else is tried. */
+const unreadable = () => new AiError(503, 'credential.limit_unavailable',
+    'Your daily limit for this key could not be checked, so nothing was sent on it. Try again in a moment.',
+    { retry_after_seconds: 30, quota: { scope: 'credential' } });
+/** Any refusal that belongs to the key's daily limit (the limit reached, its turn, its read). */
+const isLimitRefusal = (err) => Boolean(err && err.extra && err.extra.quota && err.extra.quota.scope === 'credential');
+
+function createKeyDayLimit({ db, clock = { now: () => Date.now() }, keyOf, pricing = {}, turnWaitMs = TURN_WAIT_MS }) {
+    const turns = new Map();      // spend key -> { waiting: [] } while a request on it holds its turn
+    const unlogged = new Map();   // spend key -> [{ at, usd }]: answers the request log has no row for
     const limitOf = (row) => (row && row.budget_usd_day != null && Number(row.budget_usd_day) > 0 ? Number(row.budget_usd_day) : null);
     // The rates an answer from an unpriced model counts at (per million tokens), and whether a model has a price at all.
     const flatIn = Number(pricing.inputPerMtok) || 0;
     const flatOut = Number(pricing.outputPerMtok) || 0;
     const priced = (model) => Boolean(tableEntry(pricing.table, model));
+    /** What one answer counts for, the same way usage() counts a logged one. */
+    function chargeOf({ model = null, cost = 0, tokensIn = 0, tokensOut = 0 } = {}) {
+        const c = Number(cost) || 0;
+        if (c > 0 || priced(model)) return c;
+        return ((Number(tokensIn) || 0) * flatIn + (Number(tokensOut) || 0) * flatOut) / 1000000;
+    }
 
     /** Today's use on the key. A failed read throws: it never counts as nothing used. */
     async function usage(row) {
         const now = clock.now();
         const w = dayWindow(now, row.budget_tz);
         const today = iso(w.startMs);
+        const key = keyOf(row);
         // Per model, so an unpriced model's answers (cost 0) are counted at the standard rates and a priced one's as logged.
         const flat = '(tokens_in * CAST(? AS double precision) + tokens_out * CAST(? AS double precision)) / 1000000.0';
         const rows = await db.prepare(`SELECT model_key,
-                COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_usd ELSE 0 END), 0) AS used,
-                COALESCE(SUM(CASE WHEN created_at >= ? AND cost_usd = 0 THEN ${flat} ELSE 0 END), 0) AS used_flat,
-                COALESCE(MAX(cost_usd), 0) AS largest,
-                COALESCE(MAX(CASE WHEN cost_usd > 0 THEN cost_usd ELSE ${flat} END), 0) AS largest_flat,
-                COALESCE(SUM(CASE WHEN created_at >= ? AND cost_usd = 0 AND tokens_in + tokens_out > 0 THEN 1 ELSE 0 END), 0) AS unpriced
+                COALESCE(SUM(cost_usd), 0) AS used,
+                COALESCE(SUM(CASE WHEN cost_usd = 0 THEN ${flat} ELSE 0 END), 0) AS used_flat,
+                COALESCE(SUM(CASE WHEN cost_usd = 0 AND tokens_in + tokens_out > 0 THEN 1 ELSE 0 END), 0) AS unpriced
             FROM requests WHERE provider_key = ? AND status = 'ok' AND created_at >= ? AND created_at < ? GROUP BY model_key`)
-            .all(today, today, flatIn, flatOut, flatIn, flatOut, today, keyOf(row), iso(Math.min(w.startMs, now - WEEK_MS)), iso(w.endMs));
+            .all(flatIn, flatOut, key, today, iso(w.endMs));
         if (!Array.isArray(rows)) throw new Error('the day\'s use of the key could not be read');
-        let used = 0; let largest = 0; let unpriced = 0;
+        let used = 0; let unpriced = 0;
         for (const r of rows) {
             const has = priced(r.model_key);
             used += (Number(r.used) || 0) + (has ? 0 : Number(r.used_flat) || 0);
-            largest = Math.max(largest, Number(has ? r.largest : r.largest_flat) || 0);
             if (!has) unpriced += Number(r.unpriced) || 0;
         }
-        return { ...w, used, largest, unpriced };
+        for (const e of unlogged.get(key) || []) if (e.at >= w.startMs && e.at < w.endMs) used += e.usd;
+        return { ...w, used, unpriced };
     }
+    /** usage(), with a failed read turned into the limit's own refusal (never an ordinary error the router routes around). */
+    const usageOrRefuse = (row) => usage(row).catch(() => { throw unreadable(); });
 
-    function refuse(row, u, limit, busy) {
-        const resets = new Date(u.endMs).toISOString();
-        return new AiError(429, 'quota.exceeded', busy
-            ? 'Your daily limit for this key is nearly reached and another request on it is still running. Try again in a moment.'
-            : `Your daily limit for this key is reached: ${money(u.used)} of ${money(limit)} today. It starts again at midnight (${u.zone}).`, {
-            retry_after_seconds: busy ? 5 : Math.max(60, Math.ceil((u.endMs - clock.now()) / 1000)),
+    function refuse(row, u, limit, disclose) {
+        if (!disclose) {
+            // A service using the person's key learns that the limit is reached, nothing more: not what they spent, not
+            // their limit, not their time zone (which the exact time it starts again would give away).
+            return new AiError(429, 'quota.exceeded', 'The daily limit on this key is reached for today.', {
+                retry_after_seconds: 3600, quota: { scope: 'credential' }, limit: { provider: row.provider },
+            });
+        }
+        return new AiError(429, 'quota.exceeded', `Your daily limit for this key is reached: ${money(u.used)} of ${money(limit)} today. It starts again at midnight (${u.zone}).`, {
+            retry_after_seconds: Math.max(60, Math.ceil((u.endMs - clock.now()) / 1000)),
             quota: { scope: 'credential' },
-            limit: { provider: row.provider, usd_per_day: limit, used_usd_today: round6(u.used), time_zone: u.zone, resets_at: resets, busy: Boolean(busy) },
+            limit: { provider: row.provider, usd_per_day: limit, used_usd_today: round6(u.used), time_zone: u.zone, resets_at: iso(u.endMs) },
         });
     }
 
@@ -118,46 +143,84 @@ function createKeyDayLimit({ db, clock = { now: () => Date.now() }, keyOf, prici
         return r.changes > 0;
     }
 
-    /** The admission check (no hold): throws at the limit. */
-    async function check(row) {
+    /** The admission check (no hold): throws at the limit, and when the day's use cannot be read. */
+    async function check(row, { disclose = false } = {}) {
         const limit = limitOf(row);
         if (limit == null) return null;
-        const u = await usage(row);
-        if (u.used >= limit) throw refuse(row, u, limit, false);
+        const u = await usageOrRefuse(row);
+        if (u.used >= limit) throw refuse(row, u, limit, disclose);
         return u;
     }
 
-    /** Right before a request is sent: null without a limit, else { done() } to give back once its answer is logged. */
-    async function hold(row) {
+    /** Waits for the key's turn (the running request's answer logged); a cancelled run stops waiting. */
+    function takeTurn(key, signal) {
+        const t = turns.get(key);
+        if (!t) { turns.set(key, { waiting: [] }); return Promise.resolve(); }
+        return new Promise((resolve, reject) => {
+            let timer = null;
+            const w = {
+                go: () => { cleanup(); resolve(); },
+                fail: (err) => {
+                    cleanup();
+                    const at = t.waiting.indexOf(w);
+                    if (at >= 0) t.waiting.splice(at, 1);
+                    reject(err);
+                },
+            };
+            const onAbort = () => w.fail(new AiError(409, 'run.cancelled', 'run was cancelled'));
+            function cleanup() {
+                if (timer) clearTimeout(timer);
+                if (signal) signal.removeEventListener('abort', onAbort);
+            }
+            if (signal && signal.aborted) { reject(new AiError(409, 'run.cancelled', 'run was cancelled')); return; }
+            t.waiting.push(w);
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+            timer = setTimeout(() => w.fail(new AiError(429, 'quota.exceeded', 'Another request on this key is still running. Try again in a moment.', { retry_after_seconds: 5, quota: { scope: 'credential' }, limit: { busy: true } })), turnWaitMs);
+            if (timer.unref) timer.unref();
+        });
+    }
+    function giveTurn(key) {
+        const t = turns.get(key);
+        if (!t) return;
+        const next = t.waiting.shift();
+        if (next) next.go(); else turns.delete(key);
+    }
+
+    /**
+     * Right before a request is sent: null without a limit, else { done(answer) } to give back once its answer is
+     * logged. done({ charge: { model, cost, tokensIn, tokensOut }, logged: false }) counts an answer whose log row was
+     * not written.
+     */
+    async function hold(row, { disclose = false, signal = null } = {}) {
         const limit = limitOf(row);
         if (limit == null) return null;
         const key = keyOf(row);
-        // The place is taken before today's use is read: a request that ends while the read is out has its cost in the
-        // read or is counted as running here, never neither (two requests at once never both pass the limit).
-        const before = running.get(key) || 0;
-        running.set(key, before + 1);
+        await takeTurn(key, signal);
         let ended = false;
-        const release = () => {
-            if (ended) return;
-            ended = true;
-            const left = (running.get(key) || 1) - 1;
-            if (left > 0) running.set(key, left); else running.delete(key);
-        };
+        const release = () => { if (!ended) { ended = true; giveTurn(key); } };
         let u;
         try {
-            u = await usage(row);
-            if (u.used >= limit) throw refuse(row, u, limit, false);
-            if (before > 0 && !(u.largest > 0 && u.used + (before + 1) * u.largest < limit)) throw refuse(row, u, limit, true);
+            u = await usageOrRefuse(row);
+            if (u.used >= limit) throw refuse(row, u, limit, disclose);
         } catch (err) {
             release();
             throw err;
         }
         await noticeOnce(row, u, limit).catch(() => false);
         return {
-            async done() {
+            async done({ charge = null, logged = true } = {}) {
                 if (ended) return;
+                if (charge && !logged) {
+                    const usd = chargeOf(charge);
+                    if (usd > 0) {
+                        const now = clock.now();
+                        const today = dayWindow(now, 'UTC').startMs - 2 * 86400000;
+                        const kept = (unlogged.get(key) || []).filter((e) => e.at >= today);   // two days back covers every zone's day
+                        kept.push({ at: now, usd });
+                        unlogged.set(key, kept);
+                    }
+                }
                 release();
-                // Read again: requests that ran beside this one are in the day's use too.
                 await usage(row).then((now) => noticeOnce(row, now, limit)).catch(() => false);
             },
         };
@@ -175,7 +238,7 @@ function createKeyDayLimit({ db, clock = { now: () => Date.now() }, keyOf, prici
         };
     }
 
-    return { check, hold, view, usage, limitOf };
+    return { check, hold, view, usage, limitOf, chargeOf };
 }
 
-module.exports = { createKeyDayLimit, dayWindow, validTimeZone, NOTICE_SHARE };
+module.exports = { createKeyDayLimit, dayWindow, validTimeZone, isLimitRefusal, unreadable, NOTICE_SHARE };
