@@ -32,6 +32,7 @@ const uiLayout = require('./ui-layout');
 const decide = require('./decide');
 const avatar = require('./avatar');
 const poolSeed = require('../providers/pool-seed');
+const { DEEPSEEK_POLICY, DEEPSEEK_PRIVACY } = require('../providers/pool-providers');
 const { resolveSecret } = require('../util');
 
 const ROLE_TIMEOUT = { chat: 20000, vision: 30000, director: 25000, summary: 30000, legacy: 30000 };
@@ -77,7 +78,10 @@ function deepseekProviderRecord(config, env) {
         capabilities: ['chat', 'generate', 'summarize', 'classify', 'extract', 'enrich', 'json', 'vision', 'tools'],
         // A hosted API, not our machine (12-06: the admin said "Runs on our own machine"); the owner allows reselling it.
         timeout_ms: config.deepseek.timeoutMs, priority: 20, provider_access: 'AUTHORIZED_WHOLESALE',
-        metadata: { configured_by: 'DEEPSEEK_API_KEY', provider_name: 'deepseek', billing_profile: 'metered' },
+        // What DeepSeek's own pages say it does with what it is sent (read 2026-12-23, server/providers/pool-providers.js):
+        // this record rewrites the row whenever it differs, so the reading travels with it or the next boot erases it.
+        metadata: { configured_by: 'DEEPSEEK_API_KEY', provider_name: 'deepseek', billing_profile: 'metered',
+            data_policy: DEEPSEEK_POLICY, privacy: DEEPSEEK_PRIVACY },
     };
 }
 
