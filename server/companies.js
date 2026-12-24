@@ -5,7 +5,8 @@
  *
  * It is built from the provider records the router may dispatch to right now: switched on, with the key it needs
  * present (the same test as the router's `no_credentials` skip in server/providers/index.js), not the stub and not
- * a synthetic test record. A hidden record is still listed: hidden keeps it off the catalog, not off the router.
+ * a synthetic test record. A hidden record is still listed: hidden keeps it off the catalog, not off the router. So is
+ * a record a path beside the router calls on its own (Google's Decisions API, server/api/decisions.js), for that use.
  *
  * Per company: its public name, what it is used for and which models, what it does with what it is sent (keeps it
  * and for how long, trains on it), each fact with the page it was read from, its policy link and the day it was
@@ -16,12 +17,17 @@ const { http } = require('openvibe-contracts');
 const { policyOf } = require('./exchange/catalog');
 const privacy = require('./exchange/privacy');
 const upstream = require('./providers/upstream');
-const { providerSecret } = require('./util');
+const { providerSecret, sha256 } = require('./util');
+const decisions = require('./api/decisions');
 
 const USES = {
     chat: 'chat and writing', vision: 'reading pictures', embedding: 'matching search', stt: 'speech to text',
     image: 'making pictures', video: 'video', speech: 'reading aloud', rerank: 'ranking search results',
+    decisions: 'answering yes/no and multiple-choice questions',
 };
+// The ids of the lines that are not one upstream company. A company's own name never takes one: a provider called
+// "Own" or "Community" would otherwise be folded into OpenVibe's own line ("does not leave them") or the community one.
+const RESERVED = new Set(['own', 'community', 'unnamed']);
 const ANSWER_RANK = { no: 0, unknown: 1, yes: 2 };
 
 /** May the router send this record work right now? Mirrors skipReason's 'disabled' and 'no_credentials'. */
@@ -38,7 +44,18 @@ const ownDeployment = (p) => p.kind === 'whisper' || Boolean(p.metadata && p.met
 const community = (p) => Boolean(p.metadata && p.metadata.community === true);
 const httpsUrl = (v) => (typeof v === 'string' && /^https:\/\/[^\s]+$/i.test(v) ? v : null);
 const day = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null);
-const slug = (s) => String(s).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'unnamed';
+const slug = (s) => String(s).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+
+/**
+ * A company's id: its name in lowercase letters, digits and dashes (at most 80). A name with none of those (深度求索)
+ * gets a stable id from the name itself rather than "unnamed", which is the line of the upstreams nobody named.
+ */
+function companyId(name) {
+    let id = slug(name).slice(0, 80).replace(/-+$/, '');
+    if (!id) id = `provider-${sha256(String(name).normalize('NFKC')).slice(0, 12)}`;
+    if (RESERVED.has(id)) id = `${id}-provider`;
+    return id;
+}
 
 /** Who the company is: OpenVibe itself, a community machine, the real upstream, or one nobody named. */
 function companyOf(p) {
@@ -76,8 +93,11 @@ function factsOf(p, kind) {
 
 /** Two records of one company: the weaker reading wins (yes over unknown over no), the older check day too. */
 function merge(a, b) {
+    // Equal answers: the longer stay, and "for a short time" only when both records say so (a record that keeps for a
+    // year beside one that keeps "for a short time" is not a short time, whichever of the two was read first).
     const worse = (x, y) => (ANSWER_RANK[y.answer] > ANSWER_RANK[x.answer] ? y : (ANSWER_RANK[y.answer] < ANSWER_RANK[x.answer] ? x
-        : { ...x, days: x.days == null || y.days == null ? (x.answer === 'yes' ? null : x.days) : Math.max(x.days, y.days), source: x.source || y.source }));
+        : { ...x, days: x.days == null || y.days == null ? (x.answer === 'yes' ? null : x.days) : Math.max(x.days, y.days),
+            how: x.how === y.how ? x.how : undefined, source: x.source || y.source }));
     return {
         label: privacy.labelRank(b.label) > privacy.labelRank(a.label) ? b.label : a.label,
         keeps: worse(a.keeps, b.keeps), trains: worse(a.trains, b.trains),
@@ -100,17 +120,36 @@ function says(kind, f) {
     return `${head}${keeps}, and ${trains}.`;
 }
 
+/**
+ * The records the router does not decide on but that still get work: POST /api/v1/decisions calls Google's Decisions API
+ * with the gemini record's key whatever the record's status, or with GEMINI_API_KEY when there is no record
+ * (server/api/decisions.js geminiKey). Each is listed for that use alone.
+ */
+function directUses(providers, env) {
+    const out = [];
+    const gemini = providers.find((p) => p && p.key === 'gemini') || null;
+    if (decisions.geminiKey(gemini, env)) {
+        out.push({ p: gemini || { key: 'gemini', display_name: 'Google Gemini', kind: 'openai', metadata: {} }, names: [decisions.GEMINI_MODEL], uses: [USES.decisions] });
+    }
+    return out;
+}
+
 /** The list, from the registry's provider and model rows. Pure: the route and the tests call it the same way. */
 function companiesFrom({ providers = [], models = [], env = process.env } = {}) {
     const byCompany = new Map();
+    const lines = [];
     for (const p of providers) {
         if (!inUse(p, env)) continue;
-        const who = companyOf(p);
-        const id = who.kind === 'provider' ? slug(who.name) : who.kind;
         const rows = models.filter((m) => m.provider_key === p.key && m.status === 'active' && !(m.metadata && m.metadata.missing_since));
         const names = rows.map((m) => m.display_name || m.model_key);
         if (!rows.length && p.default_model) names.push(p.default_model);
         const uses = rows.length ? rows.map((m) => USES[m.type] || m.type) : ((p.capabilities || []).includes('chat') ? [USES.chat] : []);
+        lines.push({ p, names, uses });
+    }
+    lines.push(...directUses(providers, env));
+    for (const { p, names, uses } of lines) {
+        const who = companyOf(p);
+        const id = who.kind === 'provider' ? companyId(who.name) : who.kind;
         const facts = factsOf(p, who.kind);
         const prev = byCompany.get(id);
         if (!prev) byCompany.set(id, { id, company: who.name, kind: who.kind, models: new Set(names), uses: new Set(uses), facts });

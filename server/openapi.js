@@ -153,7 +153,7 @@ const aiCompany = {
 };
 route('get', '/ai-companies', {
     operationId: 'listAiCompanies', summary: 'The AI companies OpenVibe sends work to now, and what each does with it', tags: ['privacy'], security: [],
-    description: 'Public, cached for five minutes and open to every origin. One entry per company the router may send work to right now (switched on, with its key present): its name, what it is used for and which models, whether it keeps what it is sent and for how long, whether it trains on it, each fact with the page it was read from, its policy link and the day it was checked. A fact nobody recorded is "unknown". No key, price, spend or internal name is in it. A failed read answers 503, never an empty list.',
+    description: 'Public, cached for five minutes and open to every origin. One entry per company the router may send work to right now (switched on, with its key present), and Google whenever POST /api/v1/decisions can call its Decisions API: its name, what it is used for and which models, whether it keeps what it is sent and for how long, whether it trains on it, each fact with the page it was read from, its policy link and the day it was checked. A fact nobody recorded is "unknown". No key, price, spend or internal name is in it. A failed read answers 503, never an empty list.',
     responses: { 200: json('The companies in use now', { type: 'object', additionalProperties: false, required: ['companies', 'count', 'generated_at'], properties: { companies: arrayOf(aiCompany), count: integer({ minimum: 0 }), generated_at: str({ format: 'date-time' }) } }), ...errors([429, 503]) },
 });
 

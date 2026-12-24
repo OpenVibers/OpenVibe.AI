@@ -4,7 +4,7 @@
 // page; one that declares nothing says "we don't know"; one switched off or without its key leaves the list; a
 // failed read is a 503, never an empty list; no key, base URL, price or internal name leaves it.
 const assert = require('assert');
-const { boot, request, suite } = require('./helpers');
+const { boot, request, suite, token } = require('./helpers');
 const { companiesFrom } = require('../server/companies');
 
 const t = suite('ai-companies');
@@ -22,7 +22,17 @@ const provider = (key, extra = {}) => ({
     secret_ref: 'env:ACME_KEY', default_model: `${key}-chat`, capabilities: ['chat'], timeout_ms: 5000, priority: 50, ...extra,
 });
 
-t.test('boot', async () => { h = await boot({ env: { ACME_KEY: SECRET } }); });
+// Google's Decisions API, stubbed: what POST /api/v1/decisions sends it.
+const google = [];
+const fetchImpl = async (url, opts) => {
+    if (String(url).startsWith('https://generativelanguage.googleapis.com/v1beta/decisions')) {
+        google.push(JSON.parse(opts.body).input);
+        return { ok: true, status: 200, json: async () => ({ answers: { is_spam: { type: 'noul', noul: 0.04, confidence: 0.96 } }, usage: { total_input_tokens: 10 } }) };
+    }
+    return globalThis.fetch(url, opts);
+};
+
+t.test('boot', async () => { h = await boot({ fetchImpl, env: { ACME_KEY: SECRET, GEMINI_DECIDE_TEST_KEY: 'g-key', AI_USER_MODULES: 'off' } }); });
 
 t.test('a provider switched on with its key is listed, each fact with its page', async () => {
     await h.registry.upsertProvider(provider('acme', { display_name: 'Acme AI', metadata: {
@@ -100,6 +110,56 @@ t.test('two records of one company: the weaker reading wins', () => {
     assert.strictEqual(c.label, 'anonymized');
     assert.strictEqual(c.checked_on, '2026-11-02', 'the older check day');
     assert.strictEqual(c.says, 'Keeps what you send for 7 days, and we don\'t know if it trains on it.');
+});
+
+t.test('Google is listed whenever the Decisions API can be sent words, even with its record switched off', async () => {
+    let r = await get();
+    assert.ok(!r.body.companies.some((c) => c.models.includes('gemini-decision-1')), 'no Gemini key: not listed');
+    await h.registry.upsertProvider({ key: 'gemini', secret_ref: 'env:GEMINI_DECIDE_TEST_KEY' }, { origin: 'admin' });
+    const row = await h.registry.getProvider('gemini');
+    assert.strictEqual(row.status, 'disabled', 'the record is off: the router sends it nothing');
+    const CAP = token('network', ['ai.run.create'], { sub: 'svc:network' });
+    const d = await request(h.base, 'POST', '/api/v1/decisions', { tok: CAP, body: { input: 'a person\'s words', questions: { is_spam: { type: 'noul', instructions: 'Spam?' } } } });
+    assert.strictEqual(d.status, 200, d.text);
+    assert.deepStrictEqual(google, ['a person\'s words'], 'yet the Decisions API is sent their words');
+    r = await get();
+    const g = named(r, row.display_name);
+    assert.ok(g, 'so the list names the company that got them');
+    assert.deepStrictEqual([g.models, g.uses], [['gemini-decision-1'], ['answering yes/no and multiple-choice questions']]);
+    // With no gemini record, the Decisions API takes GEMINI_API_KEY: still listed, and every fact unknown.
+    const [only] = companiesFrom({ providers: [], env: { GEMINI_API_KEY: 'k' } });
+    assert.deepStrictEqual([only.company, only.models, only.says], ['Google Gemini', ['gemini-decision-1'], 'We don\'t know if it keeps what you send or trains on it.']);
+    assert.deepStrictEqual(companiesFrom({ providers: [], env: {} }), []);
+});
+
+t.test('a provider\'s name never folds it into OpenVibe\'s own line, the community line or the unnamed one', () => {
+    const rec = (key, display_name, metadata = {}) => ({ key, display_name, kind: 'openai', status: 'active', auth_mode: 'none', capabilities: ['chat'], default_model: `${key}-m`, metadata });
+    const keeps = { data_policy: { trains: true, training: true, retention: 'standard', retention_days: 30 } };
+    const whisper = { key: 'whisper', display_name: 'whisper.cpp', kind: 'whisper', status: 'active', auth_mode: 'none', capabilities: ['transcribe'], default_model: 'whisper.cpp', metadata: {} };
+    const list = companiesFrom({ providers: [
+        whisper, rec('x', 'Own', keeps), rec('c', 'Community', keeps), rec('m', 'Box', { community: true }),
+        rec('zh', '深度求索', { data_policy: { trains: false, training: false, retention: 'none' } }),
+        { ...rec('shared', 'shared'), base_url: 'https://proxy.example/v1' }, rec('long', 'A'.repeat(120)),
+    ], env: {} });
+    const by = new Map(list.map((c) => [c.company, c]));
+    assert.deepStrictEqual(by.get('OpenVibe (its own machines)').models, ['whisper.cpp'], 'only OpenVibe\'s own machines on its line');
+    assert.deepStrictEqual([by.get('Own').id, by.get('Own').says], ['own-provider', 'Keeps what you send for 30 days, and trains on it.']);
+    assert.deepStrictEqual([by.get('Community').id, by.get('Community').label], ['community-provider', 'anonymized']);
+    assert.deepStrictEqual(by.get('Community machines').models, ['m-m']);
+    assert.deepStrictEqual(by.get('A provider we have not named').models, ['shared-m'], 'the unnamed upstream stays unnamed');
+    assert.deepStrictEqual([by.get('深度求索').models, by.get('深度求索').says], [['zh-m'], 'Keeps nothing you send, and does not train on it.']);
+    assert.strictEqual(new Set(list.map((c) => c.id)).size, list.length, 'one line per id');
+    for (const c of list) assert.ok(/^[a-z0-9-]{1,80}$/.test(c.id), `id ${c.id} fits the published pattern`);
+});
+
+t.test('the merged reading does not depend on which record was read first', () => {
+    const rec = (key, data_policy) => ({ key, display_name: 'Twin AI', kind: 'openai', status: 'active', auth_mode: 'none', capabilities: ['chat'], metadata: { data_policy } });
+    const short = rec('twin-short', { trains: false, retention: 'limited' });
+    const year = rec('twin-year', { trains: false, retention_days: 365 });
+    const says = (providers) => companiesFrom({ providers, env: {} })[0].says;
+    assert.strictEqual(says([short, year]), 'Keeps what you send, and does not train on it.', 'a year beside "a short time" is not a short time');
+    assert.strictEqual(says([year, short]), says([short, year]));
+    assert.strictEqual(says([short, rec('twin-short2', { trains: false, retention: 'limited' })]), 'Keeps what you send for a short time, and does not train on it.');
 });
 
 t.test('stop', async () => { await h.stop(); });
