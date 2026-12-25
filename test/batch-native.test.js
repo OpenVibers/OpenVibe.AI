@@ -306,6 +306,78 @@ t.test('a customer batch runs on the native route and is settled at half the pri
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
+t.test('a customer item re-routed past its deadline keeps the answer and the charge of its one run', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, {
+        AI_CREDITS: '1', AI_MODEL_CATALOG: '1', USAGE_SAMPLES: 'off',
+        OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai',
+    });
+    try {
+        // The ordinary path may use the shared provider too (it needs no key), so the re-routed run is paid.
+        await h.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, auth_mode: 'none', default_model: MODEL, provider_access: 'OWN_DEPLOYMENT', billing_profile: 'metered' }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'shared', model_key: MODEL, type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' }, metadata: { rate_version: 'retail-1' } }, { actor: 'test' });
+        const person = token('dana', ALL, { sub: 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B4', actorType: 'user' });
+        const res = await request(h.base, 'POST', '/api/v1/batches', { tok: person, body: { items: [{ prompt: 'a customer prompt' }], model: MODEL } });
+        assert.strictEqual(res.status, 201);
+        const batchId = res.body.batch.id;
+        const first = await h.batches.runOnce();
+        assert.strictEqual(first.route, 'native-batch', JSON.stringify(first));
+        await h.db.prepare("UPDATE batch_queue SET created_at = ? WHERE status = 'queued'").run(new Date(Date.now() - 60000).toISOString());
+        await h.batcher.submitOnce();
+        // The provider is still working, and the item's deadline has passed: the poll re-routes it.
+        await h.db.prepare("UPDATE batch_queue SET deadline_at = ? WHERE status = 'submitted'").run(new Date(Date.now() - 1000).toISOString());
+        const polled = await h.batcher.pollOnce();
+        assert.strictEqual(polled.status, 'rerouted', JSON.stringify(polled));
+        const ordinary = () => stub.state.calls.filter((c) => c.path === '/v1/chat/completions').length;
+        assert.strictEqual(ordinary(), 1, 'the ordinary path answered once');
+        const queued = await h.db.prepare('SELECT run_id FROM batch_queue WHERE batch_id = ?').all(batchId);
+        assert.strictEqual(queued.length, 1);
+        const run = await h.db.prepare('SELECT id, status, output, cost_usd FROM runs WHERE id = ?').get(queued[0].run_id);
+        assert.strictEqual(run.status, 'succeeded');
+        assert.ok(Number(run.cost_usd) > 0, 'the run has a cost');
+        const charge = BigInt(Number(run.cost_usd).toFixed(9).replace('.', '')).toString();
+        const settled = billing.state.settlements.length;
+        assert.strictEqual(settled, 1, 'the customer was charged once');
+        const item = await h.db.prepare('SELECT status, run_id, answer, cost_nano_usd, charged_nano_usd, capacity, claimed_until FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.strictEqual(item.status, 'succeeded');
+        assert.strictEqual(item.run_id, run.id);
+        assert.strictEqual(item.answer, 'the ordinary path answered');
+        assert.strictEqual(String(item.charged_nano_usd), charge);
+        assert.strictEqual(String(item.cost_nano_usd), charge);
+        assert.strictEqual(item.capacity, 'rerouted');
+        const batch = await h.db.prepare('SELECT status FROM batches WHERE id = ?').get(batchId);
+        assert.strictEqual(batch.status, 'succeeded');
+        // A later pass of the batch worker finds nothing to do: no second run, no second charge.
+        const later = await h.batches.runOnce();
+        assert.strictEqual(later.skipped, 'no item', JSON.stringify(later));
+        await h.batcher.runOnce();
+        assert.strictEqual(ordinary(), 1);
+        assert.strictEqual(billing.state.settlements.length, settled);
+        const runs = await h.db.prepare("SELECT id FROM runs WHERE workflow_key = 'ai.complete'").all();
+        assert.strictEqual(runs.length, 1, 'the item has one run');
+        const after = await h.db.prepare('SELECT status, run_id, answer, charged_nano_usd FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual({ ...after, charged_nano_usd: String(after.charged_nano_usd) },
+            { status: 'succeeded', run_id: run.id, answer: 'the ordinary path answered', charged_nano_usd: charge });
+
+        // An item the earlier release put back to waiting (no answer, nothing charged) while its run was
+        // charged: the batch worker writes it from that run, and never runs it again.
+        await h.db.prepare(`UPDATE batch_items SET status = 'waiting', answer = NULL, cost_nano_usd = 0, charged_nano_usd = 0,
+            error_code = 'batch.rerouted', error_detail = 'the provider could not meet the deadline' WHERE batch_id = ?`).run(batchId);
+        await h.db.prepare("UPDATE batches SET status = 'running', finished_at = NULL WHERE id = ?").run(batchId);
+        const healed = await h.batches.runOnce();
+        assert.strictEqual(healed.rerouted, true, JSON.stringify(healed));
+        assert.strictEqual(ordinary(), 1, 'no second run on the ordinary path');
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/batches').length, 1, 'no second provider batch');
+        const fixed = await h.db.prepare('SELECT status, run_id, answer, charged_nano_usd, error_code FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual({ ...fixed, charged_nano_usd: String(fixed.charged_nano_usd) },
+            { status: 'succeeded', run_id: run.id, answer: 'the ordinary path answered', charged_nano_usd: charge, error_code: null });
+        assert.strictEqual((await h.db.prepare('SELECT status FROM batches WHERE id = ?').get(batchId)).status, 'succeeded');
+        assert.strictEqual((await h.batches.runOnce()).skipped, 'no item');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
 t.test('a cancel after the claim and before the native send gives the provider nothing', async () => {
     const stub = await stubProvider();
     const billing = await fakeBilling();
@@ -467,6 +539,75 @@ t.test('a customer who cannot pay is refused before the provider is given the wo
         assert.strictEqual(item.status, 'failed');
         assert.strictEqual(item.error_code, 'billing.insufficient_funds');
     } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+t.test('a key’s strict privacy keeps its batch off a provider batch API that may keep or train on the prompt', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, {
+        AI_CREDITS: '1', USAGE_SAMPLES: 'off',
+        OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai',
+    });
+    try {
+        const ULID = '01JAB2C3D4E5F6G7H8J9K0MNPQ';
+        const PRJ = `prj_${ULID}`;
+        const appTok = token('app', ['ai.app.run'], { sub: `app:app_${ULID}`, actorType: 'app', ns: [PRJ, `app.${PRJ}.*`], extra: { project_id: PRJ, env: 'production' } });
+        // The key's strict-privacy switch, as the Exchange saves it: the project's "default" preset.
+        const presets = require('../server/exchange/presets').createPresets({ db: h.db });
+        await presets.put({ owner: { type: 'project', id: PRJ }, name: 'default', policy: { data_policy: 'private', community: false } });
+        const res = await request(h.base, 'POST', '/api/v1/batches', { tok: appTok, body: { items: [{ prompt: 'a private customer prompt' }], model: MODEL } });
+        assert.strictEqual(res.status, 201, res.text);
+        const batchId = res.body.batch.id;
+        // The shared provider declares no data policy (anonymized): its batch API may not take a strict key's prompt.
+        const run = await h.batches.runOnce();
+        assert.notStrictEqual(run.queued, true, JSON.stringify(run));
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM batch_queue').get()).n, 0, 'nothing waits for that provider');
+        await h.batcher.submitOnce();
+        assert.strictEqual(stub.state.calls.length, 0, 'the provider was given nothing');
+        // The refused route was the only one: the item waits for one the preset allows (it does not spin on the refused
+        // one under its claim), and nothing is charged.
+        const item = await h.db.prepare('SELECT status, run_id, claimed_by, charged_nano_usd FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.strictEqual(item.status, 'waiting', JSON.stringify(item));
+        assert.strictEqual(item.claimed_by, null, 'the claim is given back');
+        assert.strictEqual(item.run_id, null, 'no run was made for the refused route');
+        assert.strictEqual(Number(item.charged_nano_usd || 0), 0, 'nothing was charged');
+        assert.strictEqual(billing.state.settlements.length, 0, 'and no Balance was settled');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs').get()).n, 0, 'and no run waits for it');
+
+        // The same provider, declared private (keeps nothing, trains on nothing): the batch goes to it.
+        await h.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, provider_access: 'OWN_DEPLOYMENT', metadata: { data_policy: { trains: false, training: false, retention: 'none', trust: 'first-party' } } }, { actor: 'test' });
+        const again = await h.batches.runOnce();
+        assert.strictEqual(again.route, 'native-batch', JSON.stringify(again));
+        assert.strictEqual(again.queued, true, JSON.stringify(again));
+        const queuedRun = await h.db.prepare('SELECT options FROM runs').get();
+        assert.strictEqual(JSON.parse(queuedRun.options).preset.policy.data_policy, 'private', 'the queued run carries the key’s strict policy');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+t.test('a key’s default preset that keeps community machines out holds on a batch item’s community route too', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const execute = h.community.execute;
+    try {
+        const ULID = '01JAB2C3D4E5F6G7H8J9K0MNPR';
+        const PRJ = `prj_${ULID}`;
+        const app = { kind: 'app', sub: `app:app_${ULID}`, subject: { type: 'app', id: `app_${ULID}` }, appId: `app_${ULID}`, projectId: PRJ, projectKey: PRJ, env: 'production' };
+        const asked = [];
+        h.community.execute = async (args) => { asked.push(args.ctx); return null; };
+        const send = (prompt) => h.runs.create({ workflow: 'ai.complete', input: { messages: [{ role: 'user', content: prompt }] } }, app,
+            { requestId: `batch-test-${asked.length}-${prompt.length}`, communityOfferId: 'off_community_test' }).then((c) => h.runs.wait(c, 10000));
+        // No default saved: the batch's community route is asked first (the route the capacity rules named).
+        await send('a prompt with no preset');
+        assert.strictEqual(asked.length, 1, 'the community route is tried when the key allows it');
+        // The key's owner saves a default that keeps community machines out: the batch's community route is not asked.
+        const presets = require('../server/exchange/presets').createPresets({ db: h.db });
+        await presets.put({ owner: { type: 'project', id: PRJ }, name: 'default', policy: { community: false } });
+        const run = await send('a prompt the key keeps off community machines');
+        assert.strictEqual(asked.length, 1, `no community machine was asked: ${JSON.stringify(run && run.error)}`);
+        const row = await h.db.prepare('SELECT options FROM runs WHERE id = ?').get(run.id);
+        assert.strictEqual(JSON.parse(row.options).community, undefined, 'the run is not marked as a community run');
+    } finally { h.community.execute = execute; await h.stop(); await stub.close(); }
 });
 
 t.test('a token without ai.batches.create is refused even when it carries every other AI capability', async () => {
