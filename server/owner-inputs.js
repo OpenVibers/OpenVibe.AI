@@ -5,6 +5,7 @@
  *
  *   POST /internal/config/:namespace/test/:key   (ai.config.manage, the same guard as the config routes)
  *     → 200 { ok, message, state, source, namespace, key, tested_at }   (409 config.not_set when nothing is set)
+ *       An account row (Vertex AI) also answers cap_control { state: none | provider | unknown, providers, message }.
  *       The shape of openvibe-shared 4.125.0's test hook ({ ok, message }, 409 config.not_set) with more beside it:
  *       state is connected (the provider accepted it) or not_working (refused, or no answer); source is where the
  *       value came from: vault (entered in the admin panel) or env (the server's settings file, which the code falls
@@ -375,7 +376,10 @@ function testRoute({ guard, basePath = '/internal/config', resolve, run, log = c
             const from = found.source === 'env' && found.env ? ` (the value from the server's settings file, ${found.env})` : '';
             const message = oneLine(`${(out && out.message) || (ok ? 'It works.' : 'It did not work.')}${from}`, [found.value, ...(found.secrets || [])]);
             (log.info || log.log).call(log, `[config] test ${namespace} ${key}: ${ok ? 'connected' : 'not working'}`);
-            return res.json({ ...base, ok, state: ok ? 'connected' : 'not_working', message });
+            // An account row also says whether AI holds any cap on it (cap_control; server/setup/account-caps.js).
+            const cap = out && out.cap_control;
+            const extra = cap ? { cap_control: { ...cap, message: oneLine(cap.message, [found.value, ...(found.secrets || [])]) } } : {};
+            return res.json({ ...base, ok, state: ok ? 'connected' : 'not_working', message, ...extra });
         });
     };
 }
