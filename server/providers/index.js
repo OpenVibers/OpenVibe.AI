@@ -2561,7 +2561,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const { order: allowed, excluded } = await exchangeConstraints.applyConstraints({
                 list, policy: ctx.presetPolicy, facts: constraintFacts,
             });
-            if (ctx.presetPolicy.max_price != null && !allowed.length) {
+            // With strict privacy beside the cap, an order that only the data policy emptied is a privacy refusal:
+            // the price was never the reason, so the caller is not told to raise it.
+            const priceShut = excluded.some((x) => /^(over_max_price|price_unknown)/.test(x.reason || ''));
+            if (ctx.presetPolicy.max_price != null && !allowed.length && (priceShut || !ctx.presetPolicy.data_policy)) {
                 const refusal = exchangeConstraints.refusal({ policy: ctx.presetPolicy, excluded });
                 throw new AiError(400, refusal.code, refusal.detail, {
                     max_price: refusal.max_price,
