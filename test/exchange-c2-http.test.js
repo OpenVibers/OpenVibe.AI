@@ -38,25 +38,293 @@ const { boot, token, ALL } = require('./helpers');
         };
         h.runs.create = () => { modelCalls++; throw new Error('Preview attempted inference'); };
         h.registry.listProviders = async () => [
-            { key: 'public-fixture', kind: 'openai', status: 'active', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
+            { key: 'public-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
             { key: 'hidden-fixture', kind: 'openai', status: 'active', metadata: { hidden: true } },
             { key: 'restricted-fixture', kind: 'openai', status: 'active', provider_access: 'RESTRICTED' },
             { key: 'byok-fixture', kind: 'openai', status: 'active', provider_access: 'CUSTOMER_BYOK' },
+            // No verified access: an outside caller's run never dispatches here, so neither may its preview list it.
+            { key: 'unverified-fixture', kind: 'openai', status: 'active', metadata: {} },
+            // The host's own model: openvibe/private's only capacity.
+            { key: 'local-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: { local: true } },
+            // Resellable, but no key is configured: dispatch skips it (no_credentials).
+            { key: 'nokey-fixture', kind: 'openai', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_PREVIEW_TEST_ABSENT_KEY', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
         ];
+        const chat = (provider_key, model_key, extra = {}) => ({ provider_key, model_key, type: 'chat', status: 'active', supports: {}, metadata: {}, cost: {}, ...extra });
         h.registry.listModels = async () => [
-            ...['public-fixture', 'hidden-fixture', 'restricted-fixture', 'byok-fixture'].map((provider_key) => ({ provider_key, model_key: provider_key + '-model', status: 'active', metadata: {}, cost: {} })),
-            ...[{ hidden: true }, { provider_access: 'RESTRICTED' }, { provider_access: 'CUSTOMER_BYOK' }].map((metadata, i) => ({ provider_key: 'public-fixture', model_key: 'private-model-' + i, status: 'active', metadata, cost: {} })),
+            ...['public-fixture', 'hidden-fixture', 'restricted-fixture', 'byok-fixture', 'unverified-fixture'].map((p) => chat(p, p + '-model', { cost: { in_per_mtok: 1, out_per_mtok: 2 } })),
+            ...[{ hidden: true }, { provider_access: 'RESTRICTED' }, { provider_access: 'CUSTOMER_BYOK' }].map((metadata, i) => chat('public-fixture', 'private-model-' + i, { metadata })),
+            // A picture model: a chat run under Auto never dispatches to it.
+            { provider_key: 'public-fixture', model_key: 'picture-model', type: 'image', status: 'active', metadata: {}, cost: {} },
+            chat('public-fixture', 'second-model', { cost: { in_per_mtok: 0, out_per_mtok: 0 } }),
+            chat('local-fixture', 'local-model', { cost: { in_per_mtok: 0, out_per_mtok: 0 } }),
+            // A model sync marked gone: every run skips it (model_gone), so the preview may not advertise it.
+            chat('public-fixture', 'gone-model', { metadata: { missing_since: '2026-12-01T00:00:00.000Z' } }),
+            chat('nokey-fixture', 'nokey-model'),
         ];
         try {
+        // An outside caller (a person's own token): what the network may resell. A first-party service sees more (below).
+        const outsideCaller = { authorization: 'Bearer ' + token('dana', ALL, { sub: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS', actorType: 'user' }) };
         const preview = await call('/v1/routing/preview', {
             model: 'openvibe/auto',
             provider: {},
-        });
+        }, outsideCaller);
         assert.equal(preview.status, 200);
         const visible = await preview.json();
         assert.equal(visible.executable, false);
-        assert.deepEqual(visible.candidates, [{ provider: 'public-fixture', model: 'public-fixture-model' }]);
+        const auto = [
+            { provider: 'public-fixture', model: 'public-fixture-model' },
+            { provider: 'public-fixture', model: 'second-model' },
+            { provider: 'local-fixture', model: 'local-model' },
+        ];
+        assert.deepEqual(visible.candidates, auto, 'Auto: neither the gone model nor the keyless provider');
         assert.deepEqual(visible.excluded, []);
+        // Auto stays a dynamic choice in the preview, and an empty list says why the run would refuse.
+        assert.deepEqual(visible.requested, { dynamic: true, models: [{ dynamic: true, found: true }] });
+        assert.equal(visible.empty_reason, null);
+        const previewOf = async (input) => (await call('/v1/routing/preview', input, outsideCaller)).json();
+        // A first-party service's run is OpenVibe's own use (engine.js selectedRoute firstParty, the pool's accessOffered):
+        // it may run on a RESTRICTED offer an outside caller never gets, so its preview lists it (12-23 review: a false empty).
+        const servicePreviewOf = async (input) => (await call('/v1/routing/preview', input)).json();
+        const restrictedRow = { provider: 'public-fixture', model: 'private-model-1' };
+        assert.deepEqual((await servicePreviewOf({ model: 'openvibe/auto', provider: {} })).candidates, [auto[0], restrictedRow, auto[1], auto[2]], 'a service: its own use includes the RESTRICTED offer');
+        const servicePin = await servicePreviewOf({ model: 'public-fixture/private-model-1' });
+        assert.deepEqual([servicePin.candidates, servicePin.empty_reason], [[restrictedRow], null], 'a service may pin it');
+        const outsidePin = await previewOf({ model: 'public-fixture/private-model-1' });
+        assert.deepEqual([outsidePin.candidates, outsidePin.empty_reason], [[], 'model_not_found'], 'an outside caller may not');
+        for (const model of ['hidden-fixture/hidden-fixture-model', 'byok-fixture/byok-fixture-model', 'public-fixture/private-model-0', 'public-fixture/private-model-2'])
+            assert.deepEqual((await servicePreviewOf({ model })).candidates, [], model + ': hidden and BYOK stay out for a service too');
+        const bare = await previewOf({ model: 'openvibe' });
+        assert.deepEqual([bare.requested.dynamic, bare.candidates], [true, auto], 'the bare alias is Auto, as at dispatch');
+        const pinned = await previewOf({ model: 'public-fixture/public-fixture-model' });
+        assert.deepEqual([pinned.requested, pinned.candidates, pinned.empty_reason], [{ dynamic: false, models: [{ dynamic: false, found: true }] }, [auto[0]], null], 'a pin in the provider/model form previews as it dispatches');
+        for (const model of ['public-fixture/picture-model', 'unverified-fixture/unverified-fixture-model', 'nobody/none']) {
+            const none = await previewOf({ model });
+            assert.deepEqual([none.candidates, none.empty_reason], [[], 'model_not_found'], model);
+        }
+        const ignored = await previewOf({ model: 'openvibe/auto', provider: { ignore: ['public-fixture', 'local-fixture'] } });
+        assert.deepEqual([ignored.candidates, ignored.empty_reason], [[], 'provider_policy']);
+
+        // (1) The run's own parsing: an explicit models list, each model a fallback group under its own variant, in order.
+        const listed = await previewOf({ models: ['public-fixture/second-model', 'public-fixture/public-fixture-model'] });
+        assert.deepEqual([listed.candidates, listed.requested.dynamic], [[auto[1], auto[0]], false], 'models is the fallback order, not Auto');
+        const fallback = await previewOf({ model: 'nobody/none', models: ['public-fixture/second-model'] });
+        assert.deepEqual([fallback.candidates, fallback.empty_reason, fallback.requested.models], [[auto[1]], null, [{ dynamic: false, found: false }, { dynamic: false, found: true }]], 'a missing primary falls back');
+        const perModel = await previewOf({ models: ['public-fixture/public-fixture-model:free', 'public-fixture/second-model'] });
+        assert.deepEqual([perModel.candidates, perModel.excluded], [[auto[1]], [{ provider: 'public-fixture', model: 'public-fixture-model', reason: 'provider.max_price' }]], 'a primary its own :free refuses falls back to the next model');
+        for (const models of [[], 'public-fixture/second-model', [7], Array(9).fill('openvibe/auto')]) {
+            const refused = await call('/v1/routing/preview', { models });
+            assert.equal(refused.status, 400, JSON.stringify(models) + ' is the run\'s 400, not a preview of Auto');
+        }
+
+        // (2) Every supported alias is dynamic; openvibe/private keeps to local capacity. A known-unavailable offer is never listed.
+        const fast = await previewOf({ model: 'openvibe/fast', provider: {} });
+        assert.deepEqual([fast.requested.dynamic, fast.candidates, fast.empty_reason], [true, auto, null], 'openvibe/fast is an alias, not a missing pin');
+        const own = await previewOf({ model: 'openvibe/private' });
+        assert.deepEqual([own.requested.dynamic, own.candidates], [true, [auto[2]]], 'openvibe/private: only the host\'s own capacity');
+        for (const model of ['public-fixture/gone-model', 'nokey-fixture/nokey-model']) {
+            const skipped = await previewOf({ model });
+            assert.deepEqual([skipped.candidates, skipped.empty_reason, JSON.stringify(skipped).includes('nokey') || JSON.stringify(skipped).includes('gone')], [[], 'unavailable', false], model);
+        }
+        // A developer app's run is held to free and local capacity when it is a sandbox run or no tier budget governs it
+        // (runs.js freeOnly), so its preview lists only that capacity, and a paid pin alone is the run's refusal (12-22: the
+        // app's preview listed public-fixture-model, which its run answers 400 ai.model_unavailable app_provider_not_allowed).
+        const PRJ = 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+        const appToken = (env) => token('app', ['ai.app.run'], { sub: `app:app_${PRJ.slice(4)}`, actorType: 'app', ns: [PRJ, `app.${PRJ}.*`], extra: { project_id: PRJ, env } });
+        const appPreview = async (env, input) => (await call('/v1/routing/preview', input, { authorization: 'Bearer ' + appToken(env) })).json();
+        for (const env of ['production', 'sandbox']) {
+            const appAuto = await appPreview(env, { model: 'openvibe/auto', provider: {} });
+            assert.deepEqual([appAuto.candidates, appAuto.empty_reason], [[auto[2]], null], env + ' app, tiers off: free and local capacity only');
+            const appPaid = await appPreview(env, { model: 'public-fixture/public-fixture-model' });
+            assert.deepEqual([appPaid.candidates, appPaid.empty_reason], [[], 'unavailable'], env + ' app: a paid pin is the run\'s refusal');
+        }
+        h.config.govern.enabled = true;
+        try {
+            assert.deepEqual((await appPreview('production', { model: 'openvibe/auto' })).candidates, auto, 'a governed production app may run on paid capacity');
+            assert.deepEqual((await appPreview('sandbox', { model: 'openvibe/auto' })).candidates, [auto[2]], 'a sandbox app never does');
+        } finally { h.config.govern.enabled = false; }
+
+        // (3) Sorts read the run's stored evidence: a measured or rated offer is a candidate, the rest are excluded as at dispatch.
+        const unmeasured = await previewOf({ provider: { sort: 'latency' } });
+        assert.deepEqual([unmeasured.candidates, unmeasured.empty_reason], [[], 'provider_policy']);
+        const metrics = require('../server/providers/metrics').createProviderMetrics({ db: h.db });
+        await metrics.record({ provider: 'public-fixture', model: 'second-model', ok: true, ttftMs: 120, latencyMs: 600, outputTokens: 40 });
+        for (const sort of ['latency', 'throughput']) {
+            const measured = await previewOf({ provider: { sort } });
+            assert.deepEqual([measured.candidates, measured.empty_reason], [[auto[1]], null], sort + ' reads provider_metrics');
+            assert.deepEqual(measured.excluded.map((x) => x.reason), [`provider.${sort}_unavailable`, `provider.${sort}_unavailable`]);
+        }
+        await h.db.prepare(`INSERT INTO bench_evidence(kind_id,category,model,provider,rating,ci_lower,ci_upper,games,provisional,updated_at)
+            VALUES('chat.reply','all','public-fixture-model','public-fixture',1400,1350,1450,20,0,?)`).run(new Date().toISOString());
+        for (const sort of ['quality', 'value']) {
+            const rated = await previewOf({ provider: { sort } });
+            assert.deepEqual([rated.candidates, rated.empty_reason], [[auto[0]], null], sort + ' reads Bench\'s ratings');
+        }
+        // (4) The run's own policy, prices and skips (review of 12-22).
+        h.registry.listProviders = async () => [
+            // A 100 % margin: $1/M supply is billed at $2/M.
+            { key: 'margin-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: { markup_percent: 100 } },
+            // Uncensored capacity: a standard run always skips it (content_policy).
+            { key: 'adult-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: { uncensored: true } },
+        ];
+        h.registry.listModels = async () => [
+            chat('margin-fixture', 'slow-model', { cost: { in_per_mtok: 1, out_per_mtok: 1 } }),
+            chat('margin-fixture', 'quick-model', { cost: { in_per_mtok: 1, out_per_mtok: 1 } }),
+            chat('adult-fixture', 'adult-model', { cost: { in_per_mtok: 0, out_per_mtok: 0 } }),
+        ];
+        const slow = { provider: 'margin-fixture', model: 'slow-model' };
+        const quick = { provider: 'margin-fixture', model: 'quick-model' };
+        await metrics.record({ provider: 'margin-fixture', model: 'slow-model', ok: true, ttftMs: 700, latencyMs: 900, outputTokens: 40 });
+        await metrics.record({ provider: 'margin-fixture', model: 'quick-model', ok: true, ttftMs: 70, latencyMs: 300, outputTokens: 40 });
+        // Overlapping groups list an offer once, at its first allowed place; one excluded there but allowed later is not "excluded".
+        const overlap = await previewOf({ models: ['margin-fixture/slow-model', 'openvibe/auto'] });
+        assert.deepEqual(overlap.candidates, [slow, quick], 'the offer Auto shares with the primary is listed once');
+        const later = await previewOf({ models: ['margin-fixture/slow-model:free', 'openvibe/auto'] });
+        assert.deepEqual([later.candidates, later.excluded], [[slow, quick], []], 'allowed by a later group, so not excluded');
+        // Fast is the quickest measured offer first, Auto the router's order.
+        const quickest = await previewOf({ model: 'openvibe/fast', provider: {} });
+        assert.deepEqual([quickest.candidates, quickest.requested.dynamic], [[quick, slow], true], 'Fast ranks 70 ms ahead of 700 ms');
+        // Without a provider object Chat does not route compatibly, and with the catalog off it ignores the name: the router's order.
+        assert.deepEqual((await previewOf({ model: 'openvibe/fast' })).candidates, [slow, quick], 'catalog off: Chat ignores openvibe/fast');
+        assert.deepEqual((await previewOf({ model: 'openvibe/auto' })).candidates, [slow, quick]);
+        // A model that is present but invalid is the run's 400, never Auto.
+        for (const model of ['', 0, false]) {
+            const refused = await call('/v1/routing/preview', { model, provider: {} });
+            assert.equal(refused.status, 400, JSON.stringify(model) + ' is the run\'s 400, not a preview of Auto');
+        }
+        // An offer a standard run skips on its records is never a candidate, and alone it is the run's refusal.
+        const adult = await previewOf({ model: 'adult-fixture/adult-model' });
+        assert.deepEqual([adult.candidates, adult.empty_reason, adult.requested.models], [[], 'unavailable', [{ dynamic: false, found: true }]]);
+        // max_price holds against the billed rate ($2/M), not the supply cost ($1/M).
+        const ceiling = await previewOf({ model: 'margin-fixture/slow-model', provider: { max_price: { prompt: 1.5 } } });
+        assert.deepEqual([ceiling.candidates, ceiling.empty_reason, ceiling.excluded], [[], 'provider_policy', [{ ...slow, reason: 'provider.max_price' }]], 'a $1.50/M ceiling refuses an offer billed at $2/M');
+        const billed = await previewOf({ model: 'margin-fixture/slow-model', provider: { max_price: { prompt: 2, completion: 2 } } });
+        assert.deepEqual(billed.candidates, [slow], 'a ceiling at the billed rate admits it');
+        // (5) Review of 12-23. The owner's chat order is what the run may attempt: only its choices, in its order.
+        const getRoute = h.registry.getRoute;
+        const ownerOrder = (pinned) => {
+            h.registry.getRoute = async (routeKey, ...rest) => (routeKey === 'provider-order.chat'
+                ? { key: routeKey, version: 1, status: 'active', pinned, options: { provider_order: true } }
+                : getRoute(routeKey, ...rest));
+        };
+        try {
+            ownerOrder([quick]);
+            const outside = await previewOf({ model: 'margin-fixture/slow-model' });
+            assert.deepEqual([outside.candidates, outside.empty_reason, JSON.stringify(outside).includes('quick-model')], [[], 'unavailable', false], 'a pin outside the owner order is never attempted');
+            assert.deepEqual((await previewOf({ model: 'openvibe/auto' })).candidates, [quick], 'Auto keeps only the owner order\'s choices');
+            ownerOrder([quick, slow]);
+            assert.deepEqual((await previewOf({ model: 'openvibe/auto' })).candidates, [quick, slow], 'in the owner order\'s order');
+        } finally { h.registry.getRoute = getRoute; }
+        assert.deepEqual((await previewOf({ model: 'openvibe/auto' })).candidates, [slow, quick], 'an order that is off changes nothing');
+        // An exact primary is the endpoints' pin, checked before routing: its fallback is never reached.
+        const exactMissing = { model: 'nobody/none@v1', models: ['margin-fixture/quick-model'] };
+        const catalogOff = await previewOf(exactMissing);
+        assert.deepEqual([catalogOff.candidates, catalogOff.empty_reason], [[], 'unavailable'], 'catalog off: an exact id is the run\'s 400');
+        h.config.modelCatalog.enabled = true;
+        try {
+            const missing = await previewOf(exactMissing);
+            assert.deepEqual([missing.candidates, missing.empty_reason, missing.requested.models], [[], 'model_not_found', [{ dynamic: false, found: false }, { dynamic: false, found: true }]], 'catalog on: a missing exact primary is the run\'s 404, not its fallback');
+            assert.deepEqual((await previewOf({ model: 'nobody/none', models: ['margin-fixture/quick-model'] })).candidates, [quick], 'a missing non-exact primary still falls back');
+        } finally { h.config.modelCatalog.enabled = false; }
+        // An exact id the catalog builds from metadata.revision alone (artifactOf: org/model@revision, no metadata.id) is a
+        // pin Chat runs (modelCatalog.select); its preview lists that artifact, and a models list naming it routes to it
+        // (12-23 review: both answered model_not_found while the run succeeded).
+        h.registry.listProviders = async () => [
+            { key: 'pin-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
+        ];
+        h.registry.listModels = async () => [
+            chat('pin-fixture', 'pinned-model', { metadata: { revision: 'r1' } }),
+            chat('pin-fixture', 'other-model'),
+        ];
+        const pinnedOffer = { provider: 'pin-fixture', model: 'pinned-model' };
+        h.config.modelCatalog.enabled = true;
+        try {
+            const exactId = 'pin-fixture/pinned-model@r1';
+            const chosen = await require('../server/providers/model-catalog').select({ registry: h.registry, model: exactId, route: null });
+            assert.deepEqual(chosen.offers.map((o) => ({ provider: o.provider, model: o.model })), [pinnedOffer], 'Chat runs the pin');
+            const exact = await previewOf({ model: exactId });
+            assert.deepEqual([exact.candidates, exact.empty_reason, exact.requested], [[pinnedOffer], null, { dynamic: false, models: [{ dynamic: false, found: true }] }], 'the preview lists the pinned artifact only');
+            const exactList = await previewOf({ models: [exactId, 'pin-fixture/other-model'] });
+            assert.deepEqual([exactList.candidates, exactList.empty_reason], [[pinnedOffer, { provider: 'pin-fixture', model: 'other-model' }], null], 'a models list routes to it first');
+            const otherRev = await previewOf({ model: 'pin-fixture/pinned-model@r2' });
+            assert.deepEqual([otherRev.candidates, otherRev.empty_reason], [[], 'model_not_found'], 'another revision is not a substitute');
+        } finally { h.config.modelCatalog.enabled = false; }
+        // A ceiling holds against the rate the run is metered on: a row with no input rate is metered on the flat rates.
+        h.registry.listProviders = async () => [
+            { key: 'paid-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
+        ];
+        h.registry.listModels = async () => [chat('paid-fixture', 'outonly-model', { cost: { out_per_mtok: 1 } })];
+        const outonly = { provider: 'paid-fixture', model: 'outonly-model' };
+        const flat = h.config.pricing.outputPerMtok;
+        assert.ok(flat > 1, 'the flat output rate is above the row\'s $1/M');
+        const under = await previewOf({ model: 'paid-fixture/outonly-model', provider: { max_price: { completion: 1 } } });
+        assert.deepEqual([under.candidates, under.empty_reason, under.excluded], [[], 'provider_policy', [{ ...outonly, reason: 'provider.max_price' }]], 'a $1/M ceiling refuses an offer metered at the flat rate');
+        assert.deepEqual((await previewOf({ model: 'paid-fixture/outonly-model', provider: { max_price: { completion: flat } } })).candidates, [outonly], 'a ceiling at the metered rate admits it');
+        // (6) Review of 12-23 (server code): the body as Chat Completions takes it, before routing.
+        h.registry.listProviders = async () => [
+            { key: 'open-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: {} },
+            // Keeps nothing and trains on nothing: the only offer a private request may use.
+            { key: 'sealed-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: { data_policy: { training: false, retention: 'none' } } },
+            { key: 'adult-fixture', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT', metadata: { uncensored: true } },
+        ];
+        h.registry.listModels = async () => [
+            chat('open-fixture', 'open-model', { cost: { in_per_mtok: 1, out_per_mtok: 4 } }),
+            chat('sealed-fixture', 'sealed-model', { cost: { in_per_mtok: 1, out_per_mtok: 1 } }),
+            chat('adult-fixture', 'adult-model', { cost: { in_per_mtok: 0, out_per_mtok: 0 } }),
+        ];
+        const open = { provider: 'open-fixture', model: 'open-model' };
+        const sealed = { provider: 'sealed-fixture', model: 'sealed-model' };
+        const both = [open, sealed];
+        assert.deepEqual((await previewOf({ model: 'openvibe/auto', provider: {} })).candidates, both);
+        // The caller's data_policy is a rule the run enforces (503 policy.privacy_unavailable when nothing meets it).
+        const privateRun = await previewOf({ model: 'openvibe/auto', provider: {}, data_policy: 'private' });
+        assert.deepEqual([privateRun.candidates, privateRun.excluded], [[sealed], [{ ...open, reason: 'preset.data_policy' }]], 'data_policy private: only the offer that keeps nothing');
+        const privatePin = await previewOf({ model: 'open-fixture/open-model', data_policy: 'private' });
+        assert.deepEqual([privatePin.candidates, privatePin.empty_reason], [[], 'provider_policy'], 'a pin no private offer serves is the run\'s refusal');
+        // An app key's saved default preset is the floor its owner set (runs.js, #1145): the request's data_policy may make
+        // it stricter, never weaker, so a strict key's preview asked as community still lists only what its run may use.
+        const keyPresets = require('../server/exchange/presets').createPresets({ db: h.db });
+        const keyOwner = { type: 'project', id: PRJ };
+        h.config.govern.enabled = true;
+        try {
+            await keyPresets.put({ owner: keyOwner, name: 'default', policy: { data_policy: 'private' } });
+            for (const data_policy of [undefined, 'community', 'anonymized', 'private']) {
+                const held = await appPreview('production', { model: 'openvibe/auto', provider: {}, data_policy });
+                assert.deepEqual([held.candidates, held.excluded], [[sealed], [{ ...open, reason: 'preset.data_policy' }]], `a strict key asked as ${data_policy}: its default holds`);
+            }
+            await keyPresets.put({ owner: keyOwner, name: 'default', policy: { data_policy: 'community' } });
+            assert.deepEqual((await appPreview('production', { model: 'openvibe/auto', provider: {} })).candidates, both, 'a community key default');
+            assert.deepEqual((await appPreview('production', { model: 'openvibe/auto', provider: {}, data_policy: 'private' })).candidates, [sealed], 'a request may make the key\'s default stricter');
+        } finally {
+            h.config.govern.enabled = false;
+            await keyPresets.remove({ owner: keyOwner, name: 'default' });
+        }
+        // A routing preset and a top-level max_price are the run's rules too.
+        assert.deepEqual((await previewOf({ model: 'openvibe/auto', provider: {}, preset: 'private' })).candidates, [sealed], 'the built-in private preset');
+        const capped = await previewOf({ model: 'openvibe/auto', provider: {}, max_price: 2 });
+        assert.deepEqual([capped.candidates, capped.excluded], [[sealed], [{ ...open, reason: 'preset.over_max_price' }]], 'a top-level max_price of $2/M');
+        assert.equal((await call('/v1/routing/preview', { model: '@preset/nobody-has-this' })).status, 404, 'an unknown preset is the run\'s refusal');
+        // The content policy: an uncensored run uses uncensored offers only.
+        assert.deepEqual((await previewOf({ model: 'openvibe/auto', provider: {}, policy: 'uncensored' })).candidates, [{ provider: 'adult-fixture', model: 'adult-model' }], 'policy uncensored');
+        for (const field of [{ policy: 'bogus' }, { data_policy: 'bogus' }])
+            assert.equal((await call('/v1/routing/preview', { model: 'openvibe/auto', ...field })).status, 400, JSON.stringify(field) + ' is the run\'s 400');
+        // A person's own saved preset is expanded as Chat expands it; another person never sees it.
+        const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+        await require('../server/exchange/compat-presets').createCompatPresets(h.db).put(PERSON, { name: 'mine', model: 'sealed-fixture/sealed-model' });
+        const personCall = (sub, input) => call('/v1/routing/preview', input, { authorization: 'Bearer ' + token('dana', ALL, { sub, actorType: 'user' }) });
+        const mine = await (await personCall(PERSON, { model: '@preset/mine' })).json();
+        assert.deepEqual([mine.candidates, mine.empty_reason], [[sealed], null], 'a saved preset previews its model');
+        assert.equal((await personCall('usr_01JAB2C3D4E5F6G7H8J9K0MNP9', { model: '@preset/mine' })).status, 404, 'another person\'s preset is not theirs');
+        // A body Chat does not route compatibly: with the catalog off the name is ignored (the router's pick), with it on a
+        // provider's own model name is that provider's model and an unserved one the run's 404.
+        const ignoredName = await previewOf({ model: 'gpt-4o' });
+        assert.deepEqual([ignoredName.candidates, ignoredName.empty_reason], [both, null], 'catalog off: Chat ignores the name');
+        h.config.modelCatalog.enabled = true;
+        try {
+            assert.deepEqual((await previewOf({ model: 'open-model' })).candidates, [open], 'catalog on: a provider\'s own model name');
+            const unserved = await previewOf({ model: 'gpt-4o' });
+            assert.deepEqual([unserved.candidates, unserved.empty_reason], [[], 'model_not_found'], 'catalog on: a name nobody serves');
+            assert.deepEqual((await previewOf({ model: '@preset/private' })).candidates, [sealed], 'catalog on: a preset as the model is Auto under its rules');
+        } finally { h.config.modelCatalog.enabled = false; }
         const sensitive = 'submitted-private-marker';
         for (const [path, input] of [
             ['/v1/routing/preview', { model: sensitive, provider: { only: [sensitive] } }],
