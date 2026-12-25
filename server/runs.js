@@ -20,7 +20,7 @@
 const { shadowWorkflowMatches } = require('./budget/shadow-lineage');
 const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
-const { parseCostUsd } = require('./credits');
+const { parseCostUsd, retailChargeNano } = require('./credits');
 const { CACHE_INPUT } = require('./workflows/hooks');
 const { preferenceLines } = require('./user-modules');
 const { preferredTarget } = require('./providers/task');
@@ -1330,6 +1330,24 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
     }
 
+    /**
+     * What a failed run's settle charges their Balance, in nano-USD: Billing's own answer (the charge and any shortfall
+     * they owe), else the charge of the settled usage on the run's card, never less than the streamed output's projection.
+     */
+    function settleChargeNano(credit, usage, reply) {
+        if (reply && reply.charge_nano_usd != null) {
+            try { return BigInt(String(reply.charge_nano_usd)) + BigInt(String(reply.shortfall_nano_usd || '0')); } catch { /* the computed charge below */ }
+        }
+        let charge = 0n;
+        try {
+            const u = credit.usageOf(usage);
+            if (credit.retail) charge = retailChargeNano(credit.retail, { input: u.input_tokens, cached: u.cached_read_tokens, cacheWrite: u.cache_write_tokens, output: u.output_tokens });
+        } catch { charge = 0n; }
+        let projected = 0n;
+        try { projected = BigInt(credit.projectedNano().charge || 0n); } catch { projected = 0n; }
+        return charge > projected ? charge : projected;
+    }
+
     async function execute(id, { controller, reserved, scope, ctx, input, hold = null }) {
         const row = await getRow(id);
         // BA2: a batch run cancelled after the provider took it: the provider still answered and charged. That
@@ -1397,6 +1415,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // quota and budget counts) commits in the same transaction as the run's terminal status. A failure of
         // that transaction commits nothing and is thrown, so the batcher's replay settles the same answer again.
         let batchSettle = settleCancelled;
+        // Whether this run's spend already went on the person's task and day totals (their yes to a service):
+        // the success path counts it, and a step that throws after that must not count it again.
+        let taskSpendCounted = false;
         try {
             // AI Exchange F: hold prepaid Balance before the first managed provider call (AI_CREDITS, off by
             // default). A run with no project to bill (a first-party service, a cache hit, BYOK) begins no session
@@ -1569,7 +1590,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 const published = await publishUsage({ row: finishedRun, outcome: 'succeeded', usage: r.usage, provider: r.provider, model: r.model, attempts, streamed, firstDeltaAt, workflow: wf, calls: measuredCalls(logged), ...timing, strict: true });
                 await writeReceipt({ row: finishedRun, explain: r.explain, usage: r.usage, provider: r.provider, model: r.model, ...timing, money: published && published.money, payer: published && published.payer, strict: true });
                 if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: r.usage.input + r.usage.output, cost: r.cost });
-                if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti) await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost);
+                if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti) {
+                    taskSpendCounted = true;
+                    await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost);
+                }
                 return async () => {
                     if (credit) await deliverCredits(credit, owed);
                     if (quota && quota.settleTiers) await quota.settleTiers();
@@ -1625,7 +1649,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // What the run spent goes on the budget of its run token (Codes C3): the same tokens and cost the
                 // quota accounting counts, so the next request of a run over its budget is refused.
                 if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: r.usage.input + r.usage.output, cost: r.cost });
-                if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti) await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost).catch(() => {});
+                if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti) {
+                    taskSpendCounted = true;
+                    await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost)
+                        .catch((e) => log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`));
+                }
             }
             if (r.fallbackUsed) await registry.audit('system', 'run.fallback', 'run', id, { trace: row.trace_id, metadata: { workflow: row.workflow_key, provider: r.provider, route: r.route && r.route.key } });
             // Output shaped by someone's preferences, or kept for nobody (history off), is never cached for reuse.
@@ -1704,6 +1732,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // or a failure after tokens streamed settles the partial usage it did produce.
                 let owed = null;
                 let releaseHold = false;
+                let chargedNano = 0n;
                 if (credit && credit.holdId) {
                     const streamedOut = Math.ceil(credit.streamedChars / 4);
                     const spent = measured || streamedOut > 0 || (!viewerReply && logged.some(e => e.status === 'ok'));
@@ -1713,14 +1742,35 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                         startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),
                     } : null;
                     if (inTx) {
-                        if (facts) owed = await oweCredits(credit, facts);
-                        else releaseHold = true;
+                        if (facts) {
+                            owed = await oweCredits(credit, facts);
+                            // Billing hears of an owed settle after the commit: the charge counted is that usage's on
+                            // the run's card (none when the route cost more than the customer was charged).
+                            if (owed && !owed.exceeded) chargedNano = settleChargeNano(credit, facts.usage, null);
+                        } else releaseHold = true;
                     } else {
                         try {
-                            if (facts) await settleCredits(credit, facts);
-                            else await credit.release();
+                            if (facts) {
+                                const settled = await settleCredits(credit, facts);
+                                chargedNano = credit.released ? 0n : settleChargeNano(credit, facts.usage, settled);
+                            } else await credit.release();
                         } catch (cers) {
                             log.warn(`[credits] ${id} ${cers && cers.code || 'release/settle'}: ${cers && cers.message}`);
+                        }
+                    }
+                }
+                // A failed or cancelled run their yes paid for goes on the task and day totals too (12-24), so the next
+                // run of the task gets only what is left of the cap: the run's own cost, or what the settle charged for
+                // the streamed output when the request log has no cost for it (counted with the cap's margin: high,
+                // never low). Inside a batch answer's transaction the write is strict: a failure commits nothing.
+                if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti && !taskSpendCounted) {
+                    const taskCost = Math.max(cost, Number(chargedNano) / 1e9);
+                    if (taskCost > 0) {
+                        taskSpendCounted = true;
+                        if (inTx) await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, taskCost);
+                        else {
+                            try { await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, taskCost); }
+                            catch (e) { log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`); }
                         }
                     }
                 }
