@@ -1252,6 +1252,60 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     function forgetUsage() {
         usageGeneration++;
         usageCache.clear();
+        for (const m of filledAt.values()) m.clear();
+    }
+    // Plan 241 (next): how many usage reads a cache of each length would have saved, counted whether the cache is on
+    // or not, so AI_ROUTING_USAGE_CACHE_MS can be chosen from production's own traffic (ai_routing_usage_rereads_total
+    // beside ai_routing_usage_reads_total on /metrics). Each length keeps its own simulated cache, with the real cache's
+    // rule: a total is kept from the read that filled it (same provider and period start) until that length has passed
+    // or a run is recorded, and a fresh total is not refilled by a later read. A read counts as a repeat for a length
+    // only when every total it asked for was fresh in that length's cache, so steady traffic is not counted against
+    // the last read (a read every 3 s is not all saved by a 5 s cache: every second one still reads). A failed read is
+    // counted as failed, never as a repeat or as a read.
+    const USAGE_WINDOWS = [['1s', 1000], ['5s', 5000], ['15s', 15000], ['60s', 60000]];
+    const filledAt = new Map(USAGE_WINDOWS.map(([label]) => [label, new Map()]));
+    const usageCounts = new Map();
+    const countUsage = (kind, name, n = 1) => { const k = `${kind}\u0000${name}`; usageCounts.set(k, (usageCounts.get(k) || 0) + n); };
+    /** For each length, which keys its cache holds fresh now, taken before the read starts. */
+    function usageFresh(keys) {
+        const now = clock.now();
+        return USAGE_WINDOWS.map(([label, ms]) => keys.map((key) => {
+            const at = filledAt.get(label).get(key);
+            return at !== undefined && now - at >= 0 && now - at < ms;
+        }));
+    }
+    /** Fill each length's cache with the keys it did not hold fresh (a read just made, or a real cache hit). */
+    function fillUsage(keys, fresh) {
+        const at = clock.now();
+        USAGE_WINDOWS.forEach(([label], w) => {
+            const m = filledAt.get(label);
+            keys.forEach((key, i) => {
+                if (fresh[w][i]) return;
+                if (m.size >= USAGE_CACHE_MAX) m.clear();
+                m.set(key, at);
+            });
+        });
+    }
+    function countUsageRead(kind, keys, fresh, generation) {
+        countUsage(kind, 'read');
+        USAGE_WINDOWS.forEach(([label], w) => { if (fresh[w].every(Boolean)) countUsage(kind, `within:${label}`); });
+        if (generation !== usageGeneration) return;
+        fillUsage(keys, fresh);
+    }
+    /** A total the real cache answered: each simulated cache that no longer holds it would have read it now. */
+    function countUsageHit(kind, key) {
+        countUsage(kind, 'cached');
+        fillUsage([key], usageFresh([key]));
+    }
+    /** The counts since this process started: reads, failed reads, totals answered from memory, repeats per window. */
+    function usageReadStats() {
+        return ['state', 'allowance'].map((kind) => ({
+            kind,
+            reads: usageCounts.get(`${kind}\u0000read`) || 0,
+            failed: usageCounts.get(`${kind}\u0000failed`) || 0,
+            cached: usageCounts.get(`${kind}\u0000cached`) || 0,
+            rereads: Object.fromEntries(USAGE_WINDOWS.map(([label]) => [label, usageCounts.get(`${kind}\u0000within:${label}`) || 0])),
+        }));
     }
 
     /** One state per provider over the cards the plan uses (cards: { provider: [card, ...] }); each card counts its own period. */
@@ -1265,15 +1319,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const read = [];
             keys.forEach((key, i) => {
                 const hit = cachedUsage(cacheKey(i));
-                if (hit) rowsOf.set(key, hit.slice());
+                if (hit) { rowsOf.set(key, hit.slice()); countUsageHit('state', cacheKey(i)); }
                 else read.push(i);
             });
             if (read.length) {
                 const generation = usageGeneration;
-                for (const r of await getPeriodUsage.all(read.map(i => keys[i]), read.map(i => since[i]))) {
+                const readKeys = read.map(cacheKey);
+                const fresh = usageFresh(readKeys);
+                let rows;
+                try { rows = await getPeriodUsage.all(read.map(i => keys[i]), read.map(i => since[i])); } catch (e) { countUsage('state', 'failed'); throw e; }
+                for (const r of rows) {
                     const list = rowsOf.get(r.provider_key);
                     if (list) list.push({ day: r.day, model_key: r.model_key, tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out), tokens_cached: Number(r.tokens_cached) });
                 }
+                countUsageRead('state', readKeys, fresh, generation);
                 for (const i of read) keepUsage(cacheKey(i), rowsOf.get(keys[i]).slice(), generation);
             }
         }
@@ -1402,11 +1461,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const since = traits.allowancePeriodStart(record, clock.now());
             const key = `allowance\u0000${providerKey}\u0000${since || ''}`;
             const hit = cachedUsage(key);
-            if (hit !== undefined) return hit;
+            if (hit !== undefined) { countUsageHit('allowance', key); return hit; }
             const generation = usageGeneration;
-            const row = since ? await getAllowanceUsage.get(providerKey, since)
-                : await db.prepare('SELECT COALESCE(SUM(tokens_in + tokens_out), 0)::bigint AS t FROM usage_daily WHERE provider_key = ?').get(providerKey);
+            const fresh = usageFresh([key]);
+            let row;
+            try {
+                row = since ? await getAllowanceUsage.get(providerKey, since)
+                    : await db.prepare('SELECT COALESCE(SUM(tokens_in + tokens_out), 0)::bigint AS t FROM usage_daily WHERE provider_key = ?').get(providerKey);
+            } catch (e) { countUsage('allowance', 'failed'); throw e; }
             const used = Number((row && row.t) || 0);
+            countUsageRead('allowance', [key], fresh, generation);
             keepUsage(key, used, generation);
             return used;
         } catch { return 0; }
@@ -3153,7 +3217,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, stats, statFor, candidates, machines, routingEvidence };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };
