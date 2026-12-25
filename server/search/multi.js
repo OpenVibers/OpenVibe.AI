@@ -795,6 +795,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
     return { prepareMulti, executeMulti, chooseEngines };
 }
 
-function hostOf(url) { try { return new URL(String(url)).hostname.toLowerCase().replace(/^www\./, ''); } catch { return ''; } }
+// The host as the caller's domains name it: www. off, and the root's trailing dot ("trailco.com." is trailco.com) too.
+function hostOf(url) { try { return new URL(String(url)).hostname.toLowerCase().replace(/\.$/, '').replace(/^www\./, ''); } catch { return ''; } }
 
 module.exports = { createMulti, isMulti, inputOf, withCaller, DEPTHS, OUTPUTS, V2_FIELDS, FOLLOW_UP_WEIGHT };

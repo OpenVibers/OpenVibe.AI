@@ -7,10 +7,13 @@ const { boot, token } = require('./helpers');
 const { createKeys } = require('../server/platform/keys');
 const { createSearch, CHARGE } = require('../server/search');
 const { inputOf, STEP_USD, createFind } = require('../server/search/find');
+const { siteOf } = require('../server/search/fusion');
+const extras = require('../server/search/extras');
+const exa = require('../server/search/exa-compat');
 const { PROFILES, TYPES } = require('../server/search/find-profiles');
 const { read, same, carries, support, voices, ownSite, agreeOn } = require('../server/search/find-agree');
 const { localCurrency } = require('../server/search/find-amounts');
-const { createMulti } = require('../server/search/multi');
+const { createMulti, inputOf: searchInputOf } = require('../server/search/multi');
 const { LATE, createLate, seal, openOf } = require('../server/search/late-read');
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -270,16 +273,20 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             'https://bakery.example.ca/p/cookies': ['Chocolate Chip Cookies', 'A dozen hand-baked chocolate chip cookies with toasted walnuts cost CAD 24.'],
             'https://shop.example.com/p/privacy-screen': ['Privacy Screen Protector', 'Privacy screen protector for the phone. Two in a box.'],
         };
-        const MOVED = { 'https://trail.example.ca/go/boot': 'https://www.trailco.com/p/trail-boot', 'https://boots.example.ca/r/trail-boot': 'https://www.trailco.com/p/trail-boot', 'https://catalog.example.com/r/trail-boot': 'https://www.trailco.com/p/trail-boot-gone' };
+        const MOVED = { 'https://trail.example.ca/go/boot': 'https://www.trailco.com/p/trail-boot', 'https://boots.example.ca/r/trail-boot': 'https://www.trailco.com/p/trail-boot', 'https://catalog.example.com/r/trail-boot': 'https://www.trailco.com/p/trail-boot-gone',
+            'https://boots.example.ca/r/trail-boot-dot': 'https://www.trailco.com./p/trail-boot' };
         const unsearched = (l) => l.includes('instagram') || l.includes('example.jp') || l.includes('google') || l.includes('trail') || l.includes('bakery') || l.includes('privacy');
         let searchMoved = false;   // the search finds only a .ca address that redirects to the US shop
         const searched = [], steps = [];
         let ownAddress = false;   // the model gives another boot the link's own address as its page
         let trailPrice = '$30';   // what the model writes of the trail boot's price
         const fetch12 = async (url) => {
-            const u = new URL(url), at = `${u.origin}${u.pathname}`;
+            // A host may end in the root's dot ("www.trailco.com." is www.trailco.com): the same page.
+            const u = new URL(url), at = `${u.origin}${u.pathname}`.replace(/^(https:\/\/[^/]+)\.(?=\/)/, '$1');
             if (u.hostname === 'api.search.brave.com') {
                 searched.push(u.searchParams.get('q'));
+                if (searchMoved === 'dot') return json({ web: { results: [{ title: 'Trail Boot', url: 'https://boots.example.ca/r/trail-boot-dot', description: 'Trail Boot. $30.' }] } });
+                if (searchMoved === 'dotted') return json({ web: { results: [{ title: 'Trail Boot', url: 'https://www.trailco.com./p/trail-boot', description: 'Trail Boot. $30.' }] } });
                 if (searchMoved === 'catalog') return json({ web: { results: [{ title: 'Trail Boot USD 30', url: 'https://catalog.example.com/r/trail-boot', description: 'Trail Boot. USD 30.' }] } });
                 if (searchMoved) return json({ web: { results: [{ title: 'Trail Boot', url: 'https://boots.example.ca/r/trail-boot', description: 'Trail Boot. $30.' }] } });
                 return json({ web: { results: Object.entries(RECORDED).filter(([l]) => !unsearched(l)).map(([link, [title, body]]) => ({ title, url: link, description: body.slice(0, 200) })) } });
@@ -377,6 +384,30 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         assert.deepEqual(open.results.map((r) => [r.url, r.final_url, r.title, r.final_title]), [['https://boots.example.ca/r/trail-boot', 'https://www.trailco.com/p/trail-boot', 'Trail Boot', 'Trail Boot']], 'a redirect to an allowed site stays');
         searchMoved = false;
         ok('exclude_domains and include_domains hold for where a read link led, in /v1/find and /v1/search');
+
+        // A host written with the root's trailing dot is the same site: "www.trailco.com." is trailco.com, excluded when
+        // trailco.com is, and included when it is. Where the link led (a redirect), and the address the search found.
+        assert.deepEqual(['https://www.trailco.com./p', 'https://shop.trailco.co.uk./p'].map((u) => [siteOf(u), extras.hostOf(u)]), [['trailco.com', 'trailco.com'], ['trailco.co.uk', 'shop.trailco.co.uk']]);
+        assert.deepEqual(searchInputOf(exa.searchBody({ url: 'https://www.trailco.com./p/trail-boot', excludeSourceDomain: true }, {}, { similar: true })).exclude, ['trailco.com'], 'excludeSourceDomain of a dotted address');
+        for (const mode of ['dot', 'dotted']) {
+            searchMoved = mode;
+            const fenced = await s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release', exclude_domains: ['trailco.com'] });
+            assert.deepEqual([fenced.sources, fenced.things], [[], []], `${mode}: ${JSON.stringify([fenced.sources, fenced.things])}`);
+            const listed = await s12.search('web', { q: 'Trail Boot', depth: 'fast', steps: { pages_read: 1 }, text: true, exclude_domains: ['trailco.com'] });
+            assert.deepEqual(listed.results.map((r) => [r.url, r.final_url]), [], `${mode}: ${JSON.stringify(listed.results)}`);
+            // The redirect goes after its read; the dotted address the search found goes before anything reads it.
+            assert.equal((listed.receipt.steps || []).some((x) => x.reason === 'redirected_off_domains' && x.left_out === 1), mode === 'dot', `${mode}: ${JSON.stringify(listed.receipt)}`);
+            // Sent again, and two at once: each refuses it again.
+            const twice = await Promise.all([1, 2].map(() => s12.search('web', { q: 'Trail Boot', depth: 'fast', steps: { pages_read: 1 }, text: true, exclude_domains: ['trailco.com'] })));
+            assert.deepEqual(twice.map((x) => x.results.length), [0, 0], mode);
+        }
+        searchMoved = 'dotted';
+        const included = await s12.search('web', { q: 'Trail Boot', depth: 'fast', steps: { pages_read: 1 }, text: true, include_domains: ['trailco.com'] });
+        assert.deepEqual(included.results.map((r) => r.url), ['https://www.trailco.com./p/trail-boot'], JSON.stringify(included.results));
+        const includedFind = await s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release', include_domains: ['trailco.com'] });
+        assert.deepEqual(includedFind.things.map((t) => t.name), ['Trail Boot'], JSON.stringify([includedFind.sources, includedFind.things]));
+        searchMoved = false;
+        ok('a host with the root\'s trailing dot is its site: excluded and included as written without it');
 
         // A shop's page that says "cookies" or "privacy" is no wall: its name and price are read, nothing about signing in.
         const cookies = await s12.find({ url: 'https://bakery.example.ca/p/cookies', sources: 0, profile: 'product' });
