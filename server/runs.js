@@ -37,6 +37,7 @@ const advisor = require('./advisor');
 const { buildReceipt } = require('./exchange/receipts');
 const privacy = require('./exchange/privacy');
 const exchangeConstraints = require('./exchange/constraints');
+const { DEFAULT_PRESET } = require('./exchange/presets');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'cached']);
 const QUEUE_RETRY_AFTER_S = 5;
@@ -494,9 +495,17 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // named without a policy is resolved by name (the built-in ones, or the caller's own), so the Exchange can
         // ask for "private" and get the one definition of it. It is named top-level (`preset`) or in the run's
         // options (`options.preset`, the shape the Exchange's chat sends).
-        const preset = body.preset && typeof body.preset === 'object' && !Array.isArray(body.preset)
+        let preset = body.preset && typeof body.preset === 'object' && !Array.isArray(body.preset)
             ? body.preset
             : (body.options && body.options.preset && typeof body.options.preset === 'object' && !Array.isArray(body.options.preset) ? body.options.preset : null);
+        // A developer key's saved "default" preset (the strict-privacy switch on a key) holds on every route an app may
+        // run, not only the Exchange's: /api/v1/{chat,generate,…}, research, batches and the rest name none, so the run
+        // takes the key's own here. It is read now, at create, so a switch turned on a moment ago counts; a store that
+        // cannot be read fails the run, never runs it unguarded.
+        if (!preset && principal.kind === 'app' && presets) {
+            const saved = await presets.find({ principal, name: DEFAULT_PRESET });
+            if (saved) preset = { name: saved.name, scope: saved.scope || 'owner', policy: saved.policy || {} };
+        }
         let presetPolicy = null;
         let presetName = null;
         if (preset) {
@@ -521,7 +530,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (askedDataPolicy != null) {
             const wanted = String(askedDataPolicy).trim().toLowerCase();
             if (!['private', 'anonymized', 'community'].includes(wanted)) throw new AiError(422, 'input.invalid', 'data_policy must be private, anonymized or community');
-            presetPolicy = { ...(presetPolicy || {}), data_policy: wanted };
+            // A key's default preset is the floor its owner set: the request may ask for stricter, never for less.
+            const held = principal.kind === 'app' && presetName === DEFAULT_PRESET && presetPolicy ? presetPolicy.data_policy : null;
+            const strictness = ['private', 'anonymized', 'community'];
+            if (!held || strictness.indexOf(wanted) <= strictness.indexOf(held)) presetPolicy = { ...(presetPolicy || {}), data_policy: wanted };
             presetName = presetName || `caller data policy: ${wanted}`;
         }
         if (presetPolicy && typeof presetPolicy.community === 'boolean') communityOptIn = presetPolicy.community;
