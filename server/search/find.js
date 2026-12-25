@@ -146,7 +146,18 @@ function inputOf(b, profiles = PROFILES) {
     };
 }
 
-/** The photo as the model gets it: at most 1280 px, from a data URL or a public https address checked at every hop. */
+/** p, or an AbortError as soon as signal ends (a guard or a reader that does not listen to it is not waited for). */
+const orStopped = (p, signal) => !signal ? p : new Promise((resolve, reject) => {
+    const stopped = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    if (signal.aborted) { Promise.resolve(p).catch(() => {}); return stopped(); }
+    signal.addEventListener('abort', stopped, { once: true });
+    Promise.resolve(p).then((x) => { signal.removeEventListener('abort', stopped); resolve(x); }, (e) => { signal.removeEventListener('abort', stopped); reject(e); });
+});
+
+/**
+ * The photo as the model gets it: at most 1280 px, from a data URL or a public https address checked at every hop. signal
+ * stops the address's check, its fetch and its body (the caller leaving, or the find's time limit): an AbortError then.
+ */
 async function pictureOf(image, { fetchImpl, targetGuard, signal }) {
     if (image.data_url) {
         let got;
@@ -159,8 +170,8 @@ async function pictureOf(image, { fetchImpl, targetGuard, signal }) {
     for (let hop = 0; hop <= 3; hop++) {
         let r;
         try {
-            await targetGuard(url.href);
-            r = await fetchImpl(url.href, { signal, redirect: 'manual', headers: { accept: 'image/*' } });
+            await orStopped(targetGuard(url.href), signal);
+            r = await orStopped(fetchImpl(url.href, { signal, redirect: 'manual', headers: { accept: 'image/*' } }), signal);
         } catch (err) {
             if (signal && signal.aborted) throw err;
             throw invalid('The photo\'s address could not be opened');
@@ -169,7 +180,7 @@ async function pictureOf(image, { fetchImpl, targetGuard, signal }) {
         if (to) { try { url = new URL(to, url); } catch { break; } continue; }
         const type = String(r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
         if (!r.ok || !/^image\/(png|jpe?g|gif|bmp|tiff|webp|avif)$/.test(type)) throw invalid(r.ok ? 'image.url is not a photo' : `The photo's address answered ${r.status}`);
-        return downscale(Buffer.from(await r.arrayBuffer()), type, 1280);
+        return downscale(Buffer.from(await orStopped(r.arrayBuffer(), signal)), type, 1280);
     }
     throw invalid('The photo\'s address redirected too many times');
 }
@@ -318,9 +329,21 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
                 pool.push({ url: s.url, title: line(s.title) || siteOf(s.url), published: s.published || null, text, ...(s.given ? { given: true } : {}) });
             };
 
-            // 1. What was given. The photo first: one that can't be read ends the call before anything is spent.
-            const photo = v.image ? await pictureOf(v.image, { fetchImpl, targetGuard, signal }) : null;
-            const page = v.url && !blocked.contents ? await part('read', () => contents({ ...readBody(v), ...(limit < Infinity ? { max_cost_usd: spare() } : {}) }, ctx)) : null;
+            // 1. What was given. The photo first: one that can't be read ends the call before anything is spent. A photo's address
+            // that has not answered by the time limit is stopped like a step (12-25, the review: it was told only the caller's
+            // signal, so a hanging host held the caller to nginx's 504), and the answer says so; nothing starts after it.
+            const photo = !v.image ? null : timeUp() ? noTime('photo') : await (async () => {
+                const t0 = now();
+                try { return await pictureOf(v.image, { fetchImpl, targetGuard, signal: work }); } catch (err) {
+                    if (!byLimit()) throw err;   // the caller left, or the photo is no photo: as before
+                    ranOut = true;
+                    steps.push({ step: 'photo', status: 'error', reason: 'time', time_ms: now() - t0 });
+                    gaps.push('The photo\'s address did not answer in time, so the photo was not looked at.');
+                    return null;
+                }
+            })();
+            const page = !v.url || blocked.contents ? null : timeUp() ? noTime('read')
+                : await part('read', () => contents({ ...readBody(v), ...(limit < Infinity ? { max_cost_usd: spare() } : {}) }, ctx));
             // The page is where the link led: a .ca link that redirects to a US shop is the US shop's page, its "$" no Canadian price.
             const read0 = page && page.results && page.results[0] && { ...page.results[0], url: page.results[0].final_url || page.results[0].url };
             if (read0 && unread(read0)) steps.push({ step: 'source', status: 'left_out', reason: 'unread' });   // read "ok", and holds only a wall
@@ -334,7 +357,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             }) : null;
             const seen = look ? { recognised: look.recognised === true && Boolean(line(look.name)), name: line(look.name) || null, kind: line(look.kind, 60) || null, maker: line(look.maker, 120) || null,
                 words: (look.words_seen || []).map((w) => line(w)).filter(Boolean), confidence: look.confidence || 'low', why: line(look.why, 300) || null } : null;
-            if (v.image && !seen) gaps.push('The photo could not be read just now: no model that keeps nothing of it answered.');
+            if (v.image && photo && !seen) gaps.push('The photo could not be read just now: no model that keeps nothing of it answered.');
             if (seen && !seen.recognised) gaps.push(`Nothing in the photo could be named${seen.why ? `: ${seen.why}` : '.'}`);
             // A link that was not read: nothing is guessed from the site's name. With nothing else given, nothing is searched.
             if (v.url && !blocked.contents && !given) gaps.unshift((seen && seen.recognised) || v.q ? LINK_GAP : POST_GAP);
