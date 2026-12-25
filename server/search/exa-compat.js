@@ -64,7 +64,7 @@ function searchBody(b, w, { similar = false } = {}) {
     if (similar) {
         if (typeof b.url !== 'string' || !/^https?:\/\//i.test(b.url)) throw bad('url must be a web address');
         out.similar_to = b.url.replace(/^http:/i, 'https:');
-        if (b.excludeSourceDomain) { try { out.exclude_domains = [new URL(out.similar_to).hostname.replace(/^www\./, '')]; } catch { /* checked above */ } }
+        if (b.excludeSourceDomain) { try { out.exclude_domains = [new URL(out.similar_to).hostname.replace(/\.$/, '').replace(/^www\./, '')]; } catch { /* checked above */ } }
     } else {
         if (typeof b.query !== 'string' || !b.query.trim()) throw bad('query is required');
         if (b.query.length > 500) throw bad('query must be at most 500 characters here');
