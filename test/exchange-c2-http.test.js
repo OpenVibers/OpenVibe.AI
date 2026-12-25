@@ -280,6 +280,24 @@ const { boot, token, ALL } = require('./helpers');
         assert.deepEqual([privateRun.candidates, privateRun.excluded], [[sealed], [{ ...open, reason: 'preset.data_policy' }]], 'data_policy private: only the offer that keeps nothing');
         const privatePin = await previewOf({ model: 'open-fixture/open-model', data_policy: 'private' });
         assert.deepEqual([privatePin.candidates, privatePin.empty_reason], [[], 'provider_policy'], 'a pin no private offer serves is the run\'s refusal');
+        // An app key's saved default preset is the floor its owner set (runs.js, #1145): the request's data_policy may make
+        // it stricter, never weaker, so a strict key's preview asked as community still lists only what its run may use.
+        const keyPresets = require('../server/exchange/presets').createPresets({ db: h.db });
+        const keyOwner = { type: 'project', id: PRJ };
+        h.config.govern.enabled = true;
+        try {
+            await keyPresets.put({ owner: keyOwner, name: 'default', policy: { data_policy: 'private' } });
+            for (const data_policy of [undefined, 'community', 'anonymized', 'private']) {
+                const held = await appPreview('production', { model: 'openvibe/auto', provider: {}, data_policy });
+                assert.deepEqual([held.candidates, held.excluded], [[sealed], [{ ...open, reason: 'preset.data_policy' }]], `a strict key asked as ${data_policy}: its default holds`);
+            }
+            await keyPresets.put({ owner: keyOwner, name: 'default', policy: { data_policy: 'community' } });
+            assert.deepEqual((await appPreview('production', { model: 'openvibe/auto', provider: {} })).candidates, both, 'a community key default');
+            assert.deepEqual((await appPreview('production', { model: 'openvibe/auto', provider: {}, data_policy: 'private' })).candidates, [sealed], 'a request may make the key\'s default stricter');
+        } finally {
+            h.config.govern.enabled = false;
+            await keyPresets.remove({ owner: keyOwner, name: 'default' });
+        }
         // A routing preset and a top-level max_price are the run's rules too.
         assert.deepEqual((await previewOf({ model: 'openvibe/auto', provider: {}, preset: 'private' })).candidates, [sealed], 'the built-in private preset');
         const capped = await previewOf({ model: 'openvibe/auto', provider: {}, max_price: 2 });

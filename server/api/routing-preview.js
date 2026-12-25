@@ -2,7 +2,7 @@
 const express = require('express');
 const { CAPS } = require('../auth');
 const { request, selectGroups, eligibleOffers, takesCompatRouting, DYNAMIC } = require('../exchange/compat-routing');
-const { resolveRequest, normalizePolicy, withCallerDataPolicy } = require('../exchange/presets');
+const { resolveRequest, normalizePolicy, withCallerDataPolicy, DEFAULT_PRESET } = require('../exchange/presets');
 const { applyConstraints } = require('../exchange/constraints');
 const { createCompatPresets } = require('../exchange/compat-presets');
 const tier = require('../policy/tier');
@@ -63,7 +63,9 @@ function routingPreview({ auth, registry, pool, config = {}, presets = null, db 
                 // The preset's rules and the caller's own data_policy, as runs.js keeps them for the router.
                 let presetPolicy;
                 try {
-                    presetPolicy = withCallerDataPolicy(preset ? normalizePolicy(preset.policy || {}) : null, b.data_policy);
+                    // An app key's saved default is the floor its owner set, as at the run (runs.js, #1145).
+                    const keyDefault = Boolean(preset && req.principal && req.principal.kind === 'app' && preset.name === DEFAULT_PRESET);
+                    presetPolicy = withCallerDataPolicy(preset ? normalizePolicy(preset.policy || {}) : null, b.data_policy, { keyDefault });
                 } catch (err) {
                     throw err && err.status === 422 ? new AiError(400, err.code, err.detail || err.message) : err;
                 }
