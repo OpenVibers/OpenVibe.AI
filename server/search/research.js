@@ -173,13 +173,15 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
     }
     /**
      * The key's hold for this run: the one its row keeps (after a restart), or a new one for what is left (a run saved
-     * before holds were kept has none). A key revoked or expired meanwhile, or a hold the key refuses, throws, and the run
-     * ends with that error before any further search; a run ended meanwhile stops.
+     * before holds were kept has none). A key revoked or expired meanwhile (checked before every step, held here or not), or
+     * a hold the key refuses, throws, and the run ends with that error before any further search; a run ended meanwhile stops.
      */
     async function ensureHold(r) {
-        if (!r.key_id || !keys || holds.has(r.id) || Number(r.max_cost_usd) <= 0) return;
+        if (!r.key_id || !keys || Number(r.max_cost_usd) <= 0) return;
+        const revoked = () => new AiError(401, 'token.invalid', 'The Exchange key that pays for this run is revoked, expired or gone');
+        if (holds.has(r.id)) { if (!(await keys.active(r.key_id))) throw revoked(); return; }
         const kept = r.hold ? await keys.resume(json(r.hold, null)) : null;
-        if (!(await keys.active(r.key_id))) throw new AiError(401, 'token.invalid', 'The Exchange key that pays for this run is revoked, expired or gone');
+        if (!(await keys.active(r.key_id))) throw revoked();
         if (kept) {
             // Still open and still holding: a cancel while it was taken up again has settled it, and the run stops.
             if (!(await db.prepare(`UPDATE search_research SET updated_at = ? WHERE id = ? AND status IN (${OPEN_SQL}) AND hold IS NOT NULL RETURNING id`).get(iso(now()), r.id))) throw stopped();

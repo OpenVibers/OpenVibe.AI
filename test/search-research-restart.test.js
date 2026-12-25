@@ -138,6 +138,26 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
         assert.equal(paid, 0, 'no paid search without a hold');
         assert.deepEqual(await monthOf(keyF.id), { spent: 1, reserved: 0 }, 'nothing held, nothing charged');
         ok('a run saved before: a new hold for what is left; on a full cap it ends with an error');
+
+        // The key revoked, or expired, between two steps in the same process (no restart): the next step searches nothing
+        // paid and the run ends with an error; the hold held here settles at what was spent before.
+        for (const [who, end] of [['G', (k) => keys.revoke(owner('G'), k.id)], ['H', (k) => db.prepare('UPDATE exchange_api_keys SET expires_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), k.id)]]) {
+            const key = await keyFor(owner(who));
+            const proc = boot();
+            const g = await proc.create(owner(who), ask, { keyId: key.id });
+            await proc.tick();   // planning, on the key: the hold is held here
+            const spentG = (await proc.get(owner(who), g.id)).cost_usd;
+            await end(key);
+            paid = 0;
+            await proc.drain();
+            const endG = await proc.get(owner(who), g.id);
+            assert.equal(endG.status, 'error', JSON.stringify(endG));
+            assert.match(endG.error, /revoked, expired or gone/);
+            assert.equal(paid, 0, 'no paid search after the key was revoked or expired');
+            const mG = await monthOf(key.id);
+            assert.ok(near(mG.reserved, 0) && near(mG.spent, spentG), `settled at what was spent before (${JSON.stringify(mG)} / ${spentG})`);
+        }
+        ok('a key revoked or expired while its run goes on (no restart) ends the run before any further paid search');
     } finally { await dbh.close(); }
     console.log(`search research restart: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });
