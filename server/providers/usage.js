@@ -130,9 +130,24 @@ function openAiCompatibleUsage(u = {}, { baseUrl = '' } = {}) {
     if (u && (u.prompt_cache_hit_tokens !== undefined || u.prompt_cache_miss_tokens !== undefined)) return deepSeekUsage(u);
     const out = openAiUsage(u);
     if (GOOGLE.test(baseUrl)) out.reasoning += Math.max(0, num(u && u.total_tokens) - out.input - out.output - out.reasoning);
+    const reported = OPENROUTER.test(baseUrl) ? openRouterCost(u) : null;
+    if (reported != null) out.reported_usd = reported;
     return out;
 }
 const GOOGLE = /^https:\/\/[a-z0-9.-]*\.googleapis\.com(?:[:/]|$)/i;
+const OPENROUTER = /^https:\/\/(?:[a-z0-9-]+\.)?openrouter\.ai(?:[:/]|$)/i;
+const usd = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
+/**
+ * What OpenRouter says an answer cost, in USD (its credits are dollars): usage.cost, plus what a provider key the person
+ * linked there charged on its own (cost_details.upstream_inference_cost). Null when it says nothing usable.
+ */
+function openRouterCost(u = {}) {
+    const cost = usd(u && u.cost);
+    if (cost == null) return null;
+    const upstream = usd(u.cost_details && typeof u.cost_details === 'object' ? u.cost_details.upstream_inference_cost : null);
+    return cost + (upstream || 0);
+}
 
 /**
  * Two answers of one attempt as one bill (an adapter that asks again with more room): every count added, so the first
@@ -145,6 +160,9 @@ function addUsage(a, b) {
     for (const k of ['input', 'output', 'reasoning', 'cached', 'cache_write']) out[k] = num(a[k]) + num(b[k]);
     out.cache_write_ttl = b.cache_write_ttl || a.cache_write_ttl || null;
     if (a.estimated || b.estimated) out.estimated = true;
+    // A reported cost covers the whole bill only when both answers reported one; otherwise it is not known.
+    if (usd(a.reported_usd) != null && usd(b.reported_usd) != null) out.reported_usd = a.reported_usd + b.reported_usd;
+    else delete out.reported_usd;
     return out;
 }
 

@@ -153,6 +153,89 @@ t.test('only what is live is listed: a deprecated workflow leaves the list at on
     assert.ok(on.body.creations.some((c) => c.id === 'blog-post'), 'and comes back when active');
 });
 
+/** A read, then the same read with its tag back through fetch() (which adds Cache-Control: no-cache): a 304, no body. */
+async function revalidates(path, { method = 'GET' } = {}) {
+    const first = await request(h.base, 'GET', path, { headers: { Origin: 'https://openvibe.exchange' } });
+    assert.strictEqual(first.status, 200, `${path}: ${first.text.slice(0, 200)}`);
+    const tag = first.headers.get('etag');
+    assert.match(String(tag), /^W\/"[\w-]{27}"$/, `${path} is tagged`);
+    assert.strictEqual(first.headers.get('access-control-expose-headers'), 'ETag', `${path}: a page may read its tag`);
+    const again = await fetch(h.base + path, { method, headers: { 'If-None-Match': tag, Origin: 'https://openvibe.exchange' } });
+    assert.strictEqual(again.status, 304, `${method} ${path} with its own tag`);
+    assert.strictEqual(await again.text(), '', `${path}: a 304 has no body`);
+    assert.strictEqual(again.headers.get('etag'), tag);
+    assert.strictEqual(again.headers.get('cache-control'), 'public, max-age=300');
+    if (method === 'GET') assert.strictEqual(again.headers.get('access-control-allow-origin'), '*', `${path}: the 304 stays open to every origin`);
+    return { first, tag };
+}
+
+t.test('a repeat read of the same list is a 304 although generated_at moves on (plan 238)', async () => {
+    const a = await request(h.base, 'GET', '/api/v1/creations');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const b = await request(h.base, 'GET', '/api/v1/creations');
+    assert.notStrictEqual(a.body.generated_at, b.body.generated_at, 'the clock moved on');
+    assert.strictEqual(a.headers.get('etag'), b.headers.get('etag'), 'and the tag did not');
+    const json = await revalidates('/api/v1/creations');
+    await revalidates('/api/v1/creations', { method: 'HEAD' });
+    const stale = await request(h.base, 'GET', '/api/v1/creations', { headers: { 'If-None-Match': 'W/"not-this-one"' } });
+    assert.strictEqual(stale.status, 200);
+    assert.strictEqual(stale.body.count, json.first.body.count);
+});
+
+t.test('the Markdown twin is tagged without its "as of" time, apart from the JSON', async () => {
+    const a = await request(h.base, 'GET', '/api/v1/creations.md');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const b = await request(h.base, 'GET', '/api/v1/creations.md');
+    assert.notStrictEqual(a.text, b.text, 'the "as of" line moved on');
+    assert.strictEqual(a.headers.get('etag'), b.headers.get('etag'));
+    const md = await revalidates('/api/v1/creations.md');
+    await revalidates('/api/v1/creations.md', { method: 'HEAD' });
+    const byQuery = await revalidates('/api/v1/creations?format=markdown');
+    assert.strictEqual(byQuery.tag, md.tag, 'the query form is the same answer');
+    const json = await request(h.base, 'GET', '/api/v1/creations');
+    assert.notStrictEqual(json.headers.get('etag'), md.tag, 'JSON and Markdown never confirm each other');
+    const stale = await request(h.base, 'GET', '/api/v1/creations.md', { headers: { 'If-None-Match': json.headers.get('etag') } });
+    assert.strictEqual(stale.status, 200);
+    assert.match(stale.text, /^# What AI can make on OpenVibe/m);
+});
+
+t.test('a page on another origin may send If-None-Match: the preflight allows it', async () => {
+    const r = await request(h.base, 'OPTIONS', '/api/v1/creations.md', { headers: { Origin: 'https://openvibe.exchange', 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'if-none-match' } });
+    assert.strictEqual(r.status, 204);
+    assert.ok((r.headers.get('access-control-allow-headers') || '').toLowerCase().split(/,\s*/).includes('if-none-match'));
+});
+
+t.test('a list that changed while the reader held its tag is sent again, in both forms', async () => {
+    const json = await request(h.base, 'GET', '/api/v1/creations');
+    const md = await request(h.base, 'GET', '/api/v1/creations.md');
+    const workflow = await h.registry.activeWorkflow('blog.draft_post');
+    await h.registry.setStatus('workflow', 'blog.draft_post', workflow.version, 'deprecated', { actor: 'test' });
+    try {
+        const off = await request(h.base, 'GET', '/api/v1/creations', { headers: { 'If-None-Match': json.headers.get('etag') } });
+        assert.strictEqual(off.status, 200, 'the old tag no longer matches');
+        assert.ok(!off.body.creations.some((c) => c.id === 'blog-post'));
+        const offMd = await request(h.base, 'GET', '/api/v1/creations.md', { headers: { 'If-None-Match': md.headers.get('etag') } });
+        assert.strictEqual(offMd.status, 200);
+        assert.ok(!offMd.text.includes('### Write a blog post'));
+    } finally {
+        await h.registry.setStatus('workflow', 'blog.draft_post', workflow.version, 'active', { actor: 'test' });
+    }
+    const back = await request(h.base, 'GET', '/api/v1/creations', { headers: { 'If-None-Match': json.headers.get('etag') } });
+    assert.strictEqual(back.status, 304, 'the same list again matches the tag the reader holds');
+});
+
+t.test('a failed registry read is an error, never a 304, whatever the reader sends', async () => {
+    const real = h.registry.listWorkflows;
+    h.registry.listWorkflows = async () => { throw new Error('registry down'); };
+    try {
+        for (const path of ['/api/v1/creations', '/api/v1/creations.md']) {
+            const r = await request(h.base, 'GET', path, { headers: { 'If-None-Match': '*' } });
+            assert.strictEqual(r.status, 500, path);
+            assert.strictEqual(r.headers.get('etag'), null, `${path}: an error carries no tag`);
+        }
+    } finally { h.registry.listWorkflows = real; }
+});
+
 t.test('stop', async () => { await h.stop(); });
 
 t.run();

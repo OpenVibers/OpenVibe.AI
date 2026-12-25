@@ -93,7 +93,7 @@ function sameModel(prev, input) {
 }
 
 /** The catalogue's facts that carry the day they were read; seedPoolProviders keeps the newest reading. */
-const DATED_FACTS = Object.freeze(['free_tier', 'privacy', 'data_policy']);
+const DATED_FACTS = Object.freeze(['free_tier', 'privacy', 'data_policy', 'account_training']);
 
 /** A data policy that says nothing: no fact a reader or the router could act on (the catalogue's old placeholder). */
 const statesNothing = (p) => !p || typeof p !== 'object' || (['trains', 'training', 'retention', 'retention_days', 'region', 'anonymized', 'trust']
@@ -130,6 +130,8 @@ function recordOf(p) {
             ...(p.traits ? { traits: p.traits } : {}),
             ...(p.uncensored ? { uncensored: true } : {}),
             ...(p.role ? { role: p.role } : {}),
+            // Our account's side of the company's training switch, with what was seen and the day (account-training.js).
+            ...(p.account_training ? { account_training: p.account_training } : {}),
         },
     };
 }
@@ -268,6 +270,9 @@ async function seedPoolProviders({ registry, actor = 'system', env = process.env
                 const kept = prev.metadata.privacy;
                 if (protocol.privacy && (!kept || (kept.label === protocol.privacy.label && newer(protocol.privacy, kept)))) additions.privacy = protocol.privacy;
             }
+            // Which side of the training switch our account is on is a dated reading too: a newer one reaches a Setup-owned
+            // row (made before this field existed), and a reading the owner recorded later stays.
+            if (protocol.account_training && newer(protocol.account_training, prev.metadata.account_training)) additions.account_training = protocol.account_training;
             if (Object.keys(additions).length) await writeProviderIfMatch(registry, { key: p.key, metadata: { ...prev.metadata, ...additions } }, prev, { actor, origin: prev.origin });
         }
         for (const m of p.models) {
