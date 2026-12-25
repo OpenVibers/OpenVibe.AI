@@ -29,7 +29,21 @@ t.test('another person is not limited by the first person\'s quota', async () =>
     const quotas = createQuotas(h.db, { clock });
     const other = { ...person, actorKey: 'user:usr_01ARZ3NDEKTSV4RRFFQ69G5FBV' };
     const out = await quotas.chargeFiles(other, [{ size: 5 }, { size: 5 }, { size: 5 }, { size: 5 }]);
-    assert.deepEqual(out, { files: 4, file_bytes: 20 });
+    // The result also names the counters it bumped (`counted`), so a run refused later can take them back (quotas.unreserve).
+    assert.deepEqual({ files: out.files, file_bytes: out.file_bytes }, { files: 4, file_bytes: 20 });
+    const actorWindows = out.counted.filter((k) => k.scope_type === 'actor').map((k) => k.scope_id);
+    assert.ok(actorWindows.length > 0 && actorWindows.every((id) => id === other.actorKey), 'only the other person\'s own actor counters are bumped');
+    assert.ok(!(await quotas.counters(other)).some((c) => c.scope_id === person.actorKey), 'the first person\'s quota does not apply to the other person');
+});
+
+t.test('a refused run\'s files are taken back from every counter they were counted on', async () => {
+    const quotas = createQuotas(h.db, { clock });
+    const ctx = { ...person, actorKey: 'user:usr_01ARZ3NDEKTSV4RRFFQ69G5FDV' };
+    const out = await quotas.chargeFiles(ctx, [{ size: 9 }, { size: 3 }]);
+    const day = "SELECT files, file_bytes FROM usage_counters WHERE scope_type = 'actor' AND scope_id = ? AND \"window\" = 'day'";
+    assert.deepEqual(Object.values(await h.db.prepare(day).get(ctx.actorKey)).map(Number), [2, 12]);
+    await quotas.unreserve(null, out);
+    assert.deepEqual(Object.values(await h.db.prepare(day).get(ctx.actorKey)).map(Number), [0, 0]);
 });
 
 t.test('a quota with no file limits still counts files for the window', async () => {
