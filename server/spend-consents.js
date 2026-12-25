@@ -131,14 +131,10 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
             + (SELECT COALESCE(SUM(hold_nano), 0) FROM spend_task_holds h WHERE jti = ? AND ${LIVE}) AS n`).get(String(jti), String(jti), graceStart());
         return row ? BigInt(String(row.n)) : 0n;
     }
-    // chargedNano: what Billing charges for the run when that is known here and may be more than its logged cost (a paid
-    // stream stopped or broken part way is charged what it streamed, which no answered request logged): the larger counts.
-    async function addTaskSpend(jti, subject, service, costUsd, { chargedNano = 0n } = {}) {
+    async function addTaskSpend(jti, subject, service, costUsd) {
         const cost = Number(costUsd);
-        const charged = typeof chargedNano === 'bigint' && chargedNano > 0n ? chargedNano : 0n;
-        if (!jti || !SUBJECT_RE.test(String(subject || '')) || !(cost > 0 || charged > 0n)) return;
-        const logged = cost > 0 ? BigInt(Math.ceil(cost * MARGIN * 1e9)) : 0n;
-        const nano = charged > logged ? charged : logged;
+        if (!jti || !SUBJECT_RE.test(String(subject || '')) || !(cost > 0)) return;
+        const nano = BigInt(Math.ceil(cost * MARGIN * 1e9));
         const now = new Date(clock.now()).toISOString();
         const ref = await taskRefOf(jti);
         await db.prepare(`INSERT INTO spend_task_spend (jti, subject, service, spent_nano, updated_at, task_ref) VALUES (?, ?, ?, ?, ?, ?)
@@ -199,13 +195,13 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
     }
 
     /**
-     * The run ended: its hold becomes what it really spent (nothing, for a run that spent nothing), and at least what Billing
-     * is charging for it (chargedNano). Once only: a run whose
-     * hold is already settled adds nothing again, unless `held: false` (an answered run stored before holds existed).
+     * The run ended: its hold becomes what it really spent (nothing, for a run that spent nothing; for a run that broke,
+     * runs.js passes what Billing charged when that is more than its logged cost). Once only: a run whose hold is already
+     * settled adds nothing again, unless `held: false` (a run stored before holds existed, counted once by its caller).
      */
-    async function settle(runId, jti, subject, service, costUsd, { held = true, chargedNano = 0n } = {}) {
+    async function settle(runId, jti, subject, service, costUsd, { held = true } = {}) {
         const gone = await db.prepare('DELETE FROM spend_task_holds WHERE run_id = ? RETURNING run_id').all(String(runId));
-        if (gone.length || !held) await addTaskSpend(jti, subject, service, costUsd, { chargedNano });
+        if (gone.length || !held) await addTaskSpend(jti, subject, service, costUsd);
     }
 
     /**

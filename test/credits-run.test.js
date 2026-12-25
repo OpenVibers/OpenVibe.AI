@@ -1183,6 +1183,118 @@ t.test('a paid run the restart failed counts what it spent and holds nothing mor
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+// 12-24: a run their yes paid for that is cancelled after it streamed (the service may cancel its own run) is charged for
+// what it used, and that charge goes on the task and day totals, so the next run of the task gets only the rest of the cap.
+t.test('a paid run cancelled after streaming counts on the task cap: the next run gets only the rest', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('slow');
+    const h = await bootWith(billing);
+    const svc = token('live', ALL);
+    const jti = JSON.parse(Buffer.from(svc.split('.')[1], 'base64url').toString()).jti;
+    const CAP = 500000000n;   // 50 Vibes
+    const controller = new AbortController();
+    let reader = null;
+    try {
+        await seed(h, up, { cost: { in_per_mtok: 100, out_per_mtok: 1000 } });
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 50 } })).status, 200);
+        const res = await fetch(`${h.base}/v1/chat/completions`, { method: 'POST', signal: controller.signal,
+            headers: { Authorization: `Bearer ${svc}`, 'Content-Type': 'application/json', 'x-openvibe-pay': 'person' },
+            body: JSON.stringify({ stream: true, max_tokens: 4096, messages: [{ role: 'user', content: 'stream please' }], x_openvibe: { on_behalf_of: { type: 'user', id: PERSON } } }) });
+        assert.strictEqual(res.status, 200, await (res.status === 200 ? Promise.resolve('') : res.text()));
+        const runId = res.headers.get('x-openvibe-run-id');
+        reader = res.body.getReader();
+        let got = '';
+        while (!/the upstream/.test(got)) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            got += Buffer.from(value).toString();
+        }
+        assert.match(got, /the upstream/, `the stream went on before the cancel: ${got.slice(0, 300)}`);
+        const firstHold = billing.calls.filter((c) => c.path === '/internal/credits/holds')[0];
+        assert.deepStrictEqual(firstHold.body.subject, { type: 'user', id: PERSON }, 'their Balance pays');
+        const first = BigInt(firstHold.body.max_nano_usd);
+        assert.ok(first <= CAP && first > CAP - 2000000n, `the first run may hold the whole cap (${first})`);
+        const cancelled = await request(h.base, 'POST', `/api/v1/runs/${runId}/cancel`, { tok: svc });
+        assert.ok(cancelled.status < 300, cancelled.text);
+        await reader.cancel().catch(() => {});
+        let spent = 0n;
+        for (let i = 0; i < 500 && spent === 0n; i++) {
+            await new Promise((r) => setTimeout(r, 20));
+            spent = await h.spendConsents.taskSpent(jti, PERSON);
+        }
+        assert.strictEqual(billing.settlements.size, 1, 'the cancelled run was charged for what it used');
+        const charge = BigInt([...billing.settlements.values()][0].charge_nano_usd);
+        assert.ok(charge > 0n, 'a charge for the streamed output');
+        assert.ok(spent >= charge, `the task total grew by at least the charge (${spent} for ${charge})`);
+        assert.ok(spent < CAP, `still under the cap (${spent})`);
+        assert.strictEqual(await h.spendConsents.daySpent(PERSON, 'live'), spent, 'and so did the day total');
+
+        // The next run of the same task may hold only what is left of the cap.
+        up.kind = 'ok';
+        const next = await chat(h, { tok: svc, headers: { 'x-openvibe-pay': 'person' }, body: { max_tokens: 4096, x_openvibe: { on_behalf_of: { type: 'user', id: PERSON } } } });
+        assert.strictEqual(next.status, 200, next.text);
+        const secondHold = billing.calls.filter((c) => c.path === '/internal/credits/holds')[1];
+        const second = BigInt(secondHold.body.max_nano_usd);
+        assert.ok(first > CAP - spent, `the cancelled run spent more than a rounding of the cap (${spent})`);
+        assert.ok(second <= CAP - spent && second > 0n, `only the rest of the cap: held ${second}, ${CAP - spent} left`);
+        // Once the task has spent the cap, the next run is refused before any hold.
+        await h.db.prepare('UPDATE spend_task_spend SET spent_nano = ? WHERE jti = ?').run(String(CAP), jti);
+        const holdsBefore = billing.calls.filter((c) => c.path === '/internal/credits/holds').length;
+        const capped = await chat(h, { tok: svc, headers: { 'x-openvibe-pay': 'person' }, body: { x_openvibe: { on_behalf_of: { type: 'user', id: PERSON } } } });
+        assert.strictEqual(capped.status, 402, capped.text);
+        assert.strictEqual(capped.body.error.code, 'ai.task_cap_reached');
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, holdsBefore);
+    } finally {
+        controller.abort();
+        if (reader) await reader.cancel().catch(() => {});
+        await up.close();
+        const inflight = [...h.runs.inflight.values()];
+        for (const entry of inflight) {
+            entry.controller.abort();
+            if (typeof entry.release === 'function') entry.release();
+        }
+        await Promise.allSettled(inflight.map((entry) => entry.promise));
+        await billing.close();
+    }
+});
+
+// The run is counted once: a step that breaks after the answer was counted sends the run down the failure path, which must
+// not count it again.
+t.test('a paid run counted on its task is not counted again when a later step breaks', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    const svc = token('live', ALL);
+    const jti = JSON.parse(Buffer.from(svc.split('.')[1], 'base64url').toString()).jti;
+    const settle = h.spendConsents.settle;
+    const account = h.quotas.account;
+    const settles = [];
+    let broke = 0;
+    try {
+        await seed(h, up);
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: userToken('openvibe.ai'), body: { task_cap_vibes: 50 } })).status, 200);
+        // The success path counts the run in the commit of its end (its hold becomes what it spent), then a step after that
+        // count throws, which sends the run down the failure path.
+        h.spendConsents.settle = (...args) => { settles.push(args[4]); return settle(...args); };
+        h.quotas.account = (...args) => {
+            if (broke++ === 0) throw new Error('a step after the count broke');
+            return account(...args);
+        };
+        const r = await chat(h, { tok: svc, headers: { 'x-openvibe-pay': 'person' }, body: { x_openvibe: { on_behalf_of: { type: 'user', id: PERSON } } } });
+        assert.strictEqual(r.status, 200, r.text);
+        const id = runIdOf(r);
+        const entry = h.runs.inflight.get(id);
+        if (entry) await entry.promise;
+        assert.ok(broke >= 1, 'the step after the count did break');
+        assert.strictEqual(billing.settlements.size, 1);
+        assert.strictEqual(settles.length, 1, `counted once (${JSON.stringify(settles)})`);
+        const { cost_usd: cost } = await h.db.prepare('SELECT cost_usd FROM runs WHERE id = ?').get(id);
+        assert.ok(Number(cost) > 0, 'the run cost something');
+        assert.strictEqual(await h.spendConsents.taskSpent(jti, PERSON), BigInt(Math.ceil(Number(cost) * 1.05 * 1e9)), 'its cost once, with the margin');
+    } finally { h.spendConsents.settle = settle; h.quotas.account = account; await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('with Credits off for them a yes never charges', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');
