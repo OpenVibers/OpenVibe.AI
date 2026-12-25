@@ -11,6 +11,7 @@
 //   - a URL that Media does not host is refused before a run is made
 //   - a video Media may not read: Media decides, and the run fails with that reason
 //   - the price: per minute of video and per depth
+//   - the cost: every speech-to-text window and every try of a frame asked again is in the run's cost
 //   - a real run on the real ffprobe and ffmpeg (skipped without them)
 //
 // No test reaches the internet: the model that reads the frames and writes the analysis is a local HTTP
@@ -191,6 +192,60 @@ t.test('the price: per minute of video and per depth', async () => {
         const short = await request(h.base, 'POST', '/api/v1/video-analyses', { tok, body: { url: media.url + '/video.mp4', depth: 'quick', duration_s: 5 } });
         assert.strictEqual(short.body.price_usd, byDepth.quick.price_usd_min, 'a short video pays the floor');
     } finally { await h.stop(); await media.close(); await seam.close(); }
+});
+
+t.test('the cost: every speech-to-text window and every try of a retried frame is on the run and its receipt', async () => {
+    const media = await mediaServer();
+    const seam = await modelSeam();
+    // 60 s of video, read in two 30 s speech windows; frames at 0, 10 and 30 s.
+    const tools = fakeTools({ duration: 60, cuts: [10] });
+    const h = await service({ tools, media, seam, env: { AI_VIDEO_ANALYSIS_STT_WINDOW_SEC: '30' } });
+    // A stub upstream behind the provider pool's contract: each attempt is logged with what it cost, and the
+    // answer carries that cost. The second frame (10 s) answers badly once; the third (30 s) answers badly twice.
+    const realExecute = h.pool.execute;
+    const PRICE = { transcribe: 0.0125, frame: 0.002, analyse: 0.03 };
+    const bad = new Map([['2', 1], ['3', 2]]);
+    h.pool.execute = async (route, operation, req, ctx = {}) => {
+        const prompt = operation === 'chat' ? allText({ system: (req.system || []).map((x) => x.text), messages: req.messages }) : '';
+        const kind = operation === 'transcribe' ? 'transcribe' : (prompt.includes('describe one frame') ? 'frame' : 'analyse');
+        const usage = { input: kind === 'transcribe' ? 0 : 100, output: kind === 'transcribe' ? 0 : 20 };
+        const cost = PRICE[kind];
+        if (ctx.logRequest) await ctx.logRequest({ operation, provider_key: 'paid-stub', model_key: kind + '-model', route_key: route.key, status: 'ok', tokens_in: usage.input, tokens_out: usage.output, cost_usd: cost });
+        let result;
+        if (kind === 'transcribe') {
+            result = { language: 'en', text: 'hello there', segments: [{ start: 1, end: 2, text: 'hello there' }] };
+        } else if (kind === 'frame') {
+            const at = (prompt.match(/This is frame (\d+) of/) || [])[1];
+            const left = bad.get(at) || 0;
+            if (left > 0) { bad.set(at, left - 1); result = { text: 'not json at all' }; }
+            else result = { json: { caption: 'A desk with a keyboard.', text: 'README.md', people: [], objects: [], places: [], explicit: 'fine' } };
+        } else {
+            result = { json: { summary: 'A README is edited.', chapters: [{ start: 0, end: 30, title: 'The README' }], entities: [], tags: ['readme'] } };
+        }
+        return { result, provider: 'paid-stub', model: kind + '-model', usage, cost, synthetic: false };
+    };
+    try {
+        const created = await request(h.base, 'POST', '/api/v1/video-analyses', { tok, body: { url: media.url + '/video.mp4', depth: 'quick' } });
+        assert.strictEqual(created.status, 202, created.text.slice(0, 300));
+        const id = created.body.video_analysis.id;
+        const state = await waitFor(h.base, id);
+        assert.strictEqual(state.status, 'succeeded', JSON.stringify(state.error));
+        assert.ok(state.gaps.some((g) => g.includes('30 s could not be read')), 'the frame that answered badly twice is a named gap: ' + JSON.stringify(state.gaps));
+        const out = (await request(h.base, 'GET', '/api/v1/video-analyses/' + id, { tok })).body.video_analysis.report;
+        assert.ok(schemas.validate(REPORT, out).valid, 'the report still matches ai.video-analysis@1');
+        const attempts = await h.db.prepare('SELECT operation, cost_usd, tokens_in, tokens_out FROM requests WHERE run_id = ?').all(id);
+        const round = (n) => Math.round(Number(n) * 1e6) / 1e6;
+        const sum = round(attempts.reduce((n, a) => n + Number(a.cost_usd), 0));
+        assert.strictEqual(attempts.filter((a) => a.operation === 'transcribe').length, 2, 'two speech-to-text windows');
+        assert.strictEqual(attempts.filter((a) => a.operation === 'chat').length, 3 + 2 + 1, 'three frames, two asked again, one analysis');
+        assert.strictEqual(sum, round(2 * PRICE.transcribe + 5 * PRICE.frame + PRICE.analyse));
+        assert.strictEqual(round(out.receipt.cost_usd), sum, 'the receipt counts every provider attempt');
+        const run = await h.db.prepare('SELECT cost_usd, tokens_in, tokens_out FROM runs WHERE id = ?').get(id);
+        assert.strictEqual(round(run.cost_usd), sum, 'the run (and so its settlement) counts every provider attempt');
+        assert.strictEqual(Number(run.tokens_in), attempts.reduce((n, a) => n + Number(a.tokens_in), 0), 'and every attempt\'s tokens');
+        assert.strictEqual(round(out.receipt.steps.find((s) => s.key === 'transcript').cost_usd), round(2 * PRICE.transcribe), 'the transcript step says what it cost');
+        assert.strictEqual(round(out.receipt.steps.reduce((n, s) => n + (s.cost_usd || 0), 0)), sum, 'the steps add up to the total');
+    } finally { h.pool.execute = realExecute; await h.stop(); await media.close(); await seam.close(); }
 });
 
 t.test('a URL that Media does not host is refused before a run is made', async () => {
