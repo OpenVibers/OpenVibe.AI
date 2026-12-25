@@ -10,6 +10,7 @@ const { runsRouter } = require('./api/runs');
 const { actionsRouter } = require('./api/actions');
 const { AiError, sendError, providerSecret } = require('./util');
 const creations = require('./creations');
+const { conditional, notModified, tagOf } = require('./conditional');
 const home = require('./home');
 const openapi = require('./openapi');
 const { adminRouter } = require('./api/admin');
@@ -59,10 +60,12 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
         if (openCorsPaths.has(req.path)) {
             if (req.method !== 'GET' && req.method !== 'OPTIONS') return next();
             res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Access-Control-Expose-Headers', 'ETag');
             res.vary('Origin');
             if (req.method === 'OPTIONS') {
                 res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-                res.setHeader('Access-Control-Allow-Headers', 'Accept');
+                // If-None-Match is not a safelisted header: a page revalidating its copy asks for it first.
+                res.setHeader('Access-Control-Allow-Headers', 'Accept, If-None-Match');
                 res.setHeader('Access-Control-Max-Age', '600');
                 return res.sendStatus(204);
             }
@@ -119,15 +122,20 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
         const [workflows, tasks] = await Promise.all([registry.listWorkflows(), choices ? choices.tasks() : []]);
         return creations.catalogue({ workflows, tasks });
     }
-    const sendCreations = (markdown) => async (req, res, next) => {
+    // Both answers are tagged over what they say, never over when they were made (plan 238): a reader who
+    // sends the tag back gets a 304 with no body, so polling an unchanged list moves nothing.
+    const sendCreations = (markdown) => [conditional(), async (req, res, next) => {
         try {
             const list = await creationList();
             const generatedAt = new Date(clock.now()).toISOString();
             res.setHeader('Cache-Control', 'public, max-age=300');
-            if (markdown || req.query.format === 'markdown') return res.set('Content-Type', 'text/markdown; charset=utf-8').send(creations.renderMarkdown(list, { generatedAt }));
+            if (markdown || req.query.format === 'markdown') {
+                if (notModified(req, res, tagOf(creations.renderMarkdown(list)))) return;
+                return res.set('Content-Type', 'text/markdown; charset=utf-8').send(creations.renderMarkdown(list, { generatedAt }));
+            }
             return res.json({ creations: list, count: list.length, generated_at: generatedAt });
         } catch (err) { next(err); }
-    };
+    }];
     app.get('/api/v1/creations', sendCreations(false));
     app.get('/api/v1/creations.md', sendCreations(true));
     // The AI companies OpenVibe sends work to now (server/companies.js): public, cached for five minutes, read by
@@ -171,7 +179,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     app.use(require('./api/exchange').exchangeRouter({ config, db, registry, pool, quotas, env, clock, presets, receipts, auth, log, ownEndpoints, fetchImpl, share, modelSync }));
     if (modelDiscovery) app.use(require('./api/model-spots').modelSpotsRouter({ discovery: modelDiscovery, auth, registry, log }));
     // What is left on each provider account, read live where the provider publishes it (plan §AB.21): the owner's Setup.
-    const providerBalances = require('./providers/balances').createProviderBalances({ registry, fetchImpl, clock, env, log });
+    const providerBalances = require('./providers/balances').createProviderBalances({ registry, creditGrants, vault,
+        estimateMaxAgeMs: 2 * ((config.balance && config.balance.intervalMs) || 60 * 60 * 1000), fetchImpl, clock, env, log });
     app.get('/api/v1/admin/console/provider-balances', auth.requireCap(CAPS.configManage), async (req, res) => {
         try { res.set('Cache-Control', 'no-store').json({ providers: await providerBalances.list() }); }
         catch (err) { sendError(res, err, req.ov, log); }
@@ -277,10 +286,13 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
                     const provider = await registry.getProvider(key.slice(0, -4));
                     if (!provider || provider.kind === 'stub' || provider.kind === 'whisper' || provider.auth_mode === 'none') return null;
                     const own = require('./vault').get(provider.key);
-                    if (own) return { value: own, source: 'vault', provider };
+                    // Which saved revision the test sends, whether the Setup value opened, a staged change and availability.
+                    const keyState = await ownerInputs.providerKeyState({ store: settings.providerKeys.store, key, provider, own, pool, registry });
+                    const name = provider.display_name || provider.key;
+                    if (own) return { value: own, source: 'vault', provider, keyState, name };
                     const ref = /^env:([A-Z][A-Z0-9_]{0,63})$/.exec(String(provider.secret_ref || ''));
                     const value = providerSecret(provider, env);
-                    return { value, source: value ? (ref ? 'env' : 'vault') : null, env: ref ? ref[1] : null, provider };
+                    return { value, source: value ? (ref ? 'env' : 'vault') : null, env: ref ? ref[1] : null, provider, keyState, name };
                 }
                 // The GPU marketplaces and the server hosts: one key per host, with the other fields of the
                 // same row (a consumer key, a region, an organization) the host asks for.
@@ -352,7 +364,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // The cover kit (server/covers/, 12-11): a cover from a post's screenshots and words, in OpenVibe's house look.
     app.use(require('./covers/routes').coverRoutes({ runs, auth, config, log }));
     // The OpenAI-compatible endpoint (POST /v1/chat/completions, GET /v1/models): runs of ai.complete.
-    app.use(require('./api/routing-preview').routingPreview({ auth, registry, log }));
+    app.use(require('./api/routing-preview').routingPreview({ auth, registry, pool, config, presets, db, log }));
     app.use(require('./api/openai').openaiRouter({ runs, auth, config, registry, presets, receipts, db, log }));
     // The Anthropic-compatible endpoint (POST /v1/messages, GET /v1/models): runs of ai.messages (Codes C3).
     app.use(require('./api/messages').messagesRouter({ runs, auth, config, registry, presets, receipts, db, log }));
@@ -412,14 +424,28 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // and no API path is ever redirected. The site's page list, price page, update log, legal pages and
     // crawl artifacts moved with it.
     const EXCHANGE = config.exchangeUrl;
-    const moved = (to) => (_req, res) => res.redirect(301, `${EXCHANGE}${to}`);
+    // A moved address keeps its query, and an old page asked for as Markdown (?format=markdown or Accept: text/markdown,
+    // the twin forms it answered before the move) goes to its Exchange twin, not to the HTML page.
+    const queryOf = (req) => (req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '');
+    // Accept counts only when the client prefers Markdown to HTML, as Exchange decides it (server/app.js there): a
+    // refusal (text/markdown;q=0) or a lower weight than HTML (text/html, text/markdown;q=0.1) gets the HTML page.
+    const wantsTwin = (req) => req.query.format === 'markdown' || Boolean(req.get('accept') && req.accepts(['text/html', 'text/markdown']) === 'text/markdown');
+    const moved = (to, twin) => (req, res) => {
+        if (twin) res.vary('Accept');
+        res.redirect(301, `${EXCHANGE}${twin && wantsTwin(req) ? twin : to}${queryOf(req)}`);
+    };
     app.get('/', (req, res) => {
         res.vary('Accept');
-        const html = req.accepts(['text/plain', 'text/html']) === 'text/html';
-        const markdown = req.query.format === 'markdown' || /text\/markdown/i.test(String(req.get('accept') || ''));
+        // The home has three answers, so the three formats are weighed together: a separate HTML-against-Markdown
+        // comparison let a wildcard pick Markdown for a client that put text/plain first and refused HTML
+        // (text/plain, text/html;q=0, */*;q=0.1). On a tie the curl index wins, so */* stays plain text; ?format=markdown
+        // still overrides Accept.
+        const pick = req.accepts(['text/plain', 'text/html', 'text/markdown']);
+        const markdown = req.query.format === 'markdown' || pick === 'text/markdown';
+        const html = !markdown && pick === 'text/html';
         if (html || markdown) {
             res.set('Cache-Control', 'public, max-age=300');
-            return res.redirect(301, markdown ? `${EXCHANGE}/index.md` : `${EXCHANGE}/`);
+            return res.redirect(301, `${EXCHANGE}${markdown ? '/index.md' : '/'}${queryOf(req)}`);
         }
         res.type('text/plain').send([
             'OpenVibe.AI: providers, models, routing, versioned prompt templates and workflows, runs, citations, scoped cache, quotas and audit.',
@@ -448,8 +474,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
         ].join('\n'));
     });
     // The exact page map. A Markdown twin points at its Exchange twin, not at the HTML page.
-    app.get('/stats', moved('/models'));
-    app.get('/updates', moved('/status'));
+    app.get('/stats', moved('/models', '/models.md'));
+    app.get('/updates', moved('/status', '/status.md'));
     app.get('/index.md', moved('/index.md'));
     app.get('/stats.md', moved('/models.md'));
     app.get('/updates.md', moved('/status.md'));
@@ -464,10 +490,11 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // A browser asking for a page that is not here goes to the same path on Exchange: the human site moved, so a
     // stale link lands on the page of that name, and a page that never existed is Exchange's honest 404 (11-12: sending
     // every miss to the home was a soft 404 the release browser check failed on). An API or session path still answers
-    // as it did.
-    const MACHINE_PATH = /^\/(?:api|v1|internal|metrics|shared|release\.json|release-metrics|auth|console|runs|favicon\.ico|robots\.txt)(?:\/|$)/;
+    // as it did (the Gemini /v1beta and Exa /exa API paths included). HEAD is answered as GET is, so a link checker or crawler probing an old address sees the same move.
+    // Case-insensitive, as Express's own routing is: /API/v1/… reaches the API handlers, so a mixed-case miss is an API miss too.
+    const MACHINE_PATH = /^\/(?:api|v1|v1beta|exa|internal|metrics|shared|release\.json|release-metrics|auth|console|runs|favicon\.ico|robots\.txt)(?:\/|$)/i;
     app.use((req, res) => {
-        if (req.method === 'GET' && !MACHINE_PATH.test(req.path) && req.accepts(['application/json', 'text/html']) === 'text/html') {
+        if ((req.method === 'GET' || req.method === 'HEAD') && !MACHINE_PATH.test(req.path) && req.accepts(['application/json', 'text/html']) === 'text/html') {
             return res.redirect(301, `${EXCHANGE}${req.originalUrl.startsWith('/') ? req.originalUrl : '/'}`);
         }
         return http.sendProblem(res, 404, 'ai.not_found', { detail: `no route ${req.method} ${req.path}`, ctx: req.ov });

@@ -133,7 +133,9 @@ async function executeChoice({ execute, registry, poolRates, maxAttempts = 1, ro
             return answer;
         } catch (err) {
             last = err;
-            if (streamed || (ctx.signal && ctx.signal.aborted) || /^policy\./.test(err.code || '') || err.status === 403) throw err;
+            // The person's own daily limit on their key stops the run: the next choice may be one they pay for.
+            if (streamed || (ctx.signal && ctx.signal.aborted) || /^policy\./.test(err.code || '') || err.status === 403
+                || (err.extra && err.extra.quota && err.extra.quota.scope === 'credential')) throw err;
         }
     }
     throw last || new AiError(503, 'choice.unavailable', 'no choice could answer');

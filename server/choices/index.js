@@ -40,9 +40,6 @@ const MAX_COST_USD = 1000;
 const CACHE_MS = 60000;
 
 const built = (model = 'openvibe/auto') => ({ model, source: 'openvibe' });
-const ownerPick = (task, owner, subject) => owner
-    ? (task.kind === 'image' && owner.image_model ? owner.image_model : subject ? owner.signed_in : owner.signed_out)
-    : null;
 
 // The tasks the plan names, seeded once. A service registers its own with POST /api/v1/tasks.
 const SEEDS = [
@@ -354,7 +351,8 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         if (['owner', 'category', 'builtin'].includes(resolved.why)) return resolved.choice;
         const t = resolved.task;
         const owner = (await defaults())[t.name];
-        return ownerPick(t, owner, subject) || await categoryChoice(t) || t.default;
+        const fromOwner = owner && (t.kind === 'image' && owner.image_model ? owner.image_model : subject ? owner.signed_in : owner.signed_out);
+        return fromOwner || await categoryChoice(t) || t.default;
     }
 
     async function taskQuality(name, knownTask, workflow) {
@@ -421,7 +419,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
         const saved = subject ? await db.prepare('SELECT choice FROM ai_task_choices WHERE subject = ? AND task = ?').get(subject, name) : null;
         const prefs = subject && preferences ? await preferences.get(subject) : null;
         const perKind = prefs && prefs.defaults ? prefs.defaults[t.kind] : null;
-        const fromOwner = ownerPick(t, owner, subject) || null;
+        const fromOwner = (owner && (t.kind === 'image' && owner.image_model ? owner.image_model : subject ? owner.signed_in : owner.signed_out)) || null;
         const category = (await categoryDefaults())[t.category];
         const canUseCategory = !explicit && !saved && (!perKind || perKind === 'auto') && !fromOwner;
         const measured = canUseCategory ? await categoryModel(t.category) : null;

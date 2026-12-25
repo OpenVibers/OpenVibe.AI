@@ -31,7 +31,9 @@ minutes). One worker polls the batches the provider is working on (the claim is 
 expires on its own, so several workers are safe), writes every answer onto its own run (the status,
 the output, the tokens and the cost **at the provider's batch price**) and finishes the run on the
 ordinary path: the same settle, the same receipt, the same events. A deadline the provider cannot
-meet re-routes the item to the ordinary (background or standard) path, and the item says so.
+meet re-routes the item to the ordinary (background or standard) path, and the item says so. A
+re-routed customer item keeps what its one run did: its answer and that run's charge, or its error.
+It is never queued again, so it is never answered or charged twice.
 
 The money: the cost written on a run is what the provider really charged for the tier it really ran
 on (its own list price times its own batch discount), computed in nano-USD. The customer is charged
@@ -48,6 +50,15 @@ back, so a batch that waits hours does not hold the customer's Balance in the me
 service is deployed several times a day, and a restart leaves the waiting runs queued (the provider
 is still working on them) instead of failing them. The batcher finishes them when the answer is
 there, with the ordinary settle, the ordinary receipt and the ordinary events.
+
+**A slow ordinary batch run keeps its run.** An item that runs on ordinary capacity gets its run id
+and the `running` status the moment the run exists. When the run outlasts the worker's wait
+(`config.runs.maxWaitMs`, 60 s), the item stays `running` with that run (`batch_items.run_check`),
+and the next passes read that run's status and write its answer onto the item. Nothing starts the
+same prompt again. A run that failed leaves the item `failed`, and only a refused route
+(`batch.cost_exceeded`) puts it back to wait. A run the service's own restart interrupted (`run.interrupted`) was never
+finished nor charged, so its item waits again too. The send is taken in one write right before the run is
+made: a batch cancelled after the claim sends nothing, and a cancel while the run is made says it was sent.
 
 **Service batches.** A first-party service principal whose token carries the `ai.batches.create`
 grant may open a batch of the network's own: it is billed to the network's account (there is no
