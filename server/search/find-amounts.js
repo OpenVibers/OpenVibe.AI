@@ -61,7 +61,10 @@ const BOUND_BEFORE = re(`(?:(?<![a-z\u00c0-\u024f])(?:up to|over|under|about|aro
 const EARLIER_BEFORE = re(`(?:(?<![a-z\u00c0-\u024f])(?:instead of|rather than|was|were|formerly|originally|usually|statt)|通常)\\s*$`);
 /** …or right after it. */
 const BOUND_AFTER = re(`^\\s?(?:\\+|${TILDE}|(?:or|and) (?:more|less|fewer|so|up|above|under|over)(?![a-z])|plus(?![a-z])|oder mehr|ou plus|o más|以上|以下|未満|超|前後|ほど|程度|より|から)`);
-const RANGE_BEFORE = re(`\\d\\S{0,6}\\s*(?<![a-z])${JOINS}\\s*$`), RANGE_AFTER = re(`^\\s*${JOINS}\\s*(?:${MARK}\\s?)?\\d`);
+/** An amount ends right before: "20", "20円", "20 USD", "20 €" (the first of "20 USD — 30 USD"). */
+const AMOUNT_END = `\\d\\S{0,6}(?:\\s{0,2}${MARK})?\\s*`;
+const RANGE_BEFORE = re(`${AMOUNT_END}(?<![a-z])${JOINS}\\s*$`), RANGE_AFTER = re(`^\\s*${JOINS}\\s*(?:${MARK}\\s?)?\\d`);
+const AMOUNT_BEFORE = re(`${AMOUNT_END}$`);
 
 const BIG = { 億: 1e8, 亿: 1e8, 万: 1e4, 萬: 1e4, 千: 1e3 };
 const LARGE = { k: 1e3, thousand: 1e3, m: 1e6, mn: 1e6, mio: 1e6, million: 1e6, b: 1e9, bn: 1e9, mrd: 1e9, billion: 1e9, trillion: 1e12 };
@@ -126,8 +129,9 @@ function expressionAt(text, start, digits, { loose = false, spaced = false } = {
     }
     let signed = Boolean(mb && markBefore && mb[2]);
     let s = signed ? null : SIGN.exec(lead);
-    // "Trail Boot — CAD 240", "Boot — 240円": a spaced em dash (an en dash before a currency) after words is a pause, no sign.
-    if (s && s[2] && (/[\u2014\u2015]/.test(s[1]) || (markBefore && s[1] === '\u2013')) && !/\d\S{0,6}\s*$/.test(lead.slice(0, s.index))) s = null;
+    // "Trail Boot — CAD 240", "Boot — 240円": a spaced em dash (an en dash before a currency) after words is a pause, no sign;
+    // after an amount ("20 USD — 30 USD", "$20 — $30") it is a range, and its end no price.
+    if (s && s[2] && (/[\u2014\u2015]/.test(s[1]) || (markBefore && s[1] === '\u2013')) && !AMOUNT_BEFORE.test(lead.slice(0, s.index))) s = null;
     if (s) {
         const front = lead.slice(0, s.index);
         // TB-30, 10-30, 10 -30 are a code or a range; "- 30" is a sign or a list mark, "–30" a dash, "±30" a tolerance.

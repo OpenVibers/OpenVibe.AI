@@ -59,8 +59,13 @@ const ELSEWHERE = 'The pages read are about something else: nothing in them was 
 const LINK_GAP = 'The link could not be read (some sites only show a post to people who are signed in), so this answer goes by the rest of what was given.';
 const FILLER = new Set(('the an and or of to in on at for from by with is are be it its this that you your we our us use uses used can will all more here how '
     + 'site website improve experience personalise personalize analytics advertising ads partners agree settings necessary essential storage device information content data services').split(' '));
-// A sentence of a sign-in or cookie wall: it speaks of logging in, cookies, consent, privacy or personalised ads.
-const WALL_LINE = /\b(?:log ?in(?:to)?|sign ?in|sign ?up|signup|create (?:an )?account|forgot(?:ten)? (?:your )?password|cookies?|consent|accept all|reject all|manage (?:preferences|options|cookies)|more options|privacy\w*|(?:non-)?personali[sz]ed|before you continue|enable javascript|captcha|verify (?:you are|that you are) (?:a )?human|access denied)\b|ログイン|新規登録|クッキー|로그인/iu;
+// A sentence of a sign-in or cookie wall: it speaks of logging in, consent, a wall's buttons, or of cookies, privacy and
+// personalised things the way a wall does. Those three are also a shop's words ("Chocolate Chip Cookies", "a privacy
+// screen", "a personalised mug"): alone they are a wall's only as a footer link, else beside what a wall does with them.
+const WALL_LINE = /\b(?:log ?in(?:to)?|sign ?in|sign ?up|signup|create (?:an )?account|forgot(?:ten)? (?:your )?password|consent|accept all|reject all|manage (?:preferences|options|cookies)|more options|privacy[a-z]+|before you continue|enable javascript|captcha|verify (?:you are|that you are) (?:a )?human|access denied)\b|ログイン|新規登録|クッキー|로그인/iu;
+const SHOP_WORD = /\b(?:cookies?|privacy|(?:non-)?personali[sz]ed)\b/giu;
+const WALL_USE = /\b(?:use[sd]?|accept|allow|reject|decline|manage|managing|settings|preferences|polic(?:y|ies)|notice|statement|choices|partners|ads|advertising|analytics|data|track\w*|device|browser|third[- ]party|technologies|purposes|content)\b/iu;
+const wallLine = (x) => WALL_LINE.test(x) || (x.search(SHOP_WORD) !== -1 && (WALL_USE.test(x.replace(SHOP_WORD, ' ')) || !x.replace(SHOP_WORD, '').replace(/[\s\p{P}\p{S}]/gu, '')));
 const SENTENCES = /(?<=[.!?。！？])\s+|[\r\n]+|\s+[•·|–—]\s+/u;
 /**
  * Whether a link's page says next to nothing of its own. Its sentences of a sign-in or cookie wall are taken out, however
@@ -70,7 +75,7 @@ const SENTENCES = /(?<=[.!?。！？])\s+|[\r\n]+|\s+[•·|–—]\s+/u;
  */
 function unread(page) {
     const site = new Set(siteOf(page.url).split('.')[0].split('-'));
-    const lines = `${page.title || ''}\n${page.text || ''}`.split(SENTENCES), rest = lines.filter((x) => !WALL_LINE.test(x)).join('\n');
+    const lines = `${page.title || ''}\n${page.text || ''}`.split(SENTENCES), rest = lines.filter((x) => !wallLine(x)).join('\n');
     const walled = rest.length < lines.join('\n').length;
     if (amountsIn(rest).some((x) => x.marks.length)) return false;
     const own = new Set((rest.replace(WALL, ' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((w) => w.length > 1 && !site.has(w) && !FILLER.has(w)));
@@ -334,7 +339,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             // 3. Search, and read the best pages.
             stopIfAsked();
             const found = queries.length ? await part('search', () => search('web', { ...searchBody(v, queries), ...(limit < Infinity ? { max_cost_usd: spare() } : {}) }, { ...ctx, budget: spare(), signal })) : null;
-            for (const r of (found && found.results) || []) if (pool.length < v.sources + (given ? 1 : 0)) add({ ...r, text: r.text || r.excerpt || r.snippet });
+            for (const r of (found && found.results) || []) if (pool.length < v.sources + (given ? 1 : 0)) add({ ...r, url: r.final_url || r.url, text: r.text || r.excerpt || r.snippet });   // a read page is where its link led, as the link given is
 
             // 4. The facts, each with the pages that give it.
             const json = pool.length ? await step('facts', {

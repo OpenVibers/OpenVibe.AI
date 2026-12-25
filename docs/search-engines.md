@@ -195,10 +195,11 @@ address is no proof of what a page shows, and a bare number is no price ("bake a
   `¥30` are some dollar or yen, unless the page's own site is of a country whose currency the sign can mean: `¥` on a
   `.jp` site is yen, `$` on a `.ca` site or a `/en-us/` page of a shop is Canadian or US dollars, when the page names
   no other currency the sign could be (`All prices in USD. $30` on a `.ca` site stays some dollar); the site is the one
-  the link led to, after its redirects; a currency named elsewhere on the page never fills one in, though it rules one
+  the link led to, after its redirects, for a page found by the search too; a currency named elsewhere on the page never fills one in, though it rules one
   out: `$30` on a page in CAD is no US price), a number with its sign (a dash with a space after it, a range such as `10-30`
   or `10 -30`, and a piece of a code such as `TB-30` are neither 30 nor -30, while a spaced em dash after words, or an
-  en dash before a currency, is a pause: `Trail Boot — CAD 240` is 240), a day with its year beside it (not the
+  en dash before a currency, is a pause: `Trail Boot — CAD 240` is 240, but after an amount it is a range:
+  `20 USD — 30 USD` gives no price, and the end of `20 USD to 30 USD` is no whole one), a day with its year beside it (not the
   page's only year, not its publication date), an hour beside that mention of the day and in the zone the page writes
   there, a code whole (not `TB0A2X-001`, `TB0A2X–001` nor `TB0A2X 001`). A page that says only a part is listed among the
   sources and confirms nothing, and a value that is no whole fact itself (a price without its currency, an hour without
@@ -211,7 +212,9 @@ address is no proof of what a page shows, and a bare number is no price ("bake a
 - **Photos** are read once, never kept, and never used to name a person. A photo that shows nothing with a name says so.
 - **Posts behind a sign-in** (many Instagram posts) can't be read: a page that is a sign-in or cookie wall, or says next
   to nothing but the account's or site's name, counts as not read. The wall's sentences (cookies, consent, privacy,
-  signing in, personalised ads) are left out however long they are; what is left needs six words, or three on a page
+  signing in, personalised ads) are left out however long they are; cookies, privacy and personalised are a wall's
+  words only as a footer link or beside what a wall does with them (`we use cookies`, `privacy settings`), so a page of
+  `Chocolate Chip Cookies` or a privacy screen is read; what is left needs six words, or three on a page
   with no wall, or a price with its currency (`Trail Boot — CAD 240` is a product card, read). With nothing else given, nothing is searched, `things`
   is empty and `gaps` asks for a photo or a few words. When a link or a photo is given, every thing answered is one it
   names (most of its name, or a price, day, code or address the link's page writes whole); a thing only other pages name
@@ -359,7 +362,7 @@ engine. The page is [openvibe.exchange/search](https://openvibe.exchange/search)
 | `own_index`, `cache` | `false` leaves OpenVibe's own index out, or never answers from memory |
 | `category` | `news`, `tech_news`, `research`, `company`, `people`, `code`, `financial`, `pdf`, `security`, `personal_site`, `podcast`: one more query with the category's words, searches on its sites, its free vertical index (research: OpenAlex; tech_news: Hacker News; security: NVD), and its pages ranked first; Exa is told the category in its own words |
 | `highlights` | `true` or `{ "max_characters": 100–8000 }`: every result gets the passages of its page that answer the query, in page order |
-| `text` | `true` or `{ "max_characters": 200–20000 }`: every read result gets its page text |
+| `text` | `true` or `{ "max_characters": 200–20000 }`: every read result gets its page text (a read that was redirected also says `final_url`, the page the text is from) |
 | `summary` | `true` or `{ "query", "schema" }`: every read result gets a short summary, or an object shaped by `schema` (one model step) |
 | `include_text`, `exclude_text` | up to 5 phrases each: every result must contain / must not contain them (checked on the page when it was read) |
 | `to` | YYYY-MM-DD: nothing published after it (with `from`, a date range) |

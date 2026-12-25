@@ -655,6 +655,8 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                     const reading = within(execute(sub, usdOf(ceiling)), READ_TIMEOUT_MS);
                     const page = await (ceiling === 0n ? untilStop(reading) : reading);
                     charged += chargeOf(page, CHARGE); open += openOf(page);
+                    // Where the link led, as /v1/contents says it: the text read is that page's, not the address searched.
+                    if (page.final_url && page.final_url !== r.url) r.final_url = String(page.final_url);
                     const passage = passageOf(page.text, v.queries[0]);
                     if (passage) r.excerpt = passage;
                     // Kept for the highlights, the page text, the summaries and the text filters (never answered as is).

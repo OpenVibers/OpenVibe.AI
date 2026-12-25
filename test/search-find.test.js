@@ -264,9 +264,13 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             'https://shop.example.ca/p/trail-boot': ['Trail Boot', 'Trail Boot — CAD 240.'],
             'https://www.trailco.com/p/trail-boot': ['Trail Boot', 'Trail Boot. $30. Ships from Portland, Oregon.'],
             'https://shop.example.ca/p/trail-boot-usd': ['Trail Boot', 'All prices in USD. Trail Boot $30. Ships from Portland, Oregon.'],
+            // A shop's own words that a wall also says: cookies, a privacy screen.
+            'https://bakery.example.ca/p/cookies': ['Chocolate Chip Cookies', 'A dozen hand-baked chocolate chip cookies with toasted walnuts cost CAD 24.'],
+            'https://shop.example.com/p/privacy-screen': ['Privacy Screen Protector', 'Privacy screen protector for the phone. Two in a box.'],
         };
-        const MOVED = { 'https://trail.example.ca/go/boot': 'https://www.trailco.com/p/trail-boot' };
-        const unsearched = (l) => l.includes('instagram') || l.includes('example.jp') || l.includes('google') || l.includes('trail');
+        const MOVED = { 'https://trail.example.ca/go/boot': 'https://www.trailco.com/p/trail-boot', 'https://boots.example.ca/r/trail-boot': 'https://www.trailco.com/p/trail-boot' };
+        const unsearched = (l) => l.includes('instagram') || l.includes('example.jp') || l.includes('google') || l.includes('trail') || l.includes('bakery') || l.includes('privacy');
+        let searchMoved = false;   // the search finds only a .ca address that redirects to the US shop
         const searched = [], steps = [];
         let ownAddress = false;   // the model gives another boot the link's own address as its page
         let trailPrice = '$30';   // what the model writes of the trail boot's price
@@ -274,6 +278,7 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             const u = new URL(url), at = `${u.origin}${u.pathname}`;
             if (u.hostname === 'api.search.brave.com') {
                 searched.push(u.searchParams.get('q'));
+                if (searchMoved) return json({ web: { results: [{ title: 'Trail Boot', url: 'https://boots.example.ca/r/trail-boot', description: 'Trail Boot. $30.' }] } });
                 return json({ web: { results: Object.entries(RECORDED).filter(([l]) => !unsearched(l)).map(([link, [title, body]]) => ({ title, url: link, description: body.slice(0, 200) })) } });
             }
             if (u.hostname === 'search.openvibe.network') return json({ results: [] });
@@ -290,9 +295,11 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             const sonic = { name: 'Sonic x Timberland 6-Inch Boot', kind: 'shoe', maker: 'Timberland', maker_cited: n('sneakernews'), facts: [
                 row('price', '$240', n('sonic-x-timberland'), n('sneakernews')), row('price', '¥39,600', n('sonic-jp')), row('release', '2026-12-23', n('sneakernews')),
             ].filter((r) => r.cited.length) };
-            const trail = /Trail Boot/.test(req.user) && { name: 'Trail Boot', kind: 'shoe', maker: null, facts: [row('price', /CAD 240/.test(req.user) ? 'CAD 240' : trailPrice, n('boot'))] };
+            const trail = /Trail Boot/.test(req.user) && { name: 'Trail Boot', kind: 'shoe', maker: null, facts: [row('price', /CAD 240/.test(req.user) ? 'CAD 240' : trailPrice, n('trail-boot'))] };
+            const shop = [/Chocolate Chip Cookies/.test(req.user) && { name: 'Chocolate Chip Cookies', kind: 'product', maker: null, facts: [row('price', 'CAD 24', n('cookies'))] },
+                /Privacy Screen Protector/.test(req.user) && { name: 'Privacy Screen Protector', kind: 'product', maker: null, facts: [row('variant', 'Two in a box', n('privacy-screen'))] }].filter(Boolean);
             return { json: { things: [
-                ...(trail ? [trail] : []),
+                ...(trail ? [trail] : []), ...shop,
                 ...(sonic.facts.length ? [sonic] : []),
                 { name: 'Moc Toe Mid', kind: 'shoe', maker: 'Timberland', facts: [row('price', 'USD 190', n('moc-toe-mid')), ...(ownAddress ? [row('official_page', 'https://www.instagram.com/p/DhSonicPost1/', n('DhSonicPost1'))] : [])] },
                 { name: '6-inch Premium Waterproof Boots', kind: 'shoe', maker: 'Timberland', facts: [row('price', 'USD 210', n('6-inch-premium'))] },
@@ -331,7 +338,22 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             assert.deepEqual(f && [f.value, f.status, f.unknown], [{ amount: 30, currency: null }, 'reported', ['currency']], `${price}: ${JSON.stringify(usdPage.things)}`);
         }
         trailPrice = '$30';
-        ok('the page\'s address is where the link led, and a currency the page names comes before its site\'s country');
+        // A page found by the search is where its link led too: the .ca address redirects to the US shop, so "$30" is no Canadian price.
+        searchMoved = true;
+        const searchedMoved = await s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release' });
+        searchMoved = false;
+        const searchedPrice = searchedMoved.things.length ? searchedMoved.things[0].facts.find((f) => f.field === 'price') : null;
+        assert.deepEqual([searchedMoved.sources.map((x) => x.url), searchedPrice && searchedPrice.value, searchedPrice && searchedPrice.unknown],
+            [['https://www.trailco.com/p/trail-boot'], { amount: 30, currency: null }, ['currency']], JSON.stringify([searchedMoved.sources, searchedMoved.things]));
+        ok('the page\'s address is where the link led, given or searched, and a currency the page names comes before its site\'s country');
+
+        // A shop's page that says "cookies" or "privacy" is no wall: its name and price are read, nothing about signing in.
+        const cookies = await s12.find({ url: 'https://bakery.example.ca/p/cookies', sources: 0, profile: 'product' });
+        assert.deepEqual([cookies.things.map((t) => [t.name, t.facts.map((f) => [f.field, f.value, f.status])]), cookies.gaps.includes(POST_GAP), cookies.sources.map((x) => x.url)],
+            [[['Chocolate Chip Cookies', [['price', { amount: 24, currency: 'CAD' }, 'reported']]]], false, ['https://bakery.example.ca/p/cookies']], JSON.stringify([cookies.things, cookies.gaps]));
+        const screen = await s12.find({ url: 'https://shop.example.com/p/privacy-screen', sources: 0, profile: 'product' });
+        assert.deepEqual([screen.things.map((t) => t.name), screen.gaps.includes(POST_GAP)], [['Privacy Screen Protector'], false], JSON.stringify([screen.things, screen.gaps]));
+        ok('a shop\'s page about cookies or a privacy screen is read, not taken for a wall');
 
         const words = await s12.find({ url: 'https://www.instagram.com/p/DhKiivujaVU/', q: 'Sonic x Timberland boot', profile: 'shoe_release' });
         assert.deepEqual(words.things.map((t) => t.name), ['Sonic x Timberland 6-Inch Boot'], 'a few words beside it name the thing');
@@ -363,6 +385,10 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         assert.deepEqual([official('$30', 'All prices in USD. Boot $30'), official('USD 30', 'All prices in USD. Boot $30'), official('30', 'Prices in USD and CAD. Boot 30')],
             [[[{ amount: 30, currency: null }, 'reported', ['currency']]], [[{ amount: 30, currency: null }, 'reported', ['currency']]], [[{ amount: 30, currency: null }, 'reported', ['currency']]]], 'a currency the page names comes before its site\'s country');
         assert.deepEqual(official('$30', 'Prices in CAD. Boot $30'), [[{ amount: 30, currency: 'CAD' }, 'confirmed', undefined]], 'the page and its country agree');
+        // A range's end is no price, however its dash is written or its currency placed; the official page confirms none of it.
+        assert.deepEqual(['Trail Boot price range: 20 USD — 30 USD', 'Trail Boot price range: 20 USD – 30 USD', 'Trail Boot: 20 € — 30 €', 'Trail Boot: $20 — $30'].map((t) => official(t.includes('€') ? 'EUR 30' : 'USD 30', t)), [[], [], [], []], 'a range written with dashes');
+        assert.deepEqual(official('USD 30', 'Trail Boot price range: 20 USD to 30 USD'), [[{ amount: 30, currency: 'USD' }, 'reported', undefined]], 'a range written with words: its end is not whole, so not confirmed');
+        assert.deepEqual(official('CAD 240', 'Trail Boot — CAD 240'), [[{ amount: 240, currency: 'CAD' }, 'confirmed', undefined]], 'a dash after words is still a pause');
         assert.deepEqual(one('240', [['https://s1.com/x', 'Boot US$240'], ['https://s2.com/x', 'Boot 240 USD']]).map((f) => [f.value, f.status]), [[{ amount: 240, currency: 'USD' }, 'confirmed']], 'the page\'s currency is answered when the model left it out');
         assert.deepEqual(one('JPY 39600', [['https://www.timberland.co.jp/a', '価格 ¥39,600(税込)'], ['https://www.abc-mart.co.jp/b', '¥39,600']]).map((f) => [f.value, f.status]), [[{ amount: 39600, currency: 'JPY' }, 'confirmed']], '"¥" on Japanese sites is yen');
         const two = agreeOn([{ field: 'price', value: 'USD 240', cited: [1] }, { field: 'price', value: 'USD 250', cited: [2] }], { fields: [{ name: 'price', type: 'money', about: '' }], sources: [{ url: 'https://a.com/x', text: 'US$240' }, { url: 'https://b.com/x', text: 'US$250' }] }).facts;
