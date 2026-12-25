@@ -335,9 +335,9 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
                     // sends calls to it, so a spend cap in AI could hold it at all (server/setup/account-caps.js).
                     const out = await ownerInputs.testAccountKey(found.account, value, { fetchImpl, parts: found.parts });
                     // The pool calls a provider at the owner's saved endpoint when there is one (provider_controls), so
-                    // both are read; either read failing is unknown, never "none".
+                    // both are read; either read failing is unknown, never "none". A healthy test's line always ends
+                    // with the cap note, unknown's too, so a failed read never leaves a bare green test.
                     const cap = await readAccountCap(found.account, { listProviders: () => registry.listProviders(), listControls: capControls });
-                    if (cap.state === 'unknown') return { ...out, cap_control: { state: cap.state, providers: cap.providers, message: cap.message } };
                     return { ...out, message: out.ok ? `${out.message} ${cap.note}` : out.message, cap_control: { state: cap.state, providers: cap.providers, message: cap.message } };
                 }
                 if (found.host) {

@@ -298,6 +298,11 @@ t.test('an account\'s cap control follows the address the pool calls, the owner\
         assert.strictEqual(unread.body.ok, true, unread.text);
         assert.strictEqual(unread.body.cap_control.state, 'unknown', unread.text);
         assert.doesNotMatch(unread.body.message, /No cap control|AI sends its calls/);
+        // The one line the Setup panel shows still says the read failed: a green test alone is never read as covered,
+        // and it is the same note the console's spend caps read gives for the same failure (readAccountCap's unknown).
+        assert.match(unread.body.message, /in us-central1\. AI could not read its providers, so it cannot say whether any AI spend cap covers it\.$/, unread.text);
+        const consoleNote = (await readAccountCap(ACCOUNTS.find((a) => a.id === 'vertex'), { listProviders: async () => [], listControls: async () => { throw new Error('down'); } })).note;
+        assert.ok(unread.body.message.endsWith(` ${consoleNote}`), unread.text);
     } finally {
         await h.db.exec('ALTER TABLE provider_controls_away RENAME TO provider_controls');
     }
