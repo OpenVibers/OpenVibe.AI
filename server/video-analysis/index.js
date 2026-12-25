@@ -49,6 +49,15 @@ function ownerOf(run) {
 }
 
 /**
+ * The person Media is asked as: the viewer runs.create verified from the token (the person's own token, or a run
+ * token's on_behalf_of claim), never the body's on_behalf_of. Nobody (null) when the run has none.
+ */
+function viewerOf(ctx) {
+    const v = ctx && ctx.mediaViewer;
+    return typeof v === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(v) ? v : null;
+}
+
+/**
  * The frames to take: every scene cut, plus one frame every 30 s, spread over the video when there are
  * more of them than the depth allows. The first and the last frame are kept.
  */
@@ -182,6 +191,7 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
         const depth = ['quick', 'standard', 'deep'].includes(input.depth) ? input.depth : 'standard';
         const runId = run.id;
         const owner = ownerOf(run);
+        const viewer = viewerOf(ctx);
         // Who asked for it: the service that started the run, or the person it acts for.
         const requester = run && run.requester_type ? { type: run.requester_type, id: run.requester_id || 'ai' } : { type: 'service', id: 'ai' };
         const models = [];
@@ -213,7 +223,7 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
             row = await startStep(row, 'probe', 'measuring the video', 0.03, requester);
             check();
             const t0 = clock.now();
-            const got = await source.resolve(input, { owner: owner && owner.id, dir: runDir, signal: ctx.signal });
+            const got = await source.resolve(input, { owner: viewer, dir: runDir, signal: ctx.signal });
             file = got.file;
             let probe;
             try {
@@ -251,7 +261,7 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
                     let mediaId = null;
                     if (mediaStore && typeof mediaStore.put === 'function' && mediaStore.configured && mediaStore.configured()) {
                         try {
-                            const saved = await mediaStore.put({ bytes: fs.readFileSync(out), mime: 'image/jpeg', filename: 'frame-' + i + '.jpg', owner: owner && owner.id, visibility: 'private', metadata: { origin: 'ai.video-analysis', run_id: runId, t } });
+                            const saved = await mediaStore.put({ bytes: fs.readFileSync(out), mime: 'image/jpeg', filename: 'frame-' + i + '.jpg', owner: viewer, visibility: 'private', metadata: { origin: 'ai.video-analysis', run_id: runId, t } });
                             mediaId = saved.media_id || null;
                         } catch (err) { gaps.push('The frame at ' + t + ' s could not be kept in Media (' + oneLine(err && err.message, 120) + ').'); }
                     }
@@ -435,4 +445,4 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
     return { run, depths, priceOf, store, source, ffmpeg, framePath };
 }
 
-module.exports = { createVideoAnalysis, pickTimes, wordsOf, verifyEntities, verifyChapters, ownerOf };
+module.exports = { createVideoAnalysis, pickTimes, wordsOf, verifyEntities, verifyChapters, ownerOf, viewerOf };
