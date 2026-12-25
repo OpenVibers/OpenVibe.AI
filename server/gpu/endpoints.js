@@ -33,6 +33,8 @@ const LIVE = ['starting', 'running', 'stopping'];
 const MAX_ACTIVE = 2;
 const MAX_IDLE_MINUTES = 120;
 const MAX_RUNTIME_MINUTES = 120;
+// a claimed start untouched this long, and run by no pass of this process, was cut off (a restart)
+const STALE_START_MS = 10 * 60_000;
 const WEIGHTS_REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const WEIGHTS_FILE = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,180}\.gguf$/;
 const BILLING_OFF = 'Pay-as-you-go is not on yet, so an endpoint cannot be paid for. The owner must turn it on first.';
@@ -69,6 +71,8 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
     const now = () => clock.now();
     const at = (ms) => new Date(ms).toISOString();
     const byKey = new Map((models || []).map((m) => [m.key, m]));
+    // the endpoints this process is starting right now (the marketplace has not answered yet)
+    const inFlight = new Set();
 
     function manager() {
         return credits && credits.enabled && credits.manager ? credits.manager : null;
@@ -352,8 +356,27 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         return holdId;
     }
 
-    /** Start a requested endpoint: the provisioner searches, checks the cap, takes the hold, rents. */
+    /**
+     * Start a requested endpoint: the provisioner searches, checks the cap, takes the hold, rents.
+     *
+     * The row is claimed ('requested' -> 'starting') before anything else, so a second pass never starts it
+     * twice and a stop that lands while the marketplace is called turns it into 'stopping', never 'stopped'.
+     * Every later write is conditional on the row still being 'starting': a rent that comes back for an
+     * endpoint stopped meanwhile is given back at once, and its hold settles for the seconds it ran.
+     */
     async function start(row) {
+        const claimed = await db.prepare("UPDATE own_endpoints SET status = 'starting', updated_at = ? WHERE id = ? AND status = 'requested'")
+            .run(at(now()), row.id);
+        if (!changed(claimed)) return { ok: false, skipped: true, reason: 'it is no longer waiting to start' };
+        inFlight.add(row.id);
+        try {
+            return await launch(row);
+        } finally {
+            inFlight.delete(row.id);
+        }
+    }
+
+    async function launch(row) {
         const cfg = gpuConfig();
         if (!cfg.enabled) {
             await refuse(row.id, plainGpuReason(cfg.reason));
@@ -375,23 +398,52 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
             idleMinutes: row.idle_minutes,
             maxRuntimeMinutes: row.max_runtime_minutes,
             beforeCreate: async ({ offer, hourly, reserved, maxMinutes, marketplace }) => {
+                // stopped while the offer was searched: no hold and no rent
+                const cur = await rowById(row.id);
+                if (!cur || cur.status !== 'starting') throw new AiError(409, 'own_endpoint.stopped', 'Stopped before it started.');
                 await takeHold(row, { hourly, reserved, maxMinutes, marketplace, offerPrice: String(offer.price_per_hour || '') });
             },
         });
         if (!res.ok) {
-            await db.prepare('UPDATE own_endpoints SET status = ?, error = ?, updated_at = ? WHERE id = ?')
-                .run('refused', String(res.reason || 'it could not start').slice(0, 400), at(now()), row.id);
-            await releaseHold(row, 'the endpoint did not start');
+            const refused = await db.prepare("UPDATE own_endpoints SET status = 'refused', error = ?, updated_at = ? WHERE id = ? AND status = 'starting'")
+                .run(String(res.reason || 'it could not start').slice(0, 400), at(now()), row.id);
+            if (!changed(refused)) await markStopped(row.id);
+            // the fresh row: the hold, if one was taken, is only on it
+            await releaseHold(await rowById(row.id), 'the endpoint did not start');
             return res;
         }
         const inst = res.instance;
-        await db.prepare(`UPDATE own_endpoints SET status = 'starting', instance_id = ?, error = NULL, started_at = ?, updated_at = ? WHERE id = ?`)
+        const linked = await db.prepare(`UPDATE own_endpoints SET instance_id = ?, error = NULL, started_at = ?, updated_at = ? WHERE id = ? AND status = 'starting'`)
             .run(String(inst.id), at(now()), at(now()), row.id);
-        return res;
+        if (changed(linked)) return res;
+        // Stopped while it was rented: keep the instance on the row (so its seconds settle), then give it back.
+        await db.prepare('UPDATE own_endpoints SET instance_id = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND instance_id IS NULL')
+            .run(String(inst.id), at(now()), at(now()), row.id);
+        await finishStop(await rowById(row.id));
+        return { ok: false, stopped: true, reason: 'it was stopped while it started' };
+    }
+
+    function changed(res) {
+        return Number(res && res.changes) > 0;
+    }
+
+    async function markStopped(id) {
+        await db.prepare("UPDATE own_endpoints SET status = 'stopped', stopped_at = ?, updated_at = ? WHERE id = ? AND status = 'stopping'").run(at(now()), at(now()), id);
+    }
+
+    /** A 'stopping' row: give its rent back; once nothing of it runs, it is stopped and its hold settles. */
+    async function finishStop(row) {
+        if (!row) return false;
+        const inst = await liveFor(row.id);
+        if (inst) await gpus.destroyEndpoint(row.id, 'the owner stopped it', { actor: 'user:' + row.subject }).catch(() => null);
+        if (await liveFor(row.id)) return Boolean(inst);
+        await markStopped(row.id);
+        await settle(await rowById(row.id)).catch(() => null);
+        return Boolean(inst);
     }
 
     async function refuse(id, reason) {
-        await db.prepare("UPDATE own_endpoints SET status = 'refused', error = ?, updated_at = ? WHERE id = ?").run(String(reason).slice(0, 400), at(now()), id);
+        await db.prepare("UPDATE own_endpoints SET status = 'refused', error = ?, updated_at = ? WHERE id = ? AND status IN ('requested', 'starting')").run(String(reason).slice(0, 400), at(now()), id);
     }
 
     async function releaseHold(row, reason) {
@@ -488,13 +540,35 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         const row = await ownedRow(subject, id);
         if (!ACTIVE.includes(row.status)) return describeWithInstance(row);
         if (row.status === 'requested' && !row.instance_id) {
-            // it was never started: nothing to give back, and any hold goes with it
-            await releaseHold(row, 'it never started');
-            await db.prepare("UPDATE own_endpoints SET status = 'stopped', stopped_at = ?, error = NULL, updated_at = ? WHERE id = ?").run(at(now()), at(now()), row.id);
-            return describeWithInstance(await rowById(row.id));
+            // never started (the reconciler has not claimed it): nothing to give back, and any hold goes with it
+            const res = await db.prepare("UPDATE own_endpoints SET status = 'stopped', stopped_at = ?, error = NULL, updated_at = ? WHERE id = ? AND status = 'requested' AND instance_id IS NULL")
+                .run(at(now()), at(now()), row.id);
+            if (changed(res)) {
+                await releaseHold(await rowById(row.id), 'it never started');
+                return describeWithInstance(await rowById(row.id));
+            }
         }
-        await db.prepare("UPDATE own_endpoints SET status = 'stopping', updated_at = ? WHERE id = ?").run(at(now()), row.id);
+        // starting or running: the reconciler (or the start still in flight) gives the rent back and settles
+        await db.prepare("UPDATE own_endpoints SET status = 'stopping', updated_at = ? WHERE id = ? AND status IN ('requested', 'starting', 'running')").run(at(now()), row.id);
         return describeWithInstance(await rowById(row.id));
+    }
+
+    /**
+     * A claimed start that no pass of this process is running (it stopped mid-start): after a while the
+     * rent it made, if any, is linked so it runs or settles as usual; with none, it is refused and its
+     * hold released.
+     */
+    async function recoverStart(row) {
+        const since = new Date(row.updated_at).getTime();
+        if (Number.isFinite(since) && now() - since < STALE_START_MS) return;
+        const inst = await db.prepare('SELECT id FROM gpu_instances WHERE own_endpoint_id = ? ORDER BY created_at DESC LIMIT 1').get(row.id);
+        if (inst) {
+            await db.prepare("UPDATE own_endpoints SET instance_id = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND status = 'starting' AND instance_id IS NULL")
+                .run(String(inst.id), at(now()), at(now()), row.id);
+            return;
+        }
+        await refuse(row.id, 'It did not start; nothing was rented.');
+        await releaseHold(await rowById(row.id), 'it never started');
     }
 
     /** One pass: start the requested, stop the stopping, and settle a rent whose death the provisioner saw. */
@@ -512,17 +586,14 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
                 if (res && res.ok) started += 1;
                 continue;
             }
+            // a start still in flight finishes its own stop when the marketplace answers
+            if (inFlight.has(row.id)) continue;
             if (row.status === 'stopping') {
-                const inst = await liveFor(row.id);
-                if (inst) {
-                    await gpus.destroyEndpoint(row.id, 'the owner stopped it', { actor: 'user:' + row.subject }).catch(() => null);
-                    stopped += 1;
-                }
-                const still = await liveFor(row.id);
-                if (!still) {
-                    await db.prepare("UPDATE own_endpoints SET status = 'stopped', stopped_at = ?, updated_at = ? WHERE id = ?").run(at(now()), at(now()), row.id);
-                    await settle(await rowById(row.id)).catch(() => null);
-                }
+                if (await finishStop(row)) stopped += 1;
+                continue;
+            }
+            if (row.status === 'starting' && !row.instance_id) {
+                await recoverStart(row);
                 continue;
             }
             if (row.instance_id && !row.billing_settled_at) {

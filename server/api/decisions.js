@@ -95,6 +95,15 @@ function checked(body) {
 }
 
 /**
+ * The key Google's Decisions API is called with: the gemini provider record's key whether or not the record is switched
+ * on, else GEMINI_API_KEY when there is no record. One rule for the call below and for the public list of AI companies
+ * (server/companies.js), so that list names Google whenever this path can send it a person's words.
+ */
+function geminiKey(row, env = process.env) {
+    return row ? providerSecret(row, env) : (env.GEMINI_API_KEY || '');
+}
+
+/**
  * Google's Decisions API with the gemini provider's own key (calibrated, metered as a 'classify' request), shared by
  * POST /api/v1/decisions and Auto's routing step (server/routing/auto-decision.js). ask(req) → the answer, or null when
  * there is no key; it throws when Google does not answer.
@@ -110,7 +119,7 @@ function createGeminiDecider({ db, registry, env = process.env, fetchImpl = glob
     /** Is a key there at all (no call)? */
     async function available() {
         const row = registry && registry.getProvider ? await registry.getProvider('gemini').catch(() => null) : null;
-        return Boolean(row ? providerSecret(row, env) : env.GEMINI_API_KEY);
+        return Boolean(geminiKey(row, env));
     }
 
     /**
@@ -128,7 +137,7 @@ function createGeminiDecider({ db, registry, env = process.env, fetchImpl = glob
     /** Google's Decisions API with the gemini provider's own key, or null when there is no key. */
     async function viaGemini(req) {
         const row = registry && registry.getProvider ? await registry.getProvider('gemini').catch(() => null) : null;
-        const key = row ? providerSecret(row, env) : (env.GEMINI_API_KEY || null);
+        const key = geminiKey(row, env) || null;
         if (!key) return null;
         const input = req.onlyText ? req.text : req.parts.map((p) => (p.type === 'text' ? { type: 'text', text: p.text } : { type: p.type, uri: p.uri, ...(p.mime_type ? { mime_type: p.mime_type } : {}) }));
         const res = await fetchImpl(GEMINI_URL, {
@@ -339,4 +348,4 @@ function decisionsRouter({ runs, auth, db, registry, pool = null, config = {}, e
     return r;
 }
 
-module.exports = { decisionsRouter, checked, createGeminiDecider, GEMINI_PER_MTOK, AUTO, unsureNames, confidenceOf };
+module.exports = { decisionsRouter, checked, createGeminiDecider, geminiKey, GEMINI_MODEL, GEMINI_PER_MTOK, AUTO, unsureNames, confidenceOf };
