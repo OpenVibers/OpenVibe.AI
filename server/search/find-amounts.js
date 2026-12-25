@@ -125,7 +125,9 @@ function expressionAt(text, start, digits, { loose = false, spaced = false } = {
         if (SOFT.test(mb[1])) sure = false;
     }
     let signed = Boolean(mb && markBefore && mb[2]);
-    const s = signed ? null : SIGN.exec(lead);
+    let s = signed ? null : SIGN.exec(lead);
+    // "Trail Boot — CAD 240", "Boot — 240円": a spaced em dash (an en dash before a currency) after words is a pause, no sign.
+    if (s && s[2] && (/[\u2014\u2015]/.test(s[1]) || (markBefore && s[1] === '\u2013')) && !/\d\S{0,6}\s*$/.test(lead.slice(0, s.index))) s = null;
     if (s) {
         const front = lead.slice(0, s.index);
         // TB-30, 10-30, 10 -30 are a code or a range; "- 30" is a sign or a list mark, "–30" a dash, "±30" a tolerance.
@@ -212,7 +214,8 @@ function localCurrency(raw) {
 /**
  * What a page says of an amount: null, or { value, whole, unit, marked (a price: a currency is written beside it), told? }.
  * A price needs its currency beside it, and only one that can mean one: "$30" is open, unless the page's own site is of a
- * country whose currency the sign can mean ("¥" on a .jp site is yen, "$" on a .ca one Canadian). The currency is the
+ * country whose currency the sign can mean ("¥" on a .jp site is yen, "$" on a .ca one Canadian) and the page names no
+ * other currency the sign could be ("All prices in USD" leaves "$" open on a .ca site). The currency is the
  * page's, never dropped: when the model left it out the page's is answered (told). What the page names elsewhere may rule
  * a currency out ("Prices in CAD. $30" is no US price), and never fills it in; a bare amount on a site of one country is
  * that country's, as a source that confirms nothing and is no price written there (not marked).
@@ -235,12 +238,13 @@ function supportAmount(type, v, page, { earlier = false, url = '' } = {}) {
         if (!money) { offer({ value: v, whole: whole && !x.marks.length, unit: x.unit }); continue; }
         if (contradict(x.marks)) continue;   // "¥30 USD" says two, and neither
         let allowed = x.marks.length ? shared(x.marks) : null;
-        if (allowed && allowed.length > 1 && allowed.includes(local)) allowed = [local];   // "¥" on a Japanese site
+        // What the page names comes before its site's country: "All prices in USD. $30" on a .ca site is no Canadian price.
+        const hint = named.filter((c) => !allowed || allowed.includes(c)), onlyLocal = hint.every((c) => c === local);
+        if (allowed && allowed.length > 1 && allowed.includes(local) && onlyLocal) allowed = [local];   // "¥" on a Japanese site
         if (currency && allowed && !allowed.includes(currency)) continue;   // "$39,600" is no yen
-        const hint = named.filter((c) => !allowed || allowed.includes(c));
         if (currency && hint.length && !hint.includes(currency)) continue;
         if (allowed && allowed.length === 1) offer(priced(allowed[0], whole, x.unit, true));
-        else if (!allowed && local && (!hint.length || hint.includes(local)) && (!currency || currency === local)) offer(priced(local, false, x.unit, false));
+        else if (!allowed && local && onlyLocal && (!currency || currency === local)) offer(priced(local, false, x.unit, false));
         else offer(currency ? alone(x.marks.length > 0) : { value: v, whole, unit: x.unit, marked: x.marks.length > 0 });
     }
     return best;

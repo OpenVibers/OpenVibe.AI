@@ -193,9 +193,12 @@ address is no proof of what a page shows, and a bare number is no price ("bake a
   text, are one voice. Everything else is `reported`. Only a page that says the whole value, in one place, counts as a
   voice: a price with the currency written beside it and meaning one currency (`US$30`, `30 USD`, `39,600円`; `$30` and
   `¥30` are some dollar or yen, unless the page's own site is of a country whose currency the sign can mean: `¥` on a
-  `.jp` site is yen, `$` on a `.ca` site or a `/en-us/` page of a shop is Canadian or US dollars; a currency named
-  elsewhere on the page never fills one in, though it rules one out: `$30` on a page in CAD is no US price), a number with its sign (a dash with a space after it, a range such as `10-30`
-  or `10 -30`, and a piece of a code such as `TB-30` are neither 30 nor -30), a day with its year beside it (not the
+  `.jp` site is yen, `$` on a `.ca` site or a `/en-us/` page of a shop is Canadian or US dollars, when the page names
+  no other currency the sign could be (`All prices in USD. $30` on a `.ca` site stays some dollar); the site is the one
+  the link led to, after its redirects; a currency named elsewhere on the page never fills one in, though it rules one
+  out: `$30` on a page in CAD is no US price), a number with its sign (a dash with a space after it, a range such as `10-30`
+  or `10 -30`, and a piece of a code such as `TB-30` are neither 30 nor -30, while a spaced em dash after words, or an
+  en dash before a currency, is a pause: `Trail Boot — CAD 240` is 240), a day with its year beside it (not the
   page's only year, not its publication date), an hour beside that mention of the day and in the zone the page writes
   there, a code whole (not `TB0A2X-001`, `TB0A2X–001` nor `TB0A2X 001`). A page that says only a part is listed among the
   sources and confirms nothing, and a value that is no whole fact itself (a price without its currency, an hour without
@@ -207,7 +210,9 @@ address is no proof of what a page shows, and a bare number is no price ("bake a
   (`receipt.facts_dropped`). A field of your own takes only `name`, `type`, `about`, `many`, `owner` and `earlier` (each true or false).
 - **Photos** are read once, never kept, and never used to name a person. A photo that shows nothing with a name says so.
 - **Posts behind a sign-in** (many Instagram posts) can't be read: a page that is a sign-in or cookie wall, or says next
-  to nothing but the account's or site's name, counts as not read. With nothing else given, nothing is searched, `things`
+  to nothing but the account's or site's name, counts as not read. The wall's sentences (cookies, consent, privacy,
+  signing in, personalised ads) are left out however long they are; what is left needs six words, or three on a page
+  with no wall, or a price with its currency (`Trail Boot — CAD 240` is a product card, read). With nothing else given, nothing is searched, `things`
   is empty and `gaps` asks for a photo or a few words. When a link or a photo is given, every thing answered is one it
   names (most of its name, or a price, day, code or address the link's page writes whole); a thing only other pages name
   is left out (`receipt.things_dropped`).

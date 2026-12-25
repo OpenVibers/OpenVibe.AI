@@ -259,16 +259,25 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             'https://sneakernews.com/2026/12/20/sonic-timberland/': ['Sonic x Timberland 6-Inch Boot drops December 23', `The Sonic x Timberland 6-Inch Boot releases on December 23 for $240. ${filler('n')}`],
             'https://www.timberland.com/en-us/p/moc-toe-mid': ['Moc Toe Mid', `Timberland Moc Toe Mid boot. $190.00. ${filler('m')}`],
             'https://www.timberland.com/en-us/p/6-inch-premium': ['6-inch Premium Waterproof Boots', `Timberland 6-inch Premium Waterproof Boots. $210.00. ${filler('p')}`],
+            // Google's consent page, word for word: long, and none of it the link's.
+            'https://consent.google.com/ml': ['Before you continue to Google', 'We use cookies and data to deliver and maintain Google services, track outages and protect against spam, fraud and abuse, measure audience engagement and site statistics to understand how our services are used and enhance the quality of those services. If you choose to "Accept all", we will also use cookies and data to develop and improve new services, deliver and measure the effectiveness of ads, show personalised content depending on your settings, show personalised ads depending on your settings. If you choose "Reject all", we will not use cookies for these additional purposes. Non-personalised content is influenced by things like the content that you\'re currently viewing, activity in your active Search session, and your location. Non-personalised ads are influenced by the content that you\'re currently viewing and your general location. Personalised content and ads can also include more relevant results, recommendations and tailored ads based on your past activity from this browser, like previous Google searches. We also use cookies and data to tailor the experience to be age-appropriate, if relevant. Select "More options" to see additional information, including details about managing your privacy settings. You can also visit g.co/privacytools at any time.\nReject all\nAccept all\nMore options'],
+            'https://shop.example.ca/p/trail-boot': ['Trail Boot', 'Trail Boot — CAD 240.'],
+            'https://www.trailco.com/p/trail-boot': ['Trail Boot', 'Trail Boot. $30. Ships from Portland, Oregon.'],
+            'https://shop.example.ca/p/trail-boot-usd': ['Trail Boot', 'All prices in USD. Trail Boot $30. Ships from Portland, Oregon.'],
         };
+        const MOVED = { 'https://trail.example.ca/go/boot': 'https://www.trailco.com/p/trail-boot' };
+        const unsearched = (l) => l.includes('instagram') || l.includes('example.jp') || l.includes('google') || l.includes('trail');
         const searched = [], steps = [];
         let ownAddress = false;   // the model gives another boot the link's own address as its page
+        let trailPrice = '$30';   // what the model writes of the trail boot's price
         const fetch12 = async (url) => {
             const u = new URL(url), at = `${u.origin}${u.pathname}`;
             if (u.hostname === 'api.search.brave.com') {
                 searched.push(u.searchParams.get('q'));
-                return json({ web: { results: Object.entries(RECORDED).filter(([l]) => !l.includes('instagram') && !l.includes('example.jp')).map(([link, [title, body]]) => ({ title, url: link, description: body.slice(0, 200) })) } });
+                return json({ web: { results: Object.entries(RECORDED).filter(([l]) => !unsearched(l)).map(([link, [title, body]]) => ({ title, url: link, description: body.slice(0, 200) })) } });
             }
             if (u.hostname === 'search.openvibe.network') return json({ results: [] });
+            if (MOVED[at]) return new Response(null, { status: 302, headers: { location: MOVED[at] } });
             const page = RECORDED[at];
             return page ? new Response(`<html><head><title>${page[0]}</title></head><body><p>${page[1].replace(/\n/g, '</p><p>')}</p></body></html>`, { status: 200, headers: { 'content-type': 'text/html' } }) : new Response('no', { status: 404 });
         };
@@ -281,7 +290,9 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             const sonic = { name: 'Sonic x Timberland 6-Inch Boot', kind: 'shoe', maker: 'Timberland', maker_cited: n('sneakernews'), facts: [
                 row('price', '$240', n('sonic-x-timberland'), n('sneakernews')), row('price', '¥39,600', n('sonic-jp')), row('release', '2026-12-23', n('sneakernews')),
             ].filter((r) => r.cited.length) };
+            const trail = /Trail Boot/.test(req.user) && { name: 'Trail Boot', kind: 'shoe', maker: null, facts: [row('price', /CAD 240/.test(req.user) ? 'CAD 240' : trailPrice, n('boot'))] };
             return { json: { things: [
+                ...(trail ? [trail] : []),
                 ...(sonic.facts.length ? [sonic] : []),
                 { name: 'Moc Toe Mid', kind: 'shoe', maker: 'Timberland', facts: [row('price', 'USD 190', n('moc-toe-mid')), ...(ownAddress ? [row('official_page', 'https://www.instagram.com/p/DhSonicPost1/', n('DhSonicPost1'))] : [])] },
                 { name: '6-inch Premium Waterproof Boots', kind: 'shoe', maker: 'Timberland', facts: [row('price', 'USD 210', n('6-inch-premium'))] },
@@ -289,13 +300,38 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         } };
         const s12 = createSearch({ fetchImpl: fetch12, llm: model, targetGuard: async () => {}, env: { SEARCH_BRAVE_KEY: 'k' }, log: { warn() {}, log() {}, error() {} } });
 
-        for (const url of ['https://www.instagram.com/p/DhKiivujaVU/', 'https://news.example.jp/sonic-boot']) {
+        for (const url of ['https://www.instagram.com/p/DhKiivujaVU/', 'https://news.example.jp/sonic-boot', 'https://consent.google.com/ml?continue=https://www.google.com/search?q=boot']) {
             searched.length = 0; steps.length = 0;
             const got = await s12.find({ url, profile: 'shoe_release' });
             assert.deepEqual([got.things, got.gaps, got.sources, searched, steps], [[], [POST_GAP], [], [], []], `${url}: a wall is no page, and nothing is guessed from the site's name`);
             assert.ok(got.receipt.steps.some((x) => x.step === 'source' && x.reason === 'unread'), JSON.stringify(got.receipt.steps));
         }
         ok('a post behind a sign-in or a cookie wall is not read: no thing, and the gap says what to add');
+
+        // A short product card is a page: its name and its price, read; nothing searched with sources 0, no sign-in gap.
+        searched.length = 0;
+        const card = await s12.find({ url: 'https://shop.example.ca/p/trail-boot', sources: 0, profile: 'shoe_release' });
+        assert.deepEqual([card.things.map((t) => [t.name, t.facts.map((f) => [f.field, f.value])]), card.gaps.includes(POST_GAP), card.sources.map((x) => x.url)],
+            [[['Trail Boot', [['price', { amount: 240, currency: 'CAD' }]]]], false, ['https://shop.example.ca/p/trail-boot']], JSON.stringify([card.things, card.gaps]));
+        ok('a product card of a few words is read: "Trail Boot — CAD 240" keeps its name and price');
+
+        // A .ca link that redirects to a shop of no one country: the page is the shop's, its "$30" no Canadian price.
+        const moved = await s12.find({ url: 'https://trail.example.ca/go/boot', sources: 0, profile: 'shoe_release' });
+        const movedPrice = moved.things[0].facts.find((f) => f.field === 'price');
+        assert.deepEqual([moved.sources.map((x) => x.url), movedPrice.value, movedPrice.unknown], [['https://www.trailco.com/p/trail-boot'], { amount: 30, currency: null }, ['currency']], JSON.stringify(moved));
+        // Sent again (the kept read answers) and two at once beside the card: each keeps where its own link led.
+        const [movedAgain, cardAgain] = await Promise.all([s12.find({ url: 'https://trail.example.ca/go/boot', sources: 0, profile: 'shoe_release' }), s12.find({ url: 'https://shop.example.ca/p/trail-boot', sources: 0, profile: 'shoe_release' })]);
+        assert.deepEqual([movedAgain.sources.map((x) => x.url), movedAgain.things[0].facts[0].value, cardAgain.sources.map((x) => x.url), cardAgain.things[0].facts[0].value],
+            [['https://www.trailco.com/p/trail-boot'], { amount: 30, currency: null }, ['https://shop.example.ca/p/trail-boot'], { amount: 240, currency: 'CAD' }]);
+        // The page names its currency: on a .ca site "All prices in USD. $30" is no Canadian price, and the model's USD row is kept.
+        for (const price of ['$30', 'USD 30']) {
+            trailPrice = price;
+            const usdPage = await s12.find({ url: 'https://shop.example.ca/p/trail-boot-usd', sources: 0, profile: 'shoe_release', official_domains: ['shop.example.ca'] });
+            const f = usdPage.things.length ? usdPage.things[0].facts.find((x) => x.field === 'price') : null;
+            assert.deepEqual(f && [f.value, f.status, f.unknown], [{ amount: 30, currency: null }, 'reported', ['currency']], `${price}: ${JSON.stringify(usdPage.things)}`);
+        }
+        trailPrice = '$30';
+        ok('the page\'s address is where the link led, and a currency the page names comes before its site\'s country');
 
         const words = await s12.find({ url: 'https://www.instagram.com/p/DhKiivujaVU/', q: 'Sonic x Timberland boot', profile: 'shoe_release' });
         assert.deepEqual(words.things.map((t) => t.name), ['Sonic x Timberland 6-Inch Boot'], 'a few words beside it name the thing');
@@ -323,6 +359,10 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         assert.deepEqual(one('$240', [['https://s1.com/x', 'Boot $240'], ['https://s2.com/x', 'Now $240 only']]).map((f) => [f.value, f.status, f.unknown]), [[{ amount: 240, currency: null }, 'reported', ['currency']]], 'a currency no page tells is said to be unknown');
         assert.deepEqual(one('$240', [['https://shop.ca/x', 'Boot $240'], ['https://shop.de/x', 'Boot $240']]).map((f) => [f.value, f.sources, f.unknown]), [[{ amount: 240, currency: 'CAD' }, [1, 2], undefined]], '"$" on a Canadian site is Canadian; on a German one it says no currency, and joins the price it fits');
         assert.deepEqual(one('$240', [['https://shop.de/x', 'Boot $240']]).map((f) => [f.value, f.unknown]), [[{ amount: 240, currency: null }, ['currency']]]);
+        const official = (value, text) => agreeOn([{ field: 'price', value, cited: [1] }], { fields: [{ name: 'price', type: 'money', about: '' }], official: ['shop.ca'], sources: [{ url: 'https://shop.ca/x', title: '', text }] }).facts.map((f) => [f.value, f.status, f.unknown]);
+        assert.deepEqual([official('$30', 'All prices in USD. Boot $30'), official('USD 30', 'All prices in USD. Boot $30'), official('30', 'Prices in USD and CAD. Boot 30')],
+            [[[{ amount: 30, currency: null }, 'reported', ['currency']]], [[{ amount: 30, currency: null }, 'reported', ['currency']]], [[{ amount: 30, currency: null }, 'reported', ['currency']]]], 'a currency the page names comes before its site\'s country');
+        assert.deepEqual(official('$30', 'Prices in CAD. Boot $30'), [[{ amount: 30, currency: 'CAD' }, 'confirmed', undefined]], 'the page and its country agree');
         assert.deepEqual(one('240', [['https://s1.com/x', 'Boot US$240'], ['https://s2.com/x', 'Boot 240 USD']]).map((f) => [f.value, f.status]), [[{ amount: 240, currency: 'USD' }, 'confirmed']], 'the page\'s currency is answered when the model left it out');
         assert.deepEqual(one('JPY 39600', [['https://www.timberland.co.jp/a', '価格 ¥39,600(税込)'], ['https://www.abc-mart.co.jp/b', '¥39,600']]).map((f) => [f.value, f.status]), [[{ amount: 39600, currency: 'JPY' }, 'confirmed']], '"¥" on Japanese sites is yen');
         const two = agreeOn([{ field: 'price', value: 'USD 240', cited: [1] }, { field: 'price', value: 'USD 250', cited: [2] }], { fields: [{ name: 'price', type: 'money', about: '' }], sources: [{ url: 'https://a.com/x', text: 'US$240' }, { url: 'https://b.com/x', text: 'US$250' }] }).facts;

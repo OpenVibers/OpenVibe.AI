@@ -36,6 +36,7 @@ const floor = require('../policy/floor');
 const { siteOf } = require('./fusion');
 const { PROFILES, profileSet, fieldOf, schemaFields, listProfiles } = require('./find-profiles');
 const { agreeOn, aboutIt, namedBy, read, support, complete } = require('./find-agree');
+const { amountsIn } = require('./find-amounts');
 const { decodeImage } = require('./transport');
 const { downscale } = require('../fetcher');
 const { PRIVATE_CALL, PURPOSES, AI_PURPOSES } = require('./terms');
@@ -58,15 +59,23 @@ const ELSEWHERE = 'The pages read are about something else: nothing in them was 
 const LINK_GAP = 'The link could not be read (some sites only show a post to people who are signed in), so this answer goes by the rest of what was given.';
 const FILLER = new Set(('the an and or of to in on at for from by with is are be it its this that you your we our us use uses used can will all more here how '
     + 'site website improve experience personalise personalize analytics advertising ads partners agree settings necessary essential storage device information content data services').split(' '));
+// A sentence of a sign-in or cookie wall: it speaks of logging in, cookies, consent, privacy or personalised ads.
+const WALL_LINE = /\b(?:log ?in(?:to)?|sign ?in|sign ?up|signup|create (?:an )?account|forgot(?:ten)? (?:your )?password|cookies?|consent|accept all|reject all|manage (?:preferences|options|cookies)|more options|privacy\w*|(?:non-)?personali[sz]ed|before you continue|enable javascript|captcha|verify (?:you are|that you are) (?:a )?human|access denied)\b|ログイン|新規登録|クッキー|로그인/iu;
+const SENTENCES = /(?<=[.!?。！？])\s+|[\r\n]+|\s+[•·|–—]\s+/u;
 /**
- * Whether a link's page says next to nothing of its own: under six words once a sign-in or cookie wall's words and the
- * site's name are taken out ("timberland_jp • Instagram", "Log in · Sign up"). Such a page counts as not read.
+ * Whether a link's page says next to nothing of its own. Its sentences of a sign-in or cookie wall are taken out, however
+ * long they are ("we use cookies to track outages and protect against spam, fraud and abuse"), and so are the wall's
+ * words and the site's name; what is left is the page's own. A page that had a wall needs six words of its own, one that
+ * had none three ("Trail Boot — CAD 240" is a product card); a price written with its currency is always a page's own.
  */
 function unread(page) {
     const site = new Set(siteOf(page.url).split('.')[0].split('-'));
-    const own = new Set((`${page.title || ''}\n${page.text || ''}`.replace(WALL, ' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((w) => w.length > 1 && !site.has(w) && !FILLER.has(w)));
-    const cjk = (`${page.title || ''}${page.text || ''}`.replace(WALL, '').match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu) || []).length;
-    return own.size + Math.floor(cjk / 3) < 6;
+    const lines = `${page.title || ''}\n${page.text || ''}`.split(SENTENCES), rest = lines.filter((x) => !WALL_LINE.test(x)).join('\n');
+    const walled = rest.length < lines.join('\n').length;
+    if (amountsIn(rest).some((x) => x.marks.length)) return false;
+    const own = new Set((rest.replace(WALL, ' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((w) => w.length > 1 && !site.has(w) && !FILLER.has(w)));
+    const cjk = (rest.replace(WALL, '').match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu) || []).length;
+    return own.size + Math.floor(cjk / 3) < (walled ? 6 : 3);
 }
 const floorOk = (text) => { try { return floor.check(String(text || '')).ok !== false; } catch { return true; } };
 
@@ -290,8 +299,9 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             // 1. What was given. The photo first: one that can't be read ends the call before anything is spent.
             const photo = v.image ? await pictureOf(v.image, { fetchImpl, targetGuard, signal }) : null;
             const page = v.url && !blocked.contents ? await part('read', () => contents({ ...readBody(v), ...(limit < Infinity ? { max_cost_usd: spare() } : {}) }, ctx)) : null;
-            const read0 = page && page.results && page.results[0];
-            if (read0 && unread({ url: v.url, ...read0 })) steps.push({ step: 'source', status: 'left_out', reason: 'unread' });   // read "ok", and holds only a wall
+            // The page is where the link led: a .ca link that redirects to a US shop is the US shop's page, its "$" no Canadian price.
+            const read0 = page && page.results && page.results[0] && { ...page.results[0], url: page.results[0].final_url || page.results[0].url };
+            if (read0 && unread(read0)) steps.push({ step: 'source', status: 'left_out', reason: 'unread' });   // read "ok", and holds only a wall
             else if (read0) add({ ...read0, given: true });
             const given = pool[0] || null;
             if (blocked.contents) gaps.push(`No page reader here ${v.pass.private === true ? 'can keep a private request private' : 'may be used for this purpose'}, so the link was not opened.`);
