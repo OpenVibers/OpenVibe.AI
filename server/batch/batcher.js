@@ -200,7 +200,9 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     function ctxSnapshot(ctx) {
         const out = {};
         for (const k of ['appRun', 'projectId', 'sandbox', 'appId', 'onBehalfOf', 'personSubject', 'personPays', 'serviceBudgeted',
-            'freeUse', 'byok', 'maxCostNano', 'communityOptIn', 'contentPolicy', 'presetPolicy', 'presetName']) {
+            'freeUse', 'byok', 'maxCostNano', 'communityOptIn', 'contentPolicy', 'presetPolicy', 'presetName',
+            // A run the person's yes pays (12-24): its end turns the hold on their caps into what it spent.
+            'paidBy', 'spendService', 'spendConsentOn']) {
             if (ctx && ctx[k] !== undefined) out[k] = ctx[k];
         }
         return out;
