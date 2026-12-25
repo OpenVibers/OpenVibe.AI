@@ -49,6 +49,27 @@ function firstOfNextMonth(nowMs) {
     return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
 }
 
+/** The first instant of this month (UTC), as the ISO string the runs ledger is compared with. */
+function monthStart(now) {
+    const start = new Date(now);
+    start.setUTCDate(1); start.setUTCHours(0, 0, 0, 0);
+    return start.toISOString();
+}
+
+/**
+ * What check() counts for a task kind this month: runs recorded under any route of the kind, or under a key that ever
+ * was a direct alias of one (every route version), succeeded or cached. The one query check() and the coverage read
+ * (server/budget/cap-coverage.js) both use, so the amount shown is the amount refused by, unrounded. A kind with no
+ * route counts nothing. A failed read throws; it is never 0.
+ */
+async function kindSpend({ db, kind, now = Date.now() }) {
+    if (!routesOfKind(kind).length) return 0;
+    const where = kindRunsWhere(kind);
+    const spent = await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM runs
+        WHERE created_at >= ? AND status IN ('succeeded', 'cached') AND ${where.sql}`).get(monthStart(now), ...where.args);
+    return Number(spent && spent.cost) || 0;
+}
+
 /**
  * Refuse a run when its task kind has spent its monthly cap. `routeKey` is the route the run will
  * use (after aliases), `db` the AI database, `now` the clock.
@@ -60,12 +81,7 @@ async function check({ db, routeKey, now = Date.now() }) {
     const row = await db.prepare('SELECT monthly_cap_usd FROM task_kind_caps WHERE task_kind = ?').get(kind);
     const cap = row ? Number(row.monthly_cap_usd) : 0;
     if (!(cap > 0)) return { kind, capped: false };
-    const start = new Date(now);
-    start.setUTCDate(1); start.setUTCHours(0, 0, 0, 0);
-    const where = kindRunsWhere(kind);
-    const spent = await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM runs
-        WHERE created_at >= ? AND status IN ('succeeded', 'cached') AND ${where.sql}`).get(start.toISOString(), ...where.args);
-    const cost = Number(spent && spent.cost) || 0;
+    const cost = await kindSpend({ db, kind, now });
     if (cost >= cap) {
         const retry = Math.max(60, Math.ceil((firstOfNextMonth(now) - now) / 1000));
         throw new AiError(429, 'cap.reached', `the ${kind} monthly cap of $${cap} is used ($${cost.toFixed(2)} this month); it resets on the first of next month`, { retry_after_seconds: retry });
@@ -73,4 +89,20 @@ async function check({ db, routeKey, now = Date.now() }) {
     return { kind, capped: false, cap, cost };
 }
 
-module.exports = { check, kindOfRoute, routesOfKind, kindRunsWhere, KIND_BY_ROUTE, KIND_BY_ALIAS, firstOfNextMonth };
+/**
+ * This month's cost per recorded route key, over check()'s month and statuses, to name spend no count reads. A
+ * failed read throws; it is never an empty month.
+ */
+async function spendByRouteKey({ db, now = Date.now() }) {
+    const rows = await db.prepare(`SELECT route_key, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
+        WHERE created_at >= ? AND status IN ('succeeded', 'cached') AND route_key IS NOT NULL GROUP BY route_key`).all(monthStart(now));
+    return rows.map((r) => ({ route_key: r.route_key, cost_usd: Number(r.cost) || 0 }));
+}
+
+/** Every (key, alias_of) pair any route version ever had: check()'s alias subquery reads all versions, not the latest. */
+async function aliasPairs({ db }) {
+    const rows = await db.prepare('SELECT DISTINCT key, alias_of FROM routes WHERE alias_of IS NOT NULL').all();
+    return rows.map((r) => ({ key: r.key, alias_of: r.alias_of }));
+}
+
+module.exports = { check, kindSpend, spendByRouteKey, aliasPairs, monthStart, kindOfRoute, routesOfKind, kindRunsWhere, KIND_BY_ROUTE, KIND_BY_ALIAS, firstOfNextMonth };
