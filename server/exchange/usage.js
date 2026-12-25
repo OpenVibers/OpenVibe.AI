@@ -25,8 +25,12 @@ const DAY = "to_char(created_at::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD')";
 // answered nothing, and a workflow that finished without an AI call (provider_key null: zero tokens,
 // zero cost) has no model to attribute.
 const REAL = "status = 'succeeded' AND synthetic = 0 AND provider_key IS NOT NULL";
-// A network offer: not someone's own key, a project's own provider, or a community machine or endpoint.
-const NAMED = "provider_key NOT LIKE 'byo:%' AND provider_key NOT LIKE 'project:%' AND provider_key NOT LIKE 'community%'";
+// A network offer: not someone's own key, a project's own provider, or a community machine or endpoint. The traffic
+// share (server/exchange/share.js) names offers by the same rule.
+const NOT_NAMED = ['byo:', 'project:', 'community'];
+const namedSql = (column = 'provider_key') => NOT_NAMED.map((p) => `${column} NOT LIKE '${p}%'`).join(' AND ');
+const isNetworkOffer = (key) => Boolean(key) && !NOT_NAMED.some((p) => String(key).startsWith(p));
+const NAMED = namedSql();
 
 const shape = (r) => ({
     requests: Number(r.requests) || 0,
@@ -108,4 +112,4 @@ function createUsage({ db, clock = { now: () => Date.now() } }) {
     return { read };
 }
 
-module.exports = { createUsage };
+module.exports = { createUsage, namedSql, isNetworkOffer };
