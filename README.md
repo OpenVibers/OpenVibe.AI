@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.497.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.498.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -243,7 +243,9 @@ minutes). One worker polls the batches the provider is working on (the claim is 
 expires on its own, so several workers are safe), writes every answer onto its own run (the status,
 the output, the tokens and the cost **at the provider's batch price**) and finishes the run on the
 ordinary path: the same settle, the same receipt, the same events. A deadline the provider cannot
-meet re-routes the item to the ordinary (background or standard) path, and the item says so.
+meet re-routes the item to the ordinary (background or standard) path, and the item says so. A
+re-routed customer item keeps what its one run did: its answer and that run's charge, or its error.
+It is never queued again, so it is never answered or charged twice.
 
 The money: the cost written on a run is what the provider really charged for the tier it really ran
 on (its own list price times its own batch discount), computed in nano-USD. The customer is charged
@@ -1180,7 +1182,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.497.0
+- openvibe-contracts: v0.498.0
 - openvibe-sdk: v0.246.0
-- openvibe-shared: v4.519.0
+- openvibe-shared: v4.520.0
 <!-- versions:end -->

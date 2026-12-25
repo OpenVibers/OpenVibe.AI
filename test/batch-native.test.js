@@ -793,6 +793,78 @@ t.test('settle-assurance: a batch answer whose receipt cannot be written commits
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
+t.test('a customer item re-routed past its deadline keeps the answer and the charge of its one run', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, {
+        AI_CREDITS: '1', AI_MODEL_CATALOG: '1', USAGE_SAMPLES: 'off',
+        OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai',
+    });
+    try {
+        // The ordinary path may use the shared provider too (it needs no key), so the re-routed run is paid.
+        await h.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, auth_mode: 'none', default_model: MODEL, provider_access: 'OWN_DEPLOYMENT', billing_profile: 'metered' }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'shared', model_key: MODEL, type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' }, metadata: { rate_version: 'retail-1' } }, { actor: 'test' });
+        const person = token('dana', ALL, { sub: 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B4', actorType: 'user' });
+        const res = await request(h.base, 'POST', '/api/v1/batches', { tok: person, body: { items: [{ prompt: 'a customer prompt' }], model: MODEL } });
+        assert.strictEqual(res.status, 201);
+        const batchId = res.body.batch.id;
+        const first = await h.batches.runOnce();
+        assert.strictEqual(first.route, 'native-batch', JSON.stringify(first));
+        await h.db.prepare("UPDATE batch_queue SET created_at = ? WHERE status = 'queued'").run(new Date(Date.now() - 60000).toISOString());
+        await h.batcher.submitOnce();
+        // The provider is still working, and the item's deadline has passed: the poll re-routes it.
+        await h.db.prepare("UPDATE batch_queue SET deadline_at = ? WHERE status = 'submitted'").run(new Date(Date.now() - 1000).toISOString());
+        const polled = await h.batcher.pollOnce();
+        assert.strictEqual(polled.status, 'rerouted', JSON.stringify(polled));
+        const ordinary = () => stub.state.calls.filter((c) => c.path === '/v1/chat/completions').length;
+        assert.strictEqual(ordinary(), 1, 'the ordinary path answered once');
+        const queued = await h.db.prepare('SELECT run_id FROM batch_queue WHERE batch_id = ?').all(batchId);
+        assert.strictEqual(queued.length, 1);
+        const run = await h.db.prepare('SELECT id, status, output, cost_usd FROM runs WHERE id = ?').get(queued[0].run_id);
+        assert.strictEqual(run.status, 'succeeded');
+        assert.ok(Number(run.cost_usd) > 0, 'the run has a cost');
+        const charge = BigInt(Number(run.cost_usd).toFixed(9).replace('.', '')).toString();
+        const settled = billing.state.settlements.length;
+        assert.strictEqual(settled, 1, 'the customer was charged once');
+        const item = await h.db.prepare('SELECT status, run_id, answer, cost_nano_usd, charged_nano_usd, capacity, claimed_until FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.strictEqual(item.status, 'succeeded');
+        assert.strictEqual(item.run_id, run.id);
+        assert.strictEqual(item.answer, 'the ordinary path answered');
+        assert.strictEqual(String(item.charged_nano_usd), charge);
+        assert.strictEqual(String(item.cost_nano_usd), charge);
+        assert.strictEqual(item.capacity, 'rerouted');
+        const batch = await h.db.prepare('SELECT status FROM batches WHERE id = ?').get(batchId);
+        assert.strictEqual(batch.status, 'succeeded');
+        // A later pass of the batch worker finds nothing to do: no second run, no second charge.
+        const later = await h.batches.runOnce();
+        assert.strictEqual(later.skipped, 'no item', JSON.stringify(later));
+        await h.batcher.runOnce();
+        assert.strictEqual(ordinary(), 1);
+        assert.strictEqual(billing.state.settlements.length, settled);
+        const runs = await h.db.prepare("SELECT id FROM runs WHERE workflow_key = 'ai.complete'").all();
+        assert.strictEqual(runs.length, 1, 'the item has one run');
+        const after = await h.db.prepare('SELECT status, run_id, answer, charged_nano_usd FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual({ ...after, charged_nano_usd: String(after.charged_nano_usd) },
+            { status: 'succeeded', run_id: run.id, answer: 'the ordinary path answered', charged_nano_usd: charge });
+
+        // An item the earlier release put back to waiting (no answer, nothing charged) while its run was
+        // charged: the batch worker writes it from that run, and never runs it again.
+        await h.db.prepare(`UPDATE batch_items SET status = 'waiting', answer = NULL, cost_nano_usd = 0, charged_nano_usd = 0,
+            error_code = 'batch.rerouted', error_detail = 'the provider could not meet the deadline' WHERE batch_id = ?`).run(batchId);
+        await h.db.prepare("UPDATE batches SET status = 'running', finished_at = NULL WHERE id = ?").run(batchId);
+        const healed = await h.batches.runOnce();
+        assert.strictEqual(healed.rerouted, true, JSON.stringify(healed));
+        assert.strictEqual(ordinary(), 1, 'no second run on the ordinary path');
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/batches').length, 1, 'no second provider batch');
+        const fixed = await h.db.prepare('SELECT status, run_id, answer, charged_nano_usd, error_code FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual({ ...fixed, charged_nano_usd: String(fixed.charged_nano_usd) },
+            { status: 'succeeded', run_id: run.id, answer: 'the ordinary path answered', charged_nano_usd: charge, error_code: null });
+        assert.strictEqual((await h.db.prepare('SELECT status FROM batches WHERE id = ?').get(batchId)).status, 'succeeded');
+        assert.strictEqual((await h.batches.runOnce()).skipped, 'no item');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
 t.test('a cancel after the claim and before the native send gives the provider nothing', async () => {
     const stub = await stubProvider();
     const billing = await fakeBilling();
