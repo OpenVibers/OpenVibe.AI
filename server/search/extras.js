@@ -53,7 +53,7 @@ const CATEGORIES = Object.freeze({
 });
 const CATEGORY_NAMES = Object.keys(CATEGORIES);
 
-const hostOf = (url) => { try { return new URL(String(url)).hostname.toLowerCase().replace(/^www\./, ''); } catch { return ''; } };
+const hostOf = (url) => { try { return new URL(String(url)).hostname.toLowerCase().replace(/\.$/, '').replace(/^www\./, ''); } catch { return ''; } };
 
 /** Is this result of the category? Its site, its address, or a vertical engine found it. */
 function inCategory(cat, r) {

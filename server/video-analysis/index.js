@@ -29,12 +29,15 @@ const { AiError } = require('../util');
 const schemas = require('../schemas');
 const events = require('../events');
 const { createVideoAnalysisStore } = require('./store');
-const { createLlm } = require('./llm');
+const { createLlm, spendOf } = require('./llm');
 const { createFfmpeg } = require('./ffmpeg');
 const { createSource } = require('./source');
 const { classifyText } = require('./explicit');
 const prompts = require('./prompts');
 const { STEPS, REPORT, FRAME_OUTPUT, ANALYSIS_OUTPUT } = require('./schema');
+
+/** The steps ai.video-analysis@1 allows in receipt.models. */
+const RECEIPT_MODEL_STEPS = new Set(['describe', 'analyse', 'explicit']);
 
 const r2 = (n) => Math.round(n * 100) / 100;
 const iso = (v) => (v ? new Date(v).toISOString() : null);
@@ -190,15 +193,22 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
         let usage = { input: 0, output: 0 };
         let cost = 0;
         let synthetic = false;
+        const stepCost = {};
+        // Every paid provider call of the run: the speech-to-text windows, the frames and the analysis, each
+        // try of a call that was asked again, and a call that failed after it was paid for.
         const addCall = (step, r) => {
             if (!r) return;
-            models.push({ step, provider: r.provider || null, model: r.model || null, tokens_in: r.tokens_in || 0, tokens_out: r.tokens_out || 0, cost_usd: Number(r.cost_usd) || 0 });
+            const c = Number(r.cost_usd) || 0;
+            models.push({ step, provider: r.provider || null, model: r.model || null, tokens_in: r.tokens_in || 0, tokens_out: r.tokens_out || 0, cost_usd: c });
             if (r.synthetic) synthetic = true;
             usage = { input: usage.input + (r.tokens_in || 0), output: usage.output + (r.tokens_out || 0) };
-            cost += Number(r.cost_usd) || 0;
+            cost += c;
+            stepCost[step] = (stepCost[step] || 0) + c;
         };
+        // What a failed call spent before it failed (llm.js puts it on the error).
+        const addFailedCall = (step, err) => { if (err && (Number(err.cost_usd) > 0 || err.tokens_in || err.tokens_out)) addCall(step, err); };
         const check = () => { if (ctx.signal && ctx.signal.aborted) throw new AiError(409, 'run.cancelled', 'cancelled'); };
-        const note = (key, status, detail, ms) => { stepReceipt.push({ key, status, detail: detail == null ? null : oneLine(detail, 300), cost_usd: 0, ms: Math.max(0, Math.round(ms || 0)) }); };
+        const note = (key, status, detail, ms) => { stepReceipt.push({ key, status, detail: detail == null ? null : oneLine(detail, 300), cost_usd: Math.round((stepCost[key] || 0) * 1e6) / 1e6, ms: Math.max(0, Math.round(ms || 0)) }); };
 
         let row = await store.ensure({ runId, input, depth, mediaId: input.media_id || null, owner });
         if (!row) throw new AiError(500, 'video_analysis.not_stored', 'the video analysis row could not be written');
@@ -295,7 +305,8 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
                             const exec = await pool.execute(route, 'transcribe', {
                                 filePath: wav, language: input.language || 'auto', seconds: len, startSec: 0, offsetSec: 0, words: true, timeoutMs: 900000,
                             }, { ...ctx, routeKey: route.key, routeVersion: route.version, promptHash: null });
-                            const res = exec.result || {};
+                            addCall('transcript', spendOf(exec));
+                            const res = (exec && exec.result) || {};
                             if (res.language) langs[res.language] = (langs[res.language] || 0) + 1;
                             const w = wordsOf(res.segments, start);
                             words.push(...w);
@@ -339,6 +350,7 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
                     readFrames++;
                 } catch (err) {
                     if (err && err.code === 'run.cancelled') throw err;
+                    addFailedCall('describe', err);
                     gaps.push('The frame at ' + f.t + ' s could not be read (' + oneLine(err && (err.detail || err.message), 160) + ').');
                 }
                 described.push({ t: f.t, url: f.url, caption, text, media_id: f.media_id || null, explicit });
@@ -369,6 +381,7 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
                 note('analyse', 'done', chapters.length + ' chapters, ' + entities.length + ' entities', clock.now() - t4);
             } catch (err) {
                 if (err && err.code === 'run.cancelled') throw err;
+                addFailedCall('analyse', err);
                 gaps.push('The model did not write the analysis (' + oneLine(err && (err.detail || err.message), 200) + '); there is no summary, no chapter and no entity.');
                 note('analyse', 'failed', err && (err.detail || err.message), clock.now() - t4);
             }
@@ -400,7 +413,9 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
                 tags,
                 ...(answer ? { answer } : {}),
                 explicit,
-                receipt: { steps: stepReceipt, models, cost_usd: Math.round(cost * 1e6) / 1e6 },
+                // ai.video-analysis@1 lists the model calls of the frames and the analysis; the speech-to-text
+                // windows are in the transcript step's cost_usd, and every call is in the total.
+                receipt: { steps: stepReceipt, models: models.filter((m) => RECEIPT_MODEL_STEPS.has(m.step)), cost_usd: Math.round(cost * 1e6) / 1e6 },
             };
             const v = schemas.validate(REPORT, report);
             if (!v.valid) throw new AiError(502, 'output.invalid', 'the video analysis does not match ai.video-analysis@1: ' + v.errors.map((e) => e.path + ' ' + e.message).join('; '), { errors: v.errors });

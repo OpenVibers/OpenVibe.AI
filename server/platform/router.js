@@ -6,6 +6,7 @@ const { isPrivateClipRequest } = require('../api/local-clip');
 const { createKeys } = require('./keys');
 const { claimRequest } = require('./idempotency');
 const { createSearch, CHARGE } = require('../search');
+const { LATE, LATE_WAIT_MS } = require('../search/late-read');
 const { usdOf } = require('../search/rate-cards');
 const { createAssetEvents } = require('../search/events');
 function platform({ db, auth, clock, log, searchFetch, credentials, registry, env = process.env, publicBase, valkey = null, llm = null, webhooks = null }) {
@@ -34,7 +35,12 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     const research = require('../search/research').createResearch({ db, search, llm, keys, now: () => clock.now(), log, CHARGE });
     // Exa-compatible search (12-04, "Even implement [Exa]"; server/search/exa-compat.js): Exa's SDKs with our base URL.
     const exa = require('../search/exa-compat');
-    const exaCompat = exa.createExaCompat({ db, search, keys, CHARGE, now: () => clock.now() });
+    const exaCompat = exa.createExaCompat({ db, search, keys, CHARGE, now: () => clock.now(), log });
+    /**
+     * What a search answer (or error) is charged: kept as the answer itself, since its charge is read when the key's hold
+     * settles, after any paid work it gave up on has ended (search/late-read.js LATE).
+     */
+    const noteCharge = (res, x) => { if (x && x[CHARGE] != null) { res.locals.searchCharge = x[CHARGE]; res.locals.searchFrom = x; } };
     const r = express.Router();
     const wrap = (fn) => async (req, res) => {
         try {
@@ -42,7 +48,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             const out = await fn(req, res);
             if (out !== undefined) res.json(out);
         } catch (e) {
-            if (e[CHARGE] != null) res.locals.searchCharge = e[CHARGE];
+            noteCharge(res, e);
             sendError(res, e, req.ov, log);
         }
     };
@@ -87,6 +93,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     r.delete('/api/v1/exchange/presets/:name', exchangePerson, wrap(req => presets.remove(owner(req), req.params.name)));
     const searchContext = req => ({
         subject: req.principal?.kind === 'user' ? req.principal.subject.id : null,
+        // Whose kept pages and answers these are: a person's, an app project's or a service's own, never one another's.
+        account: ownerOf(req),
         plan: req.searchPlan, budget: req.searchBudget,
         // Who asked, for the resale gate on the search's model steps (the answer, the rewrites): OpenVibe's own service,
         // a person on Exchange's own search page (their forwarded site session), or an outside caller. An Exchange key's
@@ -114,10 +122,22 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         }
         const p = search.search(kind, id && !body.search_id ? { ...body, search_id: id } : body, { ...searchContext(req), ...extra, signal: ac.signal });
         res.locals.searchSettled = p.then(
-            (out) => { res.locals.searchCharge = out[CHARGE]; },
-            (e) => { if (e[CHARGE] != null) res.locals.searchCharge = e[CHARGE]; },
+            (out) => { noteCharge(res, out); },
+            (e) => { noteCharge(res, e); },
         ).finally(() => { finished = true; if (id) running.delete(id); });
         return { id, p };
+    }
+    /** A find that stops when its caller hangs up, charged at what ran (as stoppable). */
+    function stoppableFind(req, res) {
+        const ac = new AbortController();
+        let finished = false;
+        res.on('close', () => { if (!finished && !res.writableFinished) ac.abort('cancelled'); });
+        const p = search.find(req.body || {}, { ...searchContext(req), signal: ac.signal });
+        res.locals.searchSettled = p.then(
+            (out) => { noteCharge(res, out); },
+            (e) => { noteCharge(res, e); },
+        ).finally(() => { finished = true; });
+        return p;
     }
     r.get('/api/v1/exchange/search/engines', wrap(async () =>
         ({ engines: await search.engines() })),
@@ -193,10 +213,10 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             // First: the id POST /v1/search/stop takes, so a reader that found what it needed can end the search.
             send('started', { id });
             const out = await p;
-            res.locals.searchCharge = out[CHARGE];
+            noteCharge(res, out);
             send('done', out);
         } catch (e) {
-            if (e[CHARGE] != null) res.locals.searchCharge = e[CHARGE];
+            noteCharge(res, e);
             send('error', { status: e.status || 500, code: e.code || 'ai.error', detail: e instanceof AiError ? String(e.message).slice(0, 300) : 'The search failed' });
         }
         res.end();
@@ -335,6 +355,9 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         searchLimit,
         wrap((req) => search.contents(req.body || {}, searchContext(req))),
     );
+    // What a link, a photo or a few words are about, with facts and the pages that say so (12-21; server/search/find.js).
+    r.post('/v1/find', allow, searchLimit, wrap((req, res) => stoppableFind(req, res)));
+    r.get('/v1/find/profiles', allow, wrap(() => search.findProfiles()));
     // Exchange keys only enter inference and the search surface. They never authorize management routes.
     async function keyMiddleware(req, res, next) {
         // Exa's SDKs send their key as x-api-key: on /exa/* an Exchange key there counts as a Bearer token.
@@ -358,10 +381,11 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                     '/v1/search/stop',
                     '/v1/fetch',
                     '/v1/contents',
+                    '/v1/find',
                 ].includes(req.path);
             const inference =
                 req.method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/completions', '/v1/embeddings', '/v1/images/generations'].includes(req.path);
-            const models = req.method === 'GET' && ['/v1/models', '/v1/generation'].includes(req.path);
+            const models = req.method === 'GET' && ['/v1/models', '/v1/generation', '/v1/find/profiles'].includes(req.path);
             // A key manages its owner's search monitors (each run is billed to the key that made the monitor).
             const monitorCall = /^\/v1\/search\/monitors(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|runs))?)?$/.test(req.path)
                 || /^\/v1\/search\/batches(\/sbat_[0-9A-HJKMNP-TV-Z]{26}(\/(results|cancel))?)?$/.test(req.path)
@@ -400,6 +424,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             if (planned) {
                 const kind = req.path === '/v1/fetch' ? 'fetch'
                     : req.path === '/v1/contents' ? 'contents'
+                    : req.path === '/v1/find' ? 'find'
                     : req.path === '/v1/search/reverse-image' ? 'reverse_image'
                     : req.path.split('/')[3] || 'web';
                 req.searchPlan = await search.prepare(kind, req.body || {}, { subject: key.owner });
@@ -465,6 +490,18 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                         Promise.race([res.locals.searchSettled, new Promise((r) => setTimeout(r, 60000).unref())]).then(done, done);
                         return;
                     }
+                    // Paid work the search gave up on that still runs: settle once it has ended, at what it did cost (at
+                    // most a minute; then at the ceilings still booked for it, never less).
+                    const late = isSearch ? ((result && result[LATE]) || (res.locals.searchFrom && res.locals.searchFrom[LATE])) : null;
+                    if (late && !res.locals.searchLateWaited) {
+                        res.locals.searchLateWaited = true;
+                        res.locals.searchLateWaiting = true;   // the 'close' after 'finish' waits too
+                        let timer = null;
+                        const then = () => { clearTimeout(timer); res.locals.searchLateWaiting = false; done(); };
+                        Promise.race([late, new Promise((r) => { timer = setTimeout(r, LATE_WAIT_MS); if (timer.unref) timer.unref(); })]).then(then, then);
+                        return;
+                    }
+                    if (res.locals.searchLateWaiting) return;
                     completed = true;
                     if (!result && tail)
                         for (const line of tail
@@ -479,7 +516,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                         }
                     const usage = result?.usage || {};
                     const cost =
-                        isSearch ? result?.[CHARGE] ?? res.locals.searchCharge
+                        isSearch ? result?.[CHARGE] ?? (res.locals.searchFrom ? res.locals.searchFrom[CHARGE] : res.locals.searchCharge)
                             : res.getHeader('x-openvibe-replayed') === '1' && res.statusCode < 400
                                 ? 0 : result?.x_openvibe?.cost_usd ?? res.locals.inferenceCharge ?? (!res.locals.inferenceAdmitted && res.writableFinished && res.statusCode < 500 && res.statusCode >= 400 ? 0 : undefined);
                     // Search uses only its own charge, never inference metadata.

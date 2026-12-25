@@ -114,7 +114,7 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
     } };
     const env = { SEARCH_BRAVE_KEY: 'k', SEARCH_SERPER_KEY: 'k', SEARCH_JINA_KEY: 'k' };
     const quiet = { warn() {}, log() {}, error() {} };
-    const s = () => createSearch({ env, fetchImpl, llm, log: quiet });
+    const s = () => createSearch({ targetGuard: async () => {}, env, fetchImpl, llm, log: quiet });
 
     asked.length = 0;
     const research = await s().search('web', { q: 'lantern makers Lisbon', depth: 'fast', category: 'research', engines: ['brave'] });
