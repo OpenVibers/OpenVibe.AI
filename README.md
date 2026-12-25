@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.491.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.498.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -174,6 +174,9 @@ key fail; provider configuration (an active provider without its credentials, or
 circuit) degrades it. `/metrics` (openvibe-shared/metrics) carries golden signals by route template,
 `ai_runs{state="queued"|"running"}`, `ai_provider_circuit{provider,state}` and the measured
 `ai_provider_circuit_open{provider,model,class}` and `ai_provider_failures_total{provider,class}`.
+`ai_routing_usage_reads_total{kind,result}` and `ai_routing_usage_rereads_total{kind,within}` count the router's
+usage reads since start and how many a usage cache of 1, 5, 15 or 60 s would have skipped, so
+`AI_ROUTING_USAGE_CACHE_MS` can be chosen from real traffic.
 
 Each HTTP request is aggregated by route template, method and status class, never by raw URL; `/shared`
 files, static assets, health, readiness and `/metrics` are not counted. Once a minute one `http.request`
@@ -240,7 +243,9 @@ minutes). One worker polls the batches the provider is working on (the claim is 
 expires on its own, so several workers are safe), writes every answer onto its own run (the status,
 the output, the tokens and the cost **at the provider's batch price**) and finishes the run on the
 ordinary path: the same settle, the same receipt, the same events. A deadline the provider cannot
-meet re-routes the item to the ordinary (background or standard) path, and the item says so.
+meet re-routes the item to the ordinary (background or standard) path, and the item says so. A
+re-routed customer item keeps what its one run did: its answer and that run's charge, or its error.
+It is never queued again, so it is never answered or charged twice.
 
 The money: the cost written on a run is what the provider really charged for the tier it really ran
 on (its own list price times its own batch discount), computed in nano-USD. The customer is charged
@@ -1034,6 +1039,12 @@ mix vectors from different providers (re-embed when the provider changes).
 | Guarantee | Test |
 |---|---|
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
+| `GET /api/v1/ai-companies` lists every company the router may send work to now (on, with its key; hidden ones too) and Google whenever `POST /api/v1/decisions` can call its Decisions API (its record on or off), with what it keeps and whether it trains, each fact with its page, "we don't know" when nobody recorded it, the weaker reading when two records share a company (whichever was read first), a name that never folds a provider into OpenVibe's own, community or unnamed line, a 503 (never an empty list) when the read fails, and no key, base URL, price or internal name; one line per company by its own name (Google for the Gemini key and both voices, Amazon for Polly, OpenRouter, Cloudflare), CLIP on OpenVibe's node on its own line and on a person's on the community one, a record's use from its capabilities when it has no model rows (and no line when it has none), where the company keeps the data when its page says, Anthropic, DeepSeek and Cloudflare (Workers AI's own models only) read from their own pages on 2026-12-23, and that reading reaching a Setup row that held the old placeholder | `test/ai-companies.test.js` |
+| Every model the Exchange catalog lists carries its own company's rules (age, places, business, what it may not be used for), each line with the company's own page and the day it was read: the 23 models listed on 2026-12-24 (`test/fixtures/exchange-catalog/callable-2026-12-24.json`) and every model the seed gives their providers; Gemma 4 follows its Apache 2.0 license, Muse Meta's Model API terms, whisper.cpp and CLIP OpenAI's MIT releases and BGE its MIT license, a license with no such rule saying so; a model on OpenVibe's own machines says no key is needed | `test/company-rules.test.js` |
+| "Stop at $X a day" on a person's own key (`PUT /api/v1/me/credentials/:provider/limit`, `server/key-day-limit.js`): a key without a limit behaves as before; the key list read carries each key's limit, today's use and the day's 80 percent notice (once a day); the limit stops the next request on the key, never the one running, and the run is not handed to the network (or to a later task choice) instead; on a key with a limit requests take turns (the next one reads the day once the running one's answer is in it), so two at once beside $9 of $10 never both go, whatever each costs, and a key goes past its limit by one request at most; a service using the person's key reads only that the limit is reached, never their amounts, limit or time zone (the person's own run is told all three); an answer whose request-log row could not be written still counts, and a day's use that cannot be read refuses the request (`credential.limit_unavailable`) without handing it to the network; a service naming the person uses their keys only for the providers they allowed that service (`/api/v1/me/key-apps`), read again when the run starts and before each request, and their only_my_keys still keeps the network out; an answer from a model with no price counts at the standard rates, never as free (one priced at 0 counts 0); requests side by side that pass 80 percent between them give the notice; the day is the person's own (their time zone, saved with the limit; UTC for a key saved before it) and turns over at their midnight; the service-stored key is refused at admission too; a re-save keeps the limit; the key is never in an answer or a log line | `test/key-day-limit.test.js` |
+| An answer on a person's own key from a model `AI_PRICING_JSON` does not price: the cost the provider's answer reported (OpenRouter's `usage.cost`, with what a key linked there charged), else the catalog's price for that model at that provider (its models row as typed: no markup, no override) when the key reaches that provider's own host; so the key's daily limit counts what it cost and stops the next request; a key pointed at another host, a catalog row with no output price or a catalog that cannot be read never price it from the catalog, and the limit still counts it at the standard rates; a model `AI_PRICING_JSON` prices keeps that price; what the key spent is the key's, not OpenVibe's: the run's own cost stays as before, so the Setup page's monthly cap and an Exchange key's monthly cap do not count it | `test/own-key-price.test.js` |
+| Where a company trains unless the account turns it off, the list (`our_account`) and the Exchange catalog's `data_policy.trains` say which side our account is on: Google's Gemini API paid tier (seen in AI Studio's billing on 2026-12-13) and the AWS AI services opt-out policy (not checked yet, so Amazon may train); "does not train" only from a reading with proof, an https page and a day at most 90 days old, never from one that is missing, broken (2026-02-30 too), future-dated or older, nor from one taken before the record's key was set again (Setup, the console, the settings; Gemini's voices on the same key too), and a key whose stamp cannot be written is refused; the router's own facts unchanged; a row made before the field gets it from the seed and a later owner reading stays | `test/ai-account-training.test.js` |
+| A person's yes to a service ("your Vibes pay", `server/spend-consents.js`): a run it pays holds its whole limit from the moment it is stored, with the task and the yes locked, so runs started together (one task, or several tasks the same day) share what is left of the task and daily caps and what they may be charged adds up to at most the cap; the run's end replaces the hold with what it spent (a run that broke before any answer gives it all back), once; a yes taken back or lowered a moment ago binds the next run even while the old one is cached; a run stopped while its answer is written, stopped while it waits, failed by a restart, or a batch run finished after a restart (its plan stored before this too) settles its hold the same way, at once; a paid stream stopped or broken part way counts at least what Billing charges for what it streamed; a run that admission refuses is not stored and not counted against the quotas (its request and files); the holds go in the person's export and with their account | `test/credits-run.test.js`, `test/batch-run.test.js`, `test/account-data.test.js` |
 | The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
@@ -1041,6 +1052,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Every provider error shape maps to balance/auth/rate_limit/transient/request; per-offer circuits, 30 s doubling backoff, persistence, key reset, catalogue status and the owner alert | `test/provider-circuits.test.js` |
 | An alias's routing plan (`GET /api/v1/admin/console/aliases/:alias/route`): the order and why, no provider request, no table changed (incumbents, metrics, circuits, request log, usage, runs), a dry-run evidence decision equal to the real one, the real call answering from the plan's first eligible offer, staff only | `test/explain-route.test.js` |
 | Hourly DeepSeek balance gauge, no key in logs, off under a drill | `test/provider-balance.test.js` |
+| Routing's usage reads are counted, with the reads a 1/5/15/60 s usage cache would have skipped (same provider and period, no run recorded since or during, failures apart), cache on or off | `test/routing-usage-repeats.test.js` |
 | Run receipts and their sign-in pages send one minified inline stylesheet whose CSP hash covers the bytes sent, under a size budget, with no inline script; the minifier keeps the source on an error | `test/console-inline-size.test.js` |
 | Quotas refuse with 429 + Retry-After **before** any provider call; per-service, attribution, cost caps | `test/quota.test.js` |
 | Free allowance: free up to the card's allowance then fully priced, reset per day/month (never for `none`), per subject, never past the cap under concurrent claims, absent at 0 | `test/free-allowance.test.js` |
@@ -1171,7 +1183,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.491.0
-- openvibe-sdk: v0.240.0
-- openvibe-shared: v4.495.0
+- openvibe-contracts: v0.498.0
+- openvibe-sdk: v0.246.0
+- openvibe-shared: v4.520.0
 <!-- versions:end -->
