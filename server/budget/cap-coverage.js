@@ -11,13 +11,13 @@
  *     (providers/index.js applyOwner): a run pinned to one exact offer skips it, and every speech run is pinned to
  *     its voice's offer (workflows/engine.js speakStep). What such a run spends is still counted toward the cap.
  *   - a Setup cap per step (task_kind_caps; server/setup/caps.js) is checked on the route a run resolves to, and
- *     counts that route's own month (setup/caps monthSpend): its runs plus runs recorded under any key that ever was
- *     its direct alias, in any route version. Every route of the kind is its own count, each allowed the whole
- *     amount. An alias that is switched off, missing, or now leads to a route of another kind is not held by the
- *     cap; a key that was an alias before and now leads elsewhere is still counted; spend recorded under a key the
- *     count does not read is not counted. It is checked only when a run is created (runs.js): AI's own model calls
- *     that create no run (a deep dive's, a search answer's, a video analysis's, memory's) use the same routes and are
- *     neither refused nor counted.
+ *     counts that route's whole task kind this month (setup/caps kindSpend): runs recorded under any route of the kind
+ *     plus runs recorded under any key that ever was a direct alias of one, in any route version. One count per kind.
+ *     An alias that is switched off, missing, or now leads to a route of another kind is not held by the cap; a key the
+ *     kind counts that now leads elsewhere is still counted (and may be counted by another kind's cap too); spend
+ *     recorded under a key the count does not read is not counted. It is checked only when a run is created (runs.js):
+ *     AI's own model calls that create no run (a deep dive's, a search answer's, a video analysis's, memory's) use the
+ *     same routes and are neither refused nor counted.
  *
  * A provider is judged the way the router judges it (server/providers/index.js): its class from billingProfile()
  * (a missing profile is metered), isLocalProvider() and metadata.paid; whether it can run at all from the key it
@@ -30,7 +30,7 @@
  * holds, never as an empty, healthy answer. Amounts compared with a cap are the unrounded ones enforcement
  * compares. Only names and yes/no are read here, never a secret value.
  */
-const { kindOfRoute } = require('../setup/caps');
+const { kindOfRoute, routesOfKind } = require('../setup/caps');
 const { VOICES } = require('../providers/speech');
 
 /** How many speech voices each provider serves: speakStep pins every voice to its provider's exact offer. */
@@ -115,11 +115,10 @@ function resolver(latest) {
     };
 }
 
-/** The routes whose month a Setup cap counts (setup/caps monthSpend is read for each): active, not an alias, of a capped kind. */
-function countRoutes({ routeCaps, routes }) {
-    if (!routeCaps || !routes) return [];
-    const kinds = new Set(routeCaps.filter((c) => Number(c.monthly_cap_usd) > 0).map((c) => c.task_kind));
-    return routes.filter((r) => r && r.key && r.status === 'active' && !r.alias_of && kinds.has(kindOfRoute(r.key))).map((r) => r.key).sort();
+/** The task kinds whose month a Setup cap counts (setup/caps kindSpend is read for each): capped, with a route of the kind. */
+function countKinds({ routeCaps }) {
+    if (!routeCaps) return [];
+    return [...new Set(routeCaps.filter((c) => Number(c.monthly_cap_usd) > 0 && routesOfKind(c.task_kind).length).map((c) => c.task_kind))].sort();
 }
 
 /**
@@ -129,11 +128,11 @@ function countRoutes({ routeCaps, routes }) {
  * @param credentials    { [provider]: { own, sent } } from the runtime key lookup (yes/no only), or null when unknown
  * @param routeCaps      task_kind_caps rows ({ task_kind, monthly_cap_usd }), or null when that read failed
  * @param routes         registry.listRoutes() (latest version of each: key, status, capability, alias_of), or null
- * @param routeCounts    { [route]: number | null } setup/caps monthSpend per countRoutes() route (null: that read failed)
+ * @param kindCounts     { [kind]: number | null } setup/caps kindSpend per countKinds() kind (null: that read failed)
  * @param routeSpend     setup/caps spendByRouteKey() ([{ route_key, cost_usd }] this month), or null
  * @param aliasHistory   setup/caps aliasPairs() ([{ key, alias_of }] over every version), or null
  */
-function capCoverage({ providers = [], providerCaps = [], providerSpend = {}, credentials = {}, routeCaps = [], routes = [], routeCounts = {}, routeSpend = [], aliasHistory = [] } = {}) {
+function capCoverage({ providers = [], providerCaps = [], providerSpend = {}, credentials = {}, routeCaps = [], routes = [], kindCounts = {}, routeSpend = [], aliasHistory = [] } = {}) {
     const gaps = [];
     const unavailable = [];
     const failed = (part, text) => { unavailable.push(part); gaps.push({ kind: 'lookup_failed', part, text }); };
@@ -228,78 +227,80 @@ function capCoverage({ providers = [], providerCaps = [], providerSpend = {}, cr
         const resolve = resolver(latest);
         const resolved = new Map([...latest.keys()].map((k) => [k, resolve(k)]));
         const spent = new Map((routeSpend || []).map((r) => [r.route_key, Number(r.cost_usd) || 0]));
-        // check()'s alias subquery: every key that ever named R as its alias_of, in any version (one hop).
+        // check()'s alias subquery: every key that ever named one of the kind's routes as its alias_of, in any version.
         const everAlias = new Map();
-        const everAliasOf = new Map();
         for (const a of aliasHistory || []) {
             if (!everAlias.has(a.alias_of)) everAlias.set(a.alias_of, new Set());
             everAlias.get(a.alias_of).add(a.key);
-            if (!everAliasOf.has(a.key)) everAliasOf.set(a.key, new Set());
-            everAliasOf.get(a.key).add(a.alias_of);
         }
-        const countedKeys = (route) => (aliasHistory ? new Set([route, ...(everAlias.get(route) || [])]) : null);
-        const cappedKinds = new Set(routeCaps.filter((c) => Number(c.monthly_cap_usd) > 0).map((c) => c.task_kind));
+        // Every key check() sums for a kind (setup/caps kindRunsWhere): the kind's own routes and every key that ever was
+        // a direct alias of one. Without the alias pairs only the kind's own routes are known.
+        const countedOf = (kind) => {
+            const own = routesOfKind(kind);
+            if (!aliasHistory) return null;
+            return new Set([...own, ...own.flatMap((r) => [...(everAlias.get(r) || [])])]);
+        };
+        const kindOfResolved = (key) => { const res = resolved.get(key); return res && res.route ? kindOfRoute(res.route) : null; };
+        const capped = routeCaps.filter((c) => Number(c.monthly_cap_usd) > 0).sort((a, b) => byText(a.task_kind, b.task_kind));
+        const countedByKind = new Map(capped.map((c) => [c.task_kind, countedOf(c.task_kind)]));
 
-        routeCapRows = routeCaps.filter((c) => Number(c.monthly_cap_usd) > 0).sort((a, b) => byText(a.task_kind, b.task_kind)).map((c) => {
+        routeCapRows = capped.map((c) => {
             const kind = c.task_kind;
             const amount = Number(c.monthly_cap_usd);
-            const buckets = new Map();
+            const own = new Set(routesOfKind(kind));
+            const counted = countedByKind.get(kind);
+            // Held now: a run on it resolves to a route of this kind, so check() refuses it once the kind's count reaches
+            // the cap. Its own recorded key is counted only if it is one of the kind's routes or ever was a direct alias of one.
+            const held = [];
             const notHeld = [];
             for (const [key, res] of resolved) {
-                if (res.route && kindOfRoute(res.route) === kind) {
-                    if (!buckets.has(res.route)) buckets.set(res.route, []);
-                    buckets.get(res.route).push({ key, hops: res.hops });
-                } else if (kindOfRoute(key) === kind || (latest.get(key).alias_of && kindOfRoute(latest.get(key).alias_of) === kind)) {
-                    // Named for this kind, or an alias of a route of it, yet a run on it is not checked against this cap.
-                    const why = res.route ? `now leads to ${res.route}${kindOfRoute(res.route) ? `, counted under the ${kindOfRoute(res.route)} cap` : ', which no Setup cap counts'}`
+                if (kindOfResolved(key) === kind) {
+                    held.push({ route: key, hops: res.hops, leads_to: res.route, own_key_counted: own.has(key) ? true : counted ? counted.has(key) : null });
+                } else if (own.has(key) || (latest.get(key).alias_of && own.has(latest.get(key).alias_of))) {
+                    // One of this kind's routes, or an alias of one, yet a run on it is not checked against this cap.
+                    const other = res.route ? kindOfRoute(res.route) : null;
+                    const why = res.route ? `now leads to ${res.route}${other ? `, a ${other} route, held by the ${other} cap` : ', which no Setup cap holds'}`
                         : res.off ? `${res.off} is switched off` : res.missing ? `${res.missing} does not exist` : 'its aliases go round in a loop';
                     notHeld.push({ route: key, why });
                 }
             }
-            const counted = new Set();
-            const bucketRows = [...buckets.entries()].sort(([a], [b]) => byText(a, b)).map(([route, held]) => {
-                const ks = countedKeys(route);
-                if (ks) for (const k of ks) counted.add(k);
-                // Held now: a run on it resolves here and is refused once this count reaches the cap. Its own recorded
-                // key is counted only if it is the route or ever was its direct alias.
-                const heldRows = held.sort((a, b) => byText(a.key, b.key)).map((h) => ({ route: h.key, hops: h.hops, own_key_counted: ks ? ks.has(h.key) : null }));
-                // Counted: every key check() sums, and whether it still leads here (current) or was an alias before.
-                const countedRows = ks ? [...ks].sort().map((k) => {
-                    const cur = latest.get(k);
-                    const res = resolved.get(k) || { missing: k };
-                    const link = k === route ? 'self' : cur && cur.alias_of === route ? 'alias_now' : 'alias_before';
-                    const now = res.route ? (res.route === route ? 'leads_here' : 'leads_elsewhere') : res.off ? 'off' : res.loop ? 'loop' : 'missing';
-                    const also = [...(everAliasOf.get(k) || [])].filter((z) => z !== route && cappedKinds.has(kindOfRoute(z))).sort();
-                    return { route_key: k, link, now, leads_to: res.route || null, also_counted_on: also, recorded_usd: routeSpend ? (spent.get(k) || 0) : null };
-                }) : null;
-                for (const r of countedRows || []) if (r.link === 'alias_before' && r.now !== 'leads_here' && r.recorded_usd > 0) gaps.push({ kind: 'former_alias_counted', task_kind: kind, route, route_key: r.route_key,
-                    text: `$${shown(r.recorded_usd)} recorded this month on ${r.route_key} counts against the ${kind} cap on ${route}, though ${r.route_key} no longer leads there (${r.now === 'leads_elsewhere' ? `it now leads to ${r.leads_to}` : r.now === 'off' ? 'it is switched off' : r.now === 'loop' ? 'its aliases loop' : 'it no longer exists'})${r.also_counted_on.length ? `; the same spend is also counted on ${list(r.also_counted_on)}` : ''}.` });
-                const has = Object.prototype.hasOwnProperty.call(routeCounts || {}, route);
-                const used = routeCounts && has && routeCounts[route] != null ? Number(routeCounts[route]) : null;
-                if (used == null) failed(`route_count:${route}`, `What the ${kind} cap has counted on ${route} this month could not be read, so whether it is reached is unknown.`);
-                // check()'s own comparison, on its own unrounded sum.
-                return { route, held: heldRows, counted: countedRows, spent_usd: used, reached: used == null ? null : used >= amount };
-            });
-            // Spend this month recorded under a key of this kind that no count of this cap reads.
-            const uncounted = routeSpend && aliasHistory ? [...spent.entries()].filter(([k, v]) => v > 0 && !counted.has(k)
-                && (kindOfRoute(k) === kind || (resolved.get(k) && resolved.get(k).route && kindOfRoute(resolved.get(k).route) === kind)))
+            held.sort((a, b) => byText(a.route, b.route));
+            const targets = [...new Set(held.map((h) => h.leads_to))].sort();
+            // Counted: every key check() sums, why it is counted, and whether a run on it is still held here.
+            const countedRows = counted ? [...counted].sort().map((k) => {
+                const cur = latest.get(k);
+                const res = resolved.get(k) || { missing: k };
+                const link = own.has(k) ? 'kind_route' : cur && own.has(cur.alias_of) ? 'alias_now' : 'alias_before';
+                const now = res.route ? (kindOfRoute(res.route) === kind ? 'leads_here' : 'leads_elsewhere') : res.off ? 'off' : res.loop ? 'loop' : 'missing';
+                const also = [...countedByKind.entries()].filter(([k2, set]) => k2 !== kind && set && set.has(k)).map(([k2]) => k2).sort();
+                return { route_key: k, link, now, leads_to: res.route || null, also_counted_by: also, recorded_usd: routeSpend ? (spent.get(k) || 0) : null };
+            }) : null;
+            for (const r of countedRows || []) if (r.now !== 'leads_here' && r.recorded_usd > 0) gaps.push({ kind: 'counted_not_held', task_kind: kind, route_key: r.route_key,
+                text: `$${shown(r.recorded_usd)} recorded this month on ${r.route_key} counts against the ${kind} cap, though a run on ${r.route_key} is no longer held by it (${r.now === 'leads_elsewhere' ? `it now leads to ${r.leads_to}` : r.now === 'off' ? 'it is switched off' : r.now === 'loop' ? 'its aliases loop' : 'it no longer exists'})${r.also_counted_by.length ? `; the same spend is also counted by the ${list(r.also_counted_by)} cap` : ''}.` });
+            const has = Object.prototype.hasOwnProperty.call(kindCounts || {}, kind);
+            const used = kindCounts && has && kindCounts[kind] != null ? Number(kindCounts[kind]) : null;
+            if (used == null && own.size) failed(`kind_count:${kind}`, `What the ${kind} cap has counted this month could not be read, so whether it is reached is unknown.`);
+            const spentUsd = own.size ? used : 0;
+            // Spend this month recorded under a key that resolves to this kind, yet that check() does not sum.
+            const uncounted = routeSpend && counted ? [...spent.entries()].filter(([k, v]) => v > 0 && !counted.has(k) && kindOfResolved(k) === kind)
                 .map(([k, v]) => ({ route_key: k, cost_usd: v })).sort((a, b) => byText(a.route_key, b.route_key)) : null;
-            const capabilities = new Set(bucketRows.map((b) => latest.get(b.route).capability).filter(Boolean));
-            const sameWork = [...latest.values()].filter((r) => !r.alias_of && r.status === 'active' && r.capability && capabilities.has(r.capability) && !buckets.has(r.key)).map((r) => r.key).sort();
+            const capabilities = new Set(targets.map((r) => latest.get(r).capability).filter(Boolean));
+            const heldKeys = new Set(held.map((h) => h.route));
+            const sameWork = [...latest.values()].filter((r) => !r.alias_of && r.status === 'active' && r.capability && capabilities.has(r.capability) && !heldKeys.has(r.key)).map((r) => r.key).sort();
 
-            if (!bucketRows.length) gaps.push({ kind: 'cap_holds_nothing', task_kind: kind,
+            if (!held.length) gaps.push({ kind: 'cap_holds_nothing', task_kind: kind,
                 text: `The ${kind} cap ($${amount} a month) holds no route that runs today, so it refuses nothing.` });
-            if (bucketRows.length > 1) gaps.push({ kind: 'separate_counts', task_kind: kind, routes: bucketRows.map((b) => b.route),
-                text: `The ${kind} cap ($${amount} a month) is counted separately on ${list(bucketRows.map((b) => b.route))}: each may spend $${amount}, so together up to $${shown(amount * bucketRows.length)} a month.` });
             if (uncounted && uncounted.length) gaps.push({ kind: 'spend_not_counted', task_kind: kind, route_keys: uncounted.map((u) => u.route_key),
                 text: `$${shown(uncounted.reduce((n, u) => n + u.cost_usd, 0))} spent this month on ${list(uncounted.map((u) => u.route_key))} is not counted by the ${kind} cap.` });
             if (sameWork.length) gaps.push({ kind: 'route_outside_cap', task_kind: kind, routes: sameWork,
                 text: `The ${kind} cap ($${amount} a month) does not count ${list(sameWork)}, which ${sameWork.length > 1 ? 'do' : 'does'} the same work.` });
             // check() runs when a run is created (runs.js); AI's own calls that create no run never reach it or its count.
-            if (bucketRows.length) gaps.push({ kind: 'calls_outside_runs_not_held', task_kind: kind, routes: bucketRows.map((b) => b.route),
-                text: `The ${kind} cap is checked, and counts spend, only for runs: AI's own model calls that create no run (a deep dive's, a search answer's, a video analysis's, memory's) may use ${list(bucketRows.map((b) => b.route))} too, and are neither stopped by it nor counted in it.` });
-            return { task_kind: kind, monthly_usd: amount, calls_outside_runs_held: false, counts: bucketRows, not_held: notHeld.sort((a, b) => byText(a.route, b.route)),
-                recorded_not_counted: uncounted, same_work_not_counted: sameWork };
+            if (targets.length) gaps.push({ kind: 'calls_outside_runs_not_held', task_kind: kind, routes: targets,
+                text: `The ${kind} cap is checked, and counts spend, only for runs: AI's own model calls that create no run (a deep dive's, a search answer's, a video analysis's, memory's) may use ${list(targets)} too, and are neither stopped by it nor counted in it.` });
+            // One count for the whole kind (setup/caps check()), compared unrounded with the cap.
+            return { task_kind: kind, monthly_usd: amount, calls_outside_runs_held: false, routes: targets, held, counted: countedRows,
+                spent_usd: spentUsd, reached: spentUsd == null ? null : spentUsd >= amount,
+                not_held: notHeld.sort((a, b) => byText(a.route, b.route)), recorded_not_counted: uncounted, same_work_not_counted: sameWork };
         });
     }
 
@@ -314,4 +315,4 @@ function capCoverage({ providers = [], providerCaps = [], providerSpend = {}, cr
     };
 }
 
-module.exports = { capCoverage, countRoutes, vendorOf, classify, COMPANY_DOMAINS };
+module.exports = { capCoverage, countKinds, vendorOf, classify, COMPANY_DOMAINS };

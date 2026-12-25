@@ -183,7 +183,8 @@ function meRouter({ choices = null, credentials, preferences, grants, auth, regi
         return out;
     }));
 
-    r.get('/api/v1/me/credentials', guard, run(async (req) => ({ credentials: [...(await credentials.listSelf(personOf(req))).map((c) => ({ ...c, id: c.provider, kind: 'api_key', label: c.provider, created: c.created_at, last_used: c.last_used_at || null })), ...(sessionCookies ? await sessionCookies.list('self', personOf(req)) : [])] })));
+    // Each key carries `limit` (its "Stop at $X a day", today's use and the day's notice), so the page draws them from this read.
+    r.get('/api/v1/me/credentials', guard, run(async (req) => ({ credentials: [...(await credentials.listSelf(personOf(req), { limits: true })).map((c) => ({ ...c, id: c.provider, kind: 'api_key', label: c.provider, created: c.created_at, last_used: c.last_used_at || null })), ...(sessionCookies ? await sessionCookies.list('self', personOf(req)) : [])] })));
     if (sessionCookies) {
         r.post('/api/v1/me/credentials', guard, run(async (req) => {
             const body = req.body || {};
@@ -201,6 +202,12 @@ function meRouter({ choices = null, credentials, preferences, grants, auth, regi
     r.put('/api/v1/me/credentials/:provider', guard, run(async (req) => {
         const out = await credentials.putSelf(personOf(req), req.params.provider, { ...(req.body || {}), ...(req.body && req.body.provider == null ? { provider: req.params.provider } : {}) });
         await audit(req, 'credential.self.put', { provider: out.provider, status: out.status, base_url: out.base_url });
+        return out;
+    }));
+    // "Stop at $X a day" beside one key: { usd_per_day: number | null, time_zone: 'Europe/Berlin' }.
+    r.put('/api/v1/me/credentials/:provider/limit', guard, run(async (req) => {
+        const out = await credentials.setSelfLimit(personOf(req), req.params.provider, req.body || {});
+        await audit(req, 'credential.self.limit', { provider: out.provider, usd_per_day: out.limit.usd_per_day, time_zone: out.limit.time_zone });
         return out;
     }));
     r.delete('/api/v1/me/credentials/:provider', guard, async (req, res) => {

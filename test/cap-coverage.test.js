@@ -7,9 +7,10 @@
  *   entry only when that is open in this process: a locked one is not a key). An unreadable key state is "unknown",
  *   never "no key". Providers are grouped by that key, never by a billing account; only a domain one company owns
  *   groups hosts, and that grouping is "may", unverified.
- * - A Setup cap is reported the way server/setup/caps.js check() enforces it: one count per route a run resolves to,
- *   each with the whole amount, read with check()'s own query and compared unrounded; every counted key is labelled
- *   current or former alias, and a former alias that now leads elsewhere but is still counted is named.
+ * - A Setup cap is reported the way server/setup/caps.js check() enforces it: one count for the whole task kind (every
+ *   route of the kind and every key that ever was a direct alias of one), read with check()'s own query and compared
+ *   unrounded; every counted key is labelled a route of the kind, a current alias or a former one, and a counted key
+ *   whose runs the cap no longer holds is named.
  * - A lookup that fails is reported unavailable for exactly its part, never as an empty, healthy answer; outages
  *   are injected by interposing on the database handle, never by DDL (the PostgreSQL runtime role owns no table).
  * The read sets no cap and never shows a key's value.
@@ -96,7 +97,7 @@ t.test('exact-offer: a provider cap is never claimed for a run pinned to one exa
         providerSpend: { 'google-tts': { today: 1, month: 10 }, gemini: { today: 0, month: 0 }, w1: { today: 0, month: 0 } },
         routeCaps: [{ task_kind: 'vision', monthly_cap_usd: 3 }, { task_kind: 'image', monthly_cap_usd: 0 }],
         routes: [R('default.json', { capability: 'chat' }), R('pics.vision', { alias_of: 'default.json' })],
-        routeCounts: { 'default.json': 0 }, routeSpend: [], aliasHistory: [] });
+        kindCounts: { vision: 0 }, routeSpend: [], aliasHistory: [] });
     const exact = out.gaps.filter((g) => g.kind === 'exact_runs_not_held');
     assert.deepEqual(exact.map((g) => [g.provider, g.voices]).sort(), [['gemini', 0], ['google-tts', Object.values(VOICES).filter((v) => v.provider === 'google-tts').length], ['w1', 0]],
         'every capped provider, none uncapped; a speech provider with the number of voices speakStep pins to its exact offer');
@@ -164,37 +165,38 @@ t.test('precision-partial: a cap is compared unrounded, and a partial ledger rea
     const tts = prov.keys[0].providers[0];
     assert.deepEqual([tts.spent.month_usd, tts.over], [0.9999996, false], '$0.9999996 of $1 is not over, as capHit compares it');
 
-    const routes = [R('default.chat', { capability: 'chat' }), R('chat.member', { alias_of: 'default.chat' }), R('default.json', { capability: 'chat' })];
+    const routes = [R('default.chat', { capability: 'chat' }), R('chat.member', { alias_of: 'default.chat' }), R('my.chat', { alias_of: 'default.chat' }), R('default.json', { capability: 'chat' })];
     const caps = [{ task_kind: 'chat', monthly_cap_usd: 1 }, { task_kind: 'vision', monthly_cap_usd: 1 }];
-    const full = capCoverage({ providers: [], providerCaps: [], routeCaps: caps, routes, routeCounts: { 'default.chat': 0.9999996, 'default.json': 1 },
+    const full = capCoverage({ providers: [], providerCaps: [], routeCaps: caps, routes, kindCounts: { chat: 0.9999996, vision: 1 },
         routeSpend: [{ route_key: 'default.chat', cost_usd: 0.9999996 }], aliasHistory: [{ key: 'chat.member', alias_of: 'default.chat' }] });
     assert.equal(full.complete, true);
-    const chat = full.route_caps.find((c) => c.task_kind === 'chat').counts[0];
+    const chat = full.route_caps.find((c) => c.task_kind === 'chat');
     assert.deepEqual([chat.spent_usd, chat.reached], [0.9999996, false], 'check() refuses at >= $1; $0.9999996 is not reached');
-    assert.equal(full.route_caps.find((c) => c.task_kind === 'vision').counts[0].reached, true);
+    assert.equal(full.route_caps.find((c) => c.task_kind === 'vision').reached, true);
 
-    // The alias pairs fail alone: the counts (check()'s own query) still stand; which keys they read does not.
-    const noAliases = capCoverage({ providers: [], providerCaps: [], routeCaps: caps, routes, routeCounts: { 'default.chat': 0.5, 'default.json': 0.25 },
+    // The alias pairs fail alone: the counts (check()'s own query) still stand; which aliases they read does not.
+    const noAliases = capCoverage({ providers: [], providerCaps: [], routeCaps: caps, routes, kindCounts: { chat: 0.5, vision: 0.25 },
         routeSpend: [{ route_key: 'default.chat', cost_usd: 0.5 }], aliasHistory: null });
     assert.deepEqual(noAliases.unavailable, ['route_aliases']);
     const c2 = noAliases.route_caps.find((c) => c.task_kind === 'chat');
-    assert.deepEqual([c2.counts[0].spent_usd, c2.counts[0].reached, c2.counts[0].counted, c2.recorded_not_counted], [0.5, false, null, null]);
-    assert.deepEqual(c2.counts[0].held.map((h) => [h.route, h.own_key_counted]), [['chat.member', null], ['default.chat', null]], 'unknown, not "not counted"');
+    assert.deepEqual([c2.spent_usd, c2.reached, c2.counted, c2.recorded_not_counted], [0.5, false, null, null]);
+    assert.deepEqual(c2.held.map((h) => [h.route, h.own_key_counted]), [['chat.member', true], ['default.chat', true], ['my.chat', null]],
+        'a route of the kind is always counted; an alias the kind\'s table does not name is unknown, not "not counted"');
 
-    // One count fails: only that route is unknown.
-    const oneCount = capCoverage({ providers: [], providerCaps: [], routeCaps: caps, routes, routeCounts: { 'default.chat': 0.5, 'default.json': null },
+    // One count fails: only that kind is unknown.
+    const oneCount = capCoverage({ providers: [], providerCaps: [], routeCaps: caps, routes, kindCounts: { chat: 0.5, vision: null },
         routeSpend: [], aliasHistory: [] });
-    assert.deepEqual(oneCount.unavailable, ['route_count:default.json']);
-    assert.equal(oneCount.route_caps.find((c) => c.task_kind === 'chat').counts[0].spent_usd, 0.5);
-    assert.deepEqual([oneCount.route_caps.find((c) => c.task_kind === 'vision').counts[0].spent_usd, oneCount.route_caps.find((c) => c.task_kind === 'vision').counts[0].reached], [null, null]);
+    assert.deepEqual(oneCount.unavailable, ['kind_count:vision']);
+    assert.equal(oneCount.route_caps.find((c) => c.task_kind === 'chat').spent_usd, 0.5);
+    assert.deepEqual([oneCount.route_caps.find((c) => c.task_kind === 'vision').spent_usd, oneCount.route_caps.find((c) => c.task_kind === 'vision').reached], [null, null]);
 
     // The spend breakdown fails alone: counts stand, only spend no count reads cannot be named.
-    const noSpend = capCoverage({ providers: [], providerCaps: [], routeCaps: caps, routes, routeCounts: { 'default.chat': 0.5, 'default.json': 0 }, routeSpend: null, aliasHistory: [] });
+    const noSpend = capCoverage({ providers: [], providerCaps: [], routeCaps: caps, routes, kindCounts: { chat: 0.5, vision: 0 }, routeSpend: null, aliasHistory: [] });
     assert.deepEqual(noSpend.unavailable, ['route_spend']);
-    assert.deepEqual([noSpend.route_caps[0].counts[0].spent_usd, noSpend.route_caps[0].recorded_not_counted], [0.5, null]);
+    assert.deepEqual([noSpend.route_caps[0].spent_usd, noSpend.route_caps[0].recorded_not_counted], [0.5, null]);
 });
 
-t.test('alias-retarget: one count per resolved route, every counted key labelled current or former, nested aliases as check() reads them', () => {
+t.test('one-count-per-kind and alias-retarget: one count for the whole kind, every counted key labelled, nested aliases as check() reads them', () => {
     const out = capCoverage({
         providers: [], providerCaps: [],
         routeCaps: [{ task_kind: 'chat', monthly_cap_usd: 5 }, { task_kind: 'vision', monthly_cap_usd: 3 }, { task_kind: 'speech', monthly_cap_usd: 10 }, { task_kind: 'image', monthly_cap_usd: 0 }],
@@ -214,7 +216,7 @@ t.test('alias-retarget: one count per resolved route, every counted key labelled
             R('news.voice3', { alias_of: 'news.voice' }),
             R('live.tts', { capability: 'speak' }),
         ],
-        routeCounts: { 'default.chat': 2.45, 'default.messages': 4, 'default.json': 0.3, 'background.vision': 0, 'default.speech': 2.4 },
+        kindCounts: { chat: 6.45, vision: 0.3, speech: 2.4 },
         aliasHistory: [
             { key: 'chat.member', alias_of: 'default.chat' }, { key: 'food.vision', alias_of: 'default.json' }, { key: 'food.vision', alias_of: 'default.chat' },
             { key: 'retired.chat', alias_of: 'default.chat' }, { key: 'pics.vision', alias_of: 'default.json' }, { key: 'space.ask', alias_of: 'old.ask' },
@@ -231,31 +233,32 @@ t.test('alias-retarget: one count per resolved route, every counted key labelled
     assert.deepEqual(out.route_caps.map((c) => c.task_kind), ['chat', 'speech', 'vision'], 'a 0 cap is no cap');
     const [chat, speech, vision] = out.route_caps;
 
-    assert.deepEqual(chat.counts.map((b) => [b.route, b.held.map((h) => h.route), b.spent_usd, b.reached]), [
-        ['default.chat', ['chat.member', 'default.chat', 'food.vision'], 2.45, false],
-        ['default.messages', ['default.messages'], 4, false],
+    // One count for the whole kind (setup/caps check() since #1133): default.chat and default.messages share the $5.
+    assert.deepEqual([chat.routes, chat.held.map((h) => h.route), chat.spent_usd, chat.reached],
+        [['default.chat', 'default.messages'], ['chat.member', 'default.chat', 'default.messages', 'food.vision'], 6.45, true]);
+    assert.ok(!out.gaps.some((g) => g.kind === 'separate_counts'), 'no kind is counted separately per route');
+    assert.ok(!('counts' in chat));
+    assert.deepEqual(chat.counted.map((k) => [k.route_key, k.link, k.now]), [
+        ['chat.member', 'kind_route', 'leads_here'], ['default.chat', 'kind_route', 'leads_here'], ['default.messages', 'kind_route', 'leads_here'],
+        ['food.vision', 'alias_now', 'leads_here'], ['retired.chat', 'alias_before', 'missing'], ['space.ask', 'kind_route', 'off'],
     ]);
-    assert.deepEqual(chat.counts[0].counted.map((k) => [k.route_key, k.link, k.now]), [
-        ['chat.member', 'alias_now', 'leads_here'], ['default.chat', 'self', 'leads_here'], ['food.vision', 'alias_now', 'leads_here'], ['retired.chat', 'alias_before', 'missing'],
-    ]);
-    assert.ok(out.gaps.some((g) => g.kind === 'former_alias_counted' && g.route_key === 'retired.chat' && /\$0\.7 recorded this month on retired\.chat counts against the chat cap on default\.chat, though retired\.chat no longer leads there \(it no longer exists\)/.test(g.text)));
+    assert.ok(out.gaps.some((g) => g.kind === 'counted_not_held' && g.route_key === 'retired.chat' && /\$0\.7 recorded this month on retired\.chat counts against the chat cap, though a run on retired\.chat is no longer held by it \(it no longer exists\)/.test(g.text)));
+    assert.ok(!out.gaps.some((g) => g.kind === 'counted_not_held' && g.route_key === 'space.ask'), 'nothing recorded, nothing named');
     assert.deepEqual(chat.not_held, [{ route: 'space.ask', why: 'old.ask is switched off' }]);
-    assert.match(out.gaps.find((g) => g.kind === 'separate_counts' && g.task_kind === 'chat').text,
-        /counted separately on default\.chat, default\.messages: each may spend \$5, so together up to \$10 a month/);
 
-    // food.vision was a vision alias and now leads to default.chat: the vision count still sums it, and so does chat's.
-    assert.deepEqual(vision.counts.map((b) => [b.route, b.held.map((h) => h.route)]), [['background.vision', ['background.vision']], ['default.json', ['default.json', 'pics.vision']]]);
-    assert.deepEqual(vision.not_held, [{ route: 'food.vision', why: 'now leads to default.chat, counted under the chat cap' }]);
-    const food = vision.counts[1].counted.find((k) => k.route_key === 'food.vision');
-    assert.deepEqual([food.link, food.now, food.leads_to, food.also_counted_on, food.recorded_usd], ['alias_before', 'leads_elsewhere', 'default.chat', ['default.chat'], 0.3]);
-    assert.ok(out.gaps.some((g) => g.kind === 'former_alias_counted' && g.task_kind === 'vision' && /it now leads to default\.chat\); the same spend is also counted on default\.chat/.test(g.text)));
+    // food.vision is a vision route in the kind table and now leads to default.chat: the vision count still sums it, and so does chat's.
+    assert.deepEqual([vision.routes, vision.held.map((h) => h.route)], [['background.vision', 'default.json'], ['background.vision', 'default.json', 'pics.vision']]);
+    assert.deepEqual(vision.not_held, [{ route: 'food.vision', why: 'now leads to default.chat, a chat route, held by the chat cap' }]);
+    const food = vision.counted.find((k) => k.route_key === 'food.vision');
+    assert.deepEqual([food.link, food.now, food.leads_to, food.also_counted_by, food.recorded_usd], ['kind_route', 'leads_elsewhere', 'default.chat', ['chat'], 0.3]);
+    assert.deepEqual(chat.counted.find((k) => k.route_key === 'food.vision').also_counted_by, ['vision']);
+    assert.ok(out.gaps.some((g) => g.kind === 'counted_not_held' && g.task_kind === 'vision' && /it now leads to default\.chat\); the same spend is also counted by the chat cap/.test(g.text)));
 
     // Nested: news.voice2 was a direct alias before (still counted, labelled former, leads here now); news.voice3 never
     // was, so it is held (refused at the cap) but its own recorded key is not counted.
-    const sp = speech.counts[0];
-    assert.deepEqual(sp.held.map((h) => [h.route, h.hops, h.own_key_counted]), [['default.speech', 0, true], ['news.voice', 1, true], ['news.voice2', 2, true], ['news.voice3', 2, false]]);
-    assert.deepEqual(sp.counted.map((k) => [k.route_key, k.link, k.now]), [['default.speech', 'self', 'leads_here'], ['news.voice', 'alias_now', 'leads_here'], ['news.voice2', 'alias_before', 'leads_here']]);
-    assert.ok(!out.gaps.some((g) => g.kind === 'former_alias_counted' && g.route_key === 'news.voice2'), 'a former alias that still leads here is no gap');
+    assert.deepEqual(speech.held.map((h) => [h.route, h.hops, h.own_key_counted]), [['default.speech', 0, true], ['news.voice', 1, true], ['news.voice2', 2, true], ['news.voice3', 2, false]]);
+    assert.deepEqual(speech.counted.map((k) => [k.route_key, k.link, k.now]), [['default.speech', 'kind_route', 'leads_here'], ['news.voice', 'alias_now', 'leads_here'], ['news.voice2', 'alias_before', 'leads_here']]);
+    assert.ok(!out.gaps.some((g) => g.kind === 'counted_not_held' && g.route_key === 'news.voice2'), 'a former alias that still leads here is no gap');
     assert.deepEqual(speech.recorded_not_counted, [{ route_key: 'news.voice3', cost_usd: 0.6 }]);
     assert.ok(out.gaps.some((g) => g.kind === 'spend_not_counted' && g.task_kind === 'speech' && /\$0\.6 spent this month on news\.voice3 is not counted by the speech cap/.test(g.text)));
     assert.deepEqual(speech.same_work_not_counted, ['live.tts']);
@@ -333,7 +336,7 @@ t.test('the console read: effective-class, precision and alias-retarget against 
 
         // precision: the speech count is check()'s own sum, unrounded: under $1, so not reached, and check() lets a run through.
         const speech = r.body.route_caps.find((c) => c.task_kind === 'speech');
-        const counted = speech.counts.find((b) => b.route === 'default.speech');
+        const counted = speech;
         const enforced = await setupCaps.check({ db: h.db, routeKey: 'default.speech' });
         assert.equal(counted.spent_usd, enforced.cost, 'the count shown is the count check() refuses by');
         assert.ok(counted.spent_usd < 1 && counted.spent_usd > 0.99999);
@@ -342,12 +345,12 @@ t.test('the console read: effective-class, precision and alias-retarget against 
         // alias-retarget: capcov.voice is no longer held by the speech cap, yet its spend is still counted there and on default.chat.
         assert.ok(!counted.held.some((x) => x.route === 'capcov.voice'));
         const voice = counted.counted.find((k) => k.route_key === 'capcov.voice');
-        assert.deepEqual([voice.link, voice.now, voice.leads_to, voice.also_counted_on, voice.recorded_usd], ['alias_before', 'leads_elsewhere', 'default.chat', ['default.chat'], 0.5]);
-        assert.ok(r.body.gaps.some((g) => g.kind === 'former_alias_counted' && g.task_kind === 'speech' && g.route_key === 'capcov.voice'));
-        const chatCount = r.body.route_caps.find((c) => c.task_kind === 'chat').counts.find((b) => b.route === 'default.chat');
+        assert.deepEqual([voice.link, voice.now, voice.leads_to, voice.also_counted_by, voice.recorded_usd], ['alias_before', 'leads_elsewhere', 'default.chat', ['chat'], 0.5]);
+        assert.ok(r.body.gaps.some((g) => g.kind === 'counted_not_held' && g.task_kind === 'speech' && g.route_key === 'capcov.voice'));
+        const chatCount = r.body.route_caps.find((c) => c.task_kind === 'chat');
         assert.deepEqual(chatCount.counted.find((k) => k.route_key === 'capcov.voice').link, 'alias_now');
         assert.equal(chatCount.spent_usd, (await setupCaps.check({ db: h.db, routeKey: 'default.chat' })).cost);
-        assert.deepEqual(counted.held.find((x) => x.route === 'capcov.deep'), { route: 'capcov.deep', hops: 2, own_key_counted: false });
+        assert.deepEqual(counted.held.find((x) => x.route === 'capcov.deep'), { route: 'capcov.deep', hops: 2, leads_to: 'default.speech', own_key_counted: false });
 
         assert.ok(!r.text.includes(SECRET) && !r.text.includes(OWN_SECRET), 'a key is named, never shown');
         const after = await h.db.prepare('SELECT COUNT(*)::int AS n FROM provider_spend_caps').get();
@@ -379,8 +382,8 @@ t.test('injected-outage-under-runtime-role: each lookup fails in turn, through t
         ['FROM usage_daily WHERE provider_key', ['provider_spend:cc-a'], (b) => b.keys.flatMap((k) => k.providers).find((p) => p.provider === 'cc-a').over === null],
         ['FROM task_kind_caps', ['route_caps'], (b) => b.route_caps === null && b.keys !== null],
         ['FROM routes r JOIN', ['routes'], (b) => b.route_caps === null],
-        ['GROUP BY route_key', ['route_spend'], (b) => b.route_caps.every((c) => c.recorded_not_counted === null && c.counts.every((x) => x.spent_usd != null))],
-        ['SELECT DISTINCT key, alias_of', ['route_aliases'], (b) => b.route_caps.every((c) => c.counts.every((x) => x.counted === null && x.spent_usd != null))],
+        ['GROUP BY route_key', ['route_spend'], (b) => b.route_caps.every((c) => c.recorded_not_counted === null && c.spent_usd != null)],
+        ['SELECT DISTINCT key, alias_of', ['route_aliases'], (b) => b.route_caps.every((c) => c.counted === null && c.spent_usd != null)],
     ];
     for (const [needle, parts, holds] of cases) {
         const r = await outage(h, needle, () => read(h));
@@ -390,11 +393,10 @@ t.test('injected-outage-under-runtime-role: each lookup fails in turn, through t
         assert.ok(holds(r.body), `${needle}: the failed part is null, the rest stands`);
         for (const p of parts) assert.ok(r.body.gaps.some((g) => g.kind === 'lookup_failed' && g.part === p), needle);
     }
-    // check()'s count query fails: each counted route is unknown on its own, nothing is called reached or not.
-    const r = await outage(h, 'route_key IN (SELECT key FROM routes WHERE alias_of', () => read(h));
-    assert.ok(r.body.unavailable.length >= 2 && r.body.unavailable.every((p) => p.startsWith('route_count:')), JSON.stringify(r.body.unavailable));
-    assert.ok(r.body.unavailable.includes('route_count:default.speech') && r.body.unavailable.includes('route_count:default.chat'));
-    assert.ok(r.body.route_caps.every((c) => c.counts.every((x) => x.spent_usd === null && x.reached === null)));
+    // check()'s count query fails: each capped kind is unknown on its own, nothing is called reached or not.
+    const r = await outage(h, 'route_key IN (SELECT key FROM routes WHERE alias_of IN', () => read(h));
+    assert.deepEqual(r.body.unavailable, ['kind_count:chat', 'kind_count:speech']);
+    assert.ok(r.body.route_caps.every((c) => c.spent_usd === null && c.reached === null));
     // And it is healthy again once the handle is restored.
     assert.equal((await read(h)).body.complete, true);
 });
@@ -435,20 +437,26 @@ t.test('calls-outside-runs against the real caller: a reached vision cap refuses
     const at = new Date().toISOString();
     await h.db.prepare('INSERT INTO task_kind_caps (task_kind, monthly_cap_usd, updated_at, updated_by) VALUES (\'vision\', 1, ?, \'test\')').run(at);
     await h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, route_key, status, requester_type, requester_id, input, input_hash, cost_usd, created_at)
-        VALUES ('run_capcov_json', 'capcov', 1, 'default.json', 'succeeded', 'service', 'test', '{}', 'x', 2, ?)`).run(at);
+        VALUES ('run_capcov_json', 'capcov', 1, 'default.json', 'succeeded', 'service', 'test', '{}', 'x', 0.75, ?)`).run(at);
+    await h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, route_key, status, requester_type, requester_id, input, input_hash, cost_usd, created_at)
+        VALUES ('run_capcov_bgv', 'capcov', 1, 'background.vision', 'succeeded', 'service', 'test', '{}', 'x', 0.5, ?)`).run(at);
     try {
+        // One count for the kind: $0.75 on default.json and $0.5 on background.vision reach the $1 vision cap together.
         await assert.rejects(setupCaps.check({ db: h.db, routeKey: 'default.json' }), (err) => err.code === 'cap.reached', 'a run on default.json is refused');
+        await assert.rejects(setupCaps.check({ db: h.db, routeKey: 'background.vision' }), (err) => err.code === 'cap.reached', 'a run on background.vision is refused');
         const seen = [];
         const pool = Object.assign(Object.create(h.pool), { execute: (route, ...rest) => { seen.push(route.key); return h.pool.execute(route, ...rest); } });
         await createLlm({ registry: h.registry, pool }).call({ routeKey: 'default.json', system: 's', user: 'u', retry: false }).catch(() => null);
         assert.deepEqual(seen, ['default.json'], 'the deep dive / search call reached the provider pool on the capped route: check() never ran for it');
         const r = await read(h);
         const vision = r.body.route_caps.find((c) => c.task_kind === 'vision');
-        assert.equal(vision.counts.find((b) => b.route === 'default.json').reached, true);
+        assert.deepEqual([vision.spent_usd, vision.reached], [await setupCaps.kindSpend({ db: h.db, kind: 'vision' }), true]);
+        assert.equal(vision.spent_usd, 1.25, 'the read shows the one count both routes share');
+        assert.ok(vision.routes.includes('default.json') && vision.routes.includes('background.vision'));
         assert.equal(vision.calls_outside_runs_held, false);
         assert.ok(r.body.gaps.some((g) => g.kind === 'calls_outside_runs_not_held' && g.task_kind === 'vision' && g.routes.includes('default.json')));
     } finally {
-        await h.db.prepare('DELETE FROM runs WHERE id = \'run_capcov_json\'').run();
+        await h.db.prepare('DELETE FROM runs WHERE id IN (\'run_capcov_json\', \'run_capcov_bgv\')').run();
         await h.db.prepare('DELETE FROM task_kind_caps WHERE task_kind = \'vision\'').run();
     }
 });
