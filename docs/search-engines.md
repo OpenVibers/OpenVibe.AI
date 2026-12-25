@@ -195,7 +195,7 @@ address is no proof of what a page shows, and a bare number is no price ("bake a
   `¥30` are some dollar or yen, unless the page's own site is of a country whose currency the sign can mean: `¥` on a
   `.jp` site is yen, `$` on a `.ca` site or a `/en-us/` page of a shop is Canadian or US dollars, when the page names
   no other currency the sign could be (`All prices in USD. $30` on a `.ca` site stays some dollar); the site is the one
-  the link led to, after its redirects, for a page found by the search too, whose title and words are then that page's own, never the search's title or snippet of the address searched; a currency named elsewhere on the page never fills one in, though it rules one
+  the link led to, after its redirects, for a page found by the search too, whose title, date and words are then that page's own, never the search's title, date or snippet of the address searched; a currency named elsewhere on the page never fills one in, though it rules one
   out: `$30` on a page in CAD is no US price), a number with its sign (a dash with a space after it, a range such as `10-30`
   or `10 -30`, and a piece of a code such as `TB-30` are neither 30 nor -30, while a spaced em dash after words, or an
   en dash before a currency, is a pause: `Trail Boot — CAD 240` is 240, but after an amount it is a range:
@@ -362,7 +362,7 @@ engine. The page is [openvibe.exchange/search](https://openvibe.exchange/search)
 | `own_index`, `cache` | `false` leaves OpenVibe's own index out, or never answers from memory |
 | `category` | `news`, `tech_news`, `research`, `company`, `people`, `code`, `financial`, `pdf`, `security`, `personal_site`, `podcast`: one more query with the category's words, searches on its sites, its free vertical index (research: OpenAlex; tech_news: Hacker News; security: NVD), and its pages ranked first; Exa is told the category in its own words |
 | `highlights` | `true` or `{ "max_characters": 100–8000 }`: every result gets the passages of its page that answer the query, in page order |
-| `text` | `true` or `{ "max_characters": 200–20000 }`: every read result gets its page text (a read that was redirected also says `final_url`, the page the text is from, and `final_title`, that page's own title when it has one) |
+| `text` | `true` or `{ "max_characters": 200–20000 }`: every read result gets its page text (a read that was redirected also says `final_url`, the page the text is from, `final_title`, that page's own title when it has one, and `final_published`, that page's own date when it gives one) |
 | `summary` | `true` or `{ "query", "schema" }`: every read result gets a short summary, or an object shaped by `schema` (one model step) |
 | `include_text`, `exclude_text` | up to 5 phrases each: every result must contain / must not contain them (checked on the page when it was read) |
 | `to` | YYYY-MM-DD: nothing published after it (with `from`, a date range) |

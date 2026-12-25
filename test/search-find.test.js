@@ -269,12 +269,16 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             'https://shop.example.ca/p/trail-boot-usd': ['Trail Boot', 'All prices in USD. Trail Boot $30. Ships from Portland, Oregon.'],
             // The maker's page a catalog's link leads to: the boot is gone, and no price is written on it.
             'https://www.trailco.com/p/trail-boot-gone': ['Trailco Trail Boot', 'Trail Boot. This item is out of stock.'],
+            // The maker's news of November 2024 (its own date, the third), and one of this month: "opens December 23" of each.
+            'https://www.trailco.com/p/trail-boot-store-2024': ['Trailco Trail Boot store', 'The Trail Boot store opens December 23.', '2024-11-05T09:00:00Z'],
+            'https://www.trailco.com/p/trail-boot-store-2026': ['Trailco Trail Boot store', 'The Trail Boot store opens December 23.', '2026-12-01T09:00:00Z'],
             // A shop's own words that a wall also says: cookies, a privacy screen.
             'https://bakery.example.ca/p/cookies': ['Chocolate Chip Cookies', 'A dozen hand-baked chocolate chip cookies with toasted walnuts cost CAD 24.'],
             'https://shop.example.com/p/privacy-screen': ['Privacy Screen Protector', 'Privacy screen protector for the phone. Two in a box.'],
         };
         const MOVED = { 'https://trail.example.ca/go/boot': 'https://www.trailco.com/p/trail-boot', 'https://boots.example.ca/r/trail-boot': 'https://www.trailco.com/p/trail-boot', 'https://catalog.example.com/r/trail-boot': 'https://www.trailco.com/p/trail-boot-gone',
-            'https://boots.example.ca/r/trail-boot-dot': 'https://www.trailco.com./p/trail-boot' };
+            'https://boots.example.ca/r/trail-boot-dot': 'https://www.trailco.com./p/trail-boot',
+            'https://boots.example.ca/r/store-2024': 'https://www.trailco.com/p/trail-boot-store-2024', 'https://boots.example.ca/r/store-2026': 'https://www.trailco.com/p/trail-boot-store-2026' };
         const unsearched = (l) => l.includes('instagram') || l.includes('example.jp') || l.includes('google') || l.includes('trail') || l.includes('bakery') || l.includes('privacy');
         let searchMoved = false;   // the search finds only a .ca address that redirects to the US shop
         const searched = [], steps = [];
@@ -287,6 +291,8 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
                 searched.push(u.searchParams.get('q'));
                 if (searchMoved === 'dot') return json({ web: { results: [{ title: 'Trail Boot', url: 'https://boots.example.ca/r/trail-boot-dot', description: 'Trail Boot. $30.' }] } });
                 if (searchMoved === 'dotted') return json({ web: { results: [{ title: 'Trail Boot', url: 'https://www.trailco.com./p/trail-boot', description: 'Trail Boot. $30.' }] } });
+                // A listing dated November 2024, as the address searched is: its date is not where the link led.
+                if (/^store-/.test(searchMoved)) return json({ web: { results: [{ title: 'Trail Boot store', url: `https://boots.example.ca/r/${searchMoved}`, description: 'The Trail Boot store.', page_age: '2024-11-04T00:00:00' }] } });
                 if (searchMoved === 'catalog') return json({ web: { results: [{ title: 'Trail Boot USD 30', url: 'https://catalog.example.com/r/trail-boot', description: 'Trail Boot. USD 30.' }] } });
                 if (searchMoved) return json({ web: { results: [{ title: 'Trail Boot', url: 'https://boots.example.ca/r/trail-boot', description: 'Trail Boot. $30.' }] } });
                 return json({ web: { results: Object.entries(RECORDED).filter(([l]) => !unsearched(l)).map(([link, [title, body]]) => ({ title, url: link, description: body.slice(0, 200) })) } });
@@ -294,18 +300,20 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             if (u.hostname === 'search.openvibe.network') return json({ results: [] });
             if (MOVED[at]) return new Response(null, { status: 302, headers: { location: MOVED[at] } });
             const page = RECORDED[at];
-            return page ? new Response(`<html><head><title>${page[0]}</title></head><body><p>${page[1].replace(/\n/g, '</p><p>')}</p></body></html>`, { status: 200, headers: { 'content-type': 'text/html' } }) : new Response('no', { status: 404 });
+            return page ? new Response(`<html><head><title>${page[0]}</title>${page[2] ? `<meta property="article:published_time" content="${page[2]}">` : ''}</head><body><p>${page[1].replace(/\n/g, '</p><p>')}</p></body></html>`, { status: 200, headers: { 'content-type': 'text/html' } }) : new Response('no', { status: 404 });
         };
         // The model of 12-23: from a page that names nothing it still names a boot, and lists what other pages sell.
         const model = { call: async (req) => {
             steps.push(req.schemaName);
-            if (req.schemaName === 'find_plan') return { json: { name: 'Timberland 6-inch Premium Waterproof Boots', queries: ['Timberland boots'] }, model: 'fake/small', cost_usd: 0.0004 };
+            // A question of its own (the dated store pages) is searched as asked, so no kept search of another answers it.
+            const store = /The person asks: (Trail Boot store-\d+)/.exec(req.user);
+            if (req.schemaName === 'find_plan') return { json: { name: 'Timberland 6-inch Premium Waterproof Boots', queries: [store ? store[1] : 'Timberland boots'] }, model: 'fake/small', cost_usd: 0.0004 };
             const n = (path) => { const m = [...req.user.matchAll(/^\[(\d+)\] .*\n(https:\S+)/gm)].find((x) => x[2].includes(path)); return m ? [Number(m[1])] : []; };
             const row = (field, value, ...cited) => ({ field, value, cited: cited.flat() });
             const sonic = { name: 'Sonic x Timberland 6-Inch Boot', kind: 'shoe', maker: 'Timberland', maker_cited: n('sneakernews'), facts: [
                 row('price', '$240', n('sonic-x-timberland'), n('sneakernews')), row('price', '¥39,600', n('sonic-jp')), row('release', '2026-12-23', n('sneakernews')),
             ].filter((r) => r.cited.length) };
-            const trail = /Trail Boot/.test(req.user) && { name: 'Trail Boot', kind: 'shoe', maker: null, facts: [row('price', /CAD 240/.test(req.user) ? 'CAD 240' : trailPrice, n('trail-boot'))] };
+            const trail = /Trail Boot/.test(req.user) && { name: 'Trail Boot', kind: 'shoe', maker: null, facts: [/opens December 23/.test(req.user) ? row('release', '2026-12-23', n('trail-boot')) : row('price', /CAD 240/.test(req.user) ? 'CAD 240' : trailPrice, n('trail-boot'))] };
             const shop = [/Chocolate Chip Cookies/.test(req.user) && { name: 'Chocolate Chip Cookies', kind: 'product', maker: null, facts: [row('price', 'CAD 24', n('cookies'))] },
                 /Privacy Screen Protector/.test(req.user) && { name: 'Privacy Screen Protector', kind: 'product', maker: null, facts: [row('variant', 'Two in a box', n('privacy-screen'))] }].filter(Boolean);
             return { json: { things: [
@@ -369,6 +377,19 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         assert.deepEqual([catalogAgain.sources.map((x) => x.title), catalogAgain.things.flatMap((t) => t.facts.filter((f) => f.field === 'price'))], [['Trailco Trail Boot'], []]);
         searchMoved = false; trailPrice = '$30';
         ok('a searched page that redirects keeps its own title and words: the search\'s "USD 30" is not confirmed by the maker\'s page');
+
+        // Its date is the page's own too (the review of 1fb2bccb): the listing and the maker's page both say November 2024,
+        // so the page's "opens December 23" is no December 23 of 2026. A page of this month that says it is, whatever the listing.
+        for (const [mode, day, release] of [['store-2024', '2024-11-05T09:00:00Z', []], ['store-2026', '2026-12-01T09:00:00Z', [['2026-12-23', 'reported']]]]) {
+            searchMoved = mode;
+            const dated = await s12.find({ q: `Trail Boot ${mode}`, sources: 1, profile: 'shoe_release' });
+            assert.deepEqual([dated.sources.map((x) => [x.url, x.published]), dated.things.flatMap((t) => t.facts.filter((f) => f.field === 'release').map((f) => [f.value, f.status]))],
+                [[[`https://www.trailco.com/p/trail-boot-${mode}`, day]], release], `${mode}: ${JSON.stringify([dated.sources, dated.things])}`);
+            const listed = await s12.search('web', { q: `Trail Boot ${mode}`, depth: 'fast', steps: { pages_read: 1 }, text: true });
+            assert.deepEqual(listed.results.map((r) => [r.final_url, r.final_published]), [[`https://www.trailco.com/p/trail-boot-${mode}`, day]], `${mode}: ${JSON.stringify(listed.results)}`);
+        }
+        searchMoved = false;
+        ok('a searched page that redirects keeps its own date: a November 2024 page\'s "opens December 23" is no 2026 day');
 
         // The caller's domains hold for where the link led: an allowed .ca address that redirects to an excluded shop (or out
         // of the included sites) is that shop's page, never a source, never read into the facts or the search's results.

@@ -660,10 +660,11 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                     const page = await (ceiling === 0n ? untilStop(reading) : reading);
                     charged += chargeOf(page, CHARGE); open += openOf(page);
                     // Where the link led, as /v1/contents says it: the text read is that page's, not the address searched.
-                    // Its title is that page's own too (the search's title is of the address searched), or none when the reader gave none.
+                    // Its title and its date are that page's own too (the search's are of the address searched), or none when the reader gave none.
                     if (page.final_url && page.final_url !== r.url) {
                         r.final_url = String(page.final_url);
                         if (page.title) r.final_title = decode(String(page.title)).slice(0, 300);
+                        if (page.published) r.final_published = String(page.published).slice(0, 40);
                     }
                     const passage = passageOf(page.text, v.queries[0]);
                     if (passage) r.excerpt = passage;
