@@ -325,9 +325,15 @@ function createBatchService({ db, runs, registry = null, community = null, price
     /**
      * The settle check: the run settles only if the route it really used costs at most what the customer
      * was charged. A route that costs more is refused, and the item keeps waiting.
+     *
+     * `verdict`, when given, is this run's own answer: 'checking' while the check runs, then 'ok' or
+     * 'refused'. The caller decides on it, never on the item's stored error_code, which an earlier run
+     * may have left behind.
      */
-    function settleCheck({ item, route, charge, batch }) {
+    function settleCheck({ item, route, charge, batch, verdict = null }) {
+        const say = (state) => { if (verdict) verdict.state = state; };
         return async ({ usage, retailBase, provider, model }) => {
+            say('checking');
             const tokens = {
                 input: Number(usage.input_tokens || 0),
                 cached: Number(usage.cached_read_tokens || 0),
@@ -339,7 +345,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
             // and the answering offer's own list price when the router fell over to another offer.
             const named = route && provider && String(provider) === String(route.provider) && String(model) === String(route.model);
             const real = named ? retailChargeNano(costCard(route), tokens) : retailChargeNano(retailBase, tokens);
-            if (real <= charged) return { ok: true, charged: String(charged), absorbed: '0', real: String(real) };
+            if (real <= charged) { say('ok'); return { ok: true, charged: String(charged), absorbed: '0', real: String(real) }; }
             // The route cost more than the customer paid. The loss budget may cover the difference.
             const left = await budgetLeft();
             const absorbed = real - charged;
@@ -348,12 +354,14 @@ function createBatchService({ db, runs, registry = null, community = null, price
                     .run(String(absorbed), 'regular', iso(), item.batch_id, item.idx);
                 await db.prepare('UPDATE batches SET ran_on_regular_capacity = true, absorbed_nano_usd = absorbed_nano_usd + ?, updated_at = ? WHERE id = ?')
                     .run(String(absorbed), iso(), batch.id);
+                say('ok');
                 return { ok: true, charged: String(charged), absorbed: String(absorbed), real: String(real) };
             }
             // The route cost more than the customer paid: the settle is refused, the item is marked, and
             // it waits for a route it can afford. Nothing is charged.
             await db.prepare("UPDATE batch_items SET error_code = 'batch.cost_exceeded', error_detail = ?, absorbed_nano_usd = 0, updated_at = ? WHERE batch_id = ? AND idx = ?")
                 .run('the route cost more than the customer was charged', iso(), item.batch_id, item.idx);
+            say('refused');
             return { ok: false, reason: 'the route cost more than the customer was charged', charged: String(charged), real: String(real) };
         };
     }
@@ -415,7 +423,10 @@ function createBatchService({ db, runs, registry = null, community = null, price
         const prefer = route && route.source !== 'community' && !regular
             ? { provider: route.provider, model: route.model }
             : null;
-        const check = settleCheck({ item, route, charge, batch });
+        // This run's own settle verdict. A run with no Balance hold (a free or own-GPU route) never settles,
+        // so its verdict stays unset: nothing was charged and nothing was refused.
+        const verdict = { state: null };
+        const check = settleCheck({ item, route, charge, batch, verdict });
         const created = await runs.create(body, principal, {
             requestId: `batch-${batch.id}-${item.idx}`,
             discount: String(settings.discount),
@@ -435,17 +446,19 @@ function createBatchService({ db, runs, registry = null, community = null, price
                     iso(), batch.id, item.idx);
             return { ok: false, code };
         }
-        // The settle may have been refused (the route cost more than the customer paid): the item waits
-        // again and the customer is charged nothing.
-        const marked = await db.prepare('SELECT error_code FROM batch_items WHERE batch_id = ? AND idx = ?').get(batch.id, item.idx);
-        if (marked && marked.error_code === 'batch.cost_exceeded') {
+        // The run is marked succeeded before it settles: a wait cut short by its timeout may come back while
+        // the check is still running, so the verdict is read once the run has finished.
+        if (verdict.state === 'checking' && created.promise) await Promise.resolve(created.promise).catch(() => null);
+        // This run's settle was refused (the route cost more than the customer paid), or its check never
+        // finished (so it did not settle): the item waits again and the customer is charged nothing.
+        if (verdict.state === 'refused' || verdict.state === 'checking') {
             await db.prepare("UPDATE batch_items SET status = 'waiting', run_id = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?")
                 .run(run.id || null, iso(), batch.id, item.idx);
             return { ok: false, code: 'batch.cost_exceeded' };
         }
         const answer = textOf(run);
         await db.prepare(`UPDATE batch_items SET status = 'succeeded', run_id = ?, answer = ?, capacity = ?, route_provider = ?, route_model = ?, route_reason = ?,
-            waiting_reason = NULL, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?`)
+            waiting_reason = NULL, error_code = NULL, error_detail = NULL, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?`)
             .run(run.id || null, answer, regular ? 'regular' : (route ? route.source : 'low-cost'),
                 route ? route.provider : null, route ? route.model : null,
                 regular ? 'the deadline passed and the owner\'s loss budget covered ordinary capacity' : reason, iso(), batch.id, item.idx);

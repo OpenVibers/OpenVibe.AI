@@ -367,6 +367,35 @@ t.test('the settle check refuses a route whose cost exceeds the charge', async (
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+t.test('a prompt refused once for cost is answered by the next affordable run, and never run again', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream({ failFirst: true });
+    const h = await bootShared(billing);
+    try {
+        await seed(h, up, { primary: 'own', fallbacks: [{ provider: 'paid', model: 'gpt-up' }] });
+        const id = await submit(h);
+        // First pass: the own route fails, the paid fallback answers, and the settle is refused.
+        await h.batches.runOnce();
+        const refused = await itemOf(h, id);
+        assert.strictEqual(refused.status, 'waiting', JSON.stringify(refused));
+        assert.strictEqual(refused.error_code, 'batch.cost_exceeded');
+        // Second pass: the network's own route answers, at a cost inside the charge.
+        await h.batches.runOnce();
+        const item = await itemOf(h, id);
+        assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
+        assert.strictEqual(item.answer, 'an answer from upstream', 'the answer is kept');
+        assert.strictEqual(item.error_code, null, 'the earlier refusal no longer shows on the answered item');
+        assert.strictEqual(item.error_detail, null);
+        // The next tick finds nothing to do: the prompt is not sent a third time.
+        const calls = up.calls;
+        const third = await h.batches.runOnce();
+        assert.deepStrictEqual(third, { skipped: 'no item' });
+        assert.strictEqual(up.calls, calls, 'no third call to a provider');
+        const batch = (await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch;
+        assert.strictEqual(batch.status, 'succeeded', JSON.stringify(batch));
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('a batch over the cap is refused, and nothing is stored', async () => {
     const h = await getDefaultBoot();
     try {
