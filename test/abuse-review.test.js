@@ -154,6 +154,51 @@ t.test('the console routes list cases and record a disposition under the write c
     }
 });
 
+t.test('a disposition from Exchange names the owner it verified, and only Exchange may name one', async () => {
+    await clear();
+    const abuse = makeAbuse();
+    const OWNER = USER(7);
+    // Each request says which principal the token carried: Exchange's service or another first-party service.
+    const auth = { requireCap: () => (req, _res, next) => { req.principal = { sub: req.get('x-test-principal') }; req.ov = { traceId: 'trace-owner' }; next(); } };
+    const app = express();
+    app.use(consoleDataRouter({
+        db: tdb.db, registry: { ...registry, async listProviders() { return []; }, async listModels() { return []; } },
+        pool: {}, quotas: {}, cache: {}, runs: {}, auth, abuse,
+        ops: { async providerView(p) { return { key: p.key }; } },
+        settings: {}, fetchImpl: async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }),
+    }));
+    const server = createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const signals = [64601, 64602, 64603, 64604];
+    for (const asn of signals) await abuse._test.audit('abuse.throttled', { reason: 'velocity', kind: 'asn', asn, tier: null });
+    const ids = Object.fromEntries((await abuse.reviewCases({ status: 'open' })).cases.map((c) => [c.asn, c.id]));
+    const dispose = async (asn, headers) => {
+        const res = await fetch(`${base}/api/v1/admin/console/abuse-review/${ids[asn]}/disposition`, {
+            method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ status: 'acknowledged', note: 'seen' }) });
+        const body = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(body));
+        return body;
+    };
+    try {
+        // Exchange's service naming the owner it verified: the case and its audit row name that person.
+        const owned = await dispose(64601, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': OWNER, 'x-ov-role': 'owner' });
+        assert.strictEqual(owned.reviewed_by, OWNER);
+        const stored = (await abuse.reviewCases({})).cases.find((c) => c.id === ids[64601]);
+        assert.strictEqual(stored.reviewed_by, OWNER, 'the stored case names the person, not the Exchange service');
+        const row = audits.find((a) => a[1] === 'abuse.review_disposed' && a[3] === String(ids[64601]));
+        assert.ok(row, 'the disposition is audited');
+        assert.strictEqual(row[0], OWNER, 'the audit row names the person who acted');
+        // Exchange without the owner role, or with an id that is not a person's: the service itself.
+        assert.strictEqual((await dispose(64602, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': OWNER, 'x-ov-role': 'staff' })).reviewed_by, 'svc:exchange');
+        assert.strictEqual((await dispose(64603, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': 'svc:live', 'x-ov-role': 'owner' })).reviewed_by, 'svc:exchange');
+        // Any other service that sends the same headers is recorded as itself: only Exchange verifies the owner.
+        assert.strictEqual((await dispose(64604, { 'x-test-principal': 'svc:live', 'x-ov-subject': OWNER, 'x-ov-role': 'owner' })).reviewed_by, 'svc:live');
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+});
+
 t.test('concurrent first events open exactly one case per signal (null ASN/tier included)', async () => {
     await clear();
     const abuse = makeAbuse();
