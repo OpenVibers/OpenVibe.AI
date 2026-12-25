@@ -20,7 +20,7 @@
 const { shadowWorkflowMatches } = require('./budget/shadow-lineage');
 const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
-const { parseCostUsd } = require('./credits');
+const { parseCostUsd, retailChargeNano } = require('./credits');
 const { CACHE_INPUT } = require('./workflows/hooks');
 const { preferenceLines } = require('./user-modules');
 const { preferredTarget } = require('./providers/task');
@@ -36,6 +36,7 @@ const { receiptEffort } = require('./effort/receipt');
 const advisor = require('./advisor');
 const { buildReceipt } = require('./exchange/receipts');
 const privacy = require('./exchange/privacy');
+const exchangeConstraints = require('./exchange/constraints');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'cached']);
 // The two answers a cancel of a batch-class run gives: the work was never sent, or it already was.
@@ -795,6 +796,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 let offers = await pool.offers(prepared.route, prepared.operation, ctx).catch(() => []);
                 // A pinned run waits on the provider it pinned, never on another eligible one.
                 if (pinned) offers = offers.filter((o) => o.provider === pinned.provider && (pinned.model == null || o.model === pinned.model));
+                // A batch answer lands without the router's send-time preset check, so the preset chooses the batch
+                // offer here: an offer its rules keep out (region, data policy, max_price, …) never takes the prompt.
+                // A lookup that fails leaves no batch offer, and the run is routed (and checked) at once.
+                if (offers.length && ctx.presetPolicy && Object.keys(ctx.presetPolicy).length) {
+                    offers = typeof pool.constrainOffers === 'function'
+                        ? await pool.constrainOffers(offers, ctx.presetPolicy).then((r) => r.order, () => [])
+                        : [];
+                }
                 if (offers.length) autoBatch = await batch.planRun({ prepared, offers, principal, ctx, input, requestId: requestId || id, maxCostNano });
             }
             if (autoBatch) {
@@ -1245,6 +1254,24 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
     }
 
+    /**
+     * What a failed run's settle charges their Balance, in nano-USD: Billing's own answer (the charge and any shortfall
+     * they owe), else the charge of the settled usage on the run's card, never less than the streamed output's projection.
+     */
+    function settleChargeNano(credit, usage, reply) {
+        if (reply && reply.charge_nano_usd != null) {
+            try { return BigInt(String(reply.charge_nano_usd)) + BigInt(String(reply.shortfall_nano_usd || '0')); } catch { /* the computed charge below */ }
+        }
+        let charge = 0n;
+        try {
+            const u = credit.usageOf(usage);
+            if (credit.retail) charge = retailChargeNano(credit.retail, { input: u.input_tokens, cached: u.cached_read_tokens, cacheWrite: u.cache_write_tokens, output: u.output_tokens });
+        } catch { charge = 0n; }
+        let projected = 0n;
+        try { projected = BigInt(credit.projectedNano().charge || 0n); } catch { projected = 0n; }
+        return charge > projected ? charge : projected;
+    }
+
     async function execute(id, { controller, reserved, scope, ctx, input, hold = null }) {
         const row = await getRow(id);
         if (!row || row.status !== 'queued') { inflight.delete(id); return; }
@@ -1274,6 +1301,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         let firstDeltaAt = null;
         let streamed = false;
         let onRoute = null;
+        // Whether this run's spend already went on the person's task and day totals (their yes to a service):
+        // the success path counts it, and a step that throws after that must not count it again.
+        let taskSpendCounted = false;
         try {
             // AI Exchange F: hold prepaid Balance before the first managed provider call (AI_CREDITS, off by
             // default). A run with no project to bill (a first-party service, a cache hit, BYOK) begins no session
@@ -1445,7 +1475,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // What the run spent goes on the budget of its run token (Codes C3): the same tokens and cost the
             // quota accounting counts, so the next request of a run over its budget is refused.
             if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: r.usage.input + r.usage.output, cost: r.cost });
-            if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti) await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost).catch(() => {});
+            if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti) {
+                taskSpendCounted = true;
+                await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost)
+                    .catch((e) => log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`));
+            }
             if (r.fallbackUsed) await registry.audit('system', 'run.fallback', 'run', id, { trace: row.trace_id, metadata: { workflow: row.workflow_key, provider: r.provider, route: r.route && r.route.key } });
             // Output shaped by someone's preferences, or kept for nobody (history off), is never cached for reuse.
             if (scope && row.cache_key && !r.synthetic && wf.cache_mode !== 'none' && preferences.history !== false && !preferenceLines(preferences)) {
@@ -1497,22 +1531,36 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             await writeReceipt({ row: { ...await getRow(id), cost_usd: Number(spent.c) || 0, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) } });
             // Balance: nothing reached a provider (or it failed before the first token) releases the hold; an abort
             // or a failure after tokens streamed settles the partial usage it did produce.
+            let chargedNano = 0n;
             if (credit && credit.holdId) {
                 try {
                     const streamedOut = Math.ceil(credit.streamedChars / 4);
                     const produced = Number(spent.ti) > 0 || Number(spent.tout) > 0 || streamedOut > 0 || logged.some((e) => e.status === 'ok');
                     if (produced) {
-                        await settleCredits(credit, {
-                            usage: { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: 0 },
+                        const usage = { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: 0 };
+                        const settled = await settleCredits(credit, {
+                            usage,
                             costUsd: Number(spent.c) || 0,
                             explain: err instanceof AiError && err.extra && err.extra.explain ? err.extra.explain : null, logged,
                             startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),
                         });
+                        chargedNano = credit.released ? 0n : settleChargeNano(credit, usage, settled);
                     } else {
                         await credit.release();
                     }
                 } catch (cers) {
                     log.warn(`[credits] ${id} ${cers && cers.code || 'release/settle'}: ${cers && cers.message}`);
+                }
+            }
+            // A failed or cancelled run their yes paid for goes on the task and day totals too (12-24), so the next run
+            // of the task gets only what is left of the cap: the run's own cost, or what the settle charged for the
+            // streamed output when the request log has no cost for it (counted with the cap's margin: high, never low).
+            if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti && !taskSpendCounted) {
+                const cost = Math.max(Number(spent.c) || 0, Number(chargedNano) / 1e9);
+                if (cost > 0) {
+                    taskSpendCounted = true;
+                    try { await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, cost); }
+                    catch (e) { log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`); }
                 }
             }
             // A run that broke still spent: its record says what it cost and who paid (L40).
@@ -1672,8 +1720,26 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // budget governs) is limited to free and local capacity, so the advisor is chosen from those offers too.
         const appRun = principal.kind === 'app';
         const freeOnly = appRun && (principal.env === 'sandbox' || !(tiers && tiers.enabled));
-        const ctx = { requesterType: row.requester_type, requesterId: row.requester_id, ...(person ? { onBehalfOf: person } : {}), ...(opts.policy ? { contentPolicy: opts.policy } : {}), ...(appRun ? { appRun: true, freeOnly } : {}) };
-        const offers = await pool.offers(route, 'chat', ctx);
+        // The run's routing preset (a private preset, or data_policy 'private') travels with the advice: the advisor is
+        // chosen only from offers the preset allows, and a private run whose route has no private offer is refused.
+        const preset = opts.preset && opts.preset.policy && typeof opts.preset.policy === 'object' && Object.keys(opts.preset.policy).length
+            ? { name: opts.preset.name || 'run preset', policy: opts.preset.policy } : null;
+        const ctx = { requesterType: row.requester_type, requesterId: row.requester_id, ...(person ? { onBehalfOf: person } : {}), ...(opts.policy ? { contentPolicy: opts.policy } : {}), ...(appRun ? { appRun: true, freeOnly } : {}), ...(preset ? { presetPolicy: preset.policy, presetName: preset.name } : {}) };
+        let offers = await pool.offers(route, 'chat', ctx);
+        if (preset) {
+            // Every rule of the preset (data policy, max_price, ceiling, floor, region, quantization), read the way the
+            // router reads it at send time: the advisor is never an offer the advice run would then be refused on.
+            const { order: allowed, excluded } = await pool.constrainOffers(offers, preset.policy);
+            if (!allowed.length && preset.policy.max_price != null) {
+                const refusal = exchangeConstraints.refusal({ policy: preset.policy, excluded });
+                throw new AiError(400, refusal.code, refusal.detail, { max_price: refusal.max_price, lowest_price: refusal.lowest_price });
+            }
+            if (!allowed.length && preset.policy.data_policy) {
+                const refusal = exchangeConstraints.privacyRefusal({ policy: preset.policy, excluded });
+                throw new AiError(503, refusal.code, refusal.detail, { data_policy: refusal.data_policy });
+            }
+            offers = allowed;
+        }
         // The model may be named on the advice call or once on the run's advisor policy; the call wins.
         const asked = body.model == null ? (policy.model || null) : String(body.model).trim();
         if (asked != null && !/^[A-Za-z0-9][A-Za-z0-9._:-]*\/[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/.test(asked)) throw new AiError(422, 'input.invalid', 'model must be provider/model from GET /api/v1/routes');
@@ -1714,6 +1780,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // The adult tier's floor travels with the advice: an uncensored run's transcript is only sent
             // to an uncensored offer, and the child run passes the same 18+ admission.
             ...(opts.policy ? { policy: opts.policy } : {}),
+            // The same preset rides the child run, so the router checks the pinned offer against it again at send time.
+            ...(preset ? { preset } : {}),
             ...(row.on_behalf_of ? { on_behalf_of: parseJson(row.on_behalf_of, null) } : {}),
             ...(row.attribution ? { attribution: parseJson(row.attribution, null) } : {}),
             options: { cache: false },

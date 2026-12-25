@@ -197,4 +197,25 @@ t.test('usage: day, model and product aggregates from runs, and never an attribu
     assert.doesNotMatch(r.text, /9999|9\.000000/, 'cached and failed runs are not counted');
 });
 
+t.test('usage names only the network\'s offers: own-key, project and community runs count, unnamed', async () => {
+    await h.db.prepare('DELETE FROM runs').run();
+    await insertRun({ requester: 'live', provider: 'shared', model: 'gpt-5-nano', tokensIn: 100, tokensOut: 10, cost: 0.0001 });
+    // A person's own key, a project's own provider, a community machine and a community endpoint: each key holds an id.
+    await insertRun({ requester: 'live', provider: 'byo:self:usr_OWNKEY:openai', model: 'ft:gpt-4o:private-OWNKEY', tokensIn: 100, tokensOut: 10, cost: 0.0001 });
+    await insertRun({ type: 'app', requester: 'app_PRJ', provider: 'project:prj_SECRETPRJ', model: 'their-model', tokensIn: 100, tokensOut: 10, cost: 0.0001 });
+    await insertRun({ requester: 'wiki', provider: 'community:mch_SECRETMACHINE', model: 'llama-3', tokensIn: 100, tokensOut: 10, cost: 0.0001 });
+    await insertRun({ requester: 'wiki', provider: 'community-endpoint:end_SECRETEND', model: 'qwen', tokensIn: 100, tokensOut: 10, cost: 0.0001 });
+
+    const r = await request(h.base, 'GET', '/api/v1/exchange/usage?days=8');
+    assert.strictEqual(r.status, 200, r.text);
+    const providers = [...r.body.by_model, ...r.body.by_product.flatMap((p) => p.models)].map((m) => String(m.provider));
+    assert.deepStrictEqual([...new Set(providers)], ['shared'], 'only the network\'s offer is named');
+    assert.doesNotMatch(r.text, /OWNKEY|SECRETPRJ|SECRETMACHINE|SECRETEND|byo:|project:|community/, 'no account, project or machine id, and no private model');
+    assert.strictEqual(r.body.totals.requests, 5, 'the five runs still count in the totals');
+    assert.strictEqual(r.body.totals.tokens_in, 500);
+    assert.strictEqual(r.body.today.requests, 5);
+    assert.strictEqual(r.body.by_day.reduce((n, d) => n + d.requests, 0), 5);
+    assert.strictEqual(r.body.by_product.find((p) => p.product === 'live').requests, 2, 'a product still counts its own-key runs');
+});
+
 t.run();

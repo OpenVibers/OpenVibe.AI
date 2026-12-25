@@ -116,6 +116,70 @@ t.test('a named week is validated and old receipts are not a silent empty week',
     assert.strictEqual((await request(h.base, 'GET', `/api/v1/exchange/share?week=${old}`)).status, 404);
 });
 
+t.test('aggregateWeek names only the network\'s offers: own-key, project and community cells count, unnamed', () => {
+    // The receipt a run writes names its provider key: a person's own key is byo:<owner>:<subject>:<provider>.
+    const { buildReceipt } = require('../server/exchange/receipts');
+    const receipt = buildReceipt({ run: { id: 'run_x', provider_key: 'byo:self:usr_OWNKEY:openai', model_key: 'ft:gpt-4o:private-OWNKEY' } });
+    assert.strictEqual(receipt.offer.provider, 'byo:self:usr_OWNKEY:openai');
+    const rows = [
+        { requester_type: 'service', requester_id: 'live', provider: 'deepseek', model: 'deepseek-chat', requests: 25, tokens_in: 2500, tokens_out: 250 },
+        { requester_type: 'service', requester_id: 'live', provider: 'byo:self:usr_OWNKEY:openai', model: 'ft:gpt-4o:private-OWNKEY', requests: 30, tokens_in: 3000, tokens_out: 300 },
+        { requester_type: 'app', requester_id: 'app_X', provider: 'project:prj_SECRETPRJ', model: 'their-model', requests: 20, tokens_in: 2000, tokens_out: 200 },
+        { requester_type: 'service', requester_id: 'wiki', provider: 'community:mch_SECRETMACHINE', model: 'llama-3', requests: 20, tokens_in: 2000, tokens_out: 200 },
+        { requester_type: 'service', requester_id: 'wiki', provider: 'community-endpoint:end_SECRETEND', model: 'qwen', requests: 20, tokens_in: 2000, tokens_out: 200 },
+        // A receipt that names the key's provider while the run itself went to someone's own key.
+        { requester_type: 'service', requester_id: 'live', provider: 'openai', model: 'ft:gpt-4o:private-RUNKEY', named: 0, requests: 20, tokens_in: 2000, tokens_out: 200 },
+    ];
+    const out = aggregateWeek({ rows, weekStart: Date.parse('2026-11-09T00:00:00Z'), k: 20 });
+    assert.deepStrictEqual(out.offers.map((o) => o.provider), ['deepseek'], 'only the network\'s offer is named');
+    assert.deepStrictEqual(out.models.map((m) => m.model), ['deepseek-chat']);
+    assert.doesNotMatch(JSON.stringify(out), /OWNKEY|RUNKEY|SECRETPRJ|SECRETMACHINE|SECRETEND|byo:|project:|community/);
+    assert.strictEqual(out.totals.requests, 135, 'every published cell still counts');
+    assert.strictEqual(out.categories.find((c) => c.category === 'live').requests, 75);
+    assert.strictEqual(out.offers[0].request_share, Math.round(25 / 135 * 1e6) / 1e6, 'its share is of every published request');
+});
+
+t.test('the read names only the network\'s offers, in a week it computes and in one a previous release stored', async () => {
+    const twoAgo = weekStart - 14 * DAY_MS;
+    const at = (ms) => iso(ms + 3600000);
+    const add = async ({ type, requester, runProvider, offerProvider, model, count }) => {
+        for (let i = 0; i < count; i++) {
+            const id = uid('run');
+            await insertRun({ id, type, requester, provider: runProvider, model, created: at(twoAgo) });
+            await insertReceipt({ runId: id, type, requester, provider: offerProvider, model, created: at(twoAgo) });
+        }
+    };
+    await add({ type: 'service', requester: 'live', runProvider: 'deepseek', offerProvider: 'deepseek', model: 'deepseek-chat', count: 20 });
+    await add({ type: 'service', requester: 'live', runProvider: 'byo:self:usr_OWNKEY:openai', offerProvider: 'byo:self:usr_OWNKEY:openai', model: 'ft:gpt-4o:private-OWNKEY', count: 20 });
+    await add({ type: 'app', requester: 'app_X', runProvider: 'project:prj_SECRETPRJ', offerProvider: 'project:prj_SECRETPRJ', model: 'their-model', count: 20 });
+    await add({ type: 'service', requester: 'wiki', runProvider: 'community:mch_SECRETMACHINE', offerProvider: 'community:mch_SECRETMACHINE', model: 'llama-3', count: 20 });
+    await add({ type: 'service', requester: 'live', runProvider: 'byo:self:usr_RUNKEY:openai', offerProvider: 'openai', model: 'ft:gpt-4o:private-RUNKEY', count: 20 });
+    const computed = await request(h.base, 'GET', `/api/v1/exchange/share?week=${iso(twoAgo).slice(0, 10)}`);
+    assert.strictEqual(computed.status, 200, computed.text);
+    assert.deepStrictEqual(computed.body.offers.map((o) => o.provider), ['deepseek']);
+    assert.doesNotMatch(computed.text, /OWNKEY|RUNKEY|SECRETPRJ|SECRETMACHINE|byo:|project:|community/);
+    assert.strictEqual(computed.body.totals.requests, 100, 'the unnamed runs still count');
+    const again = await request(h.base, 'GET', `/api/v1/exchange/share?week=${iso(twoAgo).slice(0, 10)}`);
+    assert.doesNotMatch(again.text, /OWNKEY|RUNKEY|SECRETPRJ|SECRETMACHINE|byo:|project:|community/, 'nor once stored');
+
+    // A week the release before this one computed and stored, past the receipts' retention: it is never recomputed.
+    const old = weekStart - 56 * DAY_MS;
+    const payload = aggregateWeek({ weekStart: old, k: 20, rows: [
+        { requester_type: 'service', requester_id: 'live', provider: 'deepseek', model: 'deepseek-chat', requests: 20, tokens_in: 2000, tokens_out: 200 },
+        { requester_type: 'service', requester_id: 'live', provider: 'byo:self:usr_OWNKEY:openai', model: 'ft:gpt-4o:private-OWNKEY', requests: 20, tokens_in: 2000, tokens_out: 200 },
+    ] });
+    payload.offers.push({ provider: 'byo:self:usr_OWNKEY:openai', model: 'ft:gpt-4o:private-OWNKEY', requests: 20, tokens_in: 2000, tokens_out: 200, tokens: 2200, request_share: 0.5, token_share: 0.5 });
+    payload.models.push({ model: 'ft:gpt-4o:private-OWNKEY', providers: 1, requests: 20, tokens_in: 2000, tokens_out: 200, tokens: 2200, request_share: 0.5, token_share: 0.5 });
+    await h.db.prepare(`INSERT INTO exchange_traffic_share (week_start, week_end, k, payload, cells, published_cells, withheld_cells, computed_at)
+        VALUES (?::date, ?::date, 20, ?::jsonb, 2, 2, 0, now())`).run(payload.week_start, payload.week_end, JSON.stringify(payload));
+    const stored = await request(h.base, 'GET', `/api/v1/exchange/share?week=${payload.week_start}`);
+    assert.strictEqual(stored.status, 200, stored.text);
+    assert.deepStrictEqual(stored.body.offers.map((o) => o.provider), ['deepseek']);
+    assert.deepStrictEqual(stored.body.models.map((m) => m.model), ['deepseek-chat']);
+    assert.doesNotMatch(stored.text, /OWNKEY|byo:/, 'a stored week from before is read without them');
+    assert.strictEqual(stored.body.totals.requests, 40, 'its totals are as they were');
+});
+
 (async () => {
     try {
         await t.run();

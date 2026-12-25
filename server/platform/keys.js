@@ -89,10 +89,7 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
      */
     async function reserve(key, model, free = false, limit = null, search = false) {
         // Re-read the credential: a previously resolved key may have expired or been revoked.
-        const active = await db.prepare(
-            'SELECT id FROM exchange_api_keys WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)',
-        ).get(key.id, iso());
-        if (!active) throw new AiError(401, 'token.invalid', 'Invalid, expired or revoked Exchange key');
+        if (!(await active(key.id))) throw new AiError(401, 'token.invalid', 'Invalid, expired or revoked Exchange key');
         const allowed = JSON.parse(key.allowed_models);
         if (!free && !search && allowed.length && !allowed.includes(model))
             throw new AiError(403, 'exchange.model_denied', 'This model is not allowed by this key');
@@ -129,23 +126,42 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
         await db
             .prepare('INSERT INTO exchange_key_usage(id,key_id,day,model,cost_usd,status) VALUES(?,?,?,?,?,?)')
             .run(id, key.id, day, model, amount, 'reserved');
+        return held({ id, keyId: key.id, month, amount, free });
+    }
+    /** Whether the key may still be charged: not revoked, not expired. */
+    async function active(keyId) {
+        return !!(await db.prepare(
+            'SELECT id FROM exchange_api_keys WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)',
+        ).get(String(keyId), iso()));
+    }
+    // A hold settles once: only the call that moves its usage row off 'reserved' charges the month, so a hold taken
+    // up again after a restart (resume) and the process that took it never both settle it.
+    function held({ id, keyId, month, amount, free }) {
         let settled = false;
         return {
             amount,
+            ref: { id, key_id: keyId, free: !!free },   // enough to take the hold up again after a restart
             async settle({ cost_usd, tokens_in = 0, tokens_out = 0 } = {}) {
                 if (settled) return;
                 settled = true;
                 const known = Number.isFinite(cost_usd) && cost_usd >= 0;
                 const cost = known ? cost_usd : amount;
-                await db
-                    .prepare('UPDATE exchange_key_usage SET cost_usd = ?, tokens_in = ?, tokens_out = ?, status = ? WHERE id = ?')
-                    .run(cost, tokens_in, tokens_out, known ? 'settled' : 'unresolved', id);
-                if (!free)
+                const moved = await db
+                    .prepare("UPDATE exchange_key_usage SET cost_usd = ?, tokens_in = ?, tokens_out = ?, status = ? WHERE id = ? AND status = 'reserved' RETURNING id")
+                    .get(cost, tokens_in, tokens_out, known ? 'settled' : 'unresolved', id);
+                if (moved && !free)
                     await db
                         .prepare('UPDATE exchange_key_months SET spent = spent + ?, reserved = GREATEST(0, reserved - ?) WHERE key_id = ? AND month = ?')
-                        .run(cost, amount, key.id, month);
+                        .run(cost, amount, keyId, month);
             },
         };
+    }
+    /** A hold from its ref (after a restart), or null when it is no longer held (settled already, or gone). */
+    async function resume(ref) {
+        if (!ref || typeof ref.id !== 'string' || typeof ref.key_id !== 'string') return null;
+        const row = await db.prepare("SELECT key_id, day, cost_usd FROM exchange_key_usage WHERE id = ? AND key_id = ? AND status = 'reserved'").get(ref.id, ref.key_id);
+        if (!row) return null;
+        return held({ id: ref.id, keyId: row.key_id, month: String(row.day).slice(0, 7), amount: Number(row.cost_usd) || 0, free: !!ref.free });
     }
     async function usage(owner) {
         return {
@@ -156,6 +172,6 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
                 .all(owner),
         };
     }
-    return { list, create, revoke, resolve, reserve, usage };
+    return { list, create, revoke, resolve, reserve, resume, active, usage };
 }
 module.exports = { createKeys };
