@@ -35,6 +35,12 @@ const MIN_SAMPLES = 20;
 // sha256(''): what the router stores as a request's output_hash when the provider produced no content.
 const EMPTY_OUTPUT_HASH = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+// An attempt the provider refused for its account's state (out of credit, or a usage limit "until" a date: Anthropic's
+// "You have reached your specified workspace API usage limits. You will regain access on …") says nothing about the
+// model, so it is no sample of its uptime: from 12-18 those answers made claude-sonnet-5-5 read 49%. Rows logged before
+// the router knew that answer carry error_class 'request', so its words are matched too.
+const NOT_ACCOUNT_STATE = `NOT (q.status = 'error' AND (COALESCE(q.error_class, '') = 'balance'
+              OR COALESCE(q.error, '') ILIKE '%regain access%' OR COALESCE(q.error, '') ILIKE '%API usage limit%'))`;   // NULL must not drop a row
 
 // What an upstream appends to a registry name: -2025-08-07, -v3-0324, -4-5-20251001, :free, @rev.
 const REVISION = /^(?:-\d{4}-\d{2}-\d{2}(?:[-.][A-Za-z0-9]+)*|-[vV]\d+(?:[.-][A-Za-z0-9]+)*|-\d+(?:[.-]\d+)*(?:-[A-Za-z0-9]+)*|:[A-Za-z0-9._-]+|@[A-Za-z0-9._-]+)$/;
@@ -99,6 +105,7 @@ function createObserved({ db, clock = { now: () => Date.now() }, ttlMs = READ_TT
           AND r.status IN ('succeeded', 'failed')
           AND r.synthetic = 0
           AND COALESCE(r.service_tier, '') <> 'flex'
+          AND ${NOT_ACCOUNT_STATE}
           AND r.created_at >= ? AND r.created_at <= ?
         GROUP BY 1, 2, 3, 4`);
     // A cached answer called no provider; it follows the run it reused (`cached_from`).

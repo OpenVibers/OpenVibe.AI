@@ -108,10 +108,10 @@ function same(type, a, b) {
  * without its currency, a day without its hour); whole is false when a part of it is the model's reading, not the page's.
  * Text is judged by the model alone: a Japanese page and an English value.
  */
-function support(type, v, { title = '', text = '', url = '', published = null } = {}) {
+function support(type, v, { title = '', text = '', url = '', published = null } = {}, field = null) {
     if (type === 'text') return { value: v, whole: true };
     const page = `${title || ''}\n${text || ''}`;
-    if (type === 'number' || type === 'money') return supportAmount(type, v, page, url);
+    if (type === 'number' || type === 'money') return supportAmount(type, v, page, { earlier: Boolean(field && field.earlier), url });
     if (type === 'date') return supportDate(v, page, published);
     if (type === 'url') {
         const said = [url, ...(page.match(/(?:https?:\/\/)?(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}(?::\d+)?(?:[/?][^\s"'<>）)\]]*)?/giu) || [])]
@@ -202,7 +202,7 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
             try {
                 const v = read(field.type, row.value);
                 for (const n of v ? new Set(Array.isArray(row.cited) ? row.cited : []) : []) {
-                    const s = Number.isInteger(n) && sources[n - 1] && support(field.type, v, sources[n - 1]);
+                    const s = Number.isInteger(n) && sources[n - 1] && support(field.type, v, sources[n - 1], field);
                     // part: the page carries only a piece of the value (the amount without its currency, the hour without its zone);
                     // told: it carries more (the currency the model left out), and speaks for that.
                     if (s) { said.push({ v: s.value, n, whole: s.whole, part: s.value !== v && !s.told, unit: s.unit || '' }); any = true; }
@@ -252,4 +252,33 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
     return { facts, dropped };
 }
 
-module.exports = { read, same, support, carries, complete, voices, ownSite, agreeOn, namedBy, numberOf, moneyOf, dateOf };
+/**
+ * Whether the pages are about the thing at all. A text value is the model's reading and no page is checked for it, so
+ * a thing stands only when a page the model cites for it names it (half of its name's words, on that page), or writes one
+ * of its numbers, prices, days, codes or addresses whole in its own words. Not by being at that address (the link given is
+ * no proof of what it shows), and not by a bare number where the value is a price ("bake at 250 degrees" is no US$250).
+ * A page about something else names nothing. rows: what the model says of the thing, [{ field, value, cited }].
+ */
+function aboutIt(name, rows, { fields, sources, cited = [] }) {
+    const want = [...piecesOf(name)];
+    const named = want.length && [...new Set(cited)].some((n) => {
+        const have = Number.isInteger(n) && sources[n - 1] ? piecesOf(`${sources[n - 1].title || ''}\n${sources[n - 1].text || ''}`) : new Set();
+        return want.filter((w) => have.has(w)).length * 2 >= want.length;
+    });
+    if (named) return true;
+    const checked = new Map(fields.filter((f) => f.type !== 'text').map((f) => [f.name, f]));
+    return (Array.isArray(rows) ? rows : []).some((row) => {
+        const field = row && checked.get(row.field);
+        if (!field) return false;
+        try {
+            const v = read(field.type, row.value);
+            return Boolean(v) && [...new Set(Array.isArray(row.cited) ? row.cited : [])].some((n) => {
+                const page = Number.isInteger(n) && sources[n - 1];
+                const s = page && support(field.type, v, { title: page.title, text: page.text, published: page.published }, field);
+                return Boolean(s && s.whole && (field.type !== 'money' || s.marked));
+            });
+        } catch { return false; }
+    });
+}
+
+module.exports = { read, same, support, carries, complete, voices, ownSite, agreeOn, aboutIt, namedBy, numberOf, moneyOf, dateOf };
