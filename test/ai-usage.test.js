@@ -11,6 +11,21 @@ const events = require('../server/events');
 
 const t = suite('ai-usage');
 
+t.test('both Gemini batch result formats retain measured prompt, cache, answer and thinking tokens', () => {
+    const adapter = require('../server/batch/providers/gemini').createGeminiAdapter();
+    const response = { candidates: [{ content: { parts: [{ thought: true, text: 'thinking' }, { text: 'No reply.' }] } }], text: 'No reply.',
+        usageMetadata: { promptTokenCount: 30, toolUsePromptTokenCount: 1, cachedContentTokenCount: 10, candidatesTokenCount: 3, thoughtsTokenCount: 7 } };
+    const { requests } = adapter.buildFile([{ customId: 'fixture', body: { messages: [] } }]);
+    const row = { key: 'fixture', response };
+    const inline = { response: { inlinedResponses: { inlinedResponses: [{ metadata: requests[0].metadata, response }] } } };
+    for (const [result] of [adapter.parseResults('', { raw: inline }), adapter.parseResults(JSON.stringify(row))]) {
+        assert.equal(result.ok, true);
+        assert.equal(result.output.text, 'No reply.');
+        assert.deepStrictEqual([result.usage.input, result.usage.cached, result.usage.output, result.usage.reasoning], [31, 10, 10, 7]);
+        assert.equal(result.custom_id, 'fixture');
+    }
+});
+
 t.test('every adapter reads its own cached tokens, and never counts them twice', () => {
     // Anthropic: input_tokens EXCLUDES the cache reads and the cache writes.
     const anthropic = usageParsers.anthropicUsage({
@@ -42,9 +57,16 @@ t.test('every adapter reads its own cached tokens, and never counts them twice',
 
     // Gemini: promptTokenCount INCLUDES cachedContentTokenCount.
     const gemini = usageParsers.geminiUsage({ promptTokenCount: 5000, candidatesTokenCount: 400, thoughtsTokenCount: 150, cachedContentTokenCount: 4000 });
+    assert.strictEqual(gemini.output, 400, 'candidate tokens exclude thoughts');
     assert.strictEqual(gemini.cached, 4000, 'the Gemini cached content');
     assert.strictEqual(gemini.reasoning, 150, 'the Gemini thinking');
     assert.strictEqual(usageParsers.uncachedInput(gemini), 1000, 'the Gemini uncached input');
+    // Google counts the thinking and the tools' prompts beside the candidates and the prompt, never inside them.
+    assert.deepStrictEqual([gemini.output, usageParsers.geminiUsage({ promptTokenCount: 5000, toolUsePromptTokenCount: 300 }).input], [400, 5300], 'the whole answer, and the tools\' prompts');
+    // Its OpenAI-shaped address gives the thinking only in the total.
+    const shaped = { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1500 };
+    assert.strictEqual(usageParsers.openAiCompatibleUsage(shaped, { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' }).reasoning, 300);
+    assert.strictEqual(usageParsers.openAiCompatibleUsage(shaped, { baseUrl: 'https://googleapis.com.example.org/v1' }).reasoning, 0, 'nobody else\'s total is read so');
 
     // The Responses API counts its cached tokens apart too.
     const responses = usageParsers.responsesUsage({ input_tokens: 1000, output_tokens: 200, input_tokens_details: { cached_tokens: 800 } });

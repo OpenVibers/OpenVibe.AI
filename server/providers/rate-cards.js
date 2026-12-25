@@ -147,12 +147,22 @@ function cardsForTier(cards, { multiplier = null, tier = 'standard' } = {}) {
     return applyMultiplier(cards, multiplier, tier);
 }
 
-/** USD for one call's usage, priced on its cards (input excludes the cached part, as providers bill). */
+/**
+ * USD for one call's usage, priced on its cards, every billed token in it (12-21, the review of 4c09aec7: "budget
+ * estimates omit billable reasoning and cache writes"). The input excludes the cached part, as providers bill; the
+ * tokens written to the cache are priced on the cache-write card, or as input when nobody priced that card (an unpriced
+ * card is never taken for free); the reasoning, which the usage counts apart from the output (providers/usage.js), is
+ * billed as output.
+ */
 function costOfUsage(cards, usage = {}) {
-    const cached = usage.cached || 0;
-    const input = Math.max(0, (usage.input || 0) - cached);
+    const n = (x) => Math.max(0, Number(x) || 0);
+    const cached = n(usage.cached);
+    const written = Math.min(n(usage.cache_write), Math.max(0, n(usage.input) - cached));
+    const input = Math.max(0, n(usage.input) - cached - written);
+    const write = cards.cache_write && Number(cards.cache_write.unit_price_usd) > 0 ? cards.cache_write : cards.in;
     return (input / cards.in.unit_size) * cards.in.unit_price_usd + (cached / cards.cached.unit_size) * cards.cached.unit_price_usd
-        + ((usage.output || 0) / cards.out.unit_size) * cards.out.unit_price_usd;
+        + (written / write.unit_size) * write.unit_price_usd
+        + ((n(usage.output) + n(usage.reasoning)) / cards.out.unit_size) * cards.out.unit_price_usd;
 }
 
 /** How far back a never-resetting ('none') card counts usage: usage_daily keeps every day, so the window is bounded. */

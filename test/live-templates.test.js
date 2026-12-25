@@ -284,10 +284,15 @@ t.test('clip confirmation renders as Live rendered it', () => {
 t.test('the AI viewers render as Live rendered them', () => {
     const tp = (k) => live.templates.find((x) => x.key === k);
     const plan = tp('live.viewers.plan');
-    assert.match(render(plan.system_prompt, PREPARE['live.viewers.plan']({ stable: 'STABLE', volatile: 'V' }).vars), /^You are the DIRECTOR of a cast of AI viewers[\s\S]*return skip=true with an empty lines array\.\n\nSTABLE$/);
+    assert.match(render(plan.system_prompt, PREPARE['live.viewers.plan']({ stable: 'STABLE', volatile: 'V' }).vars), /^You are the DIRECTOR of a small cast of AI viewers[\s\S]*unless it is a callback\.\n\nSTABLE$/);
+    // 12-19 (the owner: better than ailala, which hears, sees, hosts, takes direction and matches the mood): the rules say so
+    for (const rule of [/Concrete or nothing/, /The host \(the roster viewer marked host/, /Take direction\./, /See and hear together\./,
+        /Match the mood\./, /never to agree with, echo or compliment each other/, /return skip=true and an empty lines array/]) {
+        assert.match(plan.system_prompt, rule);
+    }
     assert.strictEqual(render(plan.user_prompt, PREPARE['live.viewers.plan']({ stable: 'S', volatile: 'VOL', max_lines: 4 }).vars), 'VOL\n\nPlan the next pass now (at most 4 lines). Return JSON only.');
     assert.strictEqual(PREPARE['live.viewers.plan']({ stable: 'S', volatile: 'V', max_lines: 4 }).params.max_tokens, 400);
-    assert.strictEqual(render(tp('live.viewers.reply').user_prompt, PREPARE['live.viewers.reply']({ stable: 'S', situation: 'SIT', bot: 'goosebot', streamer_line: 'hi chat', max_words: 12 }).vars), 'SIT\n\nThe streamer just said: "hi chat"\n\nWrite ONE chat line as goosebot answering the streamer directly and specifically (max 12 words, plain text, in character). Return only the line.');
+    assert.strictEqual(render(tp('live.viewers.reply').user_prompt, PREPARE['live.viewers.reply']({ stable: 'S', situation: 'SIT', bot: 'goosebot', streamer_line: 'hi chat', max_words: 12 }).vars), 'SIT\n\nThe streamer just said: "hi chat"\n\nWrite ONE chat line as goosebot answering the streamer directly and specifically (max 12 words, plain text, in character). Return only the line, or SKIP if there is nothing specific to say.');
     const fold = PREPARE['live.viewers.fold']({ personas: [{ username: 'goosebot', lines: ['a', 'b  c'] }] });
     assert.strictEqual(render(tp('live.viewers.fold').user_prompt, fold.vars), 'You maintain the memories of AI chat personas for one streaming channel.\n\n### goosebot\nCurrent memory: (none)\nRecent lines:\n- a\n- b c\n\nFor each persona, write an updated memory: a tight paragraph (max 90 words) of durable facts — running jokes, who they talk to, opinions they formed, recurring topics. Keep the useful old stuff, drop the trivial. Also update the channel memory (running bits everyone shares).');
     assert.strictEqual(fold.params.max_tokens, 320);
@@ -409,6 +414,16 @@ t.test("The Rundown's Today card: the prompt carries the takes and the ids, and 
     const many = { json: { headline: 'h', summary: 's', highlights: [41, 42, 43, 44].map((id) => ({ take_id: id, line: `line ${id}` })) } };
     assert.strictEqual(POSTPROCESS['live.rundown.today'](many, { takes: [41, 42, 43, 44].map((id) => ({ take_id: id })) }).highlights.length, 3, 'up to three');
     assert.ok(live.workflows.find((w) => w.key === 'live.rundown.today' && w.steps[0].template === 'live.rundown.today'));
+});
+
+t.test('the fast reply is its own prompt, grounded, and quiet when it has nothing (review of AI #964)', () => {
+    const tpl2 = (key) => (live.templates || []).find((x) => x.key === key);
+    const reply = tpl2('live.viewers.reply').system_prompt, plan = tpl2('live.viewers.plan').system_prompt;
+    assert.notStrictEqual(reply, plan, 'the reply does not inherit the director');
+    assert.ok(!/DIRECTOR of a small cast|return skip=true|delay_ms|target "/.test(reply), 'no director planning rules in the reply');
+    assert.ok(/\{\{stable\}\}$/.test(reply) && /\{\{stable\}\}$/.test(plan), 'both render the stable context last');
+    assert.ok(/only from the facts given below\. Never invent a link, a name or a fact/.test(reply), 'host answers stay grounded');
+    assert.match(reply, /return exactly SKIP/i);
 });
 
 t.run();
