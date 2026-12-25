@@ -36,6 +36,7 @@ const { receiptEffort } = require('./effort/receipt');
 const advisor = require('./advisor');
 const { buildReceipt } = require('./exchange/receipts');
 const privacy = require('./exchange/privacy');
+const exchangeConstraints = require('./exchange/constraints');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'cached']);
 const QUEUE_RETRY_AFTER_S = 5;
@@ -1608,8 +1609,16 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // budget governs) is limited to free and local capacity, so the advisor is chosen from those offers too.
         const appRun = principal.kind === 'app';
         const freeOnly = appRun && (principal.env === 'sandbox' || !(tiers && tiers.enabled));
-        const ctx = { requesterType: row.requester_type, requesterId: row.requester_id, ...(person ? { onBehalfOf: person } : {}), ...(opts.policy ? { contentPolicy: opts.policy } : {}), ...(appRun ? { appRun: true, freeOnly } : {}) };
+        // The run's routing preset (a private preset, or data_policy 'private') travels with the advice: the advisor is
+        // chosen only from offers the preset allows, and a private run whose route has no private offer is refused.
+        const preset = opts.preset && opts.preset.policy && typeof opts.preset.policy === 'object' && Object.keys(opts.preset.policy).length
+            ? { name: opts.preset.name || 'run preset', policy: opts.preset.policy } : null;
+        const ctx = { requesterType: row.requester_type, requesterId: row.requester_id, ...(person ? { onBehalfOf: person } : {}), ...(opts.policy ? { contentPolicy: opts.policy } : {}), ...(appRun ? { appRun: true, freeOnly } : {}), ...(preset ? { presetPolicy: preset.policy, presetName: preset.name } : {}) };
         const offers = await pool.offers(route, 'chat', ctx);
+        if (preset && preset.policy.data_policy && !offers.length) {
+            const refusal = exchangeConstraints.privacyRefusal({ policy: preset.policy });
+            throw new AiError(503, refusal.code, refusal.detail, { data_policy: refusal.data_policy });
+        }
         // The model may be named on the advice call or once on the run's advisor policy; the call wins.
         const asked = body.model == null ? (policy.model || null) : String(body.model).trim();
         if (asked != null && !/^[A-Za-z0-9][A-Za-z0-9._:-]*\/[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/.test(asked)) throw new AiError(422, 'input.invalid', 'model must be provider/model from GET /api/v1/routes');
@@ -1650,6 +1659,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // The adult tier's floor travels with the advice: an uncensored run's transcript is only sent
             // to an uncensored offer, and the child run passes the same 18+ admission.
             ...(opts.policy ? { policy: opts.policy } : {}),
+            // The same preset rides the child run, so the router checks the pinned offer against it again at send time.
+            ...(preset ? { preset } : {}),
             ...(row.on_behalf_of ? { on_behalf_of: parseJson(row.on_behalf_of, null) } : {}),
             ...(row.attribution ? { attribution: parseJson(row.attribution, null) } : {}),
             options: { cache: false },
