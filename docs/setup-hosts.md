@@ -78,6 +78,11 @@ it), and then the line says "No cap control in AI": any limit has to be set on t
 itself. `provider` names the providers that do; a cap in AI holds only what they send, and only if one is
 set. `unknown` when the providers could not be read. Nothing here sets or changes a cap.
 
+The console's spend caps read (`GET /api/v1/admin/console/owner-inference`, `ai.usage.read`) carries the
+same answer for every account row beside the provider caps: `accounts: [{ id, name, cap_control: { state,
+providers, note, message } }]`, from the one reader both use (`readAccountCap`). The Vertex row's own line
+says only Test reads the saved account today: no AI provider answers with it, so no cap in AI covers it.
+
 ## The price table
 
     GET /api/v1/prices/servers

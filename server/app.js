@@ -25,7 +25,7 @@ const pkg = require('../package.json');
 
 const { adminRoutes } = require('openvibe-shared/config');
 const ownerInputs = require('./owner-inputs');
-const { accountCapControl } = require('./setup/account-caps');
+const { readAccountCap } = require('./setup/account-caps');
 
 function createApp({ machines = null, choices = null, spendConsents = null, searchFetch = null, config, db, registry, pool, quotas, cache, runs, auth, keys, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, credentials = null, preferences = null, grants = null, vault = null, settings = null, benchEvents = null, runBudgets = null, memory = null, memoryImport = null, memoryServices = null, memorySharing = null, community = null, endpoints = null, webhooks = null, presets = null, receipts = null, balance = null, creditGrants = null, sessionCookies = null, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, modelDiscovery = null, ownEndpoints = null, refusal = null, willingness = null, abliterationTax = null, batches = null, share = null, deepDive = null, videoAnalysis = null, mediaStore = null, search = null, valkey = null, decisionModels = null }) {
     const app = express();
@@ -336,10 +336,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
                     const out = await ownerInputs.testAccountKey(found.account, value, { fetchImpl, parts: found.parts });
                     // The pool calls a provider at the owner's saved endpoint when there is one (provider_controls), so
                     // both are read; either read failing is unknown, never "none".
-                    const providers = await registry.listProviders().catch(() => null);
-                    const controls = providers ? await capControls().catch(() => null) : null;
-                    if (!providers || !controls) return { ...out, cap_control: { state: 'unknown', providers: [], message: 'AI could not read its providers, so it cannot say whether any spend cap in AI covers this account.' } };
-                    const cap = accountCapControl(found.account, providers, controls);
+                    const cap = await readAccountCap(found.account, { listProviders: () => registry.listProviders(), listControls: capControls });
+                    if (cap.state === 'unknown') return { ...out, cap_control: { state: cap.state, providers: cap.providers, message: cap.message } };
                     return { ...out, message: out.ok ? `${out.message} ${cap.note}` : out.message, cap_control: { state: cap.state, providers: cap.providers, message: cap.message } };
                 }
                 if (found.host) {
