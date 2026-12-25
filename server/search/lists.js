@@ -180,9 +180,14 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
     const holds = new Map();
     const ENDED = Symbol('ended');
     const refOf = (v) => (v == null ? null : typeof v === 'string' ? JSON.parse(v) : v);
+    const OPEN = "('queued', 'discovering', 'verifying')";
     async function finish(r, status, error = null) {
         const h = holds.get(r.id);
         holds.delete(r.id);
+        // The status first, and only on a list still open: a step that ends late never turns a cancelled list into
+        // done, and once it has ended no step writes a new hold into it (ensureHold's write needs an open list).
+        await db.prepare(`UPDATE search_lists SET status = ?, error = ?, pending = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status IN ${OPEN}`)
+            .run(status, error, '[]', iso(now()), iso(now()), r.id);
         const row = await db.prepare('SELECT cost_usd, hold FROM search_lists WHERE id = ?').get(r.id) || {};
         const spent = Number(row.cost_usd) || 0;
         let settled = !row.hold;
@@ -192,8 +197,15 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
             settled = true;   // settled now, or not held any more (settled before)
         } catch (e) { log.warn(`[lists] settle ${r.id}: ${e.message}`); }
         // A hold that could not be settled stays in the row, so it is not lost.
-        await db.prepare(`UPDATE search_lists SET status = ?, error = ?, pending = ?, finished_at = ?, updated_at = ?${settled ? ', hold = NULL' : ''} WHERE id = ?`)
-            .run(status, error, '[]', iso(now()), iso(now()), r.id);
+        if (settled && row.hold) await db.prepare('UPDATE search_lists SET hold = NULL WHERE id = ?').run(r.id);
+    }
+    /** Moves the list on only from the status it was read in; when it ended meanwhile (cancelled, removed), its hold
+     * here is settled and the step stops. */
+    async function moveOn(r, from, set, ...args) {
+        if (await db.prepare(`UPDATE search_lists SET ${set} WHERE id = ? AND status = ? RETURNING id`).get(...args, r.id, from)) return true;
+        const now2 = await db.prepare('SELECT status FROM search_lists WHERE id = ?').get(r.id);
+        if (!now2 || !['queued', 'discovering', 'verifying'].includes(now2.status)) await finish(r, 'cancelled');   // ended: settles only
+        return false;
     }
     /**
      * The key's hold for this list: the one its row keeps (after a restart), or a new one for what is left. Null when
@@ -204,7 +216,12 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
         if (!r.key_id || !keys || Number(r.max_cost_usd) <= 0 || holds.has(r.id)) return null;
         const kept = r.hold ? await keys.resume(refOf(r.hold)) : null;
         if (!(await keys.active(r.key_id))) return 'The Exchange key that pays for this list is revoked, expired or gone';
-        if (kept) { holds.set(r.id, kept); return null; }
+        if (kept) {
+            // Still open, and still holding: a cancel while it was taken up again has settled it, and it searches no more.
+            if (!(await db.prepare(`UPDATE search_lists SET updated_at = ? WHERE id = ? AND status IN ${OPEN} AND hold IS NOT NULL RETURNING id`).get(iso(now()), r.id))) return ENDED;
+            holds.set(r.id, kept);
+            return null;
+        }
         const key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(r.key_id);
         if (!key) return 'The Exchange key that pays for this list is gone';
         const left = Number(r.max_cost_usd) - await spentOf(r);
@@ -212,7 +229,7 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
         let h;
         try { h = await keys.reserve(key, 'search:/v1/search/lists', false, left, true); }
         catch (err) { return String(err.message || 'the key could not hold the list').slice(0, 300); }
-        const open = await db.prepare("UPDATE search_lists SET hold = ?, updated_at = ? WHERE id = ? AND status IN ('queued', 'discovering', 'verifying') RETURNING id")
+        const open = await db.prepare(`UPDATE search_lists SET hold = ?, updated_at = ? WHERE id = ? AND status IN ${OPEN} RETURNING id`)
             .get(JSON.stringify(h.ref), iso(now()), r.id);
         if (!open) { await h.settle({ cost_usd: 0 }); return ENDED; }   // cancelled or removed meanwhile: give it back
         holds.set(r.id, h);
@@ -222,8 +239,10 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
     const spentOf = async (r) => Number((await db.prepare('SELECT cost_usd FROM search_lists WHERE id = ?').get(r.id) || {}).cost_usd) || 0;
     /** A search as the list's owner: on the key's hold within what is left, or free engines only. */
     async function searchFor(r, body) {
-        const left = Number(r.max_cost_usd) - await spentOf(r);
-        const paid = r.key_id && holds.has(r.id) && left > 0.001;
+        const now2 = await db.prepare('SELECT cost_usd, status FROM search_lists WHERE id = ?').get(r.id) || {};
+        const left = Number(r.max_cost_usd) - (Number(now2.cost_usd) || 0);
+        // Paid only while the list is open: one cancelled meanwhile has settled its hold, so it searches free engines.
+        const paid = r.key_id && holds.has(r.id) && left > 0.001 && ['queued', 'discovering', 'verifying'].includes(now2.status);
         const out = await search.search('web', { ...body, cache: false, ...(paid ? { max_cost_usd: Math.min(left, 0.05) } : { free_only: true }) }, { subject: r.owner_subject, ...(paid ? { budget: Math.min(left, 0.05) } : {}) });
         await addCost(r, await settledCharge(out, CHARGE));
         return out;
@@ -309,16 +328,16 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
             const no = await ensureHold(r);
             if (no === ENDED) return;
             if (no) return finish(r, 'error', no);
-            await db.prepare("UPDATE search_lists SET status = 'discovering', updated_at = ? WHERE id = ?").run(iso(now()), r.id);
+            if (!(await moveOn(r, 'queued', "status = 'discovering', updated_at = ?", iso(now())))) return;
             const skip = new Set((spec.exclude || []).map(keyOf));
             const given = spec.candidates ? spec.candidates.filter((c, i, a) => keyOf(c.name) && a.findIndex((x) => keyOf(x.name) === keyOf(c.name)) === i).map((c) => ({ ...c, evidence: [] })) : null;
             const found = (given || await discover(r, spec)).filter((c) => !skip.has(keyOf(c.name)));
             if (!found.length) return finish(r, 'done', given ? 'every candidate given was excluded' : 'nothing found to check');
-            await db.prepare("UPDATE search_lists SET status = 'verifying', pending = ?, candidates = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(found), found.length, iso(now()), r.id);
+            await moveOn(r, 'discovering', "status = 'verifying', pending = ?, candidates = ?, updated_at = ?", JSON.stringify(found), found.length, iso(now()));
             return;
         }
         if (r.status === 'discovering') {   // a restart while discovering: start the discovery again
-            await db.prepare("UPDATE search_lists SET status = 'queued', updated_at = ? WHERE id = ?").run(iso(now()), r.id);
+            await moveOn(r, 'discovering', "status = 'queued', updated_at = ?", iso(now()));
             return;
         }
         // verifying
