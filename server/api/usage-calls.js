@@ -50,7 +50,7 @@ function usageCallsRouter({ db, pool, config, auth, clock = { now: () => Date.no
         const prices = usageRecord.pricesOf(cards);
         const money = usageRecord.moneyOf({
             prices,
-            tokens: { input: call.input || 0, output: call.output || 0, cache_read: call.cache_read || 0, cache_write: call.cache_write || 0 },
+            tokens: { input: call.input || 0, output: call.output || 0, reasoning: call.reasoning || 0, cache_read: call.cache_read || 0, cache_write: call.cache_write || 0 },
             paidBy: call.paid_by || 'openvibe_key',
             feeRate: (config.usage && config.usage.feeRate) || 0,
         });

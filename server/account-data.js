@@ -33,10 +33,12 @@ const TABLES = [
     // 12-11, "you start it, your Vibes pay": which services a person let spend their Vibes on AI, and the cap a run.
     { table: 'spend_consents', subject: 'subject', file: 'spend-consents.json', columns: ['service', 'task_cap_nano', 'created_at', 'updated_at'], order: 'service', erase: 'delete' },
     { table: 'spend_task_spend', subject: 'subject', file: 'spend-task-spend.json', columns: ['service', 'spent_nano', 'updated_at'], order: 'updated_at', erase: 'delete' },
+    // 12-24: what a run the person's yes pays holds of their caps while it runs (server/spend-consents.js admit/settle).
+    { table: 'spend_task_holds', subject: 'subject', file: 'spend-task-holds.json', columns: ['service', 'hold_nano', 'created_at'], order: 'created_at', erase: 'delete' },
     { table: 'console_sessions', subject: 'subject', file: 'console-sessions.json', columns: ['username', 'created_at', 'expires_at', 'revoked_at'], order: 'created_at' },
     { table: 'person_sessions', subject: 'subject', file: 'person-sessions.json', columns: ['username', 'display_name', 'created_at', 'expires_at', 'revoked_at'], order: 'created_at' },
     { table: 'subject_credentials', subject: 'subject', file: 'provider-credentials.json', order: 'updated_at',
-        columns: ['owner', 'subject', 'provider', 'base_url', 'machine', 'key_hint', 'models', 'budget_usd_day', 'is_default', 'spend_key', 'status', 'checked_at', 'last_error', 'models_count', 'created_at', 'updated_at', 'last_used_at'] },
+        columns: ['owner', 'subject', 'provider', 'base_url', 'machine', 'key_hint', 'models', 'budget_usd_day', 'budget_tz', 'is_default', 'spend_key', 'status', 'checked_at', 'last_error', 'models_count', 'created_at', 'updated_at', 'last_used_at'] },
     // Session-cookie values are never exported; only the person's credential metadata and non-secret reader settings.
     { table: 'session_credentials', subject: 'subject', file: 'provider-session-credentials.json', order: 'created_at',
         columns: ['owner', 'subject', 'provider', 'label', 'created_at', 'last_used_at', 'expires_at', 'expired', 'settings_json'] },
