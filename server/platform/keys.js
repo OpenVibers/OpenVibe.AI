@@ -135,7 +135,9 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
         ).get(String(keyId), iso()));
     }
     // A hold settles once: only the call that moves its usage row off 'reserved' charges the month, so a hold taken
-    // up again after a restart (resume) and the process that took it never both settle it.
+    // up again after a restart (resume) and the process that took it never both settle it. The usage row and the
+    // month move in one statement: a reader never sees the call settled with its hold still held, and a crash
+    // between the two can no longer leave the hold taken for the rest of the month.
     function held({ id, keyId, month, amount, free }) {
         let settled = false;
         return {
@@ -146,13 +148,17 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
                 settled = true;
                 const known = Number.isFinite(cost_usd) && cost_usd >= 0;
                 const cost = known ? cost_usd : amount;
-                const moved = await db
-                    .prepare("UPDATE exchange_key_usage SET cost_usd = ?, tokens_in = ?, tokens_out = ?, status = ? WHERE id = ? AND status = 'reserved' RETURNING id")
-                    .get(cost, tokens_in, tokens_out, known ? 'settled' : 'unresolved', id);
-                if (moved && !free)
-                    await db
-                        .prepare('UPDATE exchange_key_months SET spent = spent + ?, reserved = GREATEST(0, reserved - ?) WHERE key_id = ? AND month = ?')
-                        .run(cost, amount, keyId, month);
+                await db
+                    .prepare(
+                        `WITH moved AS (
+                            UPDATE exchange_key_usage SET cost_usd = ?, tokens_in = ?, tokens_out = ?, status = ?
+                            WHERE id = ? AND status = 'reserved' RETURNING id
+                        )
+                        UPDATE exchange_key_months SET spent = spent + ?::double precision,
+                            reserved = GREATEST(0, reserved - ?::double precision)
+                        WHERE key_id = ? AND month = ? AND NOT ?::boolean AND EXISTS (SELECT 1 FROM moved)`,
+                    )
+                    .run(cost, tokens_in, tokens_out, known ? 'settled' : 'unresolved', id, cost, amount, keyId, month, !!free);
             },
         };
     }
