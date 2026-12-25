@@ -118,6 +118,28 @@ const month = () => new Date().toISOString().slice(0, 7);
         await run.remove(ownerD, e.id);
         assert.ok(near((await monthOf(keyD.id)).reserved, 0), 'removed while building: the hold is given back');
         ok('a hold is charged once; removing a building list gives its hold back');
+
+        // The key revoked, or expired, between two steps in the same process (no restart): the next step searches nothing
+        // paid and the list ends with an error; the hold held here settles at what was spent before.
+        for (const [ownerG, end] of [['usr_01JAB2C3D4E5F6G7H8J9K0MNPG', (k) => keys.revoke('usr_01JAB2C3D4E5F6G7H8J9K0MNPG', k.id)], ['usr_01JAB2C3D4E5F6G7H8J9K0MNPH', (k) => db.prepare('UPDATE exchange_api_keys SET expires_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), k.id)]]) {
+            const key = await keyFor(ownerG);
+            const proc = boot();
+            const g = await proc.create(ownerG, ask, { keyId: key.id });
+            await proc.tick();   // queued → verifying: the hold is held here
+            await proc.tick();   // some candidates checked on the key
+            const spentG = (await proc.get(ownerG, g.id)).cost_usd;
+            assert.ok(spentG > 0);
+            await end(key);
+            paid = 0;
+            await proc.drain();
+            const endG = await proc.get(ownerG, g.id);
+            assert.equal(endG.status, 'error', JSON.stringify(endG));
+            assert.match(endG.error, /revoked, expired or gone/);
+            assert.equal(paid, 0, 'no paid search after the key was revoked or expired');
+            const mG = await monthOf(key.id);
+            assert.ok(near(mG.reserved, 0) && near(mG.spent, spentG), `settled at what was spent before (${JSON.stringify(mG)} / ${spentG})`);
+        }
+        ok('a key revoked or expired while its list goes on (no restart) ends the list before any further paid search');
     } finally { await dbh.close(); }
     console.log(`search lists restart: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

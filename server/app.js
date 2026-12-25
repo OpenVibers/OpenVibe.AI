@@ -360,7 +360,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // The cover kit (server/covers/, 12-11): a cover from a post's screenshots and words, in OpenVibe's house look.
     app.use(require('./covers/routes').coverRoutes({ runs, auth, config, log }));
     // The OpenAI-compatible endpoint (POST /v1/chat/completions, GET /v1/models): runs of ai.complete.
-    app.use(require('./api/routing-preview').routingPreview({ auth, registry, log }));
+    app.use(require('./api/routing-preview').routingPreview({ auth, registry, pool, config, presets, db, log }));
     app.use(require('./api/openai').openaiRouter({ runs, auth, config, registry, presets, receipts, db, log }));
     // The Anthropic-compatible endpoint (POST /v1/messages, GET /v1/models): runs of ai.messages (Codes C3).
     app.use(require('./api/messages').messagesRouter({ runs, auth, config, registry, presets, receipts, db, log }));

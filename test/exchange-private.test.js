@@ -219,6 +219,49 @@ t.test('a key’s strict privacy holds when its request sends only a max_price, 
     assert.deepStrictEqual({ open: calls('open'), community: calls('community') }, before, 'no offer that may keep or train on the prompt was called');
 });
 
+t.test('a key’s strict privacy holds on the developer-app routes too (/api/v1/chat, generate, …), even when the request asks for less', async () => {
+    // The key's default preset from the tests before is still saved: strict privacy is on.
+    const before = { open: calls('open'), community: calls('community') };
+    const runsOf = () => h.db.prepare('SELECT id, options FROM runs WHERE requester_id = ? ORDER BY created_at DESC, id DESC').all(PRJ);
+    const ops = [
+        ['chat', { messages: [{ role: 'user', content: 'a private chat' }] }],
+        ['generate', { prompt: 'a private prompt' }],
+        ['summarize', { text: 'a private text to summarize, long enough to be one.' }],
+        ['classify', { text: 'a private text', labels: ['yes', 'no'] }],
+        ['extract', { text: 'a private text', schema: { type: 'object' } }],
+        // A request that asks for a weaker data policy: the key's switch is the floor, not a default to talk down.
+        ['chat', { messages: [{ role: 'user', content: 'a private chat, asked as community' }], options: { data_policy: 'community', community: true } }],
+        ['generate', { prompt: 'a private prompt, asked as anonymized', options: { data_policy: 'anonymized' } }],
+    ];
+    for (const [op, body] of ops) {
+        const had = new Set((await runsOf()).map((row) => row.id));
+        const r = await request(h.base, 'POST', `/api/v1/${op}?wait=10000`, { tok: key, body });
+        const run = r.body && r.body.run;
+        const code = (run && run.error && run.error.code) || (r.body && r.body.code);
+        if (run && run.status === 'succeeded') {
+            assert.strictEqual(run.explain.privacy.label, 'private', `${op}: only a private offer may answer: ${r.text}`);
+        } else {
+            assert.strictEqual(code, 'policy.privacy_unavailable', `${op}: refused for privacy: ${r.text}`);
+        }
+        const made = (await runsOf()).filter((row) => !had.has(row.id));
+        assert.strictEqual(made.length, 1, `${op}: the request made one run`);
+        const options = JSON.parse(made[0].options);
+        assert.ok(options.preset, `${op}: the run carries the key’s default preset`);
+        assert.strictEqual(options.preset.name, 'default', `${op}: by its name`);
+        assert.strictEqual(options.preset.policy.data_policy, 'private', `${op}: the stored policy keeps strict privacy`);
+        assert.strictEqual(options.preset.policy.community, false, `${op}: and keeps the community machine out`);
+    }
+    // The Exchange route passes a request's data_policy on the same way: it cannot talk the switch down either.
+    const had = new Set((await runsOf()).map((row) => row.id));
+    const asked = await request(h.base, 'POST', '/v1/chat/completions', { tok: key, body: { model: 'openvibe/auto', max_tokens: 2000, data_policy: 'community', messages: [{ role: 'user', content: 'hello' }] } });
+    assert.strictEqual(asked.status, 503, asked.text);
+    assert.strictEqual(asked.body.error.code, 'policy.privacy_unavailable');
+    const made = (await runsOf()).filter((row) => !had.has(row.id));
+    assert.strictEqual(made.length, 1, 'the Exchange request made one run');
+    assert.strictEqual(JSON.parse(made[0].options).preset.policy.data_policy, 'private', 'and its stored policy keeps strict privacy');
+    assert.deepStrictEqual({ open: calls('open'), community: calls('community') }, before, 'no offer that may keep or train on the prompt was called');
+});
+
 t.test('beside strict privacy, only an offer that meets it counts toward a price refusal', async () => {
     const before = { open: calls('open'), private: calls('private'), community: calls('community') };
     // No private offer runs in the EU at any price: a higher cap would not help, so the refusal is for privacy,
