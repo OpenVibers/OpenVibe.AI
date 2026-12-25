@@ -4,9 +4,9 @@
  *
  * A video.analyze run reads one video, and only a video OpenVibe.Media holds:
  *
- *   media_id       a Media object. AI asks Media for a signed download URL as the run's owner; Media
- *                  answers 404 for an object that owner may not read, so Media decides who may read
- *                  what. Nothing else is asked of it.
+ *   media_id       a Media object. AI asks Media for a signed download URL as the run's verified viewer
+ *                  (never the body's on_behalf_of); Media answers 404 for an object that viewer may not
+ *                  read, so Media decides who may read what. Nothing else is asked of it.
  *   attachment_id  a composer attachment (Media's own attachments API, composer.attachment@1). Its id
  *                  is unguessable and Media serves the bytes under it; Media answers 404 when there is
  *                  no such attachment.
