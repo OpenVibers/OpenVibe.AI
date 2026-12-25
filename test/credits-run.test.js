@@ -1008,6 +1008,103 @@ t.test('a yes taken back or lowered a moment ago binds the next run, even while 
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+// Review point 4 of 12-24 (a token with no jti would make each run its own task): the pinned contracts' verifier refuses
+// such a token at the door (identity.service-token-claims@1 requires jti), so no run it asks for is stored or held.
+t.test('a service token with no jti is refused before any run, so it never holds their caps', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up, { cost: { in_per_mtok: 1, out_per_mtok: 5000 } });
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 100 } })).status, 200);
+        const now = Math.floor(Date.now() / 1000);
+        const head = b64({ alg: 'RS256', typ: 'JWT' });
+        const claims = b64({ iss: ISSUER, sub: 'svc:live', actor_type: 'service', aud: ['openvibe.ai'], cap: ALL, ns: ['*'], iat: now, exp: now + 300 });
+        const bare = `${head}.${claims}.${crypto.sign('RSA-SHA256', Buffer.from(`${head}.${claims}`), privateKey).toString('base64url')}`;
+        const run = () => request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: bare, body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person', max_cost_usd: 5 } });
+        const [a, b] = await Promise.all([run(), run()]);
+        assert.deepStrictEqual([a, b].map((r) => [r.status, r.body.code]), [[401, 'token.invalid_claims'], [401, 'token.invalid_claims']]);
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM runs').get()).n), 0, 'no run is stored');
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 0, 'their Balance is never held');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds').get()).n), 0, 'nothing held of their caps');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+// Every way a paid run ends turns its hold into what it spent, once: the answer written while Stop wrote the run's end
+// first, Stop while it still waited in the queue, and the restart that failed it.
+t.test('a run stopped while its answer is written counts what it spent and holds nothing more', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('gate');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up, { cost: { in_per_mtok: 1, out_per_mtok: 5000 } });
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 100 } })).status, 200);
+        const task = token('live', ALL);
+        const jti = JSON.parse(Buffer.from(task.split('.')[1], 'base64url').toString()).jti;
+        const first = request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: task, body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person', max_cost_usd: 5 } });
+        await up.until(1);
+        const { run_id: id } = await h.db.prepare('SELECT run_id FROM spend_task_holds').get();
+        // Stop's write lands after the run last looked whether it was stopped, before its own end is written.
+        await h.db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = 'cancelled by caller', finished_at = ? WHERE id = ?").run(new Date().toISOString(), id);
+        up.open();
+        await first;
+        assert.strictEqual((await h.db.prepare('SELECT status FROM runs WHERE id = ?').get(id)).status, 'cancelled');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n), 0, 'the hold is settled');
+        const spent = await h.spendConsents.taskSpent(jti, PERSON);
+        assert.ok(spent > 0n && spent < 1000000000n / 10n, `the task counts the answer it got, not the whole cap: ${spent}`);
+    } finally { up.open(); await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('a paid run stopped while it waits in the queue gives its hold back at once', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('gate');
+    const h = await bootWith(billing, { AI_MAX_CONCURRENT_RUNS: '1' });
+    try {
+        await seed(h, up, { cost: { in_per_mtok: 1, out_per_mtok: 5000 } });
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 100, day_cap_vibes: 150 } })).status, 200);
+        const body = { workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person', max_cost_usd: 5 };
+        // Kept from rejecting while the test fails: the stop in finally ends its request.
+        const first = request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: token('live', ALL), body }).catch((err) => ({ body: { run: { status: String(err) } } }));
+        await up.until(1);
+        const queued = await request(h.base, 'POST', '/api/v1/runs', { tok: token('live', ALL), body });
+        assert.strictEqual(queued.body.run.status, 'queued', queued.text.slice(0, 300));
+        const id = queued.body.run.id;
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n), 1, 'the queued run holds the 50 Vibes left of the day');
+        const stopped = await request(h.base, 'POST', `/api/v1/runs/${id}/cancel`, { tok: token('live', ALL) });
+        assert.strictEqual(stopped.body.run.status, 'cancelled', stopped.text.slice(0, 300));
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n), 0, 'its hold is given back now, not ten minutes later');
+        // So another task of today may use what it held at once.
+        const next = request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: token('live', ALL), body });
+        up.open();
+        assert.strictEqual((await first).body.run.status, 'succeeded');
+        assert.strictEqual((await next).body.run.status, 'succeeded', 'the day had room again');
+    } finally { up.open(); await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('a paid run the restart failed counts what it spent and holds nothing more', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        const id = 'run_01JAB2C3D4E5F6G7H8J9K0RSTA';
+        const now = new Date().toISOString();
+        await h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, status, requester_type, requester_id, on_behalf_of, input, input_hash, options, created_at, started_at)
+            VALUES (?, 'ai.complete', 1, 'running', 'service', 'live', ?, '{}', 'h', ?, ?, ?)`).run(id, JSON.stringify({ type: 'user', id: PERSON }), JSON.stringify({ person_pays: true }), now, now);
+        await h.db.prepare("INSERT INTO spend_task_holds (run_id, jti, task_ref, subject, service, hold_nano, created_at) VALUES (?, 'tok_restart', NULL, ?, 'live', 1000000000, ?)").run(id, PERSON, now);
+        await h.db.prepare("INSERT INTO requests (run_id, operation, provider_key, status, cost_usd, created_at) VALUES (?, 'chat', 'up', 'ok', 0.5, ?)").run(id, now);
+        assert.strictEqual(await h.spendConsents.taskSpent('tok_restart', PERSON), 1000000000n, 'the running run holds the cap');
+        assert.strictEqual(await h.runs.recoverInterrupted(), 1);
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n), 0, 'the hold is settled');
+        assert.strictEqual(await h.spendConsents.taskSpent('tok_restart', PERSON), 525000000n, 'what its answer cost, with the margin');
+        assert.strictEqual(await h.spendConsents.daySpent(PERSON, 'live'), 525000000n, 'and on the day');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('with Credits off for them a yes never charges', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');

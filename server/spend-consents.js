@@ -203,7 +203,17 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
         if (gone.length || !held) await addTaskSpend(jti, subject, service, costUsd);
     }
 
-    return { get, list, put, remove, taskSpent, addTaskSpend, daySpent, admit, settle, taskCapError, dayCapError };
+    /**
+     * A run ended where its context is not at hand (Stop before it ran, a restart that failed it): its hold, if it still
+     * has one, becomes what it spent, on the task, person and service the hold itself names. Once only, like settle.
+     */
+    async function settleHeld(runId, costUsd) {
+        const gone = await db.prepare('DELETE FROM spend_task_holds WHERE run_id = ? RETURNING jti, subject, service').all(String(runId));
+        if (gone.length) await addTaskSpend(gone[0].jti, gone[0].subject, gone[0].service, costUsd);
+        return gone.length > 0;
+    }
+
+    return { get, list, put, remove, taskSpent, addTaskSpend, daySpent, admit, settle, settleHeld, taskCapError, dayCapError };
 }
 
 module.exports = { createSpendConsents, SERVICES, NANO_PER_VIBE, DEFAULT_CAP_VIBES, MAX_CAP_VIBES, MAX_DAY_CAP_VIBES };

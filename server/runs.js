@@ -912,6 +912,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 } catch (qerr) {
                     await db.prepare("UPDATE runs SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ? WHERE id = ?")
                         .run(qerr.code || 'quota.refused', String(qerr.detail || qerr.message || 'quota refused').slice(0, 500), iso(clock.now()), id);
+                    if (spendConsents && ctx.paidBy === 'consent') await settleHeldHold(id);   // it never ran: the hold goes back
                     await events.runChanged(await getRow(id));
                     if (hold) await tiers.release(hold);
                     throw qerr;
@@ -1418,7 +1419,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 await events.runChanged(await getRow(id));
                 return d;
             });
-            if (!done.changes) return;       // cancelled while finishing
+            if (!done.changes) {             // cancelled while finishing
+                // Stop wrote the run's end first: the answer it already has still counts on the person's cap (12-24),
+                // once, instead of the hold keeping the cap until it lapses and the spend never being counted.
+                if (spendConsents && ctx.paidBy === 'consent') await db.tx(() => spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, r.cost));
+                return;
+            }
             // One settle for the request, with the four token counts, the answering card, the supply cost and
             // every attempt. A failure never turns the answer into an error: Billing expires an unsettled hold.
             if (credit) await settleCredits(credit, { usage: r.usage, costUsd: r.cost, explain: r.explain, logged, startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()) });
@@ -1567,11 +1573,19 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // BA3: a run that has not been handed to a provider yet leaves its batch queue, so the provider is
         // never given work for a run nobody will read; a submitted one finishes and is charged as it must.
         await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued'").run(id).catch(() => null);
-        deferred.delete(id);
+        const waited = deferred.delete(id);
+        let executing = false;
         if (h) {
             h.controller.abort();
             const i = queue.indexOf(id);
             if (i >= 0) { queue.splice(i, 1); h.release(); }
+            else executing = !waited;
+        }
+        // A run that will not run on (it waited in the queue or for a batch answer) ends here, so its hold on the
+        // person's caps becomes what it spent here too (12-24); a running one settles it at its own end.
+        // A settle that fails leaves the hold to lapse ten minutes after the run's end (it spent nothing it did not log).
+        if (r.changes && !executing && spendConsents) {
+            await settleHeldHold(id).catch((err) => log.warn(`[runs] ${id}: the stopped run's hold was not settled: ${(err && err.message) || err}`));
         }
         await registry.audit(principal.sub, 'run.cancel', 'run', id, { trace, metadata: { from: row.status, changed: r.changes } });
         return await get(id);
@@ -1784,6 +1798,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return await db.prepare('SELECT id, seq, operation, provider_key, model_key, route_key, route_version, status, skip_reason, fallback, prompt_hash, input_hash, output_hash, tokens_in, tokens_out, tokens_cached, tokens_cache_write, tokens_estimated, cost_usd, latency_ms, error, error_class, created_at FROM requests WHERE run_id = ? ORDER BY seq').all(runId);
     }
 
+    /** A paid run ended without its context at hand: what its answers cost replaces its hold (12-24, settleHeld). */
+    async function settleHeldHold(id) {
+        const used = await db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
+        await db.tx(() => spendConsents.settleHeld(id, Number(used && used.c) || 0));
+    }
+
     /** Boot: runs interrupted by a restart are failed explicitly (retry is one call away). */
     async function recoverInterrupted() {
         return await db.tx(async () => {
@@ -1803,7 +1823,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const placeholders = interrupted.map(() => '?').join(',');
             const r = await db.prepare(`UPDATE runs SET status = 'failed', error_code = 'run.interrupted', error_detail = 'the service restarted while this run was in progress', finished_at = ? WHERE status IN ('queued', 'running') AND id IN (${placeholders})`)
                 .run(iso(clock.now()), ...interrupted.map(({ id }) => id));
-            for (const { id } of interrupted) await events.runChanged(await getRow(id));
+            for (const { id } of interrupted) {
+                // The run ended with the restart: its hold on the person's caps becomes what it spent (12-24).
+                if (spendConsents) await settleHeldHold(id);
+                await events.runChanged(await getRow(id));
+            }
             return r.changes;
         });
     }
@@ -1926,6 +1950,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             ...(row.workflow_key === 'live.media.transcribe' ? { mediaViewer: rowMediaViewer(row) } : {}),
             personSubject,
             personPays: Boolean(opts.person_pays),
+            // A service's run the person pays is one their yes pays (12-11; nothing else lets a service hold their
+            // Balance): its end counts on their caps. Read from the row too, for a plan stored before it said so (12-24).
+            ...(personSubject && opts.person_pays === true && row.requester_type === 'service' && row.requester_id
+                ? { paidBy: 'consent', spendService: String(row.requester_id) } : {}),
             serviceBudgeted,
             freeUse: saved.freeUse === true,                        // a customer batch run is never the anonymous Try it
             ...(data.discount ? { discount: String(data.discount) } : {}),
