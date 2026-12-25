@@ -1786,10 +1786,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 if (wrote) await flushRequests();
                 const terminal = await getRow(id);
                 if (f.changes) await events.runChanged(terminal);
-                return terminal;
+                return { terminal, wrote };
             });
-            if (finished.status === 'succeeded') return;  // a later bookkeeping error must never settle a successful run again
-            await accountFailed(finished, false);
+            // A run that something else already ended is left alone and charged nothing here: a successful run is
+            // never settled again by a later bookkeeping error, and a run a restart marked run.interrupted
+            // (recoverInterrupted) is never charged, whatever its old worker still received; a batch item sends its
+            // prompt again and that answer is the one charged. Only a cancelled run settles what it measured.
+            if (!finished.wrote) return;
+            await accountFailed(finished.terminal, false);
         } finally {
             inflight.delete(id);
         }
