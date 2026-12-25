@@ -17,6 +17,8 @@ const upstream = require('../providers/upstream');
 const observed = require('./observed');
 const privacy = require('./privacy');
 const traits = require('../providers/traits');
+const { accountTraining } = require('../providers/account-training');
+const companyRules = require('../company-rules');
 const { allowsOffer } = require('../free-tier');
 const { offerStatus, pausedUntil, datedLimit } = require('../providers/failure');
 const { offerAccessOf } = require('../providers/model-catalog');
@@ -109,6 +111,18 @@ function policyOf(provider) {
     const anonymized = typeof p.anonymized === 'boolean' ? p.anonymized : null;
     if (trains == null && retention == null && word == null && region == null && anonymized == null) return null;
     return { trains, retention_days: retention, retention: word, region, anonymized };
+}
+
+/**
+ * The data policy an offer shows: the provider's reading, with "trains" taken from our account's side of the company's
+ * training switch when the record names one (server/providers/account-training.js), as the list of AI companies says it.
+ * The router keeps reading the record's own facts.
+ */
+function shownPolicyOf(provider, now) {
+    const read = policyOf(provider);
+    const account = accountTraining(provider, now);
+    if (!account) return read;
+    return { ...(read || { retention_days: null, retention: null, region: null, anonymized: null }), trains: account.trains };
 }
 
 // A community machine is a person's machine offering capacity (Node's "Offer to the network"). The host's own
@@ -313,7 +327,7 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
                     tokens: allowance.tokens, used: allowance.used, left: allowance.left, period: allowance.period,
                     shared: allowance.shared, ends_at: allowance.ends_at, ended: allowance.ended,
                 } : null,
-                data_policy: policyOf(provider),
+                data_policy: shownPolicyOf(provider, now),
                 // The privacy label of this offer, from the same facts the router uses (server/exchange/privacy.js):
                 // Private (zero retention, no training, or the host's own deployment), Anonymized, Community.
                 privacy: privacy.view(privacy.labelFor({ record: provider })),
@@ -417,6 +431,9 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
             // Free right now: a free-tier offer whose provider can answer (not exhausted, not down).
             for (const o of m.offers) o.free_now = Boolean(o.free_tier) && (o.status === 'up' || o.status === 'degraded');
             m.free_now = m.offers.some((o) => o.free_now);
+            // The company's rules on the model (server/company-rules.js): who may use it, what for, and with whose key.
+            m.rules = companyRules.rulesFor({ slug: m.slug, open_weights: m.open_weights, providers: [...new Set(m.offers.map((o) => o.provider))],
+                own: m.offers.length > 0 && m.offers.every((o) => o.access === 'OWN_DEPLOYMENT') });
             delete m.offers_listed;
         }
         models.sort((a, b) => b.requests_7d - a.requests_7d || b.requests_today - a.requests_today || a.name.localeCompare(b.name));
@@ -468,4 +485,4 @@ createCatalog.dayOf = dayOf;
 createCatalog.slugOf = slugOf;
 createCatalog.familyOf = familyOf;
 createCatalog.kindOf = kindOf;
-module.exports = { createCatalog, slugOf, canonicalOf, dayOf, kindOf, policyOf, KINDS };
+module.exports = { createCatalog, slugOf, canonicalOf, dayOf, kindOf, policyOf, shownPolicyOf, KINDS };

@@ -107,6 +107,20 @@ t.test('an app naming the model with evidence is answered', async () => {
     assert.deepStrictEqual(upstream.calls.slice(before), ['proven']);
 });
 
+t.test('the routing preview, sharing the compatible run\'s rule, lists only the model with evidence to an app', async () => {
+    const preview = async (tok, model) => {
+        const r = await request(h.base, 'POST', '/v1/routing/preview', { tok, body: { model, messages: [{ role: 'user', content: 'hello' }] } });
+        assert.strictEqual(r.status, 200, r.text);
+        return r.body;
+    };
+    const listed = await preview(app, 'gw/listed');
+    assert.deepStrictEqual(listed.candidates, [], `an app's preview listed an unverified gateway model: ${JSON.stringify(listed)}`);
+    assert.strictEqual(listed.empty_reason, 'model_not_found', 'as its run answers 404, no requested model is available');
+    assert.deepStrictEqual((await preview(app, 'gw/proven')).candidates, [{ provider: 'gw', model: 'proven' }]);
+    assert.deepStrictEqual((await preview(service, 'gw/listed')).candidates, [{ provider: 'gw', model: 'listed' }],
+        'OpenVibe\'s own service still previews it');
+});
+
 t.test('OpenVibe’s own service still gets the unverified model (integrated use)', async () => {
     const before = upstream.calls.length;
     const r = await ask(service, 'gw/listed');
