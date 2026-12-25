@@ -2561,8 +2561,21 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const { order: allowed, excluded } = await exchangeConstraints.applyConstraints({
                 list, policy: ctx.presetPolicy, facts: constraintFacts,
             });
-            if (ctx.presetPolicy.max_price != null && !allowed.length) {
-                const refusal = exchangeConstraints.refusal({ policy: ctx.presetPolicy, excluded });
+            // With strict privacy beside the cap, an order that only the data policy emptied is a privacy refusal:
+            // the price was never the reason, so the caller is not told to raise it.
+            // An offer counts as shut out by the price only when every other rule lets it answer: one that keeps or
+            // trains on the prompt (or runs outside the region) was never one a higher cap would reach, so it neither
+            // turns the refusal into a price one nor names the cheapest price to raise the cap to.
+            let priceExcluded = excluded;
+            if (ctx.presetPolicy.max_price != null && !allowed.length && ctx.presetPolicy.data_policy) {
+                const { max_price: _cap, ...withoutCap } = ctx.presetPolicy;
+                const { order: fitsButPrice } = await exchangeConstraints.applyConstraints({ list, policy: withoutCap, facts: constraintFacts });
+                const only = new Set(fitsButPrice.map((c) => `${c.provider}:${c.model || ''}`));
+                priceExcluded = excluded.filter((x) => only.has(`${x.provider}:${x.model || ''}`));
+            }
+            const priceShut = priceExcluded.some((x) => /^(over_max_price|price_unknown)/.test(x.reason || ''));
+            if (ctx.presetPolicy.max_price != null && !allowed.length && (priceShut || !ctx.presetPolicy.data_policy)) {
+                const refusal = exchangeConstraints.refusal({ policy: ctx.presetPolicy, excluded: priceExcluded });
                 throw new AiError(400, refusal.code, refusal.detail, {
                     max_price: refusal.max_price,
                     lowest_price: refusal.lowest_price,
