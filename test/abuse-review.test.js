@@ -111,7 +111,8 @@ t.test('the console routes list cases and record a disposition under the write c
     const review = await abuse.reviewCases({});
     const caseId = review.cases[0].id;
     const app = express();
-    const auth = { requireCap: () => (req, _res, next) => { req.principal = { sub: 'svc:exchange' }; req.ov = { traceId: 'trace-test' }; next(); } };
+    // A first-party service other than Exchange: only Exchange's service may name the person who acted (next test).
+    const auth = { requireCap: () => (req, _res, next) => { req.principal = { sub: 'svc:live' }; req.ov = { traceId: 'trace-test' }; next(); } };
     app.use(consoleDataRouter({
         db: tdb.db, registry: { ...registry, async listProviders() { return []; }, async listModels() { return []; } },
         pool: {}, quotas: {}, cache: {}, runs: {}, auth, abuse,
@@ -139,7 +140,7 @@ t.test('the console routes list cases and record a disposition under the write c
             method: 'POST', headers: { 'content-type': 'application/json', 'x-ov-subject': 'usr_01JAB2C3D4E5F6G7H8J9K0MN99' }, body: JSON.stringify({ status: 'dismissed' }) });
         const forgedBody = await forged.json();
         assert.strictEqual(forged.status, 200, JSON.stringify(forgedBody));
-        assert.strictEqual(forgedBody.reviewed_by, 'svc:exchange', 'reviewed_by is the verified principal, never the supplied header');
+        assert.strictEqual(forgedBody.reviewed_by, 'svc:live', 'reviewed_by is the verified principal, never the supplied header');
         const done = await fetch(`${base}/api/v1/admin/console/abuse-review/${caseId}/disposition`, {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'escalated', note: 'hosting ASN pattern' }) });
         const doneBody = await done.json();
@@ -149,6 +150,60 @@ t.test('the console routes list cases and record a disposition under the write c
         const disposed = after.cases.find((c) => c.id === caseId);
         assert.strictEqual(disposed.status, 'escalated');
         assert.strictEqual(disposed.note, 'hosting ASN pattern');
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+});
+
+t.test('a disposition from Exchange names the owner it verified, and only Exchange may name one', async () => {
+    await clear();
+    const abuse = makeAbuse();
+    const OWNER = USER(7);
+    // Each request says which principal the token carried: Exchange's service or another first-party service.
+    const auth = { requireCap: () => (req, _res, next) => { req.principal = { sub: req.get('x-test-principal') }; req.ov = { traceId: 'trace-owner' }; next(); } };
+    const app = express();
+    app.use(consoleDataRouter({
+        db: tdb.db, registry: { ...registry, async listProviders() { return []; }, async listModels() { return []; } },
+        pool: {}, quotas: {}, cache: {}, runs: {}, auth, abuse,
+        ops: { async providerView(p) { return { key: p.key }; } },
+        settings: {}, fetchImpl: async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }),
+    }));
+    const server = createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const signals = [64601, 64602, 64603, 64604, 64605];
+    for (const asn of signals) await abuse._test.audit('abuse.throttled', { reason: 'velocity', kind: 'asn', asn, tier: null });
+    const ids = Object.fromEntries((await abuse.reviewCases({ status: 'open' })).cases.map((c) => [c.asn, c.id]));
+    const dispose = async (asn, headers) => {
+        const res = await fetch(`${base}/api/v1/admin/console/abuse-review/${ids[asn]}/disposition`, {
+            method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ status: 'acknowledged', note: 'seen' }) });
+        const body = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(body));
+        return body;
+    };
+    try {
+        // The headers Exchange actually sends here (OpenVibe.Exchange server/http/console.js POST /console/abuse/review/:id
+        // passes subject only, and its client adds X-OV-Role only when a role is passed): the case and its audit row
+        // name that person.
+        const owned = await dispose(64601, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': OWNER });
+        assert.strictEqual(owned.reviewed_by, OWNER);
+        const stored = (await abuse.reviewCases({})).cases.find((c) => c.id === ids[64601]);
+        assert.strictEqual(stored.reviewed_by, OWNER, 'the stored case names the person, not the Exchange service');
+        const row = audits.find((a) => a[1] === 'abuse.review_disposed' && a[3] === String(ids[64601]));
+        assert.ok(row, 'the disposition is audited');
+        assert.strictEqual(row[0], OWNER, 'the audit row names the person who acted');
+        // A future Exchange that also says the owner role it verified: still that person.
+        assert.strictEqual((await dispose(64605, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': OWNER, 'x-ov-role': 'owner' })).reviewed_by, OWNER);
+        // Exchange saying the person is not the owner, or naming an id that is not a person's: the service itself.
+        assert.strictEqual((await dispose(64602, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': OWNER, 'x-ov-role': 'staff' })).reviewed_by, 'svc:exchange');
+        assert.strictEqual((await dispose(64603, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': 'svc:live' })).reviewed_by, 'svc:exchange');
+        // Any other service that sends the same headers is recorded as itself: only Exchange verifies the owner.
+        assert.strictEqual((await dispose(64604, { 'x-test-principal': 'svc:live', 'x-ov-subject': OWNER, 'x-ov-role': 'owner' })).reviewed_by, 'svc:live');
+        // The GPU supply gate is unchanged: Exchange naming a person without the owner role is refused there.
+        const gpu = await fetch(`${base}/api/v1/admin/console/gpu-policy/default`, {
+            method: 'POST', headers: { 'content-type': 'application/json', 'x-test-principal': 'svc:exchange', 'x-ov-subject': OWNER }, body: '{}' });
+        assert.strictEqual(gpu.status, 403);
+        assert.strictEqual((await gpu.json()).code, 'gpu.owner_only');
     } finally {
         await new Promise((resolve) => server.close(resolve));
     }
@@ -235,13 +290,35 @@ t.test('the single-connection fixture never starts optional case I/O from either
         await admit(); await admit();
         await assert.rejects(admit, (e) => e.code === 'ai.rate_limited');
         await throttleOnce(abuse, 'velocity-fixture');
-        for (let i = 0; i < 2; i++) assert.deepStrictEqual((await abuse.overview()).review, {});
+        for (let i = 0; i < 2; i++) assert.deepStrictEqual((await abuse.overview()).review, null, 'never counted: unknown, not an empty queue');
         assert.strictEqual(optionalQueries, 0, 'neither foreground path issues any optional SQL on the embedded lane');
         assert.deepStrictEqual(audits.map((a) => a[1]), ['abuse.rate_limited', 'abuse.throttled'], 'the legacy audit still records both');
         const real = await abuse.reviewCases();
         assert.deepStrictEqual(real.counts, { open: 2 }, 'the explicit queue flushes and lists both');
         assert.deepStrictEqual((await abuse.overview()).review, real.counts, 'legacy overview uses the published snapshot');
     } finally { await abuse.stopReview?.(); }
+});
+
+// The overview's bounded wait for fresh counts must hold the process up: with an unref'd wait timer and the unref'd
+// review worker, a view with nothing else alive never answered and the process quietly exited 0 mid-suite.
+t.test('a view waiting for fresh counts answers even when nothing else keeps the process up', async () => {
+    await clear();
+    const before = makeAbuse();
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64530 });
+    await before.reviewCases();
+    await before.stopReview();
+    const abuse = makeAbuse({}, { reviewDb: { tx: (fn, options) => tdb.db.tx(fn, options) } });
+    let onDrain;
+    const drained = new Promise((_, fail) => {
+        onDrain = () => { process.exitCode = 1; fail(new Error('the event loop drained while the overview waited')); };
+    });
+    process.once('beforeExit', onDrain);
+    try {
+        // Asked from an immediate callback (as the review worker's own wake-ups run), so the worker's unref'd wake-up
+        // lands in the next loop turn, after the check for anything still keeping the process alive.
+        const view = await Promise.race([new Promise((resolve) => setImmediate(() => resolve(abuse.overview()))), drained]);
+        assert.deepStrictEqual(view.review, { open: 1 });
+    } finally { process.removeListener('beforeExit', onDrain); await abuse.stopReview(); }
 });
 
 t.test('a held optional write and read cannot delay either throttle or a later overview; refreshes coalesce and cannot publish stale counts', async () => {
@@ -279,7 +356,7 @@ t.test('a held optional write and read cannot delay either throttle or a later o
             await admit(); await admit();
             await assert.rejects(admit, (e) => e.code === 'ai.rate_limited');
             await throttleOnce(abuse, 'velocity-while-review-is-busy');
-            assert.deepStrictEqual((await abuse.overview()).review, {});
+            assert.deepStrictEqual((await abuse.overview()).review, null, 'never counted: unknown, not an empty queue');
         })(), 'foreground paths were trapped behind the held optional write');
         assert.strictEqual(writes, 1);
         releaseWrite.resolve();
@@ -295,12 +372,106 @@ t.test('a held optional write and read cannot delay either throttle or a later o
         for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
         const later = (await abuse.overview()).review;
         assert.strictEqual(later.acknowledged, 1, 'the old background snapshot did not overwrite the newer disposition counts');
-        assert.strictEqual(counts, 1);
+        assert.strictEqual(counts, 2, 'cases were written since the last count, so the later view read once more, and only once');
         assert.strictEqual(maxConcurrent, 1);
     } finally {
         releaseWrite.resolve(); releaseRead.resolve();
         await abuse.stopReview?.();
     }
+});
+
+// The recheck of #961: with the dedicated review connection (production), the overview answered the counts read at
+// the previous page view: none at all after a restart, and the old ones for 5 s after a disposition.
+t.test('the overview counts the queue as it is now: the first view after a restart and right after a disposition', async () => {
+    await clear();
+    const before = makeAbuse();
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64510 });
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64511 });
+    const { cases, counts } = await before.reviewCases();
+    assert.deepStrictEqual(counts, { open: 2 });
+    await before.stopReview();
+    const restarted = makeAbuse({}, { reviewDb: { tx: (fn, options) => tdb.db.tx(fn, options) } });
+    try {
+        assert.deepStrictEqual((await restarted.overview()).review, { open: 2 }, 'the first view after a restart shows the open cases');
+        await restarted.disposeCase({ id: cases[0].id, status: 'dismissed', by: 'usr_operator' });
+        assert.deepStrictEqual((await restarted.overview()).review, { open: 1, dismissed: 1 }, 'a view right after a disposition counts it');
+    } finally { await restarted.stopReview(); }
+});
+
+// A disposition that lands while a count is being read makes that read stale and it is not published. A view that
+// joined that read must not answer the older counts (none at all after a restart): the worker reads once more.
+t.test('a view that joins a count read made stale by a disposition answers the counts after it', async () => {
+    await clear();
+    const before = makeAbuse();
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64520 });
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64521 });
+    const { cases } = await before.reviewCases();
+    await before.stopReview();
+    let hold = null;
+    const readDone = pending(), secondAtCounts = pending();
+    const reviewDb = { tx: async (fn, options) => {
+        const out = await tdb.db.tx(fn, options);
+        if (hold) { const gate = hold; hold = null; readDone.resolve(); await gate.promise; }
+        return out;
+    } };
+    let watchPow = false;
+    const db = Object.create(tdb.db);
+    db.prepare = (sql) => {
+        const statement = tdb.db.prepare(sql);
+        if (!watchPow || !/FROM abuse_pow WHERE used_at/.test(sql)) return statement;
+        return { get: async (...args) => { const row = await statement.get(...args); secondAtCounts.resolve(); return row; } };
+    };
+    const restarted = makeAbuse({}, { db, reviewDb });
+    const release = pending();
+    hold = release;
+    try {
+        const first = restarted.overview();
+        await readDone.promise;
+        await restarted.disposeCase({ id: cases[0].id, status: 'dismissed', by: 'usr_operator' });
+        watchPow = true;
+        const second = restarted.overview();
+        await secondAtCounts.promise;
+        await new Promise((resolve) => setImmediate(resolve));
+        release.resolve();
+        assert.deepStrictEqual((await second).review, { open: 1, dismissed: 1 }, 'the view after the disposition counts it, not the stale read');
+        await first;
+    } finally { release.resolve(); await restarted.stopReview(); }
+});
+
+// A count that could not be read is unknown, not zero: after a restart with the review database down (or slower than
+// the overview's wait), the overview answered "review": {}, an empty queue, while cases were open. And the last counts,
+// served when a fresh read does not arrive in time, carry the time they were read rather than passing for now.
+t.test('an unreadable or late count is shown as unknown or dated, never as an empty queue', async () => {
+    await clear();
+    const before = makeAbuse();
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64540 });
+    await before._test.audit('abuse.throttled', { ...facts, asn: 64541 });
+    const { cases } = await before.reviewCases();
+    await before.stopReview();
+    let mode = 'down';
+    const held = pending();
+    const reviewDb = { tx: async (fn, options) => {
+        if (mode === 'down') throw new Error('connect ECONNREFUSED');
+        if (mode === 'held') await held.promise;
+        return await tdb.db.tx(fn, options);
+    } };
+    const restarted = makeAbuse({}, { reviewDb });
+    const start = now;
+    try {
+        const down = await restarted.overview();
+        assert.strictEqual(down.review, null, 'the review database is down after a restart: the counts are unknown, not {}');
+        assert.strictEqual(down.review_as_of, null);
+        mode = 'up';
+        const up = await restarted.overview();
+        assert.deepStrictEqual(up.review, { open: 2 });
+        assert.strictEqual(up.review_as_of, new Date(start).toISOString(), 'fresh counts carry the time they were read');
+        now += 60_000;
+        await restarted.disposeCase({ id: cases[0].id, status: 'dismissed', by: 'usr_operator' });
+        mode = 'held';
+        const late = await restarted.overview();
+        assert.deepStrictEqual(late.review, { open: 2 }, 'the fresh read did not arrive in time: the last counts');
+        assert.strictEqual(late.review_as_of, new Date(start).toISOString(), 'the last counts say when they were read, not now');
+    } finally { now = start + 60_000; held.resolve(); await restarted.stopReview(); }
 });
 
 t.test('the optional backlog is bounded and does not submit parallel work under load or requeue after shutdown', async () => {

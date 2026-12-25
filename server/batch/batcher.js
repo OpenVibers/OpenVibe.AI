@@ -27,7 +27,7 @@
 const crypto = require('crypto');
 const { AiError, providerSecret } = require('../util');
 const { retailRate, accessOf } = require('../providers/model-catalog');
-const { retailChargeNano } = require('../credits');
+const { retailChargeNano, parseCostUsd } = require('../credits');
 const { providerConfig, batchProviderFor } = require('./providers');
 const { createOpenAiCompatibleAdapter } = require('./providers/openai-compatible');
 const { createAnthropicAdapter } = require('./providers/anthropic');
@@ -200,7 +200,9 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     function ctxSnapshot(ctx) {
         const out = {};
         for (const k of ['appRun', 'projectId', 'sandbox', 'appId', 'onBehalfOf', 'personSubject', 'personPays', 'serviceBudgeted',
-            'freeUse', 'byok', 'maxCostNano', 'communityOptIn', 'contentPolicy', 'presetPolicy', 'presetName']) {
+            'freeUse', 'byok', 'maxCostNano', 'communityOptIn', 'contentPolicy', 'presetPolicy', 'presetName',
+            // A run the person's yes pays (12-24): its end turns the hold on their caps into what it spent.
+            'paidBy', 'spendService', 'spendConsentOn']) {
             if (ctx && ctx[k] !== undefined) out[k] = ctx[k];
         }
         return out;
@@ -593,16 +595,66 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         if (!item.batch_id || item.idx == null) return;
         const row = await db.prepare(`SELECT status, answer, usage, cost_nano_usd, error_code, error_detail FROM batch_queue WHERE id = ?`).get(item.id);
         if (!row) return;
-        const status = row.status === 'succeeded' ? 'succeeded' : (row.status === 'rerouted' ? 'waiting' : 'failed');
-        await db.prepare(`UPDATE batch_items SET status = ?, run_id = ?, answer = ?, cost_nano_usd = ?, charged_nano_usd = ?, error_code = ?, error_detail = ?,
-            capacity = CASE WHEN ? = 'rerouted' THEN 'rerouted' ELSE capacity END, claimed_until = NULL, claimed_by = NULL, updated_at = ?
-            WHERE batch_id = ? AND idx = ?`)
-            .run(status, item.run_id || null, row.answer || null, row.cost_nano_usd || '0', row.cost_nano_usd || '0',
-                row.error_code || null, row.error_detail || null, row.status, iso(), item.batch_id, item.idx);
+        if (row.status === 'rerouted') await writeRunOnto({ batchId: item.batch_id, idx: item.idx, runId: item.run_id, detail: row.error_detail });
+        else await writeAnswer(item, row);
         if (service && typeof service.finishBatch === 'function') {
             const batch = await db.prepare('SELECT * FROM batches WHERE id = ?').get(item.batch_id).catch(() => null);
             if (batch) await service.finishBatch(batch);
         }
+    }
+
+    /** The provider's own batch answer (or its failure), written onto the customer's item. */
+    async function writeAnswer(item, row) {
+        const status = row.status === 'succeeded' ? 'succeeded' : 'failed';
+        await db.prepare(`UPDATE batch_items SET status = ?, run_id = ?, answer = ?, cost_nano_usd = ?, charged_nano_usd = ?, error_code = ?, error_detail = ?,
+            claimed_until = NULL, claimed_by = NULL, updated_at = ?
+            WHERE batch_id = ? AND idx = ?`)
+            .run(status, item.run_id || null, row.answer || null, row.cost_nano_usd || '0', row.cost_nano_usd || '0',
+                row.error_code || null, row.error_detail || null, iso(), item.batch_id, item.idx);
+    }
+
+    /**
+     * A re-routed item: its own run answered it on the ordinary path and settled the customer's money there.
+     * The item is written from that run: succeeded with the run's answer and charge, or failed (or cancelled)
+     * with the run's error. It never goes back to waiting while it has a run, because the batch worker would
+     * run it a second time, or expire it as "not charged" after the run was charged.
+     *
+     * A run that has not finished, or a run or item that cannot be read now, leaves the item running with that
+     * run: it is never claimed again, and never told it was charged or not charged.
+     */
+    async function writeRunOnto({ batchId, idx, runId, detail = null }) {
+        const run = runId
+            ? await db.prepare('SELECT status, output, cost_usd, provider_key, model_key, error_code, error_detail FROM runs WHERE id = ?').get(String(runId)).catch(() => null)
+            : null;
+        // The settle check refused the route (it cost more than the customer paid): the hold was released and
+        // nothing was charged. The answer is the customer's all the same; the network paid for it.
+        const mark = await db.prepare('SELECT error_code, error_detail FROM batch_items WHERE batch_id = ? AND idx = ?').get(batchId, idx).catch(() => undefined);
+        const done = run && mark !== undefined && ['succeeded', 'failed', 'cancelled'].includes(run.status);
+        if (!done) {
+            if (!runId) return;
+            log.warn(`[batch] ${batchId}/${idx}: the re-routed run ${runId} has not finished (or could not be read); the item keeps it`);
+            await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, error_code = 'batch.rerouted', error_detail = ?, capacity = 'rerouted',
+                claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?`)
+                .run(String(runId), String(detail || '').slice(0, 300) || null, iso(), batchId, idx);
+            return;
+        }
+        const refused = Boolean(mark && mark.error_code === 'batch.cost_exceeded');
+        let cost = 0n;
+        try { cost = parseCostUsd(Number(run.cost_usd || 0).toFixed(9)) || 0n; } catch { cost = 0n; }
+        if (run.status === 'succeeded') {
+            const answer = service && typeof service.textOf === 'function' ? service.textOf(run) : null;
+            await db.prepare(`UPDATE batch_items SET status = 'succeeded', run_id = ?, answer = ?, cost_nano_usd = ?, charged_nano_usd = ?, error_code = ?, error_detail = ?,
+                capacity = 'rerouted', route_provider = COALESCE(?, route_provider), route_model = COALESCE(?, route_model), waiting_reason = NULL,
+                claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?`)
+                .run(String(runId), answer, String(cost), refused ? '0' : String(cost),
+                    refused ? mark.error_code : null, refused ? mark.error_detail : null,
+                    run.provider_key || null, run.model_key || null, iso(), batchId, idx);
+            return;
+        }
+        await db.prepare(`UPDATE batch_items SET status = ?, run_id = ?, answer = NULL, cost_nano_usd = ?, charged_nano_usd = 0, error_code = ?, error_detail = ?,
+            capacity = 'rerouted', waiting_reason = NULL, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?`)
+            .run(run.status, String(runId), String(cost), String(run.error_code || (run.status === 'cancelled' ? 'run.cancelled' : 'run_failed')).slice(0, 80),
+                String(run.error_detail || 'the re-routed run did not succeed').slice(0, 500), iso(), batchId, idx);
     }
 
     /** One pass of the whole worker: submit what is ready, then settle what the provider answered. */
@@ -627,7 +679,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     /** The batch service, so that a customer's batch is closed when its items are done. */
     function attach(theService) { service = theService; return api; }
 
-    const api = { enqueue, enqueueRun, planRun, submitOnce, pollOnce, runOnce, start, stop, settings, cardsFor, scaleCard, attach };
+    const api = { enqueue, enqueueRun, planRun, submitOnce, pollOnce, runOnce, start, stop, settings, cardsFor, scaleCard, attach, writeRunOnto };
     return api;
 }
 

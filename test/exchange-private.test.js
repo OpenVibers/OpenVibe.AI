@@ -8,7 +8,7 @@
  *   - a preset that asks for private and finds no offer refuses with a plain message, before any provider is
  *     called, and never falls back to an offer that keeps or trains on the prompt;
  *   - a developer key's saved "default" preset applies to requests that name none (the strict-privacy switch on
- *     a key), and a service may set and read a person's presets with on_behalf_of.
+ *     a key), a request's own max_price included, and a service may set and read a person's presets with on_behalf_of.
  *
  * The upstreams replay an answer; their calls are counted, so a refusal that still called one would fail.
  */
@@ -188,6 +188,63 @@ t.test('a developer key’s default preset is strict privacy for every request t
     const svc = await post({ model: 'openvibe/auto', messages: [{ role: 'user', content: 'hello' }] });
     assert.strictEqual(svc.status, 200, svc.text);
     assert.ok(svc.body.x_openvibe.provider, 'the service still answers');
+});
+
+t.test('a key’s strict privacy holds when its request sends only a max_price, on both Exchange routes', async () => {
+    // The key's default preset from the test before is still saved: strict privacy is on.
+    const before = { open: calls('open'), community: calls('community') };
+    // The key acts as its project: its runs are the project's.
+    const runsOf = () => h.db.prepare('SELECT id, options FROM runs WHERE requester_id = ? ORDER BY created_at DESC, id DESC').all(PRJ);
+    const routes = [
+        ['/v1/chat/completions', { model: 'openvibe/auto', max_tokens: 2000, max_price: 5, messages: [{ role: 'user', content: 'a private thing' }] }],
+        ['/v1/messages', { model: 'openvibe/auto', max_tokens: 2000, max_price: 5, messages: [{ role: 'user', content: 'another private thing' }] }],
+    ];
+    for (const [route, body] of routes) {
+        const had = new Set((await runsOf()).map((row) => row.id));
+        const r = await request(h.base, 'POST', route, { tok: key, body });
+        const code = r.body && r.body.error && r.body.error.code;
+        if (r.status === 200) {
+            assert.strictEqual((r.body.x_openvibe || {}).privacy, 'private', `${route}: only a private offer may answer`);
+        } else {
+            assert.strictEqual(code, 'policy.privacy_unavailable', `${route}: refused for privacy, not for the price: ${r.text}`);
+        }
+        const made = (await runsOf()).filter((row) => !had.has(row.id));
+        assert.strictEqual(made.length, 1, `${route}: the request made one run`);
+        const options = JSON.parse(made[0].options);
+        assert.ok(options.preset, `${route}: the run carries the key’s default preset`);
+        assert.strictEqual(options.preset.policy.data_policy, 'private', `${route}: the stored policy keeps strict privacy`);
+        assert.strictEqual(options.preset.policy.community, false, `${route}: and keeps the community machine out`);
+        assert.strictEqual(options.preset.policy.max_price, 5, `${route}: with the request’s own cap on top`);
+    }
+    assert.deepStrictEqual({ open: calls('open'), community: calls('community') }, before, 'no offer that may keep or train on the prompt was called');
+});
+
+t.test('beside strict privacy, only an offer that meets it counts toward a price refusal', async () => {
+    const before = { open: calls('open'), private: calls('private'), community: calls('community') };
+    // No private offer runs in the EU at any price: a higher cap would not help, so the refusal is for privacy,
+    // even though offers that keep or train on the prompt are dearer than the cap.
+    const eu = await post({
+        model: 'openvibe/auto', max_price: 0.1,
+        preset: { name: 'strict-eu', policy: { data_policy: 'private', community: false, region: ['eu'] } },
+        messages: [{ role: 'user', content: 'a secret' }],
+    });
+    assert.strictEqual(eu.status, 503, eu.text);
+    assert.strictEqual(eu.body.error.code, 'policy.privacy_unavailable', `not told to raise the price: ${eu.text}`);
+    // Private offers are dearer than the cap: that is a price refusal, and the offers and the cheapest price it
+    // names are private ones, never the cheaper "open" one (0.6) that keeps or trains on the prompt.
+    const cheap = await post({ model: 'openvibe/auto', max_price: 0.1, preset: 'private', messages: [{ role: 'user', content: 'a secret' }] });
+    assert.strictEqual(cheap.status, 400, cheap.text);
+    assert.strictEqual(cheap.body.error.code, 'ai.max_price_exceeded', cheap.text);
+    const message = cheap.body.error.message;
+    // The detail's own fields come first (the explain after them may be cut off with the message).
+    const details = JSON.parse(message.slice(message.indexOf('{'), message.indexOf(',"explain"')) + '}');
+    const named = details.excluded.map((x) => x.provider);
+    assert.ok(named.includes('private'), `the private offer is named: ${message}`);
+    assert.ok(!named.includes('open'), `an offer that keeps or trains on the prompt is not named: ${message}`);
+    const prices = details.excluded.map((x) => Number(/over_max_price \(([0-9.]+) >/.exec(x.reason)[1]));
+    assert.strictEqual(details.lowest_price, Math.min(...prices), 'the cheapest price named is one of those offers');
+    assert.ok(message.includes(`the cheapest offer is ${details.lowest_price} USD/Mtok`), message);
+    assert.deepStrictEqual({ open: calls('open'), private: calls('private'), community: calls('community') }, before, 'no provider was called');
 });
 
 t.test('a service sets and reads a person’s presets with on_behalf_of (the Exchange’s key switch)', async () => {
