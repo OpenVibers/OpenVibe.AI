@@ -2169,6 +2169,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return out;
     }
 
+    /**
+     * The offers a routing preset's rules allow (server/exchange/constraints.js), with the facts execute() reads:
+     * a caller that picks one offer before the call (the advisor) picks only from offers the send would accept.
+     */
+    async function constrainOffers(list, policy) {
+        return await exchangeConstraints.applyConstraints({ list, policy, facts: constraintFacts });
+    }
+
     /** The Bench evidence a route used and why, for GET /api/v1/routes/:key and the operator console. */
     async function benchView(route, operation, ctx = {}) {
         if (!bench) return null;
@@ -2561,8 +2569,21 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const { order: allowed, excluded } = await exchangeConstraints.applyConstraints({
                 list, policy: ctx.presetPolicy, facts: constraintFacts,
             });
-            if (ctx.presetPolicy.max_price != null && !allowed.length) {
-                const refusal = exchangeConstraints.refusal({ policy: ctx.presetPolicy, excluded });
+            // With strict privacy beside the cap, an order that only the data policy emptied is a privacy refusal:
+            // the price was never the reason, so the caller is not told to raise it.
+            // An offer counts as shut out by the price only when every other rule lets it answer: one that keeps or
+            // trains on the prompt (or runs outside the region) was never one a higher cap would reach, so it neither
+            // turns the refusal into a price one nor names the cheapest price to raise the cap to.
+            let priceExcluded = excluded;
+            if (ctx.presetPolicy.max_price != null && !allowed.length && ctx.presetPolicy.data_policy) {
+                const { max_price: _cap, ...withoutCap } = ctx.presetPolicy;
+                const { order: fitsButPrice } = await exchangeConstraints.applyConstraints({ list, policy: withoutCap, facts: constraintFacts });
+                const only = new Set(fitsButPrice.map((c) => `${c.provider}:${c.model || ''}`));
+                priceExcluded = excluded.filter((x) => only.has(`${x.provider}:${x.model || ''}`));
+            }
+            const priceShut = priceExcluded.some((x) => /^(over_max_price|price_unknown)/.test(x.reason || ''));
+            if (ctx.presetPolicy.max_price != null && !allowed.length && (priceShut || !ctx.presetPolicy.data_policy)) {
+                const refusal = exchangeConstraints.refusal({ policy: ctx.presetPolicy, excluded: priceExcluded });
                 throw new AiError(400, refusal.code, refusal.detail, {
                     max_price: refusal.max_price,
                     lowest_price: refusal.lowest_price,
@@ -3163,7 +3184,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };
