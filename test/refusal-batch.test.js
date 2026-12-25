@@ -110,9 +110,11 @@ async function fakeBilling() {
     return billingState;
 }
 
-/** A local OpenAI-format upstream. It fails its first call when the test asks it to. */
-async function upstream({ failFirst = false } = {}) {
-    const state = { calls: 0 };
+/** A local OpenAI-format upstream. It fails its first call, or holds its answers until release(), when the test asks it to. */
+async function upstream({ failFirst = false, hold = false } = {}) {
+    let opened = !hold;
+    const held = [];
+    const state = { calls: 0, release: () => { opened = true; held.splice(0).forEach((go) => go()); } };
     const server = http.createServer((req, res) => {
         let raw = '';
         req.on('data', (c) => { raw += c; });
@@ -122,8 +124,11 @@ async function upstream({ failFirst = false } = {}) {
             state.calls++;
             if (failFirst && state.calls === 1) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'the upstream is unwell' })); return; }
             const completion = Math.min(12, Number(body.max_tokens || body.max_completion_tokens) || 12);
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion', created: 1, model: 'gpt-up', choices: [{ index: 0, message: { role: 'assistant', content: 'an answer from upstream' }, finish_reason: 'stop' }], usage: { prompt_tokens: 60, completion_tokens: completion, total_tokens: 60 + completion } }));
+            const answer = () => {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion', created: 1, model: 'gpt-up', choices: [{ index: 0, message: { role: 'assistant', content: `an answer from upstream (call ${state.calls})` }, finish_reason: 'stop' }], usage: { prompt_tokens: 60, completion_tokens: completion, total_tokens: 60 + completion } }));
+            };
+            if (opened) answer(); else held.push(answer);
         });
     });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -365,6 +370,54 @@ t.test('the settle check refuses a route whose cost exceeds the charge', async (
         assert.strictEqual(item.error_code, 'batch.cost_exceeded', 'and says why');
         assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'nothing was charged');
     } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('a prompt slower than the wait runs once, keeps its answer, and is held and settled once', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream({ hold: true });
+    const h = await bootShared(billing);
+    const maxWait = h.config.runs.maxWaitMs;
+    h.config.runs.maxWaitMs = 50;   // runs.wait gives up long before the upstream answers
+    try {
+        await seed(h, up, { primary: 'own' });
+        const id = await submit(h, { hours: 1 });
+        await h.batches.runOnce();
+        const sent = await itemOf(h, id);
+        assert.strictEqual(sent.status, 'running', 'the prompt is still answering: ' + JSON.stringify(sent));
+        assert.ok(sent.run_id, 'and it keeps its run');
+        // Later ticks, the clock moved on, while the same run is still answering: nothing is sent again.
+        for (let i = 0; i < 3; i++) {
+            nowMs += 5 * 60 * 1000;
+            await h.batches.runOnce();
+        }
+        const still = await itemOf(h, id);
+        assert.strictEqual(still.status, 'running', JSON.stringify(still));
+        assert.strictEqual(still.run_id, sent.run_id, 'the same run');
+        assert.strictEqual(up.calls, 1, 'the prompt went to the provider once');
+        // The provider answers; the run finishes on its own.
+        up.release();
+        let run = null;
+        for (let i = 0; i < 200 && !(run && h.runs.TERMINAL.has(run.status)); i++) {
+            await new Promise((r) => setTimeout(r, 10));
+            run = await h.runs.get(sent.run_id);
+        }
+        assert.strictEqual(run.status, 'succeeded', JSON.stringify(run && run.error));
+        // The deadline has passed by now: the prompt is answered, never expired as 'not charged'.
+        nowMs += 2 * 3600 * 1000;
+        await h.batches.runOnce();
+        const item = await itemOf(h, id);
+        assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
+        assert.strictEqual(item.run_id, sent.run_id, 'the answer is the first run\'s');
+        assert.strictEqual(item.answer, 'an answer from upstream (call 1)');
+        assert.strictEqual(item.capacity, 'own');
+        const runsMade = await h.db.prepare("SELECT COUNT(*)::int AS n FROM runs WHERE request_id = ?").get(`batch-${id}-0`);
+        assert.strictEqual(runsMade.n, 1, 'one run for the prompt');
+        assert.strictEqual(up.calls, 1, 'the prompt went to the provider once');
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 1, 'one hold');
+        assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 1, 'one settle');
+        const batch = (await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch;
+        assert.strictEqual(batch.status, 'succeeded', 'the batch is done');
+    } finally { h.config.runs.maxWaitMs = maxWait; up.release(); await h.stop(); await up.close(); await billing.close(); }
 });
 
 t.test('a batch over the cap is refused, and nothing is stored', async () => {
