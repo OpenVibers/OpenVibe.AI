@@ -115,7 +115,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // §2.1.8: the provider free allowance per subject, priced off the pool's own rate cards (server/free-allowance.js);
     // with the tiers on, its counter is in their Valkey store.
     const freeAllowance = createFreeAllowance(db, { cardsFor: pool.rateCardsFor, clock, store: tiers.freeStore, bonusFor: (subject) => community.kudosBonus(subject) });
-    const quotas = createQuotas(db, { clock, registry, freeAllowance, tiers });
+    const quotas = createQuotas(db, { clock, registry, freeAllowance, tiers, onUsage: pool.forgetUsage });
     // The budget a Codes run token carries (Codes C3), and what that run has spent.
     const runBudgets = createRunBudgets(db, { clock });
     const cache = createCache(db, { clock });
@@ -453,7 +453,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'ai service close failed');
     }
 
-    return { spendConsents, config, db, registry, pool, quotas, tiers, cache, fetcher, engine, runs, keys, keyLoaded, auth, app, server, choices, bench, benchEvents, memory, memoryJobs, memoryServices, memorySharing, priceBook, modelSync, modelDiscovery, refusal, willingness, abliterationTax, batches, batcher, credits: creditsRef, settings, vault, community, endpoints, webhooks, gpus, gpuMarket, supply, abuse, ownEndpoints, close };
+    return { spendConsents, config, db, registry, pool, quotas, tiers, cache, fetcher, engine, runs, keys, keyLoaded, auth, app, server, choices, bench, benchEvents, memory, memoryJobs, memoryServices, memorySharing, priceBook, modelSync, modelDiscovery, refusal, willingness, abliterationTax, batches, batcher, credits: creditsRef, receipts, settings, vault, community, endpoints, webhooks, gpus, gpuMarket, supply, abuse, ownEndpoints, close };
 }
 
 if (require.main === module) {
