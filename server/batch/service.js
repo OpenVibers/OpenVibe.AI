@@ -44,6 +44,8 @@ const CANCELLED_REASON = 'The batch was cancelled before this prompt ran. You we
 const SENT_REASON = 'Already sent to the provider: it finishes and is charged.';
 // How many runs left running by earlier passes one pass checks before it takes the next prompt.
 const CHECKS_PER_PASS = 20;
+// A prompt in flight: 'running' (being sent, or its run runs), or waiting again with a run already made.
+const IN_FLIGHT = "(status = 'running' OR (run_id IS NOT NULL AND status = 'waiting'))";
 
 /**
  * The grant a first-party service needs to open a batch of the network's own (BA2). It is checked here,
@@ -249,20 +251,41 @@ function createBatchService({ db, runs, registry = null, community = null, price
             // A prompt that already has a run (BA2 puts one on the provider's own batch API; the ordinary
             // path keeps it) goes on and settles on its own path. It keeps its status and says so: nobody is
             // told it was not charged.
+            // An item that is 'running' is being sent even before its run id is written (runItem marks it first).
             await db.prepare(`UPDATE batch_items SET reason = ?, updated_at = ?
-                WHERE batch_id = ? AND run_id IS NOT NULL AND status IN ('waiting', 'running')`).run(SENT_REASON, at, row.id);
+                WHERE batch_id = ? AND ${IN_FLIGHT}`).run(SENT_REASON, at, row.id);
         });
-        // The batch is cancelled only when nothing is left in flight: a prompt that has a run finishes on its own.
-        const left = await db.prepare(`SELECT COUNT(*) AS n FROM batch_items WHERE batch_id = ? AND run_id IS NOT NULL AND status IN ('waiting', 'running')`).get(row.id);
+        await closeCancelled(row.id, at);
+        return get(id, principal);
+    }
+
+    /** A cancelled batch closes only when nothing is left in flight: a prompt that has a run finishes on its own. */
+    async function closeCancelled(batchId, at) {
+        const left = await db.prepare(`SELECT COUNT(*) AS n FROM batch_items WHERE batch_id = ? AND ${IN_FLIGHT}`).get(batchId);
         if (Number(left && left.n || 0) > 0) {
             await db.prepare(`UPDATE batches SET status = CASE WHEN status IN ('queued', 'running') THEN 'running' ELSE status END,
-                claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE id = ?`).run(at, row.id);
+                claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE id = ?`).run(at, batchId);
         } else {
             await db.prepare(`UPDATE batches SET status = CASE WHEN status IN ('queued', 'running') THEN 'cancelled' ELSE status END,
                 claimed_until = NULL, claimed_by = NULL, finished_at = CASE WHEN status IN ('queued', 'running') THEN ? ELSE finished_at END, updated_at = ?
-                WHERE id = ?`).run(at, at, row.id);
+                WHERE id = ?`).run(at, at, batchId);
         }
-        return get(id, principal);
+    }
+
+    /**
+     * A send whose run was never made (runs.create threw): the item goes back to what it was, and nothing was
+     * charged. A cancel that came while the run was being made cancels it now, uncharged.
+     */
+    async function unsend(batch, item) {
+        const at = iso();
+        const cancelledMeanwhile = 'reason = ?::text AND reason IS DISTINCT FROM ?::text';
+        const row = await db.prepare(`UPDATE batch_items SET status = CASE WHEN ${cancelledMeanwhile} THEN 'cancelled' ELSE ?::text END,
+            charged_nano_usd = CASE WHEN ${cancelledMeanwhile} THEN 0 ELSE charged_nano_usd END,
+            reason = CASE WHEN ${cancelledMeanwhile} THEN ?::text ELSE reason END, updated_at = ?
+            WHERE batch_id = ? AND idx = ? AND status = 'running' AND NOT run_check RETURNING status`)
+            .get(SENT_REASON, item.reason || null, item.status, SENT_REASON, item.reason || null, SENT_REASON, item.reason || null, CANCELLED_REASON,
+                at, batch.id, item.idx).catch((err) => { log.warn('[batch] an unsent item could not be given back: ' + String((err && err.message) || err)); return null; });
+        if (row && row.status === 'cancelled') await closeCancelled(batch.id, at);
     }
 
     /**
@@ -365,6 +388,12 @@ function createBatchService({ db, runs, registry = null, community = null, price
      * sees it) and waits for the answer; the batcher settles it when the provider answers.
      */
     async function enqueueNative(batch, item, route, charge, model, reason = null) {
+        // As on the ordinary path: the send is taken in one write, so a batch cancelled since the claim gives the
+        // provider nothing, and a cancel while the run is queued says the prompt was sent.
+        const sending = await db.prepare(`UPDATE batch_items SET status = 'running', run_check = false, updated_at = ?
+            WHERE batch_id = ? AND idx = ? AND status IN ('queued', 'waiting') AND claimed_by = ? RETURNING idx`)
+            .get(iso(), batch.id, item.idx, who);
+        if (!sending) return { ok: false, code: 'batch.cancelled', gone: true };
         try {
             const principal = principalFor(batch);
             const check = settleCheck({ item, route, charge, batch });
@@ -389,16 +418,18 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 servicePaid: principal.kind === 'service',
             });
             await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, route_provider = ?, route_model = ?, route_reason = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ?
-                WHERE batch_id = ? AND idx = ?`)
+                WHERE batch_id = ? AND idx = ? AND status = 'running'`)
                 .run(queued.runId || null, route.provider, route.model, reason, iso(), batch.id, item.idx);
             return { ok: true };
         } catch (err) {
             log.warn('[batch] an item could not be queued for the provider\'s batch API: ' + String((err && err.message) || err));
             const code = String((err && err.code) || 'batch.queue_failed');
+            // Nothing was queued: the item is given back (or cancelled, uncharged, when a cancel came meanwhile).
+            await unsend(batch, item);
             // BA2: a customer whose Balance cannot cover the run is refused here, before the provider is
             // given the work: the item fails with the reason and the network owes nobody anything.
             if (err && err.status === 402) {
-                await db.prepare("UPDATE batch_items SET status = 'failed', error_code = ?, error_detail = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?")
+                await db.prepare("UPDATE batch_items SET status = 'failed', error_code = ?, error_detail = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ? AND status IN ('queued', 'waiting')")
                     .run(code, String((err && err.detail) || 'Not enough Vibes for this').slice(0, 300), iso(), batch.id, item.idx);
             }
             return { ok: false, code };
@@ -418,23 +449,34 @@ function createBatchService({ db, runs, registry = null, community = null, price
             ? { provider: route.provider, model: route.model }
             : null;
         const check = settleCheck({ item, route, charge, batch });
-        // A refusal an earlier run left on the item is not this run's: it is cleared before the run starts,
-        // so the settle check of this run is the only one that can mark it.
-        await db.prepare('UPDATE batch_items SET error_code = NULL, error_detail = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?')
-            .run(iso(), batch.id, item.idx);
-        const created = await runs.create(body, principal, {
-            requestId: `batch-${batch.id}-${item.idx}`,
-            discount: String(settings.discount),
-            ...(prefer ? { prefer } : {}),
-            ...(route && route.offer_id ? { communityOfferId: route.offer_id } : {}),
-            costCheck: check,
-        });
+        // The send is taken in one write, right before the run is made: only an item that still waits under this
+        // worker's claim is sent, so a batch cancelled since the claim sends nothing. From here the item is
+        // 'running', and a cancel that comes while the run is made says the prompt was sent. A refusal an earlier
+        // run left on the item is not this run's: it is cleared, so this run's settle check is the only one that can mark it.
+        const sending = await db.prepare(`UPDATE batch_items SET status = 'running', run_check = false, error_code = NULL, error_detail = NULL, updated_at = ?
+            WHERE batch_id = ? AND idx = ? AND status IN ('queued', 'waiting') AND claimed_by = ? RETURNING idx`)
+            .get(iso(), batch.id, item.idx, who);
+        if (!sending) return { ok: false, gone: true };
+        let created;
+        try {
+            created = await runs.create(body, principal, {
+                requestId: `batch-${batch.id}-${item.idx}`,
+                discount: String(settings.discount),
+                ...(prefer ? { prefer } : {}),
+                ...(route && route.offer_id ? { communityOfferId: route.offer_id } : {}),
+                costCheck: check,
+            });
+        } catch (err) {
+            // No run was made: the item waits as it did, or is cancelled, uncharged, when a cancel came meanwhile.
+            await unsend(batch, item);
+            throw err;
+        }
         // The run exists, and the provider may already have it: the item says so at once, with its run and
         // its route, so a cancel tells the truth and no later pass starts the same prompt again. The claim
         // stays while this worker waits; if this worker dies, the claim expires and the next pass checks the run.
         const runId = created && created.run && created.run.id;
         await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, run_check = true, capacity = ?, route_provider = ?, route_model = ?, route_reason = ?, updated_at = ?
-            WHERE batch_id = ? AND idx = ?`)
+            WHERE batch_id = ? AND idx = ? AND status = 'running'`)
             .run(runId || null, regular ? 'regular' : (route ? route.source : 'low-cost'),
                 route ? route.provider : null, route ? route.model : null,
                 regular ? 'the deadline passed and the owner\'s loss budget covered ordinary capacity' : reason, iso(), batch.id, item.idx);
@@ -458,6 +500,19 @@ function createBatchService({ db, runs, registry = null, community = null, price
         }
         if (!run || run.status !== 'succeeded') {
             const code = (run && run.error && run.error.code) || 'run_failed';
+            if (code === 'run.interrupted') {
+                // The service restarted (a deploy) or shut down while the run ran: it never finished and nothing
+                // was charged, so the prompt is not the customer's failure. It waits again like a prompt that never
+                // ran, or is cancelled, uncharged, when its batch was cancelled meanwhile.
+                const back = await db.prepare(`UPDATE batch_items SET status = CASE WHEN reason = ?::text THEN 'cancelled' ELSE 'waiting' END,
+                    charged_nano_usd = CASE WHEN reason = ?::text THEN 0 ELSE charged_nano_usd END,
+                    reason = CASE WHEN reason = ?::text THEN ?::text ELSE reason END,
+                    run_check = false, error_code = ?, error_detail = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ? ${where} RETURNING status`)
+                    .get(SENT_REASON, SENT_REASON, SENT_REASON, CANCELLED_REASON, code, String((run.error && run.error.detail) || 'the run was interrupted').slice(0, 500),
+                        iso(), batch.id, item.idx, runId);
+                if (back && back.status === 'cancelled') await closeCancelled(batch.id, iso());
+                return { ok: false, code, waiting: true };
+            }
             // A route that cost more than the customer paid is refused, not failed: the item waits again
             // and the customer is charged nothing.
             const status = code === 'batch.cost_exceeded' ? 'waiting' : 'failed';
@@ -510,8 +565,8 @@ function createBatchService({ db, runs, registry = null, community = null, price
         if (res.pending) return { batch: item.batch_id, item: item.idx, checked: 'running' };
         // A refused route on ordinary capacity at the deadline expires, uncharged, as it does at once.
         if (res.code === 'batch.cost_exceeded' && item.capacity === 'regular' && batch) await expireItem(batch, item);
-        else if (batch) await finishBatch(batch);
-        return { batch: item.batch_id, item: item.idx, checked: res.ok ? 'succeeded' : (res.code === 'batch.cost_exceeded' ? 'waiting' : 'failed') };
+        else if (batch && !res.waiting) await finishBatch(batch);
+        return { batch: item.batch_id, item: item.idx, checked: res.ok ? 'succeeded' : (res.waiting || res.code === 'batch.cost_exceeded' ? 'waiting' : 'failed') };
     }
 
     /** The item ran on a route that cost more than the charge: it is refused, and the item waits again. */
@@ -576,7 +631,8 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 const res = await runItem(batch, item, route, capacity.charge, false, reason);
                 // runItem wrote the outcome: a run still running stays with its item, a refused route waits,
                 // and a failed run stays failed (the batch closes when nothing else is left).
-                if (!res.pending) await finishBatch(batch);
+                // A cancel since the claim (gone) or a restart (waiting) leaves nothing to close here.
+                if (!res.pending && !res.gone && !res.waiting) await finishBatch(batch);
                 return { batch: batch.id, item: item.idx, route: route.source, ok: res.ok, ...(res.pending ? { running: true } : {}) };
             }
             if (!deadlinePassed) {
@@ -593,6 +649,9 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 const res = await runItem(batch, item, null, charge, true);
                 if (res.ok) { await finishBatch(batch); return { batch: batch.id, item: item.idx, regular: true }; }
                 if (res.pending) return { batch: batch.id, item: item.idx, regular: true, running: true };
+                // A batch cancelled since the claim sent nothing; a run the service's restart interrupted waits again.
+                if (res.gone) return { batch: batch.id, item: item.idx, cancelled: true };
+                if (res.waiting) return { batch: batch.id, item: item.idx, waiting: true };
                 // The loss budget could not cover the difference: the item expires, uncharged.
                 if (res.code === 'batch.cost_exceeded') { await expireItem(batch, item); return { batch: batch.id, item: item.idx, expired: true }; }
                 // The run failed: the item stays failed, and the batch closes when nothing else is left.

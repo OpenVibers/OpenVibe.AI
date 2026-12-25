@@ -439,6 +439,86 @@ t.test('a batch run that failed stays failed: it is not put back to wait and run
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+const settles = (billing) => billing.calls.filter((c) => c.path.endsWith('/settle')).length;
+
+t.test('a cancel after the claim and before the send sends nothing and charges nothing', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream();
+    const h = await bootShared(billing);
+    const listModels = h.registry.listModels;
+    try {
+        await seed(h, up, { primary: 'own' });
+        const id = await submit(h);
+        // The worker has claimed the item and looks its model up when the owner cancels the batch.
+        h.registry.listModels = async (...args) => {
+            h.registry.listModels = listModels;
+            const c = await request(h.base, 'POST', `/api/v1/batches/${id}/cancel`, { tok: producer });
+            assert.strictEqual(c.status, 200, c.text);
+            return listModels.apply(h.registry, args);
+        };
+        await h.batches.runOnce();
+        const item = await itemOf(h, id);
+        assert.strictEqual(item.status, 'cancelled', JSON.stringify(item));
+        assert.strictEqual(item.run_id, null, 'no run was made');
+        assert.strictEqual(up.calls, 0, 'the provider was never asked');
+        assert.strictEqual(settles(billing), 0, 'nothing was charged');
+        assert.strictEqual((await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch.status, 'cancelled');
+    } finally { h.registry.listModels = listModels; await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('a cancel while the run is being made says the prompt was sent, never "not charged"', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream();
+    const h = await bootShared(billing);
+    const create = h.runs.create;
+    try {
+        await seed(h, up, { primary: 'own' });
+        const id = await submit(h);
+        h.runs.create = async (...args) => {
+            h.runs.create = create;
+            const c = await request(h.base, 'POST', `/api/v1/batches/${id}/cancel`, { tok: producer });
+            assert.strictEqual(c.status, 200, c.text);
+            return create.apply(h.runs, args);
+        };
+        await h.batches.runOnce();
+        const item = await itemOf(h, id);
+        assert.strictEqual(settles(billing), 1, 'the run was made, and it is charged');
+        assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
+        assert.match(String(item.reason || ''), /already sent/i, 'the cancel told the truth');
+        assert.doesNotMatch(String(item.reason || ''), /not charged/i);
+    } finally { h.runs.create = create; await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('a slow batch run that a restart interrupted waits again: the item is not failed, and it is charged once', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream({ delayMs: 600 });
+    const h = await bootShared(billing);
+    const cap = h.config.runs.maxWaitMs;
+    try {
+        await seed(h, up, { primary: 'own' });
+        h.config.runs.maxWaitMs = 100;
+        const id = await submit(h);
+        assert.strictEqual((await h.batches.runOnce()).running, true);
+        const first = (await itemOf(h, id)).run_id;
+        const flight = h.runs.inflight.get(first);
+        // The deploy: the next release's boot marks the run that was in flight failed with run.interrupted.
+        await h.runs.recoverInterrupted();
+        await h.batches.runOnce();
+        let item = await itemOf(h, id);
+        assert.notStrictEqual(item.status, 'failed', JSON.stringify(item));
+        assert.ok(item.run_id && item.run_id !== first, 'the prompt was sent again: ' + JSON.stringify(item));
+        if (flight && flight.promise) await flight.promise.catch(() => {});
+        const again = h.runs.inflight.get(item.run_id);
+        if (again && again.promise) await again.promise.catch(() => {});
+        await h.batches.runOnce();
+        item = await itemOf(h, id);
+        assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
+        assert.strictEqual(item.answer, 'an answer from upstream');
+        assert.strictEqual(settles(billing), 1, 'the interrupted run was never charged; the answer is, once');
+        assert.strictEqual((await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch.status, 'succeeded');
+    } finally { h.config.runs.maxWaitMs = cap; await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('a batch over the cap is refused, and nothing is stored', async () => {
     const h = await getDefaultBoot();
     try {

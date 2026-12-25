@@ -54,7 +54,9 @@ and the `running` status the moment the run exists. When the run outlasts the wo
 (`config.runs.maxWaitMs`, 60 s), the item stays `running` with that run (`batch_items.run_check`),
 and the next passes read that run's status and write its answer onto the item. Nothing starts the
 same prompt again. A run that failed leaves the item `failed`, and only a refused route
-(`batch.cost_exceeded`) puts it back to wait.
+(`batch.cost_exceeded`) puts it back to wait. A run the service's own restart interrupted (`run.interrupted`) was never
+finished nor charged, so its item waits again too. The send is taken in one write right before the run is
+made: a batch cancelled after the claim sends nothing, and a cancel while the run is made says it was sent.
 
 **Service batches.** A first-party service principal whose token carries the `ai.batches.create`
 grant may open a batch of the network's own: it is billed to the network's account (there is no
