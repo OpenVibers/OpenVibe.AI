@@ -43,12 +43,12 @@ function canonicalUrl(raw) {
 }
 
 function hostOf(raw) {
-    try { return new URL(String(raw)).hostname.toLowerCase().replace(/^(www\d*|m|mobile|amp)\./, ''); } catch { return ''; }
+    try { return new URL(String(raw)).hostname.toLowerCase().replace(/\.$/, '').replace(/^(www\d*|m|mobile|amp)\./, ''); } catch { return ''; }
 }
 
 function siteOf(raw) {
     let host;
-    try { host = new URL(String(raw)).hostname.toLowerCase().replace(/^(www\d*|m|mobile|amp)\./, ''); } catch { return ''; }
+    try { host = new URL(String(raw)).hostname.toLowerCase().replace(/\.$/, '').replace(/^(www\d*|m|mobile|amp)\./, ''); } catch { return ''; }
     const parts = host.split('.');
     if (parts.length <= 2) return host;
     const two = parts.slice(-2).join('.');
