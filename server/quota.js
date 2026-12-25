@@ -241,7 +241,23 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
                 if (q.workflow_prefix) keys.set(`${q.scope_type}|${cid}|${q.window}|${q.workflow_prefix}`, { scope_type: q.scope_type, scope_id: cid, window: q.window, workflow_prefix: q.workflow_prefix, ws: windowStart(q.window, t) });
             }
             for (const k of keys.values()) await bumpFiles.run(k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix, count, bytes);
-            return { files: count, file_bytes: bytes };
+            return { files: count, file_bytes: bytes, counted: [...keys.values()] };
+        });
+    }
+
+    /**
+     * Take back what reserve() (`reserved`, its counted windows) and chargeFiles() (`files`, its result) counted for a
+     * request that was refused before it was stored (runs.js: the run's locked admission refused it), so a refused run is
+     * never counted. Only the request and the files: reserve() moved no dollars for it.
+     */
+    const takeBack = db.prepare(`UPDATE usage_counters SET requests = GREATEST(requests - ?, 0), files = GREATEST(files - ?, 0), file_bytes = GREATEST(file_bytes - ?, 0)
+        WHERE scope_type = ? AND scope_id = ? AND "window" = ? AND window_start = ? AND workflow_prefix = ?`);
+    async function unreserve(reserved, files = null) {
+        await db.tx(async () => {
+            for (const k of Array.isArray(reserved) ? reserved : []) await takeBack.run(1, 0, 0, k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix);
+            for (const k of files && Array.isArray(files.counted) ? files.counted : []) {
+                await takeBack.run(0, Number(files.files) || 0, Number(files.file_bytes) || 0, k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix);
+            }
         });
     }
 
@@ -512,7 +528,7 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         return { max_cost_usd: Math.min(...rows.map((r) => r.max_cost_usd)), spent, window: 'day' };
     }
 
-    return { reserve, chargeFiles, account, statsFor, list, upsert, usage, usageSeries, counters, paidBudget, freeAllowance, WINDOWS };
+    return { reserve, unreserve, chargeFiles, account, statsFor, list, upsert, usage, usageSeries, counters, paidBudget, freeAllowance, WINDOWS };
 }
 
 module.exports = { createQuotas, WINDOWS };
