@@ -15,6 +15,7 @@
  *     this is the origin checking, so the tag decides (RFC 9110 §13.1.2, weak comparison).
  *
  * Only a 2xx JSON answer to GET or HEAD is tagged; errors and every other method pass through untouched.
+ * A text twin (the creations' Markdown) passes its own tag, made without its "as of" line, to notModified().
  */
 const crypto = require('crypto');
 
@@ -41,6 +42,20 @@ function matches(header, tag) {
     return h.split(',').some((t) => t.trim().replace(/^W\//, '') === opaque);
 }
 
+/**
+ * Set this GET or HEAD answer's tag, and answer 304 when the reader already has it. True when the 304 was sent
+ * (the caller sends nothing more); false when the caller should send the body. Other methods get no tag.
+ */
+function notModified(req, res, tag) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+    res.set('ETag', tag);
+    if (!matches(req.get('If-None-Match'), tag)) return false;
+    res.removeHeader('Content-Type');
+    res.removeHeader('Content-Length');
+    res.status(304).end();
+    return true;
+}
+
 /** Middleware: tag this route's res.json() and answer 304 when the reader already has it. */
 function conditional({ volatile = VOLATILE } = {}) {
     return function conditionalJson(req, res, next) {
@@ -48,15 +63,10 @@ function conditional({ volatile = VOLATILE } = {}) {
         const json = res.json.bind(res);
         res.json = (body) => {
             if (res.statusCode < 200 || res.statusCode >= 300) return json(body);
-            const tag = tagOf(body, volatile);
-            res.set('ETag', tag);
-            if (!matches(req.get('If-None-Match'), tag)) return json(body);
-            res.removeHeader('Content-Type');
-            res.removeHeader('Content-Length');
-            return res.status(304).end();
+            return notModified(req, res, tagOf(body, volatile)) ? res : json(body);
         };
         return next();
     };
 }
 
-module.exports = { conditional, tagOf, matches, VOLATILE };
+module.exports = { conditional, notModified, tagOf, matches, VOLATILE };
