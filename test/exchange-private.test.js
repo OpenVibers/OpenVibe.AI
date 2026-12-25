@@ -219,6 +219,34 @@ t.test('a key’s strict privacy holds when its request sends only a max_price, 
     assert.deepStrictEqual({ open: calls('open'), community: calls('community') }, before, 'no offer that may keep or train on the prompt was called');
 });
 
+t.test('beside strict privacy, only an offer that meets it counts toward a price refusal', async () => {
+    const before = { open: calls('open'), private: calls('private'), community: calls('community') };
+    // No private offer runs in the EU at any price: a higher cap would not help, so the refusal is for privacy,
+    // even though offers that keep or train on the prompt are dearer than the cap.
+    const eu = await post({
+        model: 'openvibe/auto', max_price: 0.1,
+        preset: { name: 'strict-eu', policy: { data_policy: 'private', community: false, region: ['eu'] } },
+        messages: [{ role: 'user', content: 'a secret' }],
+    });
+    assert.strictEqual(eu.status, 503, eu.text);
+    assert.strictEqual(eu.body.error.code, 'policy.privacy_unavailable', `not told to raise the price: ${eu.text}`);
+    // Private offers are dearer than the cap: that is a price refusal, and the offers and the cheapest price it
+    // names are private ones, never the cheaper "open" one (0.6) that keeps or trains on the prompt.
+    const cheap = await post({ model: 'openvibe/auto', max_price: 0.1, preset: 'private', messages: [{ role: 'user', content: 'a secret' }] });
+    assert.strictEqual(cheap.status, 400, cheap.text);
+    assert.strictEqual(cheap.body.error.code, 'ai.max_price_exceeded', cheap.text);
+    const message = cheap.body.error.message;
+    // The detail's own fields come first (the explain after them may be cut off with the message).
+    const details = JSON.parse(message.slice(message.indexOf('{'), message.indexOf(',"explain"')) + '}');
+    const named = details.excluded.map((x) => x.provider);
+    assert.ok(named.includes('private'), `the private offer is named: ${message}`);
+    assert.ok(!named.includes('open'), `an offer that keeps or trains on the prompt is not named: ${message}`);
+    const prices = details.excluded.map((x) => Number(/over_max_price \(([0-9.]+) >/.exec(x.reason)[1]));
+    assert.strictEqual(details.lowest_price, Math.min(...prices), 'the cheapest price named is one of those offers');
+    assert.ok(message.includes(`the cheapest offer is ${details.lowest_price} USD/Mtok`), message);
+    assert.deepStrictEqual({ open: calls('open'), private: calls('private'), community: calls('community') }, before, 'no provider was called');
+});
+
 t.test('a service sets and reads a person’s presets with on_behalf_of (the Exchange’s key switch)', async () => {
     const stored = await request(h.base, 'POST', '/api/v1/presets', {
         tok: service, body: { on_behalf_of: DANA, name: 'default', policy: { data_policy: 'private', community: false } },
