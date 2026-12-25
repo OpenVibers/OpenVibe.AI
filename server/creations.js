@@ -89,8 +89,12 @@ function entryOf(source, { workflow = null, task = null } = {}) {
     };
 }
 
-/** What is wrong with one entry, as plain sentences ([] when it is complete). */
-function entryProblems(entry, where) {
+/**
+ * What is wrong with one entry, as plain sentences ([] when it is complete). `typed` also asks for the 1.1.0
+ * fields: the drift check needs them on every definition, but the contract keeps them optional, so a live
+ * entry written before them (an admin's version, which seeding never replaces) stays listed as uncertain.
+ */
+function entryProblems(entry, where, { typed = true } = {}) {
     const bad = [];
     if (!entry || typeof entry !== 'object') return [`${where}: not an object`];
     for (const k of Object.keys(entry)) if (!ENTRY_FIELDS.includes(k) && !['workflow', 'task'].includes(k)) bad.push(`${where}: unknown field ${k}`);
@@ -107,8 +111,8 @@ function entryProblems(entry, where) {
     if (entry.workflow != null && !KEY_RE.test(String(entry.workflow))) bad.push(`${where}: workflow is not a workflow key`);
     if (entry.task != null && !KEY_RE.test(String(entry.task))) bad.push(`${where}: task is not a task key`);
     if (entry.workflow == null && entry.task == null) bad.push(`${where}: names neither a workflow nor a task`);
-    if (entry.artifact_type == null) bad.push(`${where}: artifact_type is missing (what kind of thing comes back)`);
-    if (entry.destination == null) bad.push(`${where}: destination is missing (where the result lands)`);
+    if (typed && entry.artifact_type == null) bad.push(`${where}: artifact_type is missing (what kind of thing comes back)`);
+    if (typed && entry.destination == null) bad.push(`${where}: destination is missing (where the result lands)`);
     if (!bad.length) {
         const v = validate('ai.creation@1', JSON.parse(JSON.stringify(entry)));
         for (const e of v.valid ? [] : v.errors) bad.push(`${where}: ai.creation@1 ${e.path} ${e.message}`);
@@ -135,7 +139,7 @@ function catalogue({ workflows = [], tasks = [] } = {}) {
         if (!c) continue;
         if (c.workflow !== w.key) continue;                    // a typo: the check names it, the API leaves it out
         const entry = entryOf(c, { workflow: w.key });
-        if (entryProblems(entry, w.key).length || seen.has(entry.id)) continue;
+        if (entryProblems(entry, w.key, { typed: false }).length || seen.has(entry.id)) continue;
         seen.add(entry.id);
         out.push(entry);
     }
@@ -145,7 +149,7 @@ function catalogue({ workflows = [], tasks = [] } = {}) {
         if (!t) continue;
         if (c.workflow && !live.has(c.workflow)) continue;
         const entry = entryOf(c);
-        if (entryProblems(entry, c.id).length || seen.has(entry.id)) continue;
+        if (entryProblems(entry, c.id, { typed: false }).length || seen.has(entry.id)) continue;
         seen.add(entry.id);
         out.push(entry);
     }

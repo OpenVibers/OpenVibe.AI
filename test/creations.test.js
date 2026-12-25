@@ -84,11 +84,46 @@ t.test('a typed field the contract refuses fails the check and leaves the list',
         ['verified without a check', { evidence: { status: 'verified' } }],
         ['a kind AI does not make', { artifact_type: 'video' }],
         ['a destination that publishes', { destination: { product: 'blog', lands_as: 'published' } }],
-        ['no destination', { destination: undefined }],
     ]) {
         assert.ok(creations.problems({ workflows: swap(bad), tasks }).some((p) => p.startsWith('blog.draft_post')), why);
         assert.ok(!creations.catalogue({ workflows: swap(bad), tasks }).some((c) => c.id === 'blog-post'), `${why}: not listed`);
     }
+    // A definition must say its kind and destination (the drift check), though the contract keeps them optional.
+    for (const missing of ['artifact_type', 'destination']) {
+        assert.ok(creations.problems({ workflows: swap({ [missing]: undefined }), tasks }).some((p) => p.startsWith('blog.draft_post') && p.includes(missing)), `no ${missing}`);
+    }
+});
+
+t.test('an active version written before the typed fields stays listed, as uncertain', async () => {
+    // An admin's version is never replaced by seeding, so after this release it still carries the old entry.
+    const live = await h.registry.activeWorkflow('blog.draft_post');
+    const { artifact_type, destination, prerequisites, evidence, ...before } = live.metadata.creation;
+    assert.ok(artifact_type && destination, 'the seeded entry is typed');
+    await h.registry.createWorkflowVersion('blog.draft_post', { metadata: { ...live.metadata, creation: before } }, { actor: 'owner' });
+    try {
+        const r = await request(h.base, 'GET', '/api/v1/creations');
+        const v = validate('ai.creation-list@1', r.body);
+        assert.ok(v.valid, JSON.stringify(v.errors));
+        const blog = r.body.creations.find((c) => c.id === 'blog-post');
+        assert.ok(blog, 'the live creation is still in the catalogue');
+        assert.strictEqual(blog.evidence.status, 'uncertain');
+        assert.ok(!('artifact_type' in blog) && !('destination' in blog), 'an untyped entry is not given a guessed type');
+        const md = await request(h.base, 'GET', '/api/v1/creations.md');
+        assert.ok(md.text.includes('### Write a blog post'), 'and in the Markdown twin');
+    } finally {
+        await h.registry.createWorkflowVersion('blog.draft_post', { metadata: live.metadata }, { actor: 'owner' });
+    }
+});
+
+t.test('/openapi.json describes the answer the catalogue gives', async () => {
+    const Ajv2020 = require('ajv/dist/2020');
+    const doc = await request(h.base, 'GET', '/openapi.json');
+    assert.strictEqual(doc.status, 200);
+    const pathKey = Object.keys(doc.body.paths).find((p) => /\/creations$/.test(p));
+    const schema = doc.body.paths[pathKey].get.responses['200'].content['application/json'].schema;
+    const check = new Ajv2020({ strict: false, validateFormats: false }).compile(schema);
+    const r = await request(h.base, 'GET', '/api/v1/creations');
+    assert.ok(check(r.body), JSON.stringify(check.errors));
 });
 
 t.test('a preflight answers the same open CORS policy', async () => {

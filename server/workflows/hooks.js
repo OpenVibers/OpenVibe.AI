@@ -34,6 +34,64 @@ function normalizeCategory(c) {
     return map[t] || null;
 }
 
+/**
+ * Quotes around the whole reply are a wrapper (a JSON string, a quoted line or object), unless the closing quote
+ * also stands inside it: "spicy mayo" or "regular" is one chat line that quotes two things.
+ */
+function wrapper(text, close) {
+    if (text[0] === '"') { try { JSON.parse(text); return true; } catch { /* not a JSON string */ } }
+    const inside = text.slice(1, -1).trim();
+    return /^(?:[{\[]|```)/.test(inside) || !inside.includes(close);
+}
+
+/** The empty text result is a valid decision to stay quiet. Null means the answer was unusable. */
+function viewerReply(raw) {
+    if (typeof raw !== 'string') return null;
+    let text = raw.trim();
+    let labeledProse = null;
+    let punctuatedProse = null;
+    const quotes = { '"': '"', "'": "'", '“': '”', '‘': '’', '`': '`' };
+    for (let depth = 0; depth < 8; depth++) {
+        const label = /^(?:(?:final|viewer|bot)\s+)?(?:assistant|result|reply|response|answer|output|decision|action|text)\s*:\s*/i.exec(text);
+        if (label) {
+            labeledProse ??= text;
+            text = text.slice(label[0].length).trim();
+        } else if (quotes[text[0]] && text.endsWith(quotes[text[0]] + '.')) {
+            // Punctuation outside a quoted decision belongs to its wrapper. Preserve ordinary prose.
+            punctuatedProse ??= labeledProse ?? text;
+            text = text.slice(0, -1);
+        } else if (text.startsWith('```')) {
+            const fence = /^```(?:(?:json|plaintext|text)\b)?\s*([\s\S]*?)```$/i.exec(text);
+            if (!fence || fence[1].includes('```')) return null;
+            labeledProse = null;
+            text = fence[1].trim();
+        } else if (text.length >= 2 && quotes[text[0]] === text.at(-1) && wrapper(text, quotes[text[0]])) {
+            // Decode JSON string escapes when present. Models also put literal quotes around an object.
+            let inside = text.slice(1, -1);
+            if (text[0] === '"') {
+                try { inside = JSON.parse(text); } catch { /* literal wrapper */ }
+            }
+            labeledProse = null;
+            text = inside.trim();
+        } else if (/^[{\[]/.test(text) || /^[^{}\[\]\n]+(?:\{\s*"|:\s*\[\s*[{"\]])/.test(text)) {
+            // JSON after prose only when JSON really follows: "nooo :[" and "that face :{" are chat.
+            const start = text.search(/[\[{]/);
+            let object;
+            try { object = JSON.parse(text.slice(start)); } catch { return null; }
+            labeledProse = null;
+            if (object.skip === true) return { text: '' };
+            if (typeof object.text !== 'string') return null;
+            text = object.text.trim();
+        } else {
+            if (!text || /^(null|true|false)$/i.test(text)) return null;
+            if (/^(skip|none|nothing|n\/a|\(?no reply\)?|\.{2,}|-)[.!]?$/i.test(text)) return { text: '' };
+            if (/^["'“‘`]\s*[\[{`]|\r|\n|```/.test(text)) return null;
+            return { text: (punctuatedProse ?? labeledProse ?? text).slice(0, 500) };
+        }
+    }
+    return null;
+}
+
 /** Live's _extractDescription: lift a description out of almost-JSON, never store a raw blob. */
 function extractDescription(text, maxLen) {
     if (!text) return '';
@@ -532,10 +590,7 @@ const POSTPROCESS = {
         }));
         return { skip: !!p.skip && !lines.length, notes: String(p.notes || '').slice(0, 200), lines, threads_close: Array.isArray(p.threads_close) ? p.threads_close.map(String).slice(0, 20) : [] };
     },
-    'live.viewers.reply'(r) {
-        const t = String(r.text || '').trim();
-        return t ? { text: t.slice(0, 500) } : null;
-    },
+    'live.viewers.reply'(r) { return r.incomplete ? null : viewerReply(r.text); },
     'live.viewers.fold'(r) {
         const j = r.json || parseJsonLoose(r.text);
         if (!j || !Array.isArray(j.memories)) return null;
