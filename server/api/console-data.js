@@ -50,11 +50,17 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         const subject = String(req.get('x-ov-subject') || '');
         return /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(subject) ? subject : req.principal.sub;
     };
-    // Exchange verifies the person's Network role before proxying this owner action. Only its service
-    // principal may cross this boundary, and it must name the owner whose audit row receives the change.
+    // The person Exchange's service names (x-ov-subject, a well-formed usr_ id), or null when the caller is anyone else
+    // or names no person. Exchange only reaches its console's routes as a verified owner (OpenVibe.Exchange
+    // server/http/console.js gates every route on the viewer's Network role), so its subject is the person who acted.
+    const exchangeSubject = (req) => {
+        const subject = String(req.get('x-ov-subject') || '');
+        return req.principal?.sub === 'svc:exchange' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(subject) ? subject : null;
+    };
+    // An owner action's gate is stricter: Exchange must also say the role it verified (x-ov-role: owner).
+    const exchangeOwner = (req) => (req.get('x-ov-role') === 'owner' ? exchangeSubject(req) : null);
     const gpuOwner = (req, res, next) => {
-        if (req.principal?.sub !== 'svc:exchange' || req.get('x-ov-role') !== 'owner' || !/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(req.get('x-ov-subject') || '')))
-            return res.status(403).json({ code: 'gpu.owner_only', error: 'Only the owner may change GPU supply settings.' });
+        if (!exchangeOwner(req)) return res.status(403).json({ code: 'gpu.owner_only', error: 'Only the owner may change GPU supply settings.' });
         return next();
     };
     const wrap = (fn) => async (req, res) => {
@@ -254,10 +260,14 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
     r.post('/api/v1/admin/console/abuse-review/:id/disposition', json, write, wrap(async (req) => {
         if (!abuse) { const err = new Error('abuse module unavailable'); err.status = 503; err.code = 'abuse.unavailable'; throw err; }
         const body = req.body || {};
-        // Reviewed-by is the authenticated principal (the write cap already admitted this caller). A supplied
-        // x-ov-subject header is never trusted here: it is not bound to the principal, so it could attribute
-        // a disposition to someone else. The header fallback only serves principal-less test doubles.
-        const by = req.principal && req.principal.sub ? req.principal.sub : actor(req);
+        // Reviewed-by is the person who acted: the one Exchange's service names (it sends x-ov-subject only; its console
+        // admits owners alone), unless it says that person's role is something other than owner. Else it is the
+        // authenticated principal (the write cap already admitted this caller). An x-ov-subject header from any other
+        // service is never trusted: it is not bound to the principal, so it could attribute a disposition to someone
+        // else. The header fallback only serves principal-less test doubles.
+        const role = req.get('x-ov-role');
+        const person = role === undefined || role === 'owner' ? exchangeSubject(req) : null;
+        const by = person || (req.principal && req.principal.sub ? req.principal.sub : actor(req));
         return await abuse.disposeCase({ id: req.params.id, status: body.status, note: body.note || null, by, trace: req.ov && req.ov.traceId });
     }));
     r.post('/api/v1/admin/console/credits', json, write, wrap(async (req) => ({ credit: await ownerConfig.setCredit(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));

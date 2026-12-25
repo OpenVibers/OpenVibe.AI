@@ -361,7 +361,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     );
     // What a link, a photo or a few words are about, with facts and the pages that say so (12-21; server/search/find.js).
     r.post('/v1/find', allow, searchLimit, wrap((req, res) => stoppableFind(req, res)));
-    r.get('/v1/find/profiles', allow, wrap(() => require('../search/find-profiles').listProfiles()));
+    r.get('/v1/find/profiles', allow, wrap(() => search.findProfiles()));
     // Exchange keys only enter inference and the search surface. They never authorize management routes.
     async function keyMiddleware(req, res, next) {
         // Exa's SDKs send their key as x-api-key: on /exa/* an Exchange key there counts as a Bearer token.

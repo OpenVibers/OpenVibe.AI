@@ -572,11 +572,15 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             variants = (j && j.queries ? j.queries : []).map((x) => String(x).trim()).filter((x) => x && !v.queries.includes(x)).slice(0, v.d.variants);
             await runAll(variants.flatMap((q) => plan.cheap.map((c) => [c, q])));
         }
+        /** Whether a page's address is one the caller allows: none of exclude_domains, and one of include_domains when given. */
+        function allowedAt(url) {
+            if (v.exclude.length && v.exclude.some((h) => siteOf(url) === h || hostOf(url).endsWith(`.${h}`) || hostOf(url) === h)) return false;
+            return !v.include.length || v.include.some((h) => hostOf(url) === h || hostOf(url).endsWith(`.${h}`));
+        }
         function fuseNow() {
             const fused = fuse(lists, { limit: Math.max(v.limit * 3, 30) });
             let rows = fused.results;
-            if (v.exclude.length) rows = rows.filter((r) => !v.exclude.some((h) => siteOf(r.url) === h || hostOf(r.url).endsWith(`.${h}`) || hostOf(r.url) === h));
-            if (v.include.length) rows = rows.filter((r) => v.include.some((h) => hostOf(r.url) === h || hostOf(r.url).endsWith(`.${h}`)));
+            rows = rows.filter((r) => allowedAt(r.url));
             // Off the question: a result that shares fewer than two of any asked query's words goes after the rest, and is
             // left out when enough on-topic results remain.
             const topical = rows.filter((r) => v.queries.some((q) => onTopic(r, q)));
@@ -657,6 +661,13 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                     const reading = within(execute(sub, usdOf(ceiling)), READ_TIMEOUT_MS);
                     const page = await (ceiling === 0n ? untilStop(reading) : reading);
                     charged += chargeOf(page, CHARGE); open += openOf(page);
+                    // Where the link led, as /v1/contents says it: the text read is that page's, not the address searched.
+                    // Its title and its date are that page's own too (the search's are of the address searched), or none when the reader gave none.
+                    if (page.final_url && page.final_url !== r.url) {
+                        r.final_url = String(page.final_url);
+                        if (page.title) r.final_title = decode(String(page.title)).slice(0, 300);
+                        if (page.published) r.final_published = String(page.published).slice(0, 40);
+                    }
                     const passage = passageOf(page.text, v.queries[0]);
                     if (passage) r.excerpt = passage;
                     // Kept for the highlights, the page text, the summaries and the text filters (never answered as is).
@@ -670,6 +681,11 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                     reads.push(entry);
                 } finally { held -= ceiling; }
             }));
+            // The domains again, on where each link led: an allowed address that redirects to an excluded site (or out of the
+            // included ones) is that site's page, and goes before anything reads, shows or answers from it.
+            const kept = results.filter((r) => !r.final_url || allowedAt(r.final_url));
+            if (kept.length < results.length) steps.push({ step: 'results', status: 'ok', reason: 'redirected_off_domains', left_out: results.length - kept.length });
+            results = kept;
             if (reads.some((x) => x.status === 'ok')) emit('results', { stage: 'read', results: results.map((r) => ({ ...r, engine: r.engines[0] })) });
         }
         // The text filters again, now on the pages read: a result whose page lacks a phrase (or has an excluded one) goes.
@@ -782,6 +798,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
     return { prepareMulti, executeMulti, chooseEngines };
 }
 
-function hostOf(url) { try { return new URL(String(url)).hostname.toLowerCase().replace(/^www\./, ''); } catch { return ''; } }
+// The host as the caller's domains name it: www. off, and the root's trailing dot ("trailco.com." is trailco.com) too.
+function hostOf(url) { try { return new URL(String(url)).hostname.toLowerCase().replace(/\.$/, '').replace(/^www\./, ''); } catch { return ''; } }
 
 module.exports = { createMulti, isMulti, inputOf, withCaller, DEPTHS, OUTPUTS, V2_FIELDS, FOLLOW_UP_WEIGHT };
