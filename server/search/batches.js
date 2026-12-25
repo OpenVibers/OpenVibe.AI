@@ -14,6 +14,7 @@ const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
 const { inputOf: checkSearch } = require('./multi');
 const { inputOf: checkContents } = require('./contents');
+const { settledCharge } = require('./late-read');   // a search's charge once the paid work it gave up on has ended
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 const notFound = (id) => new AiError(404, 'search.batch_not_found', `no batch ${String(id).slice(0, 40)}`);
@@ -107,7 +108,8 @@ function createBatches({ db, search, keys = null, now = () => Date.now(), log = 
         const r = await own(owner, id);
         if (['done', 'cancelled'].includes(r.status)) return get(owner, id);
         await db.prepare("UPDATE search_batch_items SET status = 'skipped', error = 'cancelled' WHERE batch_id = ? AND status = 'queued'").run(r.id);
-        await finishIfDone(r.id, 'cancelled');
+        // Cancelled now, even with an item still running: that item ends and counts its cost, but never makes it done.
+        await db.prepare("UPDATE search_batches SET status = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(iso(now()), iso(now()), r.id);
         return get(owner, id);
     }
 
@@ -141,10 +143,10 @@ function createBatches({ db, search, keys = null, now = () => Date.now(), log = 
                 if (kind === 'web' && !body.depth) body.depth = 'instant';
                 out = kind === 'contents' ? await search.contents({ ...body, max_cost_usd: 0 }, { subject: batch.owner_subject }) : await search.search('web', body, { subject: batch.owner_subject });
             }
-            cost = Number(out[CHARGE]) || 0;
+            cost = await settledCharge(out, CHARGE);
         } catch (err) {
             error = (err && err.message) ? String(err.message).slice(0, 300) : 'the request failed';
-            if (err && err[CHARGE] != null) cost = Number(err[CHARGE]) || 0;
+            if (err && err[CHARGE] != null) cost = await settledCharge(err, CHARGE);
         } finally {
             if (hold) await hold.settle({ cost_usd: cost }).catch((e) => log.warn(`[batches] settle ${batch.id}: ${e.message}`));
         }
@@ -172,7 +174,7 @@ function createBatches({ db, search, keys = null, now = () => Date.now(), log = 
                 if (ran >= PARALLEL) break;
                 const items = await db.prepare("SELECT * FROM search_batch_items WHERE batch_id = ? AND status = 'queued' ORDER BY idx LIMIT ?").all(b.id, PARALLEL - ran);
                 if (!items.length) { await finishIfDone(b.id); continue; }
-                if (b.status === 'queued') await db.prepare("UPDATE search_batches SET status = 'running', updated_at = ? WHERE id = ?").run(iso(now()), b.id);
+                if (b.status === 'queued') await db.prepare("UPDATE search_batches SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'").run(iso(now()), b.id);
                 const taken = [];
                 for (const it of items) {
                     const got = await db.prepare("UPDATE search_batch_items SET status = 'running' WHERE batch_id = ? AND idx = ? AND status = 'queued' RETURNING idx").get(b.id, it.idx);

@@ -62,7 +62,8 @@ t.test('the home: a browser is sent to Exchange, curl still gets the API index',
         assert.ok(text.text.includes('POST /api/v1/runs') && text.text.includes('GET  /runs/:id') && text.text.includes(`${EXCHANGE}/console`), String(accept));
         assert.ok(text.text.includes(`${EXCHANGE}/`), 'the text index names the new home');
     }
-    await moved('/?format=markdown', '/index.md');
+    // A moved address keeps its query, so the format switch rides along to the twin (Exchange answers it as Markdown too).
+    await moved('/?format=markdown', '/index.md?format=markdown');
     const md = await request(h.base, 'GET', '/', { headers: { Accept: 'text/markdown' }, redirect: 'manual' });
     assert.strictEqual(md.status, 301);
     assert.strictEqual(location(md), `${EXCHANGE}/index.md`);
