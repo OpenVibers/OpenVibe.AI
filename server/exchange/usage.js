@@ -10,6 +10,11 @@
  * runs are one row, "apps", with how many apps it covers (a person's own usage is theirs to publish, not
  * ours). A run that is neither is counted in the totals but never attributed. No prompt, no answer and no
  * person's or app's id leaves this function.
+ *
+ * Only the network's own offers are named by model. A run on a person's own key (byo:<owner>:<subject>…), on a
+ * project's own provider (project:<id>) or on a community machine or endpoint (community:<machine>,
+ * community-endpoint:<id>) carries an account, project or machine id in its provider key, and the model may be
+ * theirs alone: it counts in today, the totals and by_day, never in by_model or a product's models.
  */
 const DAY_MS = 86400000;
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -20,6 +25,8 @@ const DAY = "to_char(created_at::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD')";
 // answered nothing, and a workflow that finished without an AI call (provider_key null: zero tokens,
 // zero cost) has no model to attribute.
 const REAL = "status = 'succeeded' AND synthetic = 0 AND provider_key IS NOT NULL";
+// A network offer: not someone's own key, a project's own provider, or a community machine or endpoint.
+const NAMED = "provider_key NOT LIKE 'byo:%' AND provider_key NOT LIKE 'project:%' AND provider_key NOT LIKE 'community%'";
 
 const shape = (r) => ({
     requests: Number(r.requests) || 0,
@@ -33,13 +40,13 @@ function createUsage({ db, clock = { now: () => Date.now() } }) {
         WHERE ${REAL} AND created_at::timestamptz >= ?::timestamptz AND created_at::timestamptz < ?::timestamptz
         GROUP BY 1 ORDER BY 1`);
     const byModel = db.prepare(`SELECT provider_key, model_key, ${NUM_COLUMNS} FROM runs
-        WHERE ${REAL} AND created_at::timestamptz >= ?::timestamptz AND created_at::timestamptz < ?::timestamptz
+        WHERE ${REAL} AND ${NAMED} AND created_at::timestamptz >= ?::timestamptz AND created_at::timestamptz < ?::timestamptz
         GROUP BY provider_key, model_key ORDER BY COUNT(*) DESC LIMIT 100`);
     const byProduct = db.prepare(`SELECT requester_id, requester_type, ${NUM_COLUMNS} FROM runs
         WHERE ${REAL} AND requester_type IN ('service', 'app') AND created_at::timestamptz >= ?::timestamptz AND created_at::timestamptz < ?::timestamptz
         GROUP BY requester_id, requester_type ORDER BY COUNT(*) DESC LIMIT 100`);
     const productModels = db.prepare(`SELECT requester_id, requester_type, provider_key, model_key, ${NUM_COLUMNS} FROM runs
-        WHERE ${REAL} AND requester_type IN ('service', 'app') AND created_at::timestamptz >= ?::timestamptz AND created_at::timestamptz < ?::timestamptz
+        WHERE ${REAL} AND ${NAMED} AND requester_type IN ('service', 'app') AND created_at::timestamptz >= ?::timestamptz AND created_at::timestamptz < ?::timestamptz
         GROUP BY requester_id, requester_type, provider_key, model_key ORDER BY COUNT(*) DESC`);
     const today = db.prepare(`SELECT ${NUM_COLUMNS} FROM runs WHERE ${REAL} AND ${DAY} = ?`);
     const totals = db.prepare(`SELECT ${NUM_COLUMNS} FROM runs
