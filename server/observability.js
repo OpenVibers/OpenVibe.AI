@@ -122,6 +122,21 @@ function registerAiGauges(registry, { runs, registry: ai, pool, balance = null, 
     });
     registry.gauge({ name: 'ai_runs_max_concurrent', help: 'Runs allowed to execute at once (AI_MAX_CONCURRENT_RUNS)', collect: () => runs.stats().max_concurrent });
     registry.gauge({ name: 'ai_runs_max_queued', help: 'Runs allowed to wait for a slot (AI_MAX_QUEUED_RUNS)', collect: () => runs.stats().max_queued });
+    // The shared local model per caller (plan new 243, server/budget/local-share.js): who held it, and who was turned
+    // away by AI_LOCAL_LLM_CALLER_BUDGETS. Callers are service ids, `app`, `person` or `other`, never a person's id.
+    const localShare = () => (pool && typeof pool.localShare === 'function' ? pool.localShare() : []);
+    registry.gauge({
+        name: 'ai_local_model_seconds', help: 'Seconds each caller held the shared local model since start', labelNames: ['caller'],
+        collect: () => localShare().map((r) => ({ labels: { caller: r.caller }, value: r.seconds })),
+    });
+    registry.gauge({
+        name: 'ai_local_model_calls', help: 'Calls each caller made to the shared local model since start', labelNames: ['caller'],
+        collect: () => localShare().map((r) => ({ labels: { caller: r.caller }, value: r.calls })),
+    });
+    registry.gauge({
+        name: 'ai_local_model_budget_refused', help: 'Local model offers skipped because the caller had used its budget (AI_LOCAL_LLM_CALLER_BUDGETS)', labelNames: ['caller'],
+        collect: () => localShare().map((r) => ({ labels: { caller: r.caller }, value: r.refused })),
+    });
     registry.gauge({
         name: 'ai_provider_circuit', help: 'Circuit-breaker state of each active provider (1 = the current state)', labelNames: ['provider', 'state'],
         collect: async () => (await providerView(ai, pool)).flatMap(p => CIRCUIT_STATES.map(state => ({ labels: { provider: p.key, state }, value: p.circuit === state ? 1 : 0 }))),

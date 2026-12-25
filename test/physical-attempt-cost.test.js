@@ -113,7 +113,7 @@ async function main() {
         const a = await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
             key, kind: 'openai', base_url: `${providerUrl}/${key}/v1`, auth_mode: 'none', default_model: model,
             capabilities: ['chat'], provider_access: 'OWN_DEPLOYMENT', billing_profile: 'metered',
-            metadata: options.tierRates ? { tier_rates: options.tierRates } : {},
+            metadata: { ...(options.metadata || {}), ...(options.tierRates ? { tier_rates: options.tierRates } : {}) },
         } });
         assert.ok(a.status < 300, a.text);
         const b = await request(h.base, 'POST', '/api/v1/models', { tok: service, body: {
@@ -255,6 +255,18 @@ async function main() {
             assert.equal(machineCalls, 0);
             assert.equal(r.body.error?.code, 'billing.physical_rate_unavailable', r.text);
             assert.deepEqual(snapshot(), before);
+        });
+        await check('a capped request on the host local model sends nothing and counts no local model call', async () => {
+            // Main's local model share (#1005) counts a call only when one is sent to the model. The capped refusal
+            // takes the local slot's ticket and gives it back unsent: the caller holds the slot, never a call.
+            await pin(await define('hostlocal', { metadata: { local: true } }));
+            const before = snapshot();
+            const r = await post({ max_cost_usd: '1' });
+            assert.equal(r.body.error?.code, 'billing.physical_rate_unavailable', r.text);
+            assert.deepEqual(snapshot(), before);
+            const shared = h.pool.localShare();
+            assert.ok(shared.some(row => row.caller === 'app'), JSON.stringify(shared));
+            assert.ok(shared.every(row => row.calls === 0), JSON.stringify(shared));
         });
         await check('a 400-nano charge survives usage event publication', async () => {
             await pin(await define('tiny', { cost: { in_per_mtok: 0, cached_per_mtok: 0, out_per_mtok: 0.1 },
