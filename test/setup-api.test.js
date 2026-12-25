@@ -331,6 +331,40 @@ t.test('a provider test whose provider refused is never passed by another provid
     }
 });
 
+t.test('a key entered again after its provider moved is tested under the revision that entered it, not the one the move locked (plan 35)', async () => {
+    // 12-22: the same value entered again has the locked entry's fingerprint, so the test named the locked revision,
+    // which the answer before had called "does not open", as the one that saved the value it sent.
+    const AGAIN = 'made-up-key-ENTERED-AGAIN-AFTER-A-MOVE-0c1d';
+    const auths = [];
+    const srv = await seamServer((b, req) => { auths.push(String(req.headers.authorization || '')); return ready(b); });
+    const revision = () => h.settings.providerKeys.store.revision();
+    const test = () => request(h.base, 'POST', '/api/v1/setup/providers/setup-again/test', { tok: owner });
+    try {
+        await h.registry.upsertProvider({ key: 'setup-again', display_name: 'Setup Again', kind: 'openai', status: 'active', base_url: srv.url,
+            auth_mode: 'bearer', secret_ref: 'vault:setup-again', default_model: 'again-model', capabilities: ['chat'] }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'setup-again', model_key: 'again-model', type: 'chat', status: 'active' }, { actor: 'test' });
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/setup-again/key', { tok: owner, body: { key: AGAIN } })).status, 200);
+        const firstAt = revision();
+        const moved = await request(h.base, 'PATCH', '/api/v1/providers/setup-again', { tok: owner, body: { base_url: srv.url.replace('127.0.0.1', 'localhost') } });
+        assert.strictEqual(moved.status, 200, moved.text);
+        let r = await test();
+        assert.deepStrictEqual([r.status, r.body.code, r.body.setup.current], [409, 'setup.key_locked', { revision: firstAt, value: 'locked' }], r.text);
+
+        // The owner enters the same key again, as the answer asked.
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/setup-again/key', { tok: owner, body: { key: AGAIN } })).status, 200);
+        const againAt = revision();
+        assert.ok(againAt > firstAt + 1, 'the move and the entry are revisions of their own');
+        r = await test();
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(auths[auths.length - 1], `Bearer ${AGAIN}`, 'the entry reached the provider at its new address');
+        assert.deepStrictEqual([r.body.tested, r.body.authorization, r.body.setup.current], [{ source: 'vault', revision: againAt }, 'accepted', { revision: againAt, value: 'in_use' }], r.text);
+        assert.ok(!r.text.includes(AGAIN), 'no key in the answer');
+    } finally {
+        await h.registry.upsertProvider({ key: 'setup-again', status: 'disabled' }, { actor: 'test' });
+        await srv.close();
+    }
+});
+
 t.test('a key saved while its provider test runs is never reported under the revision read before it (plan 35)', async () => {
     const OLD = 'made-up-old-key-SAVED-IN-SETUP-1111aaaa';
     const NEW = 'made-up-new-key-SAVED-IN-SETUP-2222bbbb';

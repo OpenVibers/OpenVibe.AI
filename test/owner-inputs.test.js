@@ -30,8 +30,9 @@ const owner = { 'X-OV-Subject': OWNER, 'X-OV-Fresh': '1' };
 const cfg = (h, method, path, body) => request(h.base, method, path, { tok: cfgTok, body, headers: owner });
 
 const calls = [];
-// What Key Test answers instead of its usual answer: 429, 402 (an empty account), 404 (a wrong address), 'timeout'
-// (no answer in time), 'long401' (a long refusal) or 'open' (its model list opens for any key, a made-up one too).
+// What Key Test answers instead of its usual answer: 429, 402 (an empty account), 404 (a wrong address), 408 (a
+// request timeout), 'timeout' (no answer in time), 'long401' (a long refusal) or 'open' (its model list opens for any
+// key, a made-up one too).
 let keytestAnswer = null;
 // The revision that saved BAD_KEY, the key a later move of the provider locks.
 let badAt = null;
@@ -291,6 +292,22 @@ t.test('a locked saved key with no settings file key behind it is answered with 
     assert.strictEqual(calls.length, sent, 'nothing was sent to the provider');
 });
 
+t.test('the same key entered again after its provider moved is named by the revision that entered it, not the one the move locked', async () => {
+    // 12-22: the same value entered again has the locked entry's fingerprint, and the test named the locked revision
+    // (badAt), which it had just called "does not open; enter it again", as the one that saved the value it sent.
+    const store = h.settings.providerKeys.store;
+    const put = await cfg(h, 'PUT', '/internal/config/ai.provider_keys/secrets/keytest.key', { value: BAD_KEY, reason: 'entered again for the new address' });
+    assert.strictEqual(put.status, 200, put.text);
+    const enteredAt = store.revision();
+    assert.ok(enteredAt > badAt);
+    assert.strictEqual(providerSecret(await h.registry.getProvider('keytest'), h.env), BAD_KEY, 'the entry opens at the new address');
+    const r = await cfg(h, 'POST', '/internal/config/ai.provider_keys/test/keytest.key');
+    assert.strictEqual(r.status, 200, r.text);
+    assert.deepStrictEqual([r.body.tested, r.body.setup.current], [{ source: 'vault', revision: enteredAt }, { revision: enteredAt, value: 'in_use' }], r.text);
+    assert.ok(r.body.message.includes(`Tested the key saved in Setup (revision ${enteredAt}).`), r.body.message);
+    assert.ok(!r.text.includes(BAD_KEY), 'no key in the answer');
+});
+
 t.test('removing the panel key falls back to the settings file', async () => {
     const del = await cfg(h, 'DELETE', '/internal/config/ai.provider_keys/secrets/keytest.key', { reason: 'back to env' });
     assert.strictEqual(del.status, 200, del.text);
@@ -301,8 +318,8 @@ t.test('accepted, refused and unknown stay apart: a timeout, a 408, a 429 or a m
     const cases = [
         [429, /^Key Test is limiting requests right now \(429\)/],
         // A model list that is not there (404) or a request timeout (408) says nothing about the key.
-        [404, /^Key Test answered 404: Not Found /],
-        [408, /^Key Test answered 408: No such route /],
+        [404, /^Key Test answered 404: Not Found/],
+        [408, /^Key Test answered 408: No such route/],
         ['timeout', /^Key Test it did not answer within 10 seconds\./],
     ];
     for (const [answer, says] of cases) {
@@ -451,20 +468,70 @@ t.test('the tested revision is never one that did not save the key: when the his
     const provider = { key: 'mem', status: 'active' };
     const stateOf = (store) => providerKeyState({ store, key: KEY, provider, own: 'the opened saved value' });
 
-    // Saved at revision 1 and left alone through 2002: the whole history is walked, so revision 1 is named (an
-    // older answer named revision 3, the oldest one a capped read reached).
+    // Saved at revision 1 and left alone through 2002: the whole history is walked (no cap), so revision 1.
     const long = await stateOf(memStore(2002, () => 'fp-a'));
     assert.deepStrictEqual([long.active, long.revision, long.saved], [2002, 1, 'in_use']);
     // The history cannot be read: unknown, not the active revision (which never saved it).
     const unread = await stateOf(memStore(2002, (rev) => (rev >= 7 ? 'fp-b' : 'fp-a'), { fails: true }));
-    assert.deepStrictEqual([unread.active, unread.revision, unread.saved], [2002, null, 'in_use']);
+    assert.deepStrictEqual([unread.active, unread.revision], [2002, null]);
+    // A history read that answers no list is unread too, never the start of the history.
+    const garbled = memStore(2002, (rev) => (rev >= 7 ? 'fp-b' : 'fp-a'));
+    const notAList = await stateOf({ ...garbled, history: async (o = {}) => (o.before === 2003 ? garbled.history(o) : { rows: [] }) });
+    assert.deepStrictEqual([notAList.active, notAList.revision], [2002, null]);
     // A sealed store whose marker cannot be read cannot tell the envelope sent from an older one with the same
     // fingerprint (a key entered again after a move), so it names no revision either.
     const blindStore = { ...memStore(9, () => 'fp-a'), sealed: true, secretMarker: async () => { throw new Error('the marker could not be read'); } };
-    assert.deepStrictEqual([(await stateOf(blindStore)).revision, (await stateOf(blindStore)).saved], [null, 'in_use']);
+    const blindState = await stateOf(blindStore);
+    assert.deepStrictEqual([blindState.revision, blindState.saved], [null, 'in_use']);
     // Within the read, the origin is established: where the value changed, or the start of the history.
     assert.strictEqual((await stateOf(memStore(2002, (rev) => (rev >= 1500 ? 'fp-b' : 'fp-a')))).revision, 1500);
     assert.strictEqual((await stateOf(memStore(300, () => 'fp-a'))).revision, 1);
+
+    // The same value across another address (12-22): the entry the move locked is not the one sent. A sealed store,
+    // as in production: the marker names the address the value held now is sealed to. addresses: the address at each
+    // revision; locked: the revisions where the key did not open.
+    const moving = (active, addressAt, locked, { unread = false } = {}) => ({
+        ...memStore(active, () => 'fp-a'),
+        sealed: true,
+        secretMarker: async () => ({ redacted: true, fingerprint: 'fp-a', bound_to: addressAt(active) }),
+        history: async ({ limit = 20, before = null } = {}) => {
+            const rows = [];
+            for (let rev = active; rev >= 1; rev--) rows.push({ revision: rev, state: rev === active ? 'active' : 'superseded', values: { [KEY]: { redacted: true, fingerprint: 'fp-a' }, 'mem.origin': addressAt(rev) } });
+            return rows.filter((r) => before == null || r.revision < before).slice(0, Math.min(200, limit));
+        },
+        changes: async (_values, { revision }) => {
+            if (unread) throw new Error('that revision could not be read');
+            return locked.includes(revision) ? [KEY] : [];
+        },
+    });
+    const A = 'https://a.example';
+    const B = 'https://b.example';
+    // Entered at 3 for A, moved to B at 4 (locked), entered again at 6: revision 6.
+    assert.strictEqual((await stateOf(moving(7, (rev) => (rev >= 4 ? B : A), [4, 5]))).revision, 6);
+    // Entered again at the move itself: that revision.
+    assert.strictEqual((await stateOf(moving(7, (rev) => (rev >= 4 ? B : A), []))).revision, 4);
+    // Moved to B at 4 (locked) and back to A at 6: the entry of revision 1 is the one sent again.
+    assert.strictEqual((await stateOf(moving(7, (rev) => (rev === 4 || rev === 5 ? B : A), [4, 5]))).revision, 1);
+    // Entered for A at 1, moved to B (2) and back to A (3) with the key still locked, entered again at 5: revision 5.
+    assert.strictEqual((await stateOf(moving(6, (rev) => (rev === 2 ? B : A), [2, 3, 4]))).revision, 5);
+    // Which revisions opened it cannot be read: unknown, never the locked entry.
+    assert.strictEqual((await stateOf(moving(7, (rev) => (rev >= 4 ? B : A), [4, 5], { unread: true }))).revision, null);
+
+    // The proposed revisions cannot be read: whether one is staged is unknown, never "nothing staged" (12-22).
+    for (const broken of [{ history: 'staged' }, { changes: true }]) {
+        const base = memStore(300, () => 'fp-a');
+        const store = {
+            ...base,
+            // The staged read asks for the newest revisions (no `before`); the saved revision's read pages with it.
+            history: async (o = {}) => { if (broken.history && o.before == null) throw new Error('the settings table could not be read'); return base.history(o); },
+            ...(broken.changes ? { history: async (o = {}) => (o.before == null ? [{ revision: 301, state: 'proposed', values: {} }] : base.history(o)), changes: async () => { throw new Error('that revision could not be read'); } } : {}),
+        };
+        const st = await stateOf(store);
+        assert.deepStrictEqual([st.revision, st.staged], [1, { revision: null, unknown: true }], JSON.stringify(broken));
+        const said = providerKeyReport('Mem', { ok: true, authorization: 'accepted', source: 'vault', state: st });
+        assert.deepStrictEqual(said.fields.setup.staged, { revision: null, unknown: true });
+        assert.ok(said.lines.includes('Whether a revision is staged could not be read; only the active one was tested.'), said.line);
+    }
 
     // Unknown is reported as such: the saved key was the one tested, under no revision.
     const report = providerKeyReport('Mem', { ok: true, authorization: 'accepted', source: 'vault', state: unread });
@@ -561,7 +628,7 @@ t.test('when whether a key is saved in Setup cannot be read, the settings file k
     assert.deepStrictEqual([r.body.tested, r.body.setup.current], [{ source: null, revision: null }, { revision: null, value: 'unknown' }]);
     assert.match(r.body.message, /^Whether a key is saved in Setup could not be read, so nothing was tested; test again\./);
     assert.ok(!calls.slice(sent).some((c) => c.url.startsWith('https://keytest.example/')), 'nothing was sent to the provider');
-    // Main's rule that a key nothing free can check keeps ok true never reaches an unread Setup key: whatever the
+    // The rule that a key nothing free can check keeps ok true never reaches an unread Setup key: whatever the
     // settings file key behind it answered, the Setup dot (it reads only ok) must not show it working.
     const { providerKeyReport } = require('../server/owner-inputs');
     const blind = providerKeyReport('Key Test', { ok: true, unproven: true, source: 'env', state: { active: 1, revision: null, saved: 'unknown', staged: null, availability: { state: 'available', reason: null } } });

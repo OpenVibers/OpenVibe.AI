@@ -14,13 +14,13 @@
  *       A provider key's answer also carries tested { source, revision } (the ai.provider_keys revision whose saved
  *       value was sent: the revision that saved that value, which later revisions leaving the key alone do not move;
  *       null when that revision cannot be established, never a revision that did not save it),
- *       authorization (accepted | refused | unknown: a timeout, a 408, a 429, a provider with no free check, or a
- *       model list that answers neither 2xx, 402 nor 401/403 proves nothing), availability { state: available | limited | unavailable | unknown, reason } and
+ *       authorization (accepted | refused | unknown: a timeout, a 408, a 429, a provider with no free check, or a model
+ *       list that answers neither 2xx, 402 nor 401/403 proves nothing), availability { state: available | limited | unavailable | unknown, reason } and
  *       setup { active_revision, current: { revision, value }, staged }, and its message ends with the same in words,
  *       within the 300 characters Network's Setup keeps. Its state is connected, not_working or unknown (the key was
  *       neither accepted nor refused), and ok is true only when connected, or when unknown because nothing free can
  *       check the key (Network's Setup reads only ok, so such a key is not shown Not working, as before); a timeout, a
- *       429, a 5xx or another 4xx stays ok false. A key saved in Setup that does not open,
+ *       408, a 429, a 5xx or another 4xx stays ok false. A key saved in Setup that does not open,
  *       with no settings-file key behind it, is answered 200 not_working with its revision, not 409 config.not_set.
  *
  * Every test makes one cheap authenticated read: the provider's model list, the GPU marketplace's account or
@@ -118,15 +118,15 @@ function refused(name, r) {
 const SAYS_NOTHING = new Set([408, 429]);
 
 /**
- * What a key check's answer proves about the key (plan 35): refused only when it says so (401/403, or the answers its
- * key check names); unknown for no answer, a 408, a 429 or a 5xx, which say nothing about the key; accepted for any
- * other answer under 500 (a key check asks a question only a key gets past, so an incomplete question's 400 or 404
- * means the key opened). A model list reads its own answer below: only a 402 there names the account behind the key.
+ * What a provider's answer proves about the key (plan 35): refused only when it says so (401/403, or the answers its
+ * key check names); accepted when it let the key through (402 included: the key opened, the account is empty);
+ * unknown for no answer, a 408, a 429 or a 5xx, which say nothing about the key. A model list reads its own answer
+ * (testProviderKey): only 2xx and 402 accept a key there.
  */
 function authorizationOf(r, no = [401, 403]) {
     if (no.includes(r.status)) return 'refused';
-    if (!(r.status > 0 && r.status < 500) || SAYS_NOTHING.has(r.status)) return 'unknown';
-    return 'accepted';
+    if (r.status > 0 && r.status < 500 && !SAYS_NOTHING.has(r.status)) return 'accepted';
+    return 'unknown';
 }
 
 /** The voice each speech provider's key test speaks with (one of its own). */
@@ -263,12 +263,13 @@ async function testProviderKey(provider, key, { fetchImpl, env = process.env }) 
  *                 the source is vault. It stays the same across later revisions that leave this key alone (another
  *                 provider's key, an address moved and moved back), so a test answer and a later one name the same
  *                 revision for the same saved value; null when Setup holds no key, and null (unknown) when the
- *                 revision that saved it cannot be established (the history could not be read). A revision that
- *                 never saved the key is never named.
+ *                 revision that saved it cannot be established (the history could not be read). A revision that never
+ *                 saved the key is never named.
  *   saved         in_use (Setup holds a key and it opened) | locked (Setup holds a key that does not open, so the code
  *                 and the test fall back to the settings file) | not_saved | unknown (whether Setup holds a key could
  *                 not be read: it may be a locked one, so the settings file's key behind it is never counted as working)
- *   staged        the newest proposed revision, not active yet, that changes this key or its address (never tested)
+ *   staged        the newest proposed revision, not active yet, that changes this key or its address (never tested);
+ *                 { revision: null, unknown: true } when the proposed revisions could not be read (never null for that)
  *   availability  whether routing may send work to the provider now, apart from its key: available | limited (some of
  *                 its eligible models are paused, the others still route) | unavailable (turned off, every eligible
  *                 model paused, no model left that routing may use, or a chat provider with no catalogue model at
@@ -283,7 +284,10 @@ async function providerKeyState({ store, key, provider, own, pool = null, regist
     const active = store && store.revision ? store.revision() : null;
     let marker = null;
     let unread = false;
-    if (store) {
+    if (store && !own) {
+        try { marker = await store.secretMarker(key); } catch { unread = true; }
+    } else if (store) {
+        // A key in use: its marker says which address its value is sealed to (savedRevision), nothing more.
         try { marker = await store.secretMarker(key); } catch { unread = true; }
     }
     const saved = own ? 'in_use' : unread ? 'unknown' : marker && marker.fingerprint ? 'locked' : 'not_saved';
@@ -292,7 +296,7 @@ async function providerKeyState({ store, key, provider, own, pool = null, regist
     const revision = saved === 'not_saved' || saved === 'unknown' || (unread && store.sealed) ? null
         : await savedRevision(store, key, active, { marker, saved });
     let staged = null;
-    try { staged = store ? await stagedRevision(store, key, active) : null; } catch { staged = null; }
+    try { staged = store ? await stagedRevision(store, key, active) : null; } catch { staged = { revision: null, unknown: true }; }
     return { active, revision, saved, staged, availability: await availabilityOf(provider, { pool, registry, search }) };
 }
 
@@ -300,10 +304,13 @@ async function providerKeyState({ store, key, provider, own, pool = null, regist
  * Every row of the store's history from the newest down, a page at a time, until visit answers true or the history
  * ends. No page cap: a cap would leave an old enough row unread and the answer wrong. The store pages by revision
  * (newest first, below `before`), so a page that does not move below the last one ends the walk instead of looping.
+ * Only an empty page is the end of the history: an answer that is not a list throws (cannot be read), so an unread
+ * history never names its oldest row read as the start.
  */
 async function walkHistory(store, visit, before = null) {
     for (;;) {
         const rows = await store.history({ limit: 200, before });
+        if (!Array.isArray(rows)) throw new Error('the history could not be read');
         if (!rows.length) return;
         for (const s of rows) {
             if (before != null && !(s.revision < before)) return;
@@ -333,9 +340,8 @@ const IN_EFFECT = new Set(['active', 'superseded', 'rolled_back']);
 /**
  * The revision that saved a secret key's current value: from the active revision back through the revisions that took
  * effect, the oldest of the unbroken run that holds the same value (by its marker's fingerprint, never the value).
- * Its origin is established only where the run ends: at a revision that holds another value or none, or at the start
- * of the history (walked whole, page by page). null (unknown, never a guess) when the history cannot be read; null too
- * when the active revision holds no value for the key.
+ * null (unknown, never a guess) when the history cannot be read; null too when the active revision holds no value for
+ * the key.
  *
  * In a sealed store the same fingerprint is not yet the same saved value: the same key entered again after its
  * provider moved is a new envelope, sealed to the new address, while the revision it was locked in still holds the
@@ -360,7 +366,9 @@ async function savedRevision(store, key, active, { marker = null, saved = null }
                 const here = typeof s.values[originKey] === 'string' ? s.values[originKey] : '';
                 // changes() compares a revision's opened values with the active ones: with the same fingerprint the key
                 // differs only where exactly one of the two opens.
-                const differs = (await store.changes(null, { revision: s.revision })).includes(key);
+                const changed = await store.changes(null, { revision: s.revision });
+                if (!Array.isArray(changed)) throw new Error('which revisions opened the key cannot be read');
+                const differs = changed.includes(key);
                 const opens = saved === 'in_use' ? !differs : differs;
                 if (opens !== (here === bound)) return true;
             }
@@ -373,6 +381,7 @@ async function savedRevision(store, key, active, { marker = null, saved = null }
 
 // The circuit states routing names (providers/index.js circuitBlock): closed and half-open route, open is paused.
 const ROUTED = new Set(['closed', 'half_open']);
+
 // The chat adapters (providers/index.js build): routing offers them only as catalogue models.
 const CATALOGUE_ROUTED = new Set(['openai', 'responses', 'anthropic', 'gemini']);
 
@@ -448,7 +457,7 @@ async function poolAvailabilityOf(provider, { pool, registry }) {
  * the key; unknown for a timeout, a 429, no answer, or a provider that answers any key alike or has no free check.
  * state follows it (connected | not_working | unknown), never connected for an answer that proves nothing. ok is what
  * Network's Setup dot reads: true for connected, and for an unknown that no free check can ever settle (the hook's ok
- * before plan 35), false otherwise, so a refused or locked key is never reported as working. `lines` are in the order they matter: the first (which
+ * before plan 35), false otherwise, so a refused, locked or unread saved key is never reported as working. `lines` are in the order they matter: the first (which
  * value and revision were tested) is the one the Setup line must never lose.
  */
 function providerKeyReport(name, { ok, unproven, authorization, source, state }) {
@@ -470,7 +479,8 @@ function providerKeyReport(name, { ok, unproven, authorization, source, state })
             : `Nothing was tested: the key saved in Setup${rev} does not open and the server's settings file has no key behind it; enter it again.`);
     }
     if (source && verdict === 'unknown') lines.push('Unknown: the key was neither accepted nor refused.');
-    if (state.staged) lines.push(`Revision ${state.staged.revision} is staged, not in use and not tested.`);
+    if (state.staged && state.staged.unknown) lines.push('Whether a revision is staged could not be read; only the active one was tested.');
+    else if (state.staged) lines.push(`Revision ${state.staged.revision} is staged, not in use and not tested.`);
     const a = state.availability;
     if (a.state === 'unknown') lines.push(`Whether routing can use ${name} now is unknown: ${a.reason}.`);
     else if (a.state !== 'available') lines.push(`Routing ${a.state === 'limited' ? 'uses only part of' : 'skips'} ${name} now: ${a.reason}.`);
@@ -478,8 +488,8 @@ function providerKeyReport(name, { ok, unproven, authorization, source, state })
         : !source || state.saved === 'locked' || verdict === 'refused' ? 'not_working' : verdict === 'accepted' && ok ? 'connected' : 'unknown';
     // Network's Setup reads only ok (ai-config-proxy.js records it as passed; a failed one is the row's Not working
     // dot). A key that nothing free can check (no free check, or a model list any key opens) keeps the ok the hook
-    // always gave it, so a good key there is never shown Not working (12-06, Parallel); its state stays unknown.
-    // Never when whether Setup holds a key could not be read: the settings file's key may stand in for a locked one.
+    // always gave it, so a good key there is never shown Not working (12-06, Parallel); its state stays unknown. A
+    // saved key that could not be read was not tested, so it never keeps ok.
     const blind = outcome === 'unknown' && state.saved !== 'unknown' && Boolean(unproven) && Boolean(ok);
     return {
         ok: outcome === 'connected' || blind,
