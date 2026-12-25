@@ -237,17 +237,23 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
     }
     const addCost = (r, n) => db.prepare('UPDATE search_lists SET cost_usd = cost_usd + ?, updated_at = ? WHERE id = ?').run(usd(n), iso(now()), r.id);
     const spentOf = async (r) => Number((await db.prepare('SELECT cost_usd FROM search_lists WHERE id = ?').get(r.id) || {}).cost_usd) || 0;
+    /** Read right before each search and model step: a cancelled or removed list sends nothing more. */
+    async function stillOpen(r) {
+        const x = await db.prepare('SELECT cost_usd, status FROM search_lists WHERE id = ?').get(r.id);
+        if (!x || !['queued', 'discovering', 'verifying'].includes(x.status)) throw new Error('the list was stopped');
+        return x;
+    }
     /** A search as the list's owner: on the key's hold within what is left, or free engines only. */
     async function searchFor(r, body) {
-        const now2 = await db.prepare('SELECT cost_usd, status FROM search_lists WHERE id = ?').get(r.id) || {};
+        const now2 = await stillOpen(r);
         const left = Number(r.max_cost_usd) - (Number(now2.cost_usd) || 0);
-        // Paid only while the list is open: one cancelled meanwhile has settled its hold, so it searches free engines.
-        const paid = r.key_id && holds.has(r.id) && left > 0.001 && ['queued', 'discovering', 'verifying'].includes(now2.status);
+        const paid = r.key_id && holds.has(r.id) && left > 0.001;
         const out = await search.search('web', { ...body, cache: false, ...(paid ? { max_cost_usd: Math.min(left, 0.05) } : { free_only: true }) }, { subject: r.owner_subject, ...(paid ? { budget: Math.min(left, 0.05) } : {}) });
         await addCost(r, await settledCharge(out, CHARGE));
         return out;
     }
     async function modelStep(r, req) {
+        await stillOpen(r);
         const out = await llm.call({ routeKey: 'default.json', temperature: 0.2, prefer: ANSWER_PREFER, ...req });
         await addCost(r, Number(out.cost_usd) || 0);
         return out.json;

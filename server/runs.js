@@ -553,7 +553,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
         const askedPaid = body.pay === 'person' || (options && options.pay === 'person');
         // The cap is per task, what the yes has paid on it so far counted (12-11): every attempt of the task when its
-        // budget names the task (12-12, task_ref), else this run token (one per Codes attempt).
+        // budget names the task (12-12, task_ref), else this run token (one per Codes attempt). What runs still in flight
+        // hold counts too (12-24); a run the yes pays is admitted again, under a lock, where it is stored (below).
         let spendLeft = null;
         if (spendConsent) {
             const taskSpent = principal.jti ? await spendConsents.taskSpent(principal.jti, runPerson).catch(() => 0n) : 0n;
@@ -562,12 +563,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (spendLeft > 0n && spendConsent.day_cap_nano != null && typeof spendConsents.daySpent === 'function') {
                 const dayLeft = spendConsent.day_cap_nano - await spendConsents.daySpent(runPerson, String(requester.id || '')).catch(() => spendConsent.day_cap_nano);
                 if (dayLeft <= 0n) {
-                    if (askedPaid) throw new AiError(402, 'ai.day_cap_reached', `They have spent the ${Number(spendConsent.day_cap_nano / 10000000n)} Vibes they allow this service a day. They can raise it at openvibe.exchange/privacy/spending.`, { cap_vibes: Number(spendConsent.day_cap_nano / 10000000n) });
+                    if (askedPaid) throw spendConsents.dayCapError(spendConsent);
                     spendLeft = 0n;
                 } else if (dayLeft < spendLeft) spendLeft = dayLeft;
             }
             if (spendLeft <= 0n) {
-                if (askedPaid) throw new AiError(402, 'ai.task_cap_reached', `This task has spent the ${Number(spendConsent.task_cap_nano / 10000000n)} Vibes they allow a task. They can raise it at openvibe.exchange/privacy/spending.`, { cap_vibes: Number(spendConsent.task_cap_nano / 10000000n) });
+                if (askedPaid) throw spendConsents.taskCapError(spendConsent);
                 spendConsent = null;   // nothing left to pay with: the free path, as before
             }
         }
@@ -850,10 +851,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // (server/quota.js chargeFiles). Both are checked before the run is stored or a provider is called;
         // the references only are counted here, never the bytes.
         const filesOnTurn = Array.isArray(input && input.files) ? input.files : [];
+        let filesCharged = null;
         if (filesOnTurn.length) {
             try {
                 require('./file-inputs').checkLimits(filesOnTurn);
-                await quotas.chargeFiles(ctx, filesOnTurn);
+                filesCharged = await quotas.chargeFiles(ctx, filesOnTurn);
             } catch (err) { if (hold) await tiers.release(hold); throw err; }
         }
 
@@ -864,6 +866,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     VALUES (@id, @workflow_key, @workflow_version, @template_key, @template_version, @route_key, @route_version, 'queued', @requester_type, @requester_id, @on_behalf_of, @attribution,
                     @source_service, @target, @target_key, @task_key, @input, @input_hash, @cache_key, @retry_of, @idempotency_key, @trace_id, @request_id, @options, @latency_class, @created_at)`)
                     .run({ ...base, cache_key: cacheKey });
+                // A run the yes pays holds its limit now, with the task (and the person's day) locked (12-24): runs
+                // started together share what is left of the cap, and the Balance hold is never above this limit.
+                if (spendConsent && ctx.paidBy === 'consent') {
+                    ctx.maxCostNano = String(await spendConsents.admit({ runId: id, jti: ctx.runJti || id, subject: runPerson, service: ctx.spendService,
+                        wantNano: ctx.maxCostNano == null ? null : BigInt(ctx.maxCostNano) }));
+                }
                 if (shadowLineage && shadowIngress === true && base.on_behalf_of === null && !ctx.byok
                     && !selfKeys && !communityOptIn && !autoBatch && !principal.deferBatch && !onDelta
                     && shadowWorkflowMatches(wf)) {
@@ -871,7 +879,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 }
                 await events.runChanged(await getRow(id));
             });
-        } catch (err) { if (hold) await tiers.release(hold); throw err; }
+        } catch (err) {
+            if (hold) await tiers.release(hold);
+            // The run was not stored (its locked admission refused it, 12-24): what the quotas counted for it goes back.
+            if ((reserved || filesCharged) && typeof quotas.unreserve === 'function') {
+                await quotas.unreserve(reserved, filesCharged).catch((uerr) => log.warn(`[runs] ${id}: the refused run's quota count was not taken back: ${(uerr && uerr.message) || uerr}`));
+            }
+            throw err;
+        }
         await registry.audit(principal.sub, retryOf ? 'run.retry' : 'run.create', 'run', id, { trace, metadata: { workflow: wf.key, version: wf.version, target: ctx.targetKey, retry_of: retryOf, ...(pinned ? { pinned_offer: pinned } : {}) } });
         // L55 C3: a service running on a person's own key (the person allowed it for that provider) is audited: who,
         // which service, which provider, which run. The key itself is never in the row.
@@ -893,6 +908,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             try {
                 deferred.set(id, { controller, scope, ctx, input, hold, resolveDone, runLevel: true });
                 inflight.set(id, { controller, promise: done, release: () => {}, caller, priority });
+                // The plan a restart rebuilds the run from carries the limit the run was admitted with (12-24).
+                if (autoBatch.data && ctx.maxCostNano != null) {
+                    autoBatch.data.maxCostNano = ctx.maxCostNano;
+                    if (autoBatch.data.ctx) autoBatch.data.ctx.maxCostNano = ctx.maxCostNano;
+                }
                 await batch.enqueueRun({ runId: id, plan: autoBatch, deadlineHours: batchDeadline });
                 return { run: await get(id), created: true, promise: null };
             } catch (err) {
@@ -915,6 +935,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 } catch (qerr) {
                     await db.prepare("UPDATE runs SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ? WHERE id = ?")
                         .run(qerr.code || 'quota.refused', String(qerr.detail || qerr.message || 'quota refused').slice(0, 500), iso(clock.now()), id);
+                    if (spendConsents && ctx.paidBy === 'consent') await settleHeldHold(id);   // it never ran: the hold goes back
                     await events.runChanged(await getRow(id));
                     if (hold) await tiers.release(hold);
                     throw qerr;
@@ -1460,12 +1481,25 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                         r.serviceTier || null, Number(r.savedUsd) || 0,
                         r.route ? r.route.key : null, r.route ? r.route.version : null, r.explain ? JSON.stringify(r.explain) : null, iso(clock.now()), id);
                 if (!d.changes) return d;
+                // The run's hold on the person's cap becomes what it spent, in the same commit as its end (12-24).
+                if (spendConsents && ctx.paidBy === 'consent') await spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, r.cost, { held: false });
                 if (r.citations.length) await addCitations(id, r.citations, 'workflow');
                 if (prepared) await credit.stageSettlement(prepared);
                 await events.runChanged(await getRow(id));
                 return d;
             });
-            if (!done.changes) throw new AiError(409, 'run.cancelled', 'cancelled while finishing');
+            if (!done.changes) {             // cancelled while finishing
+                // Stop wrote the run's end first: the answer it already has still counts on the person's cap (12-24),
+                // once, instead of the hold keeping the cap until it lapses and the spend never being counted.
+                if (spendConsents && ctx.paidBy === 'consent') {
+                    await db.tx(() => spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, r.cost));
+                    taskSpendCounted = true;
+                }
+                // The failure path below settles (or releases) its Balance hold; the cap is not counted again there.
+                throw new AiError(409, 'run.cancelled', 'cancelled while finishing');
+            }
+            // Counted once: a step below that throws sends the run down the failure path, which must not count it again.
+            if (spendConsents && ctx.paidBy === 'consent') taskSpendCounted = true;
             staged = prepared;
             const settled = await sendCredits(credit, prepared);
             // A self-key run has no reservation and no tier hold; if it fell back to the network, its usage is still
@@ -1492,11 +1526,6 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // What the run spent goes on the budget of its run token (Codes C3): the same tokens and cost the
             // quota accounting counts, so the next request of a run over its budget is refused.
             if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: r.usage.input + r.usage.output, cost: r.cost });
-            if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti) {
-                taskSpendCounted = true;
-                await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost)
-                    .catch((e) => log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`));
-            }
             if (r.fallbackUsed) await registry.audit('system', 'run.fallback', 'run', id, { trace: row.trace_id, metadata: { workflow: row.workflow_key, provider: r.provider, route: r.route && r.route.key } });
             // Output shaped by someone's preferences, or kept for nobody (history off), is never cached for reuse.
             if (scope && row.cache_key && !r.synthetic && wf.cache_mode !== 'none' && preferences.history !== false && !preferenceLines(preferences)) {
@@ -1538,6 +1567,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // and the explain, never appended to that sentence.
             const extra = err instanceof AiError && err.extra && err.code !== 'ai.resting' ? JSON.stringify(err.extra).slice(0, 2000) : null;
             const explain = err instanceof AiError && err.extra && err.extra.explain ? JSON.stringify(err.extra.explain) : null;
+            // What the run's answered requests spent, and what its Balance hold is settled with below: a stream that was
+            // stopped or broke part way is charged what it streamed, though no answered request logged it.
             const spent = await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
             const lastAttempt = logged.filter(e => e.status !== 'skipped').at(-1);
             let prepared = null;
@@ -1590,13 +1621,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // A failed or cancelled run their yes paid for goes on the task and day totals too (12-24), so the next run
             // of the task gets only what is left of the cap: the run's own cost, or what the settle charged for the
             // streamed output when the request log has no cost for it (counted with the cap's margin: high, never low).
-            if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti && !taskSpendCounted) {
+            // That replaces the hold the run took when it was admitted (12-24), once, also when Stop wrote its end first;
+            // until then the hold still counts (its run ended less than ten minutes ago), so the cap is never short.
+            // A run that spent nothing gives its whole hold back.
+            if (spendConsents && ctx.paidBy === 'consent' && !taskSpendCounted) {
                 const cost = Math.max(Number(spent.c) || 0, realCost, Number(chargedNano) / 1e9);
-                if (cost > 0) {
-                    taskSpendCounted = true;
-                    try { await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, cost); }
-                    catch (e) { log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`); }
-                }
+                taskSpendCounted = true;
+                try { await db.tx(() => spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, cost, { held: !ctx.runJti })); }
+                catch (e) { log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`); }
             }
             // A run that broke still spent: its record says what it cost and who paid (L40).
             await publishUsage({ row: await getRow(id), outcome: cancelled ? 'cancelled' : 'failed',
@@ -1644,11 +1676,19 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // BA3: a run that has not been handed to a provider yet leaves its batch queue, so the provider is
         // never given work for a run nobody will read; a submitted one finishes and is charged as it must.
         await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued'").run(id).catch(() => null);
-        deferred.delete(id);
+        const waited = deferred.delete(id);
+        let executing = false;
         if (h) {
             h.controller.abort();
             const i = queue.indexOf(id);
             if (i >= 0) { queue.splice(i, 1); h.release(); }
+            else executing = !waited;
+        }
+        // A run that will not run on (it waited in the queue or for a batch answer) ends here, so its hold on the
+        // person's caps becomes what it spent here too (12-24); a running one settles it at its own end.
+        // A settle that fails leaves the hold to lapse ten minutes after the run's end (it spent nothing it did not log).
+        if (r.changes && !executing && spendConsents) {
+            await settleHeldHold(id).catch((err) => log.warn(`[runs] ${id}: the stopped run's hold was not settled: ${(err && err.message) || err}`));
         }
         await registry.audit(principal.sub, 'run.cancel', 'run', id, { trace, metadata: { from: row.status, changed: r.changes } });
         return await get(id);
@@ -1881,6 +1921,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return await db.prepare('SELECT id, seq, operation, provider_key, model_key, route_key, route_version, status, skip_reason, fallback, prompt_hash, input_hash, output_hash, tokens_in, tokens_out, tokens_cached, tokens_cache_write, tokens_estimated, cost_usd, latency_ms, error, error_class, created_at FROM requests WHERE run_id = ? ORDER BY seq').all(runId);
     }
 
+    /** A paid run ended without its context at hand: what its answers cost replaces its hold (12-24, settleHeld). */
+    async function settleHeldHold(id) {
+        const used = await db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
+        await db.tx(() => spendConsents.settleHeld(id, Number(used && used.c) || 0));
+    }
+
     /** Boot: runs interrupted by a restart are failed explicitly (retry is one call away). */
     async function recoverInterrupted() {
         return await db.tx(async () => {
@@ -1900,7 +1946,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const placeholders = interrupted.map(() => '?').join(',');
             const r = await db.prepare(`UPDATE runs SET status = 'failed', error_code = 'run.interrupted', error_detail = 'the service restarted while this run was in progress', finished_at = ? WHERE status IN ('queued', 'running') AND id IN (${placeholders})`)
                 .run(iso(clock.now()), ...interrupted.map(({ id }) => id));
-            for (const { id } of interrupted) await events.runChanged(await getRow(id));
+            for (const { id } of interrupted) {
+                // The run ended with the restart: its hold on the person's caps becomes what it spent (12-24).
+                if (spendConsents) await settleHeldHold(id);
+                await events.runChanged(await getRow(id));
+            }
             return r.changes;
         });
     }
@@ -2023,6 +2073,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             ...(bindsMediaViewer(row.workflow_key) ? { mediaViewer: rowMediaViewer(row) } : {}),
             personSubject,
             personPays: Boolean(opts.person_pays),
+            // A service's run the person pays is one their yes pays (12-11; nothing else lets a service hold their
+            // Balance): its end counts on their caps. Read from the row too, for a plan stored before it said so (12-24).
+            ...(personSubject && opts.person_pays === true && row.requester_type === 'service' && row.requester_id
+                ? { paidBy: 'consent', spendService: String(row.requester_id) } : {}),
             serviceBudgeted,
             freeUse: saved.freeUse === true,                        // a customer batch run is never the anonymous Try it
             ...(data.discount ? { discount: String(data.discount) } : {}),

@@ -606,6 +606,13 @@ function createBatchService({ db, runs, registry = null, community = null, price
             if (!item) return checked.length ? { checked } : { skipped: 'no item' };
             const batch = await db.prepare('SELECT * FROM batches WHERE id = ?').get(item.batch_id);
             if (!batch) { await release(item, 'failed'); return { skipped: 'no batch' }; }
+            // An item re-routed by an earlier release was put back to waiting while its own run answered it
+            // and was charged: it is written from that run now, and never run a second time.
+            if (item.run_id && item.error_code === 'batch.rerouted' && batcher && typeof batcher.writeRunOnto === 'function') {
+                await batcher.writeRunOnto({ batchId: item.batch_id, idx: item.idx, runId: item.run_id, detail: item.error_detail });
+                await finishBatch(batch);
+                return { batch: batch.id, item: item.idx, rerouted: true };
+            }
             const model = await resolveModel(batch, item);
             const charge = model ? chargeOf(model) : null;
             const deadlinePassed = new Date(item.deadline_at).getTime() <= clock.now();
@@ -693,7 +700,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
         if (timer) { clearInterval(timer); timer = null; }
     }
 
-    return { submit, get, list, cancel, runOnce, claimNext, start, stop, settings, maxItems, EXPIRED_REASON, CANCELLED_REASON, SENT_REASON, resolveModel, finishBatch, settleCheckFor };
+    return { submit, get, list, cancel, runOnce, claimNext, start, stop, settings, maxItems, EXPIRED_REASON, CANCELLED_REASON, SENT_REASON, resolveModel, finishBatch, settleCheckFor, textOf };
 }
 
 module.exports = { createBatchService, DEFAULT_MAX_ITEMS, EXPIRED_REASON, CANCELLED_REASON, SENT_REASON };
