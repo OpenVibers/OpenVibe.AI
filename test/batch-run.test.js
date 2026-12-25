@@ -414,6 +414,22 @@ t.test('a batch run their yes pays that the queue cannot take and the quota refu
     }
 });
 
+t.test('a run whose preset keeps the batch provider out is never queued on it', async () => {
+    // The batch answer lands without the router's send-time check, so the preset must choose the batch offer:
+    // the only provider declares no region, and the run asks for the EU.
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    const res = await request(h.base, 'POST', '/api/v1/runs?wait=10000', { tok: tok(), body: body({ options: { latency: 'batch', cache: false, preset: { name: 'eu only', policy: { region: ['eu'] } } } }) });
+    const run = res.body.run;
+    assert.ok(run, res.text);
+    const item = await h.db.prepare('SELECT COUNT(*)::int n FROM batch_queue WHERE run_id = ?').get(run.id);
+    assert.strictEqual(item.n, 0, 'the run is not queued on an offer its preset does not allow');
+    assert.notStrictEqual(run.latency_class, 'batch');
+    await ageGroup(h);
+    await h.batcher.submitOnce();
+    assert.deepStrictEqual(stub.state.calls.map((c) => c.path), [], 'the provider outside the region saw nothing');
+});
+
 t.test('deadline_hours is 1 to 72', async () => {
     const stub = await sharedStub();
     const h = await bootShared(stub);
