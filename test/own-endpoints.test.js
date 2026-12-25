@@ -318,6 +318,111 @@ t.test('a person sees only their own endpoints', async () => {
     } finally { await h.stop(); await billing.close(); }
 });
 
+/** Calls `during` once, from inside the first request whose URL matches, before that request goes on. */
+function stopInside(m, match, during) {
+    let done = false;
+    currentFetch = async (url, opts) => {
+        if (!done && match(String(url))) { done = true; await during(); }
+        return m.fetchImpl(url, opts);
+    };
+}
+
+async function liveRents(h, id) {
+    return h.db.prepare("SELECT id FROM gpu_instances WHERE own_endpoint_id = ? AND status IN ('starting','running','stopping')").all(id);
+}
+
+t.test('Stop pressed while Billing takes the hold: nothing is rented and the hold goes back', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        const id = created.body.endpoint.id;
+        let pressed = null;
+        stopInside(m, (u) => u.endsWith('/internal/credits/holds'), async () => { pressed = await h.ownEndpoints.stop(PERSON, id); });
+        await h.ownEndpoints.tick();
+        assert.strictEqual(pressed && pressed.status, 'stopped', 'Stop answered stopped');
+        assert.strictEqual(m.api.calls.create.length, 0, 'no GPU was rented after Stop');
+        assert.deepStrictEqual(await liveRents(h, id), []);
+        const hold = [...billing.holds.values()][0];
+        assert.ok(hold, 'the hold had been taken');
+        assert.strictEqual(hold.status, 'released', 'the hold taken after Stop went back');
+        assert.strictEqual(billing.held, 0n);
+        assert.strictEqual(billing.settlements.size, 0, 'nothing was charged');
+        const cur = await h.ownEndpoints.get(PERSON, id);
+        assert.strictEqual(cur.status, 'stopped');
+        await h.ownEndpoints.tick();
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).status, 'stopped', 'a later pass does not start it again');
+        assert.strictEqual(m.api.calls.create.length, 0);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('Stop pressed while the GPU is being rented: the rent goes back at once and only its seconds are settled', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        const id = created.body.endpoint.id;
+        let pressed = null;
+        stopInside(m, (u) => u.includes('/api/v0/asks/'), async () => {
+            pressed = await h.ownEndpoints.stop(PERSON, id);
+            now += 30_000;   // the marketplace takes half a minute to answer
+        });
+        await h.ownEndpoints.tick();
+        assert.strictEqual(pressed && pressed.status, 'stopping', 'Stop keeps the hold while a rent is being made');
+        assert.strictEqual(m.api.calls.create.length, 1);
+        assert.strictEqual(m.api.calls.destroy.length, 1, 'the rent was given back in the same pass');
+        assert.deepStrictEqual(await liveRents(h, id), [], 'nothing runs on');
+        const cur = await h.ownEndpoints.get(PERSON, id);
+        assert.strictEqual(cur.status, 'stopped');
+        const settled = [...billing.settlements.values()];
+        assert.strictEqual(settled.length, 1, 'the hold was settled');
+        assert.ok(BigInt(settled[0].charge_nano_usd) > 0n, 'for the seconds that ran');
+        const row = await h.db.prepare('SELECT charged_nano, billing_settled_at FROM own_endpoints WHERE id = ?').get(id);
+        assert.strictEqual(String(row.charged_nano), settled[0].charge_nano_usd);
+        assert.ok(row.billing_settled_at);
+        assert.strictEqual(billing.held, 0n, 'nothing is left held');
+        // the provisioner's next pass cannot bring it back to running
+        now += 60_000;
+        await h.gpus.tick();
+        await h.ownEndpoints.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).status, 'stopped');
+        assert.strictEqual(m.api.calls.create.length, 1);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('Stop pressed while renting, and the marketplace will not give it back yet: it stays stopping and the next pass retries', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        const id = created.body.endpoint.id;
+        stopInside(m, (u) => u.includes('/api/v0/asks/'), async () => {
+            await h.ownEndpoints.stop(PERSON, id);
+            m.api.destroyFails = true;
+        });
+        await h.ownEndpoints.tick();
+        assert.strictEqual(m.api.calls.destroy.length, 1, 'the give-back was tried');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).status, 'stopping', 'not shown as stopped while it still runs');
+        assert.strictEqual((await liveRents(h, id)).length, 1);
+        assert.strictEqual(billing.settlements.size + billing.releases.length, 0, 'the hold stays until the rent is back');
+        m.api.destroyFails = false;
+        now += 60_000;
+        await h.ownEndpoints.tick();
+        assert.deepStrictEqual(await liveRents(h, id), []);
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).status, 'stopped');
+        assert.strictEqual(billing.held, 0n, 'and then the hold is closed');
+    } finally { await h.stop(); await billing.close(); }
+});
+
 t.test('the owner margin (ai.gpus markup_percent 5): the hold and the charge are the cost +5 %, shown beside the cost; Billing still sees the real cost', async () => {
     const billing = await fakeBilling();
     const m = marketplace(billing);
