@@ -141,6 +141,19 @@ let upstreamSeq = 0;
 async function upstream(kind = 'ok') {
     const id = ++upstreamSeq;
     const state = { kind, calls: 0, bodies: [] };
+    // 'gate': each answer waits until state.open(); state.until(n) settles once n requests wait at it.
+    if (kind === 'gate') {
+        const watchers = [];
+        state.waiting = [];
+        state.isOpen = false;
+        state.until = (n) => new Promise((r) => { watchers.push({ n, r }); state.hold(null); });
+        state.hold = (answer) => {
+            if (answer && state.isOpen) return answer();
+            if (answer) state.waiting.push(answer);
+            for (const w of watchers.filter((x) => state.waiting.length >= x.n)) { watchers.splice(watchers.indexOf(w), 1); w.r(); }
+        };
+        state.open = () => { state.isOpen = true; for (const answer of state.waiting.splice(0)) answer(); };
+    }
     upstreamRoutes.set(id, state);
     if (!upstreamServer) {
         upstreamServer = http.createServer((req, res) => {
@@ -174,8 +187,12 @@ async function upstream(kind = 'ok') {
                     res.write('data: [DONE]\n\n');
                     return res.end();
                 }
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion', created: 1, model: 'gpt-up', choices: [{ index: 0, message: { role: 'assistant', content: 'an answer from upstream' }, finish_reason: 'stop' }], usage: { prompt_tokens: 60, completion_tokens: completion, total_tokens: 60 + completion } }));
+                const answer = () => {
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion', created: 1, model: 'gpt-up', choices: [{ index: 0, message: { role: 'assistant', content: 'an answer from upstream' }, finish_reason: 'stop' }], usage: { prompt_tokens: 60, completion_tokens: completion, total_tokens: 60 + completion } }));
+                };
+                if (state.hold) return state.hold(answer);
+                answer();
             });
         });
         await new Promise((r) => upstreamServer.listen(0, '127.0.0.1', r));
@@ -215,7 +232,7 @@ let sharedStop = null;
 async function resetShared(h) {
     const tables = [
         'runs', 'requests', 'citations', 'ai_receipts', 'run_advisor_uses', 'usage_daily', 'usage_sample_outbox',
-        'event_outbox', 'credit_settle_queue', 'spend_consents', 'spend_task_spend', 'run_budgets',
+        'event_outbox', 'credit_settle_queue', 'spend_consents', 'spend_task_spend', 'spend_task_holds', 'run_budgets',
         'budget_credit_attempts', 'budget_credit_balances', 'budget_shadow_run_lineage', 'free_allowance_usage',
         'cache_entries', 'provider_health', 'provider_circuits', 'provider_failure_counts', 'provider_metrics',
         'provider_stats_daily', 'placement_state', 'route_decisions', 'usage_counters', 'audit_log',
@@ -871,6 +888,123 @@ t.test('a daily cap bounds what one service spends of their Vibes in a day, ever
         assert.strictEqual(none.body.day_cap_vibes, null);
         const again = await run({ pay: 'person', max_cost_usd: 5 });
         assert.notStrictEqual(again.body.run && again.body.run.error && again.body.run.error.code, 'ai.day_cap_reached');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+// 12-24: runs a service starts together for one person share what is left of the cap. A run the yes pays holds its whole
+// limit from the moment it is admitted (under a lock on the task, and on the person and service for the daily cap), so a
+// second run started while the first is still running sees that limit as spent; the run's end turns the hold into what
+// it really spent, and a run that breaks before any answer gives it all back.
+t.test('runs started together for one person share the cap: their limits add up to at most the cap', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('gate');
+    const h = await bootWith(billing);
+    try {
+        // Output at $5 per million tokens: a hold is as large as its run's limit lets it be (within one token).
+        await seed(h, up, { cost: { in_per_mtok: 1, out_per_mtok: 5000 } });
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 100 } })).status, 200);
+        const CAP = 1000000000n;   // 100 Vibes = $1
+        const task = token('live', ALL);   // one run token: one task
+        const run = (tok, body = {}) => request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok, body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person', max_cost_usd: 5, ...body } });
+        const holdsMade = () => billing.calls.filter((c) => c.path === '/internal/credits/holds');
+        const TOKEN = 5000000n;   // nano-USD a token of output
+        const amountOf = (c) => BigInt(String(c.body.max_nano_usd));
+        const sum = (xs) => xs.reduce((x, y) => x + y, 0n);
+        const codeOf = (r) => (r.body.run ? r.body.run.error && r.body.run.error.code : r.body.code);
+
+        // The first run is admitted and waits at the provider; the second starts on the same task meanwhile.
+        const first = run(task);
+        await up.until(1);
+        const second = await run(task);
+        assert.strictEqual(codeOf(second), 'ai.task_cap_reached', `the first run holds the whole cap: ${second.text.slice(0, 300)}`);
+        up.open();
+        const firstDone = await first;
+        assert.strictEqual(firstDone.body.run.status, 'succeeded', firstDone.text.slice(0, 300));
+        const held = holdsMade().map(amountOf);
+        assert.strictEqual(held.length, 1, 'one Balance hold: the refused run holds nothing');
+        assert.ok(held[0] <= CAP && held[0] > CAP - 2n * TOKEN, `the first run may use the whole cap: ${held[0]}`);
+        const charged = [...billing.settlements.values()].reduce((a, x) => a + BigInt(x.charge_nano_usd), 0n);
+        assert.ok(charged > 0n && charged <= CAP, `charged ${charged} in all`);
+
+        // The run's end turns its hold into what it spent: the next run of the task gets the rest of the cap.
+        const spent = await h.spendConsents.taskSpent(JSON.parse(Buffer.from(task.split('.')[1], 'base64url').toString()).jti, PERSON);
+        assert.ok(spent >= charged && spent < CAP / 10n, `the task counts what it spent (${spent}, charged ${charged}), not the hold`);
+        const third = await run(task);
+        assert.strictEqual(third.body.run.status, 'succeeded', third.text.slice(0, 300));
+        const rest = amountOf(holdsMade().at(-1));
+        assert.ok(rest <= CAP - spent && rest > CAP - spent - 2n * TOKEN, `the rest of the cap: ${rest} of ${CAP - spent}`);
+
+        // Two runs started at the very same moment on one task: one of them holds the cap, the other is refused.
+        const pair = token('live', ALL);
+        const before = holdsMade().length;
+        const [a, b] = await Promise.all([run(pair), run(pair)]);
+        assert.deepStrictEqual([a, b].map((r) => (r.body.run && r.body.run.status === 'succeeded' ? 'ok' : codeOf(r))).sort(), ['ai.task_cap_reached', 'ok'],
+            `${a.text.slice(0, 200)} / ${b.text.slice(0, 200)}`);
+        assert.ok(sum(holdsMade().slice(before).map(amountOf)) <= CAP, 'what both may be charged stays within the cap');
+
+        // A run that breaks before any answer gives its hold back at once.
+        up.kind = 'fail';
+        const broken = token('live', ALL);
+        const failed = await run(broken);
+        assert.notStrictEqual(failed.body.run && failed.body.run.status, 'succeeded');
+        up.kind = 'gate';
+        const after = await run(broken);
+        assert.strictEqual(after.body.run.status, 'succeeded', after.text.slice(0, 300));
+        const again = amountOf(holdsMade().at(-1));
+        assert.ok(again <= CAP && again > CAP - 2n * TOKEN, `the whole cap again: ${again}`);
+    } finally { up.open(); await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('runs of two tasks started together share the daily cap', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('gate');
+    const h = await bootWith(billing);
+    try {
+        // Output at $5 per million tokens: a hold is as large as its run's limit lets it be (within one token).
+        await seed(h, up, { cost: { in_per_mtok: 1, out_per_mtok: 5000 } });
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 100, day_cap_vibes: 150 } })).status, 200);
+        const run = (tok) => request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok, body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person', max_cost_usd: 5 } });
+        const first = run(token('live', ALL));
+        await up.until(1);
+        const second = run(token('live', ALL));   // another task, the same day
+        // The second is admitted with what is left of the day (50 Vibes), then waits at the provider too.
+        await up.until(2);
+        const third = await run(token('live', ALL));
+        assert.strictEqual(third.body.run ? third.body.run.error && third.body.run.error.code : third.body.code, 'ai.day_cap_reached', third.text.slice(0, 300));
+        up.open();
+        await Promise.all([first, second]);
+        const held = billing.calls.filter((c) => c.path === '/internal/credits/holds').map((c) => BigInt(String(c.body.max_nano_usd))).sort((x, y) => (x < y ? -1 : 1));
+        assert.strictEqual(held.length, 2, JSON.stringify(held.map(String)));
+        assert.ok(held[0] + held[1] <= 1500000000n, `within the day's 150 Vibes: ${held.join(' + ')}`);
+        assert.ok(held[0] > 500000000n - 10000000n && held[1] > 1000000000n - 10000000n, `a task's 100 Vibes, then the 50 left of the day: ${held.join(', ')}`);
+    } finally { up.open(); await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('a yes taken back or lowered a moment ago binds the next run, even while the old yes is still cached', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up, { cost: { in_per_mtok: 1, out_per_mtok: 5000 } });
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 100 } })).status, 200);
+        const run = () => request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: token('live', ALL), body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person', max_cost_usd: 5 } });
+        const holdsMade = () => billing.calls.filter((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual((await run()).body.run.status, 'succeeded');   // the yes is now cached for 30 s
+        await h.db.prepare("UPDATE spend_consents SET task_cap_nano = 300000000 WHERE subject = ? AND service = 'live'").run(PERSON);
+        const lowered = await run();
+        assert.strictEqual(lowered.body.run.status, 'succeeded', lowered.text.slice(0, 300));
+        assert.ok(BigInt(String(holdsMade().at(-1).body.max_nano_usd)) <= 300000000n, 'the lowered cap of 30 Vibes');
+        await h.db.prepare("DELETE FROM spend_consents WHERE subject = ? AND service = 'live'").run(PERSON);
+        const before = holdsMade().length;
+        const gone = await run();
+        assert.strictEqual(gone.body.run ? gone.body.run.error && gone.body.run.error.code : gone.body.code, 'ai.spend_not_allowed', gone.text.slice(0, 300));
+        assert.strictEqual(holdsMade().length, before, 'no hold on their Balance');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 

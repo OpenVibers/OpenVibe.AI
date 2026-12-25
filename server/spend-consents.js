@@ -104,6 +104,13 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
      * paid on one token so far, in nano-USD (the charge, counted from the run's cost and the margin, rounded up).
      */
     const MARGIN = 1.05;   // the charge is the cost and a small margin (AI +3 %); counted a little high, never low
+    // 12-24: a run admitted on the yes holds its whole limit (spend_task_holds) until its end replaces the hold with what
+    // it spent, so runs started together share what is left of a cap instead of each being given all of it. A run that
+    // was stopped keeps holding until its own end settles it; a hold whose run ended more than ten minutes ago without
+    // settling it (a crash), or whose run is gone, holds nothing. The hold and its run are stored in one commit.
+    const HOLD_GRACE_MS = 10 * 60 * 1000;
+    const LIVE = "EXISTS (SELECT 1 FROM runs r WHERE r.id = h.run_id AND (r.status IN ('queued', 'running') OR r.finished_at >= ?))";
+    const graceStart = () => new Date(clock.now() - HOLD_GRACE_MS).toISOString();
     /** The task a run token is an attempt of (its registered budget's task_ref), or null. */
     async function taskRefOf(jti) {
         try { const r = await db.prepare('SELECT task_ref FROM run_budgets WHERE jti = ?').get(String(jti)); return (r && r.task_ref) || null; } catch { return null; }
@@ -116,11 +123,13 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
         if (!jti) return 0n;
         const ref = await taskRefOf(jti);
         if (ref && SUBJECT_RE.test(String(subject || ''))) {
-            const row = await db.prepare('SELECT COALESCE(SUM(spent_nano), 0) AS n FROM spend_task_spend WHERE task_ref = ? AND subject = ?').get(ref, String(subject));
+            const row = await db.prepare(`SELECT (SELECT COALESCE(SUM(spent_nano), 0) FROM spend_task_spend WHERE task_ref = ? AND subject = ?)
+                + (SELECT COALESCE(SUM(hold_nano), 0) FROM spend_task_holds h WHERE task_ref = ? AND subject = ? AND ${LIVE}) AS n`).get(ref, String(subject), ref, String(subject), graceStart());
             return row ? BigInt(String(row.n)) : 0n;
         }
-        const row = await db.prepare('SELECT spent_nano FROM spend_task_spend WHERE jti = ?').get(String(jti));
-        return row ? BigInt(String(row.spent_nano)) : 0n;
+        const row = await db.prepare(`SELECT COALESCE((SELECT spent_nano FROM spend_task_spend WHERE jti = ?), 0)
+            + (SELECT COALESCE(SUM(hold_nano), 0) FROM spend_task_holds h WHERE jti = ? AND ${LIVE}) AS n`).get(String(jti), String(jti), graceStart());
+        return row ? BigInt(String(row.n)) : 0n;
     }
     async function addTaskSpend(jti, subject, service, costUsd) {
         const cost = Number(costUsd);
@@ -132,7 +141,13 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
             ON CONFLICT (jti) DO UPDATE SET spent_nano = spend_task_spend.spent_nano + excluded.spent_nano, updated_at = excluded.updated_at`)
             .run(String(jti), subject, String(service || ''), String(nano), now, ref);
         // A token lives two hours: rows older than two days are done with.
-        if (Math.random() < 0.02) await db.prepare("DELETE FROM spend_task_spend WHERE updated_at < now() - interval '2 days'").run().catch(() => {});
+        // Inside a run's commit this is a savepoint, so a cleanup that fails never undoes the run's end.
+        if (Math.random() < 0.02) {
+            await db.tx(async () => {
+                await db.prepare("DELETE FROM spend_task_spend WHERE updated_at < now() - interval '2 days'").run();
+                await db.prepare(`DELETE FROM spend_task_holds h WHERE NOT ${LIVE}`).run(graceStart());
+            }).catch(() => {});
+        }
     }
 
     /**
@@ -143,11 +158,52 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
         if (!SUBJECT_RE.test(String(subject || '')) || !SERVICE_RE.test(String(service || ''))) return 0n;
         const start = new Date(clock.now());
         start.setUTCHours(0, 0, 0, 0);
-        const row = await db.prepare('SELECT COALESCE(SUM(spent_nano), 0) AS n FROM spend_task_spend WHERE subject = ? AND service = ? AND updated_at >= ?').get(subject, service, start.toISOString());
+        const row = await db.prepare(`SELECT (SELECT COALESCE(SUM(spent_nano), 0) FROM spend_task_spend WHERE subject = ? AND service = ? AND updated_at >= ?)
+            + (SELECT COALESCE(SUM(hold_nano), 0) FROM spend_task_holds h WHERE subject = ? AND service = ? AND ${LIVE}) AS n`).get(subject, service, start.toISOString(), subject, service, graceStart());
         return row ? BigInt(String(row.n)) : 0n;
     }
 
-    return { get, list, put, remove, taskSpent, addTaskSpend, daySpent };
+    const taskCapError = (consent) => new AiError(402, 'ai.task_cap_reached', `This task has spent the ${Number(consent.task_cap_nano / NANO_PER_VIBE)} Vibes they allow a task. They can raise it at openvibe.exchange/privacy/spending.`, { cap_vibes: Number(consent.task_cap_nano / NANO_PER_VIBE) });
+    const dayCapError = (consent) => new AiError(402, 'ai.day_cap_reached', `They have spent the ${Number(consent.day_cap_nano / NANO_PER_VIBE)} Vibes they allow this service a day. They can raise it at openvibe.exchange/privacy/spending.`, { cap_vibes: Number(consent.day_cap_nano / NANO_PER_VIBE) });
+
+    /**
+     * Admit a run the yes pays (12-24). Called inside the transaction that stores the run: the task and the person's yes
+     * for the service are locked, the yes and what is spent and held are read again, and the run holds its limit: at most
+     * what is left, at most what it asked (wantNano). Returns the limit; nothing left, or no yes, is a 402. Any failed read
+     * fails the run.
+     */
+    async function admit({ runId, jti, subject, service, wantNano = null }) {
+        if (!runId || !jti || !SUBJECT_RE.test(String(subject || '')) || !SERVICE_RE.test(String(service || ''))) throw new AiError(500, 'run.internal', 'a paid run needs its task and person');
+        const ref = await taskRefOf(jti);
+        // One lock order everywhere: the task, then the person's yes for this service (their day). The yes is read
+        // again under its lock, so a yes taken back or lowered a moment ago binds this run, whatever was cached.
+        await db.prepare("SELECT pg_advisory_xact_lock(hashtext('ai.spend-task'), hashtext(?))").get(ref ? `${ref}\u0001${subject}` : String(jti));
+        const row = await db.prepare('SELECT task_cap_nano, day_cap_nano FROM spend_consents WHERE subject = ? AND service = ? FOR UPDATE').get(subject, service);
+        if (!row) throw new AiError(402, 'ai.spend_not_allowed', 'They no longer let this service spend their Vibes. They can say yes again at openvibe.exchange/privacy/spending.');
+        const consent = { task_cap_nano: BigInt(String(row.task_cap_nano)), day_cap_nano: row.day_cap_nano == null ? null : BigInt(String(row.day_cap_nano)) };
+        let left = consent.task_cap_nano - await taskSpent(jti, subject);
+        if (left <= 0n) throw taskCapError(consent);
+        if (consent.day_cap_nano != null) {
+            const dayLeft = consent.day_cap_nano - await daySpent(subject, service);
+            if (dayLeft <= 0n) throw dayCapError(consent);
+            if (dayLeft < left) left = dayLeft;
+        }
+        const limit = wantNano != null && wantNano < left ? wantNano : left;
+        await db.prepare('INSERT INTO spend_task_holds (run_id, jti, task_ref, subject, service, hold_nano, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+            .run(String(runId), String(jti), ref, subject, String(service || ''), String(limit), new Date(clock.now()).toISOString());
+        return limit;
+    }
+
+    /**
+     * The run ended: its hold becomes what it really spent (nothing, for a run that spent nothing). Once only: a run whose
+     * hold is already settled adds nothing again, unless `held: false` (an answered run stored before holds existed).
+     */
+    async function settle(runId, jti, subject, service, costUsd, { held = true } = {}) {
+        const gone = await db.prepare('DELETE FROM spend_task_holds WHERE run_id = ? RETURNING run_id').all(String(runId));
+        if (gone.length || !held) await addTaskSpend(jti, subject, service, costUsd);
+    }
+
+    return { get, list, put, remove, taskSpent, addTaskSpend, daySpent, admit, settle, taskCapError, dayCapError };
 }
 
 module.exports = { createSpendConsents, SERVICES, NANO_PER_VIBE, DEFAULT_CAP_VIBES, MAX_CAP_VIBES, MAX_DAY_CAP_VIBES };
