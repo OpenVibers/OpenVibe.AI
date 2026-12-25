@@ -179,7 +179,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     app.use(require('./api/exchange').exchangeRouter({ config, db, registry, pool, quotas, env, clock, presets, receipts, auth, log, ownEndpoints, fetchImpl, share, modelSync }));
     if (modelDiscovery) app.use(require('./api/model-spots').modelSpotsRouter({ discovery: modelDiscovery, auth, registry, log }));
     // What is left on each provider account, read live where the provider publishes it (plan §AB.21): the owner's Setup.
-    const providerBalances = require('./providers/balances').createProviderBalances({ registry, fetchImpl, clock, env, log });
+    const providerBalances = require('./providers/balances').createProviderBalances({ registry, creditGrants, vault,
+        estimateMaxAgeMs: 2 * ((config.balance && config.balance.intervalMs) || 60 * 60 * 1000), fetchImpl, clock, env, log });
     app.get('/api/v1/admin/console/provider-balances', auth.requireCap(CAPS.configManage), async (req, res) => {
         try { res.set('Cache-Control', 'no-store').json({ providers: await providerBalances.list() }); }
         catch (err) { sendError(res, err, req.ov, log); }
@@ -363,7 +364,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // The cover kit (server/covers/, 12-11): a cover from a post's screenshots and words, in OpenVibe's house look.
     app.use(require('./covers/routes').coverRoutes({ runs, auth, config, log }));
     // The OpenAI-compatible endpoint (POST /v1/chat/completions, GET /v1/models): runs of ai.complete.
-    app.use(require('./api/routing-preview').routingPreview({ auth, registry, log }));
+    app.use(require('./api/routing-preview').routingPreview({ auth, registry, pool, config, presets, db, log }));
     app.use(require('./api/openai').openaiRouter({ runs, auth, config, registry, presets, receipts, db, log }));
     // The Anthropic-compatible endpoint (POST /v1/messages, GET /v1/models): runs of ai.messages (Codes C3).
     app.use(require('./api/messages').messagesRouter({ runs, auth, config, registry, presets, receipts, db, log }));

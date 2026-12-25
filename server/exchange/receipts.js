@@ -71,7 +71,7 @@ function buildReceipt({ run, explain = null, usage = {}, price = null, privacy =
     }
     const tokens = {
         tokens_in: int(usage.input),
-        tokens_out: int(usage.output),
+        tokens_out: Math.max(0, int(usage.output) - int(usage.reasoning)),
         tokens_cached: int(usage.cached),
         tokens_cache_write: int(usage.cache_write),
         tokens_reasoning: int(usage.reasoning),
@@ -136,6 +136,7 @@ function compact(receipt) {
         community: offer.community || null,
         price: { in: receipt.price && receipt.price.in_per_mtok, out: receipt.price && receipt.price.out_per_mtok, cached: receipt.price && receipt.price.cached_per_mtok },
         tokens: { in: receipt.usage && receipt.usage.tokens_in, out: receipt.usage && receipt.usage.tokens_out, cached: receipt.usage && receipt.usage.tokens_cached,
+            ...(receipt.usage?.tokens_reasoning ? { reasoning: receipt.usage.tokens_reasoning } : {}),
             ...(receipt.usage && receipt.usage.characters ? { characters: receipt.usage.characters } : {}) },
         cost_usd: receipt.cost_usd,
         fee_usd: receipt.fee_usd,
