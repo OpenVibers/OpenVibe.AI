@@ -356,27 +356,11 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             const providers = new Map((await registry.listProviders()).map(p => [p.key, p]));
             const rows = await registry.listModels();
             const offers = [];
+            const firstParty = Boolean(ctx && ctx.requesterType === 'service');
+            const wantedType = base.capability === 'embed' ? 'embedding' : base.capability === 'image' ? 'image' : 'chat';
             for (const [group, entry] of entries.entries()) {
-                const dynamic = ['openvibe', 'openvibe/auto'].includes(entry.model);
-                for (const row of rows) {
-                    const provider = providers.get(row.provider_key);
-                    if (!provider || row.status !== 'active' || provider.status !== 'active') continue;
-                    const wantedType = base.capability === 'embed' ? 'embedding' : base.capability === 'image' ? 'image' : 'chat';
-                    if (row.type !== wantedType && !(wantedType === 'chat' && row.type === 'vision')) continue;
-                    // OpenVibe's own services (Blog's covers, Live's pictures) use a provider inside our products: first-party use,
-                    // not resale, as accessOffered says for the native routes (12-11: Blog's covers through this compatible route
-                    // were refused every image offer, "No requested model is available"; Codex's terms review of the image hosts
-                    // found them RESTRICTED: first-party use only). An outside caller still gets only what the network may resell.
-                    const firstParty = ctx && ctx.requesterType === 'service';
-                    if ((!firstParty && !modelCatalog.managedAccessAllowed(provider)) || provider.metadata?.hidden || provider.metadata?.synthetic) continue;
-                    // A listed id routes in every form the lists show it (12-07: /v1/models listed gemini/gemma-4-26b-a4b-it, the
-                    // provider's own key and model, and asking for it answered 404 because only the canonical id matched).
-                    if (!dynamic && ![require('../exchange/catalog').canonicalOf(row, provider), row.metadata?.id, `${row.provider_key}/${row.model_key}`].includes(entry.model)) continue;
-                    if (row.metadata?.hidden || row.metadata?.synthetic || row.metadata?.restricted || row.metadata?.byok) continue;
-                    const access = row.provider_access || row.metadata?.provider_access;
-                    if (access === 'CUSTOMER_BYOK' || (access === 'RESTRICTED' && !firstParty)) continue;
-                    offers.push({ provider: row.provider_key, model: row.model_key, group, variant: entry.variant });
-                }
+                for (const o of routing.eligibleOffers({ rows, providers, model: entry.model, wantedType, firstParty }))
+                    offers.push({ provider: o.provider, model: o.model, group, variant: entry.variant, requested: entry.model });
             }
             if (!offers.length) throw new AiError(404, 'ai.model_not_found', 'No requested model is available');
             return { route: base, selection: { kind: 'compat', offers, policy } };
