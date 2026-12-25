@@ -485,13 +485,71 @@ t.test('a cancelled run of the ordinary path does not make its waiting item "can
         assert.ok(ran.body && ran.body.run && ran.body.run.id, ran.text);
         const runId = ran.body.run.id;
         await h.db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled' WHERE id = ?").run(runId);
-        // What runItem and release() write for it: the item waits again with that run's id, to be tried again.
+        // An ordinary item that waits again with its run's id (a refused route or a restart, see settleItem).
         await h.db.prepare("UPDATE batch_items SET status = 'waiting', run_id = ?, error_code = 'run.cancelled' WHERE batch_id = ?").run(runId, id);
         assert.strictEqual(await h.batches.closeCancelledRuns(), 0, 'its work was sent: it is not closed as never sent');
         const item = await h.db.prepare('SELECT * FROM batch_items WHERE batch_id = ?').get(id);
         assert.strictEqual(item.status, 'waiting', 'it waits to be tried again, as before');
         assert.doesNotMatch(String(item.reason || ''), /not charged/i, 'and nobody is told it was not charged');
     } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a slow ordinary run the worker still checks is left to that check when it is cancelled, never called unsent', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const tok = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+        const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: ['a slow ordinary prompt'], model: MODEL } });
+        assert.strictEqual(made.status, 201, made.text);
+        const id = made.body.batch.id;
+        // runItem's run outlasted one wait: the item is 'running' with its run and run_check, and the owner cancels the run.
+        // Its class is 'batch' and it has no queue row, so only run_check says the worker owns it.
+        const ran = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok, body: { workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'a slow ordinary prompt' }] } } });
+        assert.ok(ran.body && ran.body.run && ran.body.run.id, ran.text);
+        const runId = ran.body.run.id;
+        await h.db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', latency_class = 'batch' WHERE id = ?").run(runId);
+        await h.db.prepare("UPDATE batch_items SET status = 'running', run_id = ?, run_check = true, capacity = 'low-cost' WHERE batch_id = ?").run(runId, id);
+        assert.strictEqual(await h.batches.closeCancelledRuns(), 0, 'the sweep leaves it to the worker\'s check');
+        const pass = await h.batches.runOnce();
+        assert.ok(pass.checked && pass.checked.length === 1, JSON.stringify(pass));
+        const item = await h.db.prepare('SELECT * FROM batch_items WHERE batch_id = ?').get(id);
+        assert.strictEqual(item.status, 'failed', 'the check writes the run\'s own outcome onto it');
+        assert.strictEqual(item.run_check, false);
+        assert.doesNotMatch(String(item.reason || ''), /not charged/i, 'and nobody is told it was never sent');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a cancel after the claim and before the native send gives the provider nothing', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, {
+        AI_CREDITS: '1', USAGE_SAMPLES: 'off',
+        OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai',
+    });
+    try {
+        const ULID = '01JAB2C3D4E5F6G7H8J9K0MNPQ';
+        const PRJ = `prj_${ULID}`;
+        const appTok = token('app', ['ai.app.run'], { sub: `app:app_${ULID}`, actorType: 'app', ns: [PRJ, `app.${PRJ}.*`], extra: { project_id: PRJ, env: 'production' } });
+        const res = await request(h.base, 'POST', '/api/v1/batches', { tok: appTok, body: { items: [{ prompt: 'a customer prompt' }], model: MODEL } });
+        assert.strictEqual(res.status, 201, res.text);
+        const batchId = res.body.batch.id;
+        // The worker has claimed the item and looks its model up when the owner cancels the batch.
+        const listModels = h.registry.listModels;
+        h.registry.listModels = async (...args) => {
+            h.registry.listModels = listModels;
+            const c = await request(h.base, 'POST', `/api/v1/batches/${batchId}/cancel`, { tok: appTok });
+            assert.strictEqual(c.status, 200, c.text);
+            return listModels.apply(h.registry, args);
+        };
+        const run = await h.batches.runOnce();
+        assert.notStrictEqual(run.queued, true, JSON.stringify(run));
+        const item = await h.db.prepare('SELECT * FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.strictEqual(item.status, 'cancelled', JSON.stringify(item));
+        assert.strictEqual(item.run_id, null, 'no run was made');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM batch_queue').get()).n, 0, 'nothing waits for the provider');
+        assert.strictEqual((await h.db.prepare('SELECT status FROM batches WHERE id = ?').get(batchId)).status, 'cancelled');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
 /** A small fake Billing: the hold and the settle, and what they were told. */
