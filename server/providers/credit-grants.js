@@ -42,6 +42,7 @@ function cycleOf(day, now) {
 }
 const planGrantKey = (planId, cycleStart) => `plan:${planId}:${new Date(cycleStart).toISOString().slice(0, 10)}`;
 const isPlanGrant = (g) => /^plan:\d+:/.test(String(g && g.applies_to || ''));
+const planIdOf = (g) => Number(/^plan:(\d+):/.exec(String(g.applies_to))[1]);
 const round2 = (n) => Math.round(n * 100) / 100;
 
 function allocate(grants, spentUsd, now = Date.now()) { const { promotional, purchased } = allocateDetailed(grants, spentUsd, now); return { promotional, purchased }; }
@@ -49,7 +50,8 @@ function allocate(grants, spentUsd, now = Date.now()) { const { promotional, pur
 function createCreditGrants({ db, env = process.env, fetchImpl = globalThis.fetch, clock = { now: () => Date.now() } }) {
     const latest = new Map();
     let running = null;
-    const list = async (provider = 'anthropic') => db.prepare('SELECT id, provider_key, kind, amount_usd, as_of, expires_at, applies_to, received_at, remaining_as_of_usd, remaining_as_of FROM provider_credit_grants WHERE provider_key = ? ORDER BY as_of DESC, id DESC').all(provider);
+    let queued = null;
+    const list = async (provider = 'anthropic') => db.prepare('SELECT id, provider_key, kind, amount_usd, as_of, expires_at, applies_to, received_at, remaining_as_of_usd, remaining_as_of, created_at FROM provider_credit_grants WHERE provider_key = ? ORDER BY as_of DESC, id DESC').all(provider);
     async function add(grant) {
         const { provider_key = 'anthropic', kind, amount_usd, as_of, expires_at = null, applies_to = null, received_at = as_of, remaining_as_of_usd = amount_usd, remaining_as_of = as_of } = grant || {};
         if (!['purchased', 'promotional'].includes(kind) || !Number.isFinite(Number(amount_usd)) || Number(amount_usd) < 0 || !as_of || Number.isNaN(Date.parse(as_of))) throw new TypeError('grant requires kind, nonnegative amount_usd, and as_of');
@@ -181,8 +183,35 @@ function createCreditGrants({ db, env = process.env, fetchImpl = globalThis.fetc
         const r = await db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS spent FROM requests WHERE provider_key = ? AND status = 'ok' AND created_at >= ?").get(provider, new Date(since).toISOString());
         return { usd: Number(r && r.spent) || 0, source: "OpenVibe's own metering" };
     }
+    /**
+     * When OpenVibe first heard of the credits an estimate still counts: the earliest record of an unexpired grant, or of
+     * the plan behind an unexpired plan grant (its cycle's grant is made later, but the plan was recorded then). The
+     * balance page shows an estimate only when this is after the account's key was linked, so credits recorded for a
+     * former account never pass for this one's. null when nothing counts or a record time is missing.
+     */
+    async function recordedAt(provider, grants, now) {
+        const live = grants.filter((g) => !g.expires_at || Date.parse(g.expires_at) > now);
+        if (!live.length) return null;
+        const planIds = [...new Set(live.filter(isPlanGrant).map(planIdOf))];
+        const planAt = new Map();
+        if (planIds.length) {
+            for (const p of await listPlans(provider)) if (p && planIds.includes(Number(p.id))) planAt.set(Number(p.id), p.created_at);
+        }
+        let first = Infinity;
+        for (const g of live) {
+            const at = Date.parse(isPlanGrant(g) ? planAt.get(planIdOf(g)) : g.created_at);
+            if (!Number.isFinite(at)) return null;
+            first = Math.min(first, at);
+        }
+        return new Date(first).toISOString();
+    }
     async function poll() {
-        if (running) return running;
+        // A refresh asked for while one runs (a credit just recorded, a key just linked) gets a run of its own after it:
+        // the running one read the credits before the change, so its answer is not this caller's.
+        if (running) {
+            if (!queued) queued = running.catch(() => null).then(() => { queued = null; return poll(); });
+            return queued;
+        }
         running = (async () => {
             await materialize().catch(() => null);
             const now = clock.now();
@@ -204,7 +233,7 @@ function createCreditGrants({ db, env = process.env, fetchImpl = globalThis.fetc
                 const spentResult = others.length ? await spend(provider, others) : { usd: 0, source: "OpenVibe's own metering" };
                 const balances = allocateDetailed(others, Math.max(0, spentResult.usd - absorbed), now);
                 const planLeft = plans.reduce((a, p) => a + p.remaining_usd, 0);
-                latest.set(provider, { ...balances, promotional: balances.promotional + planLeft, plans, grants, preference: await preference(provider), spent_usd: spentResult.usd + absorbed, source: spentResult.source, at: now });
+                latest.set(provider, { ...balances, promotional: balances.promotional + planLeft, plans, grants, preference: await preference(provider), spent_usd: spentResult.usd + absorbed, source: spentResult.source, at: now, recorded_at: await recordedAt(provider, grants, now) });
             }
             return values();
         })().finally(() => { running = null; });
