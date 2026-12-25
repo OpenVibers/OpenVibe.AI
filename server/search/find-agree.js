@@ -14,7 +14,8 @@
  *   4. A value is `confirmed` by the maker's or the shop's own site saying all of it, or by `agree` separate voices that do (2 unless asked);
  *      else it is `reported`. A value that is not a whole fact itself (a price without its currency, an hour without its
  *      zone) is never confirmed, however many pages give it. When pages give different values every one is kept, the best supported first; a vague one
- *      ("39,600", "December 21") joins the exact one it fits, and never two that contradict each other.
+ *      ("39,600", "December 21") joins the exact one it fits, and never two that contradict each other. Prices in two
+ *      currencies are two facts, not a dispute; an amount whose currency no page tells is one more, marked unknown.
  */
 const { siteOf, words } = require('./fusion');
 
@@ -107,10 +108,10 @@ function same(type, a, b) {
  * without its currency, a day without its hour); whole is false when a part of it is the model's reading, not the page's.
  * Text is judged by the model alone: a Japanese page and an English value.
  */
-function support(type, v, { title = '', text = '', url = '', published = null } = {}) {
+function support(type, v, { title = '', text = '', url = '', published = null } = {}, field = null) {
     if (type === 'text') return { value: v, whole: true };
     const page = `${title || ''}\n${text || ''}`;
-    if (type === 'number' || type === 'money') return supportAmount(type, v, page);
+    if (type === 'number' || type === 'money') return supportAmount(type, v, page, { earlier: Boolean(field && field.earlier), url });
     if (type === 'date') return supportDate(v, page, published);
     if (type === 'url') {
         const said = [url, ...(page.match(/(?:https?:\/\/)?(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}(?::\d+)?(?:[/?][^\s"'<>）)\]]*)?/giu) || [])]
@@ -129,6 +130,32 @@ function piecesOf(text) {
     for (const [run] of t.matchAll(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]{2,}/gu)) for (let i = 0; i + 2 <= run.length; i++) out.add(run.slice(i, i + 2));
     return out;
 }
+const RUN = /\p{N}+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]+|\p{L}+/gu;
+const NOT_A_NAME = new Set(['the', 'an', 'and', 'or', 'of', 'by', 'for', 'with', 'new', 'de', 'la', 'le', 'el', 'und', 'der', 'die']);
+/** A name's pieces in order: its words and numbers, two-letter pieces where a script writes no spaces ("6-inch" is 6, inch). */
+function namePieces(text) {
+    const out = [];
+    for (const [w] of plain(String(text || '').slice(0, 8000)).matchAll(RUN)) {
+        if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u.test(w)) for (let i = 0; i + 2 <= Math.max(2, w.length); i++) out.push(w.slice(i, i + 2));
+        else if ((/\d/.test(w) || w.length > 1) && !NOT_A_NAME.has(w)) out.push(w);
+    }
+    return out;
+}
+/**
+ * Whether what was given (a page's words, what a photo shows, the asker's words) names a thing: at least half of its own
+ * name (not its maker's) is there, and none of its numbers meets another one in the same place ("Air Max 90" is not named
+ * by "Air Max 1"; "Moc Toe Mid" is not by a post that only says "timberland"; "6-inch Premium Waterproof Boots" is not by
+ * one about the Sonic × Timberland 6-inch boot).
+ */
+function namedBy(name, maker, given) {
+    const theirs = new Set(namePieces(maker)), all = namePieces(name), there = namePieces(given), has = new Set(there);
+    const own = [...new Set(all)].filter((w) => !theirs.has(w));
+    if (!own.length) return false;
+    const after = (w) => new Set(there.flatMap((x, i) => (x === w && i + 1 < there.length ? [there[i + 1]] : [])));
+    const clash = all.some((w, i) => /^\d+$/.test(w) && !has.has(w) && i > 0 && [...after(all[i - 1])].some((x) => /^\d+$/.test(x)));
+    return !clash && own.filter((w) => has.has(w)).length * 2 >= own.length;
+}
+
 /** The voices among pages: one per site, and pages that carry the same text are one voice wherever they are. */
 function voices(numbers, sources) {
     const kept = [];
@@ -175,9 +202,10 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
             try {
                 const v = read(field.type, row.value);
                 for (const n of v ? new Set(Array.isArray(row.cited) ? row.cited : []) : []) {
-                    const s = Number.isInteger(n) && sources[n - 1] && support(field.type, v, sources[n - 1]);
-                    // part: the page carries only a piece of the value (the amount without its currency, the hour without its zone).
-                    if (s) { said.push({ v: s.value, n, whole: s.whole, part: s.value !== v, unit: s.unit || '' }); any = true; }
+                    const s = Number.isInteger(n) && sources[n - 1] && support(field.type, v, sources[n - 1], field);
+                    // part: the page carries only a piece of the value (the amount without its currency, the hour without its zone);
+                    // told: it carries more (the currency the model left out), and speaks for that.
+                    if (s) { said.push({ v: s.value, n, whole: s.whole, part: s.value !== v && !s.told, unit: s.unit || '' }); any = true; }
                 }
             } catch { /* counted below */ }
             if (!any) dropped++;
@@ -208,14 +236,49 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
         if (!shaped.length) continue;
         if (field.many) for (const x of shaped) facts.push({ field: field.name, ...clean(x) });
         else {
-            // One that fits several of the others (39,600 beside two currencies) is no answer of its own.
-            const [first, ...more] = shaped, rest = more.filter((x) => !x.vague);
-            // Two answers with the same standing: neither is confirmed over the other.
-            const tie = rest.length && Boolean(rest[0].official) === Boolean(first.official) && rest[0].n === first.n;
-            facts.push({ field: field.name, ...clean(first), ...(tie ? { status: 'disputed' } : {}), ...(rest.length ? { others: rest.map(clean) } : {}) });
+            // Prices in two currencies are two facts, never a dispute: each currency is answered on its own, and amounts whose
+            // currency no page tells are one more, which says so. One that fits several of the others (39,600 beside two
+            // currencies) is no answer of its own.
+            const money = field.type === 'money', kept = money ? shaped.filter((x) => !x.vague) : shaped;
+            const lists = money ? [...new Set(kept.map((x) => x.value.currency))].map((c) => kept.filter((x) => x.value.currency === c)) : [kept];
+            for (const [first, ...more] of lists) {
+                const rest = more.filter((x) => !x.vague);
+                // Two answers with the same standing: neither is confirmed over the other.
+                const tie = rest.length && Boolean(rest[0].official) === Boolean(first.official) && rest[0].n === first.n;
+                facts.push({ field: field.name, ...clean(first), ...(tie ? { status: 'disputed' } : {}), ...(rest.length ? { others: rest.map(clean) } : {}), ...(money && !first.value.currency ? { unknown: ['currency'] } : {}) });
+            }
         }
     }
     return { facts, dropped };
 }
 
-module.exports = { read, same, support, carries, complete, voices, ownSite, agreeOn, numberOf, moneyOf, dateOf };
+/**
+ * Whether the pages are about the thing at all. A text value is the model's reading and no page is checked for it, so
+ * a thing stands only when a page the model cites for it names it (half of its name's words, on that page), or writes one
+ * of its numbers, prices, days, codes or addresses whole in its own words. Not by being at that address (the link given is
+ * no proof of what it shows), and not by a bare number where the value is a price ("bake at 250 degrees" is no US$250).
+ * A page about something else names nothing. rows: what the model says of the thing, [{ field, value, cited }].
+ */
+function aboutIt(name, rows, { fields, sources, cited = [] }) {
+    const want = [...piecesOf(name)];
+    const named = want.length && [...new Set(cited)].some((n) => {
+        const have = Number.isInteger(n) && sources[n - 1] ? piecesOf(`${sources[n - 1].title || ''}\n${sources[n - 1].text || ''}`) : new Set();
+        return want.filter((w) => have.has(w)).length * 2 >= want.length;
+    });
+    if (named) return true;
+    const checked = new Map(fields.filter((f) => f.type !== 'text').map((f) => [f.name, f]));
+    return (Array.isArray(rows) ? rows : []).some((row) => {
+        const field = row && checked.get(row.field);
+        if (!field) return false;
+        try {
+            const v = read(field.type, row.value);
+            return Boolean(v) && [...new Set(Array.isArray(row.cited) ? row.cited : [])].some((n) => {
+                const page = Number.isInteger(n) && sources[n - 1];
+                const s = page && support(field.type, v, { title: page.title, text: page.text, published: page.published }, field);
+                return Boolean(s && s.whole && (field.type !== 'money' || s.marked));
+            });
+        } catch { return false; }
+    });
+}
+
+module.exports = { read, same, support, carries, complete, voices, ownSite, agreeOn, aboutIt, namedBy, numberOf, moneyOf, dateOf };
