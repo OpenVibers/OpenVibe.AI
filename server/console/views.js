@@ -9,6 +9,7 @@
  * user info and query string. Run inputs and outputs arrive already bounded by queries.preview.
  */
 const social = require('openvibe-shared/social');
+const { minifyCss } = require('openvibe-shared/minify');
 const crypto = require('crypto');
 
 class Raw { constructor(s) { this.s = s; } }
@@ -25,7 +26,7 @@ function html(strings, ...vals) {
     return new Raw(out);
 }
 
-const CSS = `
+const CSS_SOURCE = `
 :root{color-scheme:light dark;--bg:#f6f7f9;--fg:#15181d;--muted:#555e6c;--card:#fff;--line:#d5dae2;--accent:#1f5fd6;--on-accent:#fff;--ok:#11703b;--bad:#b3261e;--warn:#7a4f00;--warnbg:#fff4d6}
 @media (prefers-color-scheme:dark){:root{--bg:#101318;--fg:#e8ebf0;--muted:#a3adbb;--card:#171b22;--line:#2d3440;--accent:#8ab2ff;--on-accent:#0b1220;--ok:#5fd394;--bad:#ff8a80;--warn:#ffcf66;--warnbg:#3a2e0b}}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow-wrap:anywhere}
@@ -69,6 +70,18 @@ details{margin:6px 0 12px}summary{cursor:pointer;color:var(--accent)}
 .pager{display:flex;gap:14px;flex-wrap:wrap;margin:0 0 14px}.m0{margin:0}.mt{margin:10px 0 0}
 @media (max-width:600px){.who{margin-left:0}h1{font-size:20px}}
 `;
+/**
+ * The stylesheet as every console page and run receipt sends it: minified once at load by openvibe-shared/minify
+ * (clean-css level 1, which never moves or merges rules). It fails open: a minifier error, or an output that is empty
+ * or no smaller, keeps the source as written. The CSP hash is taken over exactly what is sent.
+ */
+function minifiedCss(source, minify = minifyCss) {
+    try {
+        const out = String(minify(source) || '');
+        return out && out.length < source.length ? out : source;
+    } catch { return source; }
+}
+const CSS = minifiedCss(CSS_SOURCE);
 const CSS_HASH = `sha256-${crypto.createHash('sha256').update(CSS).digest('base64')}`;
 // script-src/connect-src: only Cloudflare Web Analytics, whose beacon Cloudflare injects at the edge on this zone.
 const CSP = `default-src 'none'; style-src '${CSS_HASH}'; img-src 'self'; script-src https://static.cloudflareinsights.com; connect-src https://cloudflareinsights.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`;
@@ -133,6 +146,8 @@ function healthText(h, { breaker = {}, now = Date.now() } = {}) {
     const st = (h && h.state) || 'closed';
     if (st === 'closed') return { text: h && h.consecutive_failures ? `Working (${h.consecutive_failures} error${h.consecutive_failures === 1 ? '' : 's'} in a row so far)` : 'Working', cls: 'ok' };
     if (st === 'half_open') return { text: 'Testing again: the next request tries it once', cls: 'warn' };
+    // The provider named the date the key works again (a usage limit): say that date, not a time of day.
+    if (h.paused_until) return { text: `Paused: the provider stopped this key until ${h.paused_until.slice(0, 16).replace('T', ' ')} UTC; tries it once then`, cls: 'bad' };
     const cooldown = h.exhausted_at ? Number(breaker.exhaustedCooldownMs || 900000) : Number(breaker.cooldownMs || 30000);
     const at = h.retry_at ? new Date(Number(h.retry_at)) : h.opened_at ? new Date(Number(h.opened_at) + cooldown) : null;
     const hhmm = at && Number.isFinite(at.getTime()) ? `${at.toISOString().slice(11, 16)} UTC` : 'soon';
@@ -903,4 +918,4 @@ function allowance(cards) {
 /** The price and latency cells, as plain HTML strings for the public /stats page (server/home.js renderStats). */
 const statsFormat = { ms, rate, price: (cards) => render(price(cards)), allowance: (cards) => render(allowance(cards)) };
 
-module.exports = { CSP, html, esc, safeUrl, statsFormat, healthText, queueText, GLOSSARY, pages: { signIn, message, overview, providers, providerNew, definitions, definition, runs, run, runReceipt, quotas, usage, cache, abuse: abusePage, audit, exchange, gpus, pricebook, glossary } };
+module.exports = { CSP, CSS, CSS_SOURCE, minifiedCss, html, esc, safeUrl, statsFormat, healthText, queueText, GLOSSARY, pages: { signIn, message, overview, providers, providerNew, definitions, definition, runs, run, runReceipt, quotas, usage, cache, abuse: abusePage, audit, exchange, gpus, pricebook, glossary } };

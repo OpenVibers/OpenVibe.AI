@@ -17,7 +17,7 @@
  * The class is pure and derived from the status and the provider's own error code/message. The body is
  * never stored: only the class (and the provider's short message) rides the request log and the circuit.
  */
-const { insufficientBalance, retryable } = require('./common');
+const { insufficientBalance, limitUntil, retryable } = require('./common');
 
 const CLASSES = Object.freeze(['balance', 'auth', 'rate_limit', 'transient', 'request', 'gone']);
 
@@ -47,7 +47,9 @@ function classifyFailure(err) {
 
     // Balance first: several providers say it with a 403 or 429, which would otherwise read as auth or
     // ordinary capacity. The helper also knows DeepSeek's 402 and OpenAI's `insufficient_quota`.
-    if (insufficientBalance(err)) return { class: 'balance', code, status, message };
+    // A spend or usage limit with the date access comes back (Anthropic's "regain access on …") is the same state: `until`
+    // carries that date, and the circuit stays open until it (server/providers/index.js recordFailure).
+    if (insufficientBalance(err)) return { class: 'balance', code, status, message, until: limitUntil(err) };
 
     if (status === 401 || status === 403) return { class: 'auth', code, status, message };
     // A streamed error can lose the HTTP status; the provider's own words still say what happened.
@@ -82,18 +84,49 @@ function reasonForClass(failureClass) {
 const iso = (ms) => (Number.isFinite(Number(ms)) && Number(ms) > 0 ? new Date(Number(ms)).toISOString() : null);
 
 /**
+ * When an open balance circuit holds for the date the provider named ("You will regain access on 2027-01-01 at 00:00
+ * UTC"), that moment in ms, else null. Read from the provider's own words the circuit kept (last_error), so it needs no
+ * new column and survives a restart.
+ */
+function pausedUntil(circuit, now = Date.now()) {
+    if (!circuit || circuit.state !== 'open' || !(Number(circuit.retry_at) > now)) return null;
+    const failureClass = circuit.failure_class || (circuit.exhausted_at ? 'balance' : null);
+    if (failureClass !== 'balance' || circuit.retry_at == null) return null;
+    // The pause holds for the provider's own date (or the 45-day ceiling below it); a date already past when it was said
+    // left a pause of our own choosing, which is not the provider's date and is not shown as one.
+    const named = limitUntil({ message: String(circuit.last_error || '') });
+    if (named == null || named < Number(circuit.retry_at)) return null;
+    return Number(circuit.retry_at);
+}
+
+/**
+ * Whether a circuit is open for the provider's usage limit (its last words name the date access comes back), whether
+ * that date is still ahead or has passed. Such a limit stops the key, so it holds for every model of the provider.
+ */
+function datedLimit(circuit) {
+    if (!circuit || circuit.state === 'closed') return false;
+    const failureClass = circuit.failure_class || (circuit.exhausted_at ? 'balance' : null);
+    return failureClass === 'balance' && limitUntil({ message: String(circuit.last_error || '') }) != null;
+}
+
+/** A moment in plain words: "2027-01-01 00:00 UTC". */
+const whenOf = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+
+/**
  * A circuit's status, before the measured error rate is folded in. An open circuit is down; a
  * half-open one is degraded, because the next real request may probe it and it is not yet serving
  * normally (the same mapping the placement states use).
  */
-function circuitStatus(circuit) {
+function circuitStatus(circuit, now = Date.now()) {
     if (!circuit || (circuit.state !== 'open' && circuit.state !== 'half_open')) return null;
     const failureClass = circuit.failure_class || (circuit.exhausted_at ? 'balance' : null);
+    const until = pausedUntil(circuit, now);
     return {
         status: circuit.state === 'open' ? 'down' : 'degraded',
-        status_reason: circuit.status_reason || reasonForClass(failureClass),
+        status_reason: until ? `paused by the provider until ${whenOf(until)}` : (circuit.status_reason || reasonForClass(failureClass)),
         status_since: iso(circuit.opened_at || circuit.status_since),
         status_class: failureClass,
+        ...(until ? { paused_until: iso(until) } : {}),
     };
 }
 
@@ -106,8 +139,8 @@ function circuitStatus(circuit) {
  *
  * `measured` is { requests, failures, first_error, first_balance, first_auth, last_ok } from the request log.
  */
-function offerStatus({ circuit = null, measured = null } = {}) {
-    const down = circuitStatus(circuit);
+function offerStatus({ circuit = null, measured = null, now = Date.now() } = {}) {
+    const down = circuitStatus(circuit, now);
     if (down) return down;
     const requests = Number(measured && measured.requests) || 0;
     const failures = Number(measured && measured.failures) || 0;
@@ -123,4 +156,4 @@ function offerStatus({ circuit = null, measured = null } = {}) {
     return { status: 'up', status_reason: null, status_since: null, status_class: null };
 }
 
-module.exports = { CLASSES, classifyFailure, detailOf, reasonForClass, circuitStatus, offerStatus, iso };
+module.exports = { CLASSES, classifyFailure, detailOf, reasonForClass, circuitStatus, offerStatus, pausedUntil, datedLimit, whenOf, iso };
