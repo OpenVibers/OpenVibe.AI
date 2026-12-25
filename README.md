@@ -1184,6 +1184,6 @@ The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, pro
 
 <!-- versions:start -->
 - openvibe-contracts: v0.499.0
-- openvibe-sdk: v0.247.0
-- openvibe-shared: v4.522.0
+- openvibe-sdk: v0.248.0
+- openvibe-shared: v4.523.0
 <!-- versions:end -->

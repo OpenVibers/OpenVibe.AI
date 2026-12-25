@@ -16,6 +16,7 @@
  * Structured output steps down json_schema -> json_object -> prose for gateways that lack it
  * (Live's behaviour); prose JSON is repaired by the engine.
  */
+const textStatus = require('./text-status');
 const fs = require('fs');
 const path = require('path');
 const { unreachable, AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction } = require('./common');
@@ -203,7 +204,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 const text = withoutThoughts(msg && typeof msg.content === 'string' ? msg.content : '').trim();
                 const finish = j.choices && j.choices[0] && j.choices[0].finish_reason;
                 // A hard limit was paid for once: no second ask with more room (the pool's next offer answers instead).
-                if (!text && (isReasoningModel(req.model) || thinksInMaxTokens(req.model)) && !req.thinkRoom && !hardLimit(req)) {
+                if (req.retryEmpty !== false && !text && (isReasoningModel(req.model) || thinksInMaxTokens(req.model)) && !req.thinkRoom && !hardLimit(req)) {
                     // Nothing to show: say why once, then give the model room to finish its thinking and answer.
                     const reasoning = (j.usage && j.usage.completion_tokens_details && j.usage.completion_tokens_details.reasoning_tokens) || 0;
                     emptyLog(`[ai] ${req.model}: an empty answer (finish ${finish || '?'}, ${reasoning} reasoning of ${(j.usage && j.usage.completion_tokens) || 0} completion tokens); trying once with more room`);
@@ -211,7 +212,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                     if (finish === 'length' || reasoning > 0) return usageParser.withFirst(usageParser.openAiCompatibleUsage(j.usage || {}, { baseUrl }), () => chat({ ...req, thinkRoom: REASONING_HEADROOM * 3, retryEffort: 'low' }));
                 }
                 if (refused && jsonMode !== 'strict' && jsonMode !== 'schema' && req.model && noSchema.size < 500) noSchema.set(fallbackKey, jsonMode);
-                return { text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, finishReason: finish, model: j.model || req.model, serviceTier: j.service_tier || null, usage: usageParser.openAiCompatibleUsage(j.usage || {}, { baseUrl }) };
+                return { ...textStatus.openAi(j.choices?.[0]), text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, finishReason: finish, model: j.model || req.model, serviceTier: j.service_tier || null, usage: usageParser.openAiCompatibleUsage(j.usage || {}, { baseUrl }) };
             } catch (e) {
                 // Gateways without structured-output support: schema -> json_object -> prose.
                 if (e instanceof ProviderError && e.status === 400 && jsonMode && /response_format|json_schema|schema|strict/i.test(e.message)) {
