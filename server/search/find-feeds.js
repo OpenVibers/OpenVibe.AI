@@ -29,6 +29,7 @@ const EVENT_TYPES = ['new', 'changed', 'ending'];
 const MAX_SOURCES = 10;
 const iso = (ms) => new Date(ms).toISOString();
 const parse = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
+const has = (o, k) => typeof k === 'string' && Object.prototype.hasOwnProperty.call(o, k);   // never an inherited name (constructor, toString)
 
 /** A feed's facts, checked: { fields, key, ends }. */
 function feedOf(b) {
@@ -37,13 +38,13 @@ function feedOf(b) {
     const fields = {};
     for (const [name, spec] of Object.entries(f)) {
         if (!FIELD.test(name)) throw invalid(`field "${String(name).slice(0, 40)}" must be lowercase letters, digits and _`);
-        if (!spec || !TYPES[spec.type]) throw invalid(`field ${name}: type must be one of ${Object.keys(TYPES).join(', ')}`);
+        if (!spec || !has(TYPES, spec.type)) throw invalid(`field ${name}: type must be one of ${Object.keys(TYPES).join(', ')}`);
         if (spec.description != null && (typeof spec.description !== 'string' || spec.description.length > 160)) throw invalid(`field ${name}: description must be at most 160 characters`);
         fields[name] = { type: spec.type, ...(spec.description ? { description: spec.description.trim() } : {}) };
     }
     const key = Array.isArray(b.key) ? b.key : [b.key];
-    if (!key.length || key.length > 3 || key.some((k) => !fields[k] || fields[k].type === 'yes_no')) throw invalid('key must be 1–3 of the fields (not yes_no): the facts that say which thing it is');
-    if (b.ends != null && (!fields[b.ends] || fields[b.ends].type !== 'date')) throw invalid('ends must be one of the date fields');
+    if (!key.length || key.length > 3 || key.some((k) => !has(fields, k) || fields[k].type === 'yes_no')) throw invalid('key must be 1–3 of the fields (not yes_no): the facts that say which thing it is');
+    if (b.ends != null && (!has(fields, b.ends) || fields[b.ends].type !== 'date')) throw invalid('ends must be one of the date fields');
     return { fields, key: [...new Set(key)], ends: b.ends || null };
 }
 
@@ -98,8 +99,11 @@ function keyOf(feed, facts) {
  * server/exchange/webhooks.js), only once its transaction has committed, so an event that was rolled back is never sent.
  * The feed is read again right before each send: one deleted while its run searched sends nothing. A send that fails is
  * logged and does not undo the record; the event stays readable at GET …/:id/events.
+ *
+ * An event's time is when it was written (now()), not when its run started: a slow run that overlaps a faster one writes
+ * after it, and a reader of GET …/:id/events?since= that has seen the faster run's events still gets the slower run's.
  */
-async function absorb(db, m, results, runId, at, { webhooks = null, log = console } = {}) {
+async function absorb(db, m, results, runId, at, { webhooks = null, log = console, now = () => at } = {}) {
     const feed = parse(m.feed);
     const groups = new Map();
     for (const r of results || []) {
@@ -111,7 +115,7 @@ async function absorb(db, m, results, runId, at, { webhooks = null, log = consol
     }
     const count = { new: 0, changed: 0, ending: 0 };
     const event = async (thingId, type, changes, source) => {
-        const e = { id: `fevt_${ids.ulid()}`, type, thing: thingId, at: iso(at), run: runId || null, ...(changes ? { changes } : {}), ...(source ? { source } : {}) };
+        const e = { id: `fevt_${ids.ulid()}`, type, thing: thingId, at: iso(Math.max(at, now())), run: runId || null, ...(changes ? { changes } : {}), ...(source ? { source } : {}) };
         await db.prepare('INSERT INTO find_feed_events (id, monitor_id, thing_id, run_id, type, at, changes, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
             .run(e.id, m.id, thingId, runId, type, e.at, changes ? JSON.stringify(changes) : null, source || null);
         return e;

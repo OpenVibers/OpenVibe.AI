@@ -235,6 +235,68 @@ const FEED = {
         assert.equal((await feeds.events(OWNER, broken.id, { type: 'new' })).data.length, 1);
         assert.match(warned.join('\n'), /new fevt_\w+ webhook: receivers unreadable/);
         ok('a feed event is sent only once written, never for a feed deleted meanwhile, and a failed send keeps the record');
+
+        // A key or type named like an inherited property (constructor, toString) is no field: before, key "constructor" made every
+        // page one thing ("function object native code") and type "toString" asked search for a schema of [null, "null"].
+        assert.throws(() => feedOf({ fields: { model: { type: 'text' } }, key: 'constructor' }), /key must be 1–3 of the fields/);
+        assert.throws(() => feedOf({ fields: { model: { type: 'toString' } }, key: 'model' }), /type must be one of/);
+        await assert.rejects(feeds.create(OTHER, { ...FEED, key: ['hasOwnProperty'] }), /key must be 1–3 of the fields/);
+        ok('a key or type that names an inherited property is refused, not one thing for every page');
+
+        // A feed run whose records cannot be written, or whose facts step did not run, failed: it was paid for and learned nothing.
+        let mode = null;
+        const failingDb = { tx: (fn) => dbh.db.tx(fn), prepare: (sql) => {
+            const st = dbh.db.prepare(sql);
+            return mode === 'records' && /INSERT INTO find_feed_things/.test(sql) ? { ...st, get: async () => { throw new Error('the disk is full'); } } : st;
+        } };
+        const stepSearch = { search: async () => Object.defineProperty(mode === 'facts'
+            ? { results: [{ url: 'https://kicks.example/plain', title: 'Plain page' }], receipt: { steps: [{ step: 'summaries', status: 'error', reason: 'model_error' }] } }
+            : { results: [{ url: 'https://kicks.example/ridge', title: 'Ridge', summary: { model: 'Ridge Trail' } }], receipt: { steps: [{ step: 'summaries', status: 'ok' }] } }, CHARGE, { value: 0 }) };
+        const strict = createMonitors({ db: failingDb, search: stepSearch, now: () => clock, log: silent, CHARGE, feeds: true });
+        const strictFeeds = createFindFeeds({ db: failingDb, monitors: strict });
+        const shaky = await strictFeeds.create(OTHER, { ...FEED, name: 'Shaky' });
+        mode = 'records';
+        const lostRun = await strictFeeds.runNow(OTHER, shaky.id);
+        assert.equal(lostRun.status, 'error', JSON.stringify(lostRun));
+        assert.match(lostRun.error, /records could not be written: the disk is full/);
+        assert.match((await strictFeeds.get(OTHER, shaky.id)).last_error, /records could not be written/, 'the feed says so too');
+        mode = 'facts';
+        const blind = await strictFeeds.runNow(OTHER, shaky.id);
+        assert.equal(blind.status, 'error', JSON.stringify(blind));
+        assert.match(blind.error, /facts step did not run \(model_error\)/);
+        mode = null;
+        const fine = await strictFeeds.runNow(OTHER, shaky.id);
+        assert.deepEqual([fine.status, fine.feed && fine.feed.new, (await strictFeeds.get(OTHER, shaky.id)).last_error], ['ok', 1, null], JSON.stringify(fine));
+        strict.stop();
+        ok('a feed run whose records fail or whose facts step did not run is an error, not ok');
+
+        // Two runs overlap and the slower one writes last: its event is after what a reader has already seen (events?since=).
+        let release;
+        const gate = new Promise((r) => { release = r; });
+        let calls = 0;
+        const slowSearch = { search: async () => {
+            const n = ++calls;
+            if (n === 1) await gate;
+            const model = n === 1 ? 'Slow Peak' : 'Fast Peak';
+            return Object.defineProperty({ results: [{ url: `https://kicks.example/peak-${n}`, title: model, summary: { model } }] }, CHARGE, { value: 0 });
+        } };
+        const overlap = createMonitors({ db: dbh.db, search: slowSearch, now: () => clock, log: silent, CHARGE, feeds: true });
+        const overlapFeeds = createFindFeeds({ db: dbh.db, monitors: overlap });
+        const peaks = await overlapFeeds.create(OTHER, { ...FEED, name: 'Peaks' });
+        const slowRun = overlapFeeds.runNow(OTHER, peaks.id);
+        while (calls < 1) await new Promise((r) => setImmediate(r));
+        clock += 60000;
+        await overlapFeeds.runNow(OTHER, peaks.id);
+        const seenFirst = (await overlapFeeds.events(OTHER, peaks.id)).data;
+        assert.equal(seenFirst.length, 1);
+        clock += 60000;
+        release();
+        assert.equal((await slowRun).status, 'ok');
+        const later = (await overlapFeeds.events(OTHER, peaks.id, { since: seenFirst[0].at })).data;
+        assert.deepEqual(later.map((e) => e.type), ['new'], 'the slower run\'s event is not lost to a reader of since');
+        assert.equal((await overlapFeeds.thing(OTHER, peaks.id, later[0].thing)).facts.model, 'Slow Peak');
+        overlap.stop();
+        ok('an event is timed when written, so a slower overlapping run is never lost to events?since=');
     } finally { await dbh.close(); }
 
     // The routes: off unless AI_FIND_FEEDS=1.

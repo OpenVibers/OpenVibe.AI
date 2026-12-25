@@ -180,8 +180,17 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             }
         }
         // A Find feed keeps one record per thing, its changes and its new/changed/ending events (server/search/find-feeds.js).
+        // Its records failing, or its facts step not running, is the run failing (it was paid for and learned nothing), never ok.
         let feed = null;
-        if (out && m.feed) feed = await absorb(db, m, out.results, runId, started, { webhooks, log }).catch((e) => { log.warn(`[monitors] feed ${m.id}: ${e.message}`); return null; });
+        if (out && m.feed) {
+            feed = await absorb(db, m, out.results, runId, started, { webhooks, log, now }).catch((e) => {
+                log.warn(`[monitors] feed ${m.id}: ${e.message}`);
+                error = error || `the feed's records could not be written: ${String((e && e.message) || 'unknown').slice(0, 200)}`;
+                return null;
+            });
+            const facts = (out.receipt && Array.isArray(out.receipt.steps) ? out.receipt.steps : []).find((x) => x && x.step === 'summaries');
+            if (facts && facts.status !== 'ok') error = error || `the feed's facts step did not run (${String(facts.reason || facts.status).slice(0, 60)}): nothing was read from the pages`;
+        }
         const kept = fresh.slice(0, KEEP_NEW);
         await db.prepare('UPDATE search_monitor_runs SET finished_at = ?, status = ?, found = ?, new_count = ?, cost_usd = ?, results = ?, error = ? WHERE id = ?')
             .run(iso(now()), error ? 'error' : 'ok', out ? (out.results || []).length : 0, fresh.length, usd(cost), JSON.stringify(kept), error, runId);
