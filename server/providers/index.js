@@ -2169,6 +2169,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return out;
     }
 
+    /**
+     * The offers a routing preset's rules allow (server/exchange/constraints.js), with the facts execute() reads:
+     * a caller that picks one offer before the call (the advisor) picks only from offers the send would accept.
+     */
+    async function constrainOffers(list, policy) {
+        return await exchangeConstraints.applyConstraints({ list, policy, facts: constraintFacts });
+    }
+
     /** The Bench evidence a route used and why, for GET /api/v1/routes/:key and the operator console. */
     async function benchView(route, operation, ctx = {}) {
         if (!bench) return null;
@@ -3161,7 +3169,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

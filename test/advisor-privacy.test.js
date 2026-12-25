@@ -124,6 +124,35 @@ t.test('with no private offer left on the route, advice is the plain privacy ref
     assert.strictEqual(ok.body.model, 'keeper/m');
 });
 
+t.test('every rule of the run\'s preset chooses the advisor, not only its data policy', async () => {
+    // A third offer that keeps nothing and trains on nothing, but dearer than the run's hard max_price: the
+    // private trait lets it through, so the old "dearest offer" pick chose it and the advice run was refused.
+    const on = await request(h.base, 'POST', '/api/v1/providers/private/enable', { tok: service, body: {} });
+    assert.strictEqual(on.status, 200, on.text);
+    await fakeUpstream('vault');
+    await makeProvider('vault', { training: false, retention: 'none', trust: 'first-party' }, [10, 30]);
+    const capped = { options: { preset: { name: 'capped', policy: { data_policy: 'private', max_price: 5 } } } };
+    const run = await privateRun(capped);
+    const before = { vault: upstreams.vault.calls, keeper: upstreams.keeper.calls };
+    const res = await advise(run.id);
+    assert.strictEqual(res.status, 201, res.text);
+    assert.strictEqual(res.body.model, 'private/m', 'the advisor is the private offer the max_price allows');
+    assert.deepStrictEqual({ vault: upstreams.vault.calls, keeper: upstreams.keeper.calls }, before, 'no offer the preset keeps out was called');
+    // Naming the offer over the cap is refused like an offer the route does not have.
+    const named = await request(h.base, 'POST', `/api/v1/runs/${run.id}/advice`, { tok: service, body: { transcript: messages, model: 'vault/m' } });
+    assert.strictEqual(named.status, 422, named.text);
+    assert.strictEqual(named.body.code, 'advisor.model_unavailable');
+    // With the only offer under the cap gone, the advice is the preset's own refusal, and nothing is recorded or sent.
+    const off = await request(h.base, 'POST', '/api/v1/providers/private/disable', { tok: service, body: {} });
+    assert.strictEqual(off.status, 200, off.text);
+    const refused = await advise(run.id);
+    assert.strictEqual(refused.status, 400, refused.text);
+    assert.strictEqual(refused.body.code, 'ai.max_price_exceeded');
+    assert.deepStrictEqual({ vault: upstreams.vault.calls, keeper: upstreams.keeper.calls }, before);
+    const uses = await h.db.prepare('SELECT COUNT(*)::int n FROM run_advisor_uses WHERE run_id = ?').get(run.id);
+    assert.strictEqual(uses.n, 1, 'only the advice that was answered is an advisor use');
+});
+
 t.test('shutdown', async () => {
     for (const u of Object.values(upstreams)) await u.close();
     if (h) await h.stop();

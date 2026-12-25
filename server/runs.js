@@ -783,6 +783,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 let offers = await pool.offers(prepared.route, prepared.operation, ctx).catch(() => []);
                 // A pinned run waits on the provider it pinned, never on another eligible one.
                 if (pinned) offers = offers.filter((o) => o.provider === pinned.provider && (pinned.model == null || o.model === pinned.model));
+                // A batch answer lands without the router's send-time preset check, so the preset chooses the batch
+                // offer here: an offer its rules keep out (region, data policy, max_price, …) never takes the prompt.
+                // A lookup that fails leaves no batch offer, and the run is routed (and checked) at once.
+                if (offers.length && ctx.presetPolicy && Object.keys(ctx.presetPolicy).length) {
+                    offers = typeof pool.constrainOffers === 'function'
+                        ? await pool.constrainOffers(offers, ctx.presetPolicy).then((r) => r.order, () => [])
+                        : [];
+                }
                 if (offers.length) autoBatch = await batch.planRun({ prepared, offers, principal, ctx, input, requestId: requestId || id, maxCostNano });
             }
             if (autoBatch) {
@@ -1614,10 +1622,20 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const preset = opts.preset && opts.preset.policy && typeof opts.preset.policy === 'object' && Object.keys(opts.preset.policy).length
             ? { name: opts.preset.name || 'run preset', policy: opts.preset.policy } : null;
         const ctx = { requesterType: row.requester_type, requesterId: row.requester_id, ...(person ? { onBehalfOf: person } : {}), ...(opts.policy ? { contentPolicy: opts.policy } : {}), ...(appRun ? { appRun: true, freeOnly } : {}), ...(preset ? { presetPolicy: preset.policy, presetName: preset.name } : {}) };
-        const offers = await pool.offers(route, 'chat', ctx);
-        if (preset && preset.policy.data_policy && !offers.length) {
-            const refusal = exchangeConstraints.privacyRefusal({ policy: preset.policy });
-            throw new AiError(503, refusal.code, refusal.detail, { data_policy: refusal.data_policy });
+        let offers = await pool.offers(route, 'chat', ctx);
+        if (preset) {
+            // Every rule of the preset (data policy, max_price, ceiling, floor, region, quantization), read the way the
+            // router reads it at send time: the advisor is never an offer the advice run would then be refused on.
+            const { order: allowed, excluded } = await pool.constrainOffers(offers, preset.policy);
+            if (!allowed.length && preset.policy.max_price != null) {
+                const refusal = exchangeConstraints.refusal({ policy: preset.policy, excluded });
+                throw new AiError(400, refusal.code, refusal.detail, { max_price: refusal.max_price, lowest_price: refusal.lowest_price });
+            }
+            if (!allowed.length && preset.policy.data_policy) {
+                const refusal = exchangeConstraints.privacyRefusal({ policy: preset.policy, excluded });
+                throw new AiError(503, refusal.code, refusal.detail, { data_policy: refusal.data_policy });
+            }
+            offers = allowed;
         }
         // The model may be named on the advice call or once on the run's advisor policy; the call wins.
         const asked = body.model == null ? (policy.model || null) : String(body.model).trim();
