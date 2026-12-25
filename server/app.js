@@ -10,6 +10,7 @@ const { runsRouter } = require('./api/runs');
 const { actionsRouter } = require('./api/actions');
 const { AiError, sendError, providerSecret } = require('./util');
 const creations = require('./creations');
+const { conditional, notModified, tagOf } = require('./conditional');
 const home = require('./home');
 const openapi = require('./openapi');
 const { adminRouter } = require('./api/admin');
@@ -54,16 +55,18 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     const publicCorsPaths = new Set(['/stats', '/release.json']);
     // The creation catalogue is public data for every origin: an app or a page may read it without a
     // token, so it answers `*` rather than the exact-origin list above.
-    const openCorsPaths = new Set(['/api/v1/creations', '/api/v1/creations.md', '/api/v1/decisions/models']);
+    const openCorsPaths = new Set(['/api/v1/creations', '/api/v1/creations.md', '/api/v1/decisions/models', '/api/v1/ai-companies']);
     const corsOrigins = new Set((config.cors && config.cors.origins) || []);
     app.use((req, res, next) => {
         if (openCorsPaths.has(req.path)) {
             if (req.method !== 'GET' && req.method !== 'OPTIONS') return next();
             res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Access-Control-Expose-Headers', 'ETag');
             res.vary('Origin');
             if (req.method === 'OPTIONS') {
                 res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-                res.setHeader('Access-Control-Allow-Headers', 'Accept');
+                // If-None-Match is not a safelisted header: a page revalidating its copy asks for it first.
+                res.setHeader('Access-Control-Allow-Headers', 'Accept, If-None-Match');
                 res.setHeader('Access-Control-Max-Age', '600');
                 return res.sendStatus(204);
             }
@@ -120,17 +123,25 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
         const [workflows, tasks] = await Promise.all([registry.listWorkflows(), choices ? choices.tasks() : []]);
         return creations.catalogue({ workflows, tasks });
     }
-    const sendCreations = (markdown) => async (req, res, next) => {
+    // Both answers are tagged over what they say, never over when they were made (plan 238): a reader who
+    // sends the tag back gets a 304 with no body, so polling an unchanged list moves nothing.
+    const sendCreations = (markdown) => [conditional(), async (req, res, next) => {
         try {
             const list = await creationList();
             const generatedAt = new Date(clock.now()).toISOString();
             res.setHeader('Cache-Control', 'public, max-age=300');
-            if (markdown || req.query.format === 'markdown') return res.set('Content-Type', 'text/markdown; charset=utf-8').send(creations.renderMarkdown(list, { generatedAt }));
+            if (markdown || req.query.format === 'markdown') {
+                if (notModified(req, res, tagOf(creations.renderMarkdown(list)))) return;
+                return res.set('Content-Type', 'text/markdown; charset=utf-8').send(creations.renderMarkdown(list, { generatedAt }));
+            }
             return res.json({ creations: list, count: list.length, generated_at: generatedAt });
         } catch (err) { next(err); }
-    };
+    }];
     app.get('/api/v1/creations', sendCreations(false));
     app.get('/api/v1/creations.md', sendCreations(true));
+    // The AI companies OpenVibe sends work to now (server/companies.js): public, cached for five minutes, read by
+    // Network's /privacy and the shared How it works page. No key, price, spend or internal name leaves it.
+    app.get('/api/v1/ai-companies', require('./companies').companiesRoute({ registry, env, clock, log }));
     // The public price table (plan §AB.10, §AB.17): what a GPU hour and an agent desktop cost, read from the
     // providers themselves. Cached for an hour; no token, and nothing here spends anything.
     app.use('/api/v1/prices', require('./api/prices').pricesRouter({ settings, gpuMarket, fetchImpl, clock, log }));
@@ -189,6 +200,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     if (webhooks) app.use(require('./api/webhooks').webhooksRouter({ webhooks, auth, log }));
     // The half-price batches: many prompts submitted at once, answered later (server/batch/).
     if (batches) app.use(require('./api/batches').batchesRouter({ batches, auth, config, clock, log }));
+    // The resource index (ADR-048, plan 212): OpenVibe.Services lists AI's batches as ai.batch metadata.
+    app.use(require('./api/resources').resourcesRouter({ db, auth, log }));
     // GET /release.json (ADR-016) and POST /release-metrics (open tabs' update reports into /metrics).
     release.mount(app, { registry: metrics.registry });
 
