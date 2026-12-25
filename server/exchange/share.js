@@ -16,7 +16,14 @@
  * "Category" is the first-party service whose run answered (a product), or `apps` for every developer
  * app together. Named developer apps would be per-app data, so they are never named; the network's
  * own moderation requests are not Exchange traffic and are not counted.
+ *
+ * Only the network's own offers are named, by the rule the usage read uses (server/exchange/usage.js): a request
+ * on a person's own key, a project's own provider or a community machine or endpoint counts in the totals and its
+ * category, never in offers or models, whose provider key and model would be that account's alone. A week stored
+ * before this rule is read without them.
  */
+const { namedSql, isNetworkOffer } = require('./usage');
+
 const DAY_MS = 86400000;
 const WEEK_MS = 7 * DAY_MS;
 const K_DEFAULT = 20;
@@ -80,6 +87,25 @@ function aggregate(cells, keyFields, keyOf) {
     return [...map.values()];
 }
 
+/** Each named model over its offers, its shares of the published requests and tokens. */
+function modelsOf(offers, requests, tokens) {
+    return aggregate(offers, ['model'], (c) => c.model)
+        .map((r) => {
+            const providers = new Set(offers.filter((c) => c.model === r.model).map((c) => c.provider)).size;
+            return { model: r.model, providers, requests: r.requests, tokens_in: r.tokens_in, tokens_out: r.tokens_out,
+                tokens: r.tokens_in + r.tokens_out, request_share: shareOf(r.requests, requests), token_share: shareOf(r.tokens_in + r.tokens_out, tokens) };
+        })
+        .sort((a, b) => b.requests - a.requests || b.tokens - a.tokens || a.model.localeCompare(b.model));
+}
+
+/** A stored week as published now: an offer that is not the network's (stored before the rule) is left out. */
+function namedOnly(payload) {
+    if (!Array.isArray(payload.offers) || payload.offers.every((o) => isNetworkOffer(o && o.provider))) return payload;
+    const offers = payload.offers.filter((o) => isNetworkOffer(o && o.provider));
+    const totals = payload.totals || {};
+    return { ...payload, offers, models: modelsOf(offers, int(totals.requests), int(totals.tokens)) };
+}
+
 /**
  * Read the receipts of one completed week and publish what meets the k rule. Pure over the rows passed
  * to it, so a test can replay a small fixture without a database or a paid call.
@@ -94,8 +120,10 @@ function aggregateWeek({ rows = [], weekStart, k = K_DEFAULT, generatedAt = new 
         const model = String(row.model || '').trim();
         if (!provider || !model) continue;
         const category = categoryOf(row);
-        const key = `${category}\0${provider}\0${model}`;
-        const cell = cells.get(key) || { category, provider, model, requests: 0, tokens_in: 0, tokens_out: 0 };
+        // The run's own provider key decides (row.named, from the query), and the receipt's offer must be one too.
+        const named = (row.named == null || Boolean(Number(row.named))) && isNetworkOffer(provider);
+        const key = `${category}\0${provider}\0${model}\0${named ? 1 : 0}`;
+        const cell = cells.get(key) || { category, provider, model, named, requests: 0, tokens_in: 0, tokens_out: 0 };
         cell.requests += int(row.requests);
         cell.tokens_in += int(row.tokens_in);
         cell.tokens_out += int(row.tokens_out);
@@ -110,20 +138,14 @@ function aggregateWeek({ rows = [], weekStart, k = K_DEFAULT, generatedAt = new 
     const tokens = published.reduce((n, c) => n + c.tokens_in + c.tokens_out, 0);
     const tokensIn = published.reduce((n, c) => n + c.tokens_in, 0);
     for (const cell of published) cell.tokens = cell.tokens_in + cell.tokens_out;
-    const offers = aggregate(published, ['provider', 'model'], (c) => `${c.provider}\0${c.model}`)
+    const offers = aggregate(published.filter((c) => c.named), ['provider', 'model'], (c) => `${c.provider}\0${c.model}`)
         .map((r) => ({
             provider: r.provider, model: r.model, requests: r.requests,
             tokens_in: r.tokens_in, tokens_out: r.tokens_out, tokens: r.tokens_in + r.tokens_out,
             request_share: shareOf(r.requests, requests), token_share: shareOf(r.tokens_in + r.tokens_out, tokens),
         }))
         .sort((a, b) => b.requests - a.requests || b.tokens - a.tokens || a.model.localeCompare(b.model) || a.provider.localeCompare(b.provider));
-    const models = aggregate(published, ['model'], (c) => c.model)
-        .map((r) => {
-            const providers = new Set(published.filter((c) => c.model === r.model).map((c) => c.provider)).size;
-            return { model: r.model, providers, requests: r.requests, tokens_in: r.tokens_in, tokens_out: r.tokens_out,
-                tokens: r.tokens_in + r.tokens_out, request_share: shareOf(r.requests, requests), token_share: shareOf(r.tokens_in + r.tokens_out, tokens) };
-        })
-        .sort((a, b) => b.requests - a.requests || b.tokens - a.tokens || a.model.localeCompare(b.model));
+    const models = modelsOf(offers, requests, tokens);
     const categories = aggregate(published, ['category'], (c) => c.category)
         .map((r) => ({ category: r.category, requests: r.requests, tokens_in: r.tokens_in, tokens_out: r.tokens_out,
             tokens: r.tokens_in + r.tokens_out, request_share: shareOf(r.requests, requests), token_share: shareOf(r.tokens_in + r.tokens_out, tokens) }))
@@ -153,6 +175,7 @@ function createShare({ db, clock = { now: () => Date.now() }, k = K_DEFAULT, log
     const byCell = db.prepare(`SELECT r.requester_type, r.requester_id,
             COALESCE(r.body -> 'offer' ->> 'provider', '') AS provider,
             COALESCE(r.body -> 'offer' ->> 'model', '') AS model,
+            CASE WHEN ${namedSql('u.provider_key')} THEN 1 ELSE 0 END AS named,
             COUNT(*)::bigint AS requests,
             COALESCE(SUM(NULLIF(r.body -> 'usage' ->> 'tokens_in', '')::bigint), 0) AS tokens_in,
             COALESCE(SUM(NULLIF(r.body -> 'usage' ->> 'tokens_out', '')::bigint), 0) AS tokens_out
@@ -164,7 +187,7 @@ function createShare({ db, clock = { now: () => Date.now() }, k = K_DEFAULT, log
             AND COALESCE(u.options::jsonb ->> 'history', 'true') <> 'false'
             AND NULLIF(r.body -> 'offer' ->> 'provider', '') IS NOT NULL
             AND NULLIF(r.body -> 'offer' ->> 'model', '') IS NOT NULL
-        GROUP BY 1, 2, 3, 4`);
+        GROUP BY 1, 2, 3, 4, 5`);
     const insert = db.prepare(`INSERT INTO exchange_traffic_share
         (week_start, week_end, k, payload, cells, published_cells, withheld_cells, computed_at)
         VALUES (?::date, ?::date, ?, ?::jsonb, ?, ?, ?, now())
@@ -176,7 +199,7 @@ function createShare({ db, clock = { now: () => Date.now() }, k = K_DEFAULT, log
     const latest = db.prepare('SELECT week_start, payload, computed_at, recomputed_at FROM exchange_traffic_share ORDER BY week_start DESC LIMIT 1');
 
     const decode = (row) => ({
-        ...(row.payload && typeof row.payload === 'object' ? row.payload : JSON.parse(row.payload || '{}')),
+        ...namedOnly(row.payload && typeof row.payload === 'object' ? row.payload : JSON.parse(row.payload || '{}')),
         week_start: dayString(row.week_start),
         computed_at: row.computed_at instanceof Date ? row.computed_at.toISOString() : String(row.computed_at || ''),
         recomputed_at: row.recomputed_at ? (row.recomputed_at instanceof Date ? row.recomputed_at.toISOString() : String(row.recomputed_at)) : null,
