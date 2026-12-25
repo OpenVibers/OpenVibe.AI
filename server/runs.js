@@ -20,7 +20,7 @@
 const { shadowWorkflowMatches } = require('./budget/shadow-lineage');
 const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
-const { parseCostUsd } = require('./credits');
+const { parseCostUsd, retailChargeNano } = require('./credits');
 const { CACHE_INPUT } = require('./workflows/hooks');
 const { preferenceLines } = require('./user-modules');
 const { preferredTarget } = require('./providers/task');
@@ -58,9 +58,12 @@ function batchDeadlineHours(value) {
 function entityKey(ref) { return ref ? `${ref.service}:${ref.type}:${ref.id}` : null; }
 function subjectKey(ref) { return ref ? `${ref.type}:${ref.id}` : null; }
 
-// The verified Media viewer of a transcribe run is deliberately separate from on_behalf_of, which stays the run's
+// The verified Media viewer of a transcribe or video-analysis run is deliberately separate from on_behalf_of, which stays the run's
 // billing attribution. Media access is checked/asked as this person throughout processing, replay and polling.
 const MEDIA_VIEWER_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+// The workflows that read a Media object as a person: each binds the verified viewer at create and reads only as it.
+const MEDIA_VIEWER_WORKFLOWS = new Set(['live.media.transcribe', 'video.analyze']);
+const bindsMediaViewer = (key) => MEDIA_VIEWER_WORKFLOWS.has(key);
 function normaliseMediaViewer(value) {
     if (value == null) return null;
     const v = String(value);
@@ -79,8 +82,9 @@ function rowMediaViewer(row) {
     if (opts && Object.prototype.hasOwnProperty.call(opts, 'media_viewer')) {
         return typeof opts.media_viewer === 'string' && MEDIA_VIEWER_RE.test(opts.media_viewer) ? opts.media_viewer : null;
     }
-    // Runs created before the separate viewer binding stored the person in on_behalf_of.
-    const o = parseJson(row.on_behalf_of, null);
+    // Runs created before the separate viewer binding stored the person in on_behalf_of. A video analysis made before
+    // it took on_behalf_of from the body unchecked, so only its own signed-in requester is trusted as the viewer.
+    const o = row.workflow_key === 'video.analyze' ? null : parseJson(row.on_behalf_of, null);
     if (o && o.type === 'user' && MEDIA_VIEWER_RE.test(String(o.id || ''))) return String(o.id);
     if (row.requester_type === 'user' && MEDIA_VIEWER_RE.test(String(row.requester_id || ''))) return String(row.requester_id);
     return null;
@@ -264,6 +268,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         };
     }
     const getRow = async (id) => await db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
+    /** The verified Media viewer a run was bound to (never its on_behalf_of), or null for nobody. */
+    const mediaViewerOf = async (id) => rowMediaViewer(await getRow(id));
     const get = async (id, { viewer = undefined } = {}) => {
         const row = await getRow(id);
         return await gateRun(decode(row), viewer !== undefined ? viewer : rowMediaViewer(row));
@@ -351,7 +357,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             : body.version ? await registry.getWorkflow(wfKey, Number(body.version)) : await registry.activeWorkflow(wfKey);
         if (!wf) throw new AiError(404, 'workflow.not_found', `no active workflow ${wfKey}${body.version ? ` v${body.version}` : ''}`);
         if (!prev && body.version && !['active', 'deprecated'].includes(wf.status)) throw new AiError(409, 'workflow.inactive', `${wfKey} v${wf.version} is ${wf.status}`);
-        const viewer = wf.key === 'live.media.transcribe'
+        const viewer = bindsMediaViewer(wf.key)
             ? (mediaViewer !== undefined ? normaliseMediaViewer(mediaViewer) : verifiedMediaViewer(principal))
             : null;
         const pinned = routePinRequest(body.route, principal, wf, advisorInternal);
@@ -408,7 +414,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (prev) {
             const prevPin = prevOptions?.pinned_offer || null;
             if (prev.input_hash !== inputHash || stableStringify(prevPin) !== stableStringify(pinned)) conflict();
-            if (prev.workflow_key === 'live.media.transcribe' && rowMediaViewer(prev) !== viewer) {
+            if (bindsMediaViewer(prev.workflow_key) && rowMediaViewer(prev) !== viewer) {
                 throw new AiError(409, 'idempotency.conflict', 'this idempotency_key was used by another Media viewer');
             }
             if (typeof engine.authorizeCachedInput === 'function') {
@@ -591,7 +597,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             && (Boolean(runPerson) || (anonymousTryIt && wf.key === 'ai.complete'));
         // The injected run record names the person a user runs for, so preferences and cache scope follow them.
         if (runPerson && !personSubject) body = { ...body, on_behalf_of: { type: 'user', id: runPerson } };
-        const selfKeys = taskChoice?.choice.source === 'machines' || Boolean((!taskChoice || taskChoice.choice.source !== 'openvibe') && credentials && runPerson && credentialSubject === null && !projectProvider && !pinned && await credentials.hasSelf(runPerson));
+        // A service naming the person may use only the keys the person allowed that service (L55 C3); their own token, all.
+        const keyService = requester.type === 'user' && requester.id === runPerson ? null : String(requester.id || '') || 'unknown';
+        const keyRoute = Boolean((!taskChoice || taskChoice.choice.source !== 'openvibe') && credentials && runPerson && credentialSubject === null && !projectProvider && !pinned);
+        const selfKeys = taskChoice?.choice.source === 'machines' || Boolean(keyRoute && await credentials.hasSelf(runPerson, { service: keyService }));
+        // Keys the person holds but did not allow this service: not used, and the run is not exempt as an own-key run,
+        // yet their own preferences still bind it (only_my_keys: no network answer instead).
+        const keysNotAllowed = !selfKeys && keyService !== null && keyRoute && await credentials.hasSelf(runPerson);
         // The budget a Codes run token carries (Codes C3): a run that is over its budget is refused before
         // any provider call. The budget lives here, not in the token, so the holder of the token cannot raise it.
         if (runBudgets && principal.jti) {
@@ -616,7 +628,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             actorKey: wf.key === 'live.media.transcribe'
                 ? `${subjectKey(body.on_behalf_of) || '-'}|viewer:${viewer || '-'}`
                 : subjectKey(body.on_behalf_of),
-            ...(wf.key === 'live.media.transcribe' ? { mediaViewer: viewer } : {}),
+            ...(bindsMediaViewer(wf.key) ? { mediaViewer: viewer } : {}),
             targetKey: entityKey(body.target), attributionKey: entityKey(body.attribution), workflowKey: wf.key,
             ...(app ? { appRun: true, projectId: app.projectId, sandbox: app.sandbox, appId: principal.appId } : {}),
             // Who pays a Balance hold (D12): the app and its project, else the person a token acts for, else the service.
@@ -686,9 +698,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             options: JSON.stringify({ effort_policy: effortPolicy, ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: Boolean(options.debug), input_retained: kept.full,
                 ...(options.latency_clamped ? { latency_clamped: options.latency_clamped } : {}),
                 ...(credentialSubject !== null ? { credential_subject: credentialSubject } : {}), ...(credentialProvider !== null ? { credential_provider: credentialProvider } : {}),
-                ...((selfKeys || taskChoice && runPerson) ? { self_subject: runPerson } : {}),
+                ...((selfKeys || keysNotAllowed || taskChoice && runPerson) ? { self_subject: runPerson } : {}),
                 ...(runPerson ? { person_pays: personPays } : {}),
-                ...(wf.key === 'live.media.transcribe' ? { media_viewer: viewer } : {}),
+                ...(bindsMediaViewer(wf.key) ? { media_viewer: viewer } : {}),
                 ...(projectProvider ? { project_provider: projectProvider } : {}),
                 ...(pinned ? { pinned_offer: pinned, pinned_task_cap: taskCostCap } : {}),
                 ...(communityOptIn ? { community: true } : {}), ...(prefer ? { prefer } : {}),
@@ -1238,6 +1250,29 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
     }
 
+    /**
+     * What a failed run's settle charges their Balance, in nano-USD: Billing's own answer (the charge and any shortfall
+     * they owe), else the charge of the prepared settle body on its own card (what Billing recomputes), never less than
+     * the streamed output's projection.
+     */
+    function settleChargeNano(credit, prepared, reply) {
+        if (reply && reply.charge_nano_usd != null) {
+            try { return BigInt(String(reply.charge_nano_usd)) + BigInt(String(reply.shortfall_nano_usd || '0')); } catch { /* the computed charge below */ }
+        }
+        let charge = 0n;
+        try {
+            const body = prepared && prepared.body;
+            if (body && body.retail && body.usage) {
+                const u = body.usage;
+                charge = retailChargeNano(body.retail, { input: u.input_tokens, cached: u.cached_read_tokens, cacheWrite: u.cache_write_tokens, output: u.output_tokens });
+            }
+        } catch { charge = 0n; }
+        try { if (credit.chargedNano != null && BigInt(credit.chargedNano) > charge) charge = BigInt(credit.chargedNano); } catch { /* the computed charge */ }
+        let projected = 0n;
+        try { projected = BigInt(credit.projectedNano().charge || 0n); } catch { projected = 0n; }
+        return charge > projected ? charge : projected;
+    }
+
     async function execute(id, { controller, reserved, scope, ctx, input, hold = null }) {
         const row = await getRow(id);
         if (!row || row.status !== 'queued') { inflight.delete(id); return; }
@@ -1245,7 +1280,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         await db.prepare("UPDATE runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'").run(iso(startedAt), id);
         const wf = await registry.getWorkflow(row.workflow_key, row.workflow_version);
         const opts = parseJson(row.options, {});
-        if (row.workflow_key === 'live.media.transcribe') ctx.mediaViewer = rowMediaViewer(row);
+        if (bindsMediaViewer(row.workflow_key)) ctx.mediaViewer = rowMediaViewer(row);
         let seq = 0;
         let attempts = 0;
         const logged = [];      // every attempt entry, for the provider rollup in quotas.account()
@@ -1269,6 +1304,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         let firstDeltaAt = null;
         let streamed = false;
         let onRoute = null;
+        // Whether this run's spend already went on the person's task and day totals (their yes to a service):
+        // the success path counts it, and a step that throws after that must not count it again.
+        let taskSpendCounted = false;
         try {
             // AI Exchange F: hold prepaid Balance before the first managed provider call (AI_CREDITS, off by
             // default). A run with no project to bill (a first-party service, a cache hit, BYOK) begins no session
@@ -1315,7 +1353,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // L36 Y1/Y8: the person's own keys, and what their preferences say about the network fallback. A provider
             // refusing one (401/403) marks it failing and publishes ai.credential.failed, never the key.
             const selfSubject = opts.self_subject || null;
-            const selfCredentials = selfSubject && credentials ? await credentials.selfForAllRuns(selfSubject) : null;
+            // Read from the run's own requester columns, so a run queued before this rule follows it too, and a grant
+            // taken back while the run waited is not used.
+            const selfService = row.requester_type === 'user' && row.requester_id === selfSubject ? null : String(row.requester_id || '') || 'unknown';
+            const selfCredentials = selfSubject && credentials ? await credentials.selfForAllRuns(selfSubject, { service: selfService }) : null;
             const selfPreferences = selfSubject && personPreferences ? await personPreferences.get(selfSubject) : null;
             const onCredentialFailed = credentials ? async (failure) => {
                 if (!failure || !failure.owner || !failure.subject || !failure.provider) return;
@@ -1379,7 +1420,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // the run is for: the pool asks Network whether that account confirmed it is 18+.
                 ...(ctx.contentPolicy ? { contentPolicy: ctx.contentPolicy } : {}),
                 ...(ctx.onBehalfOf ? { onBehalfOf: ctx.onBehalfOf } : {}),
-                ...(row.workflow_key === 'live.media.transcribe' ? { mediaViewer: ctx.mediaViewer ?? null } : {}),
+                ...(bindsMediaViewer(row.workflow_key) ? { mediaViewer: ctx.mediaViewer ?? null } : {}),
                 ...(onCredentialFailed ? { onCredentialFailed } : {}),
                 ...(selfSubject ? { selfSubject, selfCredentials: selfCredentials || [], selfPreferences } : {}),
                 ...(credential ? { credential, role: input && typeof input.role === 'string' ? input.role : null } : {}),
@@ -1442,7 +1483,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // What the run spent goes on the budget of its run token (Codes C3): the same tokens and cost the
             // quota accounting counts, so the next request of a run over its budget is refused.
             if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: r.usage.input + r.usage.output, cost: r.cost });
-            if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti) await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost).catch(() => {});
+            if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti) {
+                taskSpendCounted = true;
+                await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost)
+                    .catch((e) => log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`));
+            }
             if (r.fallbackUsed) await registry.audit('system', 'run.fallback', 'run', id, { trace: row.trace_id, metadata: { workflow: row.workflow_key, provider: r.provider, route: r.route && r.route.key } });
             // Output shaped by someone's preferences, or kept for nobody (history off), is never cached for reuse.
             if (scope && row.cache_key && !r.synthetic && wf.cache_mode !== 'none' && preferences.history !== false && !preferenceLines(preferences)) {
@@ -1529,6 +1574,21 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const settled = await sendCredits(credit, prepared);
             const money = settled ? { charged_usd: Number(settled.charge_nano_usd) / 1e9 } : null;
             await writeReceipt({ row: { ...await getRow(id), cost_usd: realCost, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) }, money });
+            // What the settle charged their Balance: Billing's answer, else the charge of the settled body. A run whose
+            // success path already settled (a later step threw) counts that settlement; a released hold charged nothing.
+            const billed = prepared || (credit && credit.settled ? staged : null);
+            const chargedNano = billed && !credit.released ? settleChargeNano(credit, billed, settled) : 0n;
+            // A failed or cancelled run their yes paid for goes on the task and day totals too (12-24), so the next run
+            // of the task gets only what is left of the cap: the run's own cost, or what the settle charged for the
+            // streamed output when the request log has no cost for it (counted with the cap's margin: high, never low).
+            if (spendConsents && ctx.paidBy === 'consent' && ctx.runJti && !taskSpendCounted) {
+                const cost = Math.max(Number(spent.c) || 0, realCost, Number(chargedNano) / 1e9);
+                if (cost > 0) {
+                    taskSpendCounted = true;
+                    try { await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, cost); }
+                    catch (e) { log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`); }
+                }
+            }
             // A run that broke still spent: its record says what it cost and who paid (L40).
             await publishUsage({ row: await getRow(id), outcome: cancelled ? 'cancelled' : 'failed',
                 usage: { input: Number(spent.ti) || 0, output: Number(spent.tout) || 0, cached: Number(spent.tc) || 0 },
@@ -1931,7 +1991,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             workflowKey: row.workflow_key,
             ...(isApp ? { appRun: true, projectId: principal.projectId, sandbox: principal.env === 'sandbox', appId: principal.appId } : {}),
             onBehalfOf: personSubject || principal.onBehalfOf || null,
-            ...(row.workflow_key === 'live.media.transcribe' ? { mediaViewer: rowMediaViewer(row) } : {}),
+            ...(bindsMediaViewer(row.workflow_key) ? { mediaViewer: rowMediaViewer(row) } : {}),
             personSubject,
             personPays: Boolean(opts.person_pays),
             serviceBudgeted,
@@ -1947,7 +2007,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     /** Queue depth for /metrics and /api/ready: runs waiting for a slot, and runs holding one. */
     function stats() { return { queued: queue.length, running: active, inflight: inflight.size, max_concurrent: config.runs.maxConcurrent, max_queued: config.runs.maxQueued }; }
 
-    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, deferred, assertTranscriptOutput };
+    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, deferred, assertTranscriptOutput, mediaViewerOf };
 }
 
 module.exports = { createRuns, entityKey, subjectKey, verifiedMediaViewer };
