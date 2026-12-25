@@ -14,7 +14,8 @@
  *   amountsIn(text, { loose })     → [{ readings: [n…], sure, marks: [[currencies]…], unit, start, end }]
  *                                    loose: a value a model wrote (lower-case currency codes; spaces between thousands)
  *   numberOf(raw), moneyOf(raw), unitOf(raw)   one value; null when it holds none, or more than one
- *   supportAmount(type, v, page)   what a page says of it: null, or { value, whole, unit }
+ *   supportAmount(type, v, page, { earlier })   what a page says of it: null, or { value, whole, unit, marked }. "was 30" speaks
+ *                                  only for a field marked earlier (find-profiles.js), never for the price now
  */
 const DOLLARS = ['USD', 'CAD', 'AUD', 'NZD', 'HKD', 'SGD', 'TWD', 'MXN'], KRONER = ['SEK', 'NOK', 'DKK'];
 /** What a currency is written as, and which ones it can mean. */
@@ -52,8 +53,10 @@ const SIGN = re(`(${DASH}|[+±∓])(\\s*)$`), MINUS_WORD = re('(?:(?<![a-z])(?:m
 const NAME_BEFORE = re('(?:[a-z\u00c0-\u024f]|[a-z\u00c0-\u024f\\d][_./:#*×⁄])$');   // TB30, No.30, v1.30, 10:30, 1/30
 const CLEAN_BEFORE = re('(?:^|[\\s([{"\'“‘«「『【:=;,|・、。!?！？\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}])$', 'u');
 const CLEAN_AFTER = re('^(?:$|[(\\[](?!\\d)|[\\s)\\]}"\'”’»」』】.,;:!?…、。|\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}])', 'u');
-/** A limit, a guess, an old price or a no, said right before a number: it is not that number. */
-const BOUND_BEFORE = re(`(?:(?<![a-z\u00c0-\u024f])(?:up to|over|under|about|around|above|below|approx(?:\\.|imately)?|nearly|almost|at least|at most|more than|less than|fewer than|starting (?:at|from)|from|as low as|roughly|circa|ca\\.?|c\\.|max(?:\\.|imum)?(?: of)?|min(?:\\.|imum)?(?: of)?|not|never|no|no longer|instead of|rather than|was|were|formerly|originally|usually|save|ab|über|unter|etwa|rund|bis zu|mindestens|höchstens|statt|nicht|plus de|moins de|environ|jusqu'à|dès|à partir de|hasta|desde|más de|menos de|unos|cerca de|oltre|fino a)|[~≈<>≤≥\u301c]|約|およそ|最大|最低|最多|最少|通常)\\s*$`);
+/** A limit, a guess or a no, said right before a number: it is not that number. */
+const BOUND_BEFORE = re(`(?:(?<![a-z\u00c0-\u024f])(?:up to|over|under|about|around|above|below|approx(?:\\.|imately)?|nearly|almost|at least|at most|more than|less than|fewer than|starting (?:at|from)|from|as low as|roughly|circa|ca\\.?|c\\.|max(?:\\.|imum)?(?: of)?|min(?:\\.|imum)?(?: of)?|not|never|no|no longer|save|ab|über|unter|etwa|rund|bis zu|mindestens|höchstens|nicht|plus de|moins de|environ|jusqu'à|dès|à partir de|hasta|desde|más de|menos de|unos|cerca de|oltre|fino a)|[~≈<>≤≥\u301c]|約|およそ|最大|最低|最多|最少)\\s*$`);
+/** An earlier price, said right before it: not the price now, and the very words of a field that holds one (a deal's was). */
+const EARLIER_BEFORE = re(`(?:(?<![a-z\u00c0-\u024f])(?:instead of|rather than|was|were|formerly|originally|usually|statt)|通常)\\s*$`);
 /** …or right after it. */
 const BOUND_AFTER = re(`^\\s?(?:\\+|${TILDE}|(?:or|and) (?:more|less|fewer|so|up|above|under|over)(?![a-z])|plus(?![a-z])|oder mehr|ou plus|o más|以上|以下|未満|超|前後|ほど|程度|より|から)`);
 const RANGE_BEFORE = re(`\\d\\S{0,6}\\s*(?<![a-z])${JOINS}\\s*$`), RANGE_AFTER = re(`^\\s*${JOINS}\\s*(?:${MARK}\\s?)?\\d`);
@@ -141,6 +144,7 @@ function expressionAt(text, start, digits, { loose = false, spaced = false } = {
     if (re(`^\\s?${DASH}\\s?\\d`).test(rest)) return null;                                  // 30-40
     if (!CLEAN_AFTER.test(rest) || RANGE_AFTER.test(rest) || BOUND_AFTER.test(rest) || (!marks.length && /^\s+\d/.test(rest))) sure = false;
     if (RANGE_BEFORE.test(lead) || BOUND_BEFORE.test(lead) || (!marks.length && /\d\s$/.test(lead))) sure = false;
+    const earlier = EARLIER_BEFORE.test(lead);
     if (!markBefore && /\d\s$/.test(lead) && digits.length === 3) sure = false;             // the 600 of "39 600 €"
     if (!signed && /\($/.test(lead) && /^\)/.test(rest)) sure = false;                      // (30) is minus thirty in accounts
     // Which reading: the currency settles what a separator means.
@@ -154,7 +158,7 @@ function expressionAt(text, start, digits, { loose = false, spaced = false } = {
         else if (can.length && !dotted) readings = [r.decimal];
         else { readings = loose ? [r.decimal] : [r.thousands, r.decimal]; sure = false; }
     } else return null;
-    return { readings: readings.map((n) => sign * n || 0), sure, marks, unit, start, end };
+    return { readings: readings.map((n) => sign * n || 0), sure, earlier, marks, unit, start, end };
 }
 
 /** Every number a text writes, each as one whole expression. */
@@ -191,29 +195,30 @@ function moneyOf(raw) {
 }
 
 /**
- * What a page says of an amount: null, or { value, whole, unit }. A price needs its currency beside it, and only one that
+ * What a page says of an amount: null, or { value, whole, unit, marked (a price: a currency is written beside it) }. A price needs its currency beside it, and only one that
  * can mean one: "$30" is open. What the page names elsewhere may rule a currency out ("Prices in CAD. $30" is no US
  * price), and never fills it in.
  */
-function supportAmount(type, v, page) {
+function supportAmount(type, v, page, { earlier = false } = {}) {
     const money = type === 'money', amount = money ? v.value.amount : v.value, currency = money ? v.value.currency : null;
     const found = amountsIn(page).filter((x) => x.readings.includes(amount) && !(v.unit && x.unit && x.unit !== v.unit));
     if (!found.length) return null;
     const named = money ? [...tidy(page).matchAll(re(MARK, 'giu'))].filter((m) => !SOFT.test(m[0]) && (!CODE.test(m[0]) || m[0] === m[0].toUpperCase())).map((m) => meant(m[0])).filter((l) => l.length === 1).map((l) => l[0]) : [];
-    const alone = { value: { value: { amount, currency: null }, key: `:${amount}`, text: String(amount) }, whole: true };
+    const alone = (marked) => ({ value: { value: { amount, currency: null }, key: `:${amount}`, text: String(amount) }, whole: true, marked });
     let best = null;
     const rank = (x) => (x ? (x.value === v ? 2 : 0) + Number(x.whole) : -1);
-    const offer = (x) => { if (rank(x) > rank(best)) best = x; };
+    // marked: a currency is written beside the amount ("$549.99", "¥39,600"), so the page says a price there, not a bare number.
+    const offer = (x) => { if (rank(x) > rank(best) || (best && rank(x) === rank(best) && x.marked && !best.marked)) best = x; };
     for (const x of found) {
-        const whole = x.sure && !(v.unit && !x.unit);
+        const whole = x.sure && (!x.earlier || earlier) && !(v.unit && !x.unit);
         if (!money) { offer({ value: v, whole: whole && !x.marks.length, unit: x.unit }); continue; }
         if (contradict(x.marks)) continue;   // "¥30 USD" says two, and neither
-        if (!currency) { offer({ value: v, whole, unit: x.unit }); continue; }
+        if (!currency) { offer({ value: v, whole, unit: x.unit, marked: x.marks.length > 0 }); continue; }
         const allowed = x.marks.length ? shared(x.marks) : null;
         if (allowed && !allowed.includes(currency)) continue;   // "$39,600" is no yen
         const hint = named.filter((c) => !allowed || allowed.includes(c));
         if (hint.length && !hint.includes(currency)) continue;
-        offer(allowed && allowed.length === 1 ? { value: v, whole, unit: x.unit } : alone);
+        offer(allowed && allowed.length === 1 ? { value: v, whole, unit: x.unit, marked: true } : alone(x.marks.length > 0));
     }
     return best;
 }
