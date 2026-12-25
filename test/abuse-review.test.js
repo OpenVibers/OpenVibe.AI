@@ -111,7 +111,8 @@ t.test('the console routes list cases and record a disposition under the write c
     const review = await abuse.reviewCases({});
     const caseId = review.cases[0].id;
     const app = express();
-    const auth = { requireCap: () => (req, _res, next) => { req.principal = { sub: 'svc:exchange' }; req.ov = { traceId: 'trace-test' }; next(); } };
+    // A first-party service other than Exchange: only Exchange's service may name the person who acted (next test).
+    const auth = { requireCap: () => (req, _res, next) => { req.principal = { sub: 'svc:live' }; req.ov = { traceId: 'trace-test' }; next(); } };
     app.use(consoleDataRouter({
         db: tdb.db, registry: { ...registry, async listProviders() { return []; }, async listModels() { return []; } },
         pool: {}, quotas: {}, cache: {}, runs: {}, auth, abuse,
@@ -139,7 +140,7 @@ t.test('the console routes list cases and record a disposition under the write c
             method: 'POST', headers: { 'content-type': 'application/json', 'x-ov-subject': 'usr_01JAB2C3D4E5F6G7H8J9K0MN99' }, body: JSON.stringify({ status: 'dismissed' }) });
         const forgedBody = await forged.json();
         assert.strictEqual(forged.status, 200, JSON.stringify(forgedBody));
-        assert.strictEqual(forgedBody.reviewed_by, 'svc:exchange', 'reviewed_by is the verified principal, never the supplied header');
+        assert.strictEqual(forgedBody.reviewed_by, 'svc:live', 'reviewed_by is the verified principal, never the supplied header');
         const done = await fetch(`${base}/api/v1/admin/console/abuse-review/${caseId}/disposition`, {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'escalated', note: 'hosting ASN pattern' }) });
         const doneBody = await done.json();
@@ -170,7 +171,7 @@ t.test('a disposition from Exchange names the owner it verified, and only Exchan
     const server = createServer(app);
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
-    const signals = [64601, 64602, 64603, 64604];
+    const signals = [64601, 64602, 64603, 64604, 64605];
     for (const asn of signals) await abuse._test.audit('abuse.throttled', { reason: 'velocity', kind: 'asn', asn, tier: null });
     const ids = Object.fromEntries((await abuse.reviewCases({ status: 'open' })).cases.map((c) => [c.asn, c.id]));
     const dispose = async (asn, headers) => {
@@ -181,19 +182,28 @@ t.test('a disposition from Exchange names the owner it verified, and only Exchan
         return body;
     };
     try {
-        // Exchange's service naming the owner it verified: the case and its audit row name that person.
-        const owned = await dispose(64601, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': OWNER, 'x-ov-role': 'owner' });
+        // The headers Exchange actually sends here (OpenVibe.Exchange server/http/console.js POST /console/abuse/review/:id
+        // passes subject only, and its client adds X-OV-Role only when a role is passed): the case and its audit row
+        // name that person.
+        const owned = await dispose(64601, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': OWNER });
         assert.strictEqual(owned.reviewed_by, OWNER);
         const stored = (await abuse.reviewCases({})).cases.find((c) => c.id === ids[64601]);
         assert.strictEqual(stored.reviewed_by, OWNER, 'the stored case names the person, not the Exchange service');
         const row = audits.find((a) => a[1] === 'abuse.review_disposed' && a[3] === String(ids[64601]));
         assert.ok(row, 'the disposition is audited');
         assert.strictEqual(row[0], OWNER, 'the audit row names the person who acted');
-        // Exchange without the owner role, or with an id that is not a person's: the service itself.
+        // A future Exchange that also says the owner role it verified: still that person.
+        assert.strictEqual((await dispose(64605, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': OWNER, 'x-ov-role': 'owner' })).reviewed_by, OWNER);
+        // Exchange saying the person is not the owner, or naming an id that is not a person's: the service itself.
         assert.strictEqual((await dispose(64602, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': OWNER, 'x-ov-role': 'staff' })).reviewed_by, 'svc:exchange');
-        assert.strictEqual((await dispose(64603, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': 'svc:live', 'x-ov-role': 'owner' })).reviewed_by, 'svc:exchange');
+        assert.strictEqual((await dispose(64603, { 'x-test-principal': 'svc:exchange', 'x-ov-subject': 'svc:live' })).reviewed_by, 'svc:exchange');
         // Any other service that sends the same headers is recorded as itself: only Exchange verifies the owner.
         assert.strictEqual((await dispose(64604, { 'x-test-principal': 'svc:live', 'x-ov-subject': OWNER, 'x-ov-role': 'owner' })).reviewed_by, 'svc:live');
+        // The GPU supply gate is unchanged: Exchange naming a person without the owner role is refused there.
+        const gpu = await fetch(`${base}/api/v1/admin/console/gpu-policy/default`, {
+            method: 'POST', headers: { 'content-type': 'application/json', 'x-test-principal': 'svc:exchange', 'x-ov-subject': OWNER }, body: '{}' });
+        assert.strictEqual(gpu.status, 403);
+        assert.strictEqual((await gpu.json()).code, 'gpu.owner_only');
     } finally {
         await new Promise((resolve) => server.close(resolve));
     }

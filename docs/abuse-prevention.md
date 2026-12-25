@@ -76,8 +76,10 @@ with who, when and a note — at `POST /api/v1/admin/console/abuse-review/:id/di
 cap, the same write cap as the rest of the console); `GET /api/v1/admin/console/abuse-review?status=`
 lists them under the usage-read cap, and the disposition itself lands in the audit log as
 `abuse.review_disposed`. `reviewed_by` (and the audit row's actor) is the person who acted when Exchange's service
-names the owner it verified (`X-OV-Subject` and `X-OV-Role: owner`, the same check as the GPU supply routes);
-otherwise it is the calling service's own principal, and those headers from any other caller are ignored. Only a signal with an event time strictly after disposition opens or updates a fresh case. A delayed event
+names a person (`X-OV-Subject`, a `usr_…` id; Exchange sends no role here, because its console admits only
+the owner), unless it also sends an `X-OV-Role` other than `owner`. Otherwise it is the calling service's own
+principal, and the header from any other caller is ignored. The GPU supply routes stay stricter: they also need
+`X-OV-Role: owner`. Only a signal with an event time strictly after disposition opens or updates a fresh case. A delayed event
 dated at or before the disposition still has its legacy audit entry; it cannot change the reviewed
 case or count against a successor. The cases hold the
 same ASN-and-counts facts as the audit row, never an address, device id or prompt.
