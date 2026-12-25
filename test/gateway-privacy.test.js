@@ -23,6 +23,9 @@ const t = suite('gateway-privacy');
 const service = token('exchange', [...ALL]);
 const keeper = token('live', [...ALL, 'ai.credential.manage']);
 const DANA = 'usr_01JAB2C3D4E5F6G7H8J9K0MNP1';
+// A person whose own keys (owner self) are tried first on a run on their behalf (the self_subject path).
+const SAM = 'usr_01JAB2C3D4E5F6G7H8J9K0MNP2';
+const sam = token('sam', [...ALL], { sub: SAM, actorType: 'user' });
 const KEY = 'ab'.repeat(32);
 const PRIVATE = { trains: false, training: false, retention: 'none', trust: 'first-party' };
 const HELD = { zdr: true, data_collection: 'deny' };
@@ -68,15 +71,21 @@ let h;
 let appKey;
 /** A person's own key, answered in-process (the guarded fetch is tested elsewhere); the URL each call went to. */
 const ownCalls = [];
+/** The chat calls a person's own keys made, not the key checks (GET /models) on save. */
+const ownChats = () => ownCalls.filter((u) => /\/chat\/completions$/.test(u));
 const credentialFetch = async (url) => {
     ownCalls.push(String(url));
+    // A key whose endpoint fails its chat call (its key check on save still answers).
+    if (/^https:\/\/fail\.example\//.test(String(url)) && /\/chat\/completions$/.test(String(url))) {
+        return new Response(JSON.stringify({ error: { message: 'down' } }), { status: 500, headers: { 'content-type': 'application/json' } });
+    }
     return new Response(JSON.stringify({ model: 'm', choices: [{ message: { role: 'assistant', content: 'their own key' } }],
         usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200, headers: { 'content-type': 'application/json' } });
 };
 
 t.test('boot: a gateway that only declares private, a gateway whose routing holds it, and a direct private provider', async () => {
     h = await boot({ env: { AI_MODEL_CATALOG: '1', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_LOCAL_LLM_URL: '',
-        AI_FREE_PROVIDERS: 'opengw,heldgw,direct,anthgw', AI_FREE_MAX_OUTPUT_PRICE_USD_PER_MTOK: '5', AI_CREDENTIALS_KEY: KEY }, credentialFetch });
+        AI_FREE_PROVIDERS: 'opengw,heldgw,direct,anthgw,localgw', AI_FREE_MAX_OUTPUT_PRICE_USD_PER_MTOK: '5', AI_CREDENTIALS_KEY: KEY }, credentialFetch });
     for (const name of ['opengw', 'heldgw', 'direct', 'anthgw']) await fakeUpstream(name);
     // The cheapest offer, so the router would pick it first if the declared policy were enough. (Not keyed
     // `openrouter`: that is the seeded record; detection by key and host is checked below.)
@@ -217,6 +226,144 @@ t.test('a person\'s own key stored with a gateway\'s endpoint is never private b
     assert.deepStrictEqual([atGateway.label, atGateway.said], ['anonymized', 'anonymized'], 'none of the house routing went with it');
     const atHome = await answer('https://api.openai.com/v1');
     assert.strictEqual(atHome.label, 'private', 'the same key at the provider\'s own endpoint is unchanged');
+});
+
+/** The house record of a provider's name, created or patched to declare this data policy. */
+async function houseRecord(key, baseUrl, dataPolicy) {
+    const house = await request(h.base, 'GET', `/api/v1/providers/${key}`, { tok: service });
+    if (house.status === 200) {
+        const patched = await request(h.base, 'PATCH', `/api/v1/providers/${key}`, { tok: service, body: { metadata: { ...(house.body.provider.metadata || {}), data_policy: dataPolicy } } });
+        assert.strictEqual(patched.status, 200, patched.text);
+        return;
+    }
+    const made = await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
+        key, kind: 'openai', base_url: baseUrl, auth_mode: 'none', capabilities: ['chat', 'complete'],
+        default_model: 'm', provider_access: 'OWN_DEPLOYMENT', metadata: { data_policy: dataPolicy } } });
+    assert.strictEqual(made.status, 201, made.text);
+}
+
+/** Sam's own key for one provider (owner self), at the endpoint given. */
+async function samKey(provider, baseUrl) {
+    const put = await request(h.base, 'PUT', `/api/v1/me/credentials/${provider}`, { tok: sam,
+        body: { provider, key: `fake-${provider}-key-for-the-label`, ...(baseUrl ? { base_url: baseUrl } : {}), models: { chat: 'm' } } });
+    assert.strictEqual(put.status, 200, put.text);
+}
+const dropSamKey = (provider) => request(h.base, 'DELETE', `/api/v1/me/credentials/${provider}`, { tok: sam });
+
+/** A run Sam starts with their own token: their own keys (every one of them) are tried before the network. */
+async function samRun(extra = {}) {
+    const r = await request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: sam, body: {
+        workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'a secret' }] }, ...extra } });
+    assert.strictEqual(r.status, 201, r.text);
+    return r.body.run;
+}
+
+t.test('a person\'s own key tried first on their run (self_subject) keeps the gateway fact to its receipt', async () => {
+    await houseRecord('openai', 'https://api.openai.com/v1', PRIVATE);
+    await samKey('openai', 'https://openrouter.ai/api/v1');
+    const before = ownChats().length;
+    const run = await samRun();
+    assert.strictEqual(run.status, 'succeeded', JSON.stringify(run).slice(0, 600));
+    assert.strictEqual(run.explain.objective, 'own-keys', 'their own key answered');
+    assert.match(ownChats().slice(before).at(-1) || '', /^https:\/\/openrouter\.ai\//, 'the prompt went to the gateway');
+    assert.strictEqual(run.explain.gateway, true, 'the own-keys explain keeps the fact');
+    assert.deepStrictEqual([run.explain.privacy.label, run.explain.privacy.known], ['anonymized', false], 'none of the house routing went with it');
+    await samKey('openai', 'https://api.openai.com/v1');
+    const home = await samRun();
+    assert.strictEqual(home.explain.objective, 'own-keys');
+    assert.strictEqual(home.explain.privacy.label, 'private', 'the same key at the provider\'s own endpoint is unchanged');
+    await dropSamKey('openai');
+});
+
+t.test('the receipt reads the own key that answered, not one that failed before it', async () => {
+    // The first key tried (groq, failing at its endpoint) has a house record that keeps nothing; the key that answers
+    // (openai) has one that trains. The answer is openai's.
+    await houseRecord('groq', 'https://api.groq.com/openai/v1', PRIVATE);
+    await houseRecord('openai', 'https://api.openai.com/v1', { trains: true, training: true, retention: 'standard', trust: 'first-party' });
+    try {
+        await samKey('groq', 'https://fail.example/v1');
+        await samKey('openai', 'https://api.openai.com/v1');
+        // Asked for first (its failed key check on save would put it last).
+        const run = await samRun({ prefer: { provider: 'groq' } });
+        assert.strictEqual(run.status, 'succeeded', JSON.stringify(run).slice(0, 600));
+        assert.deepStrictEqual(run.explain.attempts.map((a) => [a.provider, a.status]), [['groq', 'failed'], ['openai', 'ok']], JSON.stringify(run.explain.attempts));
+        assert.strictEqual(run.explain.privacy.label, 'anonymized', 'the key that answered may keep and train');
+    } finally {
+        await dropSamKey('groq');
+        await dropSamKey('openai');
+        await houseRecord('openai', 'https://api.openai.com/v1', PRIVATE);
+    }
+});
+
+t.test('a private request is never sent to a person\'s own key whose answer would be labelled below it', async () => {
+    await houseRecord('openai', 'https://api.openai.com/v1', PRIVATE);
+    // An explicit key (x-openvibe-credential) at a gateway's endpoint, with the private preset: refused before the call.
+    const explicit = async (baseUrl) => {
+        const put = await request(h.base, 'PUT', `/api/v1/credentials/${DANA}`, { tok: keeper,
+            body: { provider: 'openai', base_url: baseUrl, api_key: 'fake-openai-key-for-the-label', models: { chat: 'm' }, budget_usd_per_day: 1 } });
+        assert.strictEqual(put.status, 200, put.text);
+        const before = ownChats().length;
+        const r = await request(h.base, 'POST', '/v1/chat/completions', { tok: keeper, body: { model: 'openvibe/auto', preset: 'private', messages: [{ role: 'user', content: 'a secret' }] },
+            headers: { 'x-openvibe-credential': `openai:${DANA}` } });
+        return { r, sent: ownChats().slice(before) };
+    };
+    const atGateway = await explicit('https://openrouter.ai/api/v1');
+    // A failed run answers 503 here (api/openai.js), as the network's own privacy refusal does; the code says why.
+    assert.strictEqual(atGateway.r.status, 503, atGateway.r.text);
+    assert.strictEqual(atGateway.r.body.error.code, 'policy.privacy_unavailable', atGateway.r.text);
+    assert.deepStrictEqual(atGateway.sent, [], 'nothing was sent to the gateway');
+    const atHome = await explicit('https://api.openai.com/v1');
+    assert.strictEqual(atHome.r.status, 200, atHome.r.text);
+    assert.strictEqual(atHome.r.body.x_openvibe.privacy, 'private');
+    assert.strictEqual(atHome.sent.length, 1);
+
+    // Own keys tried first on their run (self_subject), the gateway key asked for first: it is skipped, the private key answers.
+    await samKey('openrouter', null);
+    await samKey('openai', 'https://api.openai.com/v1');
+    try {
+        const before = ownChats().length;
+        const run = await samRun({ data_policy: 'private', prefer: { provider: 'openrouter' } });
+        assert.strictEqual(run.status, 'succeeded', JSON.stringify(run).slice(0, 600));
+        const sent = ownChats().slice(before);
+        assert.ok(!sent.some((u) => /openrouter\.ai/.test(u)), `nothing went to the gateway: ${sent.join(', ')}`);
+        const skipped = run.explain.attempts.find((a) => a.provider === 'openrouter');
+        assert.deepStrictEqual([skipped && skipped.status, skipped && skipped.error], ['skipped', 'data_policy (anonymized < private)'], JSON.stringify(run.explain.attempts));
+        assert.strictEqual(run.explain.privacy.label, 'private');
+        // Without the private request the key they asked for answers, as before.
+        const plain = await samRun({ prefer: { provider: 'openrouter' } });
+        assert.match(plain.explain.selected, /^openrouter\//);
+    } finally {
+        await dropSamKey('openrouter');
+        await dropSamKey('openai');
+    }
+});
+
+t.test('a gateway is known by its host with a trailing dot, and a local mark never makes one private', async () => {
+    const dotted = { key: 'router3', kind: 'openai', base_url: 'https://openrouter.ai./api/v1', metadata: { data_policy: PRIVATE } };
+    assert.strictEqual(privacy.isGateway(dotted), true);
+    assert.strictEqual(privacy.isGateway({ kind: 'openai', base_url: 'https://EU.OpenRouter.ai../api/v1' }), true);
+    assert.strictEqual(privacy.labelFor({ record: dotted }).label, 'anonymized');
+    assert.strictEqual(traits.trainsOrRetains(dotted), true);
+    assert.strictEqual(privacy.labelFor({ record: null, credential: { provider: 'openai', gateway: privacy.isGateway({ kind: 'openai', base_url: dotted.base_url }) } }).label, 'anonymized', 'a person\'s key at that endpoint too');
+    for (const metadata of [{ local: true, gateway: true, data_policy: PRIVATE }, { local: true, gateway: true }]) {
+        const rec = { key: 'localgw', kind: 'openai', base_url: 'https://gw.example/v1', metadata };
+        assert.strictEqual(privacy.labelFor({ record: rec }).label, 'anonymized', JSON.stringify(metadata));
+        assert.strictEqual(traits.trainsOrRetains(rec), true, JSON.stringify(metadata));
+        assert.strictEqual(traits.trainingRank(rec), 1, JSON.stringify(metadata));
+    }
+    const ownModel = { key: 'local9', kind: 'openai', base_url: 'http://127.0.0.1:1/v1', metadata: { local: true } };
+    assert.strictEqual(privacy.labelFor({ record: ownModel }).label, 'private', 'OpenVibe\'s own model is unchanged');
+    assert.strictEqual(traits.trainsOrRetains(ownModel), false);
+    assert.strictEqual(traits.trainingRank(ownModel), 0);
+});
+
+t.test('openvibe/private never reaches a gateway marked local', async () => {
+    await fakeUpstream('localgw');
+    await makeProvider('localgw', { gateway: true, local: true, data_policy: PRIVATE }, [0.001, 0.002]);
+    const r = await request(h.base, 'POST', '/v1/chat/completions', { tok: service,
+        body: { model: 'openvibe/private', messages: [{ role: 'user', content: 'a secret' }] } });
+    assert.notStrictEqual(r.body && r.body.x_openvibe && r.body.x_openvibe.provider, 'localgw', r.text);
+    assert.strictEqual(calls('localgw'), 0, 'the gateway was never called');
 });
 
 t.test('shutdown', async () => {

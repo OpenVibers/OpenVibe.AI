@@ -45,6 +45,8 @@ function isGateway(record) {
     if (record.key === 'openrouter' || record.kind === 'openrouter') return true;
     let host = '';
     try { host = new URL(String(record.base_url || '')).hostname.toLowerCase(); } catch { host = ''; }
+    // A fully qualified name ends in a dot (openrouter.ai.): the same host, and the same gateway.
+    host = host.replace(/\.+$/, '');
     return host === 'openrouter.ai' || host.endsWith('.openrouter.ai');
 }
 
@@ -100,8 +102,9 @@ function labelFor({ record = null, credential = null } = {}) {
     if (credential && credential.provider === 'link') {
         return { label: 'private', retention: 'none', training: false, region: null, trust: 'own_machine', known: true, source: 'your own machine' };
     }
-    // The host's own deployment (the local models OpenVibe runs itself): nothing leaves the machine it manages.
-    if (record && record.metadata && record.metadata.local === true) {
+    // The host's own deployment (the local models OpenVibe runs itself): nothing leaves the machine it manages. A
+    // gateway passes the prompt on whatever its record says, so it is never this; the gateway rule below decides it.
+    if (record && record.metadata && record.metadata.local === true && !isGateway(record)) {
         return { label: 'private', retention: 'none', training: false, region: null, trust: 'own_deployment', known: true, source: 'OpenVibe\'s own deployment on its own hardware' };
     }
     const policy = dataPolicyOf(record);
@@ -121,6 +124,18 @@ function labelFor({ record = null, credential = null } = {}) {
     return { label: 'anonymized', retention: policy.retention, training: policy.training, region: policy.region, trust, known: true, source: 'the offer may keep what it is sent' };
 }
 
+/**
+ * The label of an answer on a person's own key (credential: { provider, base_url }), read from the house record of
+ * its provider's name (record) as the receipt reads it (server/runs.js privacyLabelFor), with the fact that the key's
+ * endpoint is a gateway. The router reads it before the call, so a request for private data is never sent to a key
+ * whose answer would be labelled below it.
+ */
+function ownKeyLabel(record, credential) {
+    const cred = credential || {};
+    const provider = cred.provider || null;
+    return labelFor({ record, credential: { provider, gateway: provider !== 'link' && isGateway({ kind: provider, base_url: cred.base_url }) } });
+}
+
 /** The label as it is written on a receipt and in x_openvibe: the class, and the facts behind it. */
 function view(privacy) {
     if (!privacy) return null;
@@ -134,4 +149,4 @@ function view(privacy) {
     };
 }
 
-module.exports = { LABELS, labelRank, satisfies, dataPolicyOf, provenPolicyOf, isGateway, gatewayUnproven, labelFor, view };
+module.exports = { LABELS, labelRank, satisfies, dataPolicyOf, provenPolicyOf, isGateway, gatewayUnproven, labelFor, ownKeyLabel, view };
