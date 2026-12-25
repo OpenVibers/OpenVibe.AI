@@ -216,7 +216,7 @@ function shortQuery(q, max) {
     return out.length >= 8 ? out.replace(/[,;:]+$/, '') : null;
 }
 
-function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () => Date.now(), credentials = null, registry = null, targetGuard = publicTarget, events = null, publicBase = process.env.AI_PUBLIC_URL || 'https://ai.openvibe.services', valkey = null, db = null, llm = null, log = console } = {}) {
+function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () => Date.now(), credentials = null, registry = null, targetGuard = publicTarget, events = null, publicBase = process.env.AI_PUBLIC_URL || 'https://ai.openvibe.services', valkey = null, db = null, llm = null, log = console, findProfiles = null } = {}) {
     // The breaker lives in Valkey when the service has one, so every process sees the same open circuit
     // (server/search/circuit.js); without one it is a Map in this process.
     const circuit = createCircuit({ valkey, now });
@@ -652,7 +652,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         }
         return out;
     }
-    find = createFind({ prepare, search, contents: readContents, llm, withCaller, fetchImpl, targetGuard, now, CHARGE, usdOf: rateCards.usdOf, log });
-    return { engines, depths, search, read, contents: readContents, find: findThings, prepare, trackDownload, pixabayImage, paused };
+    find = createFind({ prepare, search, contents: readContents, llm, withCaller, fetchImpl, targetGuard, now, CHARGE, usdOf: rateCards.usdOf, log, profiles: findProfiles });
+    return { engines, depths, search, read, contents: readContents, find: findThings, findProfiles: () => find.listFindProfiles(), prepare, trackDownload, pixabayImage, paused };
 }
 module.exports = { createSearch, adapters, credentialId, CHARGE, KEY_REFUSED, rightsOf, shortQuery };
