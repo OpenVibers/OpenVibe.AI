@@ -315,7 +315,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             if (!verdict.ok) throw new AiError(402, String(verdict.reason || 'billing.insufficient_funds'), String(verdict.detail || 'Not enough Balance'));
         }
         // The principal carries the flag: only the batcher sets it, so no caller can hold a run open.
-        const created = await runs.create(body, { ...principal, deferBatch: true, servicePaid: Boolean(servicePaid) }, { requestId, discount, prefer, costCheck });
+        const created = await runs.create(body, { ...principal, deferBatch: true, servicePaid: Boolean(servicePaid) }, { requestId, discount, prefer, costCheck, deferTarget: { provider, model } });
         const id = `bni_${crypto.randomBytes(10).toString('hex')}`;
         const hours = Number(deadlineHours) > 0 ? Number(deadlineHours) : Number(settings.deadlineHours) || 24;
         const deadline = new Date(clock.now() + hours * 3600 * 1000).toISOString();
