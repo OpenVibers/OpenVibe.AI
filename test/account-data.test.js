@@ -203,5 +203,32 @@ t.test('L36: the person\'s self credentials export without the key, and deletion
     } finally { }
 });
 
+// 12-24: what a paid run holds of a person's caps names them (spend_task_holds.subject): it goes in their export, and
+// their deletion erases it with the rest of their spend rows, never someone else's.
+t.test('the holds of their paid runs go in their export and are erased with the account', async () => {
+    const { h, stub } = await getShared();
+    try {
+        for (const [subject, run] of [[A, 'run_hold_ada'], [B, 'run_hold_bo']]) {
+            await h.db.exec("INSERT INTO spend_task_holds (run_id, jti, task_ref, subject, service, hold_nano, created_at) VALUES ($1, $2, NULL, $3, 'codes', 1000000000, '2026-12-24T10:00:00.000Z')", [run, `tok_${run}`, subject]);
+        }
+        const deliver = async (event) => {
+            const body = JSON.stringify({ event, seq: 1 });
+            const res = await fetch(`${h.base}/internal/events`, { method: 'POST', body, headers: { 'Content-Type': 'application/json', ...signDeliveryHeaders(body, SECRET) } });
+            return { status: res.status, json: await res.json().catch(() => null) };
+        };
+        const r = await deliver(ev('evt_01JZ0000000000000000000E04', 'network.account.export_requested', { export_id: 'exp_01JZ0000000000000000000EX4', subject: A }));
+        assert.deepStrictEqual([r.status, r.json.outcome], [200, 'exported']);
+        const part = stub.calls.find((c) => c.url === '/internal/account-exports/exp_01JZ0000000000000000000EX4/parts');
+        const files = Object.fromEntries(part.body.files.map((f) => [f.name, f.content]));
+        assert.deepStrictEqual(files['spend-task-holds.json'].map((x) => [x.service, String(x.hold_nano), new Date(x.created_at).toISOString()]), [['codes', '1000000000', '2026-12-24T10:00:00.000Z']], JSON.stringify(files['spend-task-holds.json']));
+        assert.ok(!JSON.stringify(part.body).includes(B), 'nobody else\'s rows');
+
+        const d = await deliver(ev('evt_01JZ0000000000000000000D04', 'network.account.deleted', { deletion_id: 'del_01JZ0000000000000000000DX4', subject: A, aliases: [] }));
+        assert.deepStrictEqual([d.status, d.json.outcome], [200, 'erased']);
+        assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM spend_task_holds WHERE subject = $1', [A])), 0, 'her holds are erased');
+        assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM spend_task_holds WHERE subject = $1', [B])), 1, 'Bo\'s stays');
+    } finally { }
+});
+
 t.test('shutdown', async () => { if (sharedH) await sharedH.stop(); if (sharedStub) await sharedStub.close(); });
 t.run();

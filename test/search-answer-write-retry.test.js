@@ -388,6 +388,56 @@ const fail = (code) => Object.assign(new Error(code), { code });
         ok('long inputs: a step its hard limit cannot cover is refused before any model is asked, and nothing is charged above a hold');
     }
 
+    {
+        // Fitted to main's carried spend (#964): a blank answer the provider billed rides along on the answer of the
+        // next offer. Under a hard limit (a spend cap) it is priced on the offer's own card, the one its limit was cut
+        // on, like every other attempt there. Before the fit, 'pa-model-2026-12-01' (a dated name with no card) was
+        // priced at the flat $3/$15: $0.0063 carried for an attempt the cap had let in at $0.00041.
+        const { createSpendCap } = require('../server/providers/spend-cap');
+        const epoch = '2026-12-22T10:00:00.000Z';
+        const offers = new Map();
+        for (const key of ['pa', 'pb']) {
+            offers.set(key, { key, status: 'active', kind: 'http', auth_mode: 'none', capabilities: ['chat', 'json'], default_model: `${key}-model`,
+                billing_profile: 'metered', timeout_ms: 8000, base_url: `https://provider.fixture.invalid/${key}`, updated_at: epoch, metadata: {} });
+        }
+        const route = { key: 'default.json', version: 1, timeout_ms: 8000, primary: { provider: 'pa', model: 'pa-model' }, fallbacks: [{ provider: 'pb', model: 'pb-model' }] };
+        const registry = {
+            async getProvider(key) { return offers.get(key); },
+            async getModel(provider, model) { return /-model$/.test(model) ? { provider_key: provider, model_key: model, status: 'active', type: 'chat', metadata: {}, cost: { in_per_mtok: 0.1, out_per_mtok: 1 } } : null; },
+            async listProviders() { return [...offers.values()]; },
+            async getRoute() { return null; },
+            async resolveRoute() { return route; },
+            async audit() {},
+        };
+        const penv = { NODE_ENV: 'test', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_PROVIDER_RETRY_DELAY_MS: '0' };
+        const rows = [];
+        const pool = createProviderPool({
+            db: { prepare() { return { async get() { return undefined; }, async all() { return []; }, async run() { return { changes: 1 }; } }; } },
+            registry, env: penv, config: load(penv), clock: { now: () => Date.parse(epoch) }, log: { warn() {}, error() {} },
+            async fetchImpl(url, init) {
+                const who = new URL(url).pathname.slice(1);
+                const body = JSON.parse(init.body);
+                if (who === 'pa') return new Response(JSON.stringify({ text: '', model: `${body.model}-2026-12-01`, usage: { input: 100, output: 400 } }), { status: 200 });
+                return new Response(JSON.stringify({ text: '{"a":1}', model: body.model, usage: { input: 100, output: 300 } }), { status: 200 });
+            },
+        });
+        const priced = (u) => (u.input * 0.1 + u.output * 1) / 1e6;
+        const ask = (ctx) => pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'fictional request' }], maxTokens: 800 }, { logRequest: (r) => rows.push(r), ...ctx });
+
+        const capped = await ask({ onRoute: createSpendCap(0.010).onRoute });
+        assert.equal(capped.provider, 'pb', 'the blank answer is a failed attempt; the next offer answers');
+        const blank = priced({ input: 100, output: 400 });
+        assert.ok(Math.abs(capped.cost - (priced({ input: 100, output: 300 }) + blank)) < 2e-9, `the carried blank answer is priced on the offer's card under a hard limit: ${capped.cost}`);
+        const row = rows.find((r) => r.status === 'error' && r.model_key === 'pa-model-2026-12-01');
+        assert.ok(row && Math.abs(row.cost_usd - blank) < 2e-9, `its row names the model that answered, at the card's price: ${JSON.stringify(row)}`);
+
+        // Without a hard limit main's rule is unchanged: the model that ran it prices it (here the flat rate).
+        rows.length = 0;
+        const open = await ask({});
+        assert.ok(open.cost > capped.cost + 0.005, `without a limit the answered name prices it, as on main: ${open.cost}`);
+        ok('carried spend: a billed blank answer under a hard limit is priced on the card its limit was cut on');
+    }
+
     // A results search is unchanged: no no_answer field at all.
     const plain = await s.search('web', { q: 'lantern makers Lisbon', depth: 'fast', cache: false });
     assert.ok(!('no_answer' in plain) && !('answer' in plain));
