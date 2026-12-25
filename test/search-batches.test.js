@@ -78,6 +78,30 @@ const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
         assert.equal((await request(h.base, 'GET', '/v1/search/batches', { tok: made.secret })).body.data.length, 3);
         ok('a batch is its owner\'s alone');
 
+        // Cancelled while an item is running: the batch says cancelled at once and stays cancelled; the running item
+        // ends and counts, what had not run is skipped.
+        {
+            const { createBatches } = require('../server/search/batches');
+            const { CHARGE } = require('../server/search');
+            let reached, go;
+            const there = new Promise((y) => { reached = y; }), let_go = new Promise((y) => { go = y; });
+            let first = true;
+            const slow = { search: async () => { if (first) { first = false; reached(); await let_go; } return Object.defineProperty({ results: [] }, CHARGE, { value: 0 }); } };
+            const own = createBatches({ db: h.db, search: slow, log: { warn() {} }, CHARGE });
+            const who = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS';
+            const b = await own.create(who, { requests: Array.from({ length: 6 }, (_, i) => ({ custom_id: `c${i}`, body: { q: `lantern ${i}` } })) });
+            const ticking = own.tick();
+            await there;
+            assert.equal((await own.cancel(who, b.id)).status, 'cancelled', 'cancel answers cancelled while an item still runs');
+            go();
+            await ticking;
+            await own.drain();
+            const after = await own.get(who, b.id);
+            assert.equal(after.status, 'cancelled', 'the running item does not make it done');
+            assert.deepEqual(after.items.map((x) => x.status), ['ok', 'ok', 'ok', 'skipped', 'skipped', 'skipped']);
+            ok('a batch cancelled while an item runs stays cancelled');
+        }
+
         // Research runs share this door (server/search/research.js; its own test runs the steps): the SSE stream sends
         // every event so far, then the run, and ends once the run has ended.
         const rid = 'sres_01JAB2C3D4E5F6G7H8J9K0MNPQ';
