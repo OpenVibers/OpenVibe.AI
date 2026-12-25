@@ -167,6 +167,66 @@ Every provider API call uses a module-owned host allowlist, HTTPS, disabled redi
 
 `ov test search-adapters search-image-adapters search-download-event search-routing search-attempts search-rate-cards exchange-platform openapi me-credentials credentials ssrf` uses saved synthetic answers in `test/fixtures/search/` and injected transports; it needs no provider accounts, keys or internet access.
 
+## Find: what a link, a photo or words are about
+
+`POST /v1/find` (`server/search/find.js`, 12-21) answers what a thing is, the facts worth knowing about it, and which
+pages say so. One finder for every site: `profile` picks the facts (`any`, `shoe_release`, `product`, `deal`, `ai_model`,
+`software_release`, `event`, `media_release`; `GET /v1/find/profiles` lists their fields), and `fields` chooses among them
+or adds your own; `schema` instead gives your own JSON schema, and only its properties are answered (each a string, number,
+integer or boolean, or an array of one; `format` `date`, `date-time`, `uri`, `money` or `code`).
+
+A profile is data (`server/search/find-profiles.js`): `{ about, kinds, fields, look? }`, checked at boot. Nothing in the
+code names a profile or a field: a field marked `owner` (a brand, a publisher, a shop) names whose own site settles a fact,
+`earlier` holds a value from before (a deal's `was`: "was $59" speaks for it and never for the price now), `many` has
+several at once (a card's part number and UPC), and `look` says what names one in a photo. A new kind of thing is one
+row and no code; `test/find-profiles.test.js` proves every profile over recorded pages and adds a `board_game` as data
+only. A thing stands only when a page the model cites for it names it, or writes one of its numbers, prices, days, codes
+or addresses whole in its own words: a page about something else gives `things: []` and says so in `gaps`. Being at an
+address is no proof of what a page shows, and a bare number is no price ("bake at 250 degrees" is no US$250).
+
+```json
+{ "url": "https://…", "image": { "data_url": "…" }, "q": "limited to 150 pairs?", "profile": "shoe_release" }
+```
+
+- **Confirmed or reported.** A fact is `confirmed` by the maker's own site (its exact name, given by another site, or one
+  of your `official_domains`) or by `agree` separate sites (2 unless you say). Pages of one site, and pages with the same
+  text, are one voice. Everything else is `reported`. Only a page that says the whole value, in one place, counts as a
+  voice: a price with the currency written beside it and meaning one currency (`US$30`, `30 USD`, `39,600円`; `$30` and
+  `¥30` are some dollar or yen, and a currency named elsewhere on the page never fills one in, though it rules one out:
+  `$30` on a page in CAD is no US price), a number with its sign (a dash with a space after it, a range such as `10-30`
+  or `10 -30`, and a piece of a code such as `TB-30` are neither 30 nor -30), a day with its year beside it (not the
+  page's only year, not its publication date), an hour beside that mention of the day and in the zone the page writes
+  there, a code whole (not `TB0A2X-001`, `TB0A2X–001` nor `TB0A2X 001`). A page that says only a part is listed among the
+  sources and confirms nothing, and a value that is no whole fact itself (a price without its currency, an hour without
+  its zone) is never confirmed. When pages differ, `others` keeps every value with its pages, and two values with the
+  same standing are `disputed`.
+- **Decided in code.** A model reads the pages; `server/search/find-agree.js` decides. A number, price, day, code or
+  address that no cited page carries, or a value that is none (an object, two currencies, `24:00`), is dropped
+  (`receipt.facts_dropped`). A field of your own takes only `name`, `type`, `about`, `many`, `owner` and `earlier` (each true or false).
+- **Photos** are read once, never kept, and never used to name a person. A photo that shows nothing with a name says so.
+- **Posts behind a sign-in** (many Instagram posts) can't be read: `gaps` asks for a photo or a few words.
+- **Money.** Held at each step's ceiling, at least $0.02 allowed; `sources: 0` reads only what you gave. Each model step has
+  a hard limit over every model it tries (`server/providers/spend-cap.js`): an offer that doesn't fit is passed over, a
+  step no offer fits is skipped, and the provider is asked for no more tokens than the money left buys, its thinking
+  included, and never asked again with more room. The estimate counts every billable token: the prompt at the dearer of
+  the input and the cache-write rate, the output limit with the reasoning in it; what a step cost counts its reasoning as
+  output and its cache writes at their rate. The search a find runs has the same limit and the same `private` and
+  `purpose` on every one of its model and ranking steps. A step that failed, was left in the middle or asked twice is
+  charged what it cost. Work given up on (a page read past its time, a model step a stopped search no longer waits for)
+  is booked at its ceiling and marked `unresolved` on the receipt; when it ends, also after the answer went out, the
+  charge becomes what it did cost (nothing, for a refusal), and the key's hold settles then (at most a minute later; past
+  that, at the ceiling still booked). An attempt whose line broke before the count stays booked at the most it could cost:
+  `unresolved_usd`, on its step, on the search around it and on the whole receipt, is that part of `cost_usd`.
+  A receipt that goes out while such work still runs says `provisional: true`: its `cost_usd` is the most the answer can
+  come to, and what is charged in the end (never more) is on the key's usage. Without it, the amounts are final.
+- **`purpose` and `private`** reach every reader, engine and model, and anything else for them is a 422. One whose terms
+  don't allow it is left out and `gaps` says so; when nothing is left to go by, the answer is `search.terms` (422). No
+  model's terms here were reviewed for an AI-use purpose (`model_evaluation`, `model_training`, …), so a find for one is
+  `search.terms` before anything is read. No engine or page reader here promises to
+  keep nothing today, so a private find works from a photo alone.
+
+A new kind of thing is a row in `server/search/find-profiles.js`. Agents have it as `exchange_find`.
+
 ## Contents: many pages at once
 
 `POST /v1/contents { "urls": [up to 20] }` (`server/search/contents.js`, 12-04, Exa's Contents API) reads pages you
@@ -179,8 +239,9 @@ already have, through the same readers as `/v1/fetch` (OpenVibe's free reader fi
 | `summary` | `true` or `{ "query", "schema" }`: a short summary of each page, or an object shaped by `schema` (one model step) |
 | `links`, `images` | how many of each page's links (`{ url, text }`) and pictures |
 | `subpages`, `subpage_target` | up to 10 more pages of the same site, followed from each page's links, those whose address or words have the target words first |
-| `max_age_hours` | `-1` only a read kept here (one process, the last 500), `0` read now, else a kept read younger than this (default 24) |
+| `max_age_hours` | `-1` only a read kept here (one process, the last 500), `0` read now, else a kept read younger than this (default 24). A kept read is the same account's, for the same purpose, and the readers' terms are asked again first |
 | `as_of` | a date or date-time: the Internet Archive's newest snapshot at or before it, read without its toolbar (`snapshot { url, at }`) |
+| `purpose`, `private` | as on `/v1/search`: only a reader whose terms allow it is used, else `search.terms` (422). A private read is never kept and never answered from a kept one |
 
 Each answer has `title`, `published` (from the page's own metadata), `statuses` for every address (`not_kept`,
 `no_snapshot`, `archive_unavailable`, `budget`, `timeout`, `page_refused`) and a receipt with every read. A read now
@@ -321,8 +382,9 @@ How it runs:
   pages, 180,000 documents on 2026-11-21) is searched alongside every auto search at no cost, within 2 s, without taking
   an engine's place; its results stay only when they are on the question. Pages are read by OpenVibe's own reader first,
   free.
-- **Remembered answers:** an identical search within 10 minutes (5 with `freshness: day`) is answered from memory at no
-  cost (`receipt.cache: true`); private searches and searches on a person's own keys are never kept.
+- **Remembered answers:** an identical search by the same account within 10 minutes (5 with `freshness: day`) is answered
+  from memory at no cost (`receipt.cache: true`), never another account's; private searches and searches on a person's own
+  keys are never kept.
 - **What each depth costs:** `GET /api/v1/exchange/search/depths` (public): each depth's plan and the median and 90th
   percentile of the cost and time of its last 200 searches (`search_depth_samples`).
 

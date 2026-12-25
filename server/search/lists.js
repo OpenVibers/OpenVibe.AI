@@ -21,6 +21,7 @@
 const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
 const { CATEGORIES } = require('./extras');
+const { settledCharge } = require('./late-read');   // a search's charge once the paid work it gave up on has ended
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 const notFound = (id) => new AiError(404, 'search.list_not_found', `no list ${String(id).slice(0, 40)}`);
@@ -187,7 +188,7 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
         const left = Number(r.max_cost_usd) - await spentOf(r);
         const paid = r.key_id && holds.has(r.id) && left > 0.001;
         const out = await search.search('web', { ...body, cache: false, ...(paid ? { max_cost_usd: Math.min(left, 0.05) } : { free_only: true }) }, { subject: r.owner_subject, ...(paid ? { budget: Math.min(left, 0.05) } : {}) });
-        await addCost(r, Number(out[CHARGE]) || 0);
+        await addCost(r, await settledCharge(out, CHARGE));
         return out;
     }
     async function modelStep(r, req) {
