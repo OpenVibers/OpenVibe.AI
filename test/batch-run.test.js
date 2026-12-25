@@ -16,6 +16,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { boot, request, token, suite, ALL, trimProviders, resetTables } = require('./helpers');
+const { AiError } = require('../server/util');
 
 const t = suite('batch-run');
 const MODEL = 'gpt-4o-mini';
@@ -577,6 +578,88 @@ t.test('a send the provider refused, cut off before its items were given back: t
         await ageGroup(h);
         assert.strictEqual((await h.batcher.submitOnce()).sent, 1, 'it was sent on the next pass');
     } finally { await h.stop(); await stub.close(); }
+});
+
+// 12-24 review point 3: a batch run the person's yes pays, finished after a restart, counts what it spent on their caps
+// and gives back its hold, whether its plan was stored with the payer (this release) or without it (the one before).
+t.test('a batch run their yes pays, finished after a restart, counts its spend on their caps and holds nothing more', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-batch-run-consent-'));
+    const env = { AI_CREDITS: '1', USAGE_SAMPLES: 'off', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai' };
+    const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2C4';
+    const jtiOf = (t) => JSON.parse(Buffer.from(t.split('.')[1], 'base64url').toString()).jti;
+    const h1 = await bootWith(stub, { dir, env });
+    const tasks = [token('live', ALL), token('live', ALL)];
+    const ids = [];
+    try {
+        await h1.spendConsents.put(PERSON, 'live', { task_cap_vibes: 100 });
+        for (const tok of tasks) {
+            const res = await request(h1.base, 'POST', '/api/v1/runs?wait=5000', { tok, body: {
+                workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person',
+                options: { latency: 'batch', cache: false } } });
+            assert.strictEqual(res.status, 202, res.text);
+            assert.strictEqual(res.body.run.latency_class, 'batch', res.text.slice(0, 300));
+            ids.push(res.body.run.id);
+        }
+        const plan = JSON.parse((await h1.db.prepare('SELECT plan FROM batch_queue WHERE run_id = ?').get(ids[0])).plan);
+        assert.deepStrictEqual([plan.ctx.paidBy, plan.ctx.spendService], ['consent', 'live'], 'the plan a restart rebuilds the run from says who pays');
+        assert.strictEqual(Number((await h1.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds').get()).n), 2, 'each waiting run holds its limit');
+        // The second run's plan as the release before this one stored it: no payer in it.
+        const old = JSON.parse((await h1.db.prepare('SELECT plan FROM batch_queue WHERE run_id = ?').get(ids[1])).plan);
+        delete old.ctx.paidBy; delete old.ctx.spendService; delete old.ctx.spendConsentOn;
+        await h1.db.prepare('UPDATE batch_queue SET plan = ? WHERE run_id = ?').run(JSON.stringify(old), ids[1]);
+        await h1.stop();
+
+        const h2 = await bootWith(stub, { dir, env });
+        try {
+            await ageGroup(h2);
+            await h2.batcher.submitOnce();
+            stub.answer(stub.state.batches.keys().next().value, { text: 'the paid answer after the restart' });
+            await h2.batcher.pollOnce();
+            for (const [i, id] of ids.entries()) {
+                const done = await h2.db.prepare('SELECT status, cost_usd FROM runs WHERE id = ?').get(id);
+                assert.strictEqual(done.status, 'succeeded', `run ${i}`);
+                assert.ok(Number(done.cost_usd) > 0, `run ${i} cost something`);
+                assert.strictEqual(Number((await h2.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n), 0, `run ${i}: its hold is settled`);
+                assert.strictEqual(await h2.spendConsents.taskSpent(jtiOf(tasks[i]), PERSON), BigInt(Math.ceil(Number(done.cost_usd) * 1.05 * 1e9)), `run ${i}: the task counts what it spent`);
+            }
+        } finally { await h2.stop(); }
+    } finally { await stub.close(); await billing.close(); }
+});
+
+t.test('a batch run their yes pays that the queue cannot take and the quota refuses gives its hold back', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-batch-run-consent-refused-'));
+    const h = await bootWith(stub, { dir, env: { AI_CREDITS: '1', USAGE_SAMPLES: 'off', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai' } });
+    const reserve = h.quotas.reserve;
+    const prepare = h.db.prepare;
+    try {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2C5';
+        await h.spendConsents.put(PERSON, 'live', { task_cap_vibes: 100 });
+        // The provider's batch table is unreachable, and the background class it falls back to is over its quota.
+        // The queue's write fails as an unreachable table does; no DDL, which the PostgreSQL test role may not run.
+        h.db.prepare = function (sql, ...rest) {
+            if (/^\s*INSERT INTO batch_queue\b/.test(sql)) throw new Error('relation "batch_queue" does not exist');
+            return prepare.call(this, sql, ...rest);
+        };
+        h.quotas.reserve = async () => { throw new AiError(429, 'quota.exceeded', 'over the quota'); };
+        const res = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: token('live', ALL), body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person',
+            options: { latency: 'batch', cache: false } } });
+        assert.strictEqual(res.status, 429, res.text.slice(0, 300));
+        const run = await h.db.prepare("SELECT id, status FROM runs WHERE on_behalf_of LIKE ?").get(`%${PERSON}%`);
+        assert.strictEqual(run.status, 'failed');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(run.id)).n), 0, 'it never ran: nothing stays held');
+        assert.strictEqual(await h.spendConsents.daySpent(PERSON, 'live'), 0n);
+    } finally {
+        h.quotas.reserve = reserve;
+        h.db.prepare = prepare;
+        await h.stop(); await stub.close(); await billing.close();
+    }
 });
 
 t.test('a run whose preset keeps the batch provider out is never queued on it', async () => {
