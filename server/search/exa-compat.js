@@ -17,6 +17,7 @@
  * with a person's own sign-in it runs on free engines only.
  */
 const { AiError } = require('../util');
+const { settledCharge, chargeOf, LATE } = require('./late-read');   // a search's charge once the paid work it gave up on has ended
 
 const TYPES = { instant: 'instant', lite: 'instant', fast: 'fast', keyword: 'fast', auto: 'fast', neural: 'standard', hybrid: 'standard', 'deep-lite': 'standard', deep: 'deep', 'deep-reasoning': 'deep' };
 const CATEGORY = { company: 'company', people: 'people', news: 'news', 'research paper': 'research', publication: 'research', pdf: 'pdf', 'financial report': 'financial', 'personal site': 'personal_site', github: 'code', tweet: null };
@@ -63,7 +64,7 @@ function searchBody(b, w, { similar = false } = {}) {
     if (similar) {
         if (typeof b.url !== 'string' || !/^https?:\/\//i.test(b.url)) throw bad('url must be a web address');
         out.similar_to = b.url.replace(/^http:/i, 'https:');
-        if (b.excludeSourceDomain) { try { out.exclude_domains = [new URL(out.similar_to).hostname.replace(/^www\./, '')]; } catch { /* checked above */ } }
+        if (b.excludeSourceDomain) { try { out.exclude_domains = [new URL(out.similar_to).hostname.replace(/\.$/, '').replace(/^www\./, '')]; } catch { /* checked above */ } }
     } else {
         if (typeof b.query !== 'string' || !b.query.trim()) throw bad('query is required');
         if (b.query.length > 500) throw bad('query must be at most 500 characters here');
@@ -125,7 +126,7 @@ function resultOf(r) {
     };
 }
 
-function createExaCompat({ db, search, keys = null, CHARGE, now = () => Date.now() }) {
+function createExaCompat({ db, search, keys = null, CHARGE, now = () => Date.now(), log = console }) {
     /** A call as its own /v1 request would run: held on the key at its plan's ceiling, settled at what it cost. */
     async function run(kind, body, { owner, keyId }) {
         const key = keyId && keys ? await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(keyId) : null;
@@ -135,18 +136,20 @@ function createExaCompat({ db, search, keys = null, CHARGE, now = () => Date.now
         }
         const plan = await search.prepare(kind, body, { subject: owner });
         const hold = plan.ceiling > 0 ? await keys.reserve(key, `search:/exa/${kind === 'contents' ? 'contents' : 'search'}`, false, plan.ceiling, true) : null;
-        let cost = 0;
+        let from = null;
         try {
             const out = kind === 'contents'
                 ? await search.contents(body, { subject: owner, plan, ...(hold ? { budget: hold.amount } : {}) })
                 : await search.search('web', body, { subject: owner, plan, ...(hold ? { budget: hold.amount } : {}) });
-            cost = Number(out[CHARGE]) || 0;
+            from = out;
             return out;
         } catch (err) {
-            if (err && err[CHARGE] != null) cost = Number(err[CHARGE]) || 0;
+            from = err;
             throw err;
         } finally {
-            if (hold) await hold.settle({ cost_usd: cost });
+            // Paid work the search gave up on that still runs: the hold settles once it has ended, after the answer.
+            if (hold && from && from[LATE]) settledCharge(from, CHARGE).then((cost) => hold.settle({ cost_usd: cost })).catch((e) => log.error(`[exa] settle: ${e.message}`));
+            else if (hold) await hold.settle({ cost_usd: chargeOf(from, CHARGE) });
         }
     }
     const requestId = (out) => (out && out.receipt && out.receipt.id) || `req_${now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
