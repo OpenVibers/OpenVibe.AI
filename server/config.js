@@ -165,6 +165,9 @@ function load(env = process.env) {
             elevenLabsKeyRef: String(env.AI_ELEVENLABS_KEY_REF || 'env:AI_ELEVENLABS_API_KEY').trim(),
             elevenLabsBaseUrl: trimUrl(env.AI_ELEVENLABS_BASE_URL || 'https://api.elevenlabs.io'),
             timeoutMs: int(env.AI_SPEECH_TIMEOUT_MS, 60000),
+            // Read-aloud in a voice on the person's own computer (voice machine:<id>, plan 141): off unless
+            // AI_MACHINE_VOICES=1, and only once OpenVibe.Bot carries bot.command@1 1.2.0's speech value.
+            machineVoices: env.AI_MACHINE_VOICES === '1',
         },
         // ── Spend safety for runs nobody pays for (the free allowance, the anonymous Try it) ──
         // A run with no person's own token, no app project, no service run-token budget and no own key may

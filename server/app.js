@@ -365,7 +365,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // The Anthropic-compatible endpoint (POST /v1/messages, GET /v1/models): runs of ai.messages (Codes C3).
     app.use(require('./api/messages').messagesRouter({ runs, auth, config, registry, presets, receipts, db, log }));
     // The Exchange speech endpoint (POST /v1/audio/speech): runs of ai.speak, metered per character.
-    app.use(require('./api/speech').speechRouter({ runs, auth, config, presets, receipts, db, log }));
+    app.use(require('./api/speech').speechRouter({ runs, auth, config, machines, presets, receipts, db, log }));
     app.use(require('./api/audio-lines').audioLinesRouter({ runs, auth, config, presets, receipts, db, mediaStore, log }));
     app.use(require('./api/attribution-quotas').attributionQuotasRouter({ db, quotas, auth, clock, sendError: (res, err, ctx) => sendError(res, err, ctx, log) }));
     if (memory) app.use(require('./memory').memoryRouter({ memory, memoryImport, services: memoryServices, sharing: memorySharing, auth, config, clock, log, sendError: (res, err, ctx) => sendError(res, err, ctx, log) }));
