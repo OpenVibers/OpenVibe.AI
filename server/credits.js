@@ -471,8 +471,15 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
         }
     }
 
+    /** What Billing charges for this usage on the card the settle sends (nano-USD; 0 with no card). */
+    function chargeOf(usage = {}) {
+        if (!s.retail) return 0n;
+        const u = usageOf(usage);
+        return retailChargeNano(s.retail, { input: u.input_tokens, cached: u.cached_read_tokens, cacheWrite: u.cache_write_tokens, output: u.output_tokens });
+    }
+
     return {
-        onRoute, holdRoute, observe, settle, release, projectedNano, usageOf, requestId: s.requestId,
+        onRoute, holdRoute, observe, settle, release, projectedNano, usageOf, chargeOf, requestId: s.requestId,
         get holdId() { return s.holdId; }, get heldNano() { return s.heldNano; }, get retail() { return s.retail; },
         get streamedChars() { return s.streamedChars; }, get settled() { return s.settled; }, get released() { return s.released; },
         get inputTokens() { return s.inputTokens; }, get payer() { return s.payer; },

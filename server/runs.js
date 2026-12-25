@@ -836,10 +836,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // (server/quota.js chargeFiles). Both are checked before the run is stored or a provider is called;
         // the references only are counted here, never the bytes.
         const filesOnTurn = Array.isArray(input && input.files) ? input.files : [];
+        let filesCharged = null;
         if (filesOnTurn.length) {
             try {
                 require('./file-inputs').checkLimits(filesOnTurn);
-                await quotas.chargeFiles(ctx, filesOnTurn);
+                filesCharged = await quotas.chargeFiles(ctx, filesOnTurn);
             } catch (err) { if (hold) await tiers.release(hold); throw err; }
         }
 
@@ -863,7 +864,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 }
                 await events.runChanged(await getRow(id));
             });
-        } catch (err) { if (hold) await tiers.release(hold); throw err; }
+        } catch (err) {
+            if (hold) await tiers.release(hold);
+            // The run was not stored (its locked admission refused it, 12-24): what the quotas counted for it goes back.
+            if ((reserved || filesCharged) && typeof quotas.unreserve === 'function') {
+                await quotas.unreserve(reserved, filesCharged).catch((uerr) => log.warn(`[runs] ${id}: the refused run's quota count was not taken back: ${(uerr && uerr.message) || uerr}`));
+            }
+            throw err;
+        }
         await registry.audit(principal.sub, retryOf ? 'run.retry' : 'run.create', 'run', id, { trace, metadata: { workflow: wf.key, version: wf.version, target: ctx.targetKey, retry_of: retryOf, ...(pinned ? { pinned_offer: pinned } : {}) } });
         // L55 C3: a service running on a person's own key (the person allowed it for that provider) is audited: who,
         // which service, which provider, which run. The key itself is never in the row.
@@ -1493,29 +1501,33 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // and the explain, never appended to that sentence.
             const extra = err instanceof AiError && err.extra && err.code !== 'ai.resting' ? JSON.stringify(err.extra).slice(0, 2000) : null;
             const explain = err instanceof AiError && err.extra && err.extra.explain ? JSON.stringify(err.extra.explain) : null;
+            // What the run's answered requests spent, and what its Balance hold is settled with below: a stream that was
+            // stopped or broke part way is charged what it streamed, though no answered request logged it.
+            const spent = await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
+            const streamedOut = credit && credit.holdId ? Math.ceil(credit.streamedChars / 4) : 0;
+            const produced = Number(spent.ti) > 0 || Number(spent.tout) > 0 || streamedOut > 0 || logged.some((e) => e.status === 'ok');
+            const billedUsage = credit && credit.holdId ? { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: 0 } : null;
             await db.tx(async () => {
                 const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain), finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
                     .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain, iso(clock.now()), id);
                 // A run that broke (or was stopped) may still be charged what it used: that is what stays on the person's
-                // cap (12-24). Its hold is settled once, here, also when Stop wrote its end first.
+                // cap (12-24), at least what Billing is charged for it. Its hold is settled once, here, also when Stop
+                // wrote its end first.
                 if (spendConsents && ctx.paidBy === 'consent') {
-                    const used = await db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
-                    await spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, Number(used && used.c) || 0);
+                    const chargedNano = billedUsage && produced && typeof credit.chargeOf === 'function' ? credit.chargeOf(billedUsage) : 0n;
+                    await spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, Number(spent.c) || 0, { chargedNano });
                 }
                 if (f.changes) await events.runChanged(await getRow(id));
             });
-            const spent = await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
             const lastAttempt = logged.filter(e => e.status !== 'skipped').at(-1);
             await writeReceipt({ row: { ...await getRow(id), cost_usd: Number(spent.c) || 0, provider_key: lastAttempt?.provider_key || null, model_key: lastAttempt?.model_key || null }, explain: parseJson(explain, null), usage: { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) } });
             // Balance: nothing reached a provider (or it failed before the first token) releases the hold; an abort
             // or a failure after tokens streamed settles the partial usage it did produce.
             if (credit && credit.holdId) {
                 try {
-                    const streamedOut = Math.ceil(credit.streamedChars / 4);
-                    const produced = Number(spent.ti) > 0 || Number(spent.tout) > 0 || streamedOut > 0 || logged.some((e) => e.status === 'ok');
                     if (produced) {
                         await settleCredits(credit, {
-                            usage: { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: 0 },
+                            usage: billedUsage,
                             costUsd: Number(spent.c) || 0,
                             explain: err instanceof AiError && err.extra && err.extra.explain ? err.extra.explain : null, logged,
                             startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),

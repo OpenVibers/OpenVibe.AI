@@ -1086,6 +1086,84 @@ t.test('a paid run stopped while it waits in the queue gives its hold back at on
     } finally { up.open(); await h.stop(); await up.close(); await billing.close(); }
 });
 
+// A run the locked admission refuses (its yes was taken back a moment ago, or runs started together took the cap) is not
+// stored, so it is not counted either: the quotas' request counters and the files it carried stay as they were.
+t.test('a paid run refused when it is stored is not counted against the quotas', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up, { cost: { in_per_mtok: 1, out_per_mtok: 5000 } });
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 100 } })).status, 200);
+        const run = (input = { messages: [{ role: 'user', content: 'review this' }] }) => request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: token('live', ALL), body: {
+            workflow: 'ai.complete', input, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person', max_cost_usd: 5 } });
+        assert.strictEqual((await run()).body.run.status, 'succeeded');   // the yes is now cached for 30 s
+        const counted = async () => {
+            const r = await h.db.prepare('SELECT COALESCE(SUM(requests), 0) AS n, COALESCE(SUM(files), 0) AS f FROM usage_counters').get();
+            return { requests: Number(r.n), files: Number(r.f) };
+        };
+        const before = await counted();
+        await h.db.prepare("DELETE FROM spend_consents WHERE subject = ? AND service = 'live'").run(PERSON);
+        const gone = await run({ messages: [{ role: 'user', content: 'review this' }], files: [{ id: 'med_01ARZ3NDEKTSV4RRFFQ69G5F01', name: 'a.txt', size: 12 }] });
+        assert.strictEqual(gone.status, 402, gone.text.slice(0, 300));
+        assert.strictEqual(gone.body.code, 'ai.spend_not_allowed', gone.text.slice(0, 300));
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM runs').get()).n), 1, 'the refused run is not stored');
+        assert.deepStrictEqual(await counted(), before, 'nor counted');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+// A paid stream stopped part way is charged what it had streamed (Billing settles the partial usage): that charge stays on
+// the person's cap too, so the hold it gives back is never more than what the run did not spend.
+t.test('a paid stream stopped part way counts what Billing charged for it on the cap', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('slow');
+    const h = await bootWith(billing);
+    const controller = new AbortController();
+    let reader = null;
+    try {
+        await seed(h, up, { cost: { in_per_mtok: 1, out_per_mtok: 5000 } });
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 100 } })).status, 200);
+        const task = token('live', ALL);
+        const jti = JSON.parse(Buffer.from(task.split('.')[1], 'base64url').toString()).jti;
+        const res = await fetch(`${h.base}/v1/chat/completions`, { method: 'POST', signal: controller.signal,
+            headers: { Authorization: `Bearer ${task}`, 'Content-Type': 'application/json', 'x-openvibe-pay': 'person' },
+            body: JSON.stringify({ stream: true, max_tokens: 2000, messages: [{ role: 'user', content: 'stream please' }], x_openvibe: { on_behalf_of: { type: 'user', id: PERSON } } }) });
+        assert.strictEqual(res.status, 200, await (res.ok ? Promise.resolve('') : res.text()));
+        const runId = res.headers.get('x-openvibe-run-id');
+        reader = res.body.getReader();
+        let seen = '';
+        while (!seen.includes('the upstream')) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            seen += Buffer.from(value).toString();
+        }
+        assert.ok(seen.includes('the upstream'), `the answer began streaming: ${seen.slice(-300)}`);
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(runId)).n), 1, 'the run holds its limit');
+        const stopped = await request(h.base, 'POST', `/api/v1/runs/${runId}/cancel`, { tok: task });
+        assert.ok(stopped.status < 300, stopped.text);
+        await reader.cancel().catch(() => {});
+        const entry = h.runs.inflight.get(runId);
+        if (entry) await entry.promise;
+        assert.strictEqual(billing.settlements.size, 1, 'the partial stream is charged');
+        const charged = BigInt([...billing.settlements.values()][0].charge_nano_usd);
+        assert.ok(charged > 0n, 'something was streamed and charged');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(runId)).n), 0, 'the hold is settled');
+        const spent = await h.spendConsents.taskSpent(jti, PERSON);
+        assert.ok(spent >= charged, `the cap counts what they were charged (${charged}), not ${spent}`);
+        assert.ok(await h.spendConsents.daySpent(PERSON, 'live') >= charged, 'and so does the day');
+    } finally {
+        controller.abort();
+        if (reader) await reader.cancel().catch(() => {});
+        await up.close();
+        const inflight = [...h.runs.inflight.values()];
+        for (const entry of inflight) { entry.controller.abort(); if (typeof entry.release === 'function') entry.release(); }
+        await Promise.allSettled(inflight.map((entry) => entry.promise));
+        await h.stop(); await billing.close();
+    }
+});
+
 t.test('a paid run the restart failed counts what it spent and holds nothing more', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');
