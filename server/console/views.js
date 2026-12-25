@@ -146,6 +146,8 @@ function healthText(h, { breaker = {}, now = Date.now() } = {}) {
     const st = (h && h.state) || 'closed';
     if (st === 'closed') return { text: h && h.consecutive_failures ? `Working (${h.consecutive_failures} error${h.consecutive_failures === 1 ? '' : 's'} in a row so far)` : 'Working', cls: 'ok' };
     if (st === 'half_open') return { text: 'Testing again: the next request tries it once', cls: 'warn' };
+    // The provider named the date the key works again (a usage limit): say that date, not a time of day.
+    if (h.paused_until) return { text: `Paused: the provider stopped this key until ${h.paused_until.slice(0, 16).replace('T', ' ')} UTC; tries it once then`, cls: 'bad' };
     const cooldown = h.exhausted_at ? Number(breaker.exhaustedCooldownMs || 900000) : Number(breaker.cooldownMs || 30000);
     const at = h.retry_at ? new Date(Number(h.retry_at)) : h.opened_at ? new Date(Number(h.opened_at) + cooldown) : null;
     const hhmm = at && Number.isFinite(at.getTime()) ? `${at.toISOString().slice(11, 16)} UTC` : 'soon';

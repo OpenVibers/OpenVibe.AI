@@ -172,7 +172,17 @@ Every provider API call uses a module-owned host allowlist, HTTPS, disabled redi
 `POST /v1/find` (`server/search/find.js`, 12-21) answers what a thing is, the facts worth knowing about it, and which
 pages say so. One finder for every site: `profile` picks the facts (`any`, `shoe_release`, `product`, `deal`, `ai_model`,
 `software_release`, `event`, `media_release`; `GET /v1/find/profiles` lists their fields), and `fields` chooses among them
-or adds your own.
+or adds your own; `schema` instead gives your own JSON schema, and only its properties are answered (each a string, number,
+integer or boolean, or an array of one; `format` `date`, `date-time`, `uri`, `money` or `code`).
+
+A profile is data (`server/search/find-profiles.js`): `{ about, kinds, fields, look? }`, checked at boot. Nothing in the
+code names a profile or a field: a field marked `owner` (a brand, a publisher, a shop) names whose own site settles a fact,
+`earlier` holds a value from before (a deal's `was`: "was $59" speaks for it and never for the price now), `many` has
+several at once (a card's part number and UPC), and `look` says what names one in a photo. A new kind of thing is one
+row and no code; `test/find-profiles.test.js` proves every profile over recorded pages and adds a `board_game` as data
+only. A thing stands only when a page the model cites for it names it, or writes one of its numbers, prices, days, codes
+or addresses whole in its own words: a page about something else gives `things: []` and says so in `gaps`. Being at an
+address is no proof of what a page shows, and a bare number is no price ("bake at 250 degrees" is no US$250).
 
 ```json
 { "url": "https://…", "image": { "data_url": "…" }, "q": "limited to 150 pairs?", "profile": "shoe_release" }
@@ -192,7 +202,7 @@ or adds your own.
   same standing are `disputed`.
 - **Decided in code.** A model reads the pages; `server/search/find-agree.js` decides. A number, price, day, code or
   address that no cited page carries, or a value that is none (an object, two currencies, `24:00`), is dropped
-  (`receipt.facts_dropped`). A field of your own takes only `name`, `type`, `about` and `many` (true or false).
+  (`receipt.facts_dropped`). A field of your own takes only `name`, `type`, `about`, `many`, `owner` and `earlier` (each true or false).
 - **Photos** are read once, never kept, and never used to name a person. A photo that shows nothing with a name says so.
 - **Posts behind a sign-in** (many Instagram posts) can't be read: `gaps` asks for a photo or a few words.
 - **Time.** A find answers within 150 s (`FIND_TIME_MS`): then nothing more starts, the model step or search still running
