@@ -158,7 +158,7 @@ const TOOLS = [
     },
     {
         name: 'exchange_find',
-        description: 'Find out what a link, a photo or a few words are about: the thing, its facts (price, release, version, licence, tickets … by profile) and which pages say so. A fact is confirmed by the maker\'s own site or by two separate sites, else reported; differing values are all kept. Use it for a product, a deal, a shoe drop, an AI model, a software release, an event or a film; use exchange_search for a plain question.',
+        description: 'Find out what a link, a photo or a few words are about: the thing, its facts (price, release, version, licence, tickets … by profile) and which pages say so. A fact is confirmed by the maker\'s own site or by two separate sites, else reported; differing values are all kept, and prices in two currencies are two facts. A post behind a sign-in is not read: add a photo or a few words. Use it for a product, a deal, a shoe drop, an AI model, a software release, an event or a film; use exchange_search for a plain question.',
         inputSchema: require('../search/find-profiles').BODY,
     },
     {

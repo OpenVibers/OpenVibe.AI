@@ -11,7 +11,9 @@
  *   GET /v1/search/research, GET …/:id, GET …/:id/events, POST …/:id/cancel
  *
  * Money: made with an Exchange key, the run holds max_cost_usd (default by effort, at most 10) on the key while it runs
- * and settles at what its searches and model steps cost; a person's own run searches free engines only (10 a day).
+ * and settles at what its searches and model steps cost; a person's own run searches free engines only (10 a day). The
+ * row keeps the hold's ref, so a restart takes the same hold up again and settles it once; a key revoked meanwhile ends
+ * the run with an error before any further search.
  */
 const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
@@ -28,6 +30,9 @@ const EFFORTS = {
     high: { questions: 6, depth: 'deep', rounds: 2, follow: 4, usd: 1 },
 };
 const OPEN = ['queued', 'planning', 'searching', 'reflecting', 'writing'];
+const OPEN_SQL = OPEN.map((x) => `'${x}'`).join(', ');
+// A step that finds its run cancelled stops where it is (nothing more is sent, nothing reopens it).
+const stopped = () => Object.assign(new Error('the research run was stopped'), { stopped: true });
 const PARALLEL = 3;
 const TICK_MS = 2000;
 const KEEP_DAYS = 30;
@@ -35,6 +40,7 @@ const WRITE_PREFER = 'deepseek/deepseek-flash';
 const iso = (ms) => new Date(ms).toISOString();
 const usd = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
 const json = (v, d) => (v == null ? d : typeof v === 'string' ? JSON.parse(v) : v);
+const ENDED_SQL = `status NOT IN (${OPEN_SQL})`;
 
 function specOf(b) {
     if (!b || typeof b !== 'object' || Array.isArray(b)) throw invalid('A JSON object is required');
@@ -115,32 +121,84 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
     }
 
     // ── Running ──
+    // run id → the key's hold, while it runs here. The row keeps the hold's ref too, so a restart takes the same hold up
+    // again (and settles it once) instead of leaving it reserved on the key's month.
     const holds = new Map();
+    const running = new Set();   // run ids with a step under way: that step settles the hold when it ends
+    /** A step's event, kept only while the run is open. */
     async function event(r, type, data = {}) {
-        await db.prepare(`UPDATE search_research SET events = events || ?::jsonb, updated_at = ? WHERE id = ?`).run(JSON.stringify([{ at: iso(now()), type, ...data }]), iso(now()), r.id);
+        await db.prepare(`UPDATE search_research SET events = events || ?::jsonb, updated_at = ? WHERE id = ? AND status IN (${OPEN_SQL})`).run(JSON.stringify([{ at: iso(now()), type, ...data }]), iso(now()), r.id);
     }
+    /** Ends a run that is still open (never one already ended), and settles its hold unless a step is under way. */
     async function finish(r, status, error = null) {
-        const h = holds.get(r.id);
-        holds.delete(r.id);
         const spent = Number((await db.prepare('SELECT cost_usd FROM search_research WHERE id = ?').get(r.id) || {}).cost_usd) || 0;
-        if (h) await h.settle({ cost_usd: spent }).catch((e) => log.warn(`[research] settle ${r.id}: ${e.message}`));
-        await event(r, status, { ...(error ? { error } : {}), cost_usd: usd(spent) });
-        await db.prepare('UPDATE search_research SET status = ?, error = ?, pending = ?, finished_at = ?, updated_at = ? WHERE id = ?')
-            .run(status, error, '[]', iso(now()), iso(now()), r.id);
+        const ended = await db.prepare(`UPDATE search_research SET status = ?, error = ?, pending = ?, events = events || ?::jsonb, finished_at = ?, updated_at = ? WHERE id = ? AND status IN (${OPEN_SQL})`)
+            .run(status, error, '[]', JSON.stringify([{ at: iso(now()), type: status, ...(error ? { error } : {}), cost_usd: usd(spent) }]), iso(now()), iso(now()), r.id);
+        if (!running.has(r.id)) await release(r.id).catch((e) => log.warn(`[research] settle ${r.id}: ${e.message}`));   // else the next tick settles it
+        return !!(ended && ended.changes);
+    }
+    /**
+     * The key's hold, settled once at what the whole run cost: the one held here, or the one the row keeps (a restart).
+     * A failed read keeps the hold for the next tick; a failed settle keeps it in the row, and the next tick tries again.
+     */
+    async function release(id) {
+        const h = holds.get(id);
+        const row = await db.prepare('SELECT cost_usd, hold FROM search_research WHERE id = ?').get(id);
+        if (!h && !(row && row.hold)) { holds.delete(id); return; }
+        if (h) { if (holds.get(id) !== h) return; holds.delete(id); }   // else settled meanwhile
+        const spent = Number((row || {}).cost_usd) || 0;
+        const hold = h || (keys ? await keys.resume(json(row.hold, null)) : null);
+        if (hold) await hold.settle({ cost_usd: spent });   // a hold no longer reserved (settled before) has nothing to settle
+        if (row && row.hold) await db.prepare(`UPDATE search_research SET hold = NULL WHERE id = ? AND ${ENDED_SQL}`).run(id);
+    }
+    /** A hold (held here or kept in the row) whose run has ended, with no step under way, is settled; a failed read
+     * leaves it for the next tick. */
+    async function settleIfEnded(id) {
+        if (running.has(id)) return;
+        const x = await db.prepare('SELECT status FROM search_research WHERE id = ?').get(id);
+        if (!x || !OPEN.includes(x.status)) await release(id);
+    }
+    /** Checked right before each search and model step: a cancelled run sends nothing more. */
+    async function stillOpen(r) {
+        const x = await db.prepare('SELECT status FROM search_research WHERE id = ?').get(r.id);
+        if (!x || !OPEN.includes(x.status)) throw stopped();
     }
     const addCost = (r, n) => db.prepare('UPDATE search_research SET cost_usd = cost_usd + ?, updated_at = ? WHERE id = ?').run(usd(n), iso(now()), r.id);
     const left = async (r) => Number(r.max_cost_usd) - (Number((await db.prepare('SELECT cost_usd FROM search_research WHERE id = ?').get(r.id) || {}).cost_usd) || 0);
     async function modelStep(r, req) {
+        await stillOpen(r);
         const out = await llm.call({ routeKey: 'default.json', temperature: 0.2, prefer: WRITE_PREFER, ...req });
         await addCost(r, Number(out.cost_usd) || 0);
         return out.json;
     }
+    /**
+     * The key's hold for this run: the one its row keeps (after a restart), or a new one for what is left (a run saved
+     * before holds were kept has none). A key revoked or expired meanwhile (checked before every step, held here or not), or
+     * a hold the key refuses, throws, and the run ends with that error before any further search; a run ended meanwhile stops.
+     */
     async function ensureHold(r) {
-        if (!r.key_id || !keys || holds.has(r.id) || Number(r.max_cost_usd) <= 0) return;
+        if (!r.key_id || !keys || Number(r.max_cost_usd) <= 0) return;
+        const revoked = () => new AiError(401, 'token.invalid', 'The Exchange key that pays for this run is revoked, expired or gone');
+        if (holds.has(r.id)) { if (!(await keys.active(r.key_id))) throw revoked(); return; }
+        const kept = r.hold ? await keys.resume(json(r.hold, null)) : null;
+        if (!(await keys.active(r.key_id))) throw revoked();
+        if (kept) {
+            // Still open and still holding: a cancel while it was taken up again has settled it, and the run stops.
+            if (!(await db.prepare(`UPDATE search_research SET updated_at = ? WHERE id = ? AND status IN (${OPEN_SQL}) AND hold IS NOT NULL RETURNING id`).get(iso(now()), r.id))) throw stopped();
+            holds.set(r.id, kept);
+            return;
+        }
         const key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(r.key_id);
         if (!key) throw new AiError(401, 'token.invalid', 'The Exchange key that pays for this run is gone');
         const room = await left(r);
-        if (room > 0) holds.set(r.id, await keys.reserve(key, 'search:/v1/search/research', false, room, true));
+        if (room <= 0) return;
+        const h = await keys.reserve(key, 'search:/v1/search/research', false, room, true);
+        let open;
+        try {
+            open = await db.prepare(`UPDATE search_research SET hold = ?, updated_at = ? WHERE id = ? AND status IN (${OPEN_SQL}) RETURNING id`).get(JSON.stringify(h.ref), iso(now()), r.id);
+        } catch (err) { await h.settle({ cost_usd: 0 }).catch(() => {}); throw err; }   // not kept: give it back
+        if (!open) { await h.settle({ cost_usd: 0 }); throw stopped(); }   // ended meanwhile: give it back
+        holds.set(r.id, h);
     }
     /** One question, searched with a sourced answer: on the key within what is left, or free engines only. */
     async function ask(r, spec, q) {
@@ -148,6 +206,7 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
         const room = await left(r);
         const paid = r.key_id && holds.has(r.id) && room > 0.002;
         const per = Math.min(room, e.usd / Math.max(2, e.questions));
+        await stillOpen(r);
         const body = { q: q.slice(0, 500), depth: e.depth, output: 'answer', limit: 8, objective: spec.instructions.slice(0, 1000), ...(paid ? { max_cost_usd: per } : { free_only: true }) };
         const out = await search.search('web', body, { subject: r.owner_subject, ...(paid ? { budget: per } : {}) });
         await addCost(r, await settledCharge(out, CHARGE));
@@ -210,10 +269,11 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
         const e = EFFORTS[spec.effort] || EFFORTS.low;
         await ensureHold(r);
         if (r.status === 'queued' || r.status === 'planning') {
-            await db.prepare("UPDATE search_research SET status = 'planning', updated_at = ? WHERE id = ?").run(iso(now()), r.id);
+            const claimed = await db.prepare("UPDATE search_research SET status = 'planning', updated_at = ? WHERE id = ? AND status IN ('queued', 'planning')").run(iso(now()), r.id);
+            if (!claimed.changes) return;
             const qs = await plan(r, spec);
             await event(r, 'plan', { questions: qs });
-            await db.prepare("UPDATE search_research SET status = 'searching', pending = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(qs), iso(now()), r.id);
+            await db.prepare("UPDATE search_research SET status = 'searching', pending = ?, updated_at = ? WHERE id = ? AND status = 'planning'").run(JSON.stringify(qs), iso(now()), r.id);
             return;
         }
         if (r.status === 'searching') {
@@ -226,20 +286,21 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
             // Another round when the effort has one left and, on a key, money is left for it.
             const another = Number(r.rounds) < e.rounds && (!r.key_id || Number(r.max_cost_usd) <= 0 || await left(r) > 0.01);
             const next = rest.length ? 'searching' : another ? 'reflecting' : 'writing';
-            await db.prepare('UPDATE search_research SET pending = ?, findings = ?, status = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(rest), JSON.stringify(findings), next, iso(now()), r.id);
+            await db.prepare("UPDATE search_research SET pending = ?, findings = ?, status = ?, updated_at = ? WHERE id = ? AND status = 'searching'").run(JSON.stringify(rest), JSON.stringify(findings), next, iso(now()), r.id);
             return;
         }
         if (r.status === 'reflecting') {
             const findings = json(r.findings, []);
             const more = await reflect(r, spec, findings);
             await event(r, 'gaps', { questions: more });
-            await db.prepare('UPDATE search_research SET rounds = rounds + 1, pending = ?, status = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(more), more.length ? 'searching' : 'writing', iso(now()), r.id);
+            await db.prepare("UPDATE search_research SET rounds = rounds + 1, pending = ?, status = ?, updated_at = ? WHERE id = ? AND status = 'reflecting'").run(JSON.stringify(more), more.length ? 'searching' : 'writing', iso(now()), r.id);
             return;
         }
         if (r.status === 'writing') {
             await event(r, 'writing');
             const output = await write(r, spec, json(r.findings, []));
-            await db.prepare('UPDATE search_research SET output = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(output), iso(now()), r.id);
+            const kept = await db.prepare("UPDATE search_research SET output = ?, updated_at = ? WHERE id = ? AND status = 'writing'").run(JSON.stringify(output), iso(now()), r.id);
+            if (!kept.changes) return;
             await event(r, 'output', { citations: output.citations.length });
             return finish(r, output.content || output.structured != null ? 'done' : 'error', output.content || output.structured != null ? null : (output.note || 'the report could not be written'));
         }
@@ -253,11 +314,27 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
         try {
             if (now() - lastPrune > 3600000) {
                 lastPrune = now();
-                await db.prepare("DELETE FROM search_research WHERE created_at < ? AND status IN ('done', 'cancelled', 'error')").run(iso(now() - KEEP_DAYS * 86400000));
+                await db.prepare("DELETE FROM search_research WHERE created_at < ? AND status IN ('done', 'cancelled', 'error') AND hold IS NULL").run(iso(now() - KEEP_DAYS * 86400000));
             }
+            // A hold left by a step whose last read failed is settled once its run is seen ended.
+            for (const id of [...holds.keys()]) await settleIfEnded(id).catch((e) => log.warn(`[research] settle ${id}: ${e.message}`));
+            // A hold an ended run still keeps in its row (the process stopped before it settled, or the settle failed).
+            const heldEnded = await db.prepare(`SELECT id FROM search_research WHERE hold IS NOT NULL AND ${ENDED_SQL} ORDER BY updated_at LIMIT 10`).all();
+            for (const x of heldEnded) if (!running.has(x.id)) await release(x.id).catch((e) => log.warn(`[research] settle ${x.id}: ${e.message}`));
             const open = await db.prepare(`SELECT * FROM search_research WHERE status IN (${OPEN.map(() => '?').join(', ')}) ORDER BY updated_at LIMIT 2`).all(...OPEN);
             for (const r of open) {
-                try { await step(r); } catch (err) { log.warn(`[research] ${r.id}: ${err && err.message}`); await finish(r, 'error', String((err && err.message) || 'failed').slice(0, 300)); }
+                running.add(r.id);
+                try {
+                    // Read again: the run may have been cancelled while the one before it ran.
+                    const fresh = await db.prepare('SELECT * FROM search_research WHERE id = ?').get(r.id);
+                    if (fresh && OPEN.includes(fresh.status)) await step(fresh);
+                } catch (err) {
+                    if (!(err && err.stopped)) { log.warn(`[research] ${r.id}: ${err && err.message}`); await finish(r, 'error', String((err && err.message) || 'failed').slice(0, 300)); }
+                } finally {
+                    running.delete(r.id);
+                    // The step has ended: a run it found cancelled or ended has its hold settled now, once.
+                    await settleIfEnded(r.id).catch((e) => log.warn(`[research] settle ${r.id}: ${e.message}`));
+                }
                 ran++;
             }
         } finally { busy = false; }

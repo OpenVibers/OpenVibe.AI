@@ -53,7 +53,7 @@ t.test('a provider switched on with its key is listed, each fact with its page',
         says: 'Keeps what you send for 30 days, and does not train on it.',
         uses: ['chat and writing', 'speech to text'], models: ['Acme Ears', 'Acme Large'],
         keeps: { answer: 'yes', days: 30, source: 'https://acme.example/data' },
-        trains: { answer: 'no', source: 'https://acme.example/data' },
+        trains: { answer: 'no', source: 'https://acme.example/data' }, our_account: [],
         region: null, wording: 'API data is kept for 30 days for abuse checks and never used for training.',
         policy_url: 'https://acme.example/privacy', checked_on: '2026-12-01',
     });

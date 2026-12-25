@@ -75,7 +75,11 @@ instead of flooding a queue. Operators disposition a case — `acknowledged`, `d
 with who, when and a note — at `POST /api/v1/admin/console/abuse-review/:id/disposition` (provider-manage
 cap, the same write cap as the rest of the console); `GET /api/v1/admin/console/abuse-review?status=`
 lists them under the usage-read cap, and the disposition itself lands in the audit log as
-`abuse.review_disposed`. Only a signal with an event time strictly after disposition opens or updates a fresh case. A delayed event
+`abuse.review_disposed`. `reviewed_by` (and the audit row's actor) is the person who acted when Exchange's service
+names a person (`X-OV-Subject`, a `usr_…` id; Exchange sends no role here, because its console admits only
+the owner), unless it also sends an `X-OV-Role` other than `owner`. Otherwise it is the calling service's own
+principal, and the header from any other caller is ignored. The GPU supply routes stay stricter: they also need
+`X-OV-Role: owner`. Only a signal with an event time strictly after disposition opens or updates a fresh case. A delayed event
 dated at or before the disposition still has its legacy audit entry; it cannot change the reviewed
 case or count against a successor. The cases hold the
 same ASN-and-counts facts as the audit row, never an address, device id or prompt.
@@ -86,7 +90,7 @@ On embedded PGlite, the explicit queue or maintenance drains the backlog instead
 with background work from a throttle or overview. A full or unavailable queue does not suppress the original audit.
 Event time orders case facts; rolled-up duplicates do not appear as operator dispositions.
 
-[Exchange's abuse page](https://openvibe.exchange/console/abuse) still shows the legacy throttle audit, and the gauge `ai_abuse_throttles{reason}` (events in the last 15 minutes)
+[Exchange's abuse page](https://openvibe.exchange/console/abuse) shows the throttle audit and the review queue with its three dispositions, and the gauge `ai_abuse_throttles{reason}` (events in the last 15 minutes)
 is on `/metrics`. OpenVibe.Host's `deploy/prometheus/openvibe-rules.yml` raises `OpenVibeAiAbuseThrottling`
 (severity ticket) above 20 in 15 minutes.
 
