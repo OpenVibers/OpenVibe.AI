@@ -626,7 +626,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
             ? { completion: { choices: [{ index: 0, message, finish_reason: answer.finish || (message.tool_calls ? 'tool_calls' : 'stop') }], system_fingerprint: null }, text, json: null, model: answer.model || chosen.model, usage }
             : operation === 'messages'
                 ? { message: { role: 'assistant', content: [{ type: 'text', text }], model: answer.model || chosen.model, usage }, model: answer.model || chosen.model, usage }
-                : { text, json: null, model: answer.model || chosen.model, usage };
+                : { incomplete: answer.incomplete, text, json: null, model: answer.model || chosen.model, usage };
         const community = { ...facts.community, verification: chosen.status, reputation: chosen.reputation,
             credits_micro: recorded.credits_micro, earning_status: recorded.earning_status, self_served: recorded.self_served, kudos: recorded.kudos };
         const explain = {
