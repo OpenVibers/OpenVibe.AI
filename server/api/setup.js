@@ -28,6 +28,8 @@ const { AiError, sendError, providerSecret, sha256 } = require('../util');
 const { STEPS, stepById, offersOf, keyPageOf } = require('../setup/catalog');
 const { KINDS } = require('../decisions/config');
 const { perThousand } = require('../search/rate-cards');
+const { datedLimit } = require('../providers/failure');
+const { kindOfRoute, kindRunsWhere } = require('../setup/caps');
 
 const MONTH_MS = 30 * 24 * 3600 * 1000;
 /** The voice each speech provider's own test speaks with: one of that provider's own voices. */
@@ -213,7 +215,9 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
      * The open circuits, read the way the router reads them (server/providers/index.js health): a provider whose
      * circuits were opened under another key than the one it has now has them reset, so none of them counts; once a
      * provider has per-model circuits, its provider-level roll-up (provider_health) is not a failure of a model
-     * without one of its own. Only a provider with no per-model rows still answers to its legacy provider_health row.
+     * without one of its own, except a dated usage limit, which pauses every model of the provider (failure.js
+     * datedLimit, as skipReason reads it). Only a provider with no per-model rows still answers to its legacy
+     * provider_health row.
      * A read that fails answers null, never an empty set: a failed read is not "nothing is failing" (both tables are
      * made by the migrations at boot, so there is no older database without them).
      */
@@ -222,7 +226,7 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         const withRows = new Set();
         try {
             const byProvider = new Map();
-            for (const row of await db.prepare('SELECT provider_key, model_key, state, key_stamp FROM provider_circuits').all()) {
+            for (const row of await db.prepare('SELECT provider_key, model_key, state, key_stamp, failure_class, last_error FROM provider_circuits').all()) {
                 if (!byProvider.has(row.provider_key)) byProvider.set(row.provider_key, []);
                 byProvider.get(row.provider_key).push(row);
             }
@@ -233,6 +237,9 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
                 const stamp = secret ? sha256(secret) : null;
                 if (!rows.every((row) => (row.key_stamp || null) === stamp)) continue;
                 for (const row of rows) if (row.state === 'open') out.add(`${key}/${row.model_key || ''}`);
+                // A usage limit with a date stops the key, not one model: the router skips every model of the provider
+                // while one of its circuits holds such a limit (provider_paused), so the whole provider is failing.
+                if (rows.some((row) => datedLimit(row))) out.add(`${key}/`);
             }
             for (const row of await db.prepare("SELECT provider_key FROM provider_health WHERE state = 'open'").all()) {
                 if (!withRows.has(row.provider_key)) out.add(`${row.provider_key}/`);
@@ -248,14 +255,21 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         const since = new Date(clock.now() - MONTH_MS).toISOString();
         const monthStart = new Date(clock.now());
         monthStart.setUTCDate(1); monthStart.setUTCHours(0, 0, 0, 0);
-        const aliases = (await registry.listRoutes()).filter((x) => x.alias_of === routeKey).map((x) => x.key);
-        const keys = [routeKey, ...aliases];
-        const marks = keys.map(() => '?').join(', ');
+        // A task kind's route shows the whole kind's spend, the same runs its monthly cap counts
+        // (server/setup/caps.js); any other route shows its own runs and its aliases'.
+        const kind = kindOfRoute(routeKey);
+        let where;
+        if (kind) where = kindRunsWhere(kind);
+        else {
+            const aliases = (await registry.listRoutes()).filter((x) => x.alias_of === routeKey).map((x) => x.key);
+            const keys = [routeKey, ...aliases];
+            where = { sql: `route_key IN (${keys.map(() => '?').join(', ')})`, args: keys };
+        }
         try {
             const last30 = await db.prepare(`SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
-                WHERE created_at >= ? AND route_key IN (${marks}) AND status IN ('succeeded', 'cached')`).get(since, ...keys);
+                WHERE created_at >= ? AND ${where.sql} AND status IN ('succeeded', 'cached')`).get(since, ...where.args);
             const month = await db.prepare(`SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
-                WHERE created_at >= ? AND route_key IN (${marks}) AND status IN ('succeeded', 'cached')`).get(monthStart.toISOString(), ...keys);
+                WHERE created_at >= ? AND ${where.sql} AND status IN ('succeeded', 'cached')`).get(monthStart.toISOString(), ...where.args);
             return { calls_30d: Number(last30 && last30.calls) || 0, cost_30d: money(last30 && last30.cost), calls_month: Number(month && month.calls) || 0, cost_month: money(month && month.cost) };
         } catch { return { calls_30d: 0, cost_30d: 0, calls_month: 0, cost_month: 0 }; }
     }

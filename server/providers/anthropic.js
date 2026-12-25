@@ -11,7 +11,7 @@
  * ping). DeepSeek and MiniMax publish Anthropic-compatible endpoints, so the same adapter serves them at another
  * base_url.
  */
-const { postJson, ProviderError, deadline, describeAbort, schemaInstruction } = require('./common');
+const { unreachable, postJson, ProviderError, deadline, describeAbort, schemaInstruction } = require('./common');
 const { sseFrames } = require('./stream');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
@@ -156,8 +156,10 @@ function createAnthropicProvider(record, { apiKey = '', fetchImpl = globalThis.f
         // Claude thinks before it answers, out of max_tokens (12-13: The Rundown's topic pages, max_tokens 400, came back
         // empty from Claude Opus 5.5 every time after ~4.4 s; its segments, 1400, answered). An answer cut off at the cap
         // with nothing in it is asked once more with room to think; only the tokens used are billed.
-        if (!text && !tool && j.stop_reason === 'max_tokens' && !req.thinkRoom) {
-            return await chat({ ...req, maxTokens: Math.max(1, Number(req.maxTokens) || 1024) + CLAUDE_THINK_ROOM, thinkRoom: CLAUDE_THINK_ROOM });
+        // A spend cap's hard limit (req.hardMaxTokens) was paid for once: no second ask with more room. The empty answer
+        // was billed too, so its tokens go with the second one's.
+        if (!text && !tool && j.stop_reason === 'max_tokens' && !req.thinkRoom && !req.hardMaxTokens) {
+            return await usageParser.withFirst(usageParser.anthropicUsage(j.usage || {}), () => chat({ ...req, maxTokens: Math.max(1, Number(req.maxTokens) || 1024) + CLAUDE_THINK_ROOM, thinkRoom: CLAUDE_THINK_ROOM }));
         }
         if (tool && tool.input) { jsonOut = tool.input; if (!text) text = JSON.stringify(tool.input); }
         if (!jsonOut && req.json && (!jsonMode || jsonMode === 'format') && isCurrentClaude(req.model)) { try { jsonOut = JSON.parse(text); } catch { /* the engine repairs it */ } }
@@ -182,7 +184,7 @@ function createAnthropicProvider(record, { apiKey = '', fetchImpl = globalThis.f
                 body: JSON.stringify({ ...body, stream: true }), signal: deadline(req.signal, req.timeoutMs), stream: true,
             });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`connection failed: ${err.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || unreachable(err);
         }
         if (!res.ok) {
             const text = await res.text().catch(() => '');

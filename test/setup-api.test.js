@@ -112,6 +112,38 @@ t.test('a cap refuses the next run of that kind before it spends', async () => {
     await request(h.base, 'PUT', '/api/v1/setup/caps/chat', { tok: owner, body: { cap_usd: 0 } });
 });
 
+t.test('a kind\'s cap counts every route of that kind together (default.json and background.vision are both Vision)', async () => {
+    const runner = token('network', ['ai.run.create']);
+    const a = await request(h.base, 'POST', '/api/v1/runs?wait=15000', { tok: runner, body: { workflow: 'ai.generate', input: { prompt: 'vision cap one' } } });
+    const b = await request(h.base, 'POST', '/api/v1/runs?wait=15000', { tok: runner, body: { workflow: 'ai.generate', input: { prompt: 'vision cap two' } } });
+    assert.ok([200, 201].includes(a.status) && [200, 201].includes(b.status), a.text + b.text);
+    await h.db.prepare("UPDATE runs SET route_key = 'default.json', cost_usd = 15, status = 'succeeded' WHERE id = ?").run(a.body.run.id);
+    await h.db.prepare("UPDATE runs SET route_key = 'background.vision', cost_usd = 6, status = 'succeeded' WHERE id = ?").run(b.body.run.id);
+    const set = await request(h.base, 'PUT', '/api/v1/setup/caps/vision', { tok: owner, body: { cap_usd: 20 } });
+    assert.strictEqual(set.status, 200, set.text);
+    try {
+        const state = await request(h.base, 'GET', '/api/v1/setup', { tok: owner });
+        assert.strictEqual(state.body.steps.find((s) => s.id === 'vision').month_usd, 21, 'the Setup page shows the spend the cap counts');
+        const onJson = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: runner, body: { workflow: 'ai.classify', input: { text: 'a cat', labels: ['cat', 'dog'] } } });
+        assert.strictEqual(onJson.status, 429, onJson.text);
+        assert.strictEqual(onJson.body.code, 'cap.reached');
+        assert.match(onJson.body.message || onJson.text, /\$21\.00 this month/, 'the refusal names the whole kind\'s spend');
+        const onBackground = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: token('live', ['ai.run.create']), body: { workflow: 'live.paste.describe_image', input: { title: 'a cat', image: { data_url: 'data:image/png;base64,iVBORw0KGgo=' } } } });
+        assert.strictEqual(onBackground.status, 429, onBackground.text);
+        assert.strictEqual(onBackground.body.code, 'cap.reached');
+        const chat = await request(h.base, 'POST', '/api/v1/runs?wait=15000', { tok: runner, body: { workflow: 'ai.generate', input: { prompt: 'chat is its own kind' } } });
+        assert.ok([200, 201].includes(chat.status), 'a Vision cap never refuses a Chat run: ' + chat.text);
+    } finally {
+        await request(h.base, 'PUT', '/api/v1/setup/caps/vision', { tok: owner, body: { cap_usd: 0 } });
+    }
+});
+
+t.test('a cap that cannot be read refuses the run, never "no cap"', async () => {
+    const caps = require('../server/setup/caps');
+    const down = { prepare: () => ({ get: () => Promise.reject(new Error('database down')) }) };
+    await assert.rejects(caps.check({ db: down, routeKey: 'background.vision' }), /database down/);
+});
+
 t.test('the recommended set fills every route whose provider works, including the image route it creates', async () => {
     // DeepSeek and OpenAI get keys; Gemini (Vision) and Google speech have none, so their routes are kept (plan new 305).
     await h.registry.upsertProvider({ key: 'deepseek', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_SETUP_DEEPSEEK_KEY' }, { actor: 'test' });

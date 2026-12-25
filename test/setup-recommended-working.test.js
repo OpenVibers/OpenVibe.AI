@@ -121,6 +121,36 @@ t.test('one model\'s open circuit blocks that model only, not another model of t
     }
 });
 
+t.test('a dated usage limit on one model pauses every model of the provider, as the router skips them', async () => {
+    // DeepSeek's code model (deepseek-chat) heard "you will regain access on <date>": the key is paused, so the router
+    // skips deepseek-flash too (provider_paused, server/providers/index.js skipReason). Chat, Decisions and Code are all
+    // kept, and a route pinned to deepseek-flash is failing.
+    const h = await boot({ env: { AI_USER_MODULES: 'off', OV_R305_DS_KEY: 'r305-deepseek-key-0008' } });
+    try {
+        await h.registry.upsertProvider({ key: 'deepseek', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_R305_DS_KEY', base_url: 'https://api.deepseek.com' }, { actor: 'test' });
+        const limit = 'You have reached your specified workspace API usage limits. You will regain access on 2099-01-01 at 00:00 UTC.';
+        await h.db.prepare(`INSERT INTO provider_circuits (provider_key, model_key, state, failure_class, consecutive_failures, opened_at, retry_at, backoff_ms, key_stamp, last_error)
+            VALUES ('deepseek', 'deepseek-chat', 'open', 'balance', 1, ?, ?, 0, ?, ?)`).run(Date.now(), Date.now() + 3600000, sha256('r305-deepseek-key-0008'), limit);
+
+        const view = (await request(h.base, 'GET', '/api/v1/setup', { tok: owner })).body;
+        const chatOffer = view.steps.find((s) => s.id === 'chat').recommended;
+        assert.deepStrictEqual([chatOffer.model, chatOffer.failing, chatOffer.working], ['deepseek-flash', true, false], 'the paused key stops deepseek-flash too');
+        const r = await request(h.base, 'POST', '/api/v1/setup/recommended', { tok: owner });
+        assert.strictEqual(r.status, 200, r.text);
+        const by = (id) => r.body.applied.find((x) => x.step === id);
+        for (const id of ['chat', 'decide', 'code']) assert.deepStrictEqual([by(id).ok, by(id).reason], [false, 'provider_failing'], JSON.stringify(by(id)));
+
+        const pin = await request(h.base, 'PUT', '/api/v1/setup/routes/chat', { tok: owner, body: { provider: 'deepseek', model: 'deepseek-flash' } });
+        assert.strictEqual(pin.status, 200, pin.text);
+        const route = await h.registry.getRoute('default.chat');
+        assert.ok(!(await h.pool.offers(route, 'chat', {})).some((o) => o.provider === 'deepseek'), 'the router skips the paused key\'s other model');
+        const chat = (await request(h.base, 'GET', '/api/v1/setup', { tok: owner })).body.steps.find((s) => s.id === 'chat');
+        assert.deepStrictEqual([chat.state, chat.ready], ['failing', false], 'the pinned route is failing, not "not set"');
+    } finally {
+        await h.stop();
+    }
+});
+
 t.test('a circuit read that fails keeps every route: unknown health is not a working recommendation', async () => {
     // The owner's own chat route works; DeepSeek, the recommendation, has an open balance circuit. The read of the
     // circuits fails (a statement timeout): that is not "nothing is failing", so no route is moved.
@@ -138,7 +168,7 @@ t.test('a circuit read that fails keeps every route: unknown health is not a wor
             VALUES ('deepseek', 'deepseek-flash', 'open', 'balance', 3, ?, ?, 0, ?, 'insufficient balance')`).run(Date.now(), Date.now() + 3600000, sha256('r305-deepseek-key-0005'));
 
         const prepare = h.db.prepare.bind(h.db);
-        h.db.prepare = (sql) => (/^SELECT provider_key, model_key, state, key_stamp FROM provider_circuits$/.test(String(sql).trim())
+        h.db.prepare = (sql) => (/^SELECT provider_key, model_key, state, key_stamp, failure_class, last_error FROM provider_circuits$/.test(String(sql).trim())
             ? { all: async () => { throw new Error('canceling statement due to statement timeout'); } }
             : prepare(sql));
         let r;

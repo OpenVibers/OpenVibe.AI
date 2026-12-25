@@ -20,7 +20,10 @@
  *   OpenAI      prompt_tokens INCLUDES the cached tokens; the cache read is
  *               prompt_tokens_details.cached_tokens, the reasoning completion_tokens_details.reasoning_tokens.
  *   DeepSeek    prompt_cache_hit_tokens and prompt_cache_miss_tokens, and prompt_tokens = hit + miss.
- *   Gemini      promptTokenCount INCLUDES cachedContentTokenCount; the reasoning is thoughtsTokenCount.
+ *   Gemini      promptTokenCount INCLUDES cachedContentTokenCount; the reasoning is thoughtsTokenCount, which
+ *               candidatesTokenCount does NOT include; what its tools read is toolUsePromptTokenCount, apart from the
+ *               prompt (totalTokenCount = prompt + tool-use prompt + thoughts + candidates, its API reference, 2026-12-21).
+ *               Its OpenAI-shaped endpoint names no thoughts: they are the part of total_tokens nothing else says.
  *
  * The record's own 'input' is the UNCACHED input: this shape's input minus its cached minus its cache_write.
  */
@@ -104,17 +107,15 @@ function deepSeekUsage(u = {}) {
     };
 }
 
-/** Gemini (native): promptTokenCount includes cachedContentTokenCount; thoughtsTokenCount is the thinking. */
+/** Gemini (native): promptTokenCount includes cachedContentTokenCount; the thinking and the tools' prompts are billed on top. */
 function geminiUsage(u = {}) {
     const details = Array.isArray(u.promptTokensDetails) ? u.promptTokensDetails[0] : null;
     const cached = num(u.cachedContentTokenCount) || num(details && details.cachedContentTokenCount);
-    const reasoning = num(u.thoughtsTokenCount);
-    const output = num(u.candidatesTokenCount);
     return {
         ...empty(),
-        input: num(u.promptTokenCount),
-        output: Math.max(0, output - reasoning),
-        reasoning,
+        input: num(u.promptTokenCount) + num(u.toolUsePromptTokenCount),
+        output: num(u.candidatesTokenCount),
+        reasoning: num(u.thoughtsTokenCount),
         cached,
         cache_write: 0,
         cache_write_ttl: null,
@@ -125,9 +126,54 @@ function geminiUsage(u = {}) {
  * The usage of an OpenAI-shaped answer, whichever gateway sent it: DeepSeek's own fields win when they
  * are there, OpenAI's details otherwise.
  */
-function openAiCompatibleUsage(u = {}) {
+function openAiCompatibleUsage(u = {}, { baseUrl = '' } = {}) {
     if (u && (u.prompt_cache_hit_tokens !== undefined || u.prompt_cache_miss_tokens !== undefined)) return deepSeekUsage(u);
-    return openAiUsage(u);
+    const out = openAiUsage(u);
+    if (GOOGLE.test(baseUrl)) out.reasoning += Math.max(0, num(u && u.total_tokens) - out.input - out.output - out.reasoning);
+    const reported = OPENROUTER.test(baseUrl) ? openRouterCost(u) : null;
+    if (reported != null) out.reported_usd = reported;
+    return out;
+}
+const GOOGLE = /^https:\/\/[a-z0-9.-]*\.googleapis\.com(?:[:/]|$)/i;
+const OPENROUTER = /^https:\/\/(?:[a-z0-9-]+\.)?openrouter\.ai(?:[:/]|$)/i;
+const usd = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
+/**
+ * What OpenRouter says an answer cost, in USD (its credits are dollars): usage.cost, plus what a provider key the person
+ * linked there charged on its own (cost_details.upstream_inference_cost). Null when it says nothing usable.
+ */
+function openRouterCost(u = {}) {
+    const cost = usd(u && u.cost);
+    if (cost == null) return null;
+    const upstream = usd(u.cost_details && typeof u.cost_details === 'object' ? u.cost_details.upstream_inference_cost : null);
+    return cost + (upstream || 0);
+}
+
+/**
+ * Two answers of one attempt as one bill (an adapter that asks again with more room): every count added, so the first
+ * answer's tokens, which the provider charged too, are never lost. Either may be null.
+ */
+function addUsage(a, b) {
+    if (!a) return b || null;
+    if (!b) return a;
+    const out = { ...empty(), ...a, ...b };
+    for (const k of ['input', 'output', 'reasoning', 'cached', 'cache_write']) out[k] = num(a[k]) + num(b[k]);
+    out.cache_write_ttl = b.cache_write_ttl || a.cache_write_ttl || null;
+    if (a.estimated || b.estimated) out.estimated = true;
+    // A reported cost covers the whole bill only when both answers reported one; otherwise it is not known.
+    if (usd(a.reported_usd) != null && usd(b.reported_usd) != null) out.reported_usd = a.reported_usd + b.reported_usd;
+    else delete out.reported_usd;
+    return out;
+}
+
+/** A second ask of one attempt: its answer (or its error, as usageSoFar) carries the first answer's tokens as well. */
+async function withFirst(first, again) {
+    let out;
+    try { out = await again(); } catch (e) {
+        if (e && typeof e === 'object') e.usageSoFar = addUsage(first, e.usageSoFar);
+        throw e;
+    }
+    return { ...out, usage: addUsage(first, out.usage) };
 }
 
 /** The uncached input of a usage shape: the whole prompt less the cache reads and the cache writes. */
@@ -136,4 +182,4 @@ const uncachedInput = (usage = {}) => Math.max(0, num(usage.input) - num(usage.c
 /** The cache tokens of a usage shape, read and written. */
 const cacheTokens = (usage = {}) => ({ read: num(usage.cached), write: num(usage.cache_write) });
 
-module.exports = { num, empty, anthropicUsage, openAiUsage, responsesUsage, deepSeekUsage, geminiUsage, openAiCompatibleUsage, uncachedInput, cacheTokens };
+module.exports = { num, empty, addUsage, withFirst, anthropicUsage, openAiUsage, responsesUsage, deepSeekUsage, geminiUsage, openAiCompatibleUsage, uncachedInput, cacheTokens };
