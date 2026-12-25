@@ -75,6 +75,21 @@ t.test('pages that send a reader to Exchange are short and public', async () => 
         assert.strictEqual(r.status, 301, p);
         assert.strictEqual(r.headers.get('cache-control'), PAGE, p);
     }
+    // The short rule rides on main's redirect rule: the query is kept, a Markdown ask goes to the twin, and an
+    // answer that switches on Accept says so in Vary, so a shared cache never hands the HTML move to a Markdown reader.
+    const exchange = 'https://openvibe.exchange';
+    for (const [p, accept, to] of [
+        ['/stats?ref=x', 'text/html', '/models?ref=x'],
+        ['/stats?ref=x', 'text/markdown', '/models.md?ref=x'],
+        ['/updates?format=markdown', 'text/html', '/status.md?format=markdown'],
+        ['/?ref=x', 'text/markdown', '/index.md?ref=x'],
+    ]) {
+        const r = await request(h.base, 'GET', p, { headers: { Accept: accept }, redirect: 'manual' });
+        assert.strictEqual(r.status, 301, `${p} ${accept}`);
+        assert.strictEqual(r.headers.get('location'), `${exchange}${to}`, `${p} ${accept}`);
+        assert.strictEqual(r.headers.get('cache-control'), PAGE, `${p} ${accept}`);
+        assert.match(r.headers.get('vary') || '', /\bAccept\b/i, `${p} ${accept}`);
+    }
 });
 
 t.test('a run receipt is never cached', async () => {
