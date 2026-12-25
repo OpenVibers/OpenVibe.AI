@@ -292,7 +292,7 @@ t.test('unversioned scheduled/Preview and explicit old pins keep viewer replies,
             assert.strictEqual(r.status, 201, r.text);
             assert.strictEqual(r.body.run.status, 'succeeded', r.text);
             assert.deepStrictEqual(r.body.run.output, { skip: false, notes: '', lines: regular ? [line] : [reply, line], threads_close: ['19'] }, path);
-            assert.match(seen.at(-1).system[0].text, /streamer addressed chat.*MUST be answered first/);
+            assert.match(seen.at(-1).system[0].text, /streamer addressed chat or named an AI viewer, answer that first/);
             assert.match(seen.at(-1).messages[0].content, /fixtureviewer: did it compile/);
         }
         // Fully shaped V3 JSON still cannot opt into the new director via a legacy task key.
