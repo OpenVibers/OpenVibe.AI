@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.498.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.501.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -145,7 +145,7 @@ idempotent replay):
 | `GET /api/v1/runs`, `GET /runs/:id` (+ citations, request-log metadata), `GET /runs/:id/citations` | `ai.run.read` (own runs) |
 | `GET /api/v1/actions?subject=usr_…` — one person's Action Center items (`common.action-list-result@1`, runs whose `on_behalf_of` is that person) | `ai.actions.read` (first-party service) |
 | `GET /api/v1/resources` (`?project=&owner=&kind=&cursor=&limit=`) — the resource index: every batch as an `ai.batch` `common.resource-summary@1` (size, status, owner, an app's project; never a prompt, answer, model or price). `GET /api/v1/resources/:ovrn` answers 404: a batch has no OVRN | `ai.resource.read` (first-party service; planned in Contracts until a release makes it active) |
-| `POST /api/v1/memory/items:batch`, `GET/PATCH/DELETE /api/v1/memory/items[/:id]`, `DELETE /api/v1/memory/items?source=`, `GET /api/v1/memory/profile` | `ai.memory.read` / `ai.memory.write` (the person's own token, or a service acting `on_behalf_of` them) |
+| `POST /api/v1/memory/items:batch`, `GET/PATCH/DELETE /api/v1/memory/items[/:id]`, `DELETE /api/v1/memory/items?source=&scope=`, `POST /api/v1/memory/import:preview`, `GET /api/v1/memory/profile` | `ai.memory.read` / `ai.memory.write` (the person's own token, or a service acting `on_behalf_of` them) |
 | `GET /api/v1/memory/search?q=&scopes=` — active items only, at most 8, in the grant's scopes, audited | `ai.memory.read` plus `on_behalf_of` |
 | `GET /api/v1/memory/discover?sources=` — read-only: reads only the named memory services and shows which notes are new, writes nothing (`docs/memory-m5.md`) | `ai.memory.read`, the person's own token only |
 | `POST /api/v1/memory/services/:provider/sync` with `keep: [indexes]` and `discovery_hash` — a reviewed sync: writes only the ticked notes, and nothing when the service changed since the discovery | `ai.memory.write`, the person's own token only |
@@ -1023,6 +1023,19 @@ wiki page) never offer it. It answers with `AI_LOCAL_LLM_MAX_TOKENS` (512) at mo
 the host. Private data with no other private offer, and embeddings, wait for their turn (`AI_LOCAL_LLM_WAIT_MS`,
 20 seconds, eight at most); anything else goes on to the next offer. A run that it answered names `local`/`local2` as its provider and marks the receipt local.
 
+The local model is one service shared by every app. `/metrics` counts each caller's time and calls on it
+(`ai_local_model_seconds`, `ai_local_model_calls`; a caller is a service id, `app`, `person` or `other`, never a
+person's id). `AI_LOCAL_LLM_CALLER_BUDGETS` (empty: off) gives callers seconds per window
+(`AI_LOCAL_LLM_BUDGET_WINDOW_S`, an hour), e.g. `search=600,live=120,*=300`: a caller that has used its seconds is
+skipped on the local offer with `local_budget` (counted in `ai_local_model_budget_refused`) and the next offer
+answers; private work with no other private offer is refused until the window turns. The budget is decided when the
+slot is claimed, so work that waited for its turn is checked again when it is handed the slot, and a caller's use is
+its settled time plus what its calls still holding a lane have held so far. Windows are fixed (a hold across a boundary
+is split between them), budgeted callers' time is kept in `ai_local_model_usage` so a restart does not reset it, a
+retry on the local model stops once the budget is spent, and a call is counted each time a request is sent to the model.
+When a person waits, a local offer the caller has no budget left for does not count as another model that can take
+the run, so a slow or timed-out model keeps its time and its retry.
+
 Local embeddings are off unless `AI_LOCAL_EMBED_MODEL` names an embedding model the server at `AI_LOCAL_LLM_URL`
 answers at `/embeddings`. Then `local` advertises `embed`, the model is registered as an `embedding` model, and
 `default.embedding` (a capability pool) offers it beside the shared provider's `AI_EMBEDDING_MODEL`; `local` is
@@ -1050,6 +1063,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
+| A spend cap claims only what it holds: a provider is judged as the router judges it (its class from the billing profile, `metadata.local`/`metadata.paid` and its kind; a locked or missing key is no key, an unreadable key state is "unknown"), a provider cap holds its own provider (not another sending the same key) and never a run pinned to one exact offer (every speech voice; the router checks it only while choosing among offers, proved by a speech run passing a reached Google TTS cap), shows the unrounded spend capHit compares, never names a billing account, and only a domain one company owns "may" share a project; a Setup cap shows one count for its whole task kind (every route of the kind and every key that ever was a direct alias of one, as check() sums since #1133), read with `setup/caps` check()'s own query and compared unrounded, labels every counted key as a route of the kind, a current alias or a former one (and names a counted key whose runs it no longer holds, and the other kind's cap that counts it too), holds no switched-off or repointed alias, names spend it does not count, and holds none of AI's own calls that create no run (proved by a deep dive's call on a capped route); a failed lookup is unavailable for exactly its part (injected through the handle, no DDL), never empty; the read writes nothing and never shows a key | `test/cap-coverage.test.js` |
 | 402/insufficient-quota opens the long exhausted circuit, never retries, fails over, then `ai.resting` | `test/provider-exhausted.test.js` |
 | Every provider error shape maps to balance/auth/rate_limit/transient/request; per-offer circuits, 30 s doubling backoff, persistence, key reset, catalogue status and the owner alert | `test/provider-circuits.test.js` |
 | An alias's routing plan (`GET /api/v1/admin/console/aliases/:alias/route`): the order and why, no provider request, no table changed (incumbents, metrics, circuits, request log, usage, runs), a dry-run evidence decision equal to the real one, the real call answering from the plan's first eligible offer, staff only | `test/explain-route.test.js` |
@@ -1064,6 +1078,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Tier budgets: enforced per subject and per project and reset per window, two concurrent runs never both take the last unit, the free allowance's numbers unchanged on the Valkey store, one reading per accounted run from govern's `onUsage`, Valkey unreachable (paid 503, free admitted), off by default | `test/govern-tiers.test.js` |
 | The cache never crosses requester, actor, target or attribution scope | `test/cache.test.js` |
 | Queue caps: one caller cannot fill the run queue (per-caller and global 429 `queue.full` + Retry-After) | `test/queue.test.js` |
+| The shared local model: each caller's time and calls on `/metrics`, a caller over `AI_LOCAL_LLM_CALLER_BUDGETS` skipped on it while others are served, decided at the claim (a queued hand-off in either order, a spare lane, a running sibling), windows split at their boundary, the ledger kept across a restart, calls counted per request sent (none for a refusal before sending, one per retry), a timed-out model keeps its retry when only an over-budget local offer follows, off by default | `test/local-share.test.js` |
 | Idempotency, cancel (running and queued), retry, async polling, audit rows, restart recovery, no raw prompts or inline images kept | `test/runs.test.js` |
 | Media fetched only from allow-listed https OpenVibe hosts; DNS answers and every redirect hop re-checked (a public hop never reaches internal Media); size caps | `test/ssrf.test.js` |
 | The shared compiled-schema cache (caller-supplied schemas) is an LRU bounded by count and bytes, in Ajv too | `test/schemas.test.js` |
@@ -1074,6 +1089,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Public price/latency page: 200 without auth, rows from seeded stats and rate cards, the empty state, no caller ids, own-key providers, URLs or secrets | `test/stats-page.test.js` |
 | Conditional public reads: the prices, the Exchange catalogue and the measured metrics carry an ETag that leaves out `generated_at`/`cached`; a reader who sends it back (even through fetch(), which adds `Cache-Control: no-cache`) gets a 304 with no body for GET and HEAD, a stale tag gets the body, and an error is never a 304 | `test/public-conditional-reads.test.js` |
 | The OpenAI Responses adapter (`kind: responses`) with a stubbed fetch: request shape, output and usage parsing, `text.format`, error mapping, the key never in an error | `test/provider-responses.test.js` |
+| Setup's provider key Test names the `ai.provider_keys` revision that saved the key it sent (a later revision that leaves the key alone, or its address moved and back, does not move it; the same key entered again after a move is named by the revision that sealed it again, not the one it was locked in), the provider's authorization result, availability and a staged revision apart; a saved key that does not open is never reported working because the settings file's key behind it is accepted, keeps its revision (200 not_working, not 409 not set) and keeps what was tested beside it within Setup's 300 characters; accepted, refused and unknown stay apart (a timeout, a 429 or a model list answering another 4xx such as 404 is state unknown, ok false, never refused; a key nothing free can check (no free check, or a model list any key opens) is state unknown but keeps ok true, because Network's Setup dot reads only ok and must not show it Not working; a model list answering 402 is an accepted key on an empty account, connected); the saved and staged revisions are found however long the history; one paused model leaves the provider limited, only turned-off or withdrawn models, or a chat provider with no catalogue model at all, leave no route (unavailable), and health that cannot be read or reads a state routing does not name is unknown | `test/owner-inputs.test.js` |
 | Ported adapters against fake OpenAI/Anthropic servers, stub determinism, whisper filter, templates | `test/providers.test.js` |
 | OpenAI Chat Completions and Anthropic Messages pass the official-client fixtures (tool call + tool result, JSON response_format / structured tool, multi-turn system prompt, exact id, every alias) in JSON and SSE; usage is present and x_openvibe is top-level only | `test/protocol-compat.test.js` |
 | Parakeet: engine by language, 30 s pieces past 45 s, fallback to whisper, `ASR_ENGINE=whisper` | `test/parakeet.test.js` |
@@ -1187,7 +1203,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.498.0
-- openvibe-sdk: v0.247.0
-- openvibe-shared: v4.522.0
+- openvibe-contracts: v0.501.0
+- openvibe-sdk: v0.248.0
+- openvibe-shared: v4.524.0
 <!-- versions:end -->

@@ -122,7 +122,8 @@ forwards the person's token, the method, the body and `If-Match` to AI, and keep
 }
 ```
 
-- `GET /api/v1/memory/export[?scope=]` writes it, decrypted for the person's own token, at most 10,000 items.
+- `GET /api/v1/memory/export[?scope=][&source=]` writes it, decrypted for the person's own token, at most 10,000
+  items: everything, one project (`scope=project:<slug>`), one source, or one source in one project.
 - `POST /api/v1/memory/import` reads the same document. It reads `format`, `version` and `items`; `exported_at` is
   informational. Each item is redacted again, a secret-only item is skipped, and a `conflict` item is imported as a
   suggestion because its pair did not travel. The store's own dedupe then merges a text that is already there.
@@ -132,6 +133,70 @@ forwards the person's token, the method, the body and `If-Match` to AI, and keep
   scope and source; importing the same file again changes nothing.
 - The Link writes and reads the same file (`openvibe-link memory export|import`); Codes offers a download and an
   import form. The format is the contract, not either client.
+
+### Review before it is written (plan item 240)
+
+A file from another tool can disagree with what the person already keeps, so the write can be reviewed first:
+
+1. `POST /api/v1/memory/import:preview` takes the same file and writes nothing. Each item comes back with its
+   `index` and one `change`: `new`; `same` (that text is already in that scope); `conflict` (one source,
+   `source_ref.path` and `source_ref.heading` would hold more than one text: the store holds a different one,
+   shown in `existing` and every one in `stored`, or the file itself offers other texts for it, whose indexes are in
+   `alternatives`); or `skip` (empty, or only a secret, whose text is not returned). The answer has `counts`, a
+   `file_hash` and a `store_revision`. The comparison has no row cap: it reads every row of the file's scopes that
+   holds one of the file's texts and every row whose own source said something at one of the file's places. The
+   revision covers what the person is shown (each item's change, `existing`, `stored` with kind and status, and
+   `alternatives`) and the current state of every row that depends on (id, scope, kind, text MAC, status, sources,
+   place, links and last change).
+2. `POST /api/v1/memory/import` with `keep: [indexes]`, that `file_hash` and that `store_revision` beside the
+   file's own fields writes only the ticked items. Any one of the three makes the import a reviewed one, and then all
+   three are required: a different file, or a `keep` without the hash, is refused with 409 `memory.file_changed`; a
+   hash and revision without `keep` with 422; a store that moved since the preview (an item edited, re-kinded,
+   deleted, merged or settled), or an approval sent by another account than the one that saw the preview, is refused
+   with 409 `memory.store_changed`. Either way nothing is written, so what is
+   written is what the person approved, against the store as it is. The answer adds `left` (not ticked) and
+   `conflicts`. Its receipt is written in the same transaction (`memory_receipts`, counts only, kept seven days and then removed by the store's job): the
+   same approval sent again after it committed (the answer was lost) gets it back with `replayed: true`, and nothing
+   is written twice. A store that is back exactly where the approval saw it runs the approval again.
+3. The whole file is written in one transaction, together with the conflict marks: a failure anywhere writes
+   nothing, and the same request can be sent again with the same preview.
+4. Kept items that conflict (with what the store holds for the same source, file and heading, or with each other)
+   are marked as one conflict. None reaches an agent until the person settles it
+   (`POST /api/v1/memory/items/:id/settle { keep }`): the kept item becomes active and every other item of that
+   conflict is archived (`archived_ids`), so none is left marked against an item that was already settled. Both
+   items must be marked `conflict` and belong to the same conflict when the settle runs (read in its transaction):
+   a settle sent after the store moved is refused with 409 `memory.not_conflict` and changes no other conflict; the
+   same settle sent again after it committed gets its receipt (`replayed: true`). Deleting an item of a conflict
+   leaves the rest one conflict that can still be settled; a single item left becomes a suggestion. A profile of that
+   scope is dropped when an item is marked.
+5. The same text from two places is two provenances. A repeat at the same place (the same `source_ref`, or none on
+   both sides) is found by a targeted lookup and adds its source; the same words at another place get a row of their
+   own, archived into the text's note the way a merge leaves it. An agent still sees one note, an export by source
+   writes each source's own place, and a later file from that place is compared with what was said there. The
+   export writes the notes an agent sees before the archived rows, so the file imports back with the note active and
+   the other place attached to it. Deleting the note (`DELETE /api/v1/memory/items/:id`) deletes those copies of its
+   words with it.
+
+Without `keep`, the import works as before (now in one transaction), so the Link's `memory import` is unchanged.
+
+`GET /api/v1/memory/export?source=` takes the notes that source holds in its own words and writes them under that
+source. A note that another source only reached through a merge is not attributed to it; the archived row that
+keeps the source's own words is.
+
+`DELETE /api/v1/memory/items` takes `source=`, `scope=` or both (naming neither is refused), so one project or one
+tool's notes can be removed without touching the rest. A source is taken out of what it said, never out of what
+another source said too: a note that another source also holds in its own words stays, with that source removed
+(`unlinked`); only a note no other source holds is `deleted`; a note that was merged into a deleted one keeps its own
+words and comes back (`restored`) in its own scope (a note whose winner was moved to another scope is not changed by
+a delete that names that other scope; a delete that names no scope brings it back). The profile of every scope that changed is dropped in the same transaction.
+Naming a note's own source (`PATCH source`) replaces its own source, so an export or delete by the old one no longer
+finds it.
+
+A profile is stored only if the notes it was built from are still the notes of that scope when it is written (checked
+in the same serializable transaction): a build that started before a delete, edit or settle is done again from the
+notes as they are now, and never puts a removed note back into the cache. The tests are in
+`test/memory-portable-review.test.js` (the `matrix:` cases cover the revision, provenance, conflict, retry and cache
+rules).
 
 ## Tests
 

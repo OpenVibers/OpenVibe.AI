@@ -14,9 +14,11 @@
  *   GET    /api/v1/memory/items/:id
  *   PATCH  /api/v1/memory/items/:id       text, kind, scope or status
  *   DELETE /api/v1/memory/items/:id
- *   DELETE /api/v1/memory/items?source=   everything from one source
+ *   DELETE /api/v1/memory/items?source=&scope=  everything from one source, in one scope (a project), or both; a note
+ *                                         another source also holds in its own words keeps that source and stays
  *   POST   /api/v1/memory/items/:id/split   undo a merge: the item and the one it swallowed go apart again
- *   POST   /api/v1/memory/items/:id/settle  the person settles a conflict: { keep: <id> } keeps one and archives the other
+ *   POST   /api/v1/memory/items/:id/settle  the person settles a conflict: { keep: <id> } keeps one and archives the rest of
+ *                                         the conflict both belong to now; the same settle sent again gets its receipt
  *   GET    /api/v1/memory/reads         the person's own read log: who read, for what, how many notes (never ids, never text)
  *   GET    /api/v1/memory/profile?scope=  the cached profile, rebuilt by the cheap tier only when its items_hash moved,
  *                                         at most once an hour per owner and scope; the person sees their own, an agent
@@ -32,8 +34,12 @@
  *   DELETE /api/v1/memory/services/:provider  forget the key (M5)
  *   POST   /api/v1/memory/services/:provider/sync  read the service and put its notes in the store (M5)
  *   GET    /api/v1/memory/discover?sources=  read only the named services and show what is new; writes nothing
- *   GET    /api/v1/memory/export           the one portable file (ai.memory-export@1), decrypted for its owner (M5)
- *   POST   /api/v1/memory/import           import that same file, redacted and deduped again (M5)
+ *   GET    /api/v1/memory/export?scope=&source=  the one portable file (ai.memory-export@1), decrypted for its owner (M5)
+ *   POST   /api/v1/memory/import:preview   what that file would do to the store (new, same, conflict, skip); writes nothing
+ *   POST   /api/v1/memory/import           import that same file, redacted and deduped again, in one transaction (M5); with
+ *                                         keep + file_hash + store_revision, only the items the person ticked in the
+ *                                         preview they saw, and only while the store is still the one it compared; the
+ *                                         same approval sent again after it committed gets its receipt (memory_receipts)
  *   GET    /api/v1/memory/shared           the stores other people shared with this person (M5)
  *   GET    /api/v1/memory/stores/:owner    one shared store's active notes, after canView (M5)
  *   *      /api/v1/memory-store/:id/share  the uniform openvibe-sdk/share routes (M5, server/memory/sharing.js)
@@ -184,6 +190,11 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
 
     /** The sources of a row, as a list. */
     const sourceList = (value) => String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
+    /**
+     * The sources whose own words a row holds: every source of a row that was never merged, and the row's own list
+     * (`source_own`) once a merge added the sources of the note it swallowed (their words stay in that archived row).
+     */
+    const ownSources = (row) => sourceList(row.source_own ? row.source_own : row.source);
 
     /** Cosine similarity of two vectors; 0 when they do not fit each other (a different length, an empty one). */
     function cosine(a, b) {
@@ -315,15 +326,41 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         return { conflict: Boolean(parsed && parsed.conflict === true), why: String((parsed && parsed.why) || '').slice(0, 300) };
     }
 
-    /** Both items of a conflicting pair are marked, so neither reaches an agent. */
-    async function markConflict(owner, aId, bId) {
+    /**
+     * The items of a conflict are marked, so none reaches an agent. A pair points at each other; a group of more
+     * (several texts for one file and heading) is a star: every other item points at the first one, and the first
+     * one at the second, so the person settles the whole group at once (settle follows the links both ways). A
+     * profile of that scope may hold a marked note's text, so it is dropped in the same transaction.
+     */
+    async function markConflict(owner, aId, ...others) {
+        const rest = others.filter((id) => id && id !== aId);
+        if (!rest.length) return;
         const at = iso(clock.now());
         await db.tx(async () => {
             await q("UPDATE memory_items SET status = 'conflict', conflict_with = $1, updated_at = $2 WHERE owner = $3 AND id = $4")
-                .run(bId, at, owner, aId);
-            await q("UPDATE memory_items SET status = 'conflict', conflict_with = $1, updated_at = $2 WHERE owner = $3 AND id = $4")
-                .run(aId, at, owner, bId);
+                .run(rest[0], at, owner, aId);
+            await q("UPDATE memory_items SET status = 'conflict', conflict_with = $1, updated_at = $2 WHERE owner = $3 AND id = ANY($4::text[])")
+                .run(aId, at, owner, rest);
+            await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope IN (SELECT scope FROM memory_items WHERE owner = $1 AND id = ANY($2::text[]))')
+                .run(owner, [aId, ...rest]);
         });
+    }
+
+    /**
+     * Every item of the conflict `id` belongs to, in its scope: the links are followed both ways, through items that
+     * are still marked `conflict` (an item settled earlier keeps a link to the one that was kept, and is not part of
+     * it any more). At most 200 items.
+     */
+    async function conflictGroup(owner, row) {
+        const group = new Map([[row.id, row]]);
+        const queue = [row];
+        while (queue.length && group.size < 200) {
+            const cur = queue.shift();
+            const next = await q("SELECT * FROM memory_items WHERE owner = $1 AND scope = $2 AND status = 'conflict' AND (id = $3 OR conflict_with = $4)")
+                .all(owner, row.scope, cur.conflict_with || '', cur.id);
+            for (const n of next) if (!group.has(n.id)) { group.set(n.id, n); queue.push(n); }
+        }
+        return group;
     }
 
     /**
@@ -468,10 +505,18 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         assertConfigured();
         const items = req.body && req.body.items;
         if (!Array.isArray(items) || items.length < 1 || items.length > MAX_BATCH) throw new AiError(422, 'input.invalid', `items must be an array of 1 to ${MAX_BATCH} items`);
-        const serviceCaller = req.principal.kind !== 'user';
         const at = iso(clock.now());
-        // Redact and refuse before writing anything: one secret-only item refuses the batch.
-        const prepared = items.map((raw, index) => {
+        const prepared = prepareItems(req, items, at);
+        const written = await db.tx(async () => await writePrepared(owner, prepared, at));
+        // The write has committed: the answer is built from it even when the reads after it fail.
+        const out = await afterWrite(owner, written);
+        return { items: out, count: written.created + written.deduped, created: written.created, deduped: written.deduped };
+    }
+
+    /** Redact and refuse before writing anything: one secret-only item refuses the whole write. */
+    function prepareItems(req, items, at) {
+        const serviceCaller = req.principal.kind !== 'user';
+        return items.map((raw, index) => {
             if (!raw || typeof raw !== 'object') throw new AiError(422, 'input.invalid', `items[${index}] is not an object`);
             const clean = redact(String(raw.text == null ? '' : raw.text)).text;
             if (!clean.trim()) throw new AiError(422, 'input.invalid', `items[${index}].text is empty`);
@@ -517,45 +562,111 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
                 machine: raw.machine == null ? null : String(raw.machine).slice(0, 100),
             };
         });
+    }
+
+    /** A source_ref as one comparable value: null, or its path and heading. */
+    const refKeyOf = (ref) => (ref ? JSON.stringify([ref.path || '', ref.heading || '']) : null);
+    /** The opened source_ref of a row, or null. */
+    function refOfRow(row) {
+        if (!row || !row.source_ref_enc) return null;
+        try { return JSON.parse(open(row.source_ref_enc, aadFor(row.owner, row.id, row.scope))); } catch (err) { throw err instanceof AiError ? err : new AiError(500, 'memory.unreadable', 'a memory row does not open'); }
+    }
+
+    /**
+     * The rows of one owner and scope that hold one text, in the one order every caller uses: a row that is not
+     * archived first, then the oldest, then by id. The first is the text's anchor: what a preview shows as `same`
+     * and what a repeat from another place is attached to.
+     */
+    async function rowsWithText(owner, scope, mac) {
+        return await q("SELECT * FROM memory_items WHERE owner = $1 AND scope = $2 AND text_mac = $3 ORDER BY CASE WHEN status = 'archived' THEN 1 ELSE 0 END, created_at ASC, id ASC")
+            .all(owner, scope, mac);
+    }
+    const anchorFirst = (a, b) => ((a.status === 'archived') - (b.status === 'archived'))
+        || (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0)
+        || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+    /**
+     * Write prepared items. The caller holds the transaction, so a write of many items is all or nothing.
+     *
+     * A text already in that scope is found by a targeted lookup: the row that holds it at the same place (the same
+     * source_ref, or none on both sides) takes the repeat and its source. The same words from another place are a
+     * distinct provenance: they get a row of their own with their own source_ref, archived into the text's anchor
+     * the way a merge leaves it, so an agent still sees one note while an export or delete by source finds the
+     * place that source said them, and a later file from that place is compared with what it said there.
+     */
+    async function writePrepared(owner, prepared, at) {
         const out = [];
         const createdIds = [];
         const scopes = new Set();
         let created = 0;
         let deduped = 0;
-        await db.tx(async () => {
-            for (const it of prepared) {
-                const prev = await q('SELECT * FROM memory_items WHERE owner = $1 AND scope = $2 AND text_mac = $3 LIMIT 1').get(owner, it.scope, it.mac);
+        for (const it of prepared) {
+            const holders = await rowsWithText(owner, it.scope, it.mac);
+            if (holders.length) {
+                const wanted = refKeyOf(it.sourceRef);
+                const prev = holders.find((r) => refKeyOf(refOfRow(r)) === wanted);
                 if (prev) {
-                    const sources = String(prev.source || '').split(',').filter(Boolean);
+                    const sources = sourceList(prev.source);
                     if (!sources.includes(it.source)) sources.push(it.source);
-                    await q('UPDATE memory_items SET seen_at = $1, updated_at = $2, source = $3 WHERE owner = $4 AND id = $5')
-                        .run(it.seenAt > prev.seen_at ? it.seenAt : prev.seen_at, at, sources.join(',').slice(0, 500), owner, prev.id);
+                    const own = prev.source_own ? sourceList(prev.source_own) : null;
+                    if (own && !own.includes(it.source)) own.push(it.source);
+                    await q('UPDATE memory_items SET seen_at = $1, updated_at = $2, source = $3, source_own = $4 WHERE owner = $5 AND id = $6')
+                        .run(it.seenAt > prev.seen_at ? it.seenAt : prev.seen_at, at, sources.join(',').slice(0, 500), own ? own.join(',').slice(0, 500) : null, owner, prev.id);
                     deduped++;
-                    out.push(itemView(await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, prev.id)));
+                    // A repeat of a place that was attached to an anchor answers with the note an agent sees.
+                    const shown = prev.status === 'archived' && prev.merged_into ? holders.find((r) => r.id === prev.merged_into) : null;
+                    out.push(itemView(await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, (shown || prev).id)));
                     continue;
                 }
-                await q(`INSERT INTO memory_items (id, owner, scope, kind, text_enc, text_mac, source, source_ref_enc, status, confidence, seen_at, created_at, updated_at, machine)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`)
+                const anchor = holders[0];
+                await q(`INSERT INTO memory_items (id, owner, scope, kind, text_enc, text_mac, source, source_ref_enc, status, confidence, seen_at, created_at, updated_at, machine, merged_into)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`)
                     .run(it.id, owner, it.scope, it.kind, seal(it.text, aadFor(owner, it.id, it.scope)), it.mac, it.source,
                         it.sourceRef ? seal(JSON.stringify(it.sourceRef), aadFor(owner, it.id, it.scope)) : null,
-                        it.status, it.confidence, it.seenAt, at, at, it.machine);
-                created++;
-                createdIds.push(it.id);
-                scopes.add(it.scope);
-                out.push(itemView(await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, it.id)));
+                        'archived', it.confidence, it.seenAt, at, at, it.machine, anchor.id);
+                const union = [...new Set([...sourceList(anchor.source), it.source])];
+                await q('UPDATE memory_items SET seen_at = $1, updated_at = $2, source = $3, source_own = $4 WHERE owner = $5 AND id = $6')
+                    .run(it.seenAt > anchor.seen_at ? it.seenAt : anchor.seen_at, at, union.join(',').slice(0, 500), ownSources(anchor).join(',').slice(0, 500), owner, anchor.id);
+                deduped++;
+                out.push(itemView(await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, anchor.id)));
+                continue;
             }
-        });
+            await q(`INSERT INTO memory_items (id, owner, scope, kind, text_enc, text_mac, source, source_ref_enc, status, confidence, seen_at, created_at, updated_at, machine)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`)
+                .run(it.id, owner, it.scope, it.kind, seal(it.text, aadFor(owner, it.id, it.scope)), it.mac, it.source,
+                    it.sourceRef ? seal(JSON.stringify(it.sourceRef), aadFor(owner, it.id, it.scope)) : null,
+                    it.status, it.confidence, it.seenAt, at, at, it.machine);
+            created++;
+            createdIds.push(it.id);
+            scopes.add(it.scope);
+            out.push(itemView(await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, it.id)));
+        }
+        return { out, createdIds, scopes, created, deduped };
+    }
+
+    /**
+     * After the write has committed: embeddings and the merge of what says the same thing, then the fresh views.
+     * Nothing here may fail the answer: the write is already committed, so an error now would hide what was written
+     * from the caller and make a retry look like a new write. The views read inside the transaction stand instead.
+     */
+    async function afterWrite(owner, { out, createdIds, scopes }) {
         // M2c: every new item gets an embedding, and the scopes it touched are settled: what says the same thing
         // becomes one item with two sources. The import spends no judgement of its own: the job does that, with
         // its cap. A failed embedding never fails the import: the job embeds the item later.
         try { await embedAndReconcile(owner, createdIds, [...scopes]); }
         catch (err) { log.warn(`[memory] the embedding of a new item did not finish (${err && err.code ? err.code : 'error'}); the job will do it`); }
         // The answer shows the state after the merge: an item that was swallowed is archived and points at the winner.
-        for (let i = 0; i < out.length; i++) {
-            const row = await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, out[i].id);
-            if (row) out[i] = itemView(row);
+        const fresh = out.slice();
+        try {
+            for (let i = 0; i < fresh.length; i++) {
+                const row = await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, fresh[i].id);
+                if (row) fresh[i] = itemView(row);
+            }
+        } catch (err) {
+            log.warn(`[memory] the views after a committed write were not read again (${err && err.code ? err.code : 'error'}); the answer shows the write itself`);
+            return out;
         }
-        return { items: out, count: created + deduped, created, deduped };
+        return fresh;
     }
 
     async function list(req, owner) {
@@ -616,7 +727,16 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
             add('text_enc', seal(nextText, aadFor(owner, row.id, nextScope)));
             add('text_mac', macOf(nextText));
         }
-        if (body.source !== undefined) add('source', validateSource(body.source));
+        if (body.source !== undefined) {
+            // The person names the note's own source. The sources of the notes merged into it stay in its list (their
+            // words are in those archived rows), but are never counted among its own: an export or delete by the
+            // source it had before no longer finds it.
+            const own = validateSource(body.source);
+            const kids = await q("SELECT source FROM memory_items WHERE owner = $1 AND merged_into = $2 AND status = 'archived'").all(owner, row.id);
+            const union = [...new Set([own, ...kids.flatMap((k) => sourceList(k.source))])];
+            add('source', union.join(',').slice(0, 500));
+            add('source_own', kids.length ? own : null);
+        }
         if (body.source_ref !== undefined) {
             const ref = validateSourceRef(body.source_ref);
             add('source_ref_enc', ref ? seal(JSON.stringify(ref), aadFor(owner, row.id, nextScope)) : null);
@@ -634,10 +754,13 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
             }
         }
         args.push(owner, row.id);
-        await q(`UPDATE memory_items SET ${sets.join(', ')}, updated_at = ${updatedAt} WHERE owner = $${args.length - 1} AND id = $${args.length}`).run(...args);
-        // A profile built from the old text, kind or scope will not match its items_hash again: drop it now.
+        // A profile built from the old text, kind or scope will not match its items_hash again: it is dropped in the
+        // same transaction as the edit, so no answer can leave the old profile standing beside the new note.
         const scopes = [...new Set([row.scope, nextScope])];
-        await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = ANY($2::text[])').run(owner, scopes);
+        await db.tx(async () => {
+            await q(`UPDATE memory_items SET ${sets.join(', ')}, updated_at = ${updatedAt} WHERE owner = $${args.length - 1} AND id = $${args.length}`).run(...args);
+            await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = ANY($2::text[])').run(owner, scopes);
+        });
         // M2c: a new text is a new meaning: the item is embedded again, and its scope is settled (what says the same
         // thing becomes one item). A failed embedding never fails the edit: the job embeds the item later.
         if (nextText !== null) {
@@ -651,30 +774,109 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         return { item: itemView(await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, row.id)) };
     }
 
-    async function remove(req, owner, id) {
-        assertConfigured();
-        const row = await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, id);
-        if (!row) throw new AiError(404, 'memory.not_found', 'no such memory item');
-        requireScope(req, row.scope);
-        await db.tx(async () => {
-            await q('DELETE FROM memory_items WHERE owner = $1 AND id = $2').run(owner, row.id);
-            await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = $2').run(owner, row.scope);
-        });
-        return { deleted: 1 };
+    /**
+     * Before rows of a conflict are deleted: the rest of each conflict they belong to stays one conflict among
+     * itself (relinked as a star, so it can still be settled at once), and a note left alone has nothing to disagree
+     * with any more, so it waits as a suggestion for the person. Only the current group of a removed row changes;
+     * the scopes that changed are returned. Runs inside the caller's transaction, before the delete.
+     */
+    async function releaseConflicts(owner, removed, goneIds) {
+        const touched = new Set();
+        const seen = new Set();
+        for (const row of removed) {
+            if (row.status !== 'conflict' || seen.has(row.id)) continue;
+            const group = await conflictGroup(owner, row);
+            for (const k of group.keys()) seen.add(k);
+            const rest = [...group.values()].filter((r) => !goneIds.has(r.id)).sort(anchorFirst);
+            if (!rest.length) continue;
+            touched.add(row.scope);
+            const at = iso(clock.now());
+            if (rest.length === 1) {
+                await q("UPDATE memory_items SET status = 'suggested', conflict_with = NULL, updated_at = $1 WHERE owner = $2 AND id = $3").run(at, owner, rest[0].id);
+                continue;
+            }
+            await q("UPDATE memory_items SET status = 'conflict', conflict_with = $1, updated_at = $2 WHERE owner = $3 AND id = $4").run(rest[1].id, at, owner, rest[0].id);
+            await q("UPDATE memory_items SET status = 'conflict', conflict_with = $1, updated_at = $2 WHERE owner = $3 AND id = ANY($4::text[])")
+                .run(rest[0].id, at, owner, rest.slice(1).map((r) => r.id));
+        }
+        return touched;
     }
 
+    async function remove(req, owner, id) {
+        assertConfigured();
+        // The row is read in the transaction that deletes it: the scope whose profile is dropped and the conflict
+        // that is released are the row's current ones, not what an earlier read saw.
+        const deleted = await db.tx(async () => {
+            const row = await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, id);
+            if (!row) throw new AiError(404, 'memory.not_found', 'no such memory item');
+            requireScope(req, row.scope);
+            // The same words from another place are archived rows attached to this note: the person sees one note,
+            // so deleting it deletes those copies of its words too, and nothing of that text is left to export.
+            const copies = (await q("SELECT id FROM memory_items WHERE owner = $1 AND merged_into = $2 AND scope = $3 AND text_mac = $4 AND status = 'archived'")
+                .all(owner, row.id, row.scope, row.text_mac)).map((r) => r.id);
+            const gone = [row.id, ...copies];
+            const touched = await releaseConflicts(owner, [row], new Set(gone));
+            await q('DELETE FROM memory_items WHERE owner = $1 AND id = ANY($2::text[])').run(owner, gone);
+            await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = ANY($2::text[])').run(owner, [...new Set([row.scope, ...touched])]);
+            return gone.length;
+        }, { isolation: 'serializable' });
+        return { deleted };
+    }
+
+    /**
+     * Delete precisely: everything from one source, everything in one scope (a project), or both at once.
+     *
+     * A source is taken out of what it said, never out of what another source said too: a note that another source
+     * also holds in its own words stays, with that source removed from it (`unlinked`), and only a note no other
+     * source holds is deleted. A note that was merged into a deleted one keeps its own words and sources and comes
+     * back (`restored`). The profiles of every scope that changed are dropped in the same transaction.
+     */
     async function removeBySource(req, owner) {
         assertConfigured();
-        const source = validateSource(req.query.source);
-        const rows = await q("SELECT DISTINCT scope FROM memory_items WHERE owner = $1 AND string_to_array(source, ',') @> ARRAY[$2]::text[]").all(owner, source);
-        const scopes = rows.map((r) => r.scope);
-        let deleted = 0;
-        await db.tx(async () => {
-            deleted = Number((await q("SELECT COUNT(*)::int AS n FROM memory_items WHERE owner = $1 AND string_to_array(source, ',') @> ARRAY[$2]::text[]").get(owner, source)).n) || 0;
-            await q("DELETE FROM memory_items WHERE owner = $1 AND string_to_array(source, ',') @> ARRAY[$2]::text[]").run(owner, source);
-            if (scopes.length) await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = ANY($2::text[])').run(owner, scopes);
+        if (!req.query.source && !req.query.scope) throw new AiError(422, 'input.invalid', 'name a source, a scope, or both');
+        const source = req.query.source ? validateSource(req.query.source) : null;
+        const scope = req.query.scope ? validateScope(req.query.scope) : null;
+        if (scope) requireScope(req, scope);
+        const args = [owner];
+        let filters = '';
+        if (source) { args.push(source); filters += ` AND string_to_array(source, ',') @> ARRAY[$${args.length}]::text[]`; }
+        if (scope) { args.push(scope); filters += ` AND scope = $${args.length}`; }
+        return await db.tx(async () => {
+            const at = iso(clock.now());
+            const rows = await q(`SELECT id, scope, source, source_own, status, conflict_with, created_at FROM memory_items WHERE owner = $1${filters}`).all(...args);
+            const touched = new Set();
+            const gone = [];
+            const goneRows = [];
+            let unlinked = 0;
+            for (const row of rows) {
+                touched.add(row.scope);
+                const rest = source ? sourceList(row.source).filter((s) => s !== source) : [];
+                const ownRest = source ? ownSources(row).filter((s) => s !== source) : [];
+                if (!rest.length || !ownRest.length) { gone.push(row.id); goneRows.push(row); continue; }
+                await q('UPDATE memory_items SET source = $1, source_own = $2, updated_at = $3 WHERE owner = $4 AND id = $5')
+                    .run(rest.join(',').slice(0, 500), row.source_own ? ownRest.join(',').slice(0, 500) : null, at, owner, row.id);
+                unlinked++;
+            }
+            let restored = 0;
+            if (gone.length) {
+                // A note merged into a deleted one comes back in the scope that note is in now; one left behind in
+                // another scope (its winner was moved) is not changed by a delete that named this scope. A delete
+                // that names no scope brings it back too: otherwise it stays archived behind a note that is gone.
+                const scopeOf = new Map(goneRows.map((r) => [r.id, r.scope]));
+                const kids = await q("SELECT id, scope, merged_into FROM memory_items WHERE owner = $1 AND status = 'archived' AND merged_into = ANY($2::text[]) AND NOT (id = ANY($2::text[]))")
+                    .all(owner, gone);
+                for (const kid of kids) {
+                    if (scope && scopeOf.get(kid.merged_into) !== kid.scope) continue;
+                    await q("UPDATE memory_items SET status = 'active', merged_into = NULL, updated_at = $1 WHERE owner = $2 AND id = $3").run(at, owner, kid.id);
+                    touched.add(kid.scope);
+                    restored++;
+                }
+                for (const s of await releaseConflicts(owner, goneRows, new Set(gone))) touched.add(s);
+                await q('DELETE FROM memory_items WHERE owner = $1 AND id = ANY($2::text[])').run(owner, gone);
+            }
+            if (touched.size) await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = ANY($2::text[])').run(owner, [...touched]);
+            return { deleted: gone.length, unlinked, restored };
         });
-        return { deleted };
     }
 
     /** Which of these text MACs the owner already holds in one scope (any status): a discovery's `same`. */
@@ -724,34 +926,47 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
      * it was built from) and is rebuilt only when that hash moved and the cache is at least an hour old: at most one
      * build per owner and scope per hour, on the platform's own budget.
      */
+    /** What a profile was built from: every note's id, text MAC, kind and last change, in order. */
+    const notesFingerprint = (rows) => sha256(JSON.stringify(rows.map((r) => [r.id, r.text_mac, r.kind, r.updated_at])));
+    const PROFILE_BUILD_TRIES = 3;
+
+    /**
+     * A build takes a while (a model call), and the notes may change meanwhile: a note is deleted, edited, merged or
+     * marked, and that change drops the cached profile. The build is therefore stored only if the notes are still
+     * the ones it read, checked in the same serializable transaction as the write, so a build that started before a
+     * change never puts the old notes back into the cache. A build that lost the race is done again from the notes
+     * as they are now; after a few tries the answer is 503 and nothing stale is served or stored.
+     */
     async function profileFor(owner, scope) {
-        const rows = await activeRows(owner, scope);
-        const hash = itemsHash(rows.map((r) => r.text_mac));
-        const now = clock.now();
-        const cached = await q('SELECT * FROM memory_profiles WHERE owner = $1 AND scope = $2').get(owner, scope);
-        if (cached) {
-            const age = now - Date.parse(cached.built_at);
-            const fresh = Number.isFinite(age) && age < PROFILE_INTERVAL_MS;
-            if (fresh || cached.items_hash === hash) {
-                const text = open(cached.text_enc, aadFor(owner, PROFILE_ID, scope));
-                return { profile: { scope, text, items_hash: cached.items_hash, built_at: cached.built_at }, rebuilt: false };
+        for (let attempt = 0; attempt < PROFILE_BUILD_TRIES; attempt++) {
+            const rows = await activeRows(owner, scope);
+            const hash = itemsHash(rows.map((r) => r.text_mac));
+            const now = clock.now();
+            const cached = await q('SELECT * FROM memory_profiles WHERE owner = $1 AND scope = $2').get(owner, scope);
+            if (cached) {
+                const age = now - Date.parse(cached.built_at);
+                const fresh = Number.isFinite(age) && age < PROFILE_INTERVAL_MS;
+                if (fresh || cached.items_hash === hash) {
+                    const text = open(cached.text_enc, aadFor(owner, PROFILE_ID, scope));
+                    return { profile: { scope, text, items_hash: cached.items_hash, built_at: cached.built_at }, rebuilt: false };
+                }
             }
-        }
-        if (!rows.length) {
+            const read = notesFingerprint(rows);
+            const text = rows.length
+                ? String((await summarize({ owner, scope, items: rows.map((r) => ({ kind: r.kind, text: open(r.text_enc, aadFor(owner, r.id, r.scope)) })) })) || '').slice(0, PROFILE_MAX_CHARS)
+                : '';
             const builtAt = iso(now);
-            const empty = seal('', aadFor(owner, PROFILE_ID, scope));
-            await q(`INSERT INTO memory_profiles (owner, scope, text_enc, items_hash, built_at) VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (owner, scope) DO UPDATE SET text_enc = excluded.text_enc, items_hash = excluded.items_hash, built_at = excluded.built_at`)
-                .run(owner, scope, empty, hash, builtAt);
-            return { profile: { scope, text: '', items_hash: hash, built_at: builtAt }, rebuilt: true };
+            const stored = await db.tx(async () => {
+                if (notesFingerprint(await activeRows(owner, scope)) !== read) return false;
+                await q(`INSERT INTO memory_profiles (owner, scope, text_enc, items_hash, built_at) VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT (owner, scope) DO UPDATE SET text_enc = excluded.text_enc, items_hash = excluded.items_hash, built_at = excluded.built_at`)
+                    .run(owner, scope, seal(text, aadFor(owner, PROFILE_ID, scope)), hash, builtAt);
+                return true;
+            }, { isolation: 'serializable' });
+            if (stored) return { profile: { scope, text, items_hash: hash, built_at: builtAt }, rebuilt: true };
+            log.warn('[memory] the notes changed while a profile was built; it is built again from the notes as they are now');
         }
-        const items = rows.map((r) => ({ kind: r.kind, text: open(r.text_enc, aadFor(owner, r.id, r.scope)) }));
-        const text = String((await summarize({ owner, scope, items })) || '').slice(0, PROFILE_MAX_CHARS);
-        const builtAt = iso(now);
-        await q(`INSERT INTO memory_profiles (owner, scope, text_enc, items_hash, built_at) VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (owner, scope) DO UPDATE SET text_enc = excluded.text_enc, items_hash = excluded.items_hash, built_at = excluded.built_at`)
-            .run(owner, scope, seal(text, aadFor(owner, PROFILE_ID, scope)), hash, builtAt);
-        return { profile: { scope, text, items_hash: hash, built_at: builtAt }, rebuilt: true };
+        throw new AiError(503, 'memory.profile_busy', 'the notes changed while the profile was built: try again');
     }
 
     async function profile(req, owner) {
@@ -813,7 +1028,9 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
             .all(owner, row.id);
         if (!children.length) throw new AiError(409, 'memory.not_split', 'this item was not merged with another one');
         const at = iso(clock.now());
-        await db.tx(async () => {
+        // The profile is dropped and the answer read in the same transaction as the split: nothing after the commit
+        // can fail the answer or leave the merged profile standing.
+        return await db.tx(async () => {
             for (const child of children) {
                 await q('UPDATE memory_items SET status = $1, merged_into = $2, updated_at = $3 WHERE owner = $4 AND id = $5')
                     .run('active', null, at, owner, child.id);
@@ -821,37 +1038,80 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
             const own = row.source_own ? sourceList(row.source_own) : sourceList(row.source);
             await q('UPDATE memory_items SET source = $1, updated_at = $2 WHERE owner = $3 AND id = $4')
                 .run(own.join(',').slice(0, 500), at, owner, row.id);
+            await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = $2').run(owner, row.scope);
+            const ids = [row.id, ...children.map((c) => c.id)];
+            const items = (await q('SELECT * FROM memory_items WHERE owner = $1 AND id = ANY($2::text[])').all(owner, ids)).map(itemView);
+            return { items, count: items.length, split: children.length };
         });
-        await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = $2').run(owner, row.scope);
-        const ids = [row.id, ...children.map((c) => c.id)];
-        const items = (await q('SELECT * FROM memory_items WHERE owner = $1 AND id = ANY($2::text[])').all(owner, ids)).map(itemView);
-        return { items, count: items.length, split: children.length };
     }
 
-    /** The person settles a conflict: the item they keep becomes active again, the other one is archived. */
+    /**
+     * The person settles a conflict: the item they keep becomes active again, and every other item of that conflict
+     * is archived and points at it. A pair is settled as before; a group (several texts for one file and heading)
+     * is settled at once, so no item is left marked against one that was already settled.
+     */
     async function settle(req, owner, id) {
         assertConfigured();
-        const row = await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, id);
-        if (!row) throw new AiError(404, 'memory.not_found', 'no such memory item');
-        requireScope(req, row.scope);
         const keep = String((req.body && req.body.keep) || '').trim();
-        if (!keep) throw new AiError(422, 'input.invalid', 'keep must name the item that stays');
-        if (keep === id) throw new AiError(422, 'input.invalid', 'keep must name the other item of the conflict');
-        const other = await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, keep);
-        if (!other || other.scope !== row.scope) throw new AiError(404, 'memory.not_found', 'no such memory item');
-        if (row.conflict_with !== keep && other.conflict_with !== id) throw new AiError(409, 'memory.not_conflict', 'these two items are not in conflict');
-        const at = iso(clock.now());
-        await db.tx(async () => {
+        const receiptId = `settle:${sha256(JSON.stringify([id, keep]))}`;
+        // Everything is read and decided in one transaction: both items must be marked `conflict` now and belong to
+        // the same conflict now. A settle sent against a store that moved since (an item already settled, then
+        // marked again with another one) is refused and changes nothing; the same settle sent again after it
+        // committed gets its receipt back. The answer is built inside the transaction, so a read after the commit
+        // can never turn a committed settle into an error.
+        return await db.tx(async () => {
+            const row = await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, id);
+            if (!row) throw new AiError(404, 'memory.not_found', 'no such memory item');
+            requireScope(req, row.scope);
+            if (!keep) throw new AiError(422, 'input.invalid', 'keep must name the item that stays');
+            if (keep === id) throw new AiError(422, 'input.invalid', 'keep must name the other item of the conflict');
+            const other = await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, keep);
+            if (!other || other.scope !== row.scope) throw new AiError(404, 'memory.not_found', 'no such memory item');
+            const viewOf = async (itemId) => {
+                const r = await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, itemId);
+                return r ? itemView(r) : null;
+            };
+            const group = row.status === 'conflict' && other.status === 'conflict' ? await conflictGroup(owner, row) : null;
+            if (!group || !group.has(other.id)) {
+                const prior = await receiptGet(owner, receiptId);
+                if (prior) return { kept: await viewOf(prior.kept_id), archived: await viewOf(id), archived_ids: prior.archived_ids, replayed: true };
+                throw new AiError(409, 'memory.not_conflict', 'these two items are not in the same conflict now');
+            }
+            const at = iso(clock.now());
+            const losers = [row.id, ...[...group.keys()].filter((k) => k !== row.id && k !== other.id)];
             await q('UPDATE memory_items SET status = $1, conflict_with = $2, updated_at = $3 WHERE owner = $4 AND id = $5')
                 .run('active', null, at, owner, other.id);
-            await q('UPDATE memory_items SET status = $1, conflict_with = $2, updated_at = $3 WHERE owner = $4 AND id = $5')
-                .run('archived', other.id, at, owner, row.id);
-        });
-        await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = $2').run(owner, row.scope);
-        return {
-            kept: itemView(await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, other.id)),
-            archived: itemView(await q('SELECT * FROM memory_items WHERE owner = $1 AND id = $2').get(owner, row.id)),
-        };
+            await q('UPDATE memory_items SET status = $1, conflict_with = $2, updated_at = $3 WHERE owner = $4 AND id = ANY($5::text[])')
+                .run('archived', other.id, at, owner, losers);
+            await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = $2').run(owner, row.scope);
+            await receiptPut(owner, receiptId, 'settle', { kept_id: other.id, archived_ids: losers });
+            return { kept: await viewOf(other.id), archived: await viewOf(row.id), archived_ids: losers };
+        }, { isolation: 'serializable' });
+    }
+
+    /* ── Receipts: what a committed review or settle did, for the same request sent again ─────────────────── */
+
+    const RECEIPT_DAYS = 7;
+    const receiptCutoff = () => iso(clock.now() - RECEIPT_DAYS * 24 * 60 * 60 * 1000);
+    /** A receipt answers for seven days; an older one is gone, whether or not it was pruned yet. */
+    async function receiptGet(owner, id) {
+        const r = await q('SELECT body FROM memory_receipts WHERE owner = $1 AND id = $2 AND created_at >= $3').get(owner, id, receiptCutoff());
+        if (!r) return null;
+        try { return JSON.parse(r.body); } catch { return null; }
+    }
+    /** The receipts of one owner older than seven days are deleted (on each write, and by the job for every owner). */
+    async function pruneReceipts(owner) {
+        const old = await q('SELECT COUNT(*)::int AS n FROM memory_receipts WHERE owner = $1 AND created_at < $2').get(owner, receiptCutoff());
+        await q('DELETE FROM memory_receipts WHERE owner = $1 AND created_at < $2').run(owner, receiptCutoff());
+        return Number(old && old.n) || 0;
+    }
+    /** Written inside the transaction of the change it describes: it exists exactly when the change committed. */
+    async function receiptPut(owner, id, kind, body) {
+        const now = clock.now();
+        await pruneReceipts(owner);
+        await q(`INSERT INTO memory_receipts (owner, id, kind, body, created_at) VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (owner, id) DO UPDATE SET kind = excluded.kind, body = excluded.body, created_at = excluded.created_at`)
+            .run(owner, id, kind, JSON.stringify(body), iso(now));
     }
 
     /**
@@ -908,19 +1168,28 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
     const PORTABLE_FORMAT = 'openvibe.memory-export@1';
     const PORTABLE_ITEMS = 10000;
 
-    /** The one portable file: every item the person has, with no id, owner, merge or conflict link. */
+    /**
+     * The one portable file: every item the person has, with no id, owner, merge or conflict link. Each item names
+     * a source that said its words: `source=` takes the notes that source holds in its own words, written under that
+     * source (a note it only reached through a merge is the archived row that keeps its own words).
+     */
     async function portableExport(req, owner) {
         assertConfigured();
         const scope = req.query.scope ? validateScope(req.query.scope) : null;
+        const source = req.query.source ? validateSource(req.query.source) : null;
         const args = [owner];
         let sql = 'SELECT * FROM memory_items WHERE owner = $1';
         if (scope) { args.push(scope); sql += ` AND scope = $${args.length}`; }
-        sql += ' ORDER BY created_at DESC LIMIT ' + PORTABLE_ITEMS;
+        if (source) { args.push(source); sql += ` AND string_to_array(COALESCE(NULLIF(source_own, ''), source), ',') @> ARRAY[$${args.length}]::text[]`; }
+        // The notes an agent sees come before the archived rows. The same words from another place are an archived
+        // row attached to the note that holds them, and an import attaches a repeat to the first row it finds: an
+        // archived copy first would take in the note itself, and the file would come back with that note archived.
+        sql += " ORDER BY CASE WHEN status = 'archived' THEN 1 ELSE 0 END, created_at DESC LIMIT " + PORTABLE_ITEMS;
         const items = [];
         for (const row of await q(sql).all(...args)) {
             const v = itemView(row);
             items.push({
-                text: v.text, kind: v.kind, scope: v.scope, source: String(v.source || 'person').split(',')[0],
+                text: v.text, kind: v.kind, scope: v.scope, source: source || ownSources(row)[0] || 'person',
                 ...(v.source_ref ? { source_ref: v.source_ref } : {}),
                 status: v.status, confidence: v.confidence,
                 ...(v.machine ? { machine: v.machine } : {}),
@@ -932,31 +1201,26 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
     }
 
     /**
-     * Import the same document. The items go through the store's own batch in chunks, so every one is redacted,
-     * deduped by its text MAC and sealed under the importing person. A conflict cannot come alone (its pair did not
-     * travel), so it is imported as a suggestion.
+     * Read a portable file into rows: `{ index, item }` for an item the store would take, `{ index, skip }` for one it
+     * would not (empty, or only a secret). The review fields (`keep`, `file_hash`, `store_revision`) travel beside the
+     * file, never inside it, so the file itself is still exactly ai.memory-export@1.
      */
-    async function importPortable(req, owner) {
-        assertConfigured();
-        const body = req.body && typeof req.body === 'object' ? req.body : {};
-        if (body.format !== PORTABLE_FORMAT || Number(body.version) !== 1) throw new AiError(422, 'input.invalid', `the file must be ${PORTABLE_FORMAT}, version 1`);
+    function readPortable(body) {
+        const { keep, file_hash: fileHash, store_revision: storeRevision, ...file } = body && typeof body === 'object' ? body : {};
+        if (file.format !== PORTABLE_FORMAT || Number(file.version) !== 1) throw new AiError(422, 'input.invalid', `the file must be ${PORTABLE_FORMAT}, version 1`);
         // The contract is the rule, not this function: ai.memory-export@1 (Contracts 0.308.0).
-        const check = validate('ai.memory-export@1', body);
+        const check = validate('ai.memory-export@1', file);
         if (!check.valid) throw new AiError(422, 'input.invalid', 'that JSON is not an ai.memory-export@1 file', { errors: check.errors.slice(0, 5) });
-        const raw = body.items;
+        const raw = file.items;
         if (!Array.isArray(raw)) throw new AiError(422, 'input.invalid', 'items must be an array');
         if (raw.length > PORTABLE_ITEMS) throw new AiError(422, 'input.invalid', `a portable file holds at most ${PORTABLE_ITEMS} items`);
-        let skipped = 0;
-        let created = 0;
-        let deduped = 0;
-        const prepared = [];
-        for (const item of raw) {
-            if (!item || typeof item !== 'object') { skipped++; continue; }
+        const rows = raw.map((item, index) => {
+            if (!item || typeof item !== 'object') return { index, skip: 'empty' };
             const text = String(item.text == null ? '' : item.text);
-            if (!text.trim()) { skipped++; continue; }
+            if (!text.trim()) return { index, skip: 'empty' };
             const clean = redact(text).text;
-            if (!clean.trim() || onlySecret(clean)) { skipped++; continue; }
-            prepared.push({
+            if (!clean.trim() || onlySecret(clean)) return { index, skip: 'secret_only' };
+            return { index, item: {
                 text: clean.slice(0, 8000),
                 kind: validateKind(item.kind),
                 scope: validateScope(item.scope, 'user'),
@@ -966,17 +1230,201 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
                 confidence: item.confidence == null ? 1 : Math.max(0, Math.min(1, Number(item.confidence) || 0)),
                 ...(item.machine != null ? { machine: String(item.machine).slice(0, 100) } : {}),
                 ...(item.seen_at != null ? { seen_at: validateTime(item.seen_at, null) } : {}),
-            });
+            } };
+        });
+        return { rows, keep, fileHash, storeRevision, hash: sha256(raw) };
+    }
+
+    /**
+     * Compare a file's rows with the person's store, without writing. `same` when the text is already in that scope
+     * (`existing` is the row the import would attach it to, found the way the write finds it); `conflict` when one
+     * source, file and heading (`source_ref`) would hold more than one text: the store already holds a different one
+     * (`existing`, and every one in `stored`), or the file itself offers different texts for it (`alternatives`, their
+     * indexes); otherwise `new`.
+     *
+     * The lookups are targeted and complete: every row of the file's scopes that holds one of the file's texts, and
+     * every row whose own source said something at one of the file's places (a place a source reached only through
+     * a merge counts for the note that holds it now). No row cap, so a large store is compared whole.
+     *
+     * `revision` is bound to what the person is shown and to the current state of every row it depends on: each
+     * item's change, its `existing`, its `stored` (id, kind, status, text MAC) and `alternatives`, and for every
+     * matched row its id, scope, kind, text MAC, status, sources, place, links and last change. An approval given on
+     * one preview is refused once any of that has moved. `groups` lists, per file and heading, the stored ids and the
+     * file's indexes that would conflict.
+     */
+    async function diffPortable(owner, rows, fileHash) {
+        const wanted = rows.filter((r) => r.item);
+        const scopes = [...new Set(wanted.map((r) => r.item.scope))];
+        const macs = [...new Set(wanted.map((r) => macOf(r.item.text)))];
+        const placed = wanted.filter((r) => r.item.source_ref);
+        const placeScopes = [...new Set(placed.map((r) => r.item.scope))];
+        const placeSources = [...new Set(placed.map((r) => r.item.source))];
+        const withText = scopes.length
+            ? await q('SELECT * FROM memory_items WHERE owner = $1 AND scope = ANY($2::text[]) AND text_mac = ANY($3::text[])').all(owner, scopes, macs)
+            : [];
+        const withPlace = placed.length
+            ? await q("SELECT * FROM memory_items WHERE owner = $1 AND scope = ANY($2::text[]) AND source_ref_enc IS NOT NULL AND (status <> 'archived' OR merged_into IS NOT NULL) AND string_to_array(COALESCE(NULLIF(source_own, ''), source), ',') && $3::text[]")
+                .all(owner, placeScopes, placeSources)
+            : [];
+        const byId = new Map();
+        for (const row of [...withText, ...withPlace]) byId.set(row.id, row);
+        // A place held by a row that was attached to another (a merge, or the same words from another place) is
+        // held by the note an agent sees: that is the one a different text from that place disagrees with.
+        const missing = [...new Set(withPlace.filter((r) => r.status === 'archived' && r.merged_into && !byId.has(r.merged_into)).map((r) => r.merged_into))];
+        if (missing.length) for (const row of await q('SELECT * FROM memory_items WHERE owner = $1 AND id = ANY($2::text[])').all(owner, missing)) byId.set(row.id, row);
+
+        const anchors = new Map();
+        for (const row of withText.slice().sort(anchorFirst)) {
+            const k = `${row.scope}|${row.text_mac}`;
+            if (!anchors.has(k)) anchors.set(k, row);
         }
-        for (let i = 0; i < prepared.length; i += MAX_BATCH) {
-            const out = await batch({
-                principal: { kind: 'user', subject: { type: 'user', id: owner.slice('user:'.length) }, claims: {} },
-                body: { items: prepared.slice(i, i + MAX_BATCH) },
-            }, owner);
-            created += Number(out.created) || 0;
-            deduped += Number(out.deduped) || 0;
+        const refKey = (scope, source, ref) => JSON.stringify([scope, source, ref.path || '', ref.heading || '']);
+        const byRef = new Map();
+        const placeRows = new Map();
+        for (const row of withPlace) {
+            const ref = refOfRow(row);
+            if (!ref) continue;
+            let holder = row;
+            if (row.status === 'archived') {
+                holder = byId.get(row.merged_into);
+                if (!holder || holder.status === 'archived' || holder.scope !== row.scope) continue;
+            }
+            for (const s of ownSources(row)) {
+                const key = refKey(row.scope, s, ref);
+                if (!byRef.has(key)) { byRef.set(key, []); placeRows.set(key, []); }
+                placeRows.get(key).push(row);
+                if (!byRef.get(key).some((o) => o.id === holder.id)) byRef.get(key).push(holder);
+            }
         }
-        return { format: PORTABLE_FORMAT, version: 1, imported: created + deduped, created, deduped, skipped };
+        for (const list of byRef.values()) list.sort(anchorFirst);
+        // First pass: same, or a candidate for a file and heading.
+        const groups = new Map();
+        const first = rows.map((r) => {
+            if (!r.item) return { r };
+            const mac = macOf(r.item.text);
+            const same = anchors.get(`${r.item.scope}|${mac}`);
+            if (same) return { r, mac, same };
+            const key = r.item.source_ref ? refKey(r.item.scope, r.item.source, r.item.source_ref) : null;
+            if (key) {
+                if (!groups.has(key)) groups.set(key, { key, stored: (byRef.get(key) || []).map((o) => ({ id: o.id })), file: [] });
+                groups.get(key).file.push({ index: r.index, mac });
+            }
+            return { r, mac, key };
+        });
+        const touched = new Map();
+        const items = first.map(({ r, mac, same, key }) => {
+            if (!r.item) return { index: r.index, change: 'skip', reason: r.skip };
+            const it = r.item;
+            const view = { index: r.index, text: it.text, kind: it.kind, scope: it.scope, source: it.source, source_ref: it.source_ref || null, status: it.status };
+            if (same) {
+                for (const o of withText) if (o.scope === it.scope && o.text_mac === mac) touched.set(o.id, o);
+                return { ...view, change: 'same', existing: { id: same.id } };
+            }
+            const g = key ? groups.get(key) : null;
+            const alternatives = g ? g.file.filter((f) => f.index !== r.index && f.mac !== mac).map((f) => f.index) : [];
+            if (g && (g.stored.length || alternatives.length)) {
+                const holders = byRef.get(key) || [];
+                for (const o of holders) touched.set(o.id, o);
+                for (const o of placeRows.get(key) || []) touched.set(o.id, o);
+                const stored = holders.map((o) => {
+                    const v = itemView(o);
+                    return { id: o.id, text: v.text, kind: o.kind, status: o.status };
+                });
+                return { ...view, change: 'conflict', existing: stored[0] || null, stored, alternatives };
+            }
+            return { ...view, change: 'new' };
+        });
+        const state = (o) => [o.id, o.scope, o.kind, o.text_mac, o.status, o.source, o.source_own || null,
+            o.source_ref_enc ? sha256(o.source_ref_enc) : null, o.conflict_with || null, o.merged_into || null, o.updated_at];
+        const shown = items.map((d) => [d.index, d.change, d.reason || null, d.existing ? d.existing.id : null,
+            (d.stored || []).map((s) => [s.id, s.kind, s.status, touched.get(s.id) ? touched.get(s.id).text_mac : null]), d.alternatives || null]);
+        // The owner is part of the revision: an approval is bound to the store it was shown against, so a preview
+        // made by one account is refused when another account sends it (an account switched between the two).
+        const revision = sha256(JSON.stringify([owner, fileHash || null,
+            [...touched.values()].map(state).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)), shown]));
+        return { items, revision, groups: [...groups.values()].filter((g) => g.stored.length + new Set(g.file.map((f) => f.mac)).size > 1) };
+    }
+
+    /** The preview of an import: what each item would do to the store. Nothing is written and no text is logged. */
+    async function previewPortable(req, owner) {
+        assertConfigured();
+        const { rows, hash } = readPortable(req.body);
+        const { items, revision } = await diffPortable(owner, rows, hash);
+        const counts = { new: 0, same: 0, conflict: 0, skip: 0 };
+        for (const it of items) counts[it.change]++;
+        return { format: PORTABLE_FORMAT, version: 1, preview: true, file_hash: hash, store_revision: revision, counts, items };
+    }
+
+    /**
+     * Import the same document. Every item goes through the store's own preparation, so it is redacted, deduped by
+     * its text MAC and sealed under the importing person, and the whole file is written in one transaction: a
+     * failure anywhere writes nothing, so the same import can simply be sent again. A conflict cannot come alone (its
+     * pair did not travel), so it is imported as a suggestion.
+     *
+     * A reviewed import names the items the person ticked (`keep`, indexes into `items`), the `file_hash` and the
+     * `store_revision` of the preview they saw. Any one of the three makes it a reviewed import, and then all three
+     * are required: a different file, or a store that moved since that preview, is refused before anything is
+     * written, and an unticked item is never written. Kept items that conflict (with what the store holds for the
+     * same source, file and heading, or with each other) are marked as one conflict in the same transaction, so none
+     * of them reaches an agent until the person settles it.
+     *
+     * The receipt of a reviewed import is written in that transaction too. The same approval sent again (the answer
+     * was lost after the commit) gets that receipt back with `replayed: true` instead of 409 from the store its own
+     * write moved; nothing is written twice. A store that is exactly where the approval saw it again (the person
+     * deleted what it wrote) runs the approval again. Work after the commit (embeddings, merges) never fails the
+     * answer.
+     */
+    async function importPortable(req, owner) {
+        assertConfigured();
+        const { rows, keep, fileHash, storeRevision, hash } = readPortable(req.body);
+        let chosen = rows.filter((r) => r.item);
+        const skipped = rows.length - chosen.length;
+        let left = 0;
+        const reviewed = keep !== undefined || fileHash !== undefined || storeRevision !== undefined;
+        let receiptId = null;
+        if (reviewed) {
+            if (fileHash !== hash) throw new AiError(409, 'memory.file_changed', 'this is not the file that was previewed: preview it again');
+            if (!Array.isArray(keep) || keep.some((k) => !Number.isInteger(k) || k < 0 || k >= rows.length)) throw new AiError(422, 'input.invalid', 'keep must list indexes into items');
+            if (typeof storeRevision !== 'string' || !storeRevision) throw new AiError(409, 'memory.store_changed', 'a reviewed import names the store_revision of its preview: preview it again');
+            const ticked = new Set(keep);
+            left = chosen.filter((r) => !ticked.has(r.index)).length;
+            chosen = chosen.filter((r) => ticked.has(r.index));
+            receiptId = `import:${sha256(JSON.stringify([hash, storeRevision, [...ticked].sort((a, b) => a - b)]))}`;
+        }
+        const at = iso(clock.now());
+        const principal = { kind: 'user', subject: { type: 'user', id: owner.slice('user:'.length) }, claims: {} };
+        const prepared = prepareItems({ principal }, chosen.map((r) => r.item), at);
+        const done = await db.tx(async () => {
+            let groups = [];
+            if (reviewed) {
+                const diff = await diffPortable(owner, rows, hash);
+                if (storeRevision !== diff.revision) {
+                    // The store moved. When this very approval is what moved it, the answer is its receipt; otherwise
+                    // the approval is stale. (A store that is back where the approval saw it runs the approval again.)
+                    const prior = await receiptGet(owner, receiptId);
+                    if (prior) return { replay: prior };
+                    throw new AiError(409, 'memory.store_changed', 'the store changed since this file was previewed: preview it again');
+                }
+                groups = diff.groups;
+            }
+            const w = await writePrepared(owner, prepared, at);
+            const idOf = new Map(chosen.map((r, j) => [r.index, w.out[j]]));
+            let conflicts = 0;
+            for (const g of groups) {
+                const kept = [...new Set(g.file.map((f) => idOf.get(f.index)).filter((v) => v && v.status !== 'archived').map((v) => v.id))];
+                if (!kept.length) continue;
+                const members = [...new Set([...g.stored.map((o) => o.id), ...kept])];
+                if (members.length < 2) continue;
+                await markConflict(owner, members[0], ...members.slice(1));
+                conflicts += kept.filter((id) => !g.stored.some((o) => o.id === id)).length;
+            }
+            const receipt = { format: PORTABLE_FORMAT, version: 1, imported: w.created + w.deduped, created: w.created, deduped: w.deduped, skipped, ...(reviewed ? { left, conflicts } : {}) };
+            if (reviewed) await receiptPut(owner, receiptId, 'import', receipt);
+            return { w, receipt };
+        }, reviewed ? { isolation: 'serializable' } : undefined);
+        if (done.replay) return { ...done.replay, replayed: true };
+        await afterWrite(owner, done.w);
+        return done.receipt;
     }
 
     /** Active items of a store another person shared with the viewer. The caller has already checked canView. */
@@ -1010,9 +1458,9 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         assertConfigured, batch, list, get, patch, remove, removeBySource, profile, search, exportFor, reads,
         split, settle, aadFor, macOf, seal, open, knownMacs,
         // M5: the one portable file, its import, and the read of a store somebody shared.
-        portableExport, importPortable, sharedList,
+        portableExport, importPortable, previewPortable, sharedList,
         // The store's own maintenance (server/memory/jobs.js) drives the store through these.
-        ownersForJobs, scopesFor, embedMissing, reconcileScope, refreshProfile, profileFor,
+        ownersForJobs, scopesFor, embedMissing, reconcileScope, refreshProfile, profileFor, pruneReceipts,
     };
 }
 
@@ -1130,6 +1578,7 @@ function memoryRouter({ memory, memoryImport = null, services = null, sharing = 
 
     // The one portable file. Person-only: it is the person's own plaintext, decrypted for their own export.
     r.get('/api/v1/memory/export', guard(READ_CAP), personOnly, run(async (req) => await memory.portableExport(req, ownerOf(req))));
+    r.post('/api/v1/memory/import\\:preview', guard(WRITE_CAP), personOnly, run(async (req) => await memory.previewPortable(req, ownerOf(req))));
     r.post('/api/v1/memory/import', guard(WRITE_CAP), personOnly, run(async (req) => await memory.importPortable(req, ownerOf(req))));
 
     // Team sharing: what is shared with the person, and one shared store's active notes (never through a search).
