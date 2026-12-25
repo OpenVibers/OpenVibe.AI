@@ -221,8 +221,8 @@ const DEFAULT_PRESET = 'default';
  *   max_price: 0.42           the hard cap on its own (USD per million tokens), whatever the preset says
  *
  * A request from a developer key that names none uses that key owner's "default" preset, when they saved one:
- * that is the strict-privacy switch on a key. A request that names none and has no default has no preset: null
- * comes back and nothing changes.
+ * that is the strict-privacy switch on a key, and a request's own max_price is put on top of it. A request that
+ * names none, has no default and no max_price has no preset: null comes back and nothing changes.
  */
 async function resolveRequest({ presets, principal, body = {} } = {}) {
     const raw = body.model == null ? '' : String(body.model).trim();
@@ -237,18 +237,22 @@ async function resolveRequest({ presets, principal, body = {} } = {}) {
     }
     if (!name && body.preset && typeof body.preset === 'object' && typeof body.preset.name === 'string') name = body.preset.name.trim();
     const hasCap = body.max_price != null && body.max_price !== '';
-    if (!name && !inline && !hasCap) {
-        // A developer key's default preset, when its owner saved one: the strict-privacy switch on a key.
-        if (presets && principal && principal.kind === 'app') {
-            const saved = await presets.find({ principal, name: DEFAULT_PRESET });
-            if (saved) return { name: saved.name, scope: saved.scope || 'owner', policy: { ...(saved.policy || {}) } };
-        }
-        return null;
-    }
     let policy = {};
     let scope = 'request';
     let resolved = null;
-    if (inline) {
+    if (!name && !inline) {
+        // A developer key's default preset, when its owner saved one: the strict-privacy switch on a key. It holds
+        // with a max_price too: the cap goes on top of the saved policy, it never replaces it.
+        if (presets && principal && principal.kind === 'app') {
+            const saved = await presets.find({ principal, name: DEFAULT_PRESET });
+            if (saved) {
+                resolved = saved;
+                policy = { ...(saved.policy || {}) };
+                scope = saved.scope || 'owner';
+            }
+        }
+        if (!resolved && !hasCap) return null;
+    } else if (inline) {
         policy = normalizePolicy(inline.policy);
         scope = 'request';
     } else if (name) {
