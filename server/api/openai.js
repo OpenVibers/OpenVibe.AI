@@ -212,7 +212,7 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
             }
         }
         try {
-            if (b.provider !== undefined || b.models !== undefined || (typeof b.model === 'string' && /:(free|floor|nitro)$/.test(b.model)) || (typeof b.model === 'string' && b.model.includes('/') && !b.model.startsWith('@preset/') && !b.model.startsWith('openvibe') && !EXACT_ID.test(b.model))) {
+            if (require('../exchange/compat-routing').takesCompatRouting(b)) {
                 input.compat_routing = require('../exchange/compat-routing').request(b);
                 delete input.model;
             }

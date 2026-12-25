@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.499.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.501.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -1048,6 +1048,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
+| A spend cap claims only what it holds: a provider is judged as the router judges it (its class from the billing profile, `metadata.local`/`metadata.paid` and its kind; a locked or missing key is no key, an unreadable key state is "unknown"), a provider cap holds its own provider (not another sending the same key) and never a run pinned to one exact offer (every speech voice; the router checks it only while choosing among offers, proved by a speech run passing a reached Google TTS cap), shows the unrounded spend capHit compares, never names a billing account, and only a domain one company owns "may" share a project; a Setup cap shows one count for its whole task kind (every route of the kind and every key that ever was a direct alias of one, as check() sums since #1133), read with `setup/caps` check()'s own query and compared unrounded, labels every counted key as a route of the kind, a current alias or a former one (and names a counted key whose runs it no longer holds, and the other kind's cap that counts it too), holds no switched-off or repointed alias, names spend it does not count, and holds none of AI's own calls that create no run (proved by a deep dive's call on a capped route); a failed lookup is unavailable for exactly its part (injected through the handle, no DDL), never empty; the read writes nothing and never shows a key | `test/cap-coverage.test.js` |
 | 402/insufficient-quota opens the long exhausted circuit, never retries, fails over, then `ai.resting` | `test/provider-exhausted.test.js` |
 | Every provider error shape maps to balance/auth/rate_limit/transient/request; per-offer circuits, 30 s doubling backoff, persistence, key reset, catalogue status and the owner alert | `test/provider-circuits.test.js` |
 | An alias's routing plan (`GET /api/v1/admin/console/aliases/:alias/route`): the order and why, no provider request, no table changed (incumbents, metrics, circuits, request log, usage, runs), a dry-run evidence decision equal to the real one, the real call answering from the plan's first eligible offer, staff only | `test/explain-route.test.js` |
@@ -1072,6 +1073,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Public price/latency page: 200 without auth, rows from seeded stats and rate cards, the empty state, no caller ids, own-key providers, URLs or secrets | `test/stats-page.test.js` |
 | Conditional public reads: the prices, the Exchange catalogue and the measured metrics carry an ETag that leaves out `generated_at`/`cached`; a reader who sends it back (even through fetch(), which adds `Cache-Control: no-cache`) gets a 304 with no body for GET and HEAD, a stale tag gets the body, and an error is never a 304 | `test/public-conditional-reads.test.js` |
 | The OpenAI Responses adapter (`kind: responses`) with a stubbed fetch: request shape, output and usage parsing, `text.format`, error mapping, the key never in an error | `test/provider-responses.test.js` |
+| Setup's provider key Test names the `ai.provider_keys` revision that saved the key it sent (a later revision that leaves the key alone, or its address moved and back, does not move it; the same key entered again after a move is named by the revision that sealed it again, not the one it was locked in), the provider's authorization result, availability and a staged revision apart; a saved key that does not open is never reported working because the settings file's key behind it is accepted, keeps its revision (200 not_working, not 409 not set) and keeps what was tested beside it within Setup's 300 characters; accepted, refused and unknown stay apart (a timeout, a 429 or a model list answering another 4xx such as 404 is state unknown, ok false, never refused; a key nothing free can check (no free check, or a model list any key opens) is state unknown but keeps ok true, because Network's Setup dot reads only ok and must not show it Not working; a model list answering 402 is an accepted key on an empty account, connected); the saved and staged revisions are found however long the history; one paused model leaves the provider limited, only turned-off or withdrawn models, or a chat provider with no catalogue model at all, leave no route (unavailable), and health that cannot be read or reads a state routing does not name is unknown | `test/owner-inputs.test.js` |
 | Ported adapters against fake OpenAI/Anthropic servers, stub determinism, whisper filter, templates | `test/providers.test.js` |
 | OpenAI Chat Completions and Anthropic Messages pass the official-client fixtures (tool call + tool result, JSON response_format / structured tool, multi-turn system prompt, exact id, every alias) in JSON and SSE; usage is present and x_openvibe is top-level only | `test/protocol-compat.test.js` |
 | Parakeet: engine by language, 30 s pieces past 45 s, fallback to whisper, `ASR_ENGINE=whisper` | `test/parakeet.test.js` |
@@ -1183,7 +1185,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.499.0
-- openvibe-sdk: v0.247.0
-- openvibe-shared: v4.523.0
+- openvibe-contracts: v0.501.0
+- openvibe-sdk: v0.248.0
+- openvibe-shared: v4.524.0
 <!-- versions:end -->

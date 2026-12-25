@@ -30,16 +30,212 @@ function describeAbort(err, signal, timeoutMs) {
 /** Who is asking. Node's own "node" is refused by some (Featherless answers it 404 "Gone." with a good key, 2026-12-07). */
 const AGENT = 'OpenVibe.AI/0.1 (+https://ai.openvibe.services)';
 
+/**
+ * Upstream text is the provider's, and a provider can echo the key it was sent (an "Incorrect API key provided: sk-…"
+ * refusal, a gateway's raw error page, a streamed error). What an error keeps of it is decided in one place:
+ *
+ *   - the class of the failure (balance, auth, rate limit, gone …) is read once, from the provider's own words before
+ *     anything is redacted or cut, and kept as a typed field (failureClass): what is shown never decides what it means;
+ *   - the message is the provider's words with every secret redacted (also URL- and JSON-encoded, before the cut, so a
+ *     key cut in half cannot survive), control characters out, at most 500 characters; when a secret would still be in
+ *     it, the message is a typed summary instead (HTTP status and the provider's code) — it fails closed;
+ *   - the saved body is never the provider's body: it is a typed summary { error: { type, code, status, param,
+ *     message } } of short machine words and that sanitized message, nothing else.
+ *
+ * An error the adapter writes itself ("the picture was blocked by Gemini's safety rules", an AiError) never holds a
+ * key and is never rewritten. A secret of eight characters or more is replaced wherever it appears; a shorter one only
+ * where it stands alone: no credential under eight characters is accepted (server/credentials.js, server/vault.js), so
+ * a short one is a test's made-up key, and replacing it inside words would rewrite the app's own sentences.
+ */
+const REDACTED = '[redacted]';
+const MESSAGE_MAX = 500;
+const AUTH_HEADER = /^(authorization|proxy-authorization|x-api-key|x-goog-api-key|api-key)$/i;
+const TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$/;
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// Credential shapes that are not the key itself but still part of one: a provider's masked echo (sk-proj-****abcd,
+// maskedEchoes below), a bearer token, a key in a query string. They run over the whole upstream text (up to 8 MB from a
+// person's own endpoint), so each must take linear time.
+const CREDENTIAL_SHAPES = [
+    [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`],
+    [/([?&](?:key|api_key|apikey|access_token|token)=)[^&\s"'<>]+/gi, `$1${REDACTED}`],
+];
+
+// Character classes by code: [A-Za-z0-9_] is a word character, a key's visible part adds '-', the tail adds '*'.
+const isWord = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+const isEchoBody = (c) => isWord(c) || c === 45;
+const isEchoTail = (c) => isEchoBody(c) || c === 42;
+// The prefix of a masked echo: sk-, rk-, pk- or ak- (s, r, p, a, then k and '-').
+const isEchoPrefix = (t, q) => t.charCodeAt(q + 1) === 107 && t.charCodeAt(q + 2) === 45 && [115, 114, 112, 97].includes(t.charCodeAt(q));
+
+/**
+ * A provider's masked echo of a key replaced by [redacted]: what /\b(?:sk|rk|pk|ak)-[A-Za-z0-9_-]*\*{3,}[A-Za-z0-9_*-]*\/g
+ * replaces, found from the stars instead of from every "sk-". As a regular expression it was tried again from each
+ * "sk-" to the end of the run, so a page of "sk-sk-sk-…" took quadratic time (200 KB held the event loop for 9 seconds,
+ * and a person's own endpoint may answer 8 MB). Here each stretch between two runs of stars is walked a bounded number
+ * of times.
+ */
+function maskedEchoes(t) {
+    let out = '';
+    let from = 0;   // copied to out up to here
+    let at = 0;     // where the next run of stars is looked for
+    for (let s = t.indexOf('***', at); s !== -1; s = t.indexOf('***', at)) {
+        let r = s;
+        while (r > at && isEchoBody(t.charCodeAt(r - 1))) r--;   // the run of key characters right before the stars
+        let p = -1;
+        for (let q = r; q + 3 <= s; q++) {
+            if (isEchoPrefix(t, q) && (q === 0 || !isWord(t.charCodeAt(q - 1)))) { p = q; break; }
+        }
+        let e = s;
+        if (p === -1) {
+            while (e < t.length && t.charCodeAt(e) === 42) e++;   // no echo ends in these stars: look past them
+        } else {
+            while (e < t.length && isEchoTail(t.charCodeAt(e))) e++;
+            out += t.slice(from, p) + REDACTED;
+            from = e;
+        }
+        at = e;
+    }
+    return from === 0 ? t : out + t.slice(from);
+}
+
+/** The credentials a request carries in its headers: the values of its auth headers, without the scheme. */
+function secretsOf(headers) {
+    const out = [];
+    for (const [name, value] of Object.entries(headers || {})) {
+        if (!AUTH_HEADER.test(name) || value == null) continue;
+        const v = String(value).replace(/^(bearer|basic|token|key)\s+/i, '').trim();
+        if (v) out.push(v);
+    }
+    return out;
+}
+
+/** Each secret with the forms it takes in a URL and in JSON, longest first (one secret inside another). */
+function secretList(secrets) {
+    const out = new Set();
+    for (const x of (Array.isArray(secrets) ? secrets : [secrets])) {
+        if (x == null || String(x) === '') continue;
+        const s = String(x);
+        out.add(s);
+        if (s.length >= 8) {
+            out.add(encodeURIComponent(s));
+            out.add(JSON.stringify(s).slice(1, -1));
+        }
+    }
+    return [...out].sort((a, b) => b.length - a.length);
+}
+
+// A short secret counts only where it stands alone: not inside a word in any language (modèle, Schlüssel), so the app's
+// own localized sentences are never rewritten.
+const alone = (secret) => new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_-])${escapeRe(secret)}(?![\\p{L}\\p{M}\\p{N}_-])`, 'gu');
+
+/** The text with every secret, and every credential shape, replaced by [redacted]. */
+function redact(text, secrets) {
+    let t = String(text == null ? '' : text);
+    for (const secret of secretList(secrets)) {
+        if (!t.includes(secret)) continue;
+        t = secret.length >= 8 ? t.split(secret).join(REDACTED) : t.replace(alone(secret), REDACTED);
+    }
+    t = maskedEchoes(t);
+    for (const [shape, by] of CREDENTIAL_SHAPES) t = t.replace(shape, by);
+    return t;
+}
+
+/** Does this text still hold a secret (by the same rule redact() uses)? Text that could not be read counts as holding one. */
+function holdsSecret(text, secrets) {
+    if (text == null) return true;
+    const t = String(text).split(REDACTED).join(' ');
+    return secretList(secrets).some(s => (s.length >= 8 ? t.includes(s) : alone(s).test(t)));
+}
+
+/**
+ * The provider's words fit to keep: secrets redacted before the cut, control characters out, at most max characters.
+ * Null when a secret would still be in it (the caller says something typed instead).
+ */
+function sanitize(text, secrets, max = MESSAGE_MAX) {
+    const t = redact(text, secrets).replace(/[\u0000-\u0008\u000b-\u001f\u007f]+/g, ' ').trim();
+    if (holdsSecret(t, secrets)) return null;
+    return t.length > max ? t.slice(0, max) : t;
+}
+
+/** A provider's short machine word (an error code, type or status, a block reason), or null: anything else is not one. */
+function token(value, secrets = []) {
+    if (typeof value === 'number') return Number.isInteger(value) && Math.abs(value) < 1e6 ? value : null;
+    if (typeof value !== 'string' || !TOKEN_RE.test(value)) return null;
+    return holdsSecret(value, secrets) || value.includes(REDACTED) ? null : value;
+}
+
+/** The provider's own error object inside its answer (OpenAI/Anthropic { error: {…} }, or the answer itself). */
+function innerOf(j) {
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return {};
+    return j.error && typeof j.error === 'object' && !Array.isArray(j.error) ? j.error : j;
+}
+
+/** The typed summary an error keeps instead of the provider's body: short machine words and a sanitized message. */
+function typedSummary(j, message, secrets) {
+    const inner = innerOf(j);
+    const error = {};
+    for (const k of ['type', 'code', 'status', 'param']) {
+        const v = token(inner[k], secrets);
+        if (v != null) error[k] = v;
+    }
+    if (typeof message === 'string' && message) error.message = message;
+    return { error };
+}
+
+/** What is said when the provider's words cannot be kept: the status and the provider's code, never its text. */
+function summarySentence(status, summary) {
+    const e = (summary && summary.error) || {};
+    const word = e.code != null ? e.code : e.type != null ? e.type : e.status;
+    return `${status ? `HTTP ${status}` : 'the provider reported an error'}${word != null ? ` (${word})` : ''}`;
+}
+
+/** The class of a failure read from the provider's raw words (server/providers/failure.js), before anything is redacted. */
+function rawClass(status, code, message, body) {
+    const { classifyFailure } = require('./failure');   // failure.js requires this file: it is loaded by the time this runs
+    const c = classifyFailure(new ProviderError(String(message || ''), { status, code, body }));
+    return (c && c.class) || null;
+}
+
+/**
+ * The error for an upstream's refusal (a non-2xx answer, or an error event in a stream): status and code from the HTTP
+ * status (so retries are unchanged), the failure class from the provider's raw words, and a message and saved body that
+ * are sanitized and typed as described above.
+ */
+function upstreamError(status, text, secrets) {
+    const raw = String(text == null ? '' : text);
+    let j = {};
+    try { j = raw ? JSON.parse(raw) : {}; } catch { j = { raw }; }
+    if (!j || typeof j !== 'object') j = { raw: j };
+    const said = !Array.isArray(j) && j.error ? (j.error.message || j.error) : null;
+    // The words the class is read from are the ones it was always read from: the provider's own message, or the first
+    // 200 characters of a page that is not JSON (a gateway page's footer must not make a 502 read as auth).
+    const rawMessage = said != null ? (typeof said === 'string' ? said : JSON.stringify(said)) : `${status ? `HTTP ${status}: ` : ''}${raw.slice(0, 200)}`;
+    const code = status === 401 || status === 403 ? 'provider.auth' : 'provider.http';
+    const failureClass = rawClass(status, code, rawMessage, j);
+    let message = said != null ? sanitize(rawMessage, secrets) : (() => { const t = sanitize(raw, secrets, 200); return t == null ? null : `${status ? `HTTP ${status}: ` : ''}${t}`; })();
+    const innerMessage = innerOf(j).message;
+    const bodyMessage = typeof innerMessage === 'string' ? sanitize(innerMessage, secrets) : (said != null ? message : null);
+    const body = typedSummary(j, bodyMessage, secrets);
+    if (!message) message = summarySentence(status, body);
+    const err = new ProviderError(message, { status, code, body });
+    if (failureClass) err.failureClass = failureClass;
+    return err;
+}
+
 /** What says that a request never left: no address, no route, no connection. Nothing was asked, so nothing can be billed. */
 const NEVER_SENT = /^(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EADDRNOTAVAIL|ERR_INVALID_URL|UND_ERR_CONNECT_TIMEOUT)$/;
-/** A line that broke, as this service's error; notSent when the request certainly never left (else it may still be billed). */
-function unreachable(err, what = 'connection failed') {
-    const e = new ProviderError(`${what}: ${err && err.message}`, { code: 'provider.unreachable' });
+/**
+ * A line that broke, as this service's error; notSent when the request certainly never left (else it may still be billed).
+ * The words are the runtime's, and can carry what was sent (a key in a URL or a header): sanitized like any refusal.
+ */
+function unreachable(err, what = 'connection failed', secrets = []) {
+    const e = new ProviderError(`${what}: ${sanitize(err && err.message, secrets, 300) ?? REDACTED}`, { code: 'provider.unreachable' });
     if (NEVER_SENT.test(String((err && err.cause && err.cause.code) || (err && err.code) || ''))) e.notSent = true;
     return e;
 }
 
-async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, physical = null } = {}) {
+async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, secrets = [], physical = null } = {}) {
+    const hidden = [...secretsOf(headers), ...secretList(secrets)];
     const bytes = JSON.stringify(body);
     // The guarded caller owns a ticket for this exact body, never for a logical adapter invocation.
     // No redirects: one admission cannot authorize a second request to another endpoint.
@@ -50,16 +246,15 @@ async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchIm
             res = await fetchImpl(url, { method: 'POST', headers: { 'User-Agent': AGENT, 'Content-Type': 'application/json', ...headers }, body: bytes,
                 signal: deadline(signal, timeoutMs), ...(physical ? { redirect: 'error' } : {}) });
         } catch (e) {
-            throw describeAbort(e, signal, timeoutMs) || unreachable(e);
+            throw describeAbort(e, signal, timeoutMs) || unreachable(e, undefined, hidden);
         }
         try { text = await res.text(); } catch (e) {
-            throw describeAbort(e, signal, timeoutMs) || unreachable(e, 'read failed');
+            throw describeAbort(e, signal, timeoutMs) || unreachable(e, 'read failed', hidden);
         }
+        // The raw answer is parsed even on a refusal: the physical ledger reads its usage counters (numbers only).
+        // What leaves this function is main's sanitized, typed upstreamError, never the raw body.
         try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
-        if (!res.ok) {
-            const msg = (j.error && (j.error.message || j.error)) || `HTTP ${res.status}: ${String(text).slice(0, 200)}`;
-            throw new ProviderError(typeof msg === 'string' ? msg : JSON.stringify(msg), { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http', body: j });
-        }
+        if (!res.ok) throw upstreamError(res.status, text, hidden);
         return j;
     } catch (e) {
         err = e;
@@ -73,23 +268,21 @@ async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchIm
  * A GET with the same timeout, cancellation and error mapping as postJson: the JSON answers that
  * arrive on their own address (a provider's polling url, a generation's status).
  */
-async function getJson(url, headers = {}, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch } = {}) {
+async function getJson(url, headers = {}, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, secrets = [] } = {}) {
+    const hidden = [...secretsOf(headers), ...secretList(secrets)];
     let res;
     try {
         res = await fetchImpl(url, { method: 'GET', headers: { 'User-Agent': AGENT, Accept: 'application/json', ...headers }, signal: deadline(signal, timeoutMs) });
     } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || unreachable(err);
+        throw describeAbort(err, signal, timeoutMs) || unreachable(err, undefined, hidden);
     }
     let text;
     try { text = await res.text(); } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || unreachable(err, 'read failed');
+        throw describeAbort(err, signal, timeoutMs) || unreachable(err, 'read failed', hidden);
     }
+    if (!res.ok) throw upstreamError(res.status, text, hidden);
     let j = {};
     try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
-    if (!res.ok) {
-        const msg = (j.error && (j.error.message || j.error)) || `HTTP ${res.status}: ${String(text).slice(0, 200)}`;
-        throw new ProviderError(typeof msg === 'string' ? msg : JSON.stringify(msg), { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http', body: j });
-    }
     return j;
 }
 
@@ -104,6 +297,8 @@ const BALANCE_RE = /insufficient[\s_-]+(balance|quota|credit|credits|funds)|out\
 function insufficientBalance(err) {
     if (!err) return false;
     if (err.status === 402) return true;
+    // Read once from the provider's raw words when the error was made (upstreamError): what is shown never decides it.
+    if (typeof err.failureClass === 'string' && err.failureClass) return err.failureClass === 'balance';
     const { code, message } = wordsOf(err);
     if ((err.status === 403 || err.status === 429) && /insufficient_quota|billing/i.test(`${code} ${message}`)) return true;
     if (LIMIT_RE.test(message) || (QUOTA_RE.test(message) && limitUntil(err) != null)) return true;
@@ -150,6 +345,66 @@ function limitUntil(err) {
     return Number.isFinite(at) && at > 0 ? at : null;
 }
 
+/** Everything a value says, as text, with errors read through (message, stack, cause); null when it cannot be read. */
+function readable(value) {
+    if (typeof value === 'string') return value;
+    try {   // a circular value throws, and is not readable
+        return JSON.stringify(value, (k, v) => {
+            if (typeof v === 'bigint') return String(v);
+            if (v instanceof Error) return { ...v, name: v.name, message: v.message, stack: v.stack, cause: v.cause };
+            return v;
+        }) ?? '';
+    } catch { return null; }
+}
+
+/** Typed fields scrubKey never changes: a status number and the class read when the error was made. */
+const KEPT_AS_IS = new Set(['status', 'failureClass']);
+
+/**
+ * The last net for an adapter that was given a key, over every error it throws. An error that does not hold the key
+ * (by the same rule as redact()) is returned exactly as it was, the very same object: an error the app wrote itself
+ * keeps its message, code, status and every other field. One that does hold it fails closed: the message is sanitized
+ * or, if that cannot be done, becomes a typed summary; the stack is redacted or cut to its first line; the body becomes
+ * the typed summary (or nothing, when even that would hold it or the body cannot be read); any other field that holds
+ * it is sanitized (text) or removed. The status and the failure class are never changed, so the failure keeps its
+ * meaning.
+ */
+function scrubKey(err, apiKey) {
+    const secrets = secretList(apiKey);
+    if (!secrets.length || !err || typeof err !== 'object') return err;
+    const names = Object.getOwnPropertyNames(err).filter(n => !KEPT_AS_IS.has(n));
+    if (!names.includes('message') && typeof err.message === 'string') names.push('message');
+    const holding = names.filter(n => holdsSecret(readable(err[n]), secrets));
+    if (!holding.length) return err;
+    const set = (name, value) => {
+        const d = Object.getOwnPropertyDescriptor(err, name);
+        if (value === undefined) { try { delete err[name]; } catch { /* not configurable */ } return; }
+        if (d && !d.writable && !d.set && d.configurable) Object.defineProperty(err, name, { ...d, value });
+        else err[name] = value;
+    };
+    for (const name of holding) {
+        if (name === 'message') {
+            const m = sanitize(err.message, secrets);
+            set('message', m || summarySentence(err.status, { error: { code: token(err.code, secrets) } }));
+        } else if (name === 'stack') {
+            const s = typeof err.stack === 'string' ? sanitize(err.stack, secrets, 8000) : null;
+            set('stack', s || `${err.name || 'Error'}: ${err.message}`);
+        } else if (name === 'body') {
+            let parsed = err.body;
+            if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed); } catch { parsed = {}; } }
+            const inner = innerOf(parsed);
+            const summary = typedSummary(parsed, typeof inner.message === 'string' ? sanitize(inner.message, secrets) : null, secrets);
+            set('body', readable(summary) != null && !holdsSecret(readable(summary), secrets) ? summary : null);
+        } else if (name === 'code') {
+            set('code', 'provider.error');
+        } else {
+            const v = err[name];
+            set(name, typeof v === 'string' ? (sanitize(v, secrets) ?? undefined) : undefined);
+        }
+    }
+    return err;
+}
+
 /** Transient failures get one more try on the same provider (Live's rule). */
 function retryable(e) {
     if (!e) return false;
@@ -189,4 +444,4 @@ function schemaInstruction(json) {
 
 module.exports = { unreachable,
     AGENT,
-    schemaInstruction, ProviderError, deadline, describeAbort, postJson, getJson, retryable, approxTokens, estimateUsage, sleep, insufficientBalance, limitUntil };
+    schemaInstruction, ProviderError, scrubKey, redact, sanitize, token, secretsOf, upstreamError, deadline, describeAbort, postJson, getJson, retryable, approxTokens, estimateUsage, sleep, insufficientBalance, limitUntil };

@@ -109,6 +109,32 @@ async function main() {
         assert.equal((await get(active))[0].actual_nano, null);
         console.log('PASS ambiguous charge keeps the reservation and excludes another request');
 
+        active = 'strict-refusal-scrub';
+        await run(active);
+        // A capped attempt's refusal is main's sanitized upstreamError (#993), while the ledger still reads the raw
+        // answer's usage counters and settles the attempt the provider confirmed.
+        const key = ['sk', 'capped', 'placeholder', String(1234567890)].join('-');
+        const echoing = createOpenAiProvider(provider, { apiKey: key, fetchImpl: async (_url, init) => {
+            assert.equal(init.redirect, 'error');
+            return new Response(JSON.stringify({ model: row.model_key, service_tier: 'standard',
+                error: { message: `Incorrect API key provided: ${key}`, type: 'invalid_request_error', code: 'context_length_exceeded' },
+                usage: { prompt_tokens: 18, completion_tokens: 0 } }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        } });
+        const scrubbed = physical(active, '21504000');
+        await assert.rejects(echoing.complete({ ...body, physical: makeOffer(scrubbed) }), err => {
+            assert.equal(err.status, 400);
+            assert.equal(err.code, 'provider.http');
+            assert.ok(!err.message.includes(key), 'the refusal message carries no key');
+            assert.ok(!JSON.stringify(err.body).includes(key), 'the saved body carries no key');
+            assert.equal(err.body.error.code, 'context_length_exceeded');
+            return true;
+        });
+        const [refused] = await get(active);
+        assert.equal(refused.state, 'settled', 'a refusal that reports usage is settled, not left unknown');
+        assert.equal(refused.status_code, 400);
+        assert.equal((await scrubbed.summary()).disclosure.held_nano_usd, '0');
+        console.log('PASS a capped refusal echoing the key is redacted and still settled from its usage');
+
         active = 'strict-outbox';
         await run(active);
         loseReply = true;

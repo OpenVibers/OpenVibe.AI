@@ -535,13 +535,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const askedDataPolicy = body.data_policy != null ? body.data_policy
             : (options && options.data_policy != null ? options.data_policy : null);
         if (askedDataPolicy != null) {
-            const wanted = String(askedDataPolicy).trim().toLowerCase();
-            if (!['private', 'anonymized', 'community'].includes(wanted)) throw new AiError(422, 'input.invalid', 'data_policy must be private, anonymized or community');
             // A key's default preset is the floor its owner set: the request may ask for stricter, never for less.
-            const held = principal.kind === 'app' && presetName === DEFAULT_PRESET && presetPolicy ? presetPolicy.data_policy : null;
-            const strictness = ['private', 'anonymized', 'community'];
-            if (!held || strictness.indexOf(wanted) <= strictness.indexOf(held)) presetPolicy = { ...(presetPolicy || {}), data_policy: wanted };
-            presetName = presetName || `caller data policy: ${wanted}`;
+            const keyDefault = principal.kind === 'app' && presetName === DEFAULT_PRESET;
+            presetPolicy = require('./exchange/presets').withCallerDataPolicy(presetPolicy, askedDataPolicy, { keyDefault });
+            presetName = presetName || `caller data policy: ${presetPolicy.data_policy}`;
         }
         if (presetPolicy && typeof presetPolicy.community === 'boolean') communityOptIn = presetPolicy.community;
         if (projectProvider) {
