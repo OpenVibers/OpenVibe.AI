@@ -14,8 +14,10 @@
  *   amountsIn(text, { loose })     → [{ readings: [n…], sure, marks: [[currencies]…], unit, start, end }]
  *                                    loose: a value a model wrote (lower-case currency codes; spaces between thousands)
  *   numberOf(raw), moneyOf(raw), unitOf(raw)   one value; null when it holds none, or more than one
- *   supportAmount(type, v, page, { earlier })   what a page says of it: null, or { value, whole, unit, marked }. "was 30" speaks
- *                                  only for a field marked earlier (find-profiles.js), never for the price now
+ *   supportAmount(type, v, page, { earlier, url })   what a page says of it: null, or { value, whole, unit, marked, told? }.
+ *                                  "was 30" speaks only for a field marked earlier (find-profiles.js), never for the price now;
+ *                                  url: the page's own address, whose country can narrow "$" or "¥"
+ *   localCurrency(url)             the currency of the country a page's address names (timberland.co.jp, …/en-us/…)
  */
 const DOLLARS = ['USD', 'CAD', 'AUD', 'NZD', 'HKD', 'SGD', 'TWD', 'MXN'], KRONER = ['SEK', 'NOK', 'DKK'];
 /** What a currency is written as, and which ones it can mean. */
@@ -59,7 +61,10 @@ const BOUND_BEFORE = re(`(?:(?<![a-z\u00c0-\u024f])(?:up to|over|under|about|aro
 const EARLIER_BEFORE = re(`(?:(?<![a-z\u00c0-\u024f])(?:instead of|rather than|was|were|formerly|originally|usually|statt)|通常)\\s*$`);
 /** …or right after it. */
 const BOUND_AFTER = re(`^\\s?(?:\\+|${TILDE}|(?:or|and) (?:more|less|fewer|so|up|above|under|over)(?![a-z])|plus(?![a-z])|oder mehr|ou plus|o más|以上|以下|未満|超|前後|ほど|程度|より|から)`);
-const RANGE_BEFORE = re(`\\d\\S{0,6}\\s*(?<![a-z])${JOINS}\\s*$`), RANGE_AFTER = re(`^\\s*${JOINS}\\s*(?:${MARK}\\s?)?\\d`);
+/** An amount ends right before: "20", "20円", "20 USD", "20 €" (the first of "20 USD — 30 USD"). */
+const AMOUNT_END = `\\d\\S{0,6}(?:\\s{0,2}${MARK})?\\s*`;
+const RANGE_BEFORE = re(`${AMOUNT_END}(?<![a-z])${JOINS}\\s*$`), RANGE_AFTER = re(`^\\s*${JOINS}\\s*(?:${MARK}\\s?)?\\d`);
+const AMOUNT_BEFORE = re(`${AMOUNT_END}$`);
 
 const BIG = { 億: 1e8, 亿: 1e8, 万: 1e4, 萬: 1e4, 千: 1e3 };
 const LARGE = { k: 1e3, thousand: 1e3, m: 1e6, mn: 1e6, mio: 1e6, million: 1e6, b: 1e9, bn: 1e9, mrd: 1e9, billion: 1e9, trillion: 1e12 };
@@ -123,7 +128,10 @@ function expressionAt(text, start, digits, { loose = false, spaced = false } = {
         if (SOFT.test(mb[1])) sure = false;
     }
     let signed = Boolean(mb && markBefore && mb[2]);
-    const s = signed ? null : SIGN.exec(lead);
+    let s = signed ? null : SIGN.exec(lead);
+    // "Trail Boot — CAD 240", "Boot — 240円": a spaced em dash (an en dash before a currency) after words is a pause, no sign;
+    // after an amount ("20 USD — 30 USD", "$20 — $30") it is a range, and its end no price.
+    if (s && s[2] && (/[\u2014\u2015]/.test(s[1]) || (markBefore && s[1] === '\u2013')) && !AMOUNT_BEFORE.test(lead.slice(0, s.index))) s = null;
     if (s) {
         const front = lead.slice(0, s.index);
         // TB-30, 10-30, 10 -30 are a code or a range; "- 30" is a sign or a list mark, "–30" a dash, "±30" a tolerance.
@@ -194,33 +202,56 @@ function moneyOf(raw) {
     return { amount: x.readings[0], currency: currencyOf(lists) };
 }
 
+// The currency of a country whose site it is: its own ending (.jp, .co.uk, .com.au) or the shop's country in the path
+// (/en-us/, /ja_JP/). A site that names two countries (a .jp site's /en-us/ page) names neither.
+const EURO = 'at be cy de ee es fi fr gr hr ie it lt lu lv mt nl pt si sk'.split(' ');
+const LOCAL = { us: 'USD', ca: 'CAD', au: 'AUD', nz: 'NZD', hk: 'HKD', sg: 'SGD', tw: 'TWD', mx: 'MXN', br: 'BRL', jp: 'JPY', cn: 'CNY', kr: 'KRW', gb: 'GBP', uk: 'GBP',
+    ch: 'CHF', se: 'SEK', no: 'NOK', dk: 'DKK', in: 'INR', pl: 'PLN', th: 'THB', ph: 'PHP', vn: 'VND', id: 'IDR', tr: 'TRY', il: 'ILS', ...Object.fromEntries(EURO.map((c) => [c, 'EUR'])) };
+function localCurrency(raw) {
+    let u;
+    try { u = new URL(String(raw)); } catch { return null; }
+    const end = u.hostname.toLowerCase().replace(/\.$/, '').split('.').pop(), path = /^\/[a-z]{2}[-_]([a-z]{2})(?:\/|$)/i.exec(u.pathname);
+    const byHost = Object.hasOwn(LOCAL, end) ? LOCAL[end] : null, byPath = path && Object.hasOwn(LOCAL, path[1].toLowerCase()) ? LOCAL[path[1].toLowerCase()] : null;
+    return byHost && byPath && byHost !== byPath ? null : byPath || byHost;
+}
+
 /**
- * What a page says of an amount: null, or { value, whole, unit, marked (a price: a currency is written beside it) }. A price needs its currency beside it, and only one that
- * can mean one: "$30" is open. What the page names elsewhere may rule a currency out ("Prices in CAD. $30" is no US
- * price), and never fills it in.
+ * What a page says of an amount: null, or { value, whole, unit, marked (a price: a currency is written beside it), told? }.
+ * A price needs its currency beside it, and only one that can mean one: "$30" is open, unless the page's own site is of a
+ * country whose currency the sign can mean ("¥" on a .jp site is yen, "$" on a .ca one Canadian) and the page names no
+ * other currency the sign could be ("All prices in USD" leaves "$" open on a .ca site). The currency is the
+ * page's, never dropped: when the model left it out the page's is answered (told). What the page names elsewhere may rule
+ * a currency out ("Prices in CAD. $30" is no US price), and never fills it in; a bare amount on a site of one country is
+ * that country's, as a source that confirms nothing and is no price written there (not marked).
  */
-function supportAmount(type, v, page, { earlier = false } = {}) {
+function supportAmount(type, v, page, { earlier = false, url = '' } = {}) {
     const money = type === 'money', amount = money ? v.value.amount : v.value, currency = money ? v.value.currency : null;
     const found = amountsIn(page).filter((x) => x.readings.includes(amount) && !(v.unit && x.unit && x.unit !== v.unit));
     if (!found.length) return null;
     const named = money ? [...tidy(page).matchAll(re(MARK, 'giu'))].filter((m) => !SOFT.test(m[0]) && (!CODE.test(m[0]) || m[0] === m[0].toUpperCase())).map((m) => meant(m[0])).filter((l) => l.length === 1).map((l) => l[0]) : [];
     const alone = (marked) => ({ value: { value: { amount, currency: null }, key: `:${amount}`, text: String(amount) }, whole: true, marked });
+    const priced = (c, whole, unit, marked) => (c === currency ? { value: v, whole, unit, marked }
+        : { value: { value: { amount, currency: c }, key: `${c}:${amount}`, unit: v.unit, text: `${c} ${amount}` }, whole, unit, marked, told: true });
+    const local = money ? localCurrency(url) : null;
     let best = null;
-    const rank = (x) => (x ? (x.value === v ? 2 : 0) + Number(x.whole) : -1);
+    const rank = (x) => (x ? (x.value === v || x.told ? 2 : 0) + Number(x.whole) : -1);
     // marked: a currency is written beside the amount ("$549.99", "¥39,600"), so the page says a price there, not a bare number.
     const offer = (x) => { if (rank(x) > rank(best) || (best && rank(x) === rank(best) && x.marked && !best.marked)) best = x; };
     for (const x of found) {
         const whole = x.sure && (!x.earlier || earlier) && !(v.unit && !x.unit);
         if (!money) { offer({ value: v, whole: whole && !x.marks.length, unit: x.unit }); continue; }
         if (contradict(x.marks)) continue;   // "¥30 USD" says two, and neither
-        if (!currency) { offer({ value: v, whole, unit: x.unit, marked: x.marks.length > 0 }); continue; }
-        const allowed = x.marks.length ? shared(x.marks) : null;
-        if (allowed && !allowed.includes(currency)) continue;   // "$39,600" is no yen
-        const hint = named.filter((c) => !allowed || allowed.includes(c));
-        if (hint.length && !hint.includes(currency)) continue;
-        offer(allowed && allowed.length === 1 ? { value: v, whole, unit: x.unit, marked: true } : alone(x.marks.length > 0));
+        let allowed = x.marks.length ? shared(x.marks) : null;
+        // What the page names comes before its site's country: "All prices in USD. $30" on a .ca site is no Canadian price.
+        const hint = named.filter((c) => !allowed || allowed.includes(c)), onlyLocal = hint.every((c) => c === local);
+        if (allowed && allowed.length > 1 && allowed.includes(local) && onlyLocal) allowed = [local];   // "¥" on a Japanese site
+        if (currency && allowed && !allowed.includes(currency)) continue;   // "$39,600" is no yen
+        if (currency && hint.length && !hint.includes(currency)) continue;
+        if (allowed && allowed.length === 1) offer(priced(allowed[0], whole, x.unit, true));
+        else if (!allowed && local && onlyLocal && (!currency || currency === local)) offer(priced(local, false, x.unit, false));
+        else offer(currency ? alone(x.marks.length > 0) : { value: v, whole, unit: x.unit, marked: x.marks.length > 0 });
     }
     return best;
 }
 
-module.exports = { amountsIn, numberOf, moneyOf, unitOf, supportAmount, tidy };
+module.exports = { amountsIn, numberOf, moneyOf, unitOf, supportAmount, localCurrency, tidy };
