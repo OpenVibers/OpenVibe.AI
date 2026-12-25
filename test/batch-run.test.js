@@ -211,6 +211,28 @@ t.test('a batch-class run is queued, answered by the provider\'s batch, and char
     } finally { await h.stop(); await stub.close(); }
 });
 
+t.test('a malformed batch viewer reply fails and retains its batch spend exactly once', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    try {
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body({
+            workflow: 'live.viewers.reply', input: { stable: 'roster', bot: 'goose', streamer_line: 'hey' },
+            attribution: { service: 'live', type: 'user', id: '42' },
+        }) });
+        assert.strictEqual(res.status, 202, res.text);
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+        stub.answer(stub.state.batches.keys().next().value, { text: 'Reply: NULL' });
+        await h.batcher.pollOnce();
+        await h.batcher.pollOnce();
+        const run = await h.runs.get(res.body.run.id);
+        assert.strictEqual(run.status, 'failed', JSON.stringify(run.output));
+        assert.strictEqual(run.output, null);
+        assert.deepStrictEqual([run.usage.tokens_in, run.usage.tokens_out, run.usage.cost_usd], [100, 50, 0.0001]);
+        assert.strictEqual(run.usage.attempts, 1);
+    } finally { await h.stop(); await stub.close(); }
+});
+
 t.test('an ai.complete run is answered by the provider\'s batch with its choices intact', async () => {
     const stub = await sharedStub();
     const h = await bootShared(stub);
@@ -417,6 +439,69 @@ t.test('a batch run their yes pays that the queue cannot take and the quota refu
         h.db.prepare = prepare;
         await h.stop(); await stub.close(); await billing.close();
     }
+});
+
+// The merge of main's holds on a person's caps (#1131) with this branch's settle of a cancelled batch run's answer (BA2):
+// a run cancelled before the provider took its item gives its hold back at once; one cancelled after keeps its hold until
+// the provider's answer, which then counts on their caps once and stays cancelled.
+t.test('a batch run their yes pays, cancelled after the provider took it, holds its cap until the answer counts once', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-batch-run-consent-cancel-'));
+    const h = await bootWith(stub, { dir, env: { AI_CREDITS: '1', USAGE_SAMPLES: 'off', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai' } });
+    const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2C6';
+    const jtiOf = (t) => JSON.parse(Buffer.from(t.split('.')[1], 'base64url').toString()).jti;
+    const holds = async (id) => Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n);
+    try {
+        await h.spendConsents.put(PERSON, 'live', { task_cap_vibes: 100 });
+        const make = async (tok) => {
+            const res = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok, body: {
+                workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person',
+                options: { latency: 'batch', cache: false } } });
+            assert.strictEqual(res.status, 202, res.text.slice(0, 300));
+            return res.body.run.id;
+        };
+        const cancel = async (tok, id) => {
+            const res = await request(h.base, 'POST', `/api/v1/runs/${id}/cancel`, { tok });
+            assert.strictEqual(res.status, 200, res.text.slice(0, 300));
+            assert.strictEqual(res.body.run.status, 'cancelled');
+        };
+
+        // Cancelled while it still waits for the queue: the provider never gets it, and the hold goes back now.
+        const early = token('live', ALL);
+        const earlyId = await make(early);
+        assert.strictEqual(await holds(earlyId), 1, 'the waiting run holds its limit');
+        await cancel(early, earlyId);
+        assert.strictEqual(await holds(earlyId), 0, 'a run that will never run gives its hold back at once');
+        assert.strictEqual(await h.spendConsents.taskSpent(jtiOf(early), PERSON), 0n);
+
+        // Cancelled after the provider took it: the provider still answers and charges.
+        const late = token('live', ALL);
+        const lateId = await make(late);
+        await ageGroup(h);
+        await h.batcher.submitOnce();
+        assert.strictEqual((await h.db.prepare('SELECT status FROM batch_queue WHERE run_id = ?').get(lateId)).status, 'submitted');
+        await cancel(late, lateId);
+        assert.strictEqual(await holds(lateId), 1, 'the provider may still charge it: the hold keeps the cap');
+        assert.ok(await h.spendConsents.taskSpent(jtiOf(late), PERSON) > 0n, 'the held limit still counts on the task');
+
+        stub.answer(stub.state.batches.keys().next().value, { text: 'the answer nobody waits for' });
+        await h.batcher.pollOnce();
+        const done = await h.db.prepare('SELECT status, cost_usd, attempts FROM runs WHERE id = ?').get(lateId);
+        assert.strictEqual(done.status, 'cancelled');
+        assert.ok(Number(done.cost_usd) > 0 && Number(done.attempts) >= 1, 'the answer was settled on the cancelled run');
+        assert.strictEqual(await holds(lateId), 0, 'the answer replaced the hold');
+        const counted = BigInt(Math.ceil(Number(done.cost_usd) * 1.05 * 1e9));
+        assert.strictEqual(await h.spendConsents.taskSpent(jtiOf(late), PERSON), counted, 'the task counts what the answer cost');
+        assert.strictEqual(await h.spendConsents.daySpent(PERSON, 'live'), counted, 'and so does the day, once');
+
+        // The same answer again (a second poller, a replay): nothing is counted twice.
+        const queued = await h.db.prepare('SELECT plan FROM batch_queue WHERE run_id = ?').get(lateId);
+        await h.runs.completeBatch(lateId, { ok: true, output: { text: 'again' }, usage: { input: 100, output: 50 }, cost: Number(done.cost_usd), provider: 'shared', model: MODEL }, { plan: JSON.parse(queued.plan) });
+        assert.strictEqual(await h.spendConsents.daySpent(PERSON, 'live'), counted);
+        assert.strictEqual((await h.db.prepare('SELECT status FROM runs WHERE id = ?').get(lateId)).status, 'cancelled');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
 t.test('a run whose preset keeps the batch provider out is never queued on it', async () => {

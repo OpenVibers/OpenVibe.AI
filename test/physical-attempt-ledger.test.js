@@ -43,7 +43,7 @@ async function main() {
                     held.push({ id, ...b });
                     return { hold_id: id, held_nano_usd: b.max_nano_usd };
                 },
-                enqueueSettle: outbox.enqueue, confirmSettle: outbox.confirm,
+                enqueueSettle: outbox.enqueue, settleSent: outbox.markSent,
                 settle: (id, charged) => deliver({ hold_id: id, body: charged }),
                 async release() { throw Error('a physically dispatched attempt must not release without proof'); },
             } });

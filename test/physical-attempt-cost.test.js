@@ -264,6 +264,20 @@ async function main() {
             assert.equal(summary(r).spent_nano_usd, '400');
             assert.equal((await usageEvent(runId(r))).charged_usd, 0.0000004);
         });
+        await check('two measured models keep the exact ledger charge in the usage event', async () => {
+            // Main's per-call money (a run whose measured calls ran on two models) rounds to the micro-dollar; a capped
+            // run's record still carries exactly what its attempt ledger settled.
+            const tiny = { in_per_mtok: 0, cached_per_mtok: 0, out_per_mtok: 0.1 };
+            const failing = await define('tiny-500', { cost: tiny, answer: req => json(500, { error: { message: 'fixture failure' }, ...ok(req, { output: 4 }) }) });
+            const answering = await define('tiny-ok', { cost: tiny, answer: req => json(200, ok(req, { output: 4 })) });
+            await pin(failing, answering);
+            const r = await post({ max_cost_usd: '0.001' });
+            assert.equal(r.status, 200, r.text);
+            assert.deepEqual((await attempts(r)).map(a => [a.provider_key, a.state, String(a.actual_nano)]),
+                [['tiny-500', 'settled', '400'], ['tiny-ok', 'settled', '400']]);
+            assert.equal(summary(r).spent_nano_usd, '800');
+            assert.equal((await usageEvent(runId(r))).charged_usd, 0.0000008);
+        });
         await check('a capped run cannot buy advisor calls outside max_cost_usd', async () => {
             await pin({ provider: 'tiny', model: 'fixture-tiny' });
             const before = snapshot();
@@ -396,7 +410,8 @@ async function main() {
             await check('cancellation after debit reconciles usage with ' + (local ? 'local abort' : 'a concurrent database cancellation'), async () => {
                 await pin(await define(local ? 'cancel-local' : 'cancel-remote', {
                     tiers: ['standard', 'priority'], tierRates: { priority: 2 },
-                    answer: req => {
+                    answer: (req, _h, init) => {
+                        wire = init.signal;
                         const payload = ok(req, { tier: 'priority' });
                         payload.usage.prompt_tokens_details = { cached_tokens: 4 };
                         payload.usage.prompt_cache_hit_tokens = 4;
@@ -405,21 +420,31 @@ async function main() {
                     },
                 }));
                 let cancelledRun;
+                let cancelling = null;
+                let wire = null;
                 onDebit = async holdId => {
                     const { run_id: id } = await h.db.prepare('SELECT run_id FROM ai_physical_attempts WHERE billing_hold_id = ?').get(holdId);
                     if (local) {
-                        const cancel = await request(h.base, 'POST', `/api/v1/runs/${id}/cancel`, { tok: service });
-                        assert.equal(cancel.status, 200, cancel.text);
+                        // Main's cancel rule: the active worker owns the measured attempts, so a cancel aborts it and
+                        // answers once the worker has committed. Billing's reply waits only until the worker is aborted.
+                        cancelling = request(h.base, 'POST', `/api/v1/runs/${id}/cancel`, { tok: service });
+                        if (!wire.aborted) await new Promise(resolve => wire.addEventListener('abort', resolve, { once: true }));
                     } else {
                         // A second worker can commit cancellation without aborting this worker's controller.
                         await h.db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', finished_at = ? WHERE id = ? AND status = 'running'")
                             .run(new Date().toISOString(), id);
+                        cancelledRun = await h.runs.get(id);
                     }
-                    cancelledRun = await h.runs.get(id);
                 };
                 const before = snapshot();
                 let r;
                 try { r = await post({ max_cost_usd: '0.004128' }); } finally { onDebit = null; }
+                if (local) {
+                    const cancel = await cancelling;
+                    assert.equal(cancel.status, 200, cancel.text);
+                    cancelledRun = cancel.body.run;
+                    assert.equal(cancelledRun.status, 'cancelled');
+                }
                 assert.equal(r.body.error?.code, 'run.cancelled');
                 const run = await h.runs.get(runId(r));
                 assert.equal(run.finished_at, cancelledRun.finished_at);
