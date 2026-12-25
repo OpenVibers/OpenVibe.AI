@@ -16,7 +16,9 @@
  *
  * Money: made with an Exchange key, the list holds its max_cost_usd (default 0.5, at most 20) on that key while it runs
  * and settles at what its searches and model steps cost; a person's own list searches free engines only and is at most
- * 25 items (its model steps are the platform's, as the search page's answers are).
+ * 25 items (its model steps are the platform's, as the search page's answers are). The row keeps the hold's ref, so a
+ * restart takes the same hold up again and settles it once; a key revoked meanwhile, or a hold that cannot be taken
+ * (the month's cap is full), ends the list with an error before any further search.
  */
 const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
@@ -167,19 +169,54 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
     }
     async function remove(owner, id) {
         const r = await own(owner, id);
+        if (['queued', 'discovering', 'verifying'].includes(r.status)) await finish(r, 'cancelled');   // its hold settles first
         await db.prepare('DELETE FROM search_lists WHERE id = ?').run(r.id);
         return { id: r.id, removed: true };
     }
 
     // ── Running a list ──
-    const holds = new Map();   // list id → the key's hold, while it runs (one process)
+    // list id → the key's hold, while it runs here. The row keeps the hold's ref too, so a restart takes the same hold
+    // up again (and settles it once) instead of losing it.
+    const holds = new Map();
+    const ENDED = Symbol('ended');
+    const refOf = (v) => (v == null ? null : typeof v === 'string' ? JSON.parse(v) : v);
     async function finish(r, status, error = null) {
         const h = holds.get(r.id);
         holds.delete(r.id);
-        const spent = Number((await db.prepare('SELECT cost_usd FROM search_lists WHERE id = ?').get(r.id) || {}).cost_usd) || 0;
-        if (h) await h.settle({ cost_usd: spent }).catch((e) => log.warn(`[lists] settle ${r.id}: ${e.message}`));
-        await db.prepare('UPDATE search_lists SET status = ?, error = ?, pending = ?, finished_at = ?, updated_at = ? WHERE id = ?')
+        const row = await db.prepare('SELECT cost_usd, hold FROM search_lists WHERE id = ?').get(r.id) || {};
+        const spent = Number(row.cost_usd) || 0;
+        let settled = !row.hold;
+        try {
+            const hold = h || (keys && row.hold ? await keys.resume(refOf(row.hold)) : null);
+            if (hold) await hold.settle({ cost_usd: spent });
+            settled = true;   // settled now, or not held any more (settled before)
+        } catch (e) { log.warn(`[lists] settle ${r.id}: ${e.message}`); }
+        // A hold that could not be settled stays in the row, so it is not lost.
+        await db.prepare(`UPDATE search_lists SET status = ?, error = ?, pending = ?, finished_at = ?, updated_at = ?${settled ? ', hold = NULL' : ''} WHERE id = ?`)
             .run(status, error, '[]', iso(now()), iso(now()), r.id);
+    }
+    /**
+     * The key's hold for this list: the one its row keeps (after a restart), or a new one for what is left. Null when
+     * it holds, or needs none; ENDED when the list ended meanwhile; else why it cannot, and the list ends with that
+     * error (never searching on without a hold the key is charged through).
+     */
+    async function ensureHold(r) {
+        if (!r.key_id || !keys || Number(r.max_cost_usd) <= 0 || holds.has(r.id)) return null;
+        const kept = r.hold ? await keys.resume(refOf(r.hold)) : null;
+        if (!(await keys.active(r.key_id))) return 'The Exchange key that pays for this list is revoked, expired or gone';
+        if (kept) { holds.set(r.id, kept); return null; }
+        const key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(r.key_id);
+        if (!key) return 'The Exchange key that pays for this list is gone';
+        const left = Number(r.max_cost_usd) - await spentOf(r);
+        if (left <= 0) return null;   // the max_cost_usd check ends it
+        let h;
+        try { h = await keys.reserve(key, 'search:/v1/search/lists', false, left, true); }
+        catch (err) { return String(err.message || 'the key could not hold the list').slice(0, 300); }
+        const open = await db.prepare("UPDATE search_lists SET hold = ?, updated_at = ? WHERE id = ? AND status IN ('queued', 'discovering', 'verifying') RETURNING id")
+            .get(JSON.stringify(h.ref), iso(now()), r.id);
+        if (!open) { await h.settle({ cost_usd: 0 }); return ENDED; }   // cancelled or removed meanwhile: give it back
+        holds.set(r.id, h);
+        return null;
     }
     const addCost = (r, n) => db.prepare('UPDATE search_lists SET cost_usd = cost_usd + ?, updated_at = ? WHERE id = ?').run(usd(n), iso(now()), r.id);
     const spentOf = async (r) => Number((await db.prepare('SELECT cost_usd FROM search_lists WHERE id = ?').get(r.id) || {}).cost_usd) || 0;
@@ -269,12 +306,9 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
     async function step(r) {
         const spec = typeof r.spec === 'string' ? JSON.parse(r.spec) : r.spec;
         if (r.status === 'queued') {
-            if (r.key_id && keys && Number(r.max_cost_usd) > 0 && !holds.has(r.id)) {
-                const key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(r.key_id);
-                if (!key) return finish(r, 'error', 'The Exchange key that pays for this list is gone');
-                try { holds.set(r.id, await keys.reserve(key, 'search:/v1/search/lists', false, Number(r.max_cost_usd), true)); }
-                catch (err) { return finish(r, 'error', String(err.message || 'the key could not hold the list').slice(0, 300)); }
-            }
+            const no = await ensureHold(r);
+            if (no === ENDED) return;
+            if (no) return finish(r, 'error', no);
             await db.prepare("UPDATE search_lists SET status = 'discovering', updated_at = ? WHERE id = ?").run(iso(now()), r.id);
             const skip = new Set((spec.exclude || []).map(keyOf));
             const given = spec.candidates ? spec.candidates.filter((c, i, a) => keyOf(c.name) && a.findIndex((x) => keyOf(x.name) === keyOf(c.name)) === i).map((c) => ({ ...c, evidence: [] })) : null;
@@ -290,12 +324,9 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
         // verifying
         const pending = typeof r.pending === 'string' ? JSON.parse(r.pending) : (r.pending || []);
         if (!pending.length || Number(r.matched) >= spec.count) return finish(r, 'done');
-        if (r.key_id && !holds.has(r.id) && Number(r.max_cost_usd) > 0 && keys) {
-            // A restart lost the hold: take a new one for what is left.
-            const key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(r.key_id);
-            const left = Number(r.max_cost_usd) - Number(r.cost_usd);
-            if (key && left > 0) holds.set(r.id, await keys.reserve(key, 'search:/v1/search/lists', false, left, true).catch(() => null));
-        }
+        const no = await ensureHold(r);   // after a restart: the same hold again (or, for a list saved before, a new one)
+        if (no === ENDED) return;
+        if (no) return finish(r, 'error', no);
         if (r.key_id && Number(r.cost_usd) >= Number(r.max_cost_usd) && Number(r.max_cost_usd) > 0) return finish(r, 'done', 'stopped at its max_cost_usd');
         const take = pending.slice(0, PER_TICK);
         const checked = await Promise.all(take.map((c) => verify(r, spec, c).catch(() => null)));
