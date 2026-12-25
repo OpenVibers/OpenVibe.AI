@@ -73,7 +73,7 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
                 if (body == null) throw Object.assign(new Error('the machine\'s model did not answer with JSON'), { code: 'machine.not_json' });
                 text = body;
             }
-            return { text, json: null, model: r.model || model, usage: r.usage || { input: 0, output: 0, cached: 0 }, machine: r.machine || machine };
+            return { incomplete: r.incomplete, text, json: null, model: r.model || model, usage: r.usage || { input: 0, output: 0, cached: 0 }, machine: r.machine || machine };
         };
         try {
             return out(await ask());
