@@ -108,7 +108,8 @@ function createBatches({ db, search, keys = null, now = () => Date.now(), log = 
         const r = await own(owner, id);
         if (['done', 'cancelled'].includes(r.status)) return get(owner, id);
         await db.prepare("UPDATE search_batch_items SET status = 'skipped', error = 'cancelled' WHERE batch_id = ? AND status = 'queued'").run(r.id);
-        await finishIfDone(r.id, 'cancelled');
+        // Cancelled now, even with an item still running: that item ends and counts its cost, but never makes it done.
+        await db.prepare("UPDATE search_batches SET status = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(iso(now()), iso(now()), r.id);
         return get(owner, id);
     }
 
@@ -173,7 +174,7 @@ function createBatches({ db, search, keys = null, now = () => Date.now(), log = 
                 if (ran >= PARALLEL) break;
                 const items = await db.prepare("SELECT * FROM search_batch_items WHERE batch_id = ? AND status = 'queued' ORDER BY idx LIMIT ?").all(b.id, PARALLEL - ran);
                 if (!items.length) { await finishIfDone(b.id); continue; }
-                if (b.status === 'queued') await db.prepare("UPDATE search_batches SET status = 'running', updated_at = ? WHERE id = ?").run(iso(now()), b.id);
+                if (b.status === 'queued') await db.prepare("UPDATE search_batches SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'").run(iso(now()), b.id);
                 const taken = [];
                 for (const it of items) {
                     const got = await db.prepare("UPDATE search_batch_items SET status = 'running' WHERE batch_id = ? AND idx = ? AND status = 'queued' RETURNING idx").get(b.id, it.idx);
