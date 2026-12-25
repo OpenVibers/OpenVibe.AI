@@ -179,7 +179,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     app.use(require('./api/exchange').exchangeRouter({ config, db, registry, pool, quotas, env, clock, presets, receipts, auth, log, ownEndpoints, fetchImpl, share, modelSync }));
     if (modelDiscovery) app.use(require('./api/model-spots').modelSpotsRouter({ discovery: modelDiscovery, auth, registry, log }));
     // What is left on each provider account, read live where the provider publishes it (plan §AB.21): the owner's Setup.
-    const providerBalances = require('./providers/balances').createProviderBalances({ registry, fetchImpl, clock, env, log });
+    const providerBalances = require('./providers/balances').createProviderBalances({ registry, creditGrants, vault,
+        estimateMaxAgeMs: 2 * ((config.balance && config.balance.intervalMs) || 60 * 60 * 1000), fetchImpl, clock, env, log });
     app.get('/api/v1/admin/console/provider-balances', auth.requireCap(CAPS.configManage), async (req, res) => {
         try { res.set('Cache-Control', 'no-store').json({ providers: await providerBalances.list() }); }
         catch (err) { sendError(res, err, req.ov, log); }
