@@ -49,6 +49,13 @@ service is deployed several times a day, and a restart leaves the waiting runs q
 is still working on them) instead of failing them. The batcher finishes them when the answer is
 there, with the ordinary settle, the ordinary receipt and the ordinary events.
 
+**A slow ordinary batch run keeps its run.** An item that runs on ordinary capacity gets its run id
+and the `running` status the moment the run exists. When the run outlasts the worker's wait
+(`config.runs.maxWaitMs`, 60 s), the item stays `running` with that run (`batch_items.run_check`),
+and the next passes read that run's status and write its answer onto the item. Nothing starts the
+same prompt again. A run that failed leaves the item `failed`, and only a refused route
+(`batch.cost_exceeded`) puts it back to wait.
+
 **Service batches.** A first-party service principal whose token carries the `ai.batches.create`
 grant may open a batch of the network's own: it is billed to the network's account (there is no
 Balance session for it) and the run's attribution names the service. The grant is checked locally by

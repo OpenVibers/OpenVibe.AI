@@ -42,6 +42,8 @@ const DEFAULT_MAX_ITEMS = 1000;
 const EXPIRED_REASON = 'No low-cost capacity came free before your deadline. You were not charged.';
 const CANCELLED_REASON = 'The batch was cancelled before this prompt ran. You were not charged.';
 const SENT_REASON = 'Already sent to the provider: it finishes and is charged.';
+// How many runs left running by earlier passes one pass checks before it takes the next prompt.
+const CHECKS_PER_PASS = 20;
 
 /**
  * The grant a first-party service needs to open a batch of the network's own (BA2). It is checked here,
@@ -416,6 +418,10 @@ function createBatchService({ db, runs, registry = null, community = null, price
             ? { provider: route.provider, model: route.model }
             : null;
         const check = settleCheck({ item, route, charge, batch });
+        // A refusal an earlier run left on the item is not this run's: it is cleared before the run starts,
+        // so the settle check of this run is the only one that can mark it.
+        await db.prepare('UPDATE batch_items SET error_code = NULL, error_detail = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?')
+            .run(iso(), batch.id, item.idx);
         const created = await runs.create(body, principal, {
             requestId: `batch-${batch.id}-${item.idx}`,
             discount: String(settings.discount),
@@ -423,33 +429,89 @@ function createBatchService({ db, runs, registry = null, community = null, price
             ...(route && route.offer_id ? { communityOfferId: route.offer_id } : {}),
             costCheck: check,
         });
+        // The run exists, and the provider may already have it: the item says so at once, with its run and
+        // its route, so a cancel tells the truth and no later pass starts the same prompt again. The claim
+        // stays while this worker waits; if this worker dies, the claim expires and the next pass checks the run.
+        const runId = created && created.run && created.run.id;
+        await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, run_check = true, capacity = ?, route_provider = ?, route_model = ?, route_reason = ?, updated_at = ?
+            WHERE batch_id = ? AND idx = ?`)
+            .run(runId || null, regular ? 'regular' : (route ? route.source : 'low-cost'),
+                route ? route.provider : null, route ? route.model : null,
+                regular ? 'the deadline passed and the owner\'s loss budget covered ordinary capacity' : reason, iso(), batch.id, item.idx);
         const run = await runs.wait(created, waitMs);
+        return settleItem(batch, item, run, runId);
+    }
+
+    /**
+     * Write a batch item's run onto the item. A run that has not finished yet (runs.wait gives up after
+     * config.runs.maxWaitMs) leaves the item running with its run: the claim is given back, and the next
+     * pass checks the same run. → { ok, code?, pending? }
+     */
+    async function settleItem(batch, item, run, runId) {
+        // Only the item that still waits on this very run is written: one a cancel or another worker already
+        // closed keeps what it says.
+        const where = "WHERE batch_id = ? AND idx = ? AND run_id = ? AND status = 'running'";
+        if (run && run.status && !runs.TERMINAL.has(run.status)) {
+            await db.prepare(`UPDATE batch_items SET claimed_until = NULL, claimed_by = NULL, updated_at = ? ${where}`)
+                .run(iso(), batch.id, item.idx, runId);
+            return { ok: false, pending: true };
+        }
         if (!run || run.status !== 'succeeded') {
             const code = (run && run.error && run.error.code) || 'run_failed';
             // A route that cost more than the customer paid is refused, not failed: the item waits again
             // and the customer is charged nothing.
             const status = code === 'batch.cost_exceeded' ? 'waiting' : 'failed';
-            await db.prepare(`UPDATE batch_items SET status = ?, run_id = ?, error_code = ?, error_detail = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ?
-                WHERE batch_id = ? AND idx = ?`)
-                .run(status, (run && run.id) || null, code, String((run && run.error && (run.error.detail || run.error.message)) || 'the run did not succeed').slice(0, 500),
-                    iso(), batch.id, item.idx);
+            await db.prepare(`UPDATE batch_items SET status = ?, run_check = false, error_code = ?, error_detail = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ? ${where}`)
+                .run(status, code, String((run && run.error && (run.error.detail || run.error.message)) || 'the run did not succeed').slice(0, 500),
+                    iso(), batch.id, item.idx, runId);
             return { ok: false, code };
         }
         // The settle may have been refused (the route cost more than the customer paid): the item waits
         // again and the customer is charged nothing.
         const marked = await db.prepare('SELECT error_code FROM batch_items WHERE batch_id = ? AND idx = ?').get(batch.id, item.idx);
         if (marked && marked.error_code === 'batch.cost_exceeded') {
-            await db.prepare("UPDATE batch_items SET status = 'waiting', run_id = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?")
-                .run(run.id || null, iso(), batch.id, item.idx);
+            await db.prepare(`UPDATE batch_items SET status = 'waiting', run_check = false, claimed_until = NULL, claimed_by = NULL, updated_at = ? ${where}`)
+                .run(iso(), batch.id, item.idx, runId);
             return { ok: false, code: 'batch.cost_exceeded' };
         }
-        const answer = textOf(run);
-        await db.prepare(`UPDATE batch_items SET status = 'succeeded', run_id = ?, answer = ?, capacity = ?, route_provider = ?, route_model = ?, route_reason = ?,
-            waiting_reason = NULL, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?`)
-            .run(run.id || null, answer, regular ? 'regular' : (route ? route.source : 'low-cost'),
-                route ? route.provider : null, route ? route.model : null,
-                regular ? 'the deadline passed and the owner\'s loss budget covered ordinary capacity' : reason, iso(), batch.id, item.idx);
+        await db.prepare(`UPDATE batch_items SET status = 'succeeded', run_check = false, answer = ?,
+            waiting_reason = NULL, claimed_until = NULL, claimed_by = NULL, updated_at = ? ${where}`)
+            .run(textOf(run), iso(), batch.id, item.idx, runId);
         return { ok: true, run };
+    }
+
+    /**
+     * The next pass after a slow run: claim one item whose run this worker still owes a check (the one
+     * checked longest ago first, one worker at a time), read that run, and write it onto the item. A run that still runs is
+     * left alone; a lookup that fails leaves the item as it was, never failed and never started again.
+     */
+    async function checkRunning() {
+        const until = new Date(clock.now() + Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString();
+        const at = iso();
+        const item = await db.prepare(`UPDATE batch_items SET claimed_until = ?, claimed_by = ?, updated_at = ?
+            WHERE (batch_id, idx) = (
+                SELECT batch_id, idx FROM batch_items
+                WHERE run_check AND status = 'running' AND run_id IS NOT NULL
+                    AND (claimed_until IS NULL OR claimed_until <= ?::timestamptz)
+                ORDER BY updated_at, idx LIMIT 1 FOR UPDATE SKIP LOCKED)
+            RETURNING *`).get(until, who, at, at);
+        if (!item) return null;
+        const batch = await db.prepare('SELECT * FROM batches WHERE id = ?').get(item.batch_id);
+        let run;
+        try {
+            run = await runs.get(item.run_id);
+        } catch (err) {
+            log.warn('[batch] a batch run could not be read; it is checked again on the next pass: ' + String((err && err.message) || err));
+            await db.prepare('UPDATE batch_items SET claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ? AND run_id = ?')
+                .run(iso(), item.batch_id, item.idx, item.run_id);
+            return { batch: item.batch_id, item: item.idx, checked: 'error' };
+        }
+        const res = await settleItem(batch || { id: item.batch_id }, item, run, item.run_id);
+        if (res.pending) return { batch: item.batch_id, item: item.idx, checked: 'running' };
+        // A refused route on ordinary capacity at the deadline expires, uncharged, as it does at once.
+        if (res.code === 'batch.cost_exceeded' && item.capacity === 'regular' && batch) await expireItem(batch, item);
+        else if (batch) await finishBatch(batch);
+        return { batch: item.batch_id, item: item.idx, checked: res.ok ? 'succeeded' : (res.code === 'batch.cost_exceeded' ? 'waiting' : 'failed') };
     }
 
     /** The item ran on a route that cost more than the charge: it is refused, and the item waits again. */
@@ -477,8 +539,16 @@ function createBatchService({ db, runs, registry = null, community = null, price
         if (settings.enabled === false) return { skipped: 'disabled' };
         running = true;
         try {
+            // The runs earlier passes left running are checked first: an answer is written onto its item, and
+            // the prompt is never started a second time. A run still running does not hold up the queue.
+            const checked = [];
+            for (let i = 0; i < CHECKS_PER_PASS; i++) {
+                const one = await checkRunning();
+                if (!one || checked.some((c) => c.batch === one.batch && c.item === one.item)) break;
+                checked.push(one);
+            }
             const item = await claimNext();
-            if (!item) return { skipped: 'no item' };
+            if (!item) return checked.length ? { checked } : { skipped: 'no item' };
             const batch = await db.prepare('SELECT * FROM batches WHERE id = ?').get(item.batch_id);
             if (!batch) { await release(item, 'failed'); return { skipped: 'no batch' }; }
             const model = await resolveModel(batch, item);
@@ -504,9 +574,10 @@ function createBatchService({ db, runs, registry = null, community = null, price
                     return { batch: batch.id, item: item.idx, route: route.source, queued: res.ok, error: res.code };
                 }
                 const res = await runItem(batch, item, route, capacity.charge, false, reason);
-                if (res.ok) await finishBatch(batch);
-                else await release(item, 'waiting');
-                return { batch: batch.id, item: item.idx, route: route.source, ok: res.ok };
+                // runItem wrote the outcome: a run still running stays with its item, a refused route waits,
+                // and a failed run stays failed (the batch closes when nothing else is left).
+                if (!res.pending) await finishBatch(batch);
+                return { batch: batch.id, item: item.idx, route: route.source, ok: res.ok, ...(res.pending ? { running: true } : {}) };
             }
             if (!deadlinePassed) {
                 // No low-cost capacity yet: the item waits, and the customer is charged nothing.
@@ -521,10 +592,12 @@ function createBatchService({ db, runs, registry = null, community = null, price
             if (left > 0n && model && charge) {
                 const res = await runItem(batch, item, null, charge, true);
                 if (res.ok) { await finishBatch(batch); return { batch: batch.id, item: item.idx, regular: true }; }
+                if (res.pending) return { batch: batch.id, item: item.idx, regular: true, running: true };
                 // The loss budget could not cover the difference: the item expires, uncharged.
                 if (res.code === 'batch.cost_exceeded') { await expireItem(batch, item); return { batch: batch.id, item: item.idx, expired: true }; }
-                await release(item, 'waiting');
-                return { batch: batch.id, item: item.idx, waiting: true };
+                // The run failed: the item stays failed, and the batch closes when nothing else is left.
+                await finishBatch(batch);
+                return { batch: batch.id, item: item.idx, failed: true };
             }
             await expireItem(batch, item);
             return { batch: batch.id, item: item.idx, expired: true };

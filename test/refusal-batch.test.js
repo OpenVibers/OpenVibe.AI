@@ -110,8 +110,8 @@ async function fakeBilling() {
     return billingState;
 }
 
-/** A local OpenAI-format upstream. It fails its first call when the test asks it to. */
-async function upstream({ failFirst = false } = {}) {
+/** A local OpenAI-format upstream. It fails its first call (or every call), or answers late, when the test asks it to. */
+async function upstream({ failFirst = false, failAll = false, delayMs = 0 } = {}) {
     const state = { calls: 0 };
     const server = http.createServer((req, res) => {
         let raw = '';
@@ -120,11 +120,15 @@ async function upstream({ failFirst = false } = {}) {
             let body = {};
             try { body = JSON.parse(raw || '{}'); } catch { body = {}; }
             state.calls++;
-            if (failFirst && state.calls === 1) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'the upstream is unwell' })); return; }
+            if (failAll || (failFirst && state.calls === 1)) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'the upstream is unwell' })); return; }
+            if (delayMs > 0) { setTimeout(() => answer(body), delayMs); return; }
+            answer(body);
+        });
+        function answer(body) {
             const completion = Math.min(12, Number(body.max_tokens || body.max_completion_tokens) || 12);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion', created: 1, model: 'gpt-up', choices: [{ index: 0, message: { role: 'assistant', content: 'an answer from upstream' }, finish_reason: 'stop' }], usage: { prompt_tokens: 60, completion_tokens: completion, total_tokens: 60 + completion } }));
-        });
+        }
     });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     state.url = `http://127.0.0.1:${server.address().port}/v1`;
@@ -364,6 +368,74 @@ t.test('the settle check refuses a route whose cost exceeds the charge', async (
         assert.strictEqual(item.status, 'waiting', 'the item waits for a route it can afford');
         assert.strictEqual(item.error_code, 'batch.cost_exceeded', 'and says why');
         assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'nothing was charged');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+// runs.wait gives up after config.runs.maxWaitMs (60 s in production) while the batch worker asks for 120 s.
+// Here the cap is 150 ms and the upstream answers after 1.5 s: the same "answers after 90 s" case, scaled down.
+t.test('a batch run slower than one wait keeps its run: one run, one charge, and its answer on the item', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream({ delayMs: 1500 });
+    const h = await bootShared(billing);
+    const cap = h.config.runs.maxWaitMs;
+    try {
+        await seed(h, up, { primary: 'own' });
+        h.config.runs.maxWaitMs = 150;
+        const id = await submit(h);
+        const first = await h.batches.runOnce();
+        assert.strictEqual(first.running, true, JSON.stringify(first));
+        let item = await itemOf(h, id);
+        assert.strictEqual(item.status, 'running', 'the run is not finished: the item runs on, it is not failed');
+        assert.ok(item.run_id, 'and it carries its run');
+        const runId = item.run_id;
+        // The next ticks come while the first run still runs: they check that run, and start nothing.
+        await h.batches.runOnce();
+        await h.batches.runOnce();
+        item = await itemOf(h, id);
+        assert.strictEqual(item.status, 'running', JSON.stringify(item));
+        assert.strictEqual(item.run_id, runId, 'the same run');
+        // A cancel now tells the truth: the prompt is with the provider.
+        const cancelled = await request(h.base, 'POST', `/api/v1/batches/${id}/cancel`, { tok: producer });
+        assert.strictEqual(cancelled.status, 200, cancelled.text);
+        assert.strictEqual(cancelled.body.batch.items[0].status, 'running', 'a running prompt is not cancelled');
+        assert.match(String(cancelled.body.batch.items[0].reason || ''), /already sent/i);
+        // The upstream answers; the next pass writes that run's answer onto the item.
+        const flight = h.runs.inflight.get(runId);
+        if (flight && flight.promise) await flight.promise.catch(() => {});
+        const done = await h.batches.runOnce();
+        assert.ok(Array.isArray(done.checked) && done.checked[0].checked === 'succeeded', JSON.stringify(done));
+        item = await itemOf(h, id);
+        assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
+        assert.strictEqual(item.run_id, runId, 'the answer is the first run\'s');
+        assert.strictEqual(item.answer, 'an answer from upstream');
+        const runsMade = await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs').get();
+        assert.strictEqual(runsMade.n, 1, 'exactly one run for the item');
+        assert.strictEqual(up.calls, 1, 'the provider was asked once');
+        assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 1, 'and paid once');
+        const batch = (await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch;
+        assert.strictEqual(batch.status, 'succeeded', 'the batch closes with its answer');
+        // Later passes leave a finished item alone.
+        await h.batches.runOnce();
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs').get()).n, 1, 'still one run');
+    } finally { h.config.runs.maxWaitMs = cap; await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('a batch run that failed stays failed: it is not put back to wait and run again', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream({ failAll: true });
+    const h = await bootShared(billing);
+    try {
+        await seed(h, up, { primary: 'own' });
+        const id = await submit(h);
+        await h.batches.runOnce();
+        let item = await itemOf(h, id);
+        assert.strictEqual(item.status, 'failed', JSON.stringify(item));
+        await h.batches.runOnce();
+        item = await itemOf(h, id);
+        assert.strictEqual(item.status, 'failed', 'a later pass does not start it again');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs').get()).n, 1, 'one run');
+        const batch = (await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch;
+        assert.strictEqual(batch.status, 'failed', 'and the batch closes as failed');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
