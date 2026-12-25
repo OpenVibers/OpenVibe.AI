@@ -36,6 +36,7 @@ const { receiptEffort } = require('./effort/receipt');
 const advisor = require('./advisor');
 const { buildReceipt } = require('./exchange/receipts');
 const privacy = require('./exchange/privacy');
+const exchangeConstraints = require('./exchange/constraints');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'cached']);
 const QUEUE_RETRY_AFTER_S = 5;
@@ -559,7 +560,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
         const askedPaid = body.pay === 'person' || (options && options.pay === 'person');
         // The cap is per task, what the yes has paid on it so far counted (12-11): every attempt of the task when its
-        // budget names the task (12-12, task_ref), else this run token (one per Codes attempt).
+        // budget names the task (12-12, task_ref), else this run token (one per Codes attempt). What runs still in flight
+        // hold counts too (12-24); a run the yes pays is admitted again, under a lock, where it is stored (below).
         let spendLeft = null;
         if (spendConsent) {
             const taskSpent = principal.jti ? await spendConsents.taskSpent(principal.jti, runPerson).catch(() => strictCost ? spendConsent.task_cap_nano : 0n) : 0n;
@@ -568,12 +570,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (spendLeft > 0n && spendConsent.day_cap_nano != null && typeof spendConsents.daySpent === 'function') {
                 const dayLeft = spendConsent.day_cap_nano - await spendConsents.daySpent(runPerson, String(requester.id || '')).catch(() => spendConsent.day_cap_nano);
                 if (dayLeft <= 0n) {
-                    if (askedPaid) throw new AiError(402, 'ai.day_cap_reached', `They have spent the ${Number(spendConsent.day_cap_nano / 10000000n)} Vibes they allow this service a day. They can raise it at openvibe.exchange/privacy/spending.`, { cap_vibes: Number(spendConsent.day_cap_nano / 10000000n) });
+                    if (askedPaid) throw spendConsents.dayCapError(spendConsent);
                     spendLeft = 0n;
                 } else if (dayLeft < spendLeft) spendLeft = dayLeft;
             }
             if (spendLeft <= 0n) {
-                if (askedPaid) throw new AiError(402, 'ai.task_cap_reached', `This task has spent the ${Number(spendConsent.task_cap_nano / 10000000n)} Vibes they allow a task. They can raise it at openvibe.exchange/privacy/spending.`, { cap_vibes: Number(spendConsent.task_cap_nano / 10000000n) });
+                if (askedPaid) throw spendConsents.taskCapError(spendConsent);
                 spendConsent = null;   // nothing left to pay with: the free path, as before
             }
         }
@@ -800,6 +802,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 let offers = await pool.offers(prepared.route, prepared.operation, ctx).catch(() => []);
                 // A pinned run waits on the provider it pinned, never on another eligible one.
                 if (pinned) offers = offers.filter((o) => o.provider === pinned.provider && (pinned.model == null || o.model === pinned.model));
+                // A batch answer lands without the router's send-time preset check, so the preset chooses the batch
+                // offer here: an offer its rules keep out (region, data policy, max_price, …) never takes the prompt.
+                // A lookup that fails leaves no batch offer, and the run is routed (and checked) at once.
+                if (offers.length && ctx.presetPolicy && Object.keys(ctx.presetPolicy).length) {
+                    offers = typeof pool.constrainOffers === 'function'
+                        ? await pool.constrainOffers(offers, ctx.presetPolicy).then((r) => r.order, () => [])
+                        : [];
+                }
                 if (offers.length) autoBatch = await batch.planRun({ prepared, offers, principal, ctx, input, requestId: requestId || id, maxCostNano });
             }
             if (autoBatch) {
@@ -853,10 +863,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // (server/quota.js chargeFiles). Both are checked before the run is stored or a provider is called;
         // the references only are counted here, never the bytes.
         const filesOnTurn = Array.isArray(input && input.files) ? input.files : [];
+        let filesCharged = null;
         if (filesOnTurn.length) {
             try {
                 require('./file-inputs').checkLimits(filesOnTurn);
-                await quotas.chargeFiles(ctx, filesOnTurn);
+                filesCharged = await quotas.chargeFiles(ctx, filesOnTurn);
             } catch (err) { if (hold) await tiers.release(hold); throw err; }
         }
 
@@ -867,6 +878,18 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     VALUES (@id, @workflow_key, @workflow_version, @template_key, @template_version, @route_key, @route_version, 'queued', @requester_type, @requester_id, @on_behalf_of, @attribution,
                     @source_service, @target, @target_key, @task_key, @input, @input_hash, @cache_key, @retry_of, @idempotency_key, @trace_id, @request_id, @options, @latency_class, @created_at)`)
                     .run({ ...base, cache_key: cacheKey });
+                // A run the yes pays holds its limit now, with the task (and the person's day) locked (12-24): runs
+                // started together share what is left of the cap, and the Balance hold is never above this limit.
+                if (spendConsent && ctx.paidBy === 'consent') {
+                    ctx.maxCostNano = String(await spendConsents.admit({ runId: id, jti: ctx.runJti || id, subject: runPerson, service: ctx.spendService,
+                        wantNano: ctx.maxCostNano == null ? null : BigInt(ctx.maxCostNano) }));
+                    // A capped physical run's attempts are bounded by its stored cap: it is the admitted limit, so runs
+                    // started together never reserve more of the person's cap than their holds took.
+                    if (strictCost) {
+                        base.options = JSON.stringify({ ...parseJson(base.options, {}), strict_cost_cap_nano: ctx.maxCostNano });
+                        await db.prepare('UPDATE runs SET options = ? WHERE id = ?').run(base.options, id);
+                    }
+                }
                 if (shadowLineage && shadowIngress === true && base.on_behalf_of === null && !ctx.byok
                     && !selfKeys && !communityOptIn && !autoBatch && !principal.deferBatch && !onDelta
                     && shadowWorkflowMatches(wf)) {
@@ -874,7 +897,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 }
                 await events.runChanged(await getRow(id));
             });
-        } catch (err) { if (hold) await tiers.release(hold); throw err; }
+        } catch (err) {
+            if (hold) await tiers.release(hold);
+            // The run was not stored (its locked admission refused it, 12-24): what the quotas counted for it goes back.
+            if ((reserved || filesCharged) && typeof quotas.unreserve === 'function') {
+                await quotas.unreserve(reserved, filesCharged).catch((uerr) => log.warn(`[runs] ${id}: the refused run's quota count was not taken back: ${(uerr && uerr.message) || uerr}`));
+            }
+            throw err;
+        }
         await registry.audit(principal.sub, retryOf ? 'run.retry' : 'run.create', 'run', id, { trace, metadata: { workflow: wf.key, version: wf.version, target: ctx.targetKey, retry_of: retryOf, ...(pinned ? { pinned_offer: pinned } : {}) } });
         // L55 C3: a service running on a person's own key (the person allowed it for that provider) is audited: who,
         // which service, which provider, which run. The key itself is never in the row.
@@ -896,6 +926,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             try {
                 deferred.set(id, { controller, scope, ctx, input, hold, resolveDone, runLevel: true });
                 inflight.set(id, { controller, promise: done, release: () => {}, caller, priority });
+                // The plan a restart rebuilds the run from carries the limit the run was admitted with (12-24).
+                if (autoBatch.data && ctx.maxCostNano != null) {
+                    autoBatch.data.maxCostNano = ctx.maxCostNano;
+                    if (autoBatch.data.ctx) autoBatch.data.ctx.maxCostNano = ctx.maxCostNano;
+                }
                 await batch.enqueueRun({ runId: id, plan: autoBatch, deadlineHours: batchDeadline });
                 return { run: await get(id), created: true, promise: null };
             } catch (err) {
@@ -918,6 +953,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 } catch (qerr) {
                     await db.prepare("UPDATE runs SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ? WHERE id = ?")
                         .run(qerr.code || 'quota.refused', String(qerr.detail || qerr.message || 'quota refused').slice(0, 500), iso(clock.now()), id);
+                    if (spendConsents && ctx.paidBy === 'consent') await settleHeldHold(id);   // it never ran: the hold goes back
                     await events.runChanged(await getRow(id));
                     if (hold) await tiers.release(hold);
                     throw qerr;
@@ -1317,8 +1353,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     personPayer: ctx.personPays !== false }) : null;
                 physicalBalance = begin(`${id}:physical:quote`);
                 physicalBudget = require('./budget/physical-attempts').makePhysicalBudget({ db, runId: id, capNano: opts.strict_cost_cap_nano, clock, logRequest,
+                    // Each settled attempt's exact charge moves from the run's hold (12-24) onto the task and day totals.
                     recordConsentSpend: spendConsents && ctx.paidBy === 'consent'
-                        ? nano => spendConsents.addTaskSpendNano(ctx.runJti || id, ctx.personSubject, ctx.spendService, nano) : null,
+                        ? nano => spendConsents.spendFromHold(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, nano) : null,
                     fund: physicalBalance ? async (ticket) => {
                         const session = begin(ticket.id);
                         if (!session) return null;
@@ -1468,14 +1505,27 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                         r.serviceTier || null, Number(r.savedUsd) || 0,
                         r.route ? r.route.key : null, r.route ? r.route.version : null, r.explain ? JSON.stringify(r.explain) : null, iso(clock.now()), id);
                 if (!d.changes) return d;
+                // The run's hold on the person's cap becomes what it spent, in the same commit as its end (12-24). A capped
+                // physical run's settled attempts already moved their charge from the hold: what is left goes back.
+                if (spendConsents && ctx.paidBy === 'consent') await spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, physicalBudget ? 0 : r.cost, { held: false });
                 if (r.citations.length) await addCitations(id, r.citations, 'workflow');
                 await events.runChanged(await getRow(id));
                 return d;
             });
-            if (!done.changes) {
+            if (!done.changes) {             // cancelled while finishing
+                // A capped physical run ends on the failure path, which reconciles the run, receipt and usage to its
+                // attempt ledger and gives back what is left of its hold (its settled attempts are already counted).
                 if (physicalBudget) throw new AiError(409, 'run.cancelled', 'cancelled while finishing');
+                // Stop wrote the run's end first: the answer it already has still counts on the person's cap (12-24),
+                // once, instead of the hold keeping the cap until it lapses and the spend never being counted.
+                if (spendConsents && ctx.paidBy === 'consent') {
+                    await db.tx(() => spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, r.cost));
+                    taskSpendCounted = true;
+                }
                 return;
             }
+            // Counted once: a step below that throws sends the run down the failure path, which must not count it again.
+            if (spendConsents && ctx.paidBy === 'consent') taskSpendCounted = true;
             // One settle for the request, with the four token counts, the answering card, the supply cost and
             // every attempt. A failure never turns the answer into an error: Billing expires an unsettled hold.
             if (credit) await settleCredits(credit, { usage: r.usage, costUsd: r.cost, explain: r.explain, logged, startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()) });
@@ -1506,12 +1556,6 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // What the run spent goes on the budget of its run token (Codes C3): the same tokens and cost the
             // quota accounting counts, so the next request of a run over its budget is refused.
             if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: r.usage.input + r.usage.output, cost: r.cost });
-            // A capped physical run's attempts already went on the task and day totals as each one settled (its ledger).
-            if (!physicalBudget && spendConsents && ctx.paidBy === 'consent' && ctx.runJti) {
-                taskSpendCounted = true;
-                await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, r.cost)
-                    .catch((e) => log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`));
-            }
             if (r.fallbackUsed) await registry.audit('system', 'run.fallback', 'run', id, { trace: row.trace_id, metadata: { workflow: row.workflow_key, provider: r.provider, route: r.route && r.route.key } });
             // Output shaped by someone's preferences, or kept for nobody (history off), is never cached for reuse.
             if (scope && row.cache_key && !r.synthetic && wf.cache_mode !== 'none' && preferences.history !== false && !preferenceLines(preferences)) {
@@ -1557,6 +1601,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const failureExplain = err instanceof AiError && err.extra?.explain ? err.extra.explain : null;
             const explain = physical ? JSON.stringify({ ...failureExplain, physical_cost: physical.disclosure })
                 : failureExplain ? JSON.stringify(failureExplain) : null;
+            // What the run's answered requests spent, and what its Balance hold is settled with below: a stream that was
+            // stopped or broke part way is charged what it streamed, though no answered request logged it. A capped
+            // physical run's spend is its attempt ledger.
+            const spent = physical ? { ti: physical.usage.input, tout: physical.usage.output, tc: physical.usage.cached, tw: 0, c: physical.cost }
+                : await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
+            const streamedOut = credit && credit.holdId ? Math.ceil(credit.streamedChars / 4) : 0;
+            const produced = Number(spent.ti) > 0 || Number(spent.tout) > 0 || streamedOut > 0 || logged.some((e) => e.status === 'ok');
+            const billedUsage = credit && credit.holdId ? { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: 0 } : null;
             const finalized = await db.tx(async () => {
                 const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain), cost_usd = COALESCE(?, cost_usd), tokens_in = COALESCE(?, tokens_in), tokens_out = COALESCE(?, tokens_out), finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
                     .run(cancelled ? 'cancelled' : 'failed', code, extra ? `${detail} ${extra}` : detail, attempts, explain, physical?.cost ?? null, physical?.usage.input ?? null, physical?.usage.output ?? null, iso(clock.now()), id);
@@ -1571,8 +1623,6 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 return true;
             });
             if (!finalized) return;
-            const spent = physical ? { ti: physical.usage.input, tout: physical.usage.output, tc: physical.usage.cached, tw: 0, c: physical.cost }
-                : await db.prepare("SELECT COALESCE(SUM(tokens_in),0)::bigint ti, COALESCE(SUM(tokens_out),0)::bigint tout, COALESCE(SUM(tokens_cached),0)::bigint tc, COALESCE(SUM(tokens_cache_write),0)::bigint tw, COALESCE(SUM(cost_usd),0) c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
             const reportUsage = physical
                 ? { ...physical.usage, output: physical.usage.output - physical.usage.reasoning }
                 : { input: Number(spent.ti), output: Number(spent.tout), cached: Number(spent.tc) };
@@ -1584,17 +1634,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             let chargedNano = 0n;
             if (credit && credit.holdId) {
                 try {
-                    const streamedOut = Math.ceil(credit.streamedChars / 4);
-                    const produced = Number(spent.ti) > 0 || Number(spent.tout) > 0 || streamedOut > 0 || logged.some((e) => e.status === 'ok');
                     if (produced) {
-                        const usage = { input: Math.max(Number(spent.ti) || 0, credit.inputTokens), output: Math.max(Number(spent.tout) || 0, streamedOut), cached: Number(spent.tc) || 0, cache_write: 0 };
                         const settled = await settleCredits(credit, {
-                            usage,
+                            usage: billedUsage,
                             costUsd: Number(spent.c) || 0,
                             explain: err instanceof AiError && err.extra && err.extra.explain ? err.extra.explain : null, logged,
                             startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),
                         });
-                        chargedNano = credit.released ? 0n : settleChargeNano(credit, usage, settled);
+                        chargedNano = credit.released ? 0n : settleChargeNano(credit, billedUsage, settled);
                     } else {
                         await credit.release();
                     }
@@ -1605,14 +1652,15 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // A failed or cancelled run their yes paid for goes on the task and day totals too (12-24), so the next run
             // of the task gets only what is left of the cap: the run's own cost, or what the settle charged for the
             // streamed output when the request log has no cost for it (counted with the cap's margin: high, never low).
-            // A capped physical run is not counted here: each settled attempt already went on both totals, exactly.
-            if (!physical && spendConsents && ctx.paidBy === 'consent' && ctx.runJti && !taskSpendCounted) {
-                const cost = Math.max(Number(spent.c) || 0, Number(chargedNano) / 1e9);
-                if (cost > 0) {
-                    taskSpendCounted = true;
-                    try { await spendConsents.addTaskSpend(ctx.runJti, ctx.personSubject, ctx.spendService, cost); }
-                    catch (e) { log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`); }
-                }
+            // That replaces the hold the run took when it was admitted (12-24), once, also when Stop wrote its end first;
+            // until then the hold still counts (its run ended less than ten minutes ago), so the cap is never short.
+            // A run that spent nothing gives its whole hold back. A capped physical run adds nothing here: each settled
+            // attempt already moved its exact charge from the hold onto both totals, so only what is left goes back.
+            if (spendConsents && ctx.paidBy === 'consent' && !taskSpendCounted) {
+                const cost = physical ? 0 : Math.max(Number(spent.c) || 0, Number(chargedNano) / 1e9);
+                taskSpendCounted = true;
+                try { await db.tx(() => spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, cost, { held: !ctx.runJti })); }
+                catch (e) { log.warn(`[runs] ${id}: the task spend was not written: ${e && e.message}`); }
             }
             // A run that broke still spent: its record says what it cost and who paid (L40).
             await publishUsage({ row: finishedRun, outcome: finishedRun.status === 'cancelled' ? 'cancelled' : 'failed',
@@ -1662,11 +1710,19 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // BA3: a run that has not been handed to a provider yet leaves its batch queue, so the provider is
         // never given work for a run nobody will read; a submitted one finishes and is charged as it must.
         await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued'").run(id).catch(() => null);
-        deferred.delete(id);
+        const waited = deferred.delete(id);
+        let executing = false;
         if (h) {
             h.controller.abort();
             const i = queue.indexOf(id);
             if (i >= 0) { queue.splice(i, 1); h.release(); }
+            else executing = !waited;
+        }
+        // A run that will not run on (it waited in the queue or for a batch answer) ends here, so its hold on the
+        // person's caps becomes what it spent here too (12-24); a running one settles it at its own end.
+        // A settle that fails leaves the hold to lapse ten minutes after the run's end (it spent nothing it did not log).
+        if (r.changes && !executing && spendConsents) {
+            await settleHeldHold(id).catch((err) => log.warn(`[runs] ${id}: the stopped run's hold was not settled: ${(err && err.message) || err}`));
         }
         await registry.audit(principal.sub, 'run.cancel', 'run', id, { trace, metadata: { from: row.status, changed: r.changes } });
         return await get(id);
@@ -1724,8 +1780,26 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // budget governs) is limited to free and local capacity, so the advisor is chosen from those offers too.
         const appRun = principal.kind === 'app';
         const freeOnly = appRun && (principal.env === 'sandbox' || !(tiers && tiers.enabled));
-        const ctx = { requesterType: row.requester_type, requesterId: row.requester_id, ...(person ? { onBehalfOf: person } : {}), ...(opts.policy ? { contentPolicy: opts.policy } : {}), ...(appRun ? { appRun: true, freeOnly } : {}) };
-        const offers = await pool.offers(route, 'chat', ctx);
+        // The run's routing preset (a private preset, or data_policy 'private') travels with the advice: the advisor is
+        // chosen only from offers the preset allows, and a private run whose route has no private offer is refused.
+        const preset = opts.preset && opts.preset.policy && typeof opts.preset.policy === 'object' && Object.keys(opts.preset.policy).length
+            ? { name: opts.preset.name || 'run preset', policy: opts.preset.policy } : null;
+        const ctx = { requesterType: row.requester_type, requesterId: row.requester_id, ...(person ? { onBehalfOf: person } : {}), ...(opts.policy ? { contentPolicy: opts.policy } : {}), ...(appRun ? { appRun: true, freeOnly } : {}), ...(preset ? { presetPolicy: preset.policy, presetName: preset.name } : {}) };
+        let offers = await pool.offers(route, 'chat', ctx);
+        if (preset) {
+            // Every rule of the preset (data policy, max_price, ceiling, floor, region, quantization), read the way the
+            // router reads it at send time: the advisor is never an offer the advice run would then be refused on.
+            const { order: allowed, excluded } = await pool.constrainOffers(offers, preset.policy);
+            if (!allowed.length && preset.policy.max_price != null) {
+                const refusal = exchangeConstraints.refusal({ policy: preset.policy, excluded });
+                throw new AiError(400, refusal.code, refusal.detail, { max_price: refusal.max_price, lowest_price: refusal.lowest_price });
+            }
+            if (!allowed.length && preset.policy.data_policy) {
+                const refusal = exchangeConstraints.privacyRefusal({ policy: preset.policy, excluded });
+                throw new AiError(503, refusal.code, refusal.detail, { data_policy: refusal.data_policy });
+            }
+            offers = allowed;
+        }
         // The model may be named on the advice call or once on the run's advisor policy; the call wins.
         const asked = body.model == null ? (policy.model || null) : String(body.model).trim();
         if (asked != null && !/^[A-Za-z0-9][A-Za-z0-9._:-]*\/[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/.test(asked)) throw new AiError(422, 'input.invalid', 'model must be provider/model from GET /api/v1/routes');
@@ -1766,6 +1840,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // The adult tier's floor travels with the advice: an uncensored run's transcript is only sent
             // to an uncensored offer, and the child run passes the same 18+ admission.
             ...(opts.policy ? { policy: opts.policy } : {}),
+            // The same preset rides the child run, so the router checks the pinned offer against it again at send time.
+            ...(preset ? { preset } : {}),
             ...(row.on_behalf_of ? { on_behalf_of: parseJson(row.on_behalf_of, null) } : {}),
             ...(row.attribution ? { attribution: parseJson(row.attribution, null) } : {}),
             options: { cache: false },
@@ -1889,6 +1965,16 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return await db.prepare('SELECT id, seq, operation, provider_key, model_key, route_key, route_version, status, skip_reason, fallback, prompt_hash, input_hash, output_hash, tokens_in, tokens_out, tokens_cached, tokens_cache_write, tokens_estimated, cost_usd, latency_ms, error, error_class, created_at FROM requests WHERE run_id = ? ORDER BY seq').all(runId);
     }
 
+    /** A paid run ended without its context at hand: what its answers cost replaces its hold (12-24, settleHeld). */
+    async function settleHeldHold(id) {
+        // A capped physical run's settled attempts already moved their charge from the hold onto the totals
+        // (spendFromHold), and its request rows log those same attempts: only what is left of the hold goes back.
+        const run = await db.prepare('SELECT options FROM runs WHERE id = ?').get(id);
+        const physical = Boolean(run) && parseJson(run.options, {}).strict_cost_cap_nano != null;
+        const used = physical ? null : await db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM requests WHERE run_id = ? AND status = 'ok'").get(id);
+        await db.tx(() => spendConsents.settleHeld(id, Number(used && used.c) || 0));
+    }
+
     /** Boot: runs interrupted by a restart are failed explicitly (retry is one call away). */
     async function recoverInterrupted() {
         return await db.tx(async () => {
@@ -1908,7 +1994,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const placeholders = interrupted.map(() => '?').join(',');
             const r = await db.prepare(`UPDATE runs SET status = 'failed', error_code = 'run.interrupted', error_detail = 'the service restarted while this run was in progress', finished_at = ? WHERE status IN ('queued', 'running') AND id IN (${placeholders})`)
                 .run(iso(clock.now()), ...interrupted.map(({ id }) => id));
-            for (const { id } of interrupted) await events.runChanged(await getRow(id));
+            for (const { id } of interrupted) {
+                // The run ended with the restart: its hold on the person's caps becomes what it spent (12-24).
+                if (spendConsents) await settleHeldHold(id);
+                await events.runChanged(await getRow(id));
+            }
             return r.changes;
         });
     }
@@ -2031,6 +2121,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             ...(bindsMediaViewer(row.workflow_key) ? { mediaViewer: rowMediaViewer(row) } : {}),
             personSubject,
             personPays: Boolean(opts.person_pays),
+            // A service's run the person pays is one their yes pays (12-11; nothing else lets a service hold their
+            // Balance): its end counts on their caps. Read from the row too, for a plan stored before it said so (12-24).
+            ...(personSubject && opts.person_pays === true && row.requester_type === 'service' && row.requester_id
+                ? { paidBy: 'consent', spendService: String(row.requester_id) } : {}),
             serviceBudgeted,
             freeUse: saved.freeUse === true,                        // a customer batch run is never the anonymous Try it
             ...(data.discount ? { discount: String(data.discount) } : {}),

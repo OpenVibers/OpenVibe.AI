@@ -555,6 +555,86 @@ async function main() {
             assert.equal((await post({ max_cost_usd: '0.0000000001' })).status, 400);
             assert.deepEqual(snapshot(), before);
         });
+        // The person's yes holds a paid run's limit from its admission (12-24, spend_task_holds). A capped physical run
+        // moves each settled attempt's exact charge from that hold onto the task and day totals, and every end of the
+        // run gives back only what is left, so the charge is counted once, at its exact amount.
+        const consentRun = () => {
+            const tok = token('actor', ALL);
+            const jti = JSON.parse(Buffer.from(tok.split('.')[1], 'base64url')).jti;
+            const ask = (params = {}) => post({ max_tokens: 8, ...params, x_openvibe: { on_behalf_of: { type: 'user', id: person } } },
+                { 'x-openvibe-pay': 'person' }, undefined, tok);
+            return { tok, jti, ask };
+        };
+        const holdOf = async id => {
+            const row = await h.db.prepare('SELECT hold_nano FROM spend_task_holds WHERE run_id = ?').get(id);
+            return row ? String(row.hold_nano) : null;
+        };
+        let paidRunId = null;
+        await check('a paid capped answer counts its exact charge once on the task and day caps and leaves no hold', async () => {
+            await h.spendConsents.put(person, 'actor', { task_cap_vibes: 100, day_cap_vibes: 1000 });
+            await pin(await define('consent-once'));
+            const { jti, ask } = consentRun();
+            const day = await h.spendConsents.daySpent(person, 'actor');
+            const r = await ask({ max_cost_usd: '0.05' });
+            assert.equal(r.status, 200, r.text);
+            assert.equal(summary(r).spent_nano_usd, '32000');
+            paidRunId = runId(r);
+            assert.equal(await holdOf(paidRunId), null, 'the run end gave its hold back');
+            assert.equal(await h.spendConsents.taskSpent(jti, person), 32000n, 'the charge is counted once, not again at the run end');
+            assert.equal(await h.spendConsents.daySpent(person, 'actor'), day + 32000n);
+        });
+        await check('a paid capped run is bounded by the limit its locked admission held', async () => {
+            assert.ok(paidRunId, 'needs the answered run above');
+            const { jti, ask } = consentRun();
+            const admit = h.spendConsents.admit;
+            // Another run of the task takes all but 1,000,000 nano-USD of the cap between the early check and the lock.
+            h.spendConsents.admit = async (args) => {
+                await h.db.prepare('INSERT INTO spend_task_holds (run_id, jti, task_ref, subject, service, hold_nano, created_at) VALUES (?, ?, NULL, ?, ?, ?, ?)')
+                    .run(paidRunId, jti, person, 'actor', String(1000000000n - 1000000n), new Date().toISOString());
+                return admit(args);
+            };
+            const before = snapshot();
+            let r;
+            try { r = await ask({ max_cost_usd: '0.5' }); } finally {
+                h.spendConsents.admit = admit;
+                await h.db.prepare('DELETE FROM spend_task_holds WHERE run_id = ?').run(paidRunId);
+            }
+            assert.equal(r.body.error?.code, 'billing.physical_cap', r.text);
+            assert.equal(summary(r).cap, '1000000');
+            const row = await h.db.prepare('SELECT options FROM runs WHERE id = ?').get(runId(r));
+            assert.equal(JSON.parse(row.options).strict_cost_cap_nano, '1000000');
+            assert.equal(snapshot().called, before.called, 'no attempt beyond the admitted limit is sent');
+            assert.equal(await holdOf(runId(r)), null);
+            assert.equal(await h.spendConsents.taskSpent(jti, person), 0n);
+        });
+        await check('a paid capped run stopped by another worker counts each attempt once', async () => {
+            const { tok, jti, ask } = consentRun();
+            let i = 0, during = null, afterStop = null;
+            await pin(await define('consent-stop', { model: 'gpt-5-mini', tiers: ['standard', 'flex', 'priority'], tierRates: { flex: 0.5, priority: 2 },
+                answer: async req => {
+                    if (++i === 1) return json(200, ok(req, { text: '', output: 121, reasoning: 121, finish: 'length' }));
+                    const { run_id: id } = await h.db.prepare("SELECT run_id FROM ai_physical_attempts WHERE provider_key = 'consent-stop' AND state = 'dispatched'").get();
+                    during = { spent: await h.spendConsents.taskSpent(jti, person), hold: await holdOf(id) };
+                    // Stop reaches a worker that is not running this run: it ends the run and settles the hold there.
+                    const here = h.runs.inflight.get(id);
+                    h.runs.inflight.delete(id);
+                    try {
+                        const stop = await request(h.base, 'POST', `/api/v1/runs/${id}/cancel`, { tok });
+                        assert.equal(stop.status, 200, stop.text);
+                    } finally { h.runs.inflight.set(id, here); }
+                    afterStop = { spent: await h.spendConsents.taskSpent(jti, person), hold: await holdOf(id) };
+                    return json(200, ok(req, { tier: 'flex' }));
+                } }));
+            const day = await h.spendConsents.daySpent(person, 'actor');
+            const r = await ask({ max_cost_usd: '0.060', max_tokens: 1 });
+            assert.equal(r.body.error?.code, 'run.cancelled', r.text);
+            assert.equal(i, 2);
+            assert.deepEqual(during, { spent: 60000000n, hold: String(60000000n - 260000n) }, 'a settled attempt moves from the hold, it is not added on top');
+            assert.deepEqual(afterStop, { spent: 260000n, hold: null }, 'Stop gives back what is left of the hold and adds no logged attempt again');
+            assert.equal(summary(r).spent_nano_usd, '276000');
+            assert.equal(await h.spendConsents.taskSpent(jti, person), 276000n);
+            assert.equal(await h.spendConsents.daySpent(person, 'actor'), day + 276000n);
+        });
         assert.deepEqual(failures, []);
     } finally {
         try { await h.close(); } finally { await fixture.close(); }
