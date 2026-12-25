@@ -430,7 +430,8 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
             for (const o of m.offers) o.free_now = Boolean(o.free_tier) && (o.status === 'up' || o.status === 'degraded');
             m.free_now = m.offers.some((o) => o.free_now);
             // The company's rules on the model (server/company-rules.js): who may use it, what for, and with whose key.
-            m.rules = companyRules.rulesFor({ slug: m.slug, open_weights: m.open_weights, providers: [...new Set(m.offers.map((o) => o.provider))] });
+            m.rules = companyRules.rulesFor({ slug: m.slug, open_weights: m.open_weights, providers: [...new Set(m.offers.map((o) => o.provider))],
+                own: m.offers.length > 0 && m.offers.every((o) => o.access === 'OWN_DEPLOYMENT') });
             delete m.offers_listed;
         }
         models.sort((a, b) => b.requests_7d - a.requests_7d || b.requests_today - a.requests_today || a.name.localeCompare(b.name));
