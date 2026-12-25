@@ -144,13 +144,14 @@ const factStatus = { type: 'string', enum: ['confirmed', 'reported', 'disputed']
 const factSources = { type: 'array', items: { type: 'integer' }, description: 'Numbers in sources' };
 paths['/v1/find'] = { post: {
     operationId: 'find', tags: ['exchange'], summary: 'What a link, a photo or a few words are about: the thing, its facts and the pages that say so', security: [{ bearer: [] }],
-    description: 'Reads what was given, searches, and answers the facts of the chosen profile. A fact is confirmed by the maker\'s own site or by `agree` separate sites (pages of one site, or with the same text, count once), else reported; when pages differ every value is kept in others, and two with the same standing are disputed. A value no cited page carries is dropped. gaps says what could not be found. Held at every step\'s ceiling and charged what ran.',
+    description: 'Reads what was given, searches, and answers the facts of the chosen profile. A fact is confirmed by the maker\'s own site or by `agree` separate sites (pages of one site, or with the same text, count once), else reported; when pages differ every value is kept in others, and two with the same standing are disputed. Prices in different currencies are separate facts, never a dispute; an amount whose currency no page tells has unknown: ["currency"]. A value no cited page carries is dropped. A link behind a sign-in or cookie wall counts as not read, and when a link or photo is given every thing answered is one it names. gaps says what could not be found. Held at every step\'s ceiling and charged what ran.',
     requestBody: { required: true, ...json({ ...find.BODY, properties: { ...find.BODY.properties, purpose: properties.purpose, private: properties.private } }) },
     responses: { 200: { description: 'The things found, the pages read, and the receipt', ...json({ type: 'object', required: ['things', 'sources', 'gaps', 'receipt'], properties: {
         things: { type: 'array', items: { type: 'object', required: ['name', 'facts'], properties: {
             name: { type: 'string' }, kind: { type: 'string' }, maker: { type: ['string', 'null'] }, confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
             facts: { type: 'array', items: { type: 'object', required: ['field', 'value', 'status', 'sources'], properties: {
                 field: { type: 'string' }, value: factValue, status: factStatus, sources: factSources, official: { type: 'boolean' },
+                unknown: { type: 'array', items: { type: 'string', enum: ['currency'] }, description: 'What no page tells of the value: currency, for an amount whose currency cannot be told' },
                 others: { type: 'array', items: { type: 'object', properties: { value: factValue, status: factStatus, sources: factSources } } },
             } } },
             matches: { type: 'array', items: { type: 'object', properties: { site: { type: 'string' }, title: { type: 'string' }, url: { type: 'string' } } }, description: 'The same thing on OpenVibe\'s own sites' },
