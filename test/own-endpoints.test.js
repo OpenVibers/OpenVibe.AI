@@ -381,6 +381,144 @@ t.test('a person whose GPU margin is locked lower pays that one (Billing\'s pric
     } finally { await h.stop(); await billing.close(); }
 });
 
+/** Hold the marketplace's answer to the first call whose URL contains `part`, until release() is called. */
+function pauseAt(m, part) {
+    let release;
+    let reached;
+    const opened = new Promise((r) => { release = r; });
+    const arrived = new Promise((r) => { reached = r; });
+    let paused = false;
+    const inner = m.fetchImpl;
+    m.fetchImpl = async (url, opts) => {
+        if (!paused && String(url).includes(part)) { paused = true; reached(); await opened; }
+        return inner(url, opts);
+    };
+    currentFetch = m.fetchImpl;
+    return { arrived, release };
+}
+
+async function liveRents(h, id) {
+    return h.db.prepare("SELECT * FROM gpu_instances WHERE own_endpoint_id = ? AND status IN ('starting', 'running', 'stopping')").all(id);
+}
+
+t.test('stopped while the GPU is being rented: the new rent is given back and the hold settles for the seconds it ran', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    let gate = null;
+    try {
+        await setGpus(h, { cap: '50000000000' });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        assert.strictEqual(created.status, 201, created.text);
+        const id = created.body.endpoint.id;
+        gate = pauseAt(m, '/api/v0/asks/');
+        const starting = h.ownEndpoints.tick();
+        await gate.arrived;
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 1, 'the hold is taken before the rent');
+
+        const stopped = await request(h.base, 'POST', `/api/v1/own-endpoints/${id}/stop`, { tok: userToken() });
+        assert.strictEqual(stopped.status, 200, stopped.text);
+        assert.strictEqual(stopped.body.endpoint.status, 'stopping', 'a start in flight is stopping, not stopped');
+
+        // a second pass meanwhile neither starts it again nor closes it before the rent comes back
+        await h.ownEndpoints.tick();
+        assert.strictEqual(m.api.calls.search, 1);
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).status, 'stopping');
+
+        now += 30_000;
+        gate.release();
+        await starting;
+        assert.deepStrictEqual(await liveRents(h, id), [], 'no GPU runs for a stopped endpoint');
+        assert.strictEqual(m.api.calls.create.length, 1);
+        assert.strictEqual(m.api.calls.destroy.length, 1, 'the new rent was given back');
+        const row = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(id);
+        assert.strictEqual(row.status, 'stopped');
+        assert.ok(row.instance_id, 'the rent stays on the row, so its seconds are known');
+        assert.ok(row.billing_settled_at);
+        const settled = [...billing.settlements.values()];
+        assert.strictEqual(settled.length, 1, 'the hold was settled, not released');
+        assert.strictEqual(billing.releases.length, 0);
+        assert.ok(BigInt(settled[0].charge_nano_usd) > 0n, 'the person pays the seconds the GPU ran');
+        assert.strictEqual(settled[0].charge_nano_usd, String(row.charged_nano));
+        assert.strictEqual(billing.held, 0n, 'nothing is left held');
+
+        await h.ownEndpoints.tick();
+        assert.strictEqual(m.api.calls.create.length, 1, 'a later pass rents nothing');
+    } finally { if (gate) gate.release(); await h.stop(); await billing.close(); }
+});
+
+t.test('stopped while the offer is searched: no hold, no rent, and it is stopped', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    let gate = null;
+    try {
+        await setGpus(h, { cap: '50000000000' });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        const id = created.body.endpoint.id;
+        gate = pauseAt(m, '/api/v0/bundles');
+        const starting = h.ownEndpoints.tick();
+        await gate.arrived;
+        assert.strictEqual((await h.ownEndpoints.stop(PERSON, id)).status, 'stopping');
+        gate.release();
+        await starting;
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 0, 'no hold was taken');
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
+        assert.deepStrictEqual(await liveRents(h, id), []);
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).status, 'stopped');
+        await h.ownEndpoints.tick();
+        assert.strictEqual(m.api.calls.create.length, 0, 'a later pass rents nothing');
+    } finally { if (gate) gate.release(); await h.stop(); await billing.close(); }
+});
+
+t.test('stopped before any pass: stopped at once, and nothing is rented later', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await setGpus(h, { cap: '50000000000' });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        const id = created.body.endpoint.id;
+        assert.strictEqual((await h.ownEndpoints.stop(PERSON, id)).status, 'stopped');
+        await h.ownEndpoints.tick();
+        assert.strictEqual(m.api.calls.search, 0);
+        assert.strictEqual(billing.calls.length, 0);
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).status, 'stopped');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('a start cut off by a restart is picked up: its rent is linked, or with none it is refused and the hold released', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await setGpus(h, { cap: '50000000000' });
+        const a = (await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } })).body.endpoint.id;
+        // the start that got as far as the rent, as a restart left it: claimed, held, rented, never linked
+        await h.ownEndpoints.tick();
+        await h.db.prepare("UPDATE own_endpoints SET instance_id = NULL WHERE id = ?").run(a);
+        const rent = (await liveRents(h, a))[0];
+        assert.ok(rent);
+        // and one claimed and held but never rented
+        const b = (await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } })).body.endpoint.id;
+        const held = { hold_id: 'hld_' + 'B'.repeat(26), held: '1000', status: 'active', max: '1000' };
+        billing.holds.set('gpu-hold:' + b, held);
+        billing.held += 1000n;
+        await h.db.prepare("UPDATE own_endpoints SET status = 'starting', billing_hold_id = ?, updated_at = ? WHERE id = ?").run(held.hold_id, new Date(now).toISOString(), b);
+
+        await h.ownEndpoints.tick();
+        assert.strictEqual((await h.db.prepare('SELECT instance_id FROM own_endpoints WHERE id = ?').get(a)).instance_id, null, 'a fresh claim is left alone');
+        now += 11 * 60_000;
+        await h.ownEndpoints.tick();
+        assert.strictEqual((await h.db.prepare('SELECT instance_id FROM own_endpoints WHERE id = ?').get(a)).instance_id, rent.id, 'the rent is linked');
+        const cut = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(b);
+        assert.strictEqual(cut.status, 'refused');
+        assert.ok(cut.billing_settled_at, 'its hold was released');
+        assert.deepStrictEqual(billing.releases, [held.hold_id], 'only its own hold was released');
+        assert.strictEqual(m.api.calls.create.length, 1);
+    } finally { await h.stop(); await billing.close(); }
+});
+
 async function teardown() {
     const errors = [];
     for (const get of [() => plainStop, () => billingStop]) {
