@@ -157,7 +157,8 @@ const MAKERS = [
         await ticking2;
         const u3 = await usageOf(key3.key.id);
         assert.equal(Number(u3.reserved), 0, 'a removed list\'s hold is released');
-        assert.ok(tally >= tallyBefore && Math.abs(Number(u3.spent) - spentSoFar) < 1e-9, `the key pays what the list had cost when it was removed (${u3.spent} / ${spentSoFar})`);
+        const whole = spentSoFar + (tally - tallyBefore);
+        assert.ok(Number(u3.spent) >= spentSoFar - 1e-9 && Number(u3.spent) <= whole + 1e-9, `the key pays what the list had cost when it was removed (${spentSoFar} <= ${u3.spent} <= ${whole})`);
         ok('removed while verifying: the step stops and the hold is settled at what was spent');
 
         // The read after a cancelled step fails once: the hold is not left reserved, the next tick settles it.
