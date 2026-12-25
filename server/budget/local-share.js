@@ -43,12 +43,13 @@ function parseBudgets(spec) {
 
 function callerOf(ctx = {}) {
     const type = ctx && ctx.requesterType;
+    // A developer app's run is its project's (server/auth.js: requester { type: 'project' }, ctx.appRun); a batch's
+    // principal says 'app'. Both are `app`, so a budget for apps holds on every path.
+    if ((ctx && ctx.appRun) || type === 'project' || type === 'app') return 'app';
     if (type === 'service') {
         const id = String(ctx.requesterId || '').toLowerCase();
         return SERVICE_ID_RE.test(id) ? id : 'other';
     }
-    // A developer app's run carries its project (auth's appOrCap: subject { type: 'project' }); a batch an app owns, `app`.
-    if (type === 'app' || type === 'project') return 'app';
     if (type === 'user') return 'person';
     return 'other';
 }
@@ -138,7 +139,7 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
      * Read-only: would the local offer take this caller now? Counts no refusal. The router's "can another model answer?"
      * (a person who waits, server/providers/index.js anotherCanAnswer) asks it, so a spent budget is not counted on.
      */
-    function allows(ctx) {
+    function would(ctx) {
         return verdict(ctx, { count: false }).ok;
     }
 
@@ -283,7 +284,7 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
         };
     }
 
-    return { admit, allows, claim, within, send, dispatched: send, settle, ready, flush, snapshot, report, enabled };
+    return { admit, would, claim, within, send, dispatched: send, settle, ready, flush, snapshot, report, enabled };
 }
 
 module.exports = { createLocalShare, parseBudgets, callerOf };

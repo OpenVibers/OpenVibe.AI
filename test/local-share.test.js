@@ -13,6 +13,9 @@ const { createLocalShare, parseBudgets, callerOf } = require('../server/budget/l
 
 const t = suite('local-share');
 const games = token('games', ['ai.run.create', 'ai.run.read'], { ns: ['ai.*'] });
+// A Network-shaped developer-app token (test/app-access.test.js): its runs are its project's.
+const PRJ = 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+const app = token('app', ['ai.app.run'], { sub: `app:app_${PRJ.slice(4)}`, actorType: 'app', ns: [PRJ, `app.${PRJ}.*`], extra: { project_id: PRJ, env: 'production' } });
 const chat = token('chat', ['ai.run.create', 'ai.run.read'], { ns: ['ai.*'] });
 const answer = { model: 'qwen-test', choices: [{ message: { content: 'a hero' } }], usage: { prompt_tokens: 3, completion_tokens: 2 } };
 const GAMES = { requesterType: 'service', requesterId: 'games' };
@@ -152,6 +155,9 @@ t.test('the budget spec and callers', () => {
     assert.strictEqual(callerOf({ requesterType: 'service', requesterId: 'Search' }), 'search');
     assert.strictEqual(callerOf({ requesterType: 'user', requesterId: 'usr_123' }), 'person', 'a person is never named');
     assert.strictEqual(callerOf({ requesterType: 'app', requesterId: 'app:app_1' }), 'app');
+    // A developer app's run over HTTP or from the queue is its project's (server/auth.js, server/runs.js).
+    assert.strictEqual(callerOf({ requesterType: 'project', requesterId: 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ', appRun: true }), 'app', 'an app run is `app`');
+    assert.strictEqual(callerOf({ requesterType: 'project', requesterId: 'prj_01JAB2C3D4E5F6G7H8J9K0MNPQ' }), 'app', 'a project is `app`, never its id');
     assert.strictEqual(callerOf({}), 'other');
 
     let now = 0;
@@ -440,11 +446,37 @@ t.test('a ledger write that fails is kept and written again; flush() rejects unt
     assert.strictEqual(fresh.claim(GAMES).ok, false, 'the restart sees the 1.05 s and refuses games');
 });
 
+// Main's rule (#1083): a person who waits is not kept on a model that timed out while another offer can take the run.
+// A local offer the caller has no budget left for cannot take it, so the timed-out model keeps its retry.
+t.test('a timed-out model keeps its retry when the only next offer is a local model the caller has no budget for', async () => {
+    const f = fixture({ budgets: 'games=0', retries: 1 });
+    let remoteCalls = 0;
+    f.provider('remote', async () => {
+        remoteCalls += 1;
+        if (remoteCalls % 2 === 1) throw Object.assign(new Error('fictional timeout'), { name: 'TimeoutError' });
+        return 200;
+    }, { local: false });
+    heldModel(f);
+    const route = { key: 'test.local-share-wait', primary: { provider: 'remote', model: 'remote-model' }, fallbacks: [{ provider: 'local', model: 'local-model' }] };
+    // The local model goes after the network one (avoidOffers puts an offer last, never out of the list).
+    const run = (ctx) => f.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'fictional request' }] }, { ...ctx, latencyClass: 'interactive', avoidOffers: ['local:local-model'] });
+
+    const out = await run(GAMES);
+    assert.strictEqual(out.provider, 'remote', `the retry answered: ${JSON.stringify(out.tried)}`);
+    assert.strictEqual(remoteCalls, 2, 'the timed-out model was asked again');
+    assert.strictEqual(f.calls.get('local') || 0, 0, 'the local model was not asked');
+    assert.strictEqual((f.row('games') || { refused: 0 }).refused, 0, 'the look ahead counts no refusal');
+
+    const served = await run(CHAT);   // no budget for chat: the local model can take the run, so no retry
+    assert.strictEqual(served.provider, 'local', JSON.stringify(served.tried));
+    assert.strictEqual(remoteCalls, 3, 'chat\'s timed-out attempt was not retried');
+});
+
 // The real service over the real database: the ledger table, /metrics, and a restart.
 let h; let llm; const dir = tmpDir(); const clock = fixedClock(); const holds = [];
 const env = () => ({
     AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0',
-    AI_LOCAL_LLM_URL: `${llm.url}/v1`, AI_LOCAL_LLM_MODEL: 'qwen-test', AI_LOCAL_LLM_CALLER_BUDGETS: 'games=10',
+    AI_LOCAL_LLM_URL: `${llm.url}/v1`, AI_LOCAL_LLM_MODEL: 'qwen-test', AI_LOCAL_LLM_CALLER_BUDGETS: 'games=10,app=0',
 });
 t.test('boot with one local model and a budget for games', async () => {
     llm = await seamServer(async () => {
@@ -537,6 +569,17 @@ t.test('a ledger write that landed but whose reply was lost is not counted twice
     assert.strictEqual(await row(), 1550, 'the restart adds its own time to what it read back');
     const view = await fresh.report();
     assert.deepStrictEqual([view.ledger, view.unwritten_seconds, view.callers.find((r) => r.caller === 'search').left_seconds], ['read', 0, 0.45]);
+});
+
+// An app may not pin a route; the routing pool sends its run to the local model, where `app=0` holds it.
+t.test('a developer app is counted as `app`, and a budget for apps holds on its runs', async () => {
+    const calls = llm.calls;
+    const r = await request(h.base, 'POST', '/api/v1/generate?wait=5000', { tok: app, body: { prompt: 'name this app', max_tokens: 20, options: { cache: false } } });
+    assert.strictEqual(llm.calls, calls, `the local model was not called for the app: ${r.text}`);
+    assert.match(JSON.stringify(r.body), /app has used its 0 s of the local model/);
+    const m = await get(h.base, '/metrics');
+    assert.strictEqual(metric(m.body, /\nai_local_model_budget_refused\{caller="app"\} (\d+)\n/), 1);
+    assert.doesNotMatch(m.body, /caller="(other|prj_[^"]*)"/, 'the app is neither `other` nor named by its project');
 });
 
 t.test('shutdown', async () => {

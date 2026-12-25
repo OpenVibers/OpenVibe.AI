@@ -2850,8 +2850,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const r = next && next.record;
                     if (!r || (freeSources && !allowsProvider(other.provider, r, freeSources))) continue;
                     if (isLocalModel(r) && !localCanServe(route, operation, req)) continue;
-                    // The caller's local budget (plan new 243): a spent one is skipped by the loop, so it cannot answer.
-                    if (isLocalModel(r) && localShare.enabled) { await localShare.ready(); if (!localShare.allows(ctx)) continue; }
+                    // A caller over its local model budget is skipped there (local_budget): that offer cannot take the run.
+                    if (isLocalModel(r) && localShare.enabled) { await localShare.ready(); if (!localShare.would(ctx)) continue; }
                     if (!await skipReason(r, next.adapter, features, other.model || r.default_model || null, { readOnly: true })) return true;
                 }
             } catch (err) { log.warn(`[ai] could not tell whether another offer can answer: ${String(err && err.message || err).slice(0, 160)}`); }
