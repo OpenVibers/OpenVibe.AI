@@ -793,6 +793,39 @@ t.test('settle-assurance: a batch answer whose receipt cannot be written commits
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
+t.test('a cancel after the claim and before the native send gives the provider nothing', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, {
+        AI_CREDITS: '1', USAGE_SAMPLES: 'off',
+        OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai',
+    });
+    try {
+        const ULID = '01JAB2C3D4E5F6G7H8J9K0MNPQ';
+        const PRJ = `prj_${ULID}`;
+        const appTok = token('app', ['ai.app.run'], { sub: `app:app_${ULID}`, actorType: 'app', ns: [PRJ, `app.${PRJ}.*`], extra: { project_id: PRJ, env: 'production' } });
+        const res = await request(h.base, 'POST', '/api/v1/batches', { tok: appTok, body: { items: [{ prompt: 'a customer prompt' }], model: MODEL } });
+        assert.strictEqual(res.status, 201, res.text);
+        const batchId = res.body.batch.id;
+        // The worker has claimed the item and looks its model up when the owner cancels the batch.
+        const listModels = h.registry.listModels;
+        h.registry.listModels = async (...args) => {
+            h.registry.listModels = listModels;
+            const c = await request(h.base, 'POST', `/api/v1/batches/${batchId}/cancel`, { tok: appTok });
+            assert.strictEqual(c.status, 200, c.text);
+            return listModels.apply(h.registry, args);
+        };
+        const run = await h.batches.runOnce();
+        assert.notStrictEqual(run.queued, true, JSON.stringify(run));
+        const item = await h.db.prepare('SELECT * FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.strictEqual(item.status, 'cancelled', JSON.stringify(item));
+        assert.strictEqual(item.run_id, null, 'no run was made');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM batch_queue').get()).n, 0, 'nothing waits for the provider');
+        assert.strictEqual((await h.db.prepare('SELECT status FROM batches WHERE id = ?').get(batchId)).status, 'cancelled');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
 /** A small fake Billing: the hold and the settle, and what they were told. */
 async function fakeBilling({ balance = 1000000000000n } = {}) {
     const state = { balance: BigInt(balance), held: 0n, holds: new Map(), settlements: [], seq: 0, holdSettle: false, onSettle: null };
