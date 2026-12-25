@@ -7,6 +7,7 @@
 //     still counts at the standard rates);
 //   - a catalog that cannot be read is not taken for free by the limit;
 //   - a model AI_PRICING_JSON prices keeps that price;
+//   - an answer's reasoning is priced once: the key's row counts it in its output, its price counts it once;
 //   - what the key spent is the key's, not OpenVibe's: the run's own cost stays as before, so the Setup page's monthly
 //     cap and an Exchange key's monthly cap do not count it.
 const assert = require('assert');
@@ -16,20 +17,23 @@ const { openAiCompatibleUsage, addUsage } = require('../server/providers/usage')
 const t = suite('own-key-price');
 const KEY = 'cd'.repeat(32);
 const API_KEY = 'sk-test-price-0123456789WXYZ';
-const people = { ana: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC1', ben: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC2', cy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC3', di: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC4', ed: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC6', gus: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC7', hal: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC8' };
+const people = { ana: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC1', ben: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC2', cy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC3', di: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC4', ed: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC6', gus: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC7', hal: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC8', ivy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC9' };
 const tok = (who) => token(who, ALL, { sub: people[who], actorType: 'user' });
 const logs = [];
 const capture = { log: (...a) => logs.push(a.join(' ')), info: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) };
 let h;
 
-// The provider: every answer used 100 prompt tokens; OpenRouter also says what it cost.
+// The provider: every answer used 100 prompt tokens; OpenRouter also says what it cost. think-model also wrote 100
+// completion tokens, 40 of them reasoning.
 const sent = [];
 const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
 const credentialFetch = async (url, init = {}) => {
     if (String(url).endsWith('/models')) return json({ data: [{ id: 'cat-model' }] });
     const body = JSON.parse(String(init.body || '{}'));
     sent.push(String(url));
-    const usage = { prompt_tokens: 100, completion_tokens: 0, ...(/openrouter\.ai/.test(String(url)) ? { cost: 0.25 } : {}) };
+    const usage = body.model === 'think-model'
+        ? { prompt_tokens: 100, completion_tokens: 100, completion_tokens_details: { reasoning_tokens: 40 } }
+        : { prompt_tokens: 100, completion_tokens: 0, ...(/openrouter\.ai/.test(String(url)) ? { cost: 0.25 } : {}) };
     return json({ model: body.model, choices: [{ message: { role: 'assistant', content: 'from your own key' } }], usage });
 };
 
@@ -60,6 +64,8 @@ t.test('boot', async () => {
     }
     // A row with an input price and no output price is not a whole price.
     await h.registry.upsertModel({ provider_key: 'openai', model_key: 'half-model', type: 'chat', status: 'active', cost: { in_per_mtok: 1000 } });
+    // Output only, $1000 per million: 100 completion tokens (reasoning included) cost $0.10.
+    await h.registry.upsertModel({ provider_key: 'openai', model_key: 'think-model', type: 'chat', status: 'active', cost: { in_per_mtok: 0, out_per_mtok: 1000 } });
 });
 
 t.test('a model with no AI_PRICING_JSON entry is priced from the catalog, and the limit counts it', async () => {
@@ -156,6 +162,16 @@ t.test('a model AI_PRICING_JSON prices keeps that price', async () => {
     assert.strictEqual((await ownRun('ed')).body.run.status, 'succeeded');
     assert.deepStrictEqual(await costs('ed', 'openai'), [0.2], 'the AI_PRICING_JSON price, not the catalog\'s');
     for (const l of logs) assert.ok(!l.includes(API_KEY), 'the key is in no log line');
+});
+
+t.test('an answer\'s reasoning is priced once on the key\'s row and in its limit', async () => {
+    await addKey('ivy', 'openai', 'think-model');
+    const r = await ownRun('ivy');
+    assert.strictEqual(r.body.run.status, 'succeeded', r.text.slice(0, 600));
+    const row = await h.db.prepare("SELECT tokens_out, cost_usd FROM requests WHERE provider_key = ? AND status = 'ok'").get(`byo:self:${people.ivy}:openai`);
+    assert.strictEqual(Number(row.tokens_out), 100, 'the row\'s output carries its reasoning');
+    assert.ok(near(Number(row.cost_usd), 0.1), `100 completion tokens at $1000 per million, the 40 of reasoning not again: ${row.cost_usd}`);
+    assert.ok(near((await limitOf('ivy', 'openai')).used_usd_today, 0.1));
 });
 
 t.test('OpenRouter\'s reported cost is read only from OpenRouter, and two answers report it only when both did', () => {

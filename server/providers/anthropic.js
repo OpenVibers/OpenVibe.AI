@@ -11,6 +11,7 @@
  * ping). DeepSeek and MiniMax publish Anthropic-compatible endpoints, so the same adapter serves them at another
  * base_url.
  */
+const textStatus = require('./text-status');
 const { unreachable, postJson, ProviderError, deadline, describeAbort, schemaInstruction } = require('./common');
 const { sseFrames } = require('./stream');
 const usageParser = require('./usage');
@@ -157,13 +158,14 @@ function createAnthropicProvider(record, { apiKey = '', fetchImpl = globalThis.f
         // empty from Claude Opus 5.5 every time after ~4.4 s; its segments, 1400, answered). An answer cut off at the cap
         // with nothing in it is asked once more with room to think; only the tokens used are billed.
         // A spend cap's hard limit (req.hardMaxTokens) was paid for once: no second ask with more room. The empty answer
-        // was billed too, so its tokens go with the second one's.
-        if (!text && !tool && j.stop_reason === 'max_tokens' && !req.thinkRoom && !req.hardMaxTokens) {
+        // was billed too, so its tokens go with the second one's. A caller that takes an empty answer as it is
+        // (req.retryEmpty false) is not asked again either.
+        if (req.retryEmpty !== false && !text && !tool && j.stop_reason === 'max_tokens' && !req.thinkRoom && !req.hardMaxTokens) {
             return await usageParser.withFirst(usageParser.anthropicUsage(j.usage || {}), () => chat({ ...req, maxTokens: Math.max(1, Number(req.maxTokens) || 1024) + CLAUDE_THINK_ROOM, thinkRoom: CLAUDE_THINK_ROOM }));
         }
         if (tool && tool.input) { jsonOut = tool.input; if (!text) text = JSON.stringify(tool.input); }
         if (!jsonOut && req.json && (!jsonMode || jsonMode === 'format') && isCurrentClaude(req.model)) { try { jsonOut = JSON.parse(text); } catch { /* the engine repairs it */ } }
-        return { text, json: jsonOut, finishReason: j.stop_reason, model: j.model || req.model, usage: usageParser.anthropicUsage(j.usage || {}) };
+        return { ...textStatus.anthropic(j), text, json: jsonOut, finishReason: j.stop_reason, model: j.model || req.model, usage: usageParser.anthropicUsage(j.usage || {}) };
     }
 
     /** POST /v1/messages as the caller wrote it → { message, text, model, usage }. */

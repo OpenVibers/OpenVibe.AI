@@ -31,7 +31,9 @@ minutes). One worker polls the batches the provider is working on (the claim is 
 expires on its own, so several workers are safe), writes every answer onto its own run (the status,
 the output, the tokens and the cost **at the provider's batch price**) and finishes the run on the
 ordinary path: the same settle, the same receipt, the same events. A deadline the provider cannot
-meet re-routes the item to the ordinary (background or standard) path, and the item says so.
+meet re-routes the item to the ordinary (background or standard) path, and the item says so. A
+re-routed customer item keeps what its one run did: its answer and that run's charge, or its error.
+It is never queued again, so it is never answered or charged twice.
 
 The money: the cost written on a run is what the provider really charged for the tier it really ran
 on (its own list price times its own batch discount), computed in nano-USD. The customer is charged

@@ -20,6 +20,7 @@
  * a machine whose Link says computer.ai.tools (v0.36.0) is asked: with machine any the others are passed over, and a
  * named machine without it is refused with what to update.
  */
+const textStatus = require('./providers/text-status');
 const { AiError } = require('./util');
 
 const MACHINE_RE = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -113,7 +114,7 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
         const calls = d.message && Array.isArray(d.message.tool_calls) && d.message.tool_calls.length ? d.message.tool_calls : null;
         // The whole message too, for a chat completion: the calls the model asked for, if any (none ran on the machine).
         const message = { role: 'assistant', content: calls && !said.trim() ? null : said, ...(calls ? { tool_calls: calls } : {}) };
-        return { text: said.trim(), message, finish: typeof d.finish_reason === 'string' ? d.finish_reason : (calls ? 'tool_calls' : 'stop'), model: d.model || model, usage: { input: u.prompt_tokens || 0, output: u.completion_tokens || 0, cached: 0 } };
+        return { ...textStatus.openAi(d), text: said.trim(), message, finish: typeof d.finish_reason === 'string' ? d.finish_reason : (calls ? 'tool_calls' : 'stop'), model: d.model || model, usage: { input: u.prompt_tokens || 0, output: u.completion_tokens || 0, cached: 0 } };
     }
 
     /** One `ai` command to a machine through Bot as the person (X-OV-Subject) → Bot's ack body; a refusal or a miss throws. */
