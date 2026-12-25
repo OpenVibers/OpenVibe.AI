@@ -12,6 +12,7 @@
  * step-down json_schema -> json_object -> prose for gateways that lack it. No embeddings or
  * transcription: those stay with the `openai` kind.
  */
+const textStatus = require('./text-status');
 const { ProviderError, postJson, schemaInstruction } = require('./common');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
@@ -97,7 +98,7 @@ function createResponsesProvider(record, { apiKey = '', fetchImpl = globalThis.f
                 const j = await postJson(`${baseUrl}/responses`, headers(), body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
                 const text = outputText(j);
                 const finishReason = j.status === 'incomplete' ? (j.incomplete_details?.reason || 'incomplete') : undefined;
-                return { text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, finishReason, model: j.model || req.model, usage: usageParser.responsesUsage(j.usage || {}) };
+                return { ...textStatus.responses(j), text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, finishReason, model: j.model || req.model, usage: usageParser.responsesUsage(j.usage || {}) };
             } catch (e) {
                 // Gateways without structured-output support: schema -> json_object -> prose.
                 if (e instanceof ProviderError && e.status === 400 && jsonMode && /text\.format|json_schema|json_object|schema|strict/i.test(e.message)) {
