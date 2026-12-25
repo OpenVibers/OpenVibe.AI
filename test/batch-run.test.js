@@ -393,11 +393,16 @@ t.test('a batch run their yes pays that the queue cannot take and the quota refu
     const h = await bootWith(stub, { dir, env: { AI_CREDITS: '1', USAGE_SAMPLES: 'off', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
         OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai' } });
     const reserve = h.quotas.reserve;
+    const prepare = h.db.prepare;
     try {
         const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2C5';
         await h.spendConsents.put(PERSON, 'live', { task_cap_vibes: 100 });
         // The provider's batch table is unreachable, and the background class it falls back to is over its quota.
-        await h.db.prepare('ALTER TABLE batch_queue RENAME TO batch_queue_away').run();
+        // The queue's write fails as an unreachable table does; no DDL, which the PostgreSQL test role may not run.
+        h.db.prepare = function (sql, ...rest) {
+            if (/^\s*INSERT INTO batch_queue\b/.test(sql)) throw new Error('relation "batch_queue" does not exist');
+            return prepare.call(this, sql, ...rest);
+        };
         h.quotas.reserve = async () => { throw new AiError(429, 'quota.exceeded', 'over the quota'); };
         const res = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: token('live', ALL), body: {
             workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person',
@@ -409,7 +414,7 @@ t.test('a batch run their yes pays that the queue cannot take and the quota refu
         assert.strictEqual(await h.spendConsents.daySpent(PERSON, 'live'), 0n);
     } finally {
         h.quotas.reserve = reserve;
-        await h.db.prepare('ALTER TABLE IF EXISTS batch_queue_away RENAME TO batch_queue').run().catch(() => {});
+        h.db.prepare = prepare;
         await h.stop(); await stub.close(); await billing.close();
     }
 });
