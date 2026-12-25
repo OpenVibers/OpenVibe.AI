@@ -7,7 +7,8 @@
 //     to a machine of theirs that is on, says ai.speech and lists the voice and the model; the sound comes back as it
 //     is, no run is made and nothing is charged;
 //   - refused before Bot: another service, no person, two different people, more than 1000 characters, a speed of 3;
-//   - Bot down is an error, never "no machines" and never an OpenVibe voice; a machine that fails or answers in
+//   - Bot down, or answering its machine list with something else, is an error, never "no machines" and never an
+//     OpenVibe voice; a machine that fails or answers in
 //     another voice hands over to the next; none left is an error;
 //   - two at once: the busy machine's "not ready" is an error for that one only;
 //   - the page left: the command to Bot is cancelled and nothing is sent.
@@ -47,7 +48,11 @@ async function fakeBot() {
         req.on('end', () => {
             const send = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
             if (bot.down) return send(500, { code: 'internal.error', title: 'down' });
-            if (req.method === 'GET' && req.url === '/api/v1/machines') { bot.lists += 1; return send(200, { machines: bot.machines }); }
+            if (req.method === 'GET' && req.url === '/api/v1/machines') {
+                bot.lists += 1;
+                if (bot.listRaw != null) { res.writeHead(200, { 'Content-Type': bot.listRaw.type }); return res.end(bot.listRaw.body); }
+                return send(200, { machines: bot.machines });
+            }
             const m = /^\/api\/v1\/machines\/(dev_[0-9A-Z]+)\/commands$/.exec(req.url);
             if (req.method !== 'POST' || !m) return send(404, {});
             const cmd = JSON.parse(raw);
@@ -157,6 +162,28 @@ t.test('Bot down is an error, never "no machines"; a wrong or failed answer goes
         assert.strictEqual(r.status, 503);
     }
     assert.strictEqual(bot.commands.length, before);
+});
+
+t.test('Bot answering the machine list with something else is an error, never "no machines"', async () => {
+    bot.machines = [{ id: DESK, online: true, computer: { ai: ai(['kokoro']) } }];
+    const asked = bot.commands.length;
+    try {
+        for (const raw of [{ type: 'text/html', body: '<html><body>502 Bad Gateway</body></html>' }, { type: 'application/json', body: '{}' },
+            { type: 'application/json', body: '{"machines":"dev_01M5YGM39VC2RRGDQPRD6D4SHD"}' }, { type: 'application/json', body: 'null' }]) {
+            bot.listRaw = raw;
+            const r = await speak(forFran());
+            const e = (await r.json()).error;
+            assert.strictEqual(r.status, 503, raw.body);
+            assert.strictEqual(e.code, 'machine.failed', `${raw.body}: ${JSON.stringify(e)}`);
+            assert.ok(!/is on with|filter/.test(e.message), `${raw.body}: ${e.message}`);
+        }
+        bot.listRaw = null;
+        assert.strictEqual(bot.commands.length, asked, 'nothing was sent');
+        // The same list read for a chat on machine any: Bot's broken answer is not "none of your machines".
+        bot.listRaw = { type: 'text/html', body: '<html></html>' };
+        await assert.rejects(machinesFor().chat({ machine: 'any', subject: FRAN, model: 'kokoro', messages: [{ role: 'user', content: 'Hi.' }] }),
+            (err) => err.status === 502 && err.code === 'machine.failed');
+    } finally { bot.listRaw = null; }
 });
 
 t.test('two at once: the busy machine says not ready to the second only', async () => {

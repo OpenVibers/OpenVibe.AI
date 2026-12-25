@@ -59,7 +59,10 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
         }
         const body = await res.json().catch(() => null);
         if (!res.ok) throw new AiError(res.status === 403 ? 403 : 502, (body && body.code) || 'machine.refused', String((body && (body.detail || body.title)) || `OpenVibe.Bot answered ${res.status}`).slice(0, 300));
-        return (body && body.machines) || [];
+        // An answer that is not Bot's list (a proxy's page, {} or a list that is not one) is Bot failing, never "none of
+        // the person's machines": that would tell them their computers are off.
+        if (!body || typeof body !== 'object' || !Array.isArray(body.machines)) throw new AiError(502, 'machine.failed', 'OpenVibe.Bot did not answer with a list of machines');
+        return body.machines;
     }
 
     async function candidates(subject, model, signal, { tools = false } = {}) {
