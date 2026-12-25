@@ -541,6 +541,75 @@ t.test('a customer who cannot pay is refused before the provider is given the wo
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
+t.test('a key’s strict privacy keeps its batch off a provider batch API that may keep or train on the prompt', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await bootWith(stub, {
+        AI_CREDITS: '1', USAGE_SAMPLES: 'off',
+        OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai',
+    });
+    try {
+        const ULID = '01JAB2C3D4E5F6G7H8J9K0MNPQ';
+        const PRJ = `prj_${ULID}`;
+        const appTok = token('app', ['ai.app.run'], { sub: `app:app_${ULID}`, actorType: 'app', ns: [PRJ, `app.${PRJ}.*`], extra: { project_id: PRJ, env: 'production' } });
+        // The key's strict-privacy switch, as the Exchange saves it: the project's "default" preset.
+        const presets = require('../server/exchange/presets').createPresets({ db: h.db });
+        await presets.put({ owner: { type: 'project', id: PRJ }, name: 'default', policy: { data_policy: 'private', community: false } });
+        const res = await request(h.base, 'POST', '/api/v1/batches', { tok: appTok, body: { items: [{ prompt: 'a private customer prompt' }], model: MODEL } });
+        assert.strictEqual(res.status, 201, res.text);
+        const batchId = res.body.batch.id;
+        // The shared provider declares no data policy (anonymized): its batch API may not take a strict key's prompt.
+        const run = await h.batches.runOnce();
+        assert.notStrictEqual(run.queued, true, JSON.stringify(run));
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM batch_queue').get()).n, 0, 'nothing waits for that provider');
+        await h.batcher.submitOnce();
+        assert.strictEqual(stub.state.calls.length, 0, 'the provider was given nothing');
+        // The refused route was the only one: the item waits for one the preset allows (it does not spin on the refused
+        // one under its claim), and nothing is charged.
+        const item = await h.db.prepare('SELECT status, run_id, claimed_by, charged_nano_usd FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.strictEqual(item.status, 'waiting', JSON.stringify(item));
+        assert.strictEqual(item.claimed_by, null, 'the claim is given back');
+        assert.strictEqual(item.run_id, null, 'no run was made for the refused route');
+        assert.strictEqual(Number(item.charged_nano_usd || 0), 0, 'nothing was charged');
+        assert.strictEqual(billing.state.settlements.length, 0, 'and no Balance was settled');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs').get()).n, 0, 'and no run waits for it');
+
+        // The same provider, declared private (keeps nothing, trains on nothing): the batch goes to it.
+        await h.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, provider_access: 'OWN_DEPLOYMENT', metadata: { data_policy: { trains: false, training: false, retention: 'none', trust: 'first-party' } } }, { actor: 'test' });
+        const again = await h.batches.runOnce();
+        assert.strictEqual(again.route, 'native-batch', JSON.stringify(again));
+        assert.strictEqual(again.queued, true, JSON.stringify(again));
+        const queuedRun = await h.db.prepare('SELECT options FROM runs').get();
+        assert.strictEqual(JSON.parse(queuedRun.options).preset.policy.data_policy, 'private', 'the queued run carries the key’s strict policy');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+t.test('a key’s default preset that keeps community machines out holds on a batch item’s community route too', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const execute = h.community.execute;
+    try {
+        const ULID = '01JAB2C3D4E5F6G7H8J9K0MNPR';
+        const PRJ = `prj_${ULID}`;
+        const app = { kind: 'app', sub: `app:app_${ULID}`, subject: { type: 'app', id: `app_${ULID}` }, appId: `app_${ULID}`, projectId: PRJ, projectKey: PRJ, env: 'production' };
+        const asked = [];
+        h.community.execute = async (args) => { asked.push(args.ctx); return null; };
+        const send = (prompt) => h.runs.create({ workflow: 'ai.complete', input: { messages: [{ role: 'user', content: prompt }] } }, app,
+            { requestId: `batch-test-${asked.length}-${prompt.length}`, communityOfferId: 'off_community_test' }).then((c) => h.runs.wait(c, 10000));
+        // No default saved: the batch's community route is asked first (the route the capacity rules named).
+        await send('a prompt with no preset');
+        assert.strictEqual(asked.length, 1, 'the community route is tried when the key allows it');
+        // The key's owner saves a default that keeps community machines out: the batch's community route is not asked.
+        const presets = require('../server/exchange/presets').createPresets({ db: h.db });
+        await presets.put({ owner: { type: 'project', id: PRJ }, name: 'default', policy: { community: false } });
+        const run = await send('a prompt the key keeps off community machines');
+        assert.strictEqual(asked.length, 1, `no community machine was asked: ${JSON.stringify(run && run.error)}`);
+        const row = await h.db.prepare('SELECT options FROM runs WHERE id = ?').get(run.id);
+        assert.strictEqual(JSON.parse(row.options).community, undefined, 'the run is not marked as a community run');
+    } finally { h.community.execute = execute; await h.stop(); await stub.close(); }
+});
+
 t.test('a token without ai.batches.create is refused even when it carries every other AI capability', async () => {
     const stub = await stubProvider();
     const h = await bootWith(stub);

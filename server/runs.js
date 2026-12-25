@@ -344,7 +344,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return model && model.status === 'active' ? key : null;
     }
 
-    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false } = {}) {
+    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, deferTarget = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false } = {}) {
         if (!body || typeof body !== 'object') throw new AiError(400, 'input.invalid', 'JSON body required');
         const requester = principal.subject;
         const idem = body.idempotency_key != null ? String(body.idempotency_key) : null;
@@ -663,7 +663,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // against what that route really costs.
             ...(exact ? { exact } : {}),
             ...(costCheck ? { costCheck } : {}),
-            ...(communityOfferId ? { communityOfferId, communityOptIn: true } : {}),
+            // A batch item's community route (server/batch/service.js) opts in for the run, unless its preset (a key's
+            // default among them) keeps community machines out: then the router places it as any other run.
+            ...(communityOfferId && !(presetPolicy && presetPolicy.community === false) ? { communityOfferId, communityOptIn: true } : {}),
             ...(communityOptIn ? { communityOptIn: true } : {}),
             ...(pinned ? { routePin: pinned } : {}),
             // The preset's policy, and the name it was named by: the router filters the offers with the policy.
@@ -838,6 +840,27 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             options.latency_clamped = { asked: 'batch', used: 'background', economy: `batches off for ${runCapability}` };
             base.latency_class = latencyClass;
             base.options = JSON.stringify({ ...parseJson(base.options, {}), latency_clamped: options.latency_clamped });
+        }
+
+        // BA2: the batcher sends a held run's prompt to one provider's own batch API itself, past the router's
+        // send-time preset check. So the preset (a key's strict-privacy default among them) must let that very offer
+        // answer, here, before the run is stored or held: one it keeps out is refused, and so is a held run that names
+        // no offer. A facts lookup that fails throws: the run is not made, never sent unchecked.
+        if (principal && principal.deferBatch && presetPolicy && Object.keys(presetPolicy).length) {
+            const target = deferTarget && deferTarget.provider
+                ? [{ provider: String(deferTarget.provider), model: deferTarget.model == null ? null : String(deferTarget.model) }] : [];
+            if (target.length && (!pool || typeof pool.constrainOffers !== 'function')) {
+                throw new AiError(503, 'ai.preset_unavailable', 'the routing preset cannot be checked against the batch offer on this service');
+            }
+            const checked = target.length ? await pool.constrainOffers(target, presetPolicy) : { order: [], excluded: [] };
+            if (!checked.order.length) {
+                const refusal = exchangeConstraints.privacyRefusal({ policy: presetPolicy, excluded: checked.excluded });
+                const privacyRule = Boolean(presetPolicy.data_policy) || presetPolicy.community === false;
+                const reasons = checked.excluded.map((x) => x.reason).filter(Boolean).join('; ');
+                throw privacyRule && (!reasons || /data_policy|community_not_allowed/.test(reasons))
+                    ? new AiError(503, refusal.code, refusal.detail, { data_policy: refusal.data_policy, excluded: refusal.excluded })
+                    : new AiError(422, 'policy.preset_excluded', `the routing preset ${presetName || ''} keeps this batch offer out${reasons ? `: ${reasons}` : ''}`.replace(/\s+/g, ' '), { excluded: checked.excluded });
+            }
         }
 
         // Queue caps, then quota: both before any provider call (a refused run is not counted).
