@@ -286,10 +286,13 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
                     const provider = await registry.getProvider(key.slice(0, -4));
                     if (!provider || provider.kind === 'stub' || provider.kind === 'whisper' || provider.auth_mode === 'none') return null;
                     const own = require('./vault').get(provider.key);
-                    if (own) return { value: own, source: 'vault', provider };
+                    // Which saved revision the test sends, whether the Setup value opened, a staged change and availability.
+                    const keyState = await ownerInputs.providerKeyState({ store: settings.providerKeys.store, key, provider, own, pool, registry });
+                    const name = provider.display_name || provider.key;
+                    if (own) return { value: own, source: 'vault', provider, keyState, name };
                     const ref = /^env:([A-Z][A-Z0-9_]{0,63})$/.exec(String(provider.secret_ref || ''));
                     const value = providerSecret(provider, env);
-                    return { value, source: value ? (ref ? 'env' : 'vault') : null, env: ref ? ref[1] : null, provider };
+                    return { value, source: value ? (ref ? 'env' : 'vault') : null, env: ref ? ref[1] : null, provider, keyState, name };
                 }
                 // The GPU marketplaces and the server hosts: one key per host, with the other fields of the
                 // same row (a consumer key, a region, an organization) the host asks for.
