@@ -172,34 +172,46 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
     async function remove(owner, id) {
         const r = await own(owner, id);
         if (OPEN.includes(r.status)) await finish(r, 'cancelled');   // its hold is settled, not left open
-        await db.prepare('DELETE FROM search_lists WHERE id = ?').run(r.id);
+        const gone = await db.prepare('DELETE FROM search_lists WHERE id = ? RETURNING cost_usd').get(r.id);
+        // A step still under way settles the hold when it ends: what the list had cost is kept for it, and what the
+        // step spends after the row is gone is added to that (addCost).
+        if (gone && holds.has(r.id)) lastSpent.set(r.id, usd((lastSpent.get(r.id) || 0) + Number(gone.cost_usd || 0)));
         return { id: r.id, removed: true };
     }
 
     // ── Running a list ──
     const holds = new Map();   // list id → the key's hold, while it runs (one process)
     const running = new Set();   // list ids with a step under way: that step settles the hold when it ends
-    const lastSpent = new Map();   // list id → its cost so far, for a hold whose list was removed mid-step
+    const lastSpent = new Map();   // list id → what it cost, for a hold whose list was removed while a step ran
     /** Ends a list that is still open (never one already ended), and settles its hold unless a step is under way. */
     async function finish(r, status, error = null) {
         const ended = await db.prepare(`UPDATE search_lists SET status = ?, error = ?, pending = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status IN (${OPEN_SQL})`)
             .run(status, error, '[]', iso(now()), iso(now()), r.id);
-        if (!running.has(r.id)) await release(r.id);
+        if (!running.has(r.id)) await release(r.id).catch((e) => log.warn(`[lists] settle ${r.id}: ${e.message}`));   // else the next tick settles it
         return !!(ended && ended.changes);
     }
-    /** The key's hold, settled once at what the whole list cost. */
+    /** The key's hold, settled once at what the whole list cost. A failed read keeps the hold for the next tick. */
     async function release(id) {
+        if (!holds.has(id)) return;
         const h = holds.get(id);
-        if (!h) return;
-        holds.delete(id);
+        if (!h) { holds.delete(id); lastSpent.delete(id); return; }
         const row = await db.prepare('SELECT cost_usd FROM search_lists WHERE id = ?').get(id);
+        if (holds.get(id) !== h) return;   // settled meanwhile
+        holds.delete(id);
         const spent = row ? Number(row.cost_usd) || 0 : lastSpent.get(id) || 0;
         lastSpent.delete(id);
         await h.settle({ cost_usd: spent }).catch((e) => log.warn(`[lists] settle ${id}: ${e.message}`));
     }
+    /** A hold whose list has ended or is gone, with no step under way, is settled; a failed read leaves it for the next tick. */
+    async function settleIfEnded(id) {
+        if (running.has(id) || !holds.has(id)) return;
+        const x = await db.prepare('SELECT status FROM search_lists WHERE id = ?').get(id);
+        if (!x || !OPEN.includes(x.status)) await release(id);
+    }
     async function addCost(r, n) {
         const row = await db.prepare('UPDATE search_lists SET cost_usd = cost_usd + ?, updated_at = ? WHERE id = ? RETURNING cost_usd').get(usd(n), iso(now()), r.id);
-        if (row && holds.has(r.id)) lastSpent.set(r.id, Number(row.cost_usd) || 0);
+        // Removed while this step ran: what it spends still counts on the key's hold.
+        if (!row && holds.has(r.id)) lastSpent.set(r.id, usd((lastSpent.get(r.id) || 0) + usd(n)));
     }
     const spentOf = async (r) => Number((await db.prepare('SELECT cost_usd FROM search_lists WHERE id = ?').get(r.id) || {}).cost_usd) || 0;
     /** Checked right before each search and model step: a cancelled or removed list sends nothing more. */
@@ -359,6 +371,8 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
                 lastPrune = now();
                 await db.prepare("DELETE FROM search_lists WHERE created_at < ? AND status IN ('done', 'cancelled', 'error')").run(iso(now() - KEEP_DAYS * 86400000));
             }
+            // A hold left by a step whose last read failed is settled once its list is seen ended.
+            for (const id of [...holds.keys()]) await settleIfEnded(id).catch((e) => log.warn(`[lists] settle ${id}: ${e.message}`));
             const open = await db.prepare(`SELECT * FROM search_lists WHERE status IN (${OPEN_SQL}) ORDER BY updated_at LIMIT 2`).all();
             for (const r of open) {
                 running.add(r.id);
@@ -371,10 +385,7 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
                 } finally {
                     running.delete(r.id);
                     // The step has ended: a list it found cancelled, removed or ended has its hold settled now, once.
-                    if (holds.has(r.id)) {
-                        const x = await db.prepare('SELECT status FROM search_lists WHERE id = ?').get(r.id).catch(() => ({ status: 'queued' }));
-                        if (!x || !OPEN.includes(x.status)) await release(r.id);
-                    }
+                    await settleIfEnded(r.id).catch((e) => log.warn(`[lists] settle ${r.id}: ${e.message}`));
                 }
                 ran++;
             }

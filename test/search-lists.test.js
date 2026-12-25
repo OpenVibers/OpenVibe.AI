@@ -32,8 +32,10 @@ const MAKERS = [
 
     const dbh = await testDb();
     const asked = [];
+    let tally = 0;   // what every search and model step cost upstream, whoever was charged
     const search = { search: async (kind, body) => {
         asked.push(body);
+        tally += body.free_only ? 0 : 0.002;
         const hit = MAKERS.find((m) => body.q.startsWith(m.name));
         const results = hit
             ? [{ title: `${hit.name}, lantern makers`, url: hit.url || 'https://directory.example/mouraria', excerpt: `${hit.name} is a lantern workshop in ${hit.city}${hit.founded ? `, founded in ${hit.founded}` : ''}.` }]
@@ -43,7 +45,8 @@ const MAKERS = [
     const prompts = [];
     let gate = null;   // { on: schemaName, reached, wait }: that model step waits until the test lets it go
     const pause = (on) => { let reached, go; const r = new Promise((y) => { reached = y; }); const w = new Promise((y) => { go = y; }); gate = { on, reached, wait: w }; return { reached: r, go }; };
-    const llm = { call: async (req) => {
+    const llm = { call: async (req) => { const out = await answer(req); tally += out.cost_usd; return out; } };
+    const answer = async (req) => {
         prompts.push(req);
         if (gate && gate.on === req.schemaName) { const g = gate; gate = null; g.reached(); await g.wait; }
         if (req.schemaName === 'list_queries') return { json: { queries: ['lantern workshop Lisbon', 'Lisbon lantern makers directory'] }, cost_usd: 0.0005 };
@@ -58,7 +61,7 @@ const MAKERS = [
             }, cost_usd: 0.001 };
         }
         throw new Error('unexpected ' + req.schemaName);
-    } };
+    };
     const keys = createKeys({ db: dbh.db });
     const made = await keys.create(OWNER, { name: 'Lists', monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 600000).toISOString() });
     const lists = createLists({ db: dbh.db, search, llm, keys, log: { warn() {}, log() {}, error() {} }, CHARGE });
@@ -140,10 +143,11 @@ const MAKERS = [
 
         // Removed while verifying: the running step stops, and its hold is settled at what was spent.
         const key3 = await keys.create(OWNER, { name: 'Remove', monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 600000).toISOString() });
-        const gone = await lists.create(OWNER, { query: 'lantern makers in Lisbon', criteria: ['Based in Lisbon'], count: 5, max_cost_usd: 0.3 }, { keyId: key3.key.id });
+        const gone = await lists.create(OWNER, { query: 'lantern makers in Lisbon', criteria: ['Based in Lisbon'], enrichments: spec.enrichments, count: 5, max_cost_usd: 0.3 }, { keyId: key3.key.id });
         await lists.tick();
         assert.equal((await lists.get(OWNER, gone.id)).status, 'verifying');
         const spentSoFar = Number((await dbh.db.prepare('SELECT cost_usd FROM search_lists WHERE id = ?').get(gone.id)).cost_usd);
+        const tallyBefore = tally;
         const checking = pause('list_item');
         const ticking2 = lists.tick();
         await checking.reached;
@@ -152,8 +156,34 @@ const MAKERS = [
         await ticking2;
         const u3 = await usageOf(key3.key.id);
         assert.equal(Number(u3.reserved), 0, 'a removed list\'s hold is released');
-        assert.ok(Number(u3.spent) >= spentSoFar && Number(u3.spent) > 0 && Number(u3.spent) < 0.3, `the key pays what was spent (${u3.spent})`);
+        const whole = spentSoFar + (tally - tallyBefore);
+        assert.ok(Math.abs(Number(u3.spent) - whole) < 1e-9, `the key pays what was spent, the step under way at the removal included (${u3.spent} / ${whole})`);
         ok('removed while verifying: the step stops and the hold is settled at what was spent');
+
+        // The read after a cancelled step fails once: the hold is not left reserved, the next tick settles it.
+        let failOnce = false;
+        const flakyDb = { prepare: (sql) => {
+            const q = dbh.db.prepare(sql);
+            if (sql !== 'SELECT status FROM search_lists WHERE id = ?') return q;
+            return { get: (...a) => { if (failOnce) { failOnce = false; return Promise.reject(new Error('the database did not answer')); } return q.get(...a); }, run: (...a) => q.run(...a), all: (...a) => q.all(...a) };
+        } };
+        const flaky = createLists({ db: flakyDb, search, llm, keys, log: { warn() {}, log() {}, error() {} }, CHARGE });
+        const key4 = await keys.create(OWNER, { name: 'Flaky', monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 600000).toISOString() });
+        const shaky = await flaky.create(OWNER, { query: 'lantern makers in Lisbon', criteria: ['Based in Lisbon'], enrichments: spec.enrichments, count: 5, max_cost_usd: 0.3 }, { keyId: key4.key.id });
+        await flaky.tick();
+        const checking4 = pause('list_item');
+        const ticking4 = flaky.tick();
+        await checking4.reached;
+        await flaky.cancel(OWNER, shaky.id);
+        failOnce = true;   // the next status read (the one after the step) fails
+        checking4.go();
+        await ticking4;
+        await flaky.tick();
+        const u4 = await usageOf(key4.key.id);
+        const cost4 = (await flaky.get(OWNER, shaky.id)).cost_usd;
+        assert.equal(Number(u4.reserved), 0, 'a failed read does not leave the hold reserved');
+        assert.ok(cost4 > 0 && Math.abs(Number(u4.spent) - cost4) < 1e-9, `the key pays what the list cost (${u4.spent} / ${cost4})`);
+        ok('a failed read after a cancelled step: the next tick settles the hold');
     } finally { await dbh.close(); }
     console.log(`search lists: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

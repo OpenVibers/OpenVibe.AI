@@ -123,6 +123,30 @@ const PAGES = {
             assert.ok(after.cost_usd > 0 && Math.abs(Number(u.spent) - after.cost_usd) < 1e-9, `${on}: the key pays what the run cost, once (${u.spent} / ${after.cost_usd})`);
         }
         ok('cancelled while planning or searching: stays cancelled, one hold, the key pays the run\'s cost once');
+
+        // The read after a cancelled step fails once: the hold is not left reserved, the next tick settles it.
+        let failOnce = false;
+        const flakyDb = { prepare: (sql) => {
+            const q = dbh.db.prepare(sql);
+            if (sql !== 'SELECT status FROM search_research WHERE id = ?') return q;
+            return { get: (...a) => { if (failOnce) { failOnce = false; return Promise.reject(new Error('the database did not answer')); } return q.get(...a); }, run: (...a) => q.run(...a), all: (...a) => q.all(...a) };
+        } };
+        const flaky = createResearch({ db: flakyDb, search, llm, keys, log: { warn() {}, log() {}, error() {} }, CHARGE });
+        const fkey = await keys.create(OWNER, { name: 'Flaky', monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 600000).toISOString() });
+        const planning = pause('research_plan');
+        const shaky = await flaky.create(OWNER, { instructions: 'Where can I buy a hand-made lantern in Lisbon?', effort: 'medium' }, { keyId: fkey.key.id });
+        const ticking = flaky.tick();
+        await planning.reached;
+        await flaky.cancel(OWNER, shaky.id);
+        failOnce = true;   // the next status read (the one after the step) fails
+        planning.go();
+        await ticking;
+        await flaky.tick();
+        const fu = await dbh.db.prepare('SELECT spent,reserved FROM exchange_key_months WHERE key_id = ?').get(fkey.key.id);
+        const fcost = (await flaky.get(OWNER, shaky.id)).cost_usd;
+        assert.equal(Number(fu.reserved), 0, 'a failed read does not leave the hold reserved');
+        assert.ok(fcost > 0 && Math.abs(Number(fu.spent) - fcost) < 1e-9, `the key pays what the run cost (${fu.spent} / ${fcost})`);
+        ok('a failed read after a cancelled step: the next tick settles the hold');
     } finally { await dbh.close(); }
     console.log(`search research: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

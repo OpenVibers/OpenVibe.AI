@@ -129,16 +129,24 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
         const spent = Number((await db.prepare('SELECT cost_usd FROM search_research WHERE id = ?').get(r.id) || {}).cost_usd) || 0;
         const ended = await db.prepare(`UPDATE search_research SET status = ?, error = ?, pending = ?, events = events || ?::jsonb, finished_at = ?, updated_at = ? WHERE id = ? AND status IN (${OPEN_SQL})`)
             .run(status, error, '[]', JSON.stringify([{ at: iso(now()), type: status, ...(error ? { error } : {}), cost_usd: usd(spent) }]), iso(now()), iso(now()), r.id);
-        if (!running.has(r.id)) await release(r.id);
+        if (!running.has(r.id)) await release(r.id).catch((e) => log.warn(`[research] settle ${r.id}: ${e.message}`));   // else the next tick settles it
         return !!(ended && ended.changes);
     }
-    /** The key's hold, settled once at what the whole run cost. */
+    /** The key's hold, settled once at what the whole run cost. A failed read keeps the hold for the next tick. */
     async function release(id) {
+        if (!holds.has(id)) return;
         const h = holds.get(id);
-        if (!h) return;
-        holds.delete(id);
+        if (!h) { holds.delete(id); return; }
         const spent = Number((await db.prepare('SELECT cost_usd FROM search_research WHERE id = ?').get(id) || {}).cost_usd) || 0;
+        if (holds.get(id) !== h) return;   // settled meanwhile
+        holds.delete(id);
         await h.settle({ cost_usd: spent }).catch((e) => log.warn(`[research] settle ${id}: ${e.message}`));
+    }
+    /** A hold whose run has ended, with no step under way, is settled; a failed read leaves it for the next tick. */
+    async function settleIfEnded(id) {
+        if (running.has(id) || !holds.has(id)) return;
+        const x = await db.prepare('SELECT status FROM search_research WHERE id = ?').get(id);
+        if (!x || !OPEN.includes(x.status)) await release(id);
     }
     /** Checked right before each search and model step: a cancelled run sends nothing more. */
     async function stillOpen(r) {
@@ -276,6 +284,8 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
                 lastPrune = now();
                 await db.prepare("DELETE FROM search_research WHERE created_at < ? AND status IN ('done', 'cancelled', 'error')").run(iso(now() - KEEP_DAYS * 86400000));
             }
+            // A hold left by a step whose last read failed is settled once its run is seen ended.
+            for (const id of [...holds.keys()]) await settleIfEnded(id).catch((e) => log.warn(`[research] settle ${id}: ${e.message}`));
             const open = await db.prepare(`SELECT * FROM search_research WHERE status IN (${OPEN.map(() => '?').join(', ')}) ORDER BY updated_at LIMIT 2`).all(...OPEN);
             for (const r of open) {
                 running.add(r.id);
@@ -288,10 +298,7 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
                 } finally {
                     running.delete(r.id);
                     // The step has ended: a run it found cancelled or ended has its hold settled now, once.
-                    if (holds.has(r.id)) {
-                        const x = await db.prepare('SELECT status FROM search_research WHERE id = ?').get(r.id).catch(() => ({ status: 'queued' }));
-                        if (!x || !OPEN.includes(x.status)) await release(r.id);
-                    }
+                    await settleIfEnded(r.id).catch((e) => log.warn(`[research] settle ${r.id}: ${e.message}`));
                 }
                 ran++;
             }
