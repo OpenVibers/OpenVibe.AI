@@ -125,7 +125,7 @@ const creationList = {
 };
 route('get', '/creations', {
     operationId: 'listCreations', summary: 'What AI can make: every creation that is live now', tags: ['creations'], security: [],
-    description: 'Public, cached for five minutes and open to every origin (Access-Control-Allow-Origin: *). One entry per thing AI can make, built from the registered workflows and tasks (ai.creation-list@1): the product, a plain name, what the person gives it and what comes back, the workflow or task behind it, who may use it, whether it can cost coins and where to start. Only a workflow whose status is active is listed. The same list as Markdown is GET /api/v1/creations.md, or this path with ?format=markdown, and it is in /llms.txt.',
+    description: 'Public, cached for five minutes and open to every origin (Access-Control-Allow-Origin: *). Each answer carries an ETag over what it says (generated_at and the "as of" time in the Markdown left out); send it back in If-None-Match and an unchanged list answers 304 with no body. One entry per thing AI can make, built from the registered workflows and tasks (ai.creation-list@1): the product, a plain name, what the person gives it and what comes back, the workflow or task behind it, who may use it, whether it can cost coins and where to start. Only a workflow whose status is active is listed. The same list as Markdown is GET /api/v1/creations.md, or this path with ?format=markdown, and it is in /llms.txt.',
     responses: { 200: json('The live catalogue', creationList), ...errors([429]) },
 });
 route('get', '/creations.md', {
@@ -134,6 +134,37 @@ route('get', '/creations.md', {
     responses: { 200: { description: 'The catalogue as Markdown', content: { 'text/markdown': { schema: { type: 'string' } } } }, ...errors([429]) },
 });
 
+
+// ── The AI companies OpenVibe sends work to now (server/companies.js) ───────────────────────
+const answer = str({ enum: ['yes', 'no', 'unknown'] });
+const aiCompany = {
+    type: 'object', additionalProperties: false,
+    required: ['id', 'company', 'label', 'says', 'uses', 'models', 'keeps', 'trains', 'our_account', 'region', 'wording', 'policy_url', 'checked_on'],
+    properties: {
+        id: str({ pattern: '^[a-z0-9-]{1,80}$' }), company: str(),
+        label: str({ enum: ['private', 'anonymized', 'community'] }),
+        says: str({ description: 'What the company does with what you send, in plain words; "We don\'t know" when nobody recorded it' }),
+        uses: arrayOf(str()), models: arrayOf(str()),
+        keeps: { type: 'object', additionalProperties: false, required: ['answer', 'days', 'source'], properties: { answer, days: nullable('integer'), source: nullable('string', { format: 'uri' }) } },
+        trains: { type: 'object', additionalProperties: false, required: ['answer', 'source'], properties: { answer, source: nullable('string', { format: 'uri' }) } },
+        our_account: arrayOf({
+            type: 'object', additionalProperties: false, required: ['switch', 'on', 'proof', 'source', 'checked_on'],
+            description: 'Where the company trains unless an account turns it off: which side our account is on. on is null when nobody checked in the last 90 days, and then it may train.',
+            properties: {
+                switch: str({ description: 'The side where it does not train, in words ("on the Gemini API paid tier")' }), on: nullable('boolean'),
+                proof: nullable('string', { description: 'What was seen on our account, and where' }), source: nullable('string', { format: 'uri' }),
+                checked_on: nullable('string', { format: 'date' }),
+            },
+        }),
+        region: nullable('string'), wording: nullable('string', { description: 'The company\'s own words, as read on its page' }),
+        policy_url: nullable('string', { format: 'uri' }), checked_on: nullable('string', { format: 'date' }),
+    },
+};
+route('get', '/ai-companies', {
+    operationId: 'listAiCompanies', summary: 'The AI companies OpenVibe sends work to now, and what each does with it', tags: ['privacy'], security: [],
+    description: 'Public, cached for five minutes and open to every origin. One entry per company the router may send work to right now (switched on, with its key present), and Google whenever POST /api/v1/decisions can call its Decisions API: its name, what it is used for and which models, whether it keeps what it is sent and for how long, whether it trains on it, each fact with the page it was read from, its policy link and the day it was checked. A fact nobody recorded is "unknown". No key, price, spend or internal name is in it. A failed read answers 503, never an empty list.',
+    responses: { 200: json('The companies in use now', { type: 'object', additionalProperties: false, required: ['companies', 'count', 'generated_at'], properties: { companies: arrayOf(aiCompany), count: integer({ minimum: 0 }), generated_at: str({ format: 'date-time' }) } }), ...errors([429, 503]) },
+});
 
 // ── The owner's hosts and what they cost (plan §AB.10, §AB.17) ───────────────────────────────────────
 const priceRow = {
@@ -708,6 +739,7 @@ const exchangeOffer = {
         status: { type: 'string', enum: ['up', 'degraded', 'down'], description: 'Measured, never guessed: down while this offer\'s circuit is open; degraded when more than 5% of at least 10 requests in the last hour failed; up otherwise.' },
         status_reason: nullable('string', { description: 'Plain words for a degraded or down offer: "the provider says the account is out of credit", "the key was refused" or "too many errors in the last hour"' }),
         status_since: nullable('string', { description: 'When the current status began (ISO 8601)' }),
+        paused_until: nullable('string', { description: 'The provider stopped this offer until this moment (ISO 8601), e.g. its usage limit; the offer is skipped until then and tried once after' }),
         status_class: nullable('string', { enum: ['balance', 'auth', 'rate_limit', 'transient', 'request'], description: 'The failure class behind a degraded or down status' }),
         price: nullable('object', { properties: { in: { type: 'number' }, out: { type: 'number' }, cached: { type: 'number' }, per: str(), currency: str() } }),
         price_source: nullable('string', { description: 'The price page the card was read from, when recorded' }),
@@ -729,6 +761,8 @@ const exchangeOffer = {
         updated_at: nullable('string'),
     },
 };
+// One of a company's rules on its model: its words, its own page and the day it was read (both null: not checked yet).
+const ruleLine = { type: 'object', additionalProperties: false, required: ['says', 'source', 'read_on'], properties: { says: str(), source: nullable('string', { format: 'uri' }), read_on: nullable('string', { format: 'date' }) } };
 const exchangeModel = {
     type: 'object', required: ['slug', 'name', 'family', 'kind', 'uncensored', 'offers'],
     properties: {
@@ -744,6 +778,14 @@ const exchangeModel = {
         cached_7d: integer({ minimum: 0 }), cached_today: integer({ minimum: 0 }), community: { type: 'boolean' },
         cache_hit_share_7d: nullable('number', { minimum: 0, maximum: 1, description: 'The prompt-cache share over this model\'s offers in the window (cached prompt tokens / reported prompt tokens). Null when no offer has enough attempts to measure one.' }),
         offers: arrayOf(exchangeOffer),
+        rules: {
+            type: 'object', additionalProperties: false, required: ['company', 'age', 'places', 'business', 'may_not', 'key'],
+            description: 'The model\'s own company\'s rules, each line with the company\'s page and the day it was read; a line nobody has read says "Not checked yet" with no page or day. What is kept or trained on is each offer\'s data_policy.',
+            properties: {
+                company: nullable('string'), age: ruleLine, places: ruleLine, business: ruleLine, may_not: arrayOf(ruleLine),
+                key: { type: 'object', additionalProperties: false, required: ['answer', 'says'], properties: { answer: str({ enum: ['ours', 'yours', 'open'] }), says: str() } },
+            },
+        },
     },
 };
 route('get', '/exchange/market', {
@@ -1187,6 +1229,23 @@ route('get', '/actions', {
     description: 'ai.actions.read: a service token names one usr_ subject and gets only the runs whose on_behalf_of is that person — queued and running, then done and failed from the last 30 days, at most 50.',
     parameters: [query('subject', str({ pattern: '^usr_[0-9A-HJKMNP-TV-Z]{26}$' }), 'Required')],
     responses: { 200: json('common.action-list-result@1', { type: 'object', required: ['items'], properties: { items: arrayOf(ref('ActionItem')) } }), ...errors([400, 401, 403, 429]) },
+});
+
+// ── The resource index (ADR-048, plan 212) ───────────────────────────────────────────────────
+route('get', '/resources', {
+    operationId: 'listResources', summary: 'AI\'s resource index: every batch as ai.batch metadata', tags: ['batches'], security: SERVICE,
+    description: 'ai.resource.read (first-party service; OpenVibe.Services). A page of common.resource-summary@1 (common.resource-list-result@1): kind ai.batch, the bat_ id, its size as the name, its status as the state, its owner, and an app\'s project_id. Never a prompt, an answer, a model or a price. An unknown kind matches nothing.',
+    parameters: [
+        query('project', str({ pattern: '^prj_[0-9A-HJKMNP-TV-Z]{26}$' })), query('owner', str(), 'usr_ or app_ id, or a service id'),
+        query('kind', str()), query('cursor', str(), 'next_cursor of the previous page'), query('limit', integer({ minimum: 1, maximum: 1000 })),
+    ],
+    responses: { 200: json('common.resource-list-result@1', { type: 'object', required: ['resources', 'next_cursor'], properties: { resources: arrayOf({ type: 'object' }), next_cursor: { type: ['string', 'null'] } } }), ...errors([400, 401, 403]) },
+});
+route('get', '/resources/{ovrn}', {
+    operationId: 'getResource', summary: 'One resource by its OVRN: always 404, since a batch has no OVRN', tags: ['batches'], security: SERVICE,
+    description: 'ai.resource.read. A bat_ id is not a ULID, so no batch carries an OVRN and every name answers 404.',
+    parameters: [path('ovrn', str())],
+    responses: { 404: problem, ...errors([401, 403]) },
 });
 
 // ── People's own controls (2026-11-11) ───────────────────────────────────────────────────────
