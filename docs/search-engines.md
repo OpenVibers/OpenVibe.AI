@@ -195,7 +195,7 @@ address is no proof of what a page shows, and a bare number is no price ("bake a
   `¥30` are some dollar or yen, unless the page's own site is of a country whose currency the sign can mean: `¥` on a
   `.jp` site is yen, `$` on a `.ca` site or a `/en-us/` page of a shop is Canadian or US dollars, when the page names
   no other currency the sign could be (`All prices in USD. $30` on a `.ca` site stays some dollar); the site is the one
-  the link led to, after its redirects, for a page found by the search too; a currency named elsewhere on the page never fills one in, though it rules one
+  the link led to, after its redirects, for a page found by the search too, whose title and words are then that page's own, never the search's title or snippet of the address searched; a currency named elsewhere on the page never fills one in, though it rules one
   out: `$30` on a page in CAD is no US price), a number with its sign (a dash with a space after it, a range such as `10-30`
   or `10 -30`, and a piece of a code such as `TB-30` are neither 30 nor -30, while a spaced em dash after words, or an
   en dash before a currency, is a pause: `Trail Boot — CAD 240` is 240, but after an amount it is a range:
@@ -351,7 +351,7 @@ engine. The page is [openvibe.exchange/search](https://openvibe.exchange/search)
 | `depth` | `instant` (one engine), `fast` (two of different kinds, the default), `standard` (three engines, two rewritten queries, ranked by meaning, the top 3 pages read), `deep` (standard, then a second round for what is missing, 6 pages read) |
 | `output` | `results` (default), `answer` (cited `[n]`, conflicts and changes first), `structured` (JSON shaped by `schema`) |
 | `queries` | up to 5 more queries merged into the same list |
-| `include_domains`, `exclude_domains`, `from`, `freshness`, `limit`, `engines`, `excerpts` | sites, a date, freshness, the list's length, named engines, page reads on or off |
+| `include_domains`, `exclude_domains`, `from`, `freshness`, `limit`, `engines`, `excerpts` | sites (checked again on where a read link led: a result that redirects to an excluded site, or out of the included ones, is left out, `receipt.steps` `redirected_off_domains`), a date, freshness, the list's length, named engines, page reads on or off |
 | `max_cost_usd` | what the search may cost; the hold is the sum of every call's ceiling, capped by it |
 | `stream` | `true`: Server-Sent Events, sources first: `started` (the search id), `results` (stage `first`, `merged`, `second_round`, `read`, each a whole list), `answer` or `structured`, `done` with the receipt, or `error` |
 | `max_time_ms` | 300–120000: nothing new starts after this long; the search answers with what it has (`receipt.stopped: "time"`) |
@@ -362,7 +362,7 @@ engine. The page is [openvibe.exchange/search](https://openvibe.exchange/search)
 | `own_index`, `cache` | `false` leaves OpenVibe's own index out, or never answers from memory |
 | `category` | `news`, `tech_news`, `research`, `company`, `people`, `code`, `financial`, `pdf`, `security`, `personal_site`, `podcast`: one more query with the category's words, searches on its sites, its free vertical index (research: OpenAlex; tech_news: Hacker News; security: NVD), and its pages ranked first; Exa is told the category in its own words |
 | `highlights` | `true` or `{ "max_characters": 100–8000 }`: every result gets the passages of its page that answer the query, in page order |
-| `text` | `true` or `{ "max_characters": 200–20000 }`: every read result gets its page text (a read that was redirected also says `final_url`, the page the text is from) |
+| `text` | `true` or `{ "max_characters": 200–20000 }`: every read result gets its page text (a read that was redirected also says `final_url`, the page the text is from, and `final_title`, that page's own title when it has one) |
 | `summary` | `true` or `{ "query", "schema" }`: every read result gets a short summary, or an object shaped by `schema` (one model step) |
 | `include_text`, `exclude_text` | up to 5 phrases each: every result must contain / must not contain them (checked on the page when it was read) |
 | `to` | YYYY-MM-DD: nothing published after it (with `from`, a date range) |

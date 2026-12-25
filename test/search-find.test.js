@@ -264,11 +264,13 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             'https://shop.example.ca/p/trail-boot': ['Trail Boot', 'Trail Boot — CAD 240.'],
             'https://www.trailco.com/p/trail-boot': ['Trail Boot', 'Trail Boot. $30. Ships from Portland, Oregon.'],
             'https://shop.example.ca/p/trail-boot-usd': ['Trail Boot', 'All prices in USD. Trail Boot $30. Ships from Portland, Oregon.'],
+            // The maker's page a catalog's link leads to: the boot is gone, and no price is written on it.
+            'https://www.trailco.com/p/trail-boot-gone': ['Trailco Trail Boot', 'Trail Boot. This item is out of stock.'],
             // A shop's own words that a wall also says: cookies, a privacy screen.
             'https://bakery.example.ca/p/cookies': ['Chocolate Chip Cookies', 'A dozen hand-baked chocolate chip cookies with toasted walnuts cost CAD 24.'],
             'https://shop.example.com/p/privacy-screen': ['Privacy Screen Protector', 'Privacy screen protector for the phone. Two in a box.'],
         };
-        const MOVED = { 'https://trail.example.ca/go/boot': 'https://www.trailco.com/p/trail-boot', 'https://boots.example.ca/r/trail-boot': 'https://www.trailco.com/p/trail-boot' };
+        const MOVED = { 'https://trail.example.ca/go/boot': 'https://www.trailco.com/p/trail-boot', 'https://boots.example.ca/r/trail-boot': 'https://www.trailco.com/p/trail-boot', 'https://catalog.example.com/r/trail-boot': 'https://www.trailco.com/p/trail-boot-gone' };
         const unsearched = (l) => l.includes('instagram') || l.includes('example.jp') || l.includes('google') || l.includes('trail') || l.includes('bakery') || l.includes('privacy');
         let searchMoved = false;   // the search finds only a .ca address that redirects to the US shop
         const searched = [], steps = [];
@@ -278,6 +280,7 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
             const u = new URL(url), at = `${u.origin}${u.pathname}`;
             if (u.hostname === 'api.search.brave.com') {
                 searched.push(u.searchParams.get('q'));
+                if (searchMoved === 'catalog') return json({ web: { results: [{ title: 'Trail Boot USD 30', url: 'https://catalog.example.com/r/trail-boot', description: 'Trail Boot. USD 30.' }] } });
                 if (searchMoved) return json({ web: { results: [{ title: 'Trail Boot', url: 'https://boots.example.ca/r/trail-boot', description: 'Trail Boot. $30.' }] } });
                 return json({ web: { results: Object.entries(RECORDED).filter(([l]) => !unsearched(l)).map(([link, [title, body]]) => ({ title, url: link, description: body.slice(0, 200) })) } });
             }
@@ -346,6 +349,34 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         assert.deepEqual([searchedMoved.sources.map((x) => x.url), searchedPrice && searchedPrice.value, searchedPrice && searchedPrice.unknown],
             [['https://www.trailco.com/p/trail-boot'], { amount: 30, currency: null }, ['currency']], JSON.stringify([searchedMoved.sources, searchedMoved.things]));
         ok('the page\'s address is where the link led, given or searched, and a currency the page names comes before its site\'s country');
+
+        // The search's title and snippet are of the address searched: a catalog's "Trail Boot USD 30" that leads to the maker's
+        // page saying only "out of stock" is no price on the maker's page, and the source is titled as that page titles itself.
+        searchMoved = 'catalog'; trailPrice = 'USD 30';
+        const catalog = await s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release', official_domains: ['trailco.com'] });
+        const catalogPrices = catalog.things.flatMap((t) => t.facts.filter((f) => f.field === 'price'));
+        assert.deepEqual([catalog.sources.map((x) => [x.url, x.title]), catalogPrices], [[['https://www.trailco.com/p/trail-boot-gone', 'Trailco Trail Boot']], []], JSON.stringify([catalog.sources, catalog.things]));
+        // Sent again, and beside the first redirect at once: neither borrows the other's title.
+        searchMoved = 'catalog';
+        const [catalogAgain] = await Promise.all([s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release', official_domains: ['trailco.com'] })]);
+        assert.deepEqual([catalogAgain.sources.map((x) => x.title), catalogAgain.things.flatMap((t) => t.facts.filter((f) => f.field === 'price'))], [['Trailco Trail Boot'], []]);
+        searchMoved = false; trailPrice = '$30';
+        ok('a searched page that redirects keeps its own title and words: the search\'s "USD 30" is not confirmed by the maker\'s page');
+
+        // The caller's domains hold for where the link led: an allowed .ca address that redirects to an excluded shop (or out
+        // of the included sites) is that shop's page, never a source, never read into the facts or the search's results.
+        searchMoved = true;
+        for (const limits of [{ exclude_domains: ['trailco.com'] }, { include_domains: ['example.ca'] }]) {
+            const fenced = await s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release', ...limits });
+            assert.deepEqual([fenced.sources, fenced.things], [[], []], `${JSON.stringify(limits)}: ${JSON.stringify([fenced.sources, fenced.things])}`);
+            const listed = await s12.search('web', { q: 'Trail Boot', depth: 'fast', steps: { pages_read: 1 }, text: true, ...limits });
+            assert.deepEqual(listed.results.map((r) => r.final_url || r.url), [], `${JSON.stringify(limits)}: ${JSON.stringify(listed.results)}`);
+            assert.ok(listed.receipt.steps.some((x) => x.reason === 'redirected_off_domains' && x.left_out === 1), JSON.stringify(listed.receipt));
+        }
+        const open = await s12.search('web', { q: 'Trail Boot', depth: 'fast', steps: { pages_read: 1 }, text: true, exclude_domains: ['other.example'] });
+        assert.deepEqual(open.results.map((r) => [r.url, r.final_url, r.title, r.final_title]), [['https://boots.example.ca/r/trail-boot', 'https://www.trailco.com/p/trail-boot', 'Trail Boot', 'Trail Boot']], 'a redirect to an allowed site stays');
+        searchMoved = false;
+        ok('exclude_domains and include_domains hold for where a read link led, in /v1/find and /v1/search');
 
         // A shop's page that says "cookies" or "privacy" is no wall: its name and price are read, nothing about signing in.
         const cookies = await s12.find({ url: 'https://bakery.example.ca/p/cookies', sources: 0, profile: 'product' });

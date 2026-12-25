@@ -339,7 +339,10 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             // 3. Search, and read the best pages.
             stopIfAsked();
             const found = queries.length ? await part('search', () => search('web', { ...searchBody(v, queries), ...(limit < Infinity ? { max_cost_usd: spare() } : {}) }, { ...ctx, budget: spare(), signal })) : null;
-            for (const r of (found && found.results) || []) if (pool.length < v.sources + (given ? 1 : 0)) add({ ...r, url: r.final_url || r.url, text: r.text || r.excerpt || r.snippet });   // a read page is where its link led, as the link given is
+            // A read page is where its link led, as the link given is: its own title and text then, never the search's title,
+            // snippet or date, which are of the address searched ("Trail Boot USD 30" is no word of a page that says "out of stock").
+            for (const r of (found && found.results) || []) if (pool.length < v.sources + (given ? 1 : 0))
+                add(r.final_url ? { ...r, url: r.final_url, title: r.final_title || '', published: null, text: r.text || r.excerpt || '' } : { ...r, text: r.text || r.excerpt || r.snippet });
 
             // 4. The facts, each with the pages that give it.
             const json = pool.length ? await step('facts', {
