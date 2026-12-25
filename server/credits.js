@@ -554,20 +554,19 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
         return { input_tokens: Math.max(0, whole - cached - cacheWrite), cached_read_tokens: cached, cache_write_tokens: cacheWrite, output_tokens: Math.max(0, Math.trunc(Number(usage.output) || 0)) };
     }
 
-    /** Build the exact Billing body once. No writes and no remote settle during terminal-state preparation. */
+    /**
+     * The settle this answer owes, worked out once without telling Billing (no writes and no remote call while a
+     * terminal state is being prepared): null when there is nothing to settle, { exceeded } when a batch's route
+     * cost more than the customer was charged (the hold is released at delivery instead), otherwise the body with
+     * its run binding and the seller earnings it pays.
+     */
     async function prepareSettlement({ usage = {}, supplyCostUsd = 0, attempts = [] } = {}) {
         if (s.prepared) return s.prepared;
         if (!s.holdId || s.settled || s.released) return null;
         if (s.pending) await s.pending;
         if (s.costCheck) {
             const check = await s.costCheck({ usage: usageOf(usage), retail: s.retail, retailBase: s.retailBase, provider: s.answeredProvider, model: s.answeredModel, supplyCostUsd });
-            if (check && check.ok === false) {
-                await release();
-                const err = new Error(check.reason || 'the route cost more than the customer was charged');
-                err.code = 'batch.cost_exceeded';
-                err.status = 409;
-                throw err;
-            }
+            if (check && check.ok === false) { s.prepared = { exceeded: check.reason || 'the route cost more than the customer was charged' }; return s.prepared; }
         }
         let supply = 0n;
         if (Number.isFinite(supplyCostUsd) && supplyCostUsd > 0) {
@@ -595,21 +594,56 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
         return s.prepared;
     }
 
-    // In a run this is called in the same DB transaction as its terminal state. Failure to persist is not success.
-    async function stageSettlement(prepared) {
-        if (!prepared) return;
+    /**
+     * Write a prepared settle as owed, in the caller's transaction (a run calls it in the transaction of its terminal
+     * state): the seller earnings it pays and the queued row commit with the run, so a worker that stops before
+     * Billing hears of it (or Billing's answer is lost) leaves the same body and key for the outbox to deliver, never
+     * a run that is finished and unpaid. Failure to persist is not success. durable: a batch answer's settle must be
+     * kept, so a service with no queue refuses it.
+     */
+    async function stageSettlement(prepared, { durable = false } = {}) {
+        if (!prepared || !prepared.body || !s.holdId || s.settled || s.released) return null;
         for (const earning of prepared.earnings || []) await earning.persist();
-        if (manager.enqueueSettle) await manager.enqueueSettle(prepared);
-        else if (prepared.earnings && prepared.earnings.length) throw new Error('seller settlement requires a durable queue');
+        if (manager.enqueueSettle) {
+            const key = await manager.enqueueSettle(prepared);
+            s.owed = key || prepared.body.idempotency_key;
+            return s.owed;
+        }
+        if (durable) throw new AiError(503, 'billing.unavailable', 'Billing is not configured on this service, so a settle cannot be kept');
+        if (prepared.earnings && prepared.earnings.length) throw new Error('seller settlement requires a durable queue');
+        return null;
     }
 
+    /** A batch answer's owed settle: staged, and kept (a service with no queue refuses it). */
+    function owe(prepared) { return stageSettlement(prepared, { durable: true }); }
+
+    /**
+     * Tell Billing a prepared settle, after the transaction that staged it committed. A staged settle is delivered
+     * through its queued row (the row is closed and the run's community earnings promoted together); an unstaged one
+     * is sent directly. A batch whose route cost more than the customer was charged releases its hold instead.
+     */
     async function deliverSettlement(prepared) {
         if (!prepared || s.settled || s.released) return null;
+        if (prepared.exceeded) {
+            await release();
+            const err = new Error(prepared.exceeded);
+            err.code = 'batch.cost_exceeded';
+            err.status = 409;
+            throw err;
+        }
         s.settled = true;
         try {
-            const receipt = manager.deliverSettle
-                ? await manager.deliverSettle(prepared.body.idempotency_key)
-                : await manager.settle(s.holdId, prepared.body, s.requestId);
+            let receipt;
+            if (s.owed && manager.deliverSettle) receipt = await manager.deliverSettle(s.owed);
+            else {
+                receipt = await manager.settle(s.holdId, prepared.body, s.requestId);
+                // An owed settle Billing took at once: its queued row is closed (Billing's own key makes a second
+                // delivery harmless; closing it saves one).
+                if (s.owed && manager.settleSent) {
+                    try { await manager.settleSent(s.owed); }
+                    catch (merr) { manager.log.warn(`[credits] settle ${settleKey} was taken; its queued row stays for the outbox: ${merr && merr.message}`); }
+                }
+            }
             if (receipt && /^[0-9]+$/.test(String(receipt.charge_nano_usd))) s.chargedNano = BigInt(receipt.charge_nano_usd);
             return receipt;
         } catch (err) {
@@ -618,11 +652,13 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
         }
     }
 
-    async function settle(input) {
-        if (s.settled || s.released) return null;
-        const prepared = await prepareSettlement(input);
-        await stageSettlement(prepared);
-        return deliverSettlement(prepared);
+    /** One settle, with the four token counts, the answering card, the supply cost and the attempts. */
+    async function settle(args = {}, { prepared = null } = {}) {
+        if (!s.holdId || s.settled || s.released) return null;
+        const p = prepared || await prepareSettlement(args);
+        if (!p) return null;
+        if (!p.exceeded && !s.owed) await stageSettlement(p);
+        return deliverSettlement(p);
     }
 
     /** Release a hold whose request never produced a token; harmless when no hold was ever made. */
@@ -638,9 +674,12 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
     }
 
     return {
-        onRoute, holdRoute, observe, settle, prepareSettlement, stageSettlement, deliverSettlement, release, projectedNano, usageOf, requestId: s.requestId,
+        onRoute, holdRoute, observe, settle, prepareSettlement, prepareSettle: prepareSettlement, stageSettlement, owe, deliverSettlement, release, projectedNano, usageOf, requestId: s.requestId,
         get holdId() { return s.holdId; }, get heldNano() { return s.heldNano; }, get retail() { return s.retail; },
         get plannedNano() { return tracked ? spentNano() : null; },
+        // What the settle charges when max_cost_usd clamped a step's charge (null when nothing was clamped): the run then
+        // reports that charged amount, not its measured price above the cap.
+        get cappedNano() { return tracked && finished.some((part) => part.nano < part.charged) ? spentNano() : null; },
         get chargedNano() { return s.chargedNano ?? null; },
         get streamedChars() { return s.streamedChars; }, get settled() { return s.settled; }, get released() { return s.released; },
         get inputTokens() { return s.inputTokens; }, get payer() { return s.payer; },
@@ -741,6 +780,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
         },
         enqueueSettle: settlements ? (row) => settlements.enqueue(row) : null,
         deliverSettle: settlements ? (id) => settlements.deliver(id) : null,
+        settleSent: settlements ? (id) => settlements.markSent(id) : null,
         drainSettlements: settlements ? (opts) => settlements.runOnce(opts) : async () => ({ skipped: 'disabled' }),
         reconcileSettlements: settlements ? (opts) => settlements.reconcile(opts) : async () => ({ skipped: 'disabled' }),
         pendingSettlements: settlements ? () => settlements.pending() : async () => [],

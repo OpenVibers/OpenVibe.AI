@@ -44,6 +44,8 @@ const CANCELLED_REASON = 'The batch was cancelled before this prompt ran. You we
 const SENT_REASON = 'Already sent to the provider: it finishes and is charged.';
 // How many runs left running by earlier passes one pass checks before it takes the next prompt.
 const CHECKS_PER_PASS = 20;
+/** The refusals of a routing preset (server/runs.js): that route may not take the prompt, another may. */
+const PRESET_REFUSALS = new Set(['policy.privacy_unavailable', 'policy.preset_excluded']);
 // A prompt in flight: 'running' (being sent, or its run runs), or waiting again with a run already made.
 const IN_FLIGHT = "(status = 'running' OR (run_id IS NOT NULL AND status = 'waiting'))";
 
@@ -626,15 +628,18 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 const bi = totalCost(b);
                 return ai < bi ? -1 : ai > bi ? 1 : 0;
             });
+            // (d) A provider's own batch API: the item waits for the provider's answer instead of being answered
+            // now. The batcher writes the answer onto the run and the run finishes as usual. One the owner's routing
+            // preset keeps out (a key's strict privacy, say) was given nothing: the next route is tried.
+            while (routes.length && routes[0].source === 'native-batch' && batcher) {
+                const route = routes[0];
+                const res = await enqueueNative(batch, item, route, capacity.charge, model, routeReason(route));
+                if (!res.ok && PRESET_REFUSALS.has(res.code) && !res.gone) { routes.shift(); continue; }
+                return { batch: batch.id, item: item.idx, route: route.source, queued: res.ok, error: res.code };
+            }
             if (routes.length) {
                 const route = routes[0];
                 const reason = routeReason(route);
-                // (d) A provider's own batch API: the item waits for the provider's answer instead of being
-                // answered now. The batcher writes the answer onto the run and the run finishes as usual.
-                if (route.source === 'native-batch' && batcher) {
-                    const res = await enqueueNative(batch, item, route, capacity.charge, model, reason);
-                    return { batch: batch.id, item: item.idx, route: route.source, queued: res.ok, error: res.code };
-                }
                 const res = await runItem(batch, item, route, capacity.charge, false, reason);
                 // runItem wrote the outcome: a run still running stays with its item, a refused route waits,
                 // and a failed run stays failed (the batch closes when nothing else is left).

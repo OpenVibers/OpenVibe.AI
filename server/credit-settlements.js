@@ -210,12 +210,24 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
         return out;
     }
 
+    /**
+     * A settle written as owed before it was sent (a batch answer's settle commits with its run) was delivered
+     * at once: the queued row is closed, so the loop never sends it again. A row already settled by the loop, or
+     * held for review, is left as it is. Its reconciled_at stays empty: reconcile() replays it against Billing's
+     * receipt, so the run's community earnings are still promoted.
+     */
+    async function markSent(id) {
+        if (!id) return null;
+        await db.prepare("UPDATE credit_settle_queue SET status = 'sent', last_error = NULL, updated_at = ?::timestamptz WHERE id = ? AND status = 'queued'").run(iso(clock.now()), id);
+        return id;
+    }
+
     /** The queued rows, for the operator and the tests (no body: it carries ids, not text). */
     async function pending() {
         return db.prepare('SELECT id, hold_id, request_id, run_id, status, tries, next_at, last_error FROM credit_settle_queue ORDER BY created_at, id').all();
     }
 
-    return { enqueue, deliver, runOnce, reconcile, start, stop, pending };
+    return { enqueue, deliver, markSent, runOnce, reconcile, start, stop, pending };
 }
 
 module.exports = { createCreditSettlements };
