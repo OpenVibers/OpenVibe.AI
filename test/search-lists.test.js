@@ -41,8 +41,11 @@ const MAKERS = [
         return Object.defineProperty({ results }, CHARGE, { value: body.free_only ? 0 : 0.002 });
     } };
     const prompts = [];
+    let gate = null;   // { on: schemaName, reached, wait }: that model step waits until the test lets it go
+    const pause = (on) => { let reached, go; const r = new Promise((y) => { reached = y; }); const w = new Promise((y) => { go = y; }); gate = { on, reached, wait: w }; return { reached: r, go }; };
     const llm = { call: async (req) => {
         prompts.push(req);
+        if (gate && gate.on === req.schemaName) { const g = gate; gate = null; g.reached(); await g.wait; }
         if (req.schemaName === 'list_queries') return { json: { queries: ['lantern workshop Lisbon', 'Lisbon lantern makers directory'] }, cost_usd: 0.0005 };
         if (req.schemaName === 'list_candidates') return { json: { candidates: [...MAKERS.map((m) => ({ name: m.name, url: m.url, source: 1 })), { name: 'alfama  lanterns', source: 1 }] }, cost_usd: 0.001 };
         if (req.schemaName === 'list_item') {
@@ -111,6 +114,46 @@ const MAKERS = [
         await assert.rejects(() => lists.get('usr_01JAB2C3D4E5F6G7H8J9K0MNPR', made1.id), /no list/);
         assert.deepEqual(await lists.remove(OWNER, made1.id), { id: made1.id, removed: true });
         ok('a person\'s list is free engines only; cancel stops it; a list is its owner\'s alone');
+
+        // Cancelled while discovering: the step that was running when the person cancelled stops there, the list
+        // stays cancelled, no second hold is taken, and the key pays what the list cost, once.
+        const key2 = await keys.create(OWNER, { name: 'Cancel', monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 600000).toISOString() });
+        const usageOf = async (k) => ({ ...(await dbh.db.prepare('SELECT spent,reserved FROM exchange_key_months WHERE key_id = ?').get(k)),
+            holds: Number((await dbh.db.prepare('SELECT count(*)::int AS n FROM exchange_key_usage WHERE key_id = ?').get(k)).n) });
+        const waiting = pause('list_queries');
+        const busy = await lists.create(OWNER, { query: 'lantern makers in Lisbon', criteria: ['Based in Lisbon'], count: 5, max_cost_usd: 0.3 }, { keyId: key2.key.id });
+        const ticking = lists.tick();
+        await waiting.reached;
+        assert.equal((await lists.cancel(OWNER, busy.id)).status, 'cancelled');
+        const searchesBefore = asked.length;
+        waiting.go();
+        await ticking;
+        for (let i = 0; i < 5; i++) await lists.tick();
+        const after = await lists.get(OWNER, busy.id);
+        assert.equal(after.status, 'cancelled', 'the running step did not reopen it');
+        assert.equal(asked.length, searchesBefore, 'nothing searched after the cancel');
+        const u = await usageOf(key2.key.id);
+        assert.equal(u.holds, 1, 'one hold on the key, never a second');
+        assert.equal(Number(u.reserved), 0, 'the hold is released');
+        assert.ok(after.cost_usd > 0 && Math.abs(Number(u.spent) - after.cost_usd) < 1e-9, `the key pays what the list cost, once (${u.spent} / ${after.cost_usd})`);
+        ok('cancelled while discovering: stays cancelled, one hold, the key pays the list\'s cost once');
+
+        // Removed while verifying: the running step stops, and its hold is settled at what was spent.
+        const key3 = await keys.create(OWNER, { name: 'Remove', monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 600000).toISOString() });
+        const gone = await lists.create(OWNER, { query: 'lantern makers in Lisbon', criteria: ['Based in Lisbon'], count: 5, max_cost_usd: 0.3 }, { keyId: key3.key.id });
+        await lists.tick();
+        assert.equal((await lists.get(OWNER, gone.id)).status, 'verifying');
+        const spentSoFar = Number((await dbh.db.prepare('SELECT cost_usd FROM search_lists WHERE id = ?').get(gone.id)).cost_usd);
+        const checking = pause('list_item');
+        const ticking2 = lists.tick();
+        await checking.reached;
+        await lists.remove(OWNER, gone.id);
+        checking.go();
+        await ticking2;
+        const u3 = await usageOf(key3.key.id);
+        assert.equal(Number(u3.reserved), 0, 'a removed list\'s hold is released');
+        assert.ok(Number(u3.spent) >= spentSoFar && Number(u3.spent) > 0 && Number(u3.spent) < 0.3, `the key pays what was spent (${u3.spent})`);
+        ok('removed while verifying: the step stops and the hold is settled at what was spent');
     } finally { await dbh.close(); }
     console.log(`search lists: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

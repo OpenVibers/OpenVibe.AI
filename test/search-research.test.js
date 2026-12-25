@@ -29,13 +29,18 @@ const PAGES = {
 
     const dbh = await testDb();
     const asked = [], prompts = [];
+    let gate = null;   // { on, reached, wait }: that model step (or search) waits until the test lets it go
+    const pause = (on) => { let reached, go; const r = new Promise((y) => { reached = y; }); const w = new Promise((y) => { go = y; }); gate = { on, reached, wait: w }; return { reached: r, go }; };
+    const hold = async (name) => { if (gate && gate.on === name) { const g = gate; gate = null; g.reached(); await g.wait; } };
     const search = { search: async (kind, body) => {
         asked.push(body);
+        await hold('search');
         const p = PAGES[body.q] || { text: null, cites: [] };
         return Object.defineProperty({ results: p.cites.map(([title, url]) => ({ title, url })), answer: p.text ? { text: p.text, citations: p.cites.map(([title, url], i) => ({ n: i + 1, title, url })) } : null }, CHARGE, { value: body.free_only ? 0 : 0.003 });
     } };
     const llm = { call: async (req) => {
         prompts.push(req);
+        await hold(req.schemaName);
         if (req.schemaName === 'research_plan') return { json: { questions: ['lantern makers Lisbon', 'lantern prices Lisbon'] }, cost_usd: 0.0004 };
         if (req.schemaName === 'research_gaps') return { json: { questions: ['lantern workshop visits', 'lantern makers Lisbon'] }, cost_usd: 0.0004 };
         if (req.schemaName === 'research_report') {
@@ -92,6 +97,32 @@ const PAGES = {
         await assert.rejects(() => research.get('usr_01JAB2C3D4E5F6G7H8J9K0MNPR', run.id), /no research run/);
         assert.equal((await research.list(OWNER)).data.length, 3);
         ok('events from any point; cancel stops a run; a run is its owner\'s alone');
+
+        // Cancelled while planning, and while searching: the step that was running stops there, the run stays
+        // cancelled, no second hold is taken, and the key pays what the run cost, once.
+        for (const on of ['research_plan', 'search']) {
+            const key = await keys.create(OWNER, { name: `Cancel ${on}`, monthly_cap_usd: 1, allowed_models: ['openvibe'], expires_at: new Date(Date.now() + 600000).toISOString() });
+            const waiting = pause(on);
+            const busy = await research.create(OWNER, { instructions: 'Where can I buy a hand-made lantern in Lisbon?', effort: 'medium' }, { keyId: key.key.id });
+            const ticking = (async () => { while ((await research.get(OWNER, busy.id)).status !== 'cancelled' && gate) await research.tick(); })();
+            await waiting.reached;
+            assert.equal((await research.cancel(OWNER, busy.id)).status, 'cancelled');
+            const before = [asked.length, prompts.length];
+            waiting.go();
+            await ticking;
+            for (let i = 0; i < 6; i++) await research.tick();
+            const after = await research.get(OWNER, busy.id);
+            assert.equal(after.status, 'cancelled', `${on}: the running step did not reopen it`);
+            assert.equal(after.events.filter((e) => e.type === 'cancelled').length, 1);
+            assert.equal(after.events[after.events.length - 1].type, 'cancelled', `${on}: no step's event after the cancel`);
+            assert.deepEqual([asked.length, prompts.length], before, `${on}: nothing searched or asked after the cancel`);
+            const u = await dbh.db.prepare('SELECT spent,reserved FROM exchange_key_months WHERE key_id = ?').get(key.key.id);
+            const n = Number((await dbh.db.prepare('SELECT count(*)::int AS n FROM exchange_key_usage WHERE key_id = ?').get(key.key.id)).n);
+            assert.equal(n, 1, `${on}: one hold on the key, never a second`);
+            assert.equal(Number(u.reserved), 0, `${on}: the hold is released`);
+            assert.ok(after.cost_usd > 0 && Math.abs(Number(u.spent) - after.cost_usd) < 1e-9, `${on}: the key pays what the run cost, once (${u.spent} / ${after.cost_usd})`);
+        }
+        ok('cancelled while planning or searching: stays cancelled, one hold, the key pays the run\'s cost once');
     } finally { await dbh.close(); }
     console.log(`search research: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });
