@@ -106,6 +106,11 @@ const tier = require('../policy/tier');
 async function policyAllows(registry, provider, modelId, policy = 'standard') {
     if (!provider) return false;
     const row = modelId ? await registry.getModel(provider.key, modelId) : null;
+    return offerPolicyAllows(provider, row, policy);
+}
+/** policyAllows for a model row the caller already has. */
+function offerPolicyAllows(provider, row, policy = 'standard') {
+    if (!provider) return false;
     const offerUncensored = tier.offerIsUncensored(provider, row);
     return policy === 'uncensored' ? offerUncensored : !offerUncensored;
 }
@@ -327,6 +332,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (holder.limit) { probesInFlight.delete(holder.limit); holder.limit = null; }
     }
     let localActive = 0;
+    // Who held the shared local model, and (AI_LOCAL_LLM_CALLER_BUDGETS) how much each caller may (plan new 243).
+    // The budget is decided when the slot is claimed (handed over from the queue too), counting the caller's settled time
+    // and its calls still holding the slot; budgeted callers' time is kept in ai_local_model_usage across restarts.
+    const localShare = require('../budget/local-share').createLocalShare({ budgets: config.localLlm && config.localLlm.callerBudgets,
+        windowSeconds: config.localLlm && config.localLlm.budgetWindowSeconds, now: () => clock.now(), db, log });
     // Work only the local model may do waits its turn (2026-12-06): private data has nowhere else to go, and another model's vectors cannot be
     // compared with the stored ones. While Search embedded its backlog, every private request was refused within half a second.
     // First come, first served, a few at most; everything else still goes on to the next offer at once.
@@ -545,6 +555,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             return {
                 id: offerId(p.key, model), provider: p.key, model,
                 exactId: artifact ? artifact.id : null,
+                // The declared build: the exact id's level, else metadata.quant, else the price book's
+                // metadata.quantization (server/pricebook/propose.js), so a listed Q4 offer is penalized too.
+                quant: (artifact && artifact.quant) || (row && row.metadata && (row.metadata.quant || row.metadata.quantization)) || null,
+                contextWindow: row && row.context_window != null ? Number(row.context_window) : null,
                 access: modelCatalog.accessOf(p),
                 free: isFreeProvider(p),
                 retail: row ? modelCatalog.retailRate(row, p) : null,
@@ -1031,6 +1045,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const p = await registry.getProvider(providerKey);
         if (!p || isFreeProvider(p)) return null;
         const row = model ? await registry.getModel(providerKey, model) : null;
+        return cardsOf(p, row, model, { supply });
+    }
+    /** rateCardsFor for a provider record and model row the caller already has. */
+    function cardsOf(p, row, model, { supply = false } = {}) {
+        if (!p || isFreeProvider(p)) return null;
+        const providerKey = p.key;
         const markup = supply ? 0 : (Number(p.metadata && p.metadata.markup_percent) || 0);
         const override = !supply && row && row.metadata && row.metadata.owner_override && row.metadata.owner_override.cost;
         const baseCost = row ? { ...row.cost, ...(override || {}) } : null;
@@ -1178,7 +1198,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * One that ended with no count (the caller left, it took too long, the line broke) may still be billed: `unresolved`,
      * with what it had read as the estimate; a spend cap books the most it could cost instead (providers/spend-cap.js).
      */
-    async function failedSpend(ctx, { p, c, model, sent, answered, err, earlier = null }) {
+    async function failedSpend(ctx, { p, c, model, sent, answered, err, earlier = null, capped = false }) {
         try {
             if (!p || isFreeProvider(p)) return;
             const told = answered && answered.usage && (answered.usage.input || answered.usage.output || answered.usage.reasoning) ? answered.usage : null;
@@ -1186,7 +1206,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const read = Array.isArray(sent.input) ? sent.input.join(' ') : `${(sent.system || []).map((x) => x.text).join('')}${JSON.stringify(sent.messages || [])}`;
             const usage = told || usageParser.addUsage(err && err.usageSoFar, unresolved ? { input: tokensAbout(read) + (sent.image ? 1000 : 0), output: 0, cached: 0 } : null);
             if (!usage) return;
-            const priced = await costOnTier({ providerKey: c.provider, model: (answered && answered.model) || model, usage, tier: 'standard', p });
+            // Under a hard limit (capped) the attempt is priced on the offer's own card, the one its limit was worked out on.
+            const priced = await costOnTier({ providerKey: c.provider, model: (!capped && answered && answered.model) || model, usage, tier: 'standard', p });
             // The adapter's earlier call on another model (it asked again with more room, providers/gemini.js): billed
             // too, at the model that ran it.
             const before = earlier ? await costOnTier({ providerKey: c.provider, model: (typeof earlier.model === 'string' && earlier.model) || model, usage: earlier, tier: 'standard', p }) : null;
@@ -1778,6 +1799,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return { order, explain, placement: result, rateCards: rest.rateCards || [], states: rest.states || [] };   // placement: the platform.placement-result@1 explain is built from (pool routes)
     }
 
+    /** describeCandidate for a provider record and model row the caller already has (priceFor: rateCardsFor's cards). */
+    function knownCandidate(c, { row = null, record = null }) {
+        const model = c.model || (record && record.default_model) || null;
+        const cards = cardsOf(record, row, model);
+        const prices = cards ? rates.pricesOf(cards) : { in: 0, out: 0 };
+        return { provider: c.provider, model, caps: capabilitiesOf(row, record), row, record, priceIn: Number(prices.in) || 0, priceOut: Number(prices.out) || 0 };
+    }
+
     /**
      * What the catalogue knows about one candidate (L36 Y7): its capabilities, its prices, its strength tier.
      */
@@ -1789,6 +1818,56 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const caps = capabilitiesOf(row, p);
         const prices = await priceFor(c.provider, model);
         return { provider: c.provider, model, caps, row, record: p, priceIn: Number(prices.in) || 0, priceOut: Number(prices.out) || 0 };
+    }
+
+    /**
+     * The facts a compatible run's provider policy is judged on, for one route and operation: the catalogue's prices,
+     * the provider's declared data policy, the measured latency and throughput (createProviderMetrics) and, for the
+     * quality and value sorts, Bench's event-fed rating. The prices are the billed ones: the retail card a Balance
+     * charge is settled on (modelCatalog.retailRate: the owner's override and the provider's margin), never the supply
+     * cost, so a max_price ceiling holds against what the caller pays (12-22: a $1.50/M ceiling admitted an offer billed
+     * at $2/M on $1/M supply). An offer with no card has no known price. → async (candidate, known?) => facts. Dispatch and the routing
+     * preview both call it, so a preview judges a sort on the same stored evidence a run does (12-22: the preview had
+     * no measurements and excluded every offer under latency, quality or value). `known` ({ row, record }) skips the
+     * registry read when the caller already has the rows. Reads only.
+     */
+    async function compatFacts({ route, operation, sort }) {
+        const ratingEvidence = require('../bench/evidence');
+        let ratings = [];
+        if (bench && ['quality', 'value'].includes(sort)) {
+            // Messages shares completion ratings; this is a provider method, not a public capability.
+            const ratingOperation = operation === 'messages' ? 'complete' : operation;
+            const ratingRoute = operation === 'messages' ? { ...route, capability: ratingOperation } : route;
+            for (const kind of bench.kindCandidates(ratingRoute, ratingOperation)) {
+                ratings = await bench.list(kind, bench.categoryFor(route));
+                if (ratings.length) break;
+            }
+        }
+        const metricsStore = createProviderMetrics({ db, clock });
+        return async (c, known = null) => {
+            const d = known ? { row: known.row || null, record: known.record || null } : await describeCandidate(c);
+            const privacy = exchangePrivacy.dataPolicyOf(d.record) || {};
+            const metrics = await metricsStore.get(c.provider, c.model);
+            // Report's board pages read Bench. Use the same event-fed ratings, never a declared tier.
+            const rating = ratings.find(row => ratingEvidence.usable(row) && (
+                ratingEvidence.matchesOffer(row, c) || ratingEvidence.matchesOffer(row, {
+                    ...c, model: require('../exchange/catalog').canonicalOf(d.row, d.record),
+                })
+            ));
+            const card = d.row ? modelCatalog.retailRate(d.row, d.record) : null;
+            const usd = (nano) => (nano == null ? null : Number(nano) / 1e9);
+            // The run is metered on rateCardsFor's cards (publishUsage, the run's cost_usd an Exchange key settles on),
+            // which take the row's price only when it names an input rate and otherwise AI_PRICING_JSON or the flat
+            // rates. A side is held at the higher of the two cards, so a ceiling holds against either charge (12-23: a
+            // row with only out_per_mtok 1 passed a $1/M completion ceiling and was metered at the $15/M flat rate).
+            // A side the Balance card does not price stays unknown, as before.
+            const metered = d.record ? cardsOf(d.record, d.row, c.model) : null;
+            const billed = (retail, side) => (retail == null ? null
+                : metered ? Math.max(retail, Number(metered[side].unit_price_usd) || 0) : retail);
+            return { priceIn: billed(usd(card?.input_nano_usd_per_m), 'in'), priceOut: billed(usd(card?.output_nano_usd_per_m), 'out'), training: privacy.training,
+                retention: privacy.retention, latency: metrics?.ttft_ms, throughput: metrics?.decode_tps,
+                quality: rating ? Number(rating.rating) : null };
+        };
     }
 
     /**
@@ -1806,8 +1885,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * catalogue's tier, its quantization, the region it runs in and its privacy class. Everything is read from the
      * catalogue, the rate cards and the provider's own record: nothing is guessed.
      */
-    async function constraintFacts(c) {
-        const d = await describeCandidate(c);
+    // `known` ({ row, record }): the rows the routing preview already has, described as describeCandidate does without
+    // reading the registry again, so its routing preset and data policy are judged on the facts a run judges them on.
+    async function constraintFacts(c, known = null) {
+        const d = known ? knownCandidate(c, known) : await describeCandidate(c);
         const meta = (d.row && d.row.metadata) || {};
         const artifact = d.row ? modelCatalog.artifactOf(d.row, d.record) : null;
         const declared = exchangePrivacy.dataPolicyOf(d.record);
@@ -1910,15 +1991,42 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return 'circuit_open';
     }
 
+    /**
+     * Why an offer cannot be dispatched from what the records say alone (no health, rate or probe state). skipReason
+     * starts with it, and the routing preview drops the offers it names (12-22: the preview listed a model sync had
+     * marked gone, which every run skips).
+     */
+    function recordSkipReason(p, row) {
+        if (p.status !== 'active') return 'disabled';
+        if (row?.metadata?.missing_since) return 'model_gone';
+        if (row && row.status !== 'active') return 'model_disabled';
+        if (p.auth_mode !== 'none' && !credentialNotRequired(p) && !providerSecret(p, env)) return 'no_credentials';
+        return null;
+    }
+
+    /**
+     * Why a compatible run would skip an offer before any live state is read, for the caller ctx describes: the gates
+     * the run's offer loop applies on the records (appOffered, the content policy, accessOffered), then
+     * recordSkipReason. The routing preview drops what it names, so its empty list and the run's refusal agree (12-22:
+     * the preview listed an uncensored offer a standard run always skips, and called "unavailable" what the run answers
+     * 400 ai.model_unavailable). The payer and free-use gates depend on who pays and stay with the run.
+     */
+    function compatRecordSkip(p, row, ctx = {}) {
+        if (!p) return 'unknown_provider';
+        if (!appOffered(ctx, p)) return 'app_provider_not_allowed';
+        if (!offerPolicyAllows(p, row, ctx.contentPolicy || 'standard')) return 'content_policy';
+        if (!accessOffered(p, ctx)) return 'provider_access';
+        return recordSkipReason(p, row);
+    }
+
     async function skipReason(p, a, features, model = undefined, { readOnly = false, probeHolder = null } = {}) {
         if (!p || !a) return 'unknown_provider';
         if (p.status !== 'active') return 'disabled';
         // Read the current model state even on pinned/default routes: a sync retirement or owner switch
         // must take effect before the next attempt, without requiring the route to be rebuilt.
         const row = model ? await registry.getModel(p.key, model) : null;
-        if (row?.metadata?.missing_since) return 'model_gone';
-        if (row && row.status !== 'active') return 'model_disabled';
-        if (p.auth_mode !== 'none' && !credentialNotRequired(p) && !providerSecret(p, env)) return 'no_credentials';
+        const recorded = recordSkipReason(p, row);
+        if (recorded) return recorded;
         if (features.some(f => !a.supports(f))) return 'unsupported';
         // Its published limit for this minute is used up (Altare's 60 a minute, 30 for each flagship): the next offer.
         if (rateGate.full(p, model)) return 'rate_limited';
@@ -2280,6 +2388,21 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             throw new AiError(400, 'input.invalid', 'a routing plan covers the network router only: not a personal key, own keys, a task choice or community capacity');
         if (ctx.compatRouting && (ctx.credential || ctx.byok || ctx.selfPreferences?.only_my_keys))
             throw new AiError(400, 'input.invalid', 'Provider routing cannot be combined with an explicit credential or only_my_keys');
+        // A caller retrying on another writer names the offers that already wrote for it (ctx.excludeOffers,
+        // 'provider:model', or 'provider:' for every model of a provider). Unlike avoidOffers they are never asked
+        // again: the request goes to another eligible offer or fails with provider.no_other_offer before anything is
+        // spent. A named key or a task choice is a single writer, so it has no other one.
+        const excluded = new Set(Array.isArray(ctx.excludeOffers) ? ctx.excludeOffers.map(String).filter((x) => x.includes(':')) : []);
+        const isExcluded = (provider, ...models) => excluded.size > 0 && (excluded.has(`${provider}:`) || models.some((m) => m && excluded.has(`${provider}:${m}`)));
+        const noOtherOffer = (extra) => new AiError(503, 'provider.no_other_offer', 'no other eligible offer can answer this request', extra);
+        if (excluded.size && !ctx.planOnly && (ctx.credential || (ctx.taskChoice && !ctx.routePin))) throw noOtherOffer();
+        let excludedSkipped = 0;
+        // A caller that owns its own retry (Standard Search's answer) may ask for one provider call (ctx.singleAttempt: no
+        // provider retry, no fallback offer, no second key). An offer its spend cap skips (ctx.onRoute,
+        // providers/spend-cap.js) is not that call: the next offer the cap lets in is. Off unless set.
+        const singleAttempt = ctx.singleAttempt === true;
+        /** The stable id of an offer, 'provider:model' as the router lists it (never the name a provider answers with). */
+        const offerOf = (provider, model) => `${provider}:${model || ''}`;
         if (ctx.taskChoice && !ctx.routePin) return require('../choices/execute').executeChoice({ execute, registry, poolRates: rateCardsFor, maxAttempts: config.providerRetries + 1, route, operation, req, ctx });
         const contentPolicy = ctx.contentPolicy || 'standard';
         const refuseFloor = (r) => new AiError(403, 'policy.floor_refused', r.detail, { rule: r.rule, policy: contentPolicy });
@@ -2372,12 +2495,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         pick = { model: prefer.model, why: 'your own ' + cred.provider + ' key, with the model you asked for' };
                     }
                 }
+                if (isExcluded(cred.provider, pick.model)) {
+                    excludedSkipped += 1;
+                    selfAttempts.push({ key: paidByOf(cred), provider: cred.provider, model: pick.model, why: 'your own key', status: 'skipped', error: 'excluded' });
+                    continue;
+                }
                 const key = paidByOf(cred);
                 try {
                     const out = await executeWithCredential(cred, operation, req, { ...ctx, defaultModel: pick.model });
                     const answer = floorOnResult(operation, out.result);
                     if (answer) throw refuseFloor(answer);
-                    const attempts = [...selfAttempts, { key, provider: cred.provider, model: pick.model, why: pick.why, status: 'ok', error: null }];
+                    const attempts = [...selfAttempts, { key, provider: cred.provider, model: pick.model, offer: offerOf(cred.provider, pick.model), why: pick.why, status: 'ok', error: null }];
                     // L37: the preference was honoured when their own key for that provider answered.
                     if (preferState && prefer.provider && String(cred.provider) === prefer.provider) {
                         preferState.honoured = true;
@@ -2386,7 +2514,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         preferState.why = 'your ' + cred.provider + ' key answered instead: you have no key for the one you asked for';
                     }
                     return {
-                        ...out, fallbackUsed: false,
+                        ...out, offer: offerOf(cred.provider, pick.model), fallbackUsed: false,
                         explain: {
                             objective: 'own-keys', reasons: ['your own keys are tried before the network\'s providers'],
                             paid_by: key, selected: `${cred.provider}/${pick.model}`, candidates: [], attempts,
@@ -2398,7 +2526,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (err && err.code === 'policy.floor_refused') throw err;
                     if (isKeyDayLimit(err) && !dayLimited) dayLimited = err;
                     const detail = String(err && (err.detail || err.message) || err).slice(0, 300);
-                    selfAttempts.push({ key, provider: cred.provider, model: pick.model, why: pick.why, status: 'failed', error: detail });
+                    selfAttempts.push({ key, provider: cred.provider, model: pick.model, offer: offerOf(cred.provider, pick.model), why: pick.why, status: 'failed', error: detail });
+                    // One attempt for a caller that owns the retry: the failure goes back to it, never to another key.
+                    if (singleAttempt) throw new AiError(503, 'provider.unavailable', 'the one attempt asked for did not answer', { tried, explain: { objective: 'own-keys', reasons: ['one attempt: the caller retries'], paid_by: key, selected: null, candidates: [], attempts: selfAttempts } });
                 }
             }
             // A key stopped by the person's own daily limit, and no other key of theirs answered: the request says so
@@ -2416,7 +2546,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // Community placement runs before the catalog pool. A preset with price, privacy, region, or quality
         // rules must use the catalog path so those rules are checked before any offer is called.
         const communityPresetSafe = !ctx.presetPolicy || Object.keys(ctx.presetPolicy).every((key) => key === 'community');
-        if (!ctx.compatRouting && community && ctx.communityOptIn && communityPresetSafe && !ctx.credential && !ctx.byok && !ctx.exact && !ctx.routePin) {
+        if (!ctx.compatRouting && community && ctx.communityOptIn && communityPresetSafe && !ctx.credential && !ctx.byok && !ctx.exact && !ctx.routePin
+            && !excluded.size && !singleAttempt) {
             // Community capacity is a free-tier source only when the allowlist names it: without that, the
             // ordinary network answers and the skip is named in the explain, never silently used.
             if (freeSources && !allowsCommunity(freeSources)) {
@@ -2669,41 +2800,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             }
         }
         if (ctx.compatRouting) {
-            const { select, policyFor } = require('../exchange/compat-routing');
-            const ordered = [];
-            const ratingEvidence = require('../bench/evidence');
-            let ratings = [];
-            if (bench && ['quality', 'value'].includes(ctx.compatRouting.policy.sort)) {
-                // Messages shares completion ratings; this is a provider method, not a public capability.
-                const ratingOperation = operation === 'messages' ? 'complete' : operation;
-                const ratingRoute = operation === 'messages' ? { ...route, capability: ratingOperation } : route;
-                for (const kind of bench.kindCandidates(ratingRoute, ratingOperation)) {
-                    ratings = await bench.list(kind, bench.categoryFor(route));
-                    if (ratings.length) break;
-                }
-            }
-            for (const group of [...new Set(ctx.compatRouting.offers.map(o => o.group))]) {
-                const offers = ctx.compatRouting.offers.filter(o => o.group === group);
-                const variant = offers[0]?.variant;
-                const { policy: requestedPolicy } = policyFor({ model: 'openvibe/auto' + (variant ? ':' + variant : ''), provider: ctx.compatRouting.policy });
-                const groupList = list.filter(c => offers.some(o => o.provider === c.provider && o.model === c.model));
-                const result = await select(groupList, requestedPolicy, async c => {
-                    const d = await describeCandidate(c);
-                    const privacy = exchangePrivacy.dataPolicyOf(d.record) || {};
-                    const metrics = await createProviderMetrics({ db, clock }).get(c.provider, c.model);
-                    // Report's board pages read Bench. Use the same event-fed ratings, never a declared tier.
-                    const rating = ratings.find(row => ratingEvidence.usable(row) && (
-                        ratingEvidence.matchesOffer(row, c) || ratingEvidence.matchesOffer(row, {
-                            ...c, model: require('../exchange/catalog').canonicalOf(d.row, d.record),
-                        })
-                    ));
-                    return { priceIn: d.row?.cost?.in_per_mtok ?? null, priceOut: d.row?.cost?.out_per_mtok ?? null, training: privacy.training,
-                        retention: privacy.retention, latency: metrics?.ttft_ms, throughput: metrics?.decode_tps,
-                        quality: rating ? Number(rating.rating) : null };
-                });
-                ordered.push(...result.allowed);
-                for (const x of result.excluded) explain.candidates.push({ ...x, eligible: false, excluded_reason: x.reason });
-            }
+            const facts = await compatFacts({ route, operation, sort: ctx.compatRouting.policy.sort });
+            const result = await require('../exchange/compat-routing').selectGroups(list, ctx.compatRouting.offers, ctx.compatRouting.policy, facts);
+            const ordered = result.allowed;
+            for (const x of result.excluded) explain.candidates.push({ ...x, eligible: false, excluded_reason: x.reason });
             list = ordered;
             if (!list.length) throw new AiError(503, 'ai.routing_unavailable', 'No provider satisfies the requested routing policy', { explain });
         }
@@ -2747,7 +2847,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             explain.reasons = [`pinned to ${chosen.model ? `${chosen.provider}/${chosen.model}` : chosen.provider} for this run`, ...(explain.reasons || [])];
         }
         // L36 Y7: the fallback chain stops after three providers.
-        const maxAttempts = ordered ? ownerOrder.choices.length : (config.routing && config.routing.maxAttempts) || DEFAULT_MAX_ATTEMPTS;
+        const maxAttempts = singleAttempt ? 1 : ordered ? ownerOrder.choices.length : (config.routing && config.routing.maxAttempts) || DEFAULT_MAX_ATTEMPTS;
         let attemptsMade = 0;
         // BA1: a run that may wait (the 'background' class) looks for capacity that is cheap because it may
         // take minutes: the host's own idle model first, when the route's quality allows it. The provider
@@ -2777,7 +2877,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const next = await adapter(other.provider);
                     const r = next && next.record;
                     if (!r || (freeSources && !allowsProvider(other.provider, r, freeSources))) continue;
+                    // An offer the caller excluded (it already wrote for this request) is never asked: it is no other.
+                    if (isExcluded(other.provider, other.model, other.model || r.default_model)) continue;
                     if (isLocalModel(r) && !localCanServe(route, operation, req)) continue;
+                    // A caller over its local model budget is skipped there (local_budget): that offer cannot take the run.
+                    if (isLocalModel(r) && localShare.enabled) { await localShare.ready(); if (!localShare.would(ctx)) continue; }
                     if (!await skipReason(r, next.adapter, features, other.model || r.default_model || null, { readOnly: true })) return true;
                 }
             } catch (err) { log.warn(`[ai] could not tell whether another offer can answer: ${String(err && err.message || err).slice(0, 160)}`); }
@@ -2796,6 +2900,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // The provider's own traits, checked before the call: a class it does not offer, a person's
             // private data it would train on or retain, or a concurrency cap already reached. Each is a
             // skip with its reason, never an error: the next offer answers.
+            if (isExcluded(c.provider, c.model, model)) {
+                excludedSkipped += 1;
+                tried.push({ provider: c.provider, skipped: 'excluded' });
+                attempts.push({ key: 'openvibe', provider: c.provider, model, offer: offerOf(c.provider, model), why: 'it already wrote for this request', status: 'skipped', error: 'excluded' });
+                continue;
+            }
             const traitRow = p && model ? await registry.getModel(p.key, model) : null;
             if (p && !traits.latencyAllows(p, traitRow, latencyClass, 'standard', { allowLimitedInteractive, allowFlexInteractive })) {
                 statFor(c.provider).skipped++;
@@ -2885,6 +2995,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'unsupported' });
                 continue;
             }
+            // A first look, so a caller already over its budget does not wait in the queue for nothing; the decision
+            // itself is taken again when the slot is claimed (below).
+            if (local && localShare.enabled) await localShare.ready();
+            const share = local ? localShare.admit(ctx) : null;
+            if (share && !share.ok) {
+                statFor(c.provider).skipped++;
+                tried.push({ provider: c.provider, skipped: 'local_budget' });
+                attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: share.why });
+                if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'local_budget' });
+                continue;
+            }
             let holdsLocal = false;
             if (local && localActive >= localLimit && attemptsMade < maxAttempts) {
                 const privateOnly = (!allowPrivateTraining && traits.isPrivateRequest(ctx)) || Boolean(route.constraints && route.constraints.provider_scope === 'local');
@@ -2907,6 +3028,18 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             }
             // L36 Y7: the fallback chain stops after three providers.
             if (attemptsMade >= maxAttempts) break;
+            // The caller's local budget, decided with the claim (no await in between): work that waited for its turn, or
+            // was handed the slot while a sibling still holds the other lane, is counted with that sibling's time.
+            const localClaim = local ? localShare.claim(ctx) : null;
+            if (localClaim && !localClaim.ok) {
+                if (holdsLocal) releaseLocal();
+                statFor(c.provider).skipped++;
+                tried.push({ provider: c.provider, skipped: 'local_budget' });
+                attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: localClaim.why });
+                if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'local_budget' });
+                continue;
+            }
+            const localTicket = localClaim ? localClaim.ticket : null;
             attemptsMade += 1;
             rateGate.take(p, model);
             // Claim the local slot and the provider's concurrency slot synchronously, before any await, so two
@@ -2926,7 +3059,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const room = waiting ? Math.max(latency.timeoutMs(latencyClass), Number(route.timeout_ms) || 0) : 0;
             const cap = (outlast || waiting) ? Math.max(own, Number(route.timeout_ms) || 0, room, operation === 'image' ? 600000 : 0) : (own || 600000);
             const timeoutMs = Math.max(1000, Math.min(req.timeoutMs || route.timeout_ms || own || DEFAULT_PROVIDER_TIMEOUT_MS, cap));
-            const retries = ordered ? 0 : config.providerRetries;
+            const retries = (ordered || singleAttempt) ? 0 : config.providerRetries;
             // An offer measured slow gets a short first answer when a person waits and another model can take the run.
             const firstAnswerMs = personWaits && slowOffers.slow(c.provider, model) && slowOffers.limit() < timeoutMs
                 && await anotherCanAnswer(i) ? slowOffers.limit() : 0;
@@ -2985,8 +3118,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (routed && routed.skip) {
                     statFor(c.provider).skipped++;
                     tried.push({ provider: c.provider, skipped: routed.skip });
-                    attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: routed.skip });
+                    attempts.push({ key: 'openvibe', provider: c.provider, model, offer: offerOf(c.provider, model), why: chosen || 'the router chose it', status: 'skipped', error: routed.skip });
                     if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: routed.skip });
+                    // A skip asked nobody: a caller's one attempt goes to the next offer its cap lets in.
+                    if (singleAttempt) attemptsMade -= 1;
                     continue candidate;
                 }
                 // max_cost_usd, when it binds, comes back as the affordable output cap for this attempt.
@@ -3001,6 +3136,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 // A hard limit (a spend cap, providers/spend-cap.js): the provider is asked for no more tokens than were paid
                 // for, its thinking included, and the adapter adds no room of its own nor asks again with more.
                 if (routed && routed.hard && Number.isSafeInteger(Number(callReq.maxTokens)) && Number(callReq.maxTokens) >= 1) callReq = { ...callReq, hardMaxTokens: Number(callReq.maxTokens) };
+                // The card an attempt is priced on: the model the provider says answered or, under a hard limit, the offer's
+                // own card the limit was worked out on (12-22: a provider answering with a dated name that has no card was
+                // priced at the flat rate, $0.0123 on a $0.010 limit). The receipt still names the model that answered.
+                const pricedModel = (out) => (routed && routed.hard ? model : (out && out.model) || model);
                 // The service tier travels with the request (BA1): a Flex tier is slower and cheaper.
                 if (askedTier === 'flex') callReq = { ...callReq, serviceTier: 'flex' };
                 // OpenRouter's provider routing, from the offer's own settings (only/order/sort, max_price,
@@ -3011,11 +3150,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 let earlierUsage = null;   // the adapter's earlier call on another model, logged by logEarlier
                 // A provider call the adapter measured but did not answer with (its retry failed, or another model
                 // answered the retry): priced at the model that ran it, carried into the run's totals once, and
-                // returned as the fields of its own request row.
-                const measuredRow = async (raw, { answer = null } = {}) => {
+                // returned as the fields of its own request row. priceAs is the card when it is not the model that ran it
+                // (this attempt's own answer under a hard limit: pricedModel); the row still names the model that ran it.
+                const measuredRow = async (raw, { answer = null, priceAs = null } = {}) => {
                     const spent = billedUsage(raw);
                     const ran = typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : model;
-                    const priced = await costOnTier({ providerKey: c.provider, model: ran, usage: raw, tier: tiers.tierOfAnswer(answer, askedTier), p });
+                    const priced = await costOnTier({ providerKey: c.provider, model: priceAs || ran, usage: raw, tier: tiers.tierOfAnswer(answer, askedTier), p });
                     for (const field of ['input', 'output', 'reasoning', 'cached', 'cache_write']) carried[field] += num(raw[field]);
                     carried.cost += Number(priced.cost) || 0;
                     return { model_key: ran, synthetic: Boolean((answer && answer.synthetic) || (a && a.synthetic)), tokens_in: num(spent.input), tokens_out: num(spent.output), tokens_reasoning: num(spent.reasoning),
@@ -3034,6 +3174,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
                     statFor(c.provider).calls += p.kind === 'stub' ? 0 : 1;   // stub counts its own calls
+                    localShare.dispatched(localTicket);   // a call is a request sent to the model, each retry its own
                     // BA1: a Flex attempt for a caller that waits gets only the part of the wait it may use, so a
                     // too-slow tier gives way to the standard one in time (ctx.flexBudgetMs, server/runs.js).
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
@@ -3063,7 +3204,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         // run's totals when a later offer answers. The outcome stays what it was: the next offer is
                         // tried, or (retryEmpty false) the run ends as output.empty.
                         await logEarlier(result);
-                        rejectedUsage = await measuredRow({ ...(result.usage || {}), model: result.model || model }, { answer: result });
+                        rejectedUsage = await measuredRow({ ...(result.usage || {}), model: result.model || model }, { answer: result, priceAs: pricedModel(result) });
                         stopOnEmpty = req.retryEmpty === false;
                         if (floorOut) throw new AiError(403, 'policy.floor_refused', floorOut.detail, { rule: floorOut.rule, policy: contentPolicy });
                         throw new ProviderError('the provider answered with nothing', { code: 'provider.empty' });
@@ -3087,7 +3228,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         ? (Number.isFinite(imagePrice) && imagePrice >= 0
                             ? { cost: imagePrice * (Number(usage.output) || 0), standard: imagePrice * (Number(usage.output) || 0), saved: 0 }
                             : { cost: 0, standard: 0, saved: 0 })
-                        : await costOnTier({ providerKey: c.provider, model: result.model || model, usage: result.usage || usage, tier: ranOn, p });
+                        : await costOnTier({ providerKey: c.provider, model: pricedModel(result), usage: result.usage || usage, tier: ranOn, p });
                     const cost = priced.cost;
                     statFor(c.provider).ok++;
                     await recordSuccess(c.provider, model, { sentAt: started });
@@ -3109,7 +3250,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         preferState.honoured = true;
                         preferState.why = 'the ' + c.provider + ' offer answered, as you asked';
                     }
-                    attempts.push({ key: 'openvibe', provider: c.provider, model: result.model || model, why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: 'ok', error: null });
+                    attempts.push({ key: 'openvibe', provider: c.provider, model: result.model || model, offer: offerOf(c.provider, model), why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: 'ok', error: null });
                     warm.remember(warmSubject(ctx, route), leadingText(req), c.provider, model);
                     explain.attempts = attempts;
                     // The receipt names the model that answered (12-07: local2 was asked for deepseek-flash, a name it has no
@@ -3131,7 +3272,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const carriedAny = carried.input || carried.output || carried.reasoning || carried.cost;
                     const runUsage = carriedAny ? { ...answeredUsage, input: num(answeredUsage.input) + carried.input, output: num(answeredUsage.output) + carried.output,
                         reasoning: num(answeredUsage.reasoning) + carried.reasoning, cached: num(answeredUsage.cached) + carried.cached, cache_write: num(answeredUsage.cache_write) + carried.cache_write } : answeredUsage;
-                    return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage: runUsage, cost: cost + carried.cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
+                    return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, offer: offerOf(c.provider, model), fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage: runUsage, cost: cost + carried.cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
                 } catch (caught) {
                     let err = caught;
                     // Our own first-answer limit ended the attempt (not the caller): a timeout the next model answers past.
@@ -3141,7 +3282,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     }
                     if (quick && err && err.code === 'provider.timeout') slowOffers.note(c.provider, model, Infinity);
                     lastErr = err;
-                    if (sent && typeof ctx.onFailedSpend === 'function') await failedSpend(ctx, { p, c, model, sent, answered, err, earlier: earlierUsage });
+                    if (sent && typeof ctx.onFailedSpend === 'function') await failedSpend(ctx, { p, c, model, sent, answered, err, earlier: earlierUsage, capped: Boolean(routed && routed.hard) });
                     // The adapter's failure after a measured provider call keeps its own error (and the fallback it
                     // allows); only the spend rides along, on this attempt's row: measuredUsage names the model that ran
                     // it, usageSoFar (an answer asked again with more room, providers/usage.js withFirst) ran on this one.
@@ -3194,12 +3335,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     }
                     // A person who waits is not kept on a model that just timed out: the next one answers instead of a retry.
                     if (err && err.code === 'provider.timeout' && (err.firstAnswerCut || await anotherCanAnswer(i))) break;
-                    if (attempt < retries && !insufficientBalance(err) && retryable(err) && !(operation === 'image' && err.code === 'provider.timeout')) { attempt += 1; await sleep(config.retryDelayMs + Math.floor(Math.random() * Math.min(700, config.retryDelayMs)), ctx.signal).catch(() => {}); continue; }
+                    // A retry on the local model is more of the caller's budget: not once it is spent.
+                    if (attempt < retries && !insufficientBalance(err) && retryable(err) && !(operation === 'image' && err.code === 'provider.timeout') && localShare.within(localTicket)) { attempt += 1; await sleep(config.retryDelayMs + Math.floor(Math.random() * Math.min(700, config.retryDelayMs)), ctx.signal).catch(() => {}); continue; }
                     break;
                 }
             }
             } finally {
-                if (local) releaseLocal();
+                if (local) { localShare.settle(localTicket); releaseLocal(); }
                 if (concurrencyCap != null) activeCalls.set(c.provider, Math.max(0, (activeCalls.get(c.provider) || 1) - 1));
             }
             if (lastErr && lastErr.code === 'media.unreadable') unreadable = lastErr;
@@ -3208,7 +3350,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // Our own cut says the offer is slow for a person, not that it is down: no circuit, background runs keep it.
             const failedAs = lastErr && lastErr.firstAnswerCut ? { ...classifyFailure(lastErr), opened: false } : await recordFailure(c.provider, model, lastErr);
             tried.push({ provider: c.provider, error: String(lastErr && lastErr.message || lastErr).slice(0, 200), error_class: failedAs && failedAs.class });
-            attempts.push({ key: 'openvibe', provider: c.provider, model: lastErr && lastErr.model || model, why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: lastErr && lastErr.code === 'provider.timeout' ? 'timeout' : 'failed', error: String(lastErr && lastErr.message || lastErr).slice(0, 300), error_class: failedAs && failedAs.class });
+            attempts.push({ key: 'openvibe', provider: c.provider, model: lastErr && lastErr.model || model, offer: offerOf(c.provider, model), why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: lastErr && lastErr.code === 'provider.timeout' ? 'timeout' : 'failed', error: String(lastErr && lastErr.message || lastErr).slice(0, 300), error_class: failedAs && failedAs.class });
             log.warn(`[ai] ${operation} via ${c.provider}/${model || '-'} failed: ${lastErr && lastErr.message}`);
             } finally { releaseProbe(probeHolder); }
         }
@@ -3241,11 +3383,15 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 : `this run has no payer, so its free allowance may use models up to $${freeCeiling} per 1M output tokens; the model it needs is dearer. Use your own key, or run with your own token so your Balance pays.`;
             throw new AiError(402, 'billing.payer_required', detail, { tried, explain });
         }
+        if (attemptsMade === 0 && excludedSkipped) {
+            explain.reasons = [...(explain.reasons || []), 'every eligible offer already wrote for this request'];
+            throw noOtherOffer({ tried, explain });
+        }
         explain.reasons = [...(explain.reasons || []), 'no provider on this route could answer'];
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };
