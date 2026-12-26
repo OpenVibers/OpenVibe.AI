@@ -22,6 +22,7 @@ const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
 const { parseCostUsd, retailChargeNano } = require('./credits');
 const { CACHE_INPUT, CACHE_KEEP } = require('./workflows/hooks');
+const { uncheckedHook } = require('./workflows/product-unknowns');
 const { preferenceLines } = require('./user-modules');
 const { preferredTarget } = require('./providers/task');
 const latency = require('./latency');
@@ -763,9 +764,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // and another model's answer under the same prompt would silently break the pin. A run that may use the
         // person's own key is never cached either: their key must be used, and the answer is theirs, not the scope's.
         // A community or adult-tier answer cannot be reused by a request without the same policy.
+        // A Deals or Coupons version whose step does not run the unknowns check may have cached an unchecked draft
+        // (the previous release made those entries): it is neither served from nor written to the cache.
         // A workflow may keep some runs out of its cache (hooks.js CACHE_KEEP: a guest's question asked with page text).
         const keep = CACHE_KEEP[wf.key] || null;
-        const scope = taskChoice || options.cache === false || credentialSubject !== null || projectProvider || pinned || selfKeys || communityOptIn || contentPolicy !== 'standard' || advisorPolicy.enabled || !answerCacheOn || (keep && !keep.input(input)) ? null : cache.scopeFor(wf.cache_mode, ctx);
+        const scope = taskChoice || options.cache === false || uncheckedHook(wf) || credentialSubject !== null || projectProvider || pinned || selfKeys || communityOptIn || contentPolicy !== 'standard' || advisorPolicy.enabled || !answerCacheOn || (keep && !keep.input(input)) ? null : cache.scopeFor(wf.cache_mode, ctx);
         let cacheKey = null;
         if (scope) {
             // Some workflows key the cache on less than their whole input (hooks.js CACHE_INPUT: a signed URL's signature).
