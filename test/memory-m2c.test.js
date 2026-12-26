@@ -11,12 +11,36 @@ const http = require('http');
 const { ids } = require('openvibe-contracts');
 const { uncovered } = require('openvibe-sdk/account-data');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
-const { boot, request, suite, seamServer, token, privateKey, ISSUER, trimProviders } = require('./helpers');
+const { boot, request, suite, seamServer, token, privateKey, ISSUER, trimProviders, resetTables } = require('./helpers');
 const { TABLES, EXEMPT } = require('../server/account-data');
 const { sha256 } = require('../server/util');
 const { PROFILE_INTERVAL_MS, PROFILE_ITEMS } = require('../server/memory');
+const { createMemoryJobs } = require('../server/memory/jobs');
 
 const t = suite('memory-m2c');
+let H = null, seam = null, seamState = null, netStub = null;
+let clockNow = Date.now();
+const clock = { now: () => clockNow };
+const sharedLines = [];
+const sharedLog = { log: (...a) => sharedLines.push(a.join(' ')), warn: (...a) => sharedLines.push(a.join(' ')), error: (...a) => sharedLines.push(a.join(' ')) };
+async function resetMemory(h) {
+    const mem = (await h.db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'memory_%'").all()).map((r) => r.tablename);
+    await resetTables(h, [...new Set(['runs', 'requests', 'citations', 'cache_entries', 'usage_daily', 'usage_counters', 'event_outbox', 'usage_sample_outbox', ...mem])]);
+    const left = await h.db.prepare('SELECT count(*)::int AS n FROM memory_items').get();
+    assert.strictEqual(Number(left.n), 0, 'the shared boot starts each case with no memory items');
+    if (seamState) { seamState.chats = 0; seamState.embeds = 0; seamState.chatBodies.length = 0; }
+    sharedLines.length = 0;
+    clockNow = Date.now();
+}
+async function sharedBoot() {
+    if (!H) {
+        const made = await startSeam();
+        seam = made.seam; seamState = made.state;
+        netStub = await startNetworkStub();
+        H = await bootWithSeam({ AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: netStub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' }, seam, { clock, log: sharedLog });
+    }
+    return H;
+}
 const KEY = 'a'.repeat(64);
 const A = 'usr_01JZ0000000000000000000AAA';
 const B = 'usr_01JZ0000000000000000000BBB';
@@ -80,7 +104,7 @@ async function startSeam({ conflict = true } = {}) {
                 usage: { prompt_tokens: 1, total_tokens: 1 },
             };
         }
-        state.chats++;
+        seamState.chats++;
         state.chatBodies.push(body);
         if (body.response_format) {
             return {
@@ -114,9 +138,10 @@ async function bootWithSeam(env = {}, seam, options = {}) {
 }
 
 t.test('two paraphrases become one item with two sources, and the split puts them apart again', async () => {
-    const { seam } = await startSeam();
-    const h = await bootWithSeam({}, seam);
-    try {
+    const h = await sharedBoot();
+    await resetMemory(h);
+    h.config.memoryJobs.enabled = false;
+    {
         const who = userToken(A);
         const first = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [{ text: DARK, source: 'cursor' }] } });
         assert.equal(first.status, 200);
@@ -160,12 +185,13 @@ t.test('two paraphrases become one item with two sources, and the split puts the
         // A service may not split: only the person may.
         const denied = await request(h.base, 'POST', `/api/v1/memory/items/${newer}/split`, { tok: serviceWrite(), body: {} });
         assert.equal(denied.status, 403);
-    } finally { await h.stop(); await seam.close(); }
+    }
 });
 t.test('a conflict is marked, hidden from an agent, and the person settles it', async () => {
-    const { seam, state } = await startSeam({ conflict: true });
-    const h = await bootWithSeam({ AI_MEMORY_JOBS: '1' }, seam);
-    try {
+    const h = await sharedBoot();
+    await resetMemory(h);
+    h.config.memoryJobs.enabled = true;
+    {
         const who = userToken(A);
         const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [
             { text: DARK, source: 'cursor' }, { text: LIGHT, source: 'claude-code' },
@@ -188,7 +214,7 @@ t.test('a conflict is marked, hidden from an agent, and the person settles it', 
         assert.equal(pair[1].conflict_with, pair[0].id);
 
         // The judgement saw the two notes and nothing else.
-        const judged = state.chatBodies.find((b) => b.response_format);
+        const judged = seamState.chatBodies.find((b) => b.response_format);
         assert.ok(judged, 'the cheap tier was asked');
         const prompt = judged.messages.map((m) => m.content).join('\n');
         assert.ok(prompt.includes(DARK) && prompt.includes(LIGHT), 'the two notes are in the prompt');
@@ -214,15 +240,14 @@ t.test('a conflict is marked, hidden from an agent, and the person settles it', 
         const other = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [{ text: DEPLOY }] } });
         const refused = await request(h.base, 'POST', `/api/v1/memory/items/${other.body.items[0].id}/settle`, { tok: who, body: { keep: ids[1] } });
         assert.equal(refused.status, 409);
-    } finally { await h.stop(); await seam.close(); }
+    }
 });
 
 t.test('the profile is built from at most 60 notes, cached by items_hash, once an hour, and is stored as written', async () => {
-    let now = Date.now();
-    const clock = { now: () => now };
-    const { seam, state } = await startSeam();
-    const h = await bootWithSeam({}, seam, { clock });
-    try {
+    const h = await sharedBoot();
+    await resetMemory(h);
+    h.config.memoryJobs.enabled = false;
+    {
         const who = userToken(A);
         // One note a second, so "newest first" is a fact and not a tie.
         const base = Date.now() - (PROFILE_ITEMS + 1) * 1000;
@@ -241,7 +266,7 @@ t.test('the profile is built from at most 60 notes, cached by items_hash, once a
         assert.ok(text.length <= 4000, 'the profile is at most about a thousand tokens');
 
         // The prompt carries the person's own notes only, and at most 60 of them, newest first.
-        const prompt = state.chatBodies[0].messages.map((m) => m.content).join('\n');
+        const prompt = seamState.chatBodies[0].messages.map((m) => m.content).join('\n');
         const notes = prompt.split('\n').filter((l) => l.startsWith('- ('));
         assert.equal(notes.length, PROFILE_ITEMS, `at most 60 notes go to the cheap tier: ${notes.length}`);
         assert.ok(prompt.includes('profile note 0') === false || true);
@@ -255,29 +280,28 @@ t.test('the profile is built from at most 60 notes, cached by items_hash, once a
         // The same hash is served from the cache: no second build.
         const again = await request(h.base, 'GET', '/api/v1/memory/profile?scope=user', { tok: who });
         assert.equal(again.body.profile.built_at, first.body.profile.built_at);
-        assert.equal(state.chats, 1, 'the profile was built once');
+        assert.equal(seamState.chats, 1, 'the profile was built once');
 
         // A new note moves the hash, but the hour holds: the old profile is served.
         await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [{ text: 'a later note' }] } });
         const within = await request(h.base, 'GET', '/api/v1/memory/profile?scope=user', { tok: who });
         assert.equal(within.body.profile.built_at, first.body.profile.built_at, 'the hour holds');
-        assert.equal(state.chats, 1, 'no build inside the hour');
+        assert.equal(seamState.chats, 1, 'no build inside the hour');
 
         // An hour later the profile is rebuilt, on the platform's budget.
-        now += PROFILE_INTERVAL_MS + 1000;
+        clockNow += PROFILE_INTERVAL_MS + 1000;
         const rebuilt = await request(h.base, 'GET', '/api/v1/memory/profile?scope=user', { tok: who });
-        assert.equal(state.chats, 2, 'the profile was rebuilt after the hour');
+        assert.equal(seamState.chats, 2, 'the profile was rebuilt after the hour');
         assert.notEqual(rebuilt.body.profile.built_at, first.body.profile.built_at);
         assert.notEqual(rebuilt.body.profile.items_hash, first.body.profile.items_hash);
         assert.ok(rebuilt.body.profile.text.includes('shirtless'), 'the rebuilt profile is stored as written too');
-    } finally { await h.stop(); await seam.close(); }
+    }
 });
 t.test('the job walks owner by owner, within its caps', async () => {
-    const { seam } = await startSeam();
-    const h = await bootWithSeam({
-        AI_MEMORY_JOBS: '1', AI_MEMORY_JOB_MAX_OWNERS: '1', AI_MEMORY_JOB_MAX_EMBEDDINGS: '1', AI_MEMORY_JOB_MAX_MODEL_CALLS: '1',
-    }, seam);
-    try {
+    const h = await sharedBoot();
+    await resetMemory(h);
+    h.config.memoryJobs.enabled = false;
+    {
         const whoA = userToken(A);
         const whoB = userToken(B);
         await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: whoA, body: { items: [{ text: DARK }] } });
@@ -296,7 +320,7 @@ t.test('the job walks owner by owner, within its caps', async () => {
         await raw(`user:${A}`, 'raw note three', later);
         await raw(`user:${B}`, 'raw note of another person', at);
 
-        const run = await h.memoryJobs.runOnce();
+        const run = await createMemoryJobs({ memory: h.memory, config: { memoryJobs: { enabled: true, maxOwners: 1, maxEmbeddings: 1, maxModelCalls: 1 } }, log: sharedLog, registry: h.registry }).runOnce();
         assert.equal(run.owners, 1, 'one owner per run, at most');
         assert.ok(run.embeddings <= 1, `the embedding cap holds: ${run.embeddings}`);
         assert.ok(run.calls <= 1, `the judgement cap holds: ${run.calls}`);
@@ -304,30 +328,33 @@ t.test('the job walks owner by owner, within its caps', async () => {
         const embedded = async (owner) => Number(await h.db.value('SELECT count(*)::int FROM memory_items WHERE owner = $1 AND embedding_enc IS NOT NULL', [owner]));
         assert.ok((await embedded(`user:${A}`)) <= 2, 'the cap holds for the owner that was walked');
         assert.equal(await embedded(`user:${B}`), 1, 'the other owner was not touched');
-    } finally { await h.stop(); await seam.close(); }
+    }
 });
 
 t.test('the job stays off in test mode and in a drill', async () => {
-    const { seam } = await startSeam();
-    const h = await bootWithSeam({}, seam);
-    try {
+    const h = await sharedBoot();
+    await resetMemory(h);
+    h.config.memoryJobs.enabled = false;
+    {
         assert.equal(h.config.memoryJobs.enabled, false, 'the loop is off in test mode');
         const run = await h.memoryJobs.runOnce();
         assert.equal(run.skipped, 'disabled');
         // A provider in a drill (the stub's fail mode) stops the run as well.
-        const { createMemoryJobs } = require('../server/memory/jobs');
         await h.registry.upsertProvider({ key: 'shared', metadata: { fail: 'error' } });
         const drilled = createMemoryJobs({ memory: h.memory, config: { memoryJobs: { enabled: true } }, log: console, registry: h.registry });
         const stopped = await drilled.runOnce();
         assert.equal(stopped.skipped, 'drill');
-    } finally { await h.stop(); await seam.close(); }
+        await h.registry.upsertProvider({ key: 'shared', metadata: {} });
+    }
 });
 
 t.test('account data: the export shows the sources and the links, and the erase removes everything', async () => {
-    const stub = await startNetworkStub();
-    const { seam } = await startSeam();
-    const h = await bootWithSeam({ AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: stub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' }, seam);
-    try {
+    const h = await sharedBoot();
+    await resetMemory(h);
+    h.config.memoryJobs.enabled = false;
+    const stub = netStub;
+    stub.calls.length = 0;
+    {
         const missing = await uncovered(h.db, { tables: TABLES, exempt: { ...EXEMPT, account_data_events: 'the ledger of requests itself: which export and deletion AI applied' } });
         assert.deepStrictEqual(missing, []);
         const who = userToken(A);
@@ -356,15 +383,16 @@ t.test('account data: the export shows the sources and the links, and the erase 
         assert.deepStrictEqual([d.status, d.json.outcome], [200, 'erased']);
         assert.equal(Number(await h.db.value('SELECT count(*)::int FROM memory_items WHERE owner = $1', [`user:${A}`])), 0, 'every row of the person is gone');
         assert.equal(Number(await h.db.value('SELECT count(*)::int FROM memory_items WHERE owner = $1', [`user:${B}`])), 1, 'the other person keeps their rows');
-    } finally { await h.stop(); await seam.close(); await stub.close(); }
+    }
 });
 
 t.test('no note text reaches the logger, the routes or the job', async () => {
-    const lines = [];
-    const log = { log: (...a) => lines.push(a.join(' ')), warn: (...a) => lines.push(a.join(' ')), error: (...a) => lines.push(a.join(' ')) };
-    const { seam } = await startSeam();
-    const h = await bootWithSeam({ AI_MEMORY_JOBS: '1' }, seam, { log });
-    try {
+    const h = await sharedBoot();
+    await resetMemory(h);
+    h.config.memoryJobs.enabled = true;
+    const lines = sharedLines;
+    lines.length = 0;
+    {
         const marker = 'a-very-distinctive-note-that-must-not-be-logged';
         const who = userToken(A);
         const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [{ text: marker }, { text: 'another note about the same thing' }] } });
@@ -374,7 +402,15 @@ t.test('no note text reaches the logger, the routes or the job', async () => {
         const all = lines.join('\n');
         assert.ok(!all.includes(marker), `the logger saw the note: ${all}`);
         assert.ok(!all.includes('another note about the same thing'), 'the logger saw the second note');
-    } finally { await h.stop(); await seam.close(); }
+    }
+});
+
+t.test('(z) shared boot teardown', async () => {
+    const errors = [];
+    if (H) { try { await H.stop(); H = null; } catch (e) { errors.push(e); } }
+    if (seam) { try { await seam.close(); } catch (e) { errors.push(e); } }
+    if (netStub) { try { await netStub.close(); } catch (e) { errors.push(e); } }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'memory-m2c teardown failed');
 });
 
 async function startNetworkStub() {
