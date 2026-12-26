@@ -6,7 +6,7 @@
 // key keeps the same receipt, a corrected retry with that key still runs, and a receipt that cannot be written leaves
 // the refusal as it was.
 const assert = require('assert');
-const { boot, request, token, suite, ALL } = require('./helpers');
+const { boot, request, token, suite, ALL, silent } = require('./helpers');
 
 const t = suite('runs-refusal-receipt');
 const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPY';
@@ -151,15 +151,24 @@ t.test('distinct-owner-receipt-isolation: one service, one key, two people: two 
     assert.deepStrictEqual([after.owner_id, String(after.body)], [held.owner_id, String(held.body)]);
 });
 
+// DDL for the test only. On PostgreSQL (npm run test:pg) the service's runtime role may only read and write rows
+// ("must be owner of table ai_receipts"), so the statement runs as the schema's owner (h.testdb.directUrl); PGlite's
+// single handle is the owner already.
+async function asOwner(sql) {
+    if (!h.testdb || !h.testdb.directUrl) return await h.db.exec(sql);
+    const owner = require('openvibe-sdk/db').createDb({ url: h.testdb.directUrl, service: 'ai-test-owner', max: 1, log: silent });
+    try { await owner.exec(sql); } finally { await owner.close(); }
+}
+
 t.test('a receipt that cannot be written leaves the refusal as it was', async () => {
-    await h.db.exec('ALTER TABLE ai_receipts RENAME TO ai_receipts_away');
+    await asOwner('ALTER TABLE ai_receipts RENAME TO ai_receipts_away');
     try {
         const res = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: chat, body: VIBE() });
         assert.strictEqual(res.status, 422);
         assert.strictEqual(res.body.code, 'input.invalid');
         assert.strictEqual(res.body.receipt_id, undefined);
     } finally {
-        await h.db.exec('ALTER TABLE ai_receipts_away RENAME TO ai_receipts');
+        await asOwner('ALTER TABLE ai_receipts_away RENAME TO ai_receipts');
     }
 });
 
