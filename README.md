@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.507.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.510.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -1093,6 +1093,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | A person's yes to a service ("your Vibes pay", `server/spend-consents.js`): a run it pays holds its whole limit from the moment it is stored, with the task and the yes locked, so runs started together (one task, or several tasks the same day) share what is left of the task and daily caps and what they may be charged adds up to at most the cap; the run's end replaces the hold with what it spent (a run that broke before any answer gives it all back), once; a yes taken back or lowered a moment ago binds the next run even while the old one is cached; a run stopped while its answer is written, stopped while it waits, failed by a restart, or a batch run finished after a restart (its plan stored before this too) settles its hold the same way, at once; a paid stream stopped or broken part way counts at least what Billing charges for what it streamed; a run that admission refuses is not stored and not counted against the quotas (its request and files); the holds go in the person's export and with their account | `test/credits-run.test.js`, `test/batch-run.test.js`, `test/account-data.test.js` |
 | The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
+| A Setup account (Vertex AI) that tests healthy but has no switched-on AI provider at its address says "No cap control in AI"; one that has names those providers and claims no cap; look-alike and switched-off providers hold nothing; the console's spend caps read gives each account the same line, a failed read is unknown, and the Vertex row never says AI answers with it | `test/setup-hosts.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
 | A spend cap claims only what it holds: a provider is judged as the router judges it (its class from the billing profile, `metadata.local`/`metadata.paid` and its kind; a locked or missing key is no key, an unreadable key state is "unknown"), a provider cap holds its own provider (not another sending the same key) and never a run pinned to one exact offer (every speech voice; the router checks it only while choosing among offers, proved by a speech run passing a reached Google TTS cap), shows the unrounded spend capHit compares, never names a billing account, and only a domain one company owns "may" share a project; a Setup cap shows one count for its whole task kind (every route of the kind and every key that ever was a direct alias of one, as check() sums since #1133), read with `setup/caps` check()'s own query and compared unrounded, labels every counted key as a route of the kind, a current alias or a former one (and names a counted key whose runs it no longer holds, and the other kind's cap that counts it too), holds no switched-off or repointed alias, names spend it does not count, and holds none of AI's own calls that create no run (proved by a deep dive's call on a capped route); a failed lookup is unavailable for exactly its part (injected through the handle, no DDL), never empty; the read writes nothing and never shows a key | `test/cap-coverage.test.js` |
 | 402/insufficient-quota opens the long exhausted circuit, never retries, fails over, then `ai.resting` | `test/provider-exhausted.test.js` |
@@ -1242,7 +1243,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.507.0
+- openvibe-contracts: v0.510.0
 - openvibe-sdk: v0.254.0
 - openvibe-shared: v4.532.0
 <!-- versions:end -->
