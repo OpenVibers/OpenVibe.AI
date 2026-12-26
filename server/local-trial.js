@@ -46,6 +46,8 @@ const TASKS = Object.freeze([
         check: (m) => { const call = (m.tool_calls || [])[0]; const args = call && json(call.function.arguments); return !!(call && call.function.name === 'set_title' && args && /late night jazz/i.test(args.title)); } },
 ]);
 
+const count = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
 /** One task once, streamed, so the first token's time is measured. A failure is an attempt that counts, not an exception. */
 async function attempt(task, { url, model, fetchImpl, timeoutMs }) {
     const started = Date.now();
@@ -80,8 +82,10 @@ async function attempt(task, { url, model, fetchImpl, timeoutMs }) {
         }
         const latencyMs = Date.now() - started;
         const message = (acc.result()[0] || {}).message || {};
-        const tokensIn = usage ? Number(usage.prompt_tokens) || 0 : null;
-        const tokensOut = usage ? Number(usage.completion_tokens) || 0 : null;
+        // A count the server left out, or sent as something other than a number, is unknown, not 0: a candidate that
+        // omits its prompt count would otherwise be priced on tokens it never reported and pass on a cost made up here.
+        const tokensIn = usage ? count(usage.prompt_tokens) : null;
+        const tokensOut = usage ? count(usage.completion_tokens) : null;
         // An answer cut off at max_tokens, or a stream that never said it finished (an error mid-answer), is not a done
         // task, however well its first words pass the check.
         const finished = finish !== null && !UNFINISHED.has(finish);
@@ -99,8 +103,14 @@ async function attempt(task, { url, model, fetchImpl, timeoutMs }) {
 async function runTrial({ url, model, repeats = MIN_REPEATS, concurrency = 1, tasks = TASKS, fetchImpl = fetch, timeoutMs = 120000 }) {
     if (!/^https?:\/\/[^\s/]+/.test(String(url || ''))) throw new TypeError('url must be the http(s) address of the server under test');
     // fetch refuses a user or password in the address and its error repeats the whole address, password included, into
-    // every attempt of the verdict the owner is handed: refuse it here, without echoing it.
-    if (/^https?:\/\/[^\s/?#]*@/.test(String(url))) throw new TypeError('url must not carry a user or password');
+    // every attempt of the verdict the owner is handed: refuse it here, without echoing it. The address is read the way
+    // fetch reads it, which drops tabs and line breaks and keeps spaces in the user part, so `op\t:pw@host` is a user too;
+    // whitespace or a control character anywhere is refused outright, and no error here repeats the address.
+    if (/[\s\x00-\x1f\x7f-\x9f]/.test(url)) throw new TypeError('url must not contain spaces or control characters');
+    let parsed;
+    try { parsed = new URL(url); } catch { throw new TypeError('url must be the http(s) address of the server under test'); }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new TypeError('url must be the http(s) address of the server under test');
+    if (parsed.username || parsed.password || /^https?:\/\/[^/?#]*@/.test(url)) throw new TypeError('url must not carry a user or password');
     const queue = [];
     for (let r = 0; r < repeats; r++) queue.push(...tasks);
     const attempts = [];
@@ -157,7 +167,8 @@ function judge(trial, { hardware = {}, targetTps, minSuccess = 0.9, budgetUsd = 
     const localPerTask = !missing.length && !unusable.length && done.length ? hourlyCost({ ...hardware, life_months: life, busy_hours_per_day: busy, price_usd: Number(hardware.price_usd), watts: Number(hardware.watts), idle_watts: Number(hardware.idle_watts), usd_per_kwh: Number(hardware.usd_per_kwh) }) * wallHours / done.length : null;
     // The same tokens bought from the API, every attempt counted and the API assumed never to fail: the bar is the API at its best.
     const p = api.price;
-    const apiPerTask = done.length && counted.length ? counted.reduce((n, a) => n + (a.tokens_in * p.in_per_mtok + a.tokens_out * p.out_per_mtok) / 1e6, 0) / counted.length : null;
+    // Priced only when every task reported both counts: an average over the tasks that did would leave out the rest.
+    const apiPerTask = done.length && counted.length && counted.length === attempts.length ? counted.reduce((n, a) => n + (a.tokens_in * p.in_per_mtok + a.tokens_out * p.out_per_mtok) / 1e6, 0) / counted.length : null;
     if (localPerTask !== null && apiPerTask !== null && localPerTask > apiPerTask) reasons.push(`a completed task costs $${round(localPerTask, 8)} here, more than $${round(apiPerTask, 8)} from ${api.label}`);
     return {
         qualifies: reasons.length === 0, reasons, purchase_approved: false,

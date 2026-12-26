@@ -192,10 +192,45 @@ t.test('a password in the address is refused before any request, and never echoe
     const said = [];
     await assert.rejects(() => main(['--url', 'http://op:hunter2@127.0.0.1:8080', '--json'], (l) => said.push(l)), (err) => !/hunter2/.test(err.message));
     assert.deepStrictEqual(said, []);
+    // fetch drops tabs and line breaks from the address and keeps a space in the user part, so each of these still
+    // carries the password: refused before any request, and the refusal does not repeat the address.
+    for (const hidden of ['http://op\t:hunter2@127.0.0.1:8080', 'http://op:hun\nter2@127.0.0.1:8080', 'http://o p:hunter2@127.0.0.1:8080',
+        'http://op:hunter2\r@127.0.0.1:8080', 'http://op:hunter2@127.0.0.1:8080\n']) {
+        await assert.rejects(() => runTrial({ url: hidden, fetchImpl }), (err) => !/hunter2/.test(err.message), JSON.stringify(hidden));
+        assert.strictEqual(called, 0, JSON.stringify(hidden));
+        const out = [];
+        await assert.rejects(() => main(['--url', hidden, '--json'], (l) => out.push(l)), (err) => !/hunter2/.test(err.message));
+        assert.deepStrictEqual(out, [], JSON.stringify(hidden));
+    }
     // An @ after the host is part of the path, not a user.
     const trial = await runTrial({ url: 'http://127.0.0.1:8080/x@y', repeats: 1, fetchImpl });
     assert.strictEqual(called, TASKS.length);
     assert.ok(trial.attempts.every((a) => a.ok === false));
+});
+
+t.test('partial-usage-refuses: a server that leaves out a token count, or sends one that is not a number, is not priced and does not qualify', async () => {
+    for (const usage of [{ completion_tokens: 20 }, { prompt_tokens: 50 }, { prompt_tokens: 50, completion_tokens: 'many' }, { prompt_tokens: null, completion_tokens: 20 },
+        { prompt_tokens: '50', completion_tokens: 20 }, { prompt_tokens: -50, completion_tokens: 20 }, {}]) {
+        const trial = await scripted((task) => [
+            [100, { choices: [{ index: 0, delta: answerOf(task) }] }],
+            [300, { choices: [{ index: 0, delta: { content: ' ' }, finish_reason: 'stop' }] }],
+            [301, { choices: [], usage }],
+        ]);
+        const label = JSON.stringify(usage);
+        assert.ok(trial.attempts.every((a) => a.ok), label);
+        assert.ok(trial.attempts.every((a) => a.tokens_in === null || a.tokens_out === null), `${label}: ${JSON.stringify(trial.attempts[0])}`);
+        assert.ok(trial.attempts.every((a) => a.tokens_in !== 0 && a.tokens_out !== 0), `${label}: an absent count is unknown, not 0`);
+        const v = judge(trial, { hardware: CHEAP, targetTps: 1 });
+        assert.strictEqual(v.qualifies, false, label);
+        assert.ok(v.reasons.includes('the server did not report token counts for every task'), `${label}: ${v.reasons.join('; ')}`);
+        assert.strictEqual(v.cost.api_usd_per_completed_task, null, label);
+    }
+    // One task in the run without counts is enough: the API price is not averaged over the tasks that did report.
+    const trial = { repeats: 3, concurrency: 1, wall_ms: 1000, attempts: TASKS.flatMap((tk) => [1, 2, 3].map(() => ({ task: tk.id, kind: tk.kind, ok: true, ttft_ms: 10, latency_ms: 100, tokens_in: 50, tokens_out: 20, decode_tps: 222 }))) };
+    trial.attempts[0] = { ...trial.attempts[0], tokens_in: null };
+    const v = judge(trial, { hardware: MACHINE, targetTps: 60 });
+    assert.strictEqual(v.qualifies, false);
+    assert.strictEqual(v.cost.api_usd_per_completed_task, null);
 });
 
 t.test('a life or busy day that spreads the price over nothing, or less, is refused and not priced', () => {
