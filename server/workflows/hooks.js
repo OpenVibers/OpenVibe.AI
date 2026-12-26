@@ -824,6 +824,8 @@ const POSTPROCESS = {
 // People's own controls (2026-11-11): the layout suggestion's prepare and postprocess live with its template.
 { const ui = require('./ui-layout'); PREPARE['ui.layout.suggest'] = ui.prepare; POSTPROCESS['ui.layout.suggest'] = ui.postprocess; }
 { const d = require('./decide'); PREPARE['decide.fallback'] = d.prepare; POSTPROCESS['decide.fallback'] = d.postprocess; }
+// Deals and Coupons: a price, code or expiry no given source backs stays unknown (server/workflows/product-unknowns.js).
+Object.assign(POSTPROCESS, require('./product-unknowns').POSTPROCESS);
 
 /**
  * What the run cache keys on, for a workflow whose input carries parts that do not change the answer (item 151, C12:

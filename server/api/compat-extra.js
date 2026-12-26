@@ -493,6 +493,9 @@ function geminiToChat(body, model, stream) {
     return out;
 }
 
+/** Gemini's responseId is the run id, the one GET /v1/generation looks up; none when the chat answer carries no id. */
+const geminiResponseId = (chat) => (chat && typeof chat.id === 'string' && chat.id.startsWith('chatcmpl-') ? chat.id.slice('chatcmpl-'.length) || null : null);
+
 function geminiResponse(chat, model) {
     const choice = (chat.choices && chat.choices[0]) || {};
     const message = choice.message || {};
@@ -504,6 +507,8 @@ function geminiResponse(chat, model) {
         candidates: [{ content: { role: 'model', parts }, finishReason: geminiFinish(choice.finish_reason) || 'STOP', index: 0 }],
         usageMetadata: geminiUsage(chat.usage), modelVersion: chat.model || model,
     };
+    const responseId = geminiResponseId(chat);
+    if (responseId) out.responseId = responseId;
     if (chat.x_openvibe) out.x_openvibe = chat.x_openvibe;
     return out;
 }
@@ -527,9 +532,11 @@ function installGeminiStream(res, model, sse) {
     let finished = false;
     let usage = null;
     let responseModel = model;
+    let responseId = null;
     const calls = new Map();
     const emit = (chunk) => {
         if (done) return;
+        if (responseId && !chunk.error) chunk = { ...chunk, responseId };
         if (sse) rawWrite(`data: ${JSON.stringify(chunk)}\n\n`);
         else chunks.push(chunk);
     };
@@ -541,6 +548,7 @@ function installGeminiStream(res, model, sse) {
     };
     const handle = (chat) => {
         if (!chat || typeof chat !== 'object') return;
+        if (!responseId) responseId = geminiResponseId(chat);
         if (chat.error) {
             emit(geminiError(geminiStatusFor(chat.error.code), chat.error.message, chat.error.code));
             done = true;
@@ -769,7 +777,9 @@ function compatExtra({ runs, auth, config, log }) {
     };
     const costOf = (list) => Math.round(list.reduce((n, run) => n + Number(run.usage.cost_usd || 0), 0) * 1e6) / 1e6;
     r.get('/v1/generation', allow, wrap(async (req, res) => {
-        const id = String(req.query.id || '').replace(/^(chatcmpl-|msg_)/, '');
+        // Every client path's own id finds its run: Chat (chatcmpl-), Messages and a Responses message item (msg_), a
+        // Responses object (resp_) and Gemini's responseId (the bare run id).
+        const id = String(req.query.id || '').replace(/^(chatcmpl-|msg_|resp_)/, '');
         const run = await runs.get(id);
         const p = req.principal;
         // Never use an on_behalf_of claim to widen access to another requester's history.
