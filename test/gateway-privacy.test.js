@@ -366,6 +366,46 @@ t.test('openvibe/private never reaches a gateway marked local', async () => {
     assert.strictEqual(calls('localgw'), 0, 'the gateway was never called');
 });
 
+t.test('openvibe/private through the compatible routes (a provider object) never reaches a gateway marked local', async () => {
+    // A provider object puts the request on compat routing (api/openai.js), which picks its offers by its own rule
+    // (exchange/compat-routing.js eligibleOffers), not by the native path's private objective.
+    for (const provider of [{ only: ['localgw'] }, {}]) {
+        const before = calls('localgw');
+        const r = await request(h.base, 'POST', '/v1/chat/completions', { tok: service,
+            body: { model: 'openvibe/private', provider, max_tokens: 800, messages: [{ role: 'user', content: 'a secret' }] } });
+        assert.notStrictEqual(r.status, 200, `${JSON.stringify(provider)}: ${r.text}`);
+        assert.strictEqual(calls('localgw') - before, 0, `${JSON.stringify(provider)}: the gateway was never called`);
+    }
+    // The same request through the Anthropic-compatible route.
+    const before = calls('localgw');
+    const m = await request(h.base, 'POST', '/v1/messages', { tok: service,
+        body: { model: 'openvibe/private', provider: { only: ['localgw'] }, max_tokens: 800, messages: [{ role: 'user', content: 'a secret' }] } });
+    assert.notStrictEqual(m.status, 200, m.text);
+    assert.strictEqual(calls('localgw') - before, 0, 'messages: the gateway was never called');
+    // The offer rule itself: a gateway marked local is not the host's own; OpenVibe's own model still is.
+    const { eligibleOffers } = require('../server/exchange/compat-routing');
+    const row = (k) => ({ provider_key: k, model_key: 'm', type: 'chat', status: 'active', metadata: {} });
+    const providers = new Map([
+        ['localgw', { key: 'localgw', kind: 'openai', status: 'active', base_url: 'https://gw.example/v1', provider_access: 'OWN_DEPLOYMENT', metadata: { gateway: true, local: true } }],
+        ['orlocal', { key: 'orlocal', kind: 'openai', status: 'active', base_url: 'https://openrouter.ai/api/v1', provider_access: 'OWN_DEPLOYMENT', metadata: { local: true } }],
+        ['local9', { key: 'local9', kind: 'openai', status: 'active', base_url: 'http://127.0.0.1:1/v1', provider_access: 'OWN_DEPLOYMENT', metadata: { local: true } }],
+    ]);
+    const offered = eligibleOffers({ rows: [row('localgw'), row('orlocal'), row('local9')], providers, model: 'openvibe/private', firstParty: true });
+    assert.deepStrictEqual(offered.map((o) => o.provider), ['local9']);
+});
+
+t.test('a provider_scope=local route (media.local) never reaches a gateway marked local', async () => {
+    // The seeded media.local route (workflows/seed.js): short summaries for the host's own model only.
+    const route = { key: 'test.media-local', capability: 'summarize', primary: null, fallbacks: [], pinned: [], max_output_tokens: 350, timeout_ms: 3000,
+        constraints: { objective: 'balanced', latency_class: 'background', provider_scope: 'local' }, options: { temperature: 0.3 } };
+    const { order } = await h.pool.candidates(route, ['chat'], 'chat', {});
+    assert.ok(!order.some((c) => c.provider === 'localgw'), `not a candidate: ${JSON.stringify(order)}`);
+    const before = calls('localgw');
+    await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'a recording\'s secret' }], maxTokens: 350, timeoutMs: 3000 }, { routeKey: route.key })
+        .catch(() => null);
+    assert.strictEqual(calls('localgw') - before, 0, 'the gateway was never called');
+});
+
 t.test('shutdown', async () => {
     await h.stop();
     for (const name of Object.keys(upstreams)) await upstreams[name].close();

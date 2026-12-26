@@ -1374,13 +1374,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
 
     // ── Routing ────────────────────────────────────────────
-    /** Local execution never enters the media paid pool, even if a record has no explicit price flag. */
+    /**
+     * Local execution never enters the media paid pool, even if a record has no explicit price flag. A gateway passes
+     * the prompt on to providers it picks whatever its record's local mark says (server/exchange/privacy.js), so it is
+     * never the host's own: a provider_scope=local route (media.local) never sends it a recording's text.
+     */
     function isLocalProvider(p) {
-        return p.kind === 'whisper' || Boolean(p.metadata && p.metadata.local);
+        return p.kind === 'whisper' || isLocalModel(p);
     }
     /** The host's text model (local / local2), not its local speech-to-text: the caps below are for text generation. */
     function isLocalModel(p) {
-        return Boolean(p.metadata && p.metadata.local);
+        return Boolean(p.metadata && p.metadata.local && !exchangePrivacy.isGateway(p));
     }
     /**
      * What the host's local model is offered: short text only (summaries, titles, moderation hints, a chat line),
