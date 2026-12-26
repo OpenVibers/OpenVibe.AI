@@ -344,7 +344,9 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
             ? { runId: s.runId, step: `${s.holdId}:${++nextCommunityStep}`, offerKey: meta.communityOfferKey,
                 payer: payerBinding(s.payer, s.projectId), projectId: s.projectId }
             : null;
-        return { maxTokens, ...(communityStep ? { communityStep } : {}), finishUsage(usage, earning) {
+        // unaccepted: the part of this usage a run that keeps only accepted answers never pays for (a live viewer
+        // reply: a synthetic or estimated answer, runs.js); true for all of it.
+        return { maxTokens, ...(communityStep ? { communityStep } : {}), finishUsage(usage, earning, { unaccepted = null } = {}) {
             if (active !== entry) return;
             active = null;
             const counted = usage || (entry.chars ? { input: entry.inputTokens, output: Math.ceil(entry.chars / 4) } : null);
@@ -353,11 +355,20 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
             const charged = retailChargeNano(retail, { input: u.input_tokens, cached: u.cached_read_tokens, cacheWrite: u.cache_write_tokens, output: u.output_tokens });
             const remaining = s.maxCostNano == null ? null : s.maxCostNano - spentNano();
             const nano = remaining != null && charged > remaining ? remaining : charged;
-            finished.push({ retail, usage: u, nano, charged, communityStep, earning: communityStep ? earning : null });
+            let accepted = null;
+            if (unaccepted) {
+                const x = unaccepted === true ? u : usageOf(unaccepted);
+                const au = {};
+                for (const field of Object.keys(u)) au[field] = Math.max(0, u[field] - x[field]);
+                const acharged = retailChargeNano(retail, { input: au.input_tokens, cached: au.cached_read_tokens, cacheWrite: au.cache_write_tokens, output: au.output_tokens });
+                accepted = { usage: au, charged: acharged, nano: acharged < nano ? acharged : nano };
+            }
+            finished.push({ retail, usage: u, nano, charged, accepted, communityStep, earning: communityStep ? earning : null });
         } };
     }
 
     function spentNano() { return finished.reduce((sum, part) => sum + part.nano, 0n); }
+    function acceptedNano() { return finished.reduce((sum, part) => sum + (part.accepted ? part.accepted.nano : part.nano), 0n); }
 
     function priceParts(rawUsage) {
         if (!tracked) return { usage: usageOf(rawUsage), retail: s.retail, communityNano: null };
@@ -560,10 +571,18 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
      * cost more than the customer was charged (the hold is released at delivery instead), otherwise the body with
      * its run binding and the seller earnings it pays.
      */
-    async function prepareSettlement({ usage = {}, supplyCostUsd = 0, attempts = [] } = {}) {
+    async function prepareSettlement({ usage = {}, supplyCostUsd = 0, attempts = [], acceptedOnly = false } = {}) {
         if (s.prepared) return s.prepared;
         if (!s.holdId || s.settled || s.released) return null;
         if (s.pending) await s.pending;
+        // A run that pays only for accepted answers settles each step at its accepted part: an unaccepted step charges
+        // nothing and pays its seller nothing.
+        if (acceptedOnly) {
+            for (const part of finished) {
+                if (!part.accepted) continue;
+                Object.assign(part, part.accepted, { accepted: null });
+            }
+        }
         if (s.costCheck) {
             const check = await s.costCheck({ usage: usageOf(usage), retail: s.retail, retailBase: s.retailBase, provider: s.answeredProvider, model: s.answeredModel, supplyCostUsd });
             if (check && check.ok === false) { s.prepared = { exceeded: check.reason || 'the route cost more than the customer was charged' }; return s.prepared; }
@@ -677,6 +696,8 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
         onRoute, holdRoute, observe, settle, prepareSettlement, prepareSettle: prepareSettlement, stageSettlement, owe, deliverSettlement, release, projectedNano, usageOf, requestId: s.requestId,
         get holdId() { return s.holdId; }, get heldNano() { return s.heldNano; }, get retail() { return s.retail; },
         get plannedNano() { return tracked ? spentNano() : null; },
+        // What the finished steps charge when only accepted answers are paid for (a live viewer reply).
+        get acceptedNano() { return tracked ? acceptedNano() : null; },
         // What the settle charges when max_cost_usd clamped a step's charge (null when nothing was clamped): the run then
         // reports that charged amount, not its measured price above the cap.
         get cappedNano() { return tracked && finished.some((part) => part.nano < part.charged) ? spentNano() : null; },

@@ -483,6 +483,36 @@ t.test('a batch run their yes pays, cancelled before it was sent, gives its hold
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
+// AI#960 review of 9c579e99, point 5: the queue-time Balance check of a batch run their yes pays held nobody's Balance (the
+// service asked), so a person who could not pay was queued and the provider given the work anyway. It holds theirs now.
+t.test('a batch run their yes pays probes the person\'s Balance when queued, and one they cannot cover is refused before the provider', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-batch-run-consent-probe-'));
+    const h = await bootWith(stub, { dir, env: { AI_CREDITS: '1', USAGE_SAMPLES: 'off', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai' } });
+    try {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2C7';
+        await h.spendConsents.put(PERSON, 'live', { task_cap_vibes: 100 });
+        const ask = () => request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: token('live', ALL), body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person',
+            options: { latency: 'batch', cache: false } } });
+        const ok = await ask();
+        assert.strictEqual(ok.status, 202, ok.text.slice(0, 300));
+        const probes = [...billing.state.holds.entries()].filter(([k]) => String(k).includes(':probe:')).map(([, v]) => v);
+        assert.strictEqual(probes.length, 1, 'the queued run probed a Balance');
+        assert.deepStrictEqual(probes[0].subject, { type: 'user', id: PERSON }, 'the person\'s, whose yes pays');
+
+        billing.state.balance = 0n;
+        const count = async (table) => Number((await h.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()).n);
+        const [queuedBefore, heldBefore] = [await count('batch_queue'), await count('spend_task_holds')];
+        const broke = await ask();
+        assert.strictEqual(broke.status, 402, broke.text.slice(0, 300));
+        assert.strictEqual(await count('batch_queue'), queuedBefore, 'nothing more waits for the provider');
+        assert.strictEqual(await count('spend_task_holds'), heldBefore, 'the refused run holds nothing of their caps');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
 t.test('a batch run their yes pays that the queue cannot take and the quota refuses gives its hold back', async () => {
     const stub = await stubProvider();
     const billing = await fakeBilling();

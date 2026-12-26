@@ -183,11 +183,15 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     }
 
     /** Who pays for the run, and at what discount: the payer's own view of it. */
-    function payerCtx(principal, { discount, maxCostNano, runId = null }) {
+    function payerCtx(principal, { discount, maxCostNano, runId = null, run = null }) {
         const app = principal.kind === 'app';
-        const person = !app && principal.subject && principal.subject.type === 'user' ? String(principal.subject.id) : null;
+        // A run their yes pays (12-24): a service asked, and the person's Balance pays the run's own hold when the answer
+        // lands, so the probe holds theirs too (never the service's nobody, which would skip the check).
+        const consent = !app && run && run.paidBy === 'consent' && run.personPays && run.onBehalfOf ? String(run.onBehalfOf) : null;
+        const person = consent || (!app && principal.subject && principal.subject.type === 'user' ? String(principal.subject.id) : null);
         return {
             ...(app ? { appId: principal.appId || null, projectId: principal.projectId || null } : {}),
+            ...(consent ? { paidBy: 'consent', spendService: run.spendService || null } : {}),
             onBehalfOf: person,
             personPays: Boolean(person),
             discount: discount || null,
@@ -246,7 +250,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             if (credits && typeof credits.probe === 'function') {
                 const verdict = await credits.probe({
                     requestId: requestId || String(ctx.runId || ''),
-                    ctx: payerCtx(principal, { discount: 'half', maxCostNano, runId: ctx.runId || null }),
+                    ctx: payerCtx(principal, { discount: 'half', maxCostNano, runId: ctx.runId || null, run: ctx }),
                     input, card: cards.retail, provider: offer.provider, model: offer.model, access: cards.access,
                     maxTokens: prepared.maxTokens,
                 });

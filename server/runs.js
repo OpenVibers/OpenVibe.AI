@@ -1466,7 +1466,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
      */
     async function prepareCredits(credit, facts) {
         if (!credit || !credit.holdId) return null;
-        return credit.prepareSettlement(await settleArgs(credit, facts));
+        return credit.prepareSettlement({ ...(await settleArgs(credit, facts)), acceptedOnly: Boolean(facts.acceptedOnly) });
     }
 
     /**
@@ -1763,6 +1763,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 .catch((perr) => { if (batchSettle && perr && typeof perr === 'object') perr.batchUncommitted = true; throw perr; });
             // The run's cost is each measured call at its own price; a max_cost_usd cap that clamped the charge is what it cost.
             if (prepared && !prepared.exceeded && credit.cappedNano != null) r.cost = Number(credit.cappedNano) / 1e9;
+            // What their yes pays for this run goes on the task and day totals at what the settle debits their Balance,
+            // never less: a paid community answer measures no provider cost (its price is the seller's card), so its
+            // logged cost alone would count nothing and the next run of the task would get the whole cap again.
+            const consentSpend = Math.max(Number(r.cost) || 0, prepared && !prepared.exceeded ? Number(settleChargeNano(credit, prepared, null)) / 1e9 : 0);
             // The status, its citations, the settle it owes (with the seller earnings that settle pays) and the
             // ai.run.succeeded event commit together (with a batch answer's accounting: accountAnswered below).
             const usedOwnKey = String(r.provider || '').startsWith('byo:self:');
@@ -1791,7 +1795,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 if (!d.changes) return d;
                 await flushRequests();
                 // The run's hold on the person's cap becomes what it spent, in the same commit as its end (12-24).
-                if (spendConsents && ctx.paidBy === 'consent') await spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, r.cost, { held: false });
+                if (spendConsents && ctx.paidBy === 'consent') await spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, consentSpend, { held: false });
                 if (r.citations.length) await addCitations(id, r.citations, 'workflow');
                 // The owed settle commits with the run it pays for. A batch answer's must be kept: a service with no queue
                 // refuses it, and nothing of the finish commits.
@@ -1922,13 +1926,16 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             let releaseHold = false;
             if (credit && credit.holdId && !credit.settled && !credit.released) {
                 const streamedOut = Math.ceil(credit.streamedChars / 4);
+                // A live viewer reply pays only for accepted answers (no synthetic or estimated one, as its usage above):
+                // its finished steps count at their accepted part, so a reply nothing accepted gives its hold back.
+                const planned = viewerReply ? credit.acceptedNano : credit.plannedNano;
                 const spent = measured || streamedOut > 0 || (!viewerReply && logged.some(e => e.status === 'ok'))
-                    || (credit.plannedNano != null && credit.plannedNano > 0n);
+                    || (planned != null && planned > 0n);
                 if (spent) {
                     try {
                         prepared = await prepareCredits(credit, {
                             usage: viewerReply ? usage : { ...usage, input: Math.max(usage.input, credit.inputTokens), output: Math.max(usage.output, streamedOut) },
-                            costUsd: cost, explain: failExplain, logged,
+                            costUsd: cost, explain: failExplain, logged, acceptedOnly: viewerReply,
                             startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),
                         });
                     } catch (perr) {

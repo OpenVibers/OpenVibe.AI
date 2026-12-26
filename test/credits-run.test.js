@@ -1684,4 +1684,133 @@ t.test('mounted community workflow binds each Balance receipt to that run and ex
     } finally { await h.stop(); }
 });
 
+// AI#960 review of 9c579e99, point 2: a paid community answer measures no provider cost (its price is the seller's card), so
+// the task and day totals of a person's yes counted nothing for it and the next run of the task got the whole cap again.
+// Two runs of one task: each one's Balance debit is on the task, and the second run holds only what is left.
+t.test('a service spending their Vibes on paid community answers counts each debit on the task cap, run after run', async () => {
+    const billing = await fakeBilling();
+    const owner = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
+    const machine = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1';
+    let seller;
+    const community = {
+        enabled: true,
+        execute: (args) => seller.execute(args),
+        markSpendable: (info) => seller.markSpendable(info),
+        kudosBonus: (subject) => seller.kudosBonus(subject),
+        queuePriority: (subject) => seller.queuePriority(subject),
+    };
+    const h = await boot({ env: brokeredEnv(billing, { AI_COMMUNITY: '1' }), community });
+    try {
+        const offer = {
+            offer_id: 'ai:' + machine, machine_id: machine, owner, models: ['fixture-model'],
+            hours: { start: '00:00', end: '23:59', tz: 'UTC' }, concurrency: 1, ready: true,
+            price: { in_per_million: 10, out_per_million: 30 }, audience: 'everyone', health: { status: 'up' },
+        };
+        seller = require('../server/community').createCommunity({
+            db: h.db,
+            machines: { enabled: true, chat: async ({ model, messages }) => {
+                const last = messages.at(-1).content;
+                const text = last.includes('OPENVIBE-CANARY') ? 'OPENVIBE-CANARY-7F3A' : last.includes('17 + 25') ? '42' : 'You said: ' + last;
+                return { text, message: { role: 'assistant', content: text }, model, usage: { input: 10, output: 5 }, finish: 'stop' };
+            } },
+            config: { networkInternalUrl: 'http://fixture.invalid', console: { clientId: 'ai' },
+                community: { enabled: true, refreshMs: 1000, canaryMaxAgeMs: 21600000, spotRate: 0, canaryTimeoutMs: 5000, trustDays: 7, dailyEarningCapMicro: 1e8 } },
+            clock: { now: () => Date.parse('2026-11-06T12:00:00Z') }, random: () => 0, env: {}, tokens: { getToken: async () => 'mounted-test-only' },
+            log: { warn() {}, error() {} },
+            fetchImpl: async (url) => {
+                const u = new URL(url);
+                if (u.pathname === '/internal/identity/resolve') return json(200, { subject: { id: u.searchParams.get('subject_id') } });
+                return json(200, { offers: [offer] });
+            },
+        });
+        assert.ok(await seller.verify((await seller.offers())[0], 'fixture-model'));
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 1 } })).status, 200);
+        const CAP = 10000000n;   // 1 Vibe = $0.01
+        const task = token('live', ALL);
+        const jti = JSON.parse(Buffer.from(task.split('.')[1], 'base64url').toString()).jti;
+        const run = () => request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: task, body: {
+            workflow: 'ai.complete', options: { community: true }, input: { messages: [{ role: 'user', content: 'licensed catalog lesson' }] },
+            on_behalf_of: { type: 'user', id: PERSON }, pay: 'person' } });
+        const holdsMade = () => billing.calls.filter((c) => c.path === '/internal/credits/holds');
+        const debited = () => [...billing.settlements.values()].reduce((a, x) => a + BigInt(x.charge_nano_usd), 0n);
+
+        const first = await run();
+        assert.strictEqual(first.body.run.status, 'succeeded', first.text.slice(0, 300));
+        const answeredBy = await h.db.prepare('SELECT provider_key, cost_usd FROM runs WHERE id = ?').get(first.body.run.id);
+        assert.strictEqual(answeredBy.provider_key, `community:${machine}`, 'the paid community machine answered');
+        const one = debited();
+        assert.ok(one > 0n, 'their Balance was debited for the community answer');
+        const afterOne = await h.spendConsents.taskSpent(jti, PERSON);
+        assert.ok(afterOne >= one, `the task counts the ${one} nano-USD debit, not the answer's zero provider cost: ${afterOne}`);
+
+        const second = await run();
+        assert.strictEqual(second.body.run.status, 'succeeded', second.text.slice(0, 300));
+        const held = holdsMade().map((c) => BigInt(String(c.body.max_nano_usd)));
+        assert.strictEqual(held.length, 2);
+        assert.ok(held[1] <= CAP - afterOne, `the second run holds only what is left of the cap: ${held[1]} of ${CAP - afterOne}`);
+        const two = debited();
+        assert.ok(two > one);
+        const afterTwo = await h.spendConsents.taskSpent(jti, PERSON);
+        assert.ok(afterTwo >= two, `both debits are on the task: ${afterTwo} for ${two}`);
+        assert.strictEqual(await h.db.prepare('SELECT COUNT(*)::int AS n FROM spend_task_holds').get().then((x) => x.n), 0, 'no hold left behind');
+    } finally { await h.stop(); }
+});
+
+// AI#960 review of 9c579e99, point 3: a live viewer reply pays only for accepted answers. A metered HTTP provider that marks
+// its unusable reply synthetic measured tokens the run's own usage leaves out, yet the Balance session still settled them:
+// the hold must go back, nothing charged, nothing on the task.
+t.test('a metered viewer reply the provider marked synthetic and nothing accepted releases its hold and charges nothing', async () => {
+    const billing = await fakeBilling();
+    let replyText = 'Reply: NULL';
+    const seam = await seamServer(() => ({ text: replyText, synthetic: true, model: 'viewer-m', usage: { input: 31, output: 2 } }));
+    const h = await freshBootWith(billing);
+    try {
+        const made = await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
+            key: 'seam', kind: 'openai', base_url: seam.url, auth_mode: 'none', default_model: 'viewer-m', capabilities: ['chat', 'generate'],
+            provider_access: 'OWN_DEPLOYMENT', billing_profile: 'metered' } });
+        assert.ok(made.status < 300, made.text);
+        // The registry's API does not offer the seam kind; a stored row is how the pool builds that adapter.
+        await h.db.prepare("UPDATE providers SET kind = 'http' WHERE key = 'seam'").run();
+        await h.registry.upsertModel({ provider_key: 'seam', model_key: 'viewer-m', type: 'chat', status: 'active',
+            cost: { in_per_mtok: 1000, out_per_mtok: 2000, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' }, metadata: { rate_version: 'retail-1' } }, { actor: 'test' });
+        const route = await request(h.base, 'POST', '/api/v1/routes/live.chat/versions', { tok: service, body: {
+            primary: { provider: 'seam', model: 'viewer-m' }, fallbacks: [], timeout_ms: 5000 } });
+        assert.ok(route.status < 300, route.text);
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 50 } })).status, 200);
+        const task = token('live', ALL);
+        const jti = JSON.parse(Buffer.from(task.split('.')[1], 'base64url').toString()).jti;
+        const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: task, body: {
+            workflow: 'live.viewers.reply', input: { stable: 'roster', bot: 'goose', streamer_line: 'hey' },
+            on_behalf_of: { type: 'user', id: PERSON }, pay: 'person' } });
+        assert.ok(r.status < 300, r.text);
+        assert.strictEqual(seam.calls, 1, 'the provider answered once');
+        assert.strictEqual(r.body.run.status, 'failed', JSON.stringify(r.body.run).slice(0, 300));
+        const holds = billing.calls.filter((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual(holds.length, 1, 'the run held their Balance');
+        assert.deepStrictEqual(billing.calls.filter((c) => /\/settle$/.test(c.path)).map((c) => c.body.usage), [], 'no settle for usage nothing accepted');
+        assert.strictEqual(billing.releases.length, 1, 'the hold went back');
+        assert.strictEqual(billing.balance, 10_000_000_000n, 'nothing charged');
+        assert.strictEqual(await h.spendConsents.taskSpent(jti, PERSON), 0n, 'nothing on the task');
+        const queued = await h.db.prepare('SELECT COUNT(*)::int AS n FROM credit_settle_queue WHERE run_id = ?').get(r.body.run.id);
+        assert.strictEqual(queued.n, 0, 'no settle staged for later either');
+
+        // The twin path: an empty synthetic reply is a failed attempt in the pool (its spend kept on an error row), not an
+        // answer the workflow refused. Nothing accepted there either.
+        replyText = '';
+        const empty = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: task, body: {
+            workflow: 'live.viewers.reply', input: { stable: 'roster', bot: 'goose', streamer_line: 'hey again' },
+            on_behalf_of: { type: 'user', id: PERSON }, pay: 'person' } });
+        assert.ok(empty.status < 300, empty.text);
+        assert.strictEqual(seam.calls, 2);
+        assert.strictEqual(empty.body.run.status, 'failed', JSON.stringify(empty.body.run).slice(0, 300));
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 2);
+        assert.strictEqual(billing.calls.filter((c) => /\/settle$/.test(c.path)).length, 0, 'no settle for the empty synthetic reply');
+        assert.strictEqual(billing.releases.length, 2, 'its hold went back too');
+        assert.strictEqual(billing.balance, 10_000_000_000n);
+        assert.strictEqual(await h.spendConsents.taskSpent(jti, PERSON), 0n);
+    } finally { await h.stop(); await seam.close(); await billing.close(); }
+});
+
 t.run();

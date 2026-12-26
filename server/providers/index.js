@@ -3299,7 +3299,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (quick) slowOffers.note(c.provider, model, latency);
                     // This attempt's part of the Balance settle: the answer's billed counts, and the adapter's earlier call on
                     // another model when it asked again (the run's totals carry that one too).
-                    routed?.finishUsage?.(result.measuredUsage ? addUsage(billedUsage(result.measuredUsage), usage) : usage);
+                    // The synthetic or estimated part rides along as unaccepted, as its request row says (a live viewer
+                    // reply pays for neither, runs.js).
+                    const earlierBilled = result.measuredUsage ? billedUsage(result.measuredUsage) : null;
+                    routed?.finishUsage?.(earlierBilled ? addUsage(earlierBilled, usage) : usage, undefined, { unaccepted: addUsage(
+                        result.synthetic || a.synthetic || usage.estimated ? usage : null,
+                        earlierBilled && (a.synthetic || earlierBilled.estimated) ? earlierBilled : null) });
                     await recordEvidence({ provider: c.provider, model, ok: true, timeout: false, ttftMs, latencyMs: latency,
                         outputTokens: usage.output || 0, inputTokens: usage.input || 0, cachedTokens: usage.cached || 0 });
                     // An image is metered per image (usage.output = images). The image task (workflow image.picture)
@@ -3365,11 +3370,18 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     let err = caught;
                     // An attempt that did not answer still pays for what it measured (a blank or refused answer, a call cut
                     // off and asked again), as the run's totals carry it; nothing measured gives the reservation back.
-                    const unanswered = [earlierUsage && billedUsage(earlierUsage),
-                        rejectedUsage && { input: rejectedUsage.tokens_in, output: rejectedUsage.tokens_out, cached: rejectedUsage.tokens_cached, cache_write: rejectedUsage.tokens_cache_write },
-                        !rejectedUsage && caught && typeof caught === 'object' && (caught.measuredUsage || caught.usageSoFar) ? billedUsage(caught.measuredUsage || caught.usageSoFar) : null]
-                        .filter(Boolean).reduce((sum, u) => addUsage(sum, u), null);
-                    routed?.finishUsage?.(unanswered);
+                    // Each part carries whether its request row is synthetic or estimated (unaccepted, as above).
+                    const earlierPart = earlierUsage ? billedUsage(earlierUsage) : null;
+                    const thrownPart = !rejectedUsage && caught && typeof caught === 'object' && (caught.measuredUsage || caught.usageSoFar) ? billedUsage(caught.measuredUsage || caught.usageSoFar) : null;
+                    const parts = [
+                        earlierPart && { u: earlierPart, unaccepted: Boolean((a && a.synthetic) || earlierPart.estimated) },
+                        rejectedUsage && { u: { input: rejectedUsage.tokens_in, output: rejectedUsage.tokens_out, cached: rejectedUsage.tokens_cached, cache_write: rejectedUsage.tokens_cache_write },
+                            unaccepted: Boolean(rejectedUsage.synthetic || rejectedUsage.tokens_estimated) },
+                        thrownPart && { u: thrownPart, unaccepted: Boolean((a && a.synthetic) || thrownPart.estimated) },
+                    ].filter(Boolean);
+                    const unanswered = parts.reduce((sum, x) => addUsage(sum, x.u), null);
+                    const unacceptedPart = parts.filter((x) => x.unaccepted).reduce((sum, x) => addUsage(sum, x.u), null);
+                    routed?.finishUsage?.(unanswered, undefined, { unaccepted: unacceptedPart });
                     // Our own first-answer limit ended the attempt (not the caller): a timeout the next model answers past.
                     if (cut) {
                         cut.clear();
