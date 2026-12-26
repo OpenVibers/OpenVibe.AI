@@ -54,6 +54,16 @@ function leadingText(req = {}) {
     return sys + '\n' + msgs;
 }
 
+/**
+ * The tool schemas a request sends with its prompt (the OpenAI tools array and the Messages API's own), as
+ * the text an upstream reads: they fill the context window like the messages do. Kept apart from
+ * leadingText, which is also the warm-cache key.
+ */
+function toolsText(req = {}) {
+    const lists = [req && req.openai && Array.isArray(req.openai.tools) ? req.openai.tools : null, req && Array.isArray(req.tools) ? req.tools : null];
+    return lists.filter((l) => l && l.length).map((l) => { try { return JSON.stringify(l); } catch { return ''; } }).join('\n');
+}
+
 /** The tools a request carries (the OpenAI tools array, or the Messages API's own). */
 function toolCount(req = {}) {
     const openai = req.openai && Array.isArray(req.openai.tools) ? req.openai.tools.length : 0;
@@ -256,4 +266,4 @@ function preferMatches(provider, model, prefer) {
     return Boolean(prefer.provider || prefer.model);
 }
 
-module.exports = { preferredTarget, preferMatches, detectTask, capabilitiesOf, hardNeeds, rank, reasonFor, workKind, leadingText, tokensOf, tierRank, TIER_RANK, DEFAULT_TIER };
+module.exports = { preferredTarget, preferMatches, detectTask, capabilitiesOf, hardNeeds, rank, reasonFor, workKind, leadingText, toolsText, tokensOf, tierRank, TIER_RANK, DEFAULT_TIER };

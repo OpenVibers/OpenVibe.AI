@@ -230,5 +230,47 @@ t.test('the holds of their paid runs go in their export and are erased with the 
     } finally { }
 });
 
+// openvibe-sdk 0.249.0: what a person owns under owner_type 'user' (owner_id) is theirs to read. Their presets, deep
+// dives and video analyses go with the account; their batches and receipts are money records and stay. An app's rows
+// and Bo's are never touched.
+t.test('what they own by owner_id goes in their export; presets, deep dives and video analyses are erased, batches and receipts kept', async () => {
+    const { h, stub } = await getShared();
+    try {
+        const at = '2026-12-24T10:00:00.000Z';
+        for (const [type, id, name] of [['user', A, 'ada'], ['user', B, 'bo'], ['app', 'app_01JZ0000000000000000000APP', 'app']]) {
+            await h.db.exec('INSERT INTO ai_presets (owner_type, owner_id, name, policy, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)', [type, id, `cheap-${name}`, JSON.stringify({ max_usd: 1 }), at]);
+            await h.db.exec("INSERT INTO batches (id, owner_type, owner_id, status, items, created_at, updated_at) VALUES ($1, $2, $3, 'succeeded', 1, $4, $4)", [`bat_${name}`, type, id, at]);
+            await h.db.exec("INSERT INTO deep_dives (id, run_id, owner_type, owner_id, question, depth, site_limit, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'quick', 3, $6, $6)", [`dd_${name}`, `run_dd_${name}`, type, id, `What does ${name} ask?`, at]);
+            await h.db.exec('INSERT INTO video_analyses (id, run_id, owner_type, owner_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)', [`va_${name}`, `run_va_${name}`, type, id, at]);
+            await h.db.exec('INSERT INTO ai_receipts (id, run_id, owner_type, owner_id, body, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [`rcpt_${name}`, `run_rc_${name}`, type, id, JSON.stringify({ cost_usd: 0.01 }), at]);
+        }
+        const deliver = async (event) => {
+            const body = JSON.stringify({ event, seq: 1 });
+            const res = await fetch(`${h.base}/internal/events`, { method: 'POST', body, headers: { 'Content-Type': 'application/json', ...signDeliveryHeaders(body, SECRET) } });
+            return { status: res.status, json: await res.json().catch(() => null) };
+        };
+        const r = await deliver(ev('evt_01JZ0000000000000000000E05', 'network.account.export_requested', { export_id: 'exp_01JZ0000000000000000000EX5', subject: A }));
+        assert.deepStrictEqual([r.status, r.json.outcome], [200, 'exported']);
+        const part = stub.calls.find((c) => c.url === '/internal/account-exports/exp_01JZ0000000000000000000EX5/parts');
+        const files = Object.fromEntries(part.body.files.map((f) => [f.name, f.content]));
+        assert.deepStrictEqual(files['exchange-presets.json'].map((x) => x.name), ['cheap-ada']);
+        assert.deepStrictEqual(files['batches.json'].map((x) => x.id), ['bat_ada']);
+        assert.deepStrictEqual(files['deep-dives.json'].map((x) => [x.id, x.question]), [['dd_ada', 'What does ada ask?']]);
+        assert.deepStrictEqual(files['video-analyses.json'].map((x) => x.id), ['va_ada']);
+        assert.deepStrictEqual(files['receipts.json'].map((x) => x.id), ['rcpt_ada']);
+        assert.ok(!JSON.stringify(part.body).includes(B) && !JSON.stringify(part.body).includes('_bo') && !JSON.stringify(part.body).includes('_app'), 'nobody else\'s rows');
+
+        const d = await deliver(ev('evt_01JZ0000000000000000000D05', 'network.account.deleted', { deletion_id: 'del_01JZ0000000000000000000DX5', subject: A, aliases: [] }));
+        assert.deepStrictEqual([d.status, d.json.outcome], [200, 'erased']);
+        const count = async (table, id) => Number(await h.db.value(`SELECT count(*)::int FROM ${table} WHERE owner_id = $1`, [id]));
+        for (const table of ['ai_presets', 'deep_dives', 'video_analyses']) {
+            assert.strictEqual(await count(table, A), 0, `her ${table} are erased`);
+            assert.strictEqual(await count(table, B), 1, `Bo's ${table} stay`);
+            assert.strictEqual(await count(table, 'app_01JZ0000000000000000000APP'), 1, `the app's ${table} stay`);
+        }
+        for (const table of ['batches', 'ai_receipts']) assert.strictEqual(await count(table, A), 1, `${table} are money records and stay`);
+    } finally { }
+});
+
 t.test('shutdown', async () => { if (sharedH) await sharedH.stop(); if (sharedStub) await sharedStub.close(); });
 t.run();

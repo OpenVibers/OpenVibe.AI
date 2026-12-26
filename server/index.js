@@ -42,10 +42,13 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // AI Exchange F: Billing Credits for paid managed inference (AI_CREDITS, off). The manager is created when the
     // flag is on, including when an owner turns it on live (D11 onExchange below); runs use the facade.
     let credits = null;
+    // Who records Billing's answer to a settle the durable queue delivered later (the own endpoints, below).
+    const settledListeners = [];
+    const onSettled = async (row, answer) => { for (const fn of settledListeners) await fn(row, answer); };
     function ensureCredits() {
         const testers = config.credits && Array.isArray(config.credits.testers) ? config.credits.testers : [];
         if (credits || !(config.credits && (config.credits.enabled || testers.length))) return credits;
-        credits = require('./credits').createCredits({ config, db, registry, env, fetchImpl, clock, log, networkUrl: config.networkInternalUrl });
+        credits = require('./credits').createCredits({ config, db, registry, env, fetchImpl, clock, log, networkUrl: config.networkInternalUrl, onSettled });
         if (credits && !(config.modelCatalog && config.modelCatalog.enabled)) {
             log.warn('[credits] AI_CREDITS is on but AI_MODEL_CATALOG is off: no offer declares managed access, so no request is charged');
         }
@@ -54,7 +57,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     }
     // D11 owner settings: ai.exchange and ai.provider_keys on openvibe-shared/config. The provider-key store also
     // refreshes the synchronous vault cache, and its one-time migration runs before any provider is built.
-    const settings = await require('./settings').createSettings({ db, config, registry, clock, env, log, onExchange: () => ensureCredits() });
+    const settings = await require('./settings').createSettings({ db, config, registry, clock, env, log, fetchImpl, onExchange: () => ensureCredits() });
     // The GPU provisioner (the design's "OpenVibe GPUs"): it is off until the owner has set a marketplace
     // API key and a monthly cap in the owner settings (ai.gpus). The reconciler rents, health-checks and
     // scales the instances to zero; it never spends past the cap.
@@ -207,8 +210,11 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // A person's own endpoint (the design's product line 6): a private rent on the same GPU provisioner, with a
     // Billing hold before it starts and the exact seconds settled when it stops. It is off until the owner has
     // a GPU key and a monthly cap AND Balance billing is on; the public status says which one is missing.
-    const ownEndpoints = require('./gpu/endpoints').createOwnEndpoints({ db, gpus, credits: creditsRef, config, clock, fetchImpl, log });
+    const ownEndpoints = require('./gpu/endpoints').createOwnEndpoints({ db, gpus, credits: creditsRef, config, clock, fetchImpl, log,
+        // Billing's public price list: the GPU hold's top margin when a person's own prices cannot be read.
+        priceBook: require('./price-book').createPriceBook({ billingUrl: config.credits && config.credits.billingUrl, fetchImpl, clock, log }) });
     gpus.attachEndpoints(ownEndpoints);
+    settledListeners.push((row, answer) => ownEndpoints.settledLater(row, answer));
     // BA3: the runs and the batcher need each other (a batch-class run is created first, then queued), so
     // the runs hold this facade and the batcher fills it in below, before any request can arrive.
     const batchRef = {};

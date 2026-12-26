@@ -26,7 +26,7 @@ const db = {
         assert.ok(!/created_at::timestamptz\s*>=/.test(sql), 'no per-row cast in the window');
         assert.match(sql, /r\.created_at >= \? AND r\.created_at <= \?/, 'the window compares as text');
     }
-    const perRead = 5;   // attempts, cached, latencies, tokens, the last day's attempts
+    const perRead = 6;   // attempts, cached, latencies, tokens, the last day's and the last hour's attempts
 
     let open; release = new Promise((ok) => { open = ok; });
     const both = Promise.all([seen.read({ days: 7 }), seen.read({ days: 7 })]);

@@ -53,7 +53,7 @@ t.test('boot with the public origin as BASE_URL', async () => {
 t.test('the home: a browser is sent to Exchange, curl still gets the API index', async () => {
     const r = await moved('/', '/');
     assert.match(r.headers.get('vary'), /\bAccept\b/i);
-    assert.match(r.headers.get('cache-control'), /^public, max-age=300$/);
+    assert.match(r.headers.get('cache-control'), /^public, max-age=120, stale-while-revalidate=3600$/);
     for (const accept of [undefined, '*/*', 'application/json', 'text/plain']) {
         const text = await request(h.base, 'GET', '/', { headers: accept ? { Accept: accept } : {} });
         assert.strictEqual(text.status, 200, String(accept));
@@ -149,6 +149,9 @@ t.test('/llms.txt stays on AI and carries the creation catalogue', async () => {
                 `- You get back: ${c.returns}`,
                 `- Who: ${who}${c.access.floor_18 ? ', 18+ only' : ''}`,
                 `- Cost: ${c.costs_coins ? 'a run may use paid AI after your free allowance' : 'free'}`,
+                ...[c.prerequisites.filter((p) => p.code !== 'coins').map((p) => p.text).join(' ')].filter(Boolean).map((text) => `- Needs: ${text}`),
+                `- Lands in: ${productName(c.destination.product)}, ${{ draft: 'as a draft you edit', proposal: 'as a proposal a person reviews', saved: 'saved as yours', shown: 'shown to you and not kept' }[c.destination.lands_as]}`,
+                `- Proof: ${c.evidence.status === 'verified' ? `checked by ${c.evidence.check}` : `not proven yet. ${c.evidence.note}`}`,
                 `- Start here: ${c.start_url}`,
                 `- Behind it: ${c.workflow ? `workflow \`${c.workflow}\`` : ''}${c.workflow && c.task ? ' · ' : ''}${c.task ? `task \`${c.task}\`` : ''}`, '');
         }

@@ -21,6 +21,7 @@ const { consoleRouter } = require('./console');
 const { createPersonSessions } = require('./person-session');
 const { runPageRouter } = require('./run-pages');
 const ovServe = require('openvibe-shared/serve');
+const agentFiles = require('./agent-files');
 const pkg = require('../package.json');
 
 const { adminRoutes } = require('openvibe-shared/config');
@@ -143,7 +144,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     app.get('/api/v1/ai-companies', require('./companies').companiesRoute({ registry, env, clock, log }));
     // The public price table (plan §AB.10, §AB.17): what a GPU hour and an agent desktop cost, read from the
     // providers themselves. Cached for an hour; no token, and nothing here spends anything.
-    app.use('/api/v1/prices', require('./api/prices').pricesRouter({ settings, gpuMarket, fetchImpl, clock, log }));
+    app.use('/api/v1/prices', require('./api/prices').pricesRouter({ settings, gpuMarket, fetchImpl, clock, log, maxBytes: config.publicReads ? config.publicReads.maxAnswerBytes : undefined }));
     app.get('/llms.txt', async (req, res, next) => {
         try {
             res.setHeader('Cache-Control', 'public, max-age=300');
@@ -287,7 +288,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
                     if (!provider || provider.kind === 'stub' || provider.kind === 'whisper' || provider.auth_mode === 'none') return null;
                     const own = require('./vault').get(provider.key);
                     // Which saved revision the test sends, whether the Setup value opened, a staged change and availability.
-                    const keyState = await ownerInputs.providerKeyState({ store: settings.providerKeys.store, key, provider, own, pool, registry });
+                    const keyState = await ownerInputs.providerKeyState({ store: settings.providerKeys.store, key, provider, own, pool, registry, search });
                     const name = provider.display_name || provider.key;
                     if (own) return { value: own, source: 'vault', provider, keyState, name };
                     const ref = /^env:([A-Z][A-Z0-9_]{0,63})$/.exec(String(provider.secret_ref || ''));
@@ -430,9 +431,10 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // Accept counts only when the client prefers Markdown to HTML, as Exchange decides it (server/app.js there): a
     // refusal (text/markdown;q=0) or a lower weight than HTML (text/html, text/markdown;q=0.1) gets the HTML page.
     const wantsTwin = (req) => req.query.format === 'markdown' || Boolean(req.get('accept') && req.accepts(['text/html', 'text/markdown']) === 'text/markdown');
+    // A moved page is short and public (server/agent-files.js); one that switches on Accept says so in Vary.
     const moved = (to, twin) => (req, res) => {
         if (twin) res.vary('Accept');
-        res.redirect(301, `${EXCHANGE}${twin && wantsTwin(req) ? twin : to}${queryOf(req)}`);
+        res.set('Cache-Control', agentFiles.PAGE_CACHE).redirect(301, `${EXCHANGE}${twin && wantsTwin(req) ? twin : to}${queryOf(req)}`);
     };
     app.get('/', (req, res) => {
         res.vary('Accept');
@@ -444,35 +446,37 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
         const markdown = req.query.format === 'markdown' || pick === 'text/markdown';
         const html = !markdown && pick === 'text/html';
         if (html || markdown) {
-            res.set('Cache-Control', 'public, max-age=300');
+            res.set('Cache-Control', agentFiles.PAGE_CACHE);
             return res.redirect(301, `${EXCHANGE}${markdown ? '/index.md' : '/'}${queryOf(req)}`);
         }
-        res.type('text/plain').send([
-            'OpenVibe.AI: providers, models, routing, versioned prompt templates and workflows, runs, citations, scoped cache, quotas and audit.',
-            '',
-            'The public pages (home, prices and latency, the changelog, the FAQ) are OpenVibe.Exchange now:',
-            `${EXCHANGE}/`,
-            '',
-            'POST /api/v1/runs {workflow, input, target?, idempotency_key}   run a workflow (?wait=ms)',
-            'GET  /api/v1/runs/:id    POST /api/v1/runs/:id/cancel|retry',
-            'POST /api/v1/{chat,generate,summarize,classify,extract,enrich,embed}',
-            'GET  /api/v1/workflows | templates | routes | providers | models | quotas | usage | audit',
-            'GET  /api/v1/creations      what AI can make (public, cached, CORS open); .md for Markdown',
-            'GET  /llms.txt              the same catalogue for AI readers',
-            'GET  /api/health, /api/ready, /release.json',
-            'GET  /runs/:id  your run receipt (OpenVibe.Network sign-in; your own runs only)',
-            `GET  ${EXCHANGE}/privacy/keys   your own provider keys and session cookies`,
-            `GET  ${EXCHANGE}/console        owner-only AI operator console`,
-            '',
-            'Callers authenticate with OpenVibe.Network tokens (audience openvibe.ai): first-party service tokens, or a',
-            "developer app's token (ai.app.run) on the six direct operations and GET /api/v1/runs/:id.",
-            'Developer apps: https://openvibe.services/projects',
-            'AI output is a draft/evidence package attributed to a workflow, model and run, never to a person.',
-            '',
-            'Source: https://github.com/OpenVibers/OpenVibe.AI',
-            '',
-        ].join('\n'));
+        return textIndex(req, res);
     });
+    // The text index for curl: a fixed name, so the short rule and a 304 for a reader who has it (server/agent-files.js).
+    const textIndex = agentFiles.namedFile('text/plain; charset=utf-8', () => [
+        'OpenVibe.AI: providers, models, routing, versioned prompt templates and workflows, runs, citations, scoped cache, quotas and audit.',
+        '',
+        'The public pages (home, prices and latency, the changelog, the FAQ) are OpenVibe.Exchange now:',
+        `${EXCHANGE}/`,
+        '',
+        'POST /api/v1/runs {workflow, input, target?, idempotency_key}   run a workflow (?wait=ms)',
+        'GET  /api/v1/runs/:id    POST /api/v1/runs/:id/cancel|retry',
+        'POST /api/v1/{chat,generate,summarize,classify,extract,enrich,embed}',
+        'GET  /api/v1/workflows | templates | routes | providers | models | quotas | usage | audit',
+        'GET  /api/v1/creations      what AI can make (public, cached, CORS open); .md for Markdown',
+        'GET  /llms.txt              the same catalogue for AI readers',
+        'GET  /api/health, /api/ready, /release.json',
+        'GET  /runs/:id  your run receipt (OpenVibe.Network sign-in; your own runs only)',
+        `GET  ${EXCHANGE}/privacy/keys   your own provider keys and session cookies`,
+        `GET  ${EXCHANGE}/console        owner-only AI operator console`,
+        '',
+        'Callers authenticate with OpenVibe.Network tokens (audience openvibe.ai): first-party service tokens, or a',
+        "developer app's token (ai.app.run) on the six direct operations and GET /api/v1/runs/:id.",
+        'Developer apps: https://openvibe.services/projects',
+        'AI output is a draft/evidence package attributed to a workflow, model and run, never to a person.',
+        '',
+        'Source: https://github.com/OpenVibers/OpenVibe.AI',
+        '',
+    ].join('\n'));
     // The exact page map. A Markdown twin points at its Exchange twin, not at the HTML page.
     app.get('/stats', moved('/models', '/models.md'));
     app.get('/updates', moved('/status', '/status.md'));
@@ -483,9 +487,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
 
     // Discovery: the human site is Exchange, so this origin asks crawlers to leave it alone and names the map
     // that matters. Machine routes (the API, release.json, a run's receipt) are not crawled anyway.
-    app.get('/robots.txt', (_req, res) => {
-        res.type('text/plain').send(`User-agent: *\nAllow: /llms.txt\nAllow: /api/v1/creations\nAllow: /api/v1/creations.md\nDisallow: /\nDisallow: /runs\nDisallow: /console\nDisallow: /auth/\nDisallow: /api/\n\n# The human site is OpenVibe.Exchange; the API stays here.\nSitemap: ${EXCHANGE}/sitemap.xml\n`);
-    });
+    app.get('/robots.txt', agentFiles.namedFile('text/plain; charset=utf-8', () => `User-agent: *\nAllow: /llms.txt\nAllow: /api/v1/creations\nAllow: /api/v1/creations.md\nDisallow: /\nDisallow: /runs\nDisallow: /console\nDisallow: /auth/\nDisallow: /api/\n\n# The human site is OpenVibe.Exchange; the API stays here.\nSitemap: ${EXCHANGE}/sitemap.xml\n`));
 
     // A browser asking for a page that is not here goes to the same path on Exchange: the human site moved, so a
     // stale link lands on the page of that name, and a page that never existed is Exchange's honest 404 (11-12: sending
