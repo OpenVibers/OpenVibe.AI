@@ -231,6 +231,10 @@ function load(env = process.env) {
             // Plan 241: how long placement keeps a provider's usage totals in memory (per provider and period start,
             // cleared whenever a run's usage is recorded). 0, the default, reads usage_daily on every decision.
             usageCacheMs: Math.max(0, Math.min(60000, int(env.AI_ROUTING_USAGE_CACHE_MS, 0))),
+            // A person who waits (an interactive run) gives an offer measured slow (its median answer at or over this,
+            // server/providers/slow-offers.js) only this long to start answering while another model can still take
+            // the run; then the next model answers. Background runs keep their own room. 0 turns it off.
+            firstAnswerMs: Math.max(0, Math.min(60000, int(env.AI_FIRST_ANSWER_MS, 10000))),
         },
         // AI Exchange P7 (PLAN §D/§E): alias routes ranked by measured evidence. Off by default; with the flag
         // off nothing is written and no order changes. The EWMA alpha, the minimum sample count below which
@@ -273,6 +277,10 @@ function load(env = process.env) {
             // In tests the wait caps at 2 s, not 20 s: queued local work still gets its turn (holders in tests run
             // hundreds of ms), but a stuck slot cannot stall a whole file for twenty seconds.
             waitMs: Math.max(0, int(env.AI_LOCAL_LLM_WAIT_MS, nodeEnv === 'test' ? 2000 : 20000)),
+            // One shared service across apps (plan new 243, server/budget/local-share.js): seconds of local model time per
+            // caller per window, e.g. `search=600,live=120,*=300`. Empty (the default) budgets nobody.
+            callerBudgets: String(env.AI_LOCAL_LLM_CALLER_BUDGETS || '').trim(),
+            budgetWindowSeconds: Math.max(1, int(env.AI_LOCAL_LLM_BUDGET_WINDOW_S, 3600)),
             // The same model on a Link machine (plan §AD.23 step 2, server/providers/machine-backed.js): a Bot machine
             // (dev_…), its owner (usr_…) and the model's name there (an Ollama tag, e.g. qwen2.5:1.5b). Unset: the host.
             machine: String(env.AI_LOCAL_LLM_MACHINE || '').trim(),
@@ -506,12 +514,16 @@ function load(env = process.env) {
             failureThreshold: Math.max(1, int(env.AI_BREAKER_FAILURES, 3)),
             cooldownMs: int(env.AI_BREAKER_COOLDOWN_MS, 60000),
             // A provider that answered "insufficient balance" is out of money, not flaky: its circuit stays open this
-            // long (10 minutes), shared by every request, before one probe is allowed to spend again.
-            exhaustedCooldownMs: Math.max(60000, int(env.AI_BREAKER_EXHAUSTED_COOLDOWN_MS, 15 * 60000)),
+            // long (an hour), shared by every request, before one probe is allowed to spend again; each failed probe
+            // doubles it up to a day. A usage limit that names a date stays open until that date instead.
+            exhaustedCooldownMs: Math.max(60000, int(env.AI_BREAKER_EXHAUSTED_COOLDOWN_MS, 60 * 60000)),
             // A run of transient failures opens the offer for this long, doubling on every failed probe to the
             // ceiling. The first pause is 30 seconds and the offer is never away for more than 10 minutes.
             transientBackoffMs: Math.max(1000, int(env.AI_BREAKER_BACKOFF_MS, 30000)),
             transientMaxMs: Math.max(30000, int(env.AI_BREAKER_MAX_BACKOFF_MS, 10 * 60000)),
+            // A run of real timeouts in a row (failureThreshold of them) rests the offer this long, not 30 seconds: a slow
+            // free tier is still slow half a minute later (12-23, Gemini's Gemma 4). Capped by transientMaxMs.
+            timeoutRestMs: Math.max(0, int(env.AI_BREAKER_TIMEOUT_REST_MS, 5 * 60000)),
         },
         // One retry on a transient failure (timeout, 429, 5xx, connection reset) before the
         // router moves on to the fallback — Live's rule.

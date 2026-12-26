@@ -3,6 +3,7 @@ const { requestFor, query } = require('../transport');
 module.exports = {
     id: 'brave-images', byok: true,
     kinds: ['images'], key_env: 'SEARCH_BRAVE_IMAGES_KEY', credential_id: 'brave', hosts: ['api.search.brave.com'],
+    refused_codes: ['SUBSCRIPTION_TOKEN_INVALID'],
     class: 'web_image_discovery',
     source: 'https://api-dashboard.search.brave.com/app/plans', freshness: [],
     upstreams: ['brave'],

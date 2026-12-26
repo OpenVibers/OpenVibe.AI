@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.489.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.503.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -144,8 +144,10 @@ idempotent replay):
 | `POST /api/v1/{chat,generate,summarize,classify,extract,embed,image}` (no `enrich`), `GET /runs/:id` (the app's own runs) | `ai.app.run` for a developer-app token ([Developer apps](#developer-apps)) |
 | `GET /api/v1/runs`, `GET /runs/:id` (+ citations, request-log metadata), `GET /runs/:id/citations` | `ai.run.read` (own runs) |
 | `GET /api/v1/actions?subject=usr_…` — one person's Action Center items (`common.action-list-result@1`, runs whose `on_behalf_of` is that person) | `ai.actions.read` (first-party service) |
-| `POST /api/v1/memory/items:batch`, `GET/PATCH/DELETE /api/v1/memory/items[/:id]`, `DELETE /api/v1/memory/items?source=`, `GET /api/v1/memory/profile` | `ai.memory.read` / `ai.memory.write` (the person's own token, or a service acting `on_behalf_of` them) |
+| `GET /api/v1/resources` (`?project=&owner=&kind=&cursor=&limit=`) — the resource index: every batch as an `ai.batch` `common.resource-summary@1` (size, status, owner, an app's project; never a prompt, answer, model or price). `GET /api/v1/resources/:ovrn` answers 404: a batch has no OVRN | `ai.resource.read` (first-party service; planned in Contracts until a release makes it active) |
+| `POST /api/v1/memory/items:batch`, `GET/PATCH/DELETE /api/v1/memory/items[/:id]`, `DELETE /api/v1/memory/items?source=&scope=`, `POST /api/v1/memory/import:preview`, `GET /api/v1/memory/profile` | `ai.memory.read` / `ai.memory.write` (the person's own token, or a service acting `on_behalf_of` them) |
 | `GET /api/v1/memory/search?q=&scopes=` — active items only, at most 8, in the grant's scopes, audited | `ai.memory.read` plus `on_behalf_of` |
+| `GET /api/v1/memory/discover?sources=` — read-only: reads only the named memory services and shows which notes are new, writes nothing (`docs/memory-m5.md`) | `ai.memory.read`, the person's own token only |
 | `GET/PUT/DELETE /api/v1/me/credentials[/:provider]`, `POST /api/v1/me/credentials/:provider/test`, `GET/PUT /api/v1/me/ai/preferences` | `ai.me.read` / `ai.me.manage` — the person's own token or AI-site session only; a service token or `on_behalf_of` is refused. A site session token (audience `openvibe.network`) may read these hints and settings but never write them: a write needs a token whose `aud` includes `openvibe.ai`, or AI's own same-origin session |
 | `GET /api/v1/workflows\|templates\|routes[/:key]` | `ai.run.create`, `ai.workflow.manage` or `ai.usage.read` |
 | `GET /api/v1/routes?operation=generate` | the same read: every route's `offers` (`{provider, model}`), plus the operation's deduplicated `offers` |
@@ -173,6 +175,9 @@ key fail; provider configuration (an active provider without its credentials, or
 circuit) degrades it. `/metrics` (openvibe-shared/metrics) carries golden signals by route template,
 `ai_runs{state="queued"|"running"}`, `ai_provider_circuit{provider,state}` and the measured
 `ai_provider_circuit_open{provider,model,class}` and `ai_provider_failures_total{provider,class}`.
+`ai_routing_usage_reads_total{kind,result}` and `ai_routing_usage_rereads_total{kind,within}` count the router's
+usage reads since start and how many a usage cache of 1, 5, 15 or 60 s would have skipped, so
+`AI_ROUTING_USAGE_CACHE_MS` can be chosen from real traffic.
 
 Each HTTP request is aggregated by route template, method and status class, never by raw URL; `/shared`
 files, static assets, health, readiness and `/metrics` are not counted. Once a minute one `http.request`
@@ -239,7 +244,9 @@ minutes). One worker polls the batches the provider is working on (the claim is 
 expires on its own, so several workers are safe), writes every answer onto its own run (the status,
 the output, the tokens and the cost **at the provider's batch price**) and finishes the run on the
 ordinary path: the same settle, the same receipt, the same events. A deadline the provider cannot
-meet re-routes the item to the ordinary (background or standard) path, and the item says so.
+meet re-routes the item to the ordinary (background or standard) path, and the item says so. A
+re-routed customer item keeps what its one run did: its answer and that run's charge, or its error.
+It is never queued again, so it is never answered or charged twice.
 
 The money: the cost written on a run is what the provider really charged for the tier it really ran
 on (its own list price times its own batch discount), computed in nano-USD. The customer is charged
@@ -587,8 +594,11 @@ failure. A failure is classified as `balance` (402, `insufficient_quota`, "credi
 OpenRouter's 402 credits), `auth` (401/403), `rate_limit` (429), `transient` (timeout, 5xx, broken
 stream) or `request` (400/413/422 and context too long). The circuit is per provider+model
 (`provider_circuits`, migrations/0060, survives a restart): balance and auth open it at once and are
-never retried; a run of transient failures opens it for 30 s doubling to 10 min; rate limits and
-malformed requests never open it. A balance/auth circuit may probe the next real request after
+never retried; a run of transient failures opens it for 30 s doubling to 10 min (a run of real timeouts for
+`AI_BREAKER_TIMEOUT_REST_MS`, 5 min); rate limits and malformed requests never open it. A person who waits is
+not kept on a slow model: an interactive run gives an offer whose median answer is over `AI_FIRST_ANSWER_MS`
+(10 s) only that long, and does not retry a timeout, while another model can take the run
+(`test/slow-offer-first-answer.test.js`). A balance/auth circuit may probe the next real request after
 `AI_BREAKER_EXHAUSTED_COOLDOWN_MS` (15 minutes) and closes on a success or when the provider's key
 changes. The catalogue reports `up`, `degraded` (over 5% of at least 10 requests in the last hour) or
 `down`, with `status_reason`, `status_since` and `status_class`. When nothing can serve, the run answers `ai.resting`; a fallback that answers is
@@ -839,7 +849,8 @@ data policy), `exchange_chat` (one completion on the person's allowance, or thei
 `queries` merged and deduplicated, `output` results/answer/structured, sites and a date; each result names the engines
 that agreed and carries the passage that answers, and the receipt names any call the budget left out),
 `exchange_fetch` (one public https page as text, cut at 60,000 characters), `exchange_contents` (up to 20 pages at
-once: text, key passages, summaries, links, a past version), `exchange_research` (instructions in, a cited report or a
+once: text, key passages, summaries, links, a past version), `exchange_find` (what a link, a photo or a few words are
+about: the facts by profile, each with the pages that say so, confirmed or reported), `exchange_research` (instructions in, a cited report or a
 filled schema out; it waits up to `wait_s`, else answers the run's id to read later with `{ id }`), `exchange_list`
 (a list found on the web or given as `candidates`, each checked against conditions with its sources, columns filled;
 waits the same way) and `exchange_usage` (the person's own
@@ -1011,6 +1022,19 @@ wiki page) never offer it. It answers with `AI_LOCAL_LLM_MAX_TOKENS` (512) at mo
 the host. Private data with no other private offer, and embeddings, wait for their turn (`AI_LOCAL_LLM_WAIT_MS`,
 20 seconds, eight at most); anything else goes on to the next offer. A run that it answered names `local`/`local2` as its provider and marks the receipt local.
 
+The local model is one service shared by every app. `/metrics` counts each caller's time and calls on it
+(`ai_local_model_seconds`, `ai_local_model_calls`; a caller is a service id, `app`, `person` or `other`, never a
+person's id). `AI_LOCAL_LLM_CALLER_BUDGETS` (empty: off) gives callers seconds per window
+(`AI_LOCAL_LLM_BUDGET_WINDOW_S`, an hour), e.g. `search=600,live=120,*=300`: a caller that has used its seconds is
+skipped on the local offer with `local_budget` (counted in `ai_local_model_budget_refused`) and the next offer
+answers; private work with no other private offer is refused until the window turns. The budget is decided when the
+slot is claimed, so work that waited for its turn is checked again when it is handed the slot, and a caller's use is
+its settled time plus what its calls still holding a lane have held so far. Windows are fixed (a hold across a boundary
+is split between them), budgeted callers' time is kept in `ai_local_model_usage` so a restart does not reset it, a
+retry on the local model stops once the budget is spent, and a call is counted each time a request is sent to the model.
+When a person waits, a local offer the caller has no budget left for does not count as another model that can take
+the run, so a slow or timed-out model keeps its time and its retry.
+
 Local embeddings are off unless `AI_LOCAL_EMBED_MODEL` names an embedding model the server at `AI_LOCAL_LLM_URL`
 answers at `/embeddings`. Then `local` advertises `embed`, the model is registered as an `embedding` model, and
 `default.embedding` (a capability pool) offers it beside the shared provider's `AI_EMBEDDING_MODEL`; `local` is
@@ -1029,12 +1053,21 @@ mix vectors from different providers (re-embed when the provider changes).
 | Guarantee | Test |
 |---|---|
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
+| `GET /api/v1/ai-companies` lists every company the router may send work to now (on, with its key; hidden ones too) and Google whenever `POST /api/v1/decisions` can call its Decisions API (its record on or off), with what it keeps and whether it trains, each fact with its page, "we don't know" when nobody recorded it, the weaker reading when two records share a company (whichever was read first), a name that never folds a provider into OpenVibe's own, community or unnamed line, a 503 (never an empty list) when the read fails, and no key, base URL, price or internal name; one line per company by its own name (Google for the Gemini key and both voices, Amazon for Polly, OpenRouter, Cloudflare), CLIP on OpenVibe's node on its own line and on a person's on the community one, a record's use from its capabilities when it has no model rows (and no line when it has none), where the company keeps the data when its page says, Anthropic, DeepSeek and Cloudflare (Workers AI's own models only) read from their own pages on 2026-12-23, and that reading reaching a Setup row that held the old placeholder | `test/ai-companies.test.js` |
+| Every model the Exchange catalog lists carries its own company's rules (age, places, business, what it may not be used for), each line with the company's own page and the day it was read: the 23 models listed on 2026-12-24 (`test/fixtures/exchange-catalog/callable-2026-12-24.json`) and every model the seed gives their providers; Gemma 4 follows its Apache 2.0 license, Muse Meta's Model API terms, whisper.cpp and CLIP OpenAI's MIT releases and BGE its MIT license, a license with no such rule saying so; a model on OpenVibe's own machines says no key is needed | `test/company-rules.test.js` |
+| "Stop at $X a day" on a person's own key (`PUT /api/v1/me/credentials/:provider/limit`, `server/key-day-limit.js`): a key without a limit behaves as before; the key list read carries each key's limit, today's use and the day's 80 percent notice (once a day); the limit stops the next request on the key, never the one running, and the run is not handed to the network (or to a later task choice) instead; on a key with a limit requests take turns (the next one reads the day once the running one's answer is in it), so two at once beside $9 of $10 never both go, whatever each costs, and a key goes past its limit by one request at most; a service using the person's key reads only that the limit is reached, never their amounts, limit or time zone (the person's own run is told all three); an answer whose request-log row could not be written still counts, and a day's use that cannot be read refuses the request (`credential.limit_unavailable`) without handing it to the network; a service naming the person uses their keys only for the providers they allowed that service (`/api/v1/me/key-apps`), read again when the run starts and before each request, and their only_my_keys still keeps the network out; an answer from a model with no price counts at the standard rates, never as free (one priced at 0 counts 0); requests side by side that pass 80 percent between them give the notice; the day is the person's own (their time zone, saved with the limit; UTC for a key saved before it) and turns over at their midnight; the service-stored key is refused at admission too; a re-save keeps the limit; the key is never in an answer or a log line | `test/key-day-limit.test.js` |
+| An answer on a person's own key from a model `AI_PRICING_JSON` does not price: the cost the provider's answer reported (OpenRouter's `usage.cost`, with what a key linked there charged), else the catalog's price for that model at that provider (its models row as typed: no markup, no override) when the key reaches that provider's own host; so the key's daily limit counts what it cost and stops the next request; a key pointed at another host, a catalog row with no output price or a catalog that cannot be read never price it from the catalog, and the limit still counts it at the standard rates; a model `AI_PRICING_JSON` prices keeps that price; what the key spent is the key's, not OpenVibe's: the run's own cost stays as before, so the Setup page's monthly cap and an Exchange key's monthly cap do not count it | `test/own-key-price.test.js` |
+| Where a company trains unless the account turns it off, the list (`our_account`) and the Exchange catalog's `data_policy.trains` say which side our account is on: Google's Gemini API paid tier (seen in AI Studio's billing on 2026-12-13) and the AWS AI services opt-out policy (not checked yet, so Amazon may train); "does not train" only from a reading with proof, an https page and a day at most 90 days old, never from one that is missing, broken (2026-02-30 too), future-dated or older, nor from one taken before the record's key was set again (Setup, the console, the settings; Gemini's voices on the same key too), and a key whose stamp cannot be written is refused; the router's own facts unchanged; a row made before the field gets it from the seed and a later owner reading stays | `test/ai-account-training.test.js` |
+| A person's yes to a service ("your Vibes pay", `server/spend-consents.js`): a run it pays holds its whole limit from the moment it is stored, with the task and the yes locked, so runs started together (one task, or several tasks the same day) share what is left of the task and daily caps and what they may be charged adds up to at most the cap; the run's end replaces the hold with what it spent (a run that broke before any answer gives it all back), once; a yes taken back or lowered a moment ago binds the next run even while the old one is cached; a run stopped while its answer is written, stopped while it waits, failed by a restart, or a batch run finished after a restart (its plan stored before this too) settles its hold the same way, at once; a paid stream stopped or broken part way counts at least what Billing charges for what it streamed; a run that admission refuses is not stored and not counted against the quotas (its request and files); the holds go in the person's export and with their account | `test/credits-run.test.js`, `test/batch-run.test.js`, `test/account-data.test.js` |
+| The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
 | Edits are new versions; runs pin versions; lifecycle; admin versions survive reseeding | `test/versioning.test.js` |
 | A degraded primary falls back and records it; breaker; skips; timeouts; explicit `provider.unavailable` | `test/fallback.test.js` |
+| A spend cap claims only what it holds: a provider is judged as the router judges it (its class from the billing profile, `metadata.local`/`metadata.paid` and its kind; a locked or missing key is no key, an unreadable key state is "unknown"), a provider cap holds its own provider (not another sending the same key) and never a run pinned to one exact offer (every speech voice; the router checks it only while choosing among offers, proved by a speech run passing a reached Google TTS cap), shows the unrounded spend capHit compares, never names a billing account, and only a domain one company owns "may" share a project; a Setup cap shows one count for its whole task kind (every route of the kind and every key that ever was a direct alias of one, as check() sums since #1133), read with `setup/caps` check()'s own query and compared unrounded, labels every counted key as a route of the kind, a current alias or a former one (and names a counted key whose runs it no longer holds, and the other kind's cap that counts it too), holds no switched-off or repointed alias, names spend it does not count, and holds none of AI's own calls that create no run (proved by a deep dive's call on a capped route); a failed lookup is unavailable for exactly its part (injected through the handle, no DDL), never empty; the read writes nothing and never shows a key | `test/cap-coverage.test.js` |
 | 402/insufficient-quota opens the long exhausted circuit, never retries, fails over, then `ai.resting` | `test/provider-exhausted.test.js` |
 | Every provider error shape maps to balance/auth/rate_limit/transient/request; per-offer circuits, 30 s doubling backoff, persistence, key reset, catalogue status and the owner alert | `test/provider-circuits.test.js` |
 | An alias's routing plan (`GET /api/v1/admin/console/aliases/:alias/route`): the order and why, no provider request, no table changed (incumbents, metrics, circuits, request log, usage, runs), a dry-run evidence decision equal to the real one, the real call answering from the plan's first eligible offer, staff only | `test/explain-route.test.js` |
 | Hourly DeepSeek balance gauge, no key in logs, off under a drill | `test/provider-balance.test.js` |
+| Routing's usage reads are counted, with the reads a 1/5/15/60 s usage cache would have skipped (same provider and period, no run recorded since or during, failures apart), cache on or off | `test/routing-usage-repeats.test.js` |
 | Run receipts and their sign-in pages send one minified inline stylesheet whose CSP hash covers the bytes sent, under a size budget, with no inline script; the minifier keeps the source on an error | `test/console-inline-size.test.js` |
 | Quotas refuse with 429 + Retry-After **before** any provider call; per-service, attribution, cost caps | `test/quota.test.js` |
 | Free allowance: free up to the card's allowance then fully priced, reset per day/month (never for `none`), per subject, never past the cap under concurrent claims, absent at 0 | `test/free-allowance.test.js` |
@@ -1044,6 +1077,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Tier budgets: enforced per subject and per project and reset per window, two concurrent runs never both take the last unit, the free allowance's numbers unchanged on the Valkey store, one reading per accounted run from govern's `onUsage`, Valkey unreachable (paid 503, free admitted), off by default | `test/govern-tiers.test.js` |
 | The cache never crosses requester, actor, target or attribution scope | `test/cache.test.js` |
 | Queue caps: one caller cannot fill the run queue (per-caller and global 429 `queue.full` + Retry-After) | `test/queue.test.js` |
+| The shared local model: each caller's time and calls on `/metrics`, a caller over `AI_LOCAL_LLM_CALLER_BUDGETS` skipped on it while others are served, decided at the claim (a queued hand-off in either order, a spare lane, a running sibling), windows split at their boundary, the ledger kept across a restart, calls counted per request sent (none for a refusal before sending, one per retry), a timed-out model keeps its retry when only an over-budget local offer follows, off by default | `test/local-share.test.js` |
 | Idempotency, cancel (running and queued), retry, async polling, audit rows, restart recovery, no raw prompts or inline images kept | `test/runs.test.js` |
 | Media fetched only from allow-listed https OpenVibe hosts; DNS answers and every redirect hop re-checked (a public hop never reaches internal Media); size caps | `test/ssrf.test.js` |
 | The shared compiled-schema cache (caller-supplied schemas) is an LRU bounded by count and bytes, in Ajv too | `test/schemas.test.js` |
@@ -1054,6 +1088,8 @@ mix vectors from different providers (re-embed when the provider changes).
 | Public price/latency page: 200 without auth, rows from seeded stats and rate cards, the empty state, no caller ids, own-key providers, URLs or secrets | `test/stats-page.test.js` |
 | Conditional public reads: the prices, the Exchange catalogue and the measured metrics carry an ETag that leaves out `generated_at`/`cached`; a reader who sends it back (even through fetch(), which adds `Cache-Control: no-cache`) gets a 304 with no body for GET and HEAD, a stale tag gets the body, and an error is never a 304 | `test/public-conditional-reads.test.js` |
 | The OpenAI Responses adapter (`kind: responses`) with a stubbed fetch: request shape, output and usage parsing, `text.format`, error mapping, the key never in an error | `test/provider-responses.test.js` |
+| Setup's provider key Test names the `ai.provider_keys` revision that saved the key it sent (a later revision that leaves the key alone, or its address moved and back, does not move it; the same key entered again after a move is named by the revision that sealed it again, not the one it was locked in; a revision that cannot be established, when the history cannot be read, is unknown, never one that did not save the key), the provider's authorization result, availability and a staged revision apart (a staged revision that cannot be read is unknown, never none); a saved key that does not open is never reported working because the settings file's key behind it is accepted, keeps its revision (200 not_working, not 409 not set) and keeps what was tested beside it within Setup's 300 characters; accepted, refused and unknown stay apart (a timeout, a 408, a 429 or a model list answering another 4xx such as 404 is state unknown, ok false, never refused; a key nothing free can check (no free check, or a model list any key opens) is state unknown but keeps ok true, because Network's Setup dot reads only ok and must not show it Not working; a model list answering 402 is an accepted key on an empty account, connected); the saved and staged revisions are found however long the history; one paused model leaves the provider limited, only turned-off or withdrawn models, or a chat provider with no catalogue model at all, leave no route (unavailable), and health that cannot be read or reads a state routing does not name is unknown; when whether a key is saved in Setup cannot be read, nothing is tested (state unknown, ok false), and a search provider whose engine is paused after a failed search is unavailable, not available | `test/owner-inputs.test.js` |
+| The guided setup's provider test (`POST /api/v1/setup/providers/:provider/test`) names the same saved revision it tested (`tested`, `authorization`, `availability`, `setup`), passed or failed, with a refusal routing hid behind its stub fallback still called refused, and a search engine's own 401 or 403 called refused, not unknown; a saved key that does not open answers 409 `setup.key_locked` and sends nothing, so the settings file's key never stands in for it; an answer from another provider routing failed over to is a failure (refused when the provider refused), and a key saved while the test runs answers 409 `setup.key_changed` with no tested revision; a search test sends only the tested row's key (never another row's that advertises the same engine), counts the engine's own settings-file key (`SEARCH_EXA_KEY`) as `env`, calls Brave's 422 `SUBSCRIPTION_TOKEN_INVALID` refused and leaves the engine's pause after a failed search in its availability; when whether a key is saved in Setup cannot be read it answers 503 `setup.key_unknown` and sends nothing | `test/setup-api.test.js` |
 | Ported adapters against fake OpenAI/Anthropic servers, stub determinism, whisper filter, templates | `test/providers.test.js` |
 | OpenAI Chat Completions and Anthropic Messages pass the official-client fixtures (tool call + tool result, JSON response_format / structured tool, multi-turn system prompt, exact id, every alias) in JSON and SSE; usage is present and x_openvibe is top-level only | `test/protocol-compat.test.js` |
 | Parakeet: engine by language, 30 s pieces past 45 s, fallback to whisper, `ASR_ENGINE=whisper` | `test/parakeet.test.js` |
@@ -1064,6 +1100,9 @@ mix vectors from different providers (re-embed when the provider changes).
 | Capability proposals are valid contracts documents matching what is enforced | `test/proposals.test.js` |
 | The living price book: every listing read in its own shape, the guard refusing an IP literal, a change of 20% or less applied at once, one of more than 20% waiting for the owner and applied only on approval, the change log, the catalog's "price checked" date, the public changelog, the job off under a drill, the book due-based (a restart before the week does not run it, a restart after it does) and two instances at the same moment never both running | `test/price-book.test.js` |
 | Search rate cards: every engine's price in one versioned table, one active card per engine and unit, the hold at the ceiling and the settle at the price in exact nano-USD (never a float), a draft that is never used until the owner activates it, the receipt naming the card and the terms, a card older than ninety days saying so, and the owner's own routes (list, add a version, activate) | `test/search-rate-cards.test.js` |
+| A search answer whose write fails or comes back blank is written once more, only by a writer that has not written it (none left: the receipt says `no_other_writer`), from the same read sources and inside the same answer hold, with every write's spend charged (the search owns the retry, and each write is one provider call under a hard limit of what is left of the hold, `providers/spend-cap.js`; never after a floor refusal); a write nobody can say the cost of is booked at its limit and not written again, and one the search stops waiting for is booked at its limit and charged what it did cost once it ends; a blank answer is never shown or remembered; with no answer, `no_answer` names the step that failed (search, sources or answer) and why | `test/search-answer-write-retry.test.js` |
+| A model call reports the spend and the writers of all its attempts, on its result and on its error; offers are named by the router's stable `provider:model` (never the name a provider answers with), an offer a caller excludes (`ctx.excludeOffers`) is never asked, and with no other eligible offer the pool fails `provider.no_other_offer` before calling anyone; `ctx.singleAttempt` is one provider call, and an offer the call's spend cap skips does not use it up (off unless set) | `test/deep-dive-retry-other-model.test.js`, `test/provider-exclude-offers.test.js` |
+| Memory discovery reads only the services named in `sources`, refuses none or an unknown name (a prototype name such as `constructor` too) before any call, sends a key replaced mid-read only to its own host, shows `new`/`same`/`skipped` with redacted text and no key, and writes no item, sync time or connection health | `test/memory-discover.test.js` |
 
 ## Security
 
@@ -1165,7 +1204,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.489.0
-- openvibe-sdk: v0.237.0
-- openvibe-shared: v4.491.0
+- openvibe-contracts: v0.503.0
+- openvibe-sdk: v0.249.0
+- openvibe-shared: v4.526.0
 <!-- versions:end -->

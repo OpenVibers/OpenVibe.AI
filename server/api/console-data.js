@@ -10,6 +10,9 @@ const poolSeed = require('../providers/pool-seed');
 const gpuCatalog = require('../gpu/catalog');
 const { tokenCosts } = require('../gpu/token-cost');
 const aliasPlan = require('../routing/alias-plan');
+const { capCoverage, countKinds } = require('../budget/cap-coverage');
+const setupCaps = require('../setup/caps');
+const vaultKeys = require('../vault');
 const usageSamples = require('../usage-samples');
 
 /** Read-only JSON read models for Exchange's owner console. Every query is bounded and the query module redacts runs. */
@@ -50,11 +53,17 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         const subject = String(req.get('x-ov-subject') || '');
         return /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(subject) ? subject : req.principal.sub;
     };
-    // Exchange verifies the person's Network role before proxying this owner action. Only its service
-    // principal may cross this boundary, and it must name the owner whose audit row receives the change.
+    // The person Exchange's service names (x-ov-subject, a well-formed usr_ id), or null when the caller is anyone else
+    // or names no person. Exchange only reaches its console's routes as a verified owner (OpenVibe.Exchange
+    // server/http/console.js gates every route on the viewer's Network role), so its subject is the person who acted.
+    const exchangeSubject = (req) => {
+        const subject = String(req.get('x-ov-subject') || '');
+        return req.principal?.sub === 'svc:exchange' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(subject) ? subject : null;
+    };
+    // An owner action's gate is stricter: Exchange must also say the role it verified (x-ov-role: owner).
+    const exchangeOwner = (req) => (req.get('x-ov-role') === 'owner' ? exchangeSubject(req) : null);
     const gpuOwner = (req, res, next) => {
-        if (req.principal?.sub !== 'svc:exchange' || req.get('x-ov-role') !== 'owner' || !/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(req.get('x-ov-subject') || '')))
-            return res.status(403).json({ code: 'gpu.owner_only', error: 'Only the owner may change GPU supply settings.' });
+        if (!exchangeOwner(req)) return res.status(403).json({ code: 'gpu.owner_only', error: 'Only the owner may change GPU supply settings.' });
         return next();
     };
     const wrap = (fn) => async (req, res) => {
@@ -186,6 +195,29 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         // Plan credits (12-13): each provider's monthly plan credit, what it spent this cycle and today, and today's pace.
         if (section === 'credits') return { credits: await ownerConfig.creditStates(),
             providers: (await registry.listProviders()).filter((p) => p.status === 'active').map((p) => ({ key: p.key, display_name: p.display_name || p.key })) };
+        // What each spend cap really holds (plan item 36): read only, it never sets or raises a cap.
+        // A lookup that fails is passed on as null and reported as unavailable, never as an empty list.
+        if (section === 'cap-coverage') {
+            const tryRead = async (fn) => { try { return await fn(); } catch (err) { log.warn(`[console-json] cap-coverage: a lookup failed (${err && err.code || 'ai.internal'})`); return null; } };
+            const providers = await tryRead(() => registry.listProviders());
+            const providerCaps = await tryRead(() => ownerConfig.getCaps());
+            // The spend each provider cap is checked against (owner-config spendFor, what capHit reads).
+            const providerSpend = {};
+            for (const c of providerCaps || []) providerSpend[c.provider_key] = await tryRead(() => ownerConfig.spendFor(c.provider_key));
+            // The key each provider would really send, as the router finds it (util.providerSecret): its own vault entry
+            // when that is open in this process (a locked or missing one is not), else secret_ref. Yes/no only, never a value.
+            const credentials = providers ? await tryRead(async () => Object.fromEntries(providers.map((p) =>
+                [p.key, { own: Boolean(vaultKeys.get(p.key)), sent: Boolean(providerSecret(p, env)) }]))) : null;
+            const routeCaps = await tryRead(() => db.prepare('SELECT task_kind, monthly_cap_usd FROM task_kind_caps').all());
+            const routes = await tryRead(() => registry.listRoutes());
+            // Each Setup cap's count is read with check()'s own query, one task kind at a time, so one failure stays its own.
+            const now = clock.now();
+            const kindCounts = {};
+            for (const kind of countKinds({ routeCaps })) kindCounts[kind] = await tryRead(() => setupCaps.kindSpend({ db, kind, now }));
+            return capCoverage({ providers, providerCaps, providerSpend, credentials, routeCaps, routes, kindCounts,
+                routeSpend: await tryRead(() => setupCaps.spendByRouteKey({ db, now })),
+                aliasHistory: await tryRead(() => setupCaps.aliasPairs({ db })) });
+        }
         if (section === 'owner-inference') {
             const providers = await registry.listProviders();
             const caps = await ownerConfig.getCaps();
@@ -236,10 +268,14 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
     r.post('/api/v1/admin/console/abuse-review/:id/disposition', json, write, wrap(async (req) => {
         if (!abuse) { const err = new Error('abuse module unavailable'); err.status = 503; err.code = 'abuse.unavailable'; throw err; }
         const body = req.body || {};
-        // Reviewed-by is the authenticated principal (the write cap already admitted this caller). A supplied
-        // x-ov-subject header is never trusted here: it is not bound to the principal, so it could attribute
-        // a disposition to someone else. The header fallback only serves principal-less test doubles.
-        const by = req.principal && req.principal.sub ? req.principal.sub : actor(req);
+        // Reviewed-by is the person who acted: the one Exchange's service names (it sends x-ov-subject only; its console
+        // admits owners alone), unless it says that person's role is something other than owner. Else it is the
+        // authenticated principal (the write cap already admitted this caller). An x-ov-subject header from any other
+        // service is never trusted: it is not bound to the principal, so it could attribute a disposition to someone
+        // else. The header fallback only serves principal-less test doubles.
+        const role = req.get('x-ov-role');
+        const person = role === undefined || role === 'owner' ? exchangeSubject(req) : null;
+        const by = person || (req.principal && req.principal.sub ? req.principal.sub : actor(req));
         return await abuse.disposeCase({ id: req.params.id, status: body.status, note: body.note || null, by, trace: req.ov && req.ov.traceId });
     }));
     r.post('/api/v1/admin/console/credits', json, write, wrap(async (req) => ({ credit: await ownerConfig.setCredit(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
@@ -259,7 +295,10 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         if (value.length < 8 || value.length > 400) throw new AiError(422, 'ai.invalid', 'the provider key must be 8-400 characters');
         const who = { actor: actor(req), trace: req.ov && req.ov.traceId };
         await vault.put(provider.key, value, who);
-        await registry.upsertProvider({ key: provider.key, secret_ref: `vault:${provider.key}`, metadata: { ...provider.metadata, last_check: null } }, { ...who, origin: 'admin' });
+        // Read again: storing the key stamped the record (metadata.key_changed_at, server/settings.js), and the copy read
+        // before it would write that stamp away, so a training-switch reading of the old key would count for the new one.
+        const stored = (await registry.getProvider(provider.key)) || provider;
+        await registry.upsertProvider({ key: provider.key, secret_ref: `vault:${provider.key}`, metadata: { ...stored.metadata, last_check: null } }, { ...who, origin: 'admin' });
         await registry.audit(who.actor, 'provider.key_replaced', 'provider', provider.key, { trace: who.trace });
         return { ok: true, provider: provider.key };
     }));
