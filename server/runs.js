@@ -2076,10 +2076,18 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // never given work for a run nobody will read; a submitted one finishes and is charged as it must.
         // An item that is being sent (it has its provider batch already) stays: the provider may take it.
         await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL").run(id).catch(() => null);
+        // A customer batch item whose run this was is cancelled with it, uncharged, so its batch can close
+        // (server/batch/service.js closeCancelledRuns; the batch worker's tick does it too if this fails).
+        if (batch && typeof batch.runCancelled === 'function') {
+            await batch.runCancelled(id).catch((err) => log.warn(`[batch] ${id}: the batch item was not closed yet: ${err && err.message}`));
+        }
         // Whoever waits on a batch run is released now, so a shutdown never waits for it; a submitted one
         // is settled by completeBatch when the provider answers, and stays cancelled.
         const waiting = deferred.get(id);
         const waited = deferred.delete(id);
+        // The run waited for a batch answer that will never come to it: its tier hold goes back too (a submitted
+        // one that the provider still answers is finished by completeBatch's rebuild, which admits its own hold).
+        if (waiting && waiting.hold && tiers && tiers.release) await tiers.release(waiting.hold).catch(() => {});
         if (waiting) { waiting.resolveDone(); inflight.delete(id); }
         let executing = false;
         if (h) {
