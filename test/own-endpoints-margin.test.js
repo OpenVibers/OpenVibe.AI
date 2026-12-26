@@ -129,6 +129,45 @@ t.test('the book\'s ai.gpu row has a value that is not a number: read as uncheck
     await assert.rejects(book.bound('ai.gpu'), /not a number/, 'bound() refuses the row');
 });
 
+t.test('malformed-refresh-keeps-last-valid-bound: a newer book whose ai.gpu row is unreadable keeps the last confirmed 3 %, not the setting\'s 5 %', async () => {
+    billing.up = true;
+    billing.gpu = 3;
+    shift += 6 * 60 * 1000;
+    await setMargin(5);
+    assert.strictEqual((await shown()).markup_percent, 3, 'the book\'s 3 % was read well');
+    billing.gpu = 'n/a';
+    shift += 6 * 60 * 1000;
+    const before = billing.reads;
+    const st = await shown();
+    assert.ok(billing.reads > before, 'the newer book was read');
+    assert.strictEqual(st.markup_percent, 3, 'the last confirmed 3 %, not the unchecked 5 %');
+    assert.strictEqual(st.markup_checked, true, 'checked against the last book that confirmed a margin');
+    billing.up = false;
+    shift += 6 * 60 * 1000;
+    assert.strictEqual((await shown()).markup_percent, 3, 'an outage after the unreadable row still keeps 3 %');
+
+    // The price book itself: a good row, then an unreadable one, keeps the good one; a newer good row replaces it.
+    let value = '3';
+    let t0 = 0;
+    const fake = async () => new Response(JSON.stringify({ current: [{ item: 'ai.gpu', kind: 'margin_percent', value }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const book = require('../server/price-book').createPriceBook({ billingUrl: BILLING, fetchImpl: fake, clock: { now: () => t0 }, log: { warn() {} } });
+    assert.strictEqual(await book.bound('ai.gpu'), 3);
+    value = 'n/a';
+    t0 += 6 * 60 * 1000;
+    assert.strictEqual(await book.bound('ai.gpu'), 3, 'the unreadable row does not overwrite the last valid bound');
+    value = '';
+    t0 += 6 * 60 * 1000;
+    assert.strictEqual(await book.bound('ai.gpu'), 3, 'an empty value neither');
+    for (const bad of ['-1', '3 %abc']) {
+        value = bad;
+        t0 += 6 * 60 * 1000;
+        assert.strictEqual(await book.bound('ai.gpu'), 3, `nor ${JSON.stringify(bad)}`);
+    }
+    value = '2';
+    t0 += 6 * 60 * 1000;
+    assert.strictEqual(await book.bound('ai.gpu'), 2, 'a newer readable row is the bound');
+});
+
 // The suite exits through process.exit: stop the boot and close the shared database first, and fail on a failed close.
 const realExit = process.exit.bind(process);
 process.exit = (code) => {

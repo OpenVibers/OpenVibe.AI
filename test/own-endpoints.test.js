@@ -527,6 +527,33 @@ t.test('a person\'s locked GPU margin above the book\'s: the hold still keeps to
     } finally { await h.stop(); await billing.close(); }
 });
 
+t.test('the book\'s ai.gpu row turns unreadable after a good 3 %: a locked 4 % is still held at the last confirmed 3 %', async () => {
+    const billing = await fakeBilling();
+    billing.gpuLocked = 4;
+    billing.bookGpu = 3;
+    const m = marketplace(billing);
+    now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+        const pub = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(pub.body.markup_percent, 3, 'the book\'s 3 % was read well');
+        billing.bookGpu = 'n/a';
+        now += 6 * 60 * 1000;   // past the book's five minutes, so the rent reads the unreadable row
+        const reads = billing.calls.filter((c) => c.path === '/api/v1/prices').length;
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        await h.ownEndpoints.tick();
+        assert.ok(billing.calls.filter((c) => c.path === '/api/v1/prices').length > reads, 'the newer book was read');
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(created.body.endpoint.id);
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.ok(hold, 'the rent took its hold');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 103n + 99n) / 100n), 'the cost +3 %, not the locked +4 %');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, created.body.endpoint.id)).markup_percent, 3);
+    } finally { await h.stop(); await billing.close(); }
+});
+
 t.test('the book never read and no locked margin: no hold and no rent at a margin nobody confirmed', async () => {
     const billing = await fakeBilling();
     billing.bookDown = true;

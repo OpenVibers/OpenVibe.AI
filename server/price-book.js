@@ -10,8 +10,9 @@
  *     cannot be read (then the setting is not limited here, and the refusal would only stop the owner's own work).
  *   bound('ai.gpu') → the margin a charge to a person may not pass: the book's row in force now, or the last book read
  *     well when a newer read fails (a stale book only ever lowers a price here); null when the book has no such row or
- *     no Billing is configured; it throws when Billing has never been read (or the row's value is not a number), so a
- *     person is not charged a margin that no book confirmed.
+ *     no Billing is configured. A newer book whose row is not a number keeps the last margin a book confirmed for that
+ *     item (an unreadable row never lifts the bound); it throws when no book ever confirmed one (Billing never read, or
+ *     only unreadable rows), so a person is not charged a margin that no book confirmed.
  */
 const TTL_MS = 5 * 60 * 1000;
 
@@ -19,6 +20,7 @@ function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { n
     let cached = null;
     let at = 0;
     let last = null;   // the last book read well, kept past its five minutes for bound()
+    const confirmed = new Map();   // item → the last margin bound() found readable (null: that book had no such row)
     async function current() {
         if (!billingUrl || typeof fetchImpl !== 'function') return null;
         if (cached && clock.now() - at < TTL_MS) return cached;
@@ -50,14 +52,26 @@ function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { n
         if (!billingUrl || typeof fetchImpl !== 'function') return null;
         const book = (await current()) || last;
         if (!book) throw new Error('Billing\'s price list could not be read');
-        // A margin row whose value is not a number is a book that could not be read, not a book without the row.
         const row = book.get(item);
-        if (!row || row.kind !== 'margin_percent') return null;
+        if (!row || row.kind !== 'margin_percent') {
+            confirmed.set(item, null);
+            return null;
+        }
         const n = row.value == null || String(row.value).trim() === '' ? NaN : Number(row.value);
-        if (!Number.isFinite(n) || n < 0) throw new Error(`Billing's ${item} margin is not a number`);
-        return n;
+        if (Number.isFinite(n) && n >= 0) {
+            confirmed.set(item, n);
+            return n;
+        }
+        // A margin row whose value is not a number is a row that could not be read, not a book without the row: the
+        // last margin a book confirmed stays the bound, and with none confirmed nothing is charged above an unread one.
+        const kept = confirmed.get(item);
+        if (kept != null) {
+            log.warn && log.warn(`[price-book] Billing's ${item} margin is not a number; keeping the last one read, ${kept} %`);
+            return kept;
+        }
+        throw new Error(`Billing's ${item} margin is not a number`);
     }
-    return { ceiling, bound, reset: () => { cached = null; at = 0; last = null; } };
+    return { ceiling, bound, reset: () => { cached = null; at = 0; last = null; confirmed.clear(); } };
 }
 
 module.exports = { createPriceBook };

@@ -157,8 +157,9 @@ The feature is off while **any** of the three is missing, and the public
 3. Balance billing (`AI_CREDITS` and Billing), because an endpoint is paid for per second.
 
 The status also carries `markup_percent`, OpenVibe's margin on the GPU's cost (`ai.gpus` `markup_percent`), never
-shown above the `ai.gpu` margin in Billing's price book (the book in force, or the last one read when Billing fails);
-`markup_checked` is false when the book has never been read, so the margin shown is the setting unchecked.
+shown above the `ai.gpu` margin in Billing's price book (the book in force, or the last one read when Billing fails;
+a newer row whose value is not a number keeps the last margin a book confirmed); `markup_checked` is false when no book
+has ever confirmed one, so the margin shown is the setting unchecked.
 A rent's hold uses the same top (the lower of the setting, the person's locked margin and the book's), so no one is
 charged a margin above the one shown; when neither the book nor the person's prices were ever read, nothing is held
 and nothing rented.
