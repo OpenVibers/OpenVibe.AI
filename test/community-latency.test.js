@@ -41,6 +41,17 @@ async function communityFor(db) {
     });
 }
 
+t.test('the latency-stats migration has a number of its own (the SDK refuses two migrations with one number)', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const files = fs.readdirSync(path.join(__dirname, '..', 'migrations')).filter((f) => f.endsWith('.sql'));
+    const mine = files.filter((f) => /^\d{4,}_offer_latency_stats\.sql$/.test(f));
+    assert.strictEqual(mine.length, 1, 'exactly one offer_latency_stats migration');
+    const id = mine[0].split('_')[0];
+    const same = files.filter((f) => f.split('_')[0] === id);
+    assert.deepStrictEqual(same, mine, `migration number ${id} is also taken by ${same.filter((f) => f !== mine[0]).join(', ')}`);
+});
+
 t.test('fingerprint: both-sides quantization mismatch fails; one-sided stays allowed', async () => {
     assert.strictEqual(fingerprintMatches('llama3.1:8b-q8_0', 'llama3.1:8b-q4_k_m'), false, 'declared q4, served q8: not the declared model');
     assert.strictEqual(fingerprintMatches('llama3.1:8b-gguf', 'llama3.1:8b-awq'), false, 'gguf vs awq contradicts');
