@@ -219,6 +219,9 @@ address is no proof of what a page shows, and a bare number is no price ("bake a
   is empty and `gaps` asks for a photo or a few words. When a link or a photo is given, every thing answered is one it
   names (most of its name, or a price, day, code or address the link's page writes whole); a thing only other pages name
   is left out (`receipt.things_dropped`).
+- **Time.** A find answers within 150 s (`FIND_TIME_MS`): then nothing more starts, the model step or search still running
+  is stopped (`reason: "time"` on its step), and the answer is what was found by then, charged for what ran, with a gap
+  that says so. api.openvibe.exchange waits 180 s for it and the MCP tool 170 s, so the answer always reaches the caller.
 - **Money.** Held at each step's ceiling, at least $0.02 allowed; `sources: 0` reads only what you gave. Each model step has
   a hard limit over every model it tries (`server/providers/spend-cap.js`): an offer that doesn't fit is passed over, a
   step no offer fits is skipped, and the provider is asked for no more tokens than the money left buys, its thinking

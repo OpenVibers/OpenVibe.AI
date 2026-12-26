@@ -415,12 +415,13 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
             return { results, statuses: (data && data.statuses) || [], receipt: data && data.receipt ? { id: data.receipt.id || null, cost_usd: data.receipt.cost_usd } : null };
         }
         if (name === 'exchange_find') {
-            const { BODY } = require('../search/find-profiles');
+            const { BODY, FIND_TIME_MS } = require('../search/find-profiles');
             const a = args && typeof args === 'object' ? args : {};
             if (!a.url && !a.image && !a.q) throw new McpError('give a url, an image or q', 'input.invalid');
             const body = {};
             for (const k of Object.keys(BODY.properties)) if (a[k] != null) body[k] = a[k];
-            return call('/v1/find', { method: 'POST', body, timeout: SEARCH_TIMEOUT_MS.deep * 2 });   // it reads, searches and reads again
+            // A find answers within FIND_TIME_MS with what it has; this waits longer, so its answer (and what it cost) is never dropped.
+            return call('/v1/find', { method: 'POST', body, timeout: FIND_TIME_MS + 20000 });
         }
         if (name === 'exchange_research' || name === 'exchange_list') {
             const research = name === 'exchange_research';
