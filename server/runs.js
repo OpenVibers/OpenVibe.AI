@@ -2021,15 +2021,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const r = await db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(detail, iso(clock.now()), id);
         // An item that is being sent (it has its provider batch already) stays: the provider may take it.
         await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL").run(id).catch(() => null);
-        // Whoever waits on a batch run is released now, so a shutdown never waits for it, and its tier hold goes
-        // back; a submitted one is settled by completeBatch when the provider answers, and stays cancelled.
+        // Whoever waits on a batch run is released now, so a shutdown never waits for it; a submitted one
+        // is settled by completeBatch when the provider answers, and stays cancelled.
         const waiting = deferred.get(id);
         const waited = deferred.delete(id);
-        if (waiting) {
-            if (waiting.hold && tiers && tiers.release) await tiers.release(waiting.hold).catch(() => {});
-            waiting.resolveDone();
-            inflight.delete(id);
-        }
+        // Its tier hold goes back with it (completeBatch admits a sent one's answer afresh).
+        if (waiting && waiting.hold && tiers && tiers.release) await tiers.release(waiting.hold).catch(() => {});
+        if (waiting) { waiting.resolveDone(); inflight.delete(id); }
         let executing = false;
         if (h) {
             h.controller.abort();
