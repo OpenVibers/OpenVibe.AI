@@ -1,4 +1,5 @@
 'use strict';
+const textStatus = require('./text-status');
 // The model a Gemini call uses when nothing names one: Google's own alias for its newest Flash (12-05 it answers as
 // Gemini 3.8 Flash). A fixed name went stale: Google refuses gemini-2.5-flash to new accounts, and a new key answered
 // 404 on every vision call. The alias moves with Google's releases, so a default never has to be edited again.
@@ -71,23 +72,40 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         }
         const url = `${baseUrl}/models/${encodeURIComponent(model(req))}:generateContent`;
         const headers = apiKey ? { 'x-goog-api-key': apiKey } : {};
-        let j = await postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+        const call = () => postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+        let j = await call();
+        let u = usage.geminiUsage(j.usageMetadata || {});
+        let measured = null;
         const textOf = (x) => (((x.candidates && x.candidates[0] && x.candidates[0].content && x.candidates[0].content.parts) || [])
-            .map((p) => p && p.text ? p.text : '').join('').trim());
+            .map((p) => p && !p.thought && p.text ? p.text : '').join('').trim());
         // Still cut off before any answer: once more with four times the room.
-        // The cut-off answer was billed too: its tokens go with the second one's.
-        let first = null;
-        if (!hard && !textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
-            first = usage.geminiUsage(j.usageMetadata || {});
+        // A spend cap's hard limit was paid for once, and a caller that takes an empty answer as it is (req.retryEmpty
+        // false) is not asked again either. The cut-off answer was billed too: its tokens go with the second one's.
+        if (req.retryEmpty !== false && !hard && !textOf(j) && thinks && j.candidates && j.candidates[0] && j.candidates[0].finishReason === 'MAX_TOKENS' && body.generationConfig && body.generationConfig.maxOutputTokens) {
             body.generationConfig.maxOutputTokens *= 4;
-            try { j = await postJson(url, headers, body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl }); } catch (e) {
-                if (e && typeof e === 'object') e.usageSoFar = usage.addUsage(first, e.usageSoFar);
-                throw e;
+            // The first call was answered and billed, by the model Google says answered it (the alias moves).
+            // When the second one fails, the failure still stands and carries that measured spend: as usageSoFar
+            // (what a spend cap counts) and, with its model, as measuredUsage, so the pool logs and prices it on
+            // this attempt (and only there).
+            const first = { ...u, model: j.modelVersion || model(req) };
+            try { j = await call(); } catch (err) {
+                if (err && typeof err === 'object') {
+                    err.usageSoFar = usage.addUsage(u, err.usageSoFar);
+                    if (!err.measuredUsage) err.measuredUsage = first;
+                }
+                throw err;
+            }
+            const retry = usage.geminiUsage(j.usageMetadata || {});
+            if ((j.modelVersion || model(req)) === first.model) {
+                u = usage.addUsage(u, retry);
+            } else {
+                // Another model answered the second call: each call is priced at its own model.
+                measured = first;
+                u = retry;
             }
         }
         const text = textOf(j);
-        const u = usage.addUsage(first, usage.geminiUsage(j.usageMetadata || {}));
-        return { text, json: null, model: j.modelVersion || model(req), usage: u };
+        return { ...textStatus.gemini(j), text, json: null, model: j.modelVersion || model(req), usage: u, ...(measured ? { measuredUsage: measured } : {}) };
     }
 
     const chat = async (req) => {

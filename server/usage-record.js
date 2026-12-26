@@ -157,7 +157,7 @@ function pricesOf(cards) {
  */
 function moneyOf({ prices, tokens, paidBy, feeRate = 0 }) {
     const input = num(tokens.input);
-    const output = num(tokens.output);
+    const output = num(tokens.output) + num(tokens.reasoning);
     const cacheRead = num(tokens.cache_read);
     const cacheWrite = num(tokens.cache_write);
     const list = money((input / 1e6) * prices.in + (output / 1e6) * prices.out

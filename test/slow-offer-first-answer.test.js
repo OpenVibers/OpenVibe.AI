@@ -72,6 +72,18 @@ t.test('measured slow, a person gets the next model after the first-answer limit
     console.log(`slow offer: a person waited ${times.join(', ')} ms for the next model's answer (limit 300 ms)`);
 });
 
+t.test('measured slow, but the only other offer is excluded: the slow model keeps its whole time and answers', async () => {
+    // A caller retrying on another writer (deep-dive/llm.js, Standard Search's answer) excludes the offers that already
+    // wrote: an excluded offer is no other model, so the slow one is not cut short for it.
+    const route = await h.registry.resolveRoute('default.chat');
+    mode = 'answer';
+    const before = slow.calls, quickBefore = fast.calls;
+    const out = await h.pool.execute(route, 'generate', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 20 }, { routeKey: route.key, latencyClass: 'interactive', excludeOffers: ['quick:'] });
+    assert.strictEqual(out.provider, 'slowfree', JSON.stringify(out.tried));
+    assert.strictEqual(slow.calls - before, 1);
+    assert.strictEqual(fast.calls, quickBefore, 'the excluded offer is never asked');
+});
+
 t.test('Stop during a cut attempt cancels the run: the next model is never asked', async () => {
     const route = await h.registry.resolveRoute('default.chat');
     const quickBefore = fast.calls;

@@ -213,9 +213,11 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
      * error (never searching on without a hold the key is charged through).
      */
     async function ensureHold(r) {
-        if (!r.key_id || !keys || Number(r.max_cost_usd) <= 0 || holds.has(r.id)) return null;
+        if (!r.key_id || !keys || Number(r.max_cost_usd) <= 0) return null;
+        const revoked = 'The Exchange key that pays for this list is revoked, expired or gone';
+        if (holds.has(r.id)) return (await keys.active(r.key_id)) ? null : revoked;   // revoked between steps: no further search
         const kept = r.hold ? await keys.resume(refOf(r.hold)) : null;
-        if (!(await keys.active(r.key_id))) return 'The Exchange key that pays for this list is revoked, expired or gone';
+        if (!(await keys.active(r.key_id))) return revoked;
         if (kept) {
             // Still open, and still holding: a cancel while it was taken up again has settled it, and it searches no more.
             if (!(await db.prepare(`UPDATE search_lists SET updated_at = ? WHERE id = ? AND status IN ${OPEN} AND hold IS NOT NULL RETURNING id`).get(iso(now()), r.id))) return ENDED;

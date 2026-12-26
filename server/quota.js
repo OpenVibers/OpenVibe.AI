@@ -333,7 +333,7 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         for (const a of tried) if (await has(a.provider_key)) covered += Math.max(0, Number(a.cost_usd) || 0);
         return Math.max(0, Number(cost) - covered);
     }
-    async function account(ctx, reserved, { provider, model, tokensIn = 0, tokensOut = 0, tokensCached = 0, cost = 0, attempts = null, writeUsage = true, runId = null, traceId = null, hold = null, reservedCostUsd = 0, unbilled = false }) {
+    async function account(ctx, reserved, { provider, model, tokensIn = 0, tokensOut = 0, tokensCached = 0, cost = 0, attempts = null, writeUsage = true, runId = null, traceId = null, hold = null, reservedCostUsd = 0, unbilled = false, deferTiers = false }) {
         const tokens = tokensIn + tokensOut;
         const day = iso(clock.now()).slice(0, 10);
         let freeUsd = 0;
@@ -372,14 +372,22 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
             await recordStats(day, attempts);
         });
         // usage_daily changed: whoever keeps usage totals in memory (the router's placement, plan 241) drops them.
-        if (writeUsage && typeof onUsage === 'function') { try { onUsage(); } catch { /* a cache, never the run */ } }
-        if (tiers && hold) {
+        const forgetUsage = () => { if (writeUsage && typeof onUsage === 'function') { try { onUsage(); } catch { /* a cache, never the run */ } } };
+        const settleTiers = async () => {
+            if (!(tiers && hold)) return;
             // Confirmed unbilled (10:40): nothing reached a billable provider call, so the
             // hold goes back (release) instead of committing a zero settle that keeps the
             // budget counted until expiry. A billed zero (free allowance) still settles.
             if (unbilled) await tiers.release(hold);
             else await tiers.settle(hold, { tokens: (Number(tokensIn) || 0) + (Number(tokensOut) || 0), usd: Math.max(0, (Number(cost) || 0) - freeUsd) });
-        }
+        };
+        // Called inside a caller's transaction (a batch answer's accounting commits with its run): the tier
+        // budget is another service, told only once that transaction has committed.
+        // The usage cache is dropped now and again once that transaction has committed: a read between the two would
+        // otherwise keep the totals from before this run's usage.
+        forgetUsage();
+        if (deferTiers) return { settleTiers: async () => { forgetUsage(); await settleTiers(); } };
+        await settleTiers();
     }
 
     /**

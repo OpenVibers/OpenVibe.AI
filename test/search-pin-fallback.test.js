@@ -8,6 +8,8 @@
  *     the pin goes last, and the explain says so with the pin's price ceiling (4x its output price, at least $2/Mtok);
  *   - the search model helper: off by default (the step fails as before); on, a write step (pinFallback) answers from
  *     the other model; a step that does not ask, and a cancelled one, still fail;
+ *   - Standard Search's answer, whose retry main's search owns (retry: false, #995): the pin is asked once, and the
+ *     search's own second write is the one that may ask the route's other models; off, it finds no other writer;
  *   - one spend limit over the whole call (providers/spend-cap.js, from main): the fallback spends what the pin's
  *     attempts left of the step's maxCostUsd, never a new limit, and its cost_usd counts the pin's paid attempts too.
  */
@@ -16,7 +18,7 @@ const { boot, suite, seamServer, trimProviders } = require('./helpers');
 const { createLlm } = require('../server/deep-dive/llm');
 
 const t = suite('search-pin-fallback');
-let h; let pinSrv; let pin2Srv; let pin3Srv; let otherSrv; let dearSrv; let route;
+let h; let pinSrv; let pin2Srv; let pin3Srv; let pin4Srv; let otherSrv; let dearSrv; let route;
 const ANSWER = { type: 'object', required: ['answer'], properties: { answer: { type: 'string', minLength: 1 } } };
 const quiet = { log() {}, warn() {}, error() {} };
 const step = (extra = {}) => ({ routeKey: 'test.search-pin', schemaName: 'search_answer', schema: ANSWER, maxTokens: 200, system: 'Answer from the sources.', user: 'Question: when does it open?', ...extra });
@@ -171,6 +173,47 @@ t.test('one limit over the call: the fallback spends what the pin left of maxCos
     await r.upsertProvider({ key: 'pin3p', kind: 'http', status: 'disabled', base_url: pin3Srv.url, auth_mode: 'none', timeout_ms: 3000, capabilities: ['chat', 'json'], default_model: 'pin3-m' });
 });
 
+t.test('Standard Search: the search owns the retry; its second write asks the other models, the pin asked once', async () => {
+    const { createSearch } = require('../server/search');
+    const r = h.registry;
+    // The pin answers a shape the answer cannot use; the earlier pins are off, so the only other model is otherp's.
+    pin4Srv = await seamServer(() => ({ text: 'no idea', model: 'pin4-m', usage: { input: 10, output: 5 } }));
+    await r.upsertProvider({ key: 'pin4p', kind: 'http', status: 'active', base_url: pin4Srv.url, auth_mode: 'none', timeout_ms: 3000, capabilities: ['chat', 'json'], default_model: 'pin4-m' });
+    await r.upsertModel({ provider_key: 'pin4p', model_key: 'pin4-m', type: 'chat', status: 'active', cost: { in_per_mtok: 0.1, out_per_mtok: 0.4 } });
+    for (const [key, url, model] of [['pinp', pinSrv.url, 'pin-m'], ['pin2p', pin2Srv.url, 'pin2-m']]) {
+        await r.upsertProvider({ key, kind: 'http', status: 'disabled', base_url: url, auth_mode: 'none', timeout_ms: 3000, capabilities: ['chat', 'json'], default_model: model });
+    }
+    await r.createRouteVersion('default.json', { capability: 'chat', primary: { provider: 'pin4p', model: 'pin4-m' },
+        constraints: { model: 'pin4-m', authority: 'pin4p:pin4-m', objective: 'correctness' }, timeout_ms: 3000 }, { actor: 'test' });
+    const jsonRes = (body, status = 200) => new Response(JSON.stringify(body), { status });
+    const fetchImpl = async (url) => {
+        const host = new URL(url).hostname;
+        if (host === 'api.search.brave.com') return jsonRes({ web: { results: [{ title: 'The museum', url: 'https://example.org/museum', description: 'The museum opens at 10:00 every day' }] } });
+        if (host === 'google.serper.dev') return jsonRes({ organic: [{ title: 'The museum', link: 'https://example.org/museum', snippet: 'The museum opens at 10:00 every day' }] });
+        return jsonRes({}, 503);
+    };
+    const env = { SEARCH_BRAVE_KEY: 'k', SEARCH_SERPER_KEY: 'k' };
+    const searchWith = (on) => createSearch({ env, fetchImpl, log: quiet,
+        llm: createLlm({ registry: r, pool: h.pool, config: { ...h.config, searchPinFallback: on }, log: quiet }) });
+    const ask = (s) => s.search('web', { q: 'when does the museum open', depth: 'fast', output: 'answer', cache: false });
+    // Off: the second write excludes the pin, and a pinned route has no other writer, as before.
+    let pinAsked = pin4Srv.calls; let otherAsked = otherSrv.calls;
+    const off = await ask(searchWith(false));
+    assert.ok(!off.answer, JSON.stringify(off.receipt.steps));
+    assert.strictEqual(otherSrv.calls, otherAsked, 'off: no other model is asked');
+    assert.ok(off.receipt.steps.some((x) => x.step === 'answer' && x.reason === 'no_other_writer'), JSON.stringify(off.receipt.steps));
+    // On: one write on the pin (one provider call, no retry behind the search's back), then the search's own second write
+    // answers from the route's other model.
+    pinAsked = pin4Srv.calls; otherAsked = otherSrv.calls;
+    const on = await ask(searchWith(true));
+    assert.ok(on.answer && /10:00/.test(on.answer.text), JSON.stringify(on.receipt.steps));
+    assert.strictEqual(pin4Srv.calls, pinAsked + 1, 'the pin is asked once: the search is the only retry owner');
+    assert.strictEqual(otherSrv.calls, otherAsked + 1);
+    const writes = on.receipt.steps.filter((x) => x.step === 'answer');
+    assert.deepStrictEqual(writes.map((x) => [x.status, x.reason || null, x.attempt || 1]), [['error', 'output.invalid', 1], ['ok', null, 2]]);
+    assert.strictEqual(writes[1].model, 'other-m');
+});
+
 t.test('close', async () => {
     if (h) await h.stop();
     if (pinSrv) await pinSrv.close();
@@ -178,5 +221,6 @@ t.test('close', async () => {
     if (dearSrv) await dearSrv.close();
     if (pin2Srv) await pin2Srv.close();
     if (pin3Srv) await pin3Srv.close();
+    if (pin4Srv) await pin4Srv.close();
 });
 t.run();
