@@ -180,6 +180,21 @@ const aiCompany = {
         policy_url: nullable('string', { format: 'uri' }), checked_on: nullable('string', { format: 'date' }),
     },
 };
+route('get', '/work-day', {
+    operationId: 'getWorkDay', summary: 'What AI did for OpenVibe in the last 24 completed hours, as counts', tags: ['creations'], security: [],
+    description: 'Public, cached for five minutes and open to every origin. Finished runs of the sites\' own work on public things, by workflow and by hour (UTC): no person, prompt, answer, model or cost. What a person asks for themselves is in no number here. A workflow with one to four runs has n: null and is not in the total.',
+    responses: {
+        200: json('The counts', {
+            type: 'object', additionalProperties: false, required: ['as_of', 'from', 'hours', 'total', 'work', 'by_hour'],
+            properties: {
+                as_of: str({ format: 'date-time' }), from: str({ format: 'date-time' }), hours: integer({ minimum: 24, maximum: 24 }), total: integer({ minimum: 0 }),
+                work: arrayOf({ type: 'object', additionalProperties: false, required: ['workflow', 'n'], properties: { workflow: str(), n: { type: ['integer', 'null'], minimum: 5 } } }),
+                by_hour: arrayOf({ type: 'object', additionalProperties: false, required: ['hour', 'n'], properties: { hour: str({ format: 'date-time' }), n: integer({ minimum: 0 }) } }),
+            },
+        }),
+        ...errors([429, 503]),
+    },
+});
 route('get', '/ai-companies', {
     operationId: 'listAiCompanies', summary: 'The AI companies OpenVibe sends work to now, and what each does with it', tags: ['privacy'], security: [],
     description: 'Public, cached for five minutes and open to every origin. One entry per company the router may send work to right now (switched on, with its key present), and Google whenever POST /api/v1/decisions can call its Decisions API: its name, what it is used for and which models, whether it keeps what it is sent and for how long, whether it trains on it, each fact with the page it was read from, its policy link and the day it was checked. A fact nobody recorded is "unknown". No key, price, spend or internal name is in it. A failed read answers 503, never an empty list.',
