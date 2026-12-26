@@ -403,6 +403,10 @@ function load(env = process.env) {
         // Let routes fall back to the deterministic stub when every real provider fails.
         // Off in production: synthetic output must never stand in for a real answer there.
         stubFallback: bool(env.AI_STUB_FALLBACK, !isProduction),
+        // Plan 210: a search's write step (the sourced answer, the structured fill, research's report) whose pinned
+        // route model cannot answer asks the route's other models once, within the pin's price (4x its output price,
+        // at least $2/Mtok). Off by default: with it off a pin that fails fails the step, as before.
+        searchPinFallback: bool(env.AI_SEARCH_PIN_FALLBACK, false),
         // Live speech streaming (Review 5): default off; AI_AUDIO_STREAM=1 enables /v1/audio/stream.
         audioStreamEnabled: bool(env.AI_AUDIO_STREAM, false),
 
