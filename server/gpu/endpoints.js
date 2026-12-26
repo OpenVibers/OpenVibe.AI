@@ -69,7 +69,7 @@ function clamp(value, min, max, fallback) {
  * The module. `credits` is AI's Credits facade (server/index.js): `credits.enabled` is the live
  * AI_CREDITS flag and `credits.manager` the client to Billing's hold/settle API.
  */
-function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, models = catalog.list() } = {}) {
+function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, models = catalog.list() } = {}) {
     const now = () => clock.now();
     const at = (ms) => new Date(ms).toISOString();
     const byKey = new Map((models || []).map((m) => [m.key, m]));
@@ -284,10 +284,28 @@ function createOwnEndpoints({ db, gpus, credits, config = null, clock = { now: (
         // The owner's monthly cap stays on what the GPUs cost (the provisioner checks it on the cost itself).
         let markup = Math.max(0, Math.min(100, Math.trunc(Number(gpuConfig().markup_percent) || 0)));
         // A person whose GPU margin is locked lower (Billing's price book: the prices in force when they joined are the
-        // most they pay) gets the lower one. Unreadable: today's.
+        // most they pay) gets the lower one.
+        let locked = null;
         if (markup > 0 && typeof mgr.lockedMargin === 'function') {
-            const locked = await mgr.lockedMargin({ type: 'user', id: row.subject }, 'ai.gpu').catch(() => null);
+            locked = await mgr.lockedMargin({ type: 'user', id: row.subject }, 'ai.gpu').catch(() => null);
             if (locked != null && locked < markup) markup = Math.max(0, Math.trunc(locked));
+        }
+        // Their prices could not be read (or name no GPU margin): the hold still never goes above the book's ai.gpu
+        // margin (the one in force, or the last one read when Billing's list fails now), so a setting left above the
+        // book is not charged. No book row: the setting. No book ever read: nothing is held and nothing rented, since
+        // no one confirmed the margin.
+        if (markup > 0 && locked == null && priceBook && typeof priceBook.bound === 'function') {
+            let top;
+            try {
+                top = await priceBook.bound('ai.gpu');
+            } catch (err) {
+                log.warn && log.warn(`[own-endpoints] ${row.id}: the GPU margin could not be checked against Billing's price book: ${err && err.message}`);
+                throw new AiError(503, 'billing.unavailable', 'Your prices could not be read from Billing, so nothing was held and no GPU was rented. Try again in a minute.');
+            }
+            if (top != null && top >= 0 && top < markup) {
+                log.warn && log.warn(`[own-endpoints] ${row.id}: the GPU margin ${markup} % is above the price book's ${top} %; the hold uses ${Math.trunc(top)} %`);
+                markup = Math.max(0, Math.trunc(top));
+            }
         }
         const costHourly = hourly;
         hourly = money.withMarkup(hourly, markup);
