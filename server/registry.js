@@ -183,6 +183,77 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         if (m) { m.set(lk, decoded.map(cloneRow)); for (const r of decoded) m.set(`model:${r.provider_key}\0${r.model_key}`, cloneRow(r)); }
         return decoded;
     }
+    /** How many models each provider has, counted in the database rather than by reading every model row. */
+    async function modelCounts() {
+        const rows = await db.prepare('SELECT provider_key, COUNT(*) AS n FROM models GROUP BY provider_key ORDER BY provider_key').all();
+        return (rows || []).map((r) => ({ provider_key: r.provider_key, count: Number(r.n) || 0 }));
+    }
+    /**
+     * One page of one provider's models, ranked and cut in the database (the console's Models read,
+     * server/console/models-page.js): only the page's rows are read and decoded, however many models the provider has.
+     *
+     * Rank, as Exchange shows it: 0 a price waits for the owner, 1 not routed, 2 live; ties in model_key order (the
+     * registry's order, unique per provider), so every page of the same read is stable and no row repeats or drops.
+     * "Not routed" is the model's own gates of server/exchange/offers.js routeOf (switched off, gone from the provider's
+     * list, a kind not offered, no in or out price after the owner's override) or `open: false` when the provider's own
+     * gates close every model. `waiting: true` counts every pending price change of each model (never a capped list);
+     * false leaves the waiting rank out and `pending` null (unknown). `q` matches the name or key, ASCII case-insensitive.
+     * `closedOf(model)`: routeOf's own answer, for the few rows SQL cannot read the way JavaScript does (an owner's price
+     * that is not a JSON number, such as "2" or true, which Number() and so routeOf and billing take as a price; or a
+     * number out of a double's range); only those rows are read whole.
+     * → { rows: [{ model, pending }], total (the provider's models), found (those matching q), page, pages }
+     */
+    async function modelPage({ provider, q = '', page = 1, perPage, open = false, kinds = [], waiting = false, closedOf = null } = {}) {
+        const limit = Math.max(1, Math.floor(Number(perPage)) || 1);
+        const needle = String(q || '').replace(/[A-Z]/g, (c) => c.toLowerCase());
+        const like = `%${needle.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+        const match = needle ? `(LOWER(COALESCE(m.display_name, '')) LIKE ? ESCAPE '\\' OR LOWER(m.model_key) LIKE ? ESCAPE '\\')` : 'TRUE';
+        const matchArgs = needle ? [like, like] : [];
+        const counted = await db.prepare(`SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE ${match}) AS found FROM models m WHERE m.provider_key = ?`)
+            .get(...matchArgs, provider);
+        const total = Number(counted && counted.total) || 0;
+        const found = Number(counted && counted.found) || 0;
+        const pages = Math.max(1, Math.ceil(found / limit));
+        const at = Math.min(pages, Math.max(1, Math.floor(Number(page)) || 1));
+        if (!found) return { rows: [], total, found, page: at, pages };
+        // The metadata is JSON text; a row whose text is not a JSON object has no override and no missing_since. JSON
+        // that jsonb refuses (a \u0000 or a lone surrogate escape, which a provider's model list can put in a string)
+        // is read with those escapes as \u0001: every string keeps its length and so its truthiness, as routeOf reads it,
+        // and the one row never fails the whole page.
+        const escapesFixed = `regexp_replace(m.metadata, '\\\\u(0000|d[89a-f][0-9a-f]{2})', '\\\\u0001', 'gi')`;
+        const md = `(CASE WHEN m.metadata IS NOT JSON OBJECT THEN '{}'::jsonb
+            WHEN pg_input_is_valid(m.metadata, 'jsonb') THEN m.metadata::jsonb
+            WHEN pg_input_is_valid(${escapesFixed}, 'jsonb') THEN (${escapesFixed})::jsonb ELSE '{}'::jsonb END)`;
+        const priced = (field) => `(CASE WHEN jsonb_typeof(${md} -> 'owner_override' -> 'cost') = 'object' AND ${md} -> 'owner_override' -> 'cost' -> '${field}' IS NOT NULL
+            THEN ${md} -> 'owner_override' -> 'cost' -> '${field}' ELSE to_jsonb(m.cost_${field}) END)`;
+        const known = (field) => `(CASE WHEN jsonb_typeof(${priced(field)}) = 'number' THEN (${priced(field)} #>> '{}')::numeric >= 0 ELSE FALSE END)`;
+        const kindList = kinds.length ? kinds.map(() => '?').join(', ') : 'NULL';
+        const closed = `(${open ? 'FALSE' : 'TRUE'} OR m.status <> 'active'
+            OR COALESCE(${md} -> 'missing_since', 'null'::jsonb) NOT IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb)
+            OR COALESCE(NULLIF(m.type, ''), 'chat') NOT IN (${kindList})
+            OR NOT ${known('in_per_mtok')} OR NOT ${known('out_per_mtok')})`;
+        // A value whose reading in SQL could differ from JavaScript's: not a number or null, or a number a double cannot hold.
+        const odd = (v) => `(jsonb_typeof(${v}) NOT IN ('number', 'null') OR (jsonb_typeof(${v}) = 'number' AND NOT pg_input_is_valid(${v} #>> '{}', 'float8')))`;
+        const oddRow = `(${odd(priced('in_per_mtok'))} OR ${odd(priced('out_per_mtok'))}
+            OR (jsonb_typeof(${md} -> 'missing_since') = 'number' AND NOT pg_input_is_valid(${md} -> 'missing_since' #>> '{}', 'float8')))`;
+        const oddClosed = [];
+        const oddOpen = [];
+        if (open && typeof closedOf === 'function') {
+            for (const r of (await db.prepare(`SELECT m.* FROM models m WHERE m.provider_key = ? AND ${match} AND ${oddRow}`).all(provider, ...matchArgs)) || []) {
+                (closedOf(decodeModel(r)) ? oddClosed : oddOpen).push(r.model_key);
+            }
+        }
+        const join = waiting
+            ? `LEFT JOIN (SELECT model_key, COUNT(*) AS n FROM price_changes WHERE status = 'pending' AND provider_key = ? GROUP BY model_key) w ON w.model_key = m.model_key`
+            : '';
+        const rows = await db.prepare(`SELECT m.*, ${waiting ? 'COALESCE(w.n, 0)' : 'NULL'} AS pending_n FROM models m ${join}
+            WHERE m.provider_key = ? AND ${match}
+            ORDER BY CASE WHEN ${waiting ? 'COALESCE(w.n, 0) > 0' : 'FALSE'} THEN 0
+                WHEN jsonb_exists(?::jsonb, m.model_key) THEN 1 WHEN jsonb_exists(?::jsonb, m.model_key) THEN 2
+                WHEN ${closed} THEN 1 ELSE 2 END, m.model_key
+            LIMIT ? OFFSET ?`).all(...(waiting ? [provider] : []), provider, ...matchArgs, JSON.stringify(oddClosed), JSON.stringify(oddOpen), ...kinds, limit, (at - 1) * limit);
+        return { rows: (rows || []).map((r) => ({ model: decodeModel(r), pending: waiting ? Number(r.pending_n) || 0 : null })), total, found, page: at, pages };
+    }
     async function upsertModel(input, { actor = 'system', trace = null } = {}) {
         if (!await getProvider(input.provider_key)) throw new AiError(404, 'ai.not_found', `no provider ${input.provider_key}`);
         if (!input.model_key || String(input.model_key).length > 200) throw new AiError(422, 'ai.invalid', 'model_key required');
@@ -530,7 +601,7 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
     return {
         audit, listAudit,
         getProvider, listProviders, upsertProvider, publicProvider,
-        getModel, listModels, upsertModel,
+        getModel, listModels, modelCounts, modelPage, upsertModel,
         createRouteVersion, getRoute, resolveRoute, listRoutes,
         createTemplateVersion, getTemplate, activeTemplate, listTemplates,
         createWorkflowVersion, getWorkflow, activeWorkflow, listWorkflows,

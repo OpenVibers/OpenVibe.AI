@@ -10,6 +10,7 @@ const poolSeed = require('../providers/pool-seed');
 const gpuCatalog = require('../gpu/catalog');
 const { tokenCosts } = require('../gpu/token-cost');
 const aliasPlan = require('../routing/alias-plan');
+const modelsPage = require('../console/models-page');
 const { capCoverage, countKinds } = require('../budget/cap-coverage');
 const setupCaps = require('../setup/caps');
 const vaultKeys = require('../vault');
@@ -130,6 +131,24 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         if (section === 'models') {
             const provider = typeof req.query.provider === 'string' ? req.query.provider : undefined;
             const providers = await registry.listProviders();
+            // ?per_page= asks for one provider's page (server/console/models-page.js) instead of the whole catalogue:
+            // the page is ranked and cut in the database, so only its rows are read however many models the provider
+            // has; the chips come from counts, and a malformed size is refused.
+            const perPage = modelsPage.perPageOf(req.query.per_page);
+            if (perPage) {
+                const [counts, waitingBy] = await Promise.all([registry.modelCounts(), offerRoutes.pendingProviders()]);
+                const chips = modelsPage.providerChips({ registered: providers.map((p) => p.key), counts, waitingBy });
+                const pick = modelsPage.pickProvider(chips, provider);
+                const q = modelsPage.searchOf(req.query.q);
+                const cut = pick
+                    ? await offerRoutes.page({ provider: pick, q, page: modelsPage.pageOf(req.query.page), perPage, counted: waitingBy !== null })
+                    : { rows: [], total: 0, found: 0, page: 1, pages: 1, provider: null };
+                return { models: cut.rows.map(({ model, pending }) => modelView(model, cut.provider, pending)),
+                    total: cut.total, found: cut.found, page: cut.page, pages: cut.pages, per_page: perPage, q, provider: pick, providers: chips,
+                    // false: some waiting counts could not be read; they are null (unknown), not 0.
+                    pending_known: waitingBy !== null,
+                    sync_log: modelSync && pick ? await modelSync.read(pick) : [] };
+            }
             const pendingBy = await offerRoutes.pendingByModel();
             return { models: (await registry.listModels({ provider })).map(m => modelView(m, providers.find(p => p.key === m.provider_key), offerRoutes.pendingOf(pendingBy, m.provider_key, m.model_key))),
                 provider: provider || null, sync_log: modelSync ? await modelSync.read(provider) : [] };

@@ -61,12 +61,20 @@ const { tokensAbout } = require('./spend-cap');
 const usageParser = require('./usage');
 /**
  * The first-answer limit (server/providers/slow-offers.js): aborts the attempt after `ms` unless cleared, which the first
- * streamed delta does. The caller's own signal still cancels it. → { signal, fired, clear() }
+ * streamed delta does. The caller's own signal still cancels it. `stillCut()` is asked again when the limit is reached:
+ * what was true when the call started (the next model had a free slot) may not be now, and then the attempt keeps its
+ * whole time rather than be cut for a model that would be skipped. → { signal, fired, clear() }
  */
-function firstAnswerCut(ms, outer) {
+function firstAnswerCut(ms, outer, stillCut = null) {
     const ctl = new AbortController();
-    const cut = { fired: false, signal: outer ? AbortSignal.any([outer, ctl.signal]) : ctl.signal, clear: () => clearTimeout(timer) };
-    const timer = setTimeout(() => { cut.fired = true; ctl.abort(); }, ms);
+    let cleared = false;
+    const cut = { fired: false, signal: outer ? AbortSignal.any([outer, ctl.signal]) : ctl.signal, clear: () => { cleared = true; clearTimeout(timer); } };
+    const timer = setTimeout(async () => {
+        const go = typeof stillCut === 'function' ? await Promise.resolve().then(stillCut).catch(() => false) : true;
+        if (!go || cleared) return;
+        cut.fired = true;
+        ctl.abort();
+    }, ms);
     if (timer.unref) timer.unref();
     return cut;
 }
@@ -1581,9 +1589,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // 12-13: a route's named model is the model it wants while some enabled provider serves it. When none does (the
         // retire job took shared/gpt-5-mini on 12-11 17:14 after "You are not allowed to sample from this model", and
         // The Rundown, Space's builder and Wiki writing answered provider.unavailable for a day and a half), the route
-        // falls back to its pool's own models instead of refusing everything.
+        // falls back to its pool's own models instead of refusing everything. A caller whose pinned model was served but
+        // could not answer asks the same way (ctx.pinFallback, plan 210: a search's write step): the pin goes last.
         let pinnedModel = route.constraints && route.constraints.model;
-        if (pinnedModel && !(await pinServed(pinnedModel))) pinnedModel = null;
+        if (pinnedModel && (ctx.pinFallback || !(await pinServed(pinnedModel)))) pinnedModel = null;
         for (const p of await registry.listProviders()) {
             const caps = await offeredCapabilities(p);
             if (p.key === 'stub' || !caps.some(f => features.includes(f))) continue;
@@ -1928,15 +1937,27 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * then fit and cost: a light job takes the cheapest capable model, a heavy one the catalogue's strength
      * tier first. The explain says what the task was and why every candidate is there.
      */
-    /** The price ceiling for a route pinned to a model that is no longer active, or null (see the run). */
-    async function deadPinCeiling(route) {
-        const pin = route && route.constraints && typeof route.constraints.authority === 'string' ? route.constraints.authority : '';
+    /**
+     * The price ceiling for a route pinned to a model that is no longer active, or null (see the run). With live set
+     * (a caller falling back from a pin that is served but did not answer), an active pin prices the fallback too: by
+     * its authority's row, or else by the first enabled provider that lists the named model ($2/Mtok with no price).
+     */
+    async function deadPinCeiling(route, { live = false } = {}) {
+        const c = (route && route.constraints) || {};
+        const pin = typeof c.authority === 'string' ? c.authority : '';
         const at = pin.indexOf(':');
-        if (at < 1) return null;
-        const row = await registry.getModel(pin.slice(0, at), pin.slice(at + 1)).catch(() => null);
-        if (!row || row.status === 'active') return null;
-        const out = Number(row.cost && row.cost.out_per_mtok);
-        return Number.isFinite(out) && out >= 0 ? Math.max(2, out * 4) : null;
+        let row = at > 0 ? await registry.getModel(pin.slice(0, at), pin.slice(at + 1)).catch(() => null) : null;
+        if (!row && live && c.model) {
+            for (const p of await registry.listProviders()) {
+                if (p.status === 'disabled') continue;
+                row = await registry.getModel(p.key, c.model).catch(() => null);
+                if (row) break;
+            }
+        }
+        if (!live && (!row || row.status === 'active')) return null;
+        const out = Number(row && row.cost && row.cost.out_per_mtok);
+        // A live pin with no price on record still bounds its fallback, at the $2/Mtok floor.
+        return Number.isFinite(out) && out >= 0 ? Math.max(2, out * 4) : live ? 2 : null;
     }
 
     async function rankCandidates({ list, explain, task, route = null, warmProvider = null, preferred = null, ceiling = null, tierFirst = null, keepOrder = false, policy = null }) {
@@ -2659,8 +2680,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // them, and the fallback for background.creative took Claude Opus 5.5 at $20/Mtok out, 70 % of a day's $1 cap in
         // 39 requests): the fallback may cost at most 4x the pinned model's output price, and at least $2/Mtok, unless
         // the run already carries a ceiling. Dearer offers stay a last resort.
-        const pinCeiling = ceiling == null ? await deadPinCeiling(route) : null;
-        if (pinCeiling != null) explain.pin_gone = { authority: route.constraints.authority, ceiling_usd_per_mtok: pinCeiling };
+        const pinFallback = Boolean(ctx.pinFallback && route.constraints && route.constraints.model);
+        // A fallback from a pin that did not answer is priced by the pin even under a looser ceiling of the caller's, and
+        // that price is a hard limit below (it is a second try the caller asked for, not the route's only way to answer).
+        const pinCeiling = ceiling == null || pinFallback ? await deadPinCeiling(route, { live: pinFallback }) : null;
+        if (pinFallback) explain.pin_fallback = { model: route.constraints.model, ceiling_usd_per_mtok: pinCeiling };
+        else if (pinCeiling != null) explain.pin_gone = { authority: route.constraints.authority, ceiling_usd_per_mtok: pinCeiling };
         const ranked = exact
             // The exact id's own deployment order is already the only order there is: never re-rank in another model.
             ? { order: list, ranked: [], reasons: new Map(), keepOrder: true }
@@ -2765,6 +2790,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const isAvoided = (c) => avoid.has(`${c.provider}:${c.model || ''}`);
             list = [...list.filter((c) => !isAvoided(c)), ...list.filter(isAvoided)];
         }
+        // A fallback from a pin that did not answer (plan 210) tries the route's other models first; the pin stays last.
+        if (pinFallback && list.length > 1) {
+            const isPin = (c) => c.model === route.constraints.model;
+            list = [...list.filter((c) => !isPin(c)), ...list.filter(isPin)];
+        }
         // AI Exchange P7: an alias route (economy/fast/balanced/auto) is ranked by measured evidence when
         // AI_ROUTING_EVIDENCE is on. planAi (openvibe-sdk/placement) is the planner: this only prepares its
         // inputs, keeps the incumbent for N decisions and explains the answer. Private never leaves local
@@ -2866,23 +2896,47 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // The plan ends here, before any candidate is tried: no provider request, no request-log row, no hold.
         if (ctx.planOnly) return { planOnly: true, order: await planOrder(list, explain, ranked), explain, maxAttempts };
         // A person who waits (an interactive run the router may move on) is not kept on one slow model: is there a later
-        // offer that may still take this run? Read-only, the same checks the loop makes first (12-23, Gemma 4 on Gemini).
+        // offer that may still take this run? Read-only, every check the loop below makes before it calls an offer, in
+        // its order (12-23, Gemma 4 on Gemini): a later offer the loop would skip (its concurrency cap reached by another
+        // request, over the person's price ceiling, no payer) cannot take the run, so the slow one keeps its time.
         // A route that outlasts the provider's timeout (an image, space.build, wiki.write) takes its time by design.
         const quick = operation !== 'image' && !(route.options && route.options.outlast_provider_timeout);
         const personWaits = quick && latencyClass === latency.DEFAULT && !exact;
+        // The request's own hook (ctx.onRoute) is asked inside the attempt and may refuse a paid offer: a Balance hold that
+        // cannot be extended, a spend cap's over_budget. It holds money, so it cannot be asked ahead: a paid offer under a
+        // hook that may refuse is not one that can take the run. A hook that never refuses says so (mayRefuse: false).
+        const refusingHook = typeof ctx.onRoute === 'function' && ctx.onRoute.mayRefuse !== false;
         const anotherCanAnswer = async (i) => {
             if (!personWaits || attemptsMade >= maxAttempts) return false;
             try {
                 for (const other of list.slice(i + 1)) {
                     const next = await adapter(other.provider);
                     const r = next && next.record;
-                    if (!r || (freeSources && !allowsProvider(other.provider, r, freeSources))) continue;
+                    if (!r) continue;
                     // An offer the caller excluded (it already wrote for this request) is never asked: it is no other.
                     if (isExcluded(other.provider, other.model, other.model || r.default_model)) continue;
+                    const otherModel = other.model || r.default_model || null;
+                    const row = otherModel ? await registry.getModel(r.key, otherModel) : null;
+                    if (!traits.latencyAllows(r, row, latencyClass, 'standard', { allowLimitedInteractive, allowFlexInteractive })) continue;
+                    if (!allowPrivateTraining && traits.isPrivateRequest(ctx) && traits.trainsOrRetains(r)) continue;
+                    const otherCap = traits.concurrencyOf(r);
+                    if (otherCap != null && (activeCalls.get(other.provider) || 0) >= otherCap) continue;
+                    if (freeSources && !allowsProvider(other.provider, r, freeSources)) continue;
+                    if (ceiling != null) {
+                        const cards = await rateCardsFor(other.provider, otherModel);
+                        if ((cards ? Number(rates.pricesOf(cards).out) || 0 : 0) > Number(ceiling)) continue;
+                    }
+                    if (ctx.creditsRequired && !isFreeProvider(r)) {
+                        const card = row ? modelCatalog.retailRate(row, r) : null;
+                        if (card && card.version) continue;
+                    }
+                    if (await skipReason(r, next.adapter, features, otherModel, { readOnly: true })) continue;
                     if (isLocalModel(r) && !localCanServe(route, operation, req)) continue;
                     // A caller over its local model budget is skipped there (local_budget): that offer cannot take the run.
                     if (isLocalModel(r) && localShare.enabled) { await localShare.ready(); if (!localShare.would(ctx)) continue; }
-                    if (!await skipReason(r, next.adapter, features, other.model || r.default_model || null, { readOnly: true })) return true;
+                    if (isLocalModel(r) && localActive >= localLimit) continue;
+                    if (refusingHook && !isFreeProvider(r)) continue;
+                    return true;
                 }
             } catch (err) { log.warn(`[ai] could not tell whether another offer can answer: ${String(err && err.message || err).slice(0, 160)}`); }
             return false;   // unknown is no: the offer keeps its whole time, as before
@@ -2955,6 +3009,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     tried.push({ provider: c.provider, skipped: 'over_price_ceiling' });
                     attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: whyPrice });
                     if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'over_price_ceiling' });
+                    continue;
+                }
+            }
+            // Plan 210: the fallback from a pin that did not answer stays within the pin's price. A dearer offer is
+            // skipped, never a last resort: a search's write step held what the pin costs, and its caller pays the rest.
+            if (pinFallback && pinCeiling != null) {
+                const cards = await rateCardsFor(c.provider, model);
+                const outputPrice = cards ? Number(rates.pricesOf(cards).out) || 0 : 0;
+                if (outputPrice > Number(pinCeiling)) {
+                    if (preferState && preferMatches(c.provider, model, prefer)) { preferState.honoured = false; preferState.why = 'it is over the pinned model\'s price'; }
+                    statFor(c.provider).skipped++;
+                    tried.push({ provider: c.provider, skipped: 'over_pin_ceiling' });
+                    attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: `over_pin_ceiling (${outputPrice} > ${pinCeiling} USD/Mtok)` });
+                    if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'over_pin_ceiling' });
                     continue;
                 }
             }
@@ -3191,7 +3259,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
                     const attemptTimeout = flexCapped ? Math.max(1000, Math.min(timeoutMs, Number(ctx.flexBudgetMs))) : timeoutMs;
                     sent = callReq;
-                    cut = firstAnswerMs ? firstAnswerCut(firstAnswerMs, ctx.signal) : null;
+                    cut = firstAnswerMs ? firstAnswerCut(firstAnswerMs, ctx.signal, () => anotherCanAnswer(i)) : null;
                     const attemptDelta = cut && onDelta ? (d) => { cut.clear(); onDelta(d); } : onDelta;
                     const result = await fn({ ...callReq, ...(attemptDelta ? { onDelta: attemptDelta } : {}), model, signal: cut ? cut.signal : ctx.signal, timeoutMs: attemptTimeout });
                     if (cut) cut.clear();

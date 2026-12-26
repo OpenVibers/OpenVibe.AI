@@ -40,9 +40,13 @@ words written for this service:
 - **Live**'s `server/ai/explicit.js` — a child together with a bare body in the same text (`minorNude`);
 - **Vision**'s `server/vision/review.js` — `classifyText`, the three categories `fine`, `sex_acts`, `minor_sexual`.
 
-OpenVibe.AI is its own service and cannot import another service's files, so those rules travel here with the name
-of the file they come from and the day they were read. They are the house's rules, not new ones: Live and Vision keep
-their own copies until the rules move into one shared package (the follow-up).
+OpenVibe.AI is its own service and cannot import another service's files, so those rules came here as copies on
+2026-11-06. Since 2026-12-23 they come from the one reviewed shared module, `openvibe-shared/text-policy`:
+`server/policy/classifiers.js` is its `ai` profile, and the video analysis (`server/video-analysis/explicit.js`) and
+the description gate (`server/providers/descriptions.js`) are its `live` profile, word for word what the copies said.
+`test/text-policy-shared.test.js` proves they are those profiles, runs the shared `checkInvariants` on each and checks
+the floor against the same safe synthetic texts. A change to a word is a change to `openvibe-shared` and its pin.
+Live and Vision still keep their own copies until each moves to its profile.
 
 Two narrow lists extend them for the words the house has none for: the names of a child abuse (the `minors` rule),
 and the two lines about consent and weapons that no house classifier covers. They are deliberately narrow, so

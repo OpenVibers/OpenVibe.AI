@@ -33,6 +33,7 @@ const { render } = require('../templates');
 const { preferenceLines } = require('../user-modules');
 const schemas = require('../schemas');
 const { PREPARE, POSTPROCESS } = require('./hooks');
+const { uncheckedHook } = require('./product-unknowns');
 const { SCENE_HOOK } = require('./scene-tags');
 const modelCatalog = require('../providers/model-catalog');
 const { buildBody, buildCompleteBody } = require('../providers/openai');
@@ -631,7 +632,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             if (refusal) throw new AiError(503, 'provider.unavailable', String(refusal.message).slice(0, 300), { skipped: refusal.reason, provider: entry.provider });
             // A voice whose provider has no key (Google's and Polly's, 12-05) is read by the route's working voice
             // provider in a voice of the same gender, said in the output (stand_in), never silently.
-            const standIn = standInVoice(entry, route);
+            const standIn = await standInVoice(entry, route);
             // The caller's own pin (ctx.exact, the API layer's voice:<id>) names the voice that cannot answer: the retry
             // pins the stand-in instead, or, without one, leaves the pool its own order.
             exec = standIn
@@ -641,23 +642,44 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         }
         const audio = exec.result.audio;
         if (!audio || !audio.length) throw new AiError(502, 'output.invalid', 'the provider answered, but with no audio');
+        if (exec.result.standIn) warnStandIn(entry, voice, exec.result.standIn);
         return { output: { audio: Buffer.isBuffer(audio) ? audio.toString('base64') : String(audio),
             mime_type: exec.result.mimeType || 'audio/mpeg', voice, ...(exec.result.standIn ? { stand_in: exec.result.standIn } : {}), characters: text.length }, exec, route };
     }
 
     /**
-     * The voice that reads for one whose provider cannot answer: a Gemini voice of the same gender when the route
-     * reaches Gemini's voices (the route's pin or a fallback names gemini-tts), else none (the pool's own order).
+     * The voice that reads for one whose provider cannot answer: that voice's own Gemini voice (STAND_INS, one of its
+     * gender, different for each voice of a provider) when the route reaches Gemini's voices (the route's pin or a
+     * fallback names gemini-tts), else none (the pool's own order).
      */
-    function standInVoice(entry, route) {
-        const { VOICES } = require('../providers/speech');
+    async function standInVoice(entry, route) {
+        const { VOICES, standInsOf } = require('../providers/speech');
         const names = [route.primary && route.primary.provider, ...((route.fallbacks || []).map((f) => f && f.provider)),
             route.constraints && typeof route.constraints.authority === 'string' ? route.constraints.authority.split(':')[0] : null];
         if (!names.includes('gemini-tts') || entry.provider === 'gemini-tts') return null;
-        const POLLY_MALE = new Set(['Matthew', 'Brian', 'Joey', 'Stephen', 'Arthur', 'Gregory', 'Kevin', 'Justin', 'Russell']);
-        const gender = String(entry.gender || (entry.voiceId ? (POLLY_MALE.has(entry.voiceId) ? 'MALE' : 'FEMALE') : '')).toUpperCase();
-        const pick = { MALE: 'gm_charon', FEMALE: 'gm_kore' }[gender] || 'gm_kore';
-        return VOICES[pick] ? pick : null;
+        // A Gemini voice the operator switched off is passed over for the next of the gender, so switching one off never
+        // refuses the voice it stood in for; with all of them off the first is kept, and the pool refuses it as before.
+        const picks = standInsOf(entry.id).filter((id) => VOICES[id]);
+        for (const id of picks) {
+            const model = await registry.getModel('gemini-tts', id);
+            if (model && model.status === 'active') return id;
+        }
+        return picks[0] || null;
+    }
+
+    // The operator is told a provider's voices are being read by stand-ins, at most once every STAND_IN_WARN_MS per
+    // provider, with how many reads there were since the last warning; a stand-in used on every line must not flood the log.
+    const STAND_IN_WARN_MS = 10 * 60 * 1000;
+    const standInWarned = new Map();   // provider -> { at, quiet }
+    function warnStandIn(entry, voice, standIn) {
+        const now = clock.now();
+        const seen = standInWarned.get(entry.provider);
+        if (seen && now - seen.at < STAND_IN_WARN_MS) { seen.quiet += 1; return; }
+        standInWarned.set(entry.provider, { at: now, quiet: 0 });
+        const more = seen && seen.quiet ? ` (${seen.quiet} more stand-in read${seen.quiet === 1 ? '' : 's'} since the last warning)` : '';
+        const say = `[ai] speech: ${entry.provider} cannot answer (no usable key or offer); ${voice} is read by Gemini's ${standIn}${more}. `
+            + `Each ${entry.provider} voice has its own Gemini voice; this warning repeats at most every ${STAND_IN_WARN_MS / 60000} minutes.`;
+        if (log && typeof log.warn === 'function') log.warn(say); else console.warn(say);   // eslint-disable-line no-console
     }
 
     /** research: no model call. A developer app's run leaves the paid web search out (its DeepSeek calls are ours). */
@@ -810,6 +832,13 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
                 saved += Number(exec.savedUsd) || 0;
             }
             if (last.jsonSchema) jsonSchema = last.jsonSchema;
+        }
+        // Deals and Coupons keep an unknown unknown on every version (product-unknowns.js): a version whose step does
+        // not name the check (pinned by the caller, queued by the previous release, edited by an admin) gets it here.
+        const unchecked = uncheckedHook(wf);
+        if (unchecked) {
+            last = { ...last, output: unchecked({ json: last.output, text: '' }, input) };
+            if (last.output == null) throw new AiError(502, 'output.empty', 'the provider answered, but not with anything usable');
         }
         const sources = Array.isArray(input.sources) ? input.sources : [];
         const citeStep = wf.steps.some(s => s.cite);
