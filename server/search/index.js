@@ -17,6 +17,7 @@ const { redactError } = require('../redact');
 const { createMulti, isMulti, withCaller } = require('./multi');
 const { createFind } = require('./find');
 const { createContents } = require('./contents');
+const searchLocale = require('./locale');
 const adapters = ['openverse', 'commons', 'searxng', 'openvibe', 'iconify',
     'deepseek', 'brave', 'exa', 'tavily', 'serper', 'serpapi', 'jina',
     'openvibe-egress', 'perplexity', 'kagi', 'google', 'unsplash', 'pexels', 'pixabay', 'brave-images',
@@ -61,6 +62,9 @@ function inputFor(kind, b) {
         const unknown = wanted.filter(c => !searchClasses.isClass(c));
         if (unknown.length) throw invalid(`class must be one of ${searchClasses.CLASS_NAMES.join(', ')}`);
     }
+    // Where and in which language (server/search/locale.js): checked, lower-cased, and only for a web search.
+    const locale = searchLocale.localeOf(b);
+    if (Object.keys(locale).length && kind !== 'web') throw invalid('region and language are for web search');
     if (kind === 'reverse_image') {
         const imageUrl = typeof b.image_url === 'string' && b.image_url.startsWith('https://') && b.image_url.length <= 8192 && safeUrl(b.image_url);
         const upload = typeof b.image === 'string' && /^data:image\/(?:png|jpe?g|gif|bmp|tiff|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(b.image);
@@ -90,7 +94,7 @@ function inputFor(kind, b) {
     if (b.private != null && typeof b.private !== 'boolean') throw invalid('private must be true or false');
     if (b.require_known_rights != null && typeof b.require_known_rights !== 'boolean') throw invalid('require_known_rights must be true or false');
     if (b.allow_provider_license != null && typeof b.allow_provider_license !== 'boolean') throw invalid('allow_provider_license must be true or false');
-    return { ...b, q: kind === 'fetch' ? undefined : b.q.trim(), limit: b.limit || 10 };
+    return { ...b, ...locale, q: kind === 'fetch' ? undefined : b.q.trim(), limit: b.limit || 10 };
 }
 // ── Image rights (plan §W.2 step 1, 11-13) ─────────────────────────────────────────────────────────────────────────────
 // What a result says about reuse, kept apart from what it IS. A web-image discovery engine finds where a picture appears;
@@ -267,6 +271,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         }
         if (b.upstream && !(a.upstreams || []).includes(b.upstream)) out.push('upstream');
         if (kind === 'reverse_image' && b.image && !a.uploads) out.push('image upload');
+        out.push(...searchLocale.unsupported(a, b));
         return [...new Set(out)];
     }
     async function engines() {
@@ -413,11 +418,15 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         selected.sort((a, b) => (a.estimateNano < b.estimateNano ? -1 : a.estimateNano > b.estimateNano ? 1 : 0));
         const runnable = selected.filter(c => !c.skipReason);
         if (!runnable.length) {
-            const requested = FILTER_KEYS.filter(k => b[k] != null && b[k] !== '' && b[k] !== false && !(k === 'type' && b.type === 'icon'));
+            const requested = [...FILTER_KEYS, ...searchLocale.KEYS].filter(k => b[k] != null && b[k] !== '' && b[k] !== false && !(k === 'type' && b.type === 'icon'));
             const TERMS_REASONS = ['terms_unreviewed', 'terms_disallow_purpose', 'privacy_incompatible', 'retention_incompatible'];
             if (selected.length && selected.every(c => TERMS_REASONS.includes(c.skipReason)))
                 throw new AiError(422, 'search.terms', `No engine's terms allow this request (${searchTerms.purposeOf(b)}${b.private ? ', private' : ''})`);
-            if (skippedForFilters.size)
+            // Every engine left honours the filters: one that is resting after a failure or above the caller's price is
+            // a 503 below, not a request no engine can honour (12-23: one Serper 502 turned a minute of region searches
+            // into "cannot honour region", and a monitor's run said its feed could never work).
+            const resting = selected.some(c => FREE_SKIPS.has(c.skipReason));
+            if (skippedForFilters.size && !resting)
                 throw new AiError(422, 'search.unsupported', `No configured engine can honour the requested filters (${[...new Set(requested)].join(', ') || 'engine limitation'})`);
             if (named && named.length)
                 throw new AiError(422, 'search.unsupported', `No ${named.join(' or ')} engine serves this search`);

@@ -13,7 +13,8 @@ const { providerSecret } = require('../server/util');
 const t = suite('setup-api');
 const owner = token('network', ['ai.provider.manage']);
 const reader = token('network', ['ai.usage.read']);
-const keys = { OV_CONFIG_KEKS: `test:${crypto.randomBytes(32).toString('base64')}`, OV_CONFIG_KEK_CURRENT: 'test', AI_USER_MODULES: 'off' };
+const keys = { OV_CONFIG_KEKS: `test:${crypto.randomBytes(32).toString('base64')}`, OV_CONFIG_KEK_CURRENT: 'test', AI_USER_MODULES: 'off',
+    OV_SETUP_DEEPSEEK_KEY: 'setup-deepseek-key-0001', OV_SETUP_OPENAI_KEY: 'setup-openai-key-0002' };
 const KEY = 'setup-test-key-abcd1234';
 
 let h;
@@ -153,10 +154,15 @@ t.test('a cap that cannot be read refuses the run, never "no cap"', async () => 
     await assert.rejects(caps.check({ db: down, routeKey: 'background.vision' }), /database down/);
 });
 
-t.test('the recommended set fills every route, including the image route it creates', async () => {
+t.test('the recommended set fills every route whose provider works, including the image route it creates', async () => {
+    // DeepSeek and OpenAI get keys; Gemini (Vision) and Google speech have none, so their routes are kept (plan new 305).
+    await h.registry.upsertProvider({ key: 'deepseek', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_SETUP_DEEPSEEK_KEY' }, { actor: 'test' });
+    await h.registry.upsertProvider({ key: 'openai', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_SETUP_OPENAI_KEY' }, { actor: 'test' });
     const r = await request(h.base, 'POST', '/api/v1/setup/recommended', { tok: owner });
     assert.strictEqual(r.status, 200, r.text);
-    assert.strictEqual(r.body.applied.filter((x) => x.ok).length, 8, 'eight routed steps: '+JSON.stringify(r.body.applied));
+    const ok = r.body.applied.filter((x) => x.ok).map((x) => x.step).sort();
+    assert.deepStrictEqual(ok, ['chat', 'code', 'decide', 'embedding', 'image', 'stt'], 'the steps with a working provider: ' + JSON.stringify(r.body.applied));
+    assert.ok(r.body.applied.filter((x) => !x.ok).every((x) => x.kept && x.reason && x.error), 'a kept route says why');
     const decideRoute = await h.registry.getRoute('decide.fallback');
     assert.strictEqual(decideRoute.constraints.model, 'deepseek-flash', 'the Decisions fallback route gets a chat model, never gemini-decision-1');
     const image = await h.registry.getRoute('default.image');

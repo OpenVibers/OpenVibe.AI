@@ -17,6 +17,17 @@ const { schemaInstruction } = require('../providers/common');
 const openPart = (money) => (money.unresolved() > 0 ? { unresolved_usd: money.unresolved() } : {});
 /** An error with what its call cost on it. */
 const withCost = (err, money) => (err && typeof err === 'object' ? Object.assign(err, { cost_usd: money.spent() }, openPart(money)) : err);
+/** The offers that wrote for a failed pool request (not the ones it skipped), as the pool's stable 'provider:model'. */
+function offersTried(err) {
+    const attempts = err && err.extra && err.extra.explain && Array.isArray(err.extra.explain.attempts) ? err.extra.explain.attempts : [];
+    return attempts.filter((a) => a && a.provider && a.status && a.status !== 'skipped').map((a) => a.offer || `${a.provider}:${a.model || ''}`);
+}
+/** withCost, and the offers that wrote for the call (err.offers): the ones before it and the ones that failed in it. */
+function withSpend(err, money, so, more) {
+    const e = withCost(err, money);
+    if (e && typeof e === 'object') { try { e.offers = [...new Set([...so.offers, ...more])]; } catch { /* a frozen error keeps its own fields */ } }
+    return e;
+}
 /** An answer's cost, spent; one that came without any count of its tokens stays booked at the most it could cost. */
 function settle(money, exec) {
     const u = exec.usage || {};
@@ -32,17 +43,25 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
     }
 
     /**
-     * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx, maxCostUsd })
-     * -> { json, provider, model, tokens_in, tokens_out, cost_usd, ms, route, synthetic }
+     * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx, retry, prefer, exclude, maxCostUsd })
+     * -> { json, provider, model, tokens_in, tokens_out, cost_usd, ms, route, synthetic, offers }
      * maxCostUsd is a hard limit over every attempt of the call (providers/spend-cap.js): 402 ai.over_budget when no offer
      * fits it. cost_usd is everything the call cost, its failed attempts included, and every error carries it too (0 when
      * nothing was asked). unresolved_usd is the part of it no provider confirmed: an attempt that ended with no count is
-     * booked at the most it could cost.
+     * booked at the most it could cost. The token counts cover both asks too.
+     *
+     * offers (err.offers too) are the offers that wrote for the call, as the pool's stable 'provider:model' (never the name
+     * a provider answered with). A caller that owns its own retry passes retry: false, which is then one provider call (no
+     * pool retry or fallback behind its back), and names the offers that already wrote in exclude (ctx.excludeOffers): the
+     * pool never asks them again, or fails provider.no_other_offer before spending anything.
      */
-    async function call({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null, maxCostUsd = null, money = null }) {
+    async function call({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null, exclude = null, maxCostUsd = null, money = null, before = null }) {
         money = money || createSpendCap(maxCostUsd, { images: image ? 1 : 0 });
+        // before: what the first ask of this call left (the second ask is this function again, with retry false).
+        const so = before || { offers: [], tokensIn: 0, tokensOut: 0 };
+        const excludeOffers = [...(Array.isArray(ctx.excludeOffers) ? ctx.excludeOffers : []), ...(Array.isArray(exclude) ? exclude : [])].map(String);
         let route;
-        try { route = await routeFor(routeKey); } catch (err) { throw withCost(err, money); }
+        try { route = await routeFor(routeKey); } catch (err) { throw withSpend(err, money, so, []); }
         const req = {
             system: system ? [{ text: system, cache: true }] : [],
             messages: [{ role: 'user', content: user }],
@@ -64,15 +83,21 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
         try {
             exec = await pool.execute(route, 'chat', req, {
                 ...ctx, routeKey: route.key, routeVersion: route.version, promptHash: sha256({ s: system, u: user, i: image ? 1 : 0 }),
+                ...(excludeOffers.length ? { excludeOffers } : {}),
+                // The caller's own retry: one provider call. The second ask below is not one (before is set).
+                ...(retry === false && !before ? { singleAttempt: true } : {}),
                 ...(signal ? { signal } : {}),
                 ...(money.capped ? { onRoute: bothRoutes(ctx.onRoute, money.onRoute) } : {}),
                 onFailedSpend: (x) => { money.failed(x); if (typeof ctx.onFailedSpend === 'function') ctx.onFailedSpend(x); },
             });
         } catch (err) {
-            if (money.refused() && !(signal && signal.aborted)) throw withCost(new AiError(402, 'ai.over_budget', 'no model can do this step for the money left'), money);
-            throw withCost(err, money);
+            if (money.refused() && !(signal && signal.aborted)) throw withSpend(new AiError(402, 'ai.over_budget', 'no model can do this step for the money left'), money, so, offersTried(err));
+            throw withSpend(err, money, so, offersTried(err));
         }
         settle(money, exec);   // spent, whether or not the answer can be used
+        const offer = exec.offer || (exec.provider ? `${exec.provider}:${exec.model || ''}` : null);
+        const wrote = { offers: offer && !so.offers.includes(offer) ? [...so.offers, offer] : [...so.offers],
+            tokensIn: so.tokensIn + ((exec.usage && exec.usage.input) || 0), tokensOut: so.tokensOut + ((exec.usage && exec.usage.output) || 0) };
         const text = exec.result.text || '';
         let json = exec.result.json || null;
         if (!json) json = parseJsonLoose(text);
@@ -81,21 +106,21 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
             const problem = json ? schemas.validate(schema, json).errors.map((e) => `${e.path} ${e.message}`).join('; ') : 'the answer was not JSON';
             // Asked again with what was wrong, and by another model first: the same model tended to repeat the same
             // mistake (12-05: 3 of 11 deep dives failed output.invalid after its own retry).
-            const avoidOffers = [...(ctx.avoidOffers || []), ...(exec.provider ? [`${exec.provider}:${exec.model || ''}`] : [])];
+            const avoidOffers = [...(ctx.avoidOffers || []), ...(offer ? [offer] : [])];
             const again = await call({
                 routeKey, system, user: `${user}\n\nYour previous answer was not valid (${problem.slice(0, 400)}). Answer again with only the JSON object the instructions name, nothing before or after it.`,
-                image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx: { ...ctx, avoidOffers }, retry: false, prefer, money,
+                image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx: { ...ctx, avoidOffers }, retry: false, prefer, exclude, money, before: wrote,
             });
             return again;
         }
         if (!valid) {
             const errors = json ? schemas.validate(schema, json).errors : [{ path: '/', message: 'not JSON' }];
-            throw withCost(new AiError(502, 'output.invalid', `the model answered a shape the deep dive cannot use: ${errors.map((e) => `${e.path} ${e.message}`).slice(0, 4).join('; ')}`), money);
+            throw withSpend(new AiError(502, 'output.invalid', `the model answered a shape the deep dive cannot use: ${errors.map((e) => `${e.path} ${e.message}`).slice(0, 4).join('; ')}`), money, wrote, []);
         }
         return {
             json, provider: exec.provider || null, model: exec.model || null,
-            tokens_in: (exec.usage && exec.usage.input) || 0, tokens_out: (exec.usage && exec.usage.output) || 0,
-            cost_usd: money.spent(), ...openPart(money), ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic),
+            tokens_in: wrote.tokensIn, tokens_out: wrote.tokensOut,
+            cost_usd: money.spent(), ...openPart(money), ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic), offers: wrote.offers,
         };
     }
 
