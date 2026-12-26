@@ -170,6 +170,33 @@ function createGpuProvisioner({
         return null;
     }
 
+    /**
+     * The owner's settings once more, right before the marketplace is paid: a refusal when rentals were
+     * switched to quotes only or off, or the cap lowered below what is committed with this reservation,
+     * after the row was written. The row is then given back under the budget lock (never rented, so its
+     * reservation leaves the month) and the refusal returned. Null when the rent may go ahead.
+     */
+    async function confirmBeforeRent(id, launchCap) {
+        let refusal = null;
+        await db.tx(async (tdb) => {
+            await tdb.maybe('SELECT id FROM gpu_budget_lock WHERE id=1 FOR UPDATE');
+            refusal = stillAllowed();
+            if (!refusal) {
+                const capNow = config().cap_nano;
+                const capFor = capNow == null || capNow < launchCap ? capNow : launchCap;
+                // This row's reservation is already in the committed sum.
+                const latest = await moneySummary(tdb);
+                if (capFor == null || capFor <= 0n || latest.committed_nano > capFor) {
+                    refusal = { ok: false, code: 'gpu.cap', reason: 'the monthly cap has no room for another reservation' };
+                }
+            }
+            if (!refusal) return;
+            await tdb.prepare("UPDATE gpu_instances SET status = 'destroyed', destroyed_at = ?, error = ?, updated_at = ? WHERE id = ? AND status = 'starting' AND remote_id IS NULL")
+                .run(iso(now()), String(refusal.reason || 'refused before it was rented').slice(0, 400), iso(now()), id);
+        });
+        return refusal;
+    }
+
     /** The adapter of a marketplace, or null when it is not usable. */
     function adapterFor(marketplace, cfg, { allowNoKey = false } = {}) {
         const policy = currentPolicies.get(marketplace) || null;
@@ -565,6 +592,15 @@ function createGpuProvisioner({
             reserved_nano: reserved.toString(), max_runtime_minutes: maxMinutes, label: id,
             ...(ownEndpointId ? { own_endpoint_id: ownEndpointId } : {}),
         });
+
+        // 3b. the last word before money is spent: the owner may have switched to quotes only, turned rentals
+        //     off or lowered the cap while the row and its audit were written. Then the row is given back
+        //     (nothing was rented, so its reservation is free again) and the caller releases its hold.
+        const lastWord = await confirmBeforeRent(id, cap);
+        if (lastWord) {
+            await audit(actor, 'gpu.instance.refused', 'gpu_instance', id, { reason: lastWord.reason, code: lastWord.code });
+            return lastWord;
+        }
 
         // 4. rent it. The marketplace is given the label of the row above, so the instance can always be
         //    found again. If the rental fails the row says so and the reservation is free again.
