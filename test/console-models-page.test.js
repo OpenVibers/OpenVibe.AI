@@ -428,4 +428,79 @@ t.test('owner-price-not-a-number (database): a price Number() reads but jsonb do
     } finally { await h.stop(); }
 });
 
+
+t.test('large-legacy-provider (database): 12,000 legacy rows with owner prices stored as text are ranked and cut in storage', async () => {
+    const READ = token('console', ['ai.usage.read']);
+    const h = await boot({ env: { TEST_LEGACY_KEY: 'test-only-key' } });
+    const db = h.db;
+    const query = db.query;
+    try {
+        await h.registry.upsertProvider({ key: 'legacy', display_name: 'Legacy test', kind: 'openai', status: 'active', base_url: 'https://api.example.test/v1',
+            auth_mode: 'bearer', secret_ref: 'env:TEST_LEGACY_KEY', capabilities: ['chat'], provider_access: 'UNVERIFIED' }, { actor: 'test' });
+        // 12,000 legacy rows with no in price of their own, so the owner's override decides; 600 of each of 20 forms that
+        // routeOf reads with Number(). Live: "2", " 2 ", "0x10", "-1e-400" (-0), ["3"], true, "\u00a02\u2028" (JavaScript
+        // white space), "2" beside a \u0000 note, "2" beside a reason cut through an emoji, "2" with a missing_since of
+        // 1e-400 (0), and a repeated owner_override whose last price is white space (0). Not routed: "abc", "", "-1",
+        // "1e400", [true], 1e999999 (which jsonb cannot hold), "2" gone from the list, a 1,024-digit 0b literal, and null.
+        const over = (price, rest = '') => `'{"owner_override":{"cost":{"in_per_mtok":${price}},"reason":"legacy"}${rest}}'`;
+        const forms = [over('"2"'), over('" 2 "'), over('"0x10"'), over('"abc"'), over('""'), over('"-1"'), over('"1e400"'), over('"-1e-400"'),
+            over('["3"]'), over('true'), over('[true]'), over(String.raw`"\u00a02\u2028"`), over('1e999999'), over('"2"', String.raw`,"note":"x\u0000y"`),
+            over('"2"', String.raw`,"why":"cut \ud83d"`), over('"2"', ',"missing_since":1e-400'), over('"2"', ',"missing_since":"2026-12-01T00:00:00Z"'),
+            `'{"owner_override":{"cost":{"in_per_mtok":"0b' || repeat('1', 1024) || '"}}}'`, over('null'),
+            String.raw`'{"owner_override":{"cost":{"in_per_mtok":"x"}},"owner_override":{"cost":{"in_per_mtok":" \t"}}}'`];
+        assert.strictEqual(forms.length, 20);
+        await db.prepare(`INSERT INTO models (provider_key, model_key, display_name, type, status, cost_in_per_mtok, cost_out_per_mtok, metadata, created_at, updated_at)
+            SELECT 'legacy', 'l-' || lpad(g::text, 5, '0'), 'Legacy Model ' || g, 'chat', 'active', NULL, 3,
+                CASE g % 20 ${forms.map((f, i) => `WHEN ${i} THEN ${f}`).join(' ')} END, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+            FROM generate_series(0, 11999) AS g`).run();
+        await db.prepare(`INSERT INTO price_changes (id, provider_key, model_key, field, old_price, new_price, change_pct, source, checked_at, status, created_at)
+            SELECT 'pc_legacy_' || i, 'legacy', k, 'out_per_mtok', 3, 4, 0.33, 'https://api.example.test/pricing', '2026-12-01', 'pending', '2026-12-02T00:00:00Z'
+            FROM (VALUES (1, 'l-11980'), (2, 'l-00003')) AS v(i, k)`).run();
+
+        let modelRows = 0;
+        db.query = async function spied(...args) {
+            const r = await query.apply(this, args);
+            const rows = (r && r.rows) || [];
+            if (rows.some((row) => row && Object.prototype.hasOwnProperty.call(row, 'model_key'))) modelRows = Math.max(modelRows, rows.length);
+            return r;
+        };
+        const get = async (qs) => {
+            const res = await request(h.base, 'GET', `/api/v1/admin/console/models?${qs}`, { tok: READ });
+            assert.strictEqual(res.status, 200, res.text);
+            return res.body;
+        };
+        const at = {};
+        for (const n of [1, 108, 109, 110, 240]) at[n] = await get(`per_page=50&provider=legacy&page=${n}`);
+        const search = await get(`per_page=10&provider=legacy&q=${encodeURIComponent('legacy model 1198')}`);
+        db.query = query;
+        assert.ok(modelRows > 0 && modelRows <= 50, `no statement read more models than the page (most ${modelRows})`);
+
+        // The reference: every row read whole (here only, after the reads above) and ranked by routeOf.
+        const owner = await h.registry.getProvider('legacy');
+        const waiting = new Map([['l-11980', 1], ['l-00003', 1]]);
+        const ranked = (await h.registry.listModels({ provider: 'legacy' }))
+            .map((m) => ({ key: m.model_key, name: m.display_name, route: routeOf({ provider: owner, model: m, pending: waiting.get(m.model_key) || 0, env: h.env }) }))
+            .map((r) => ({ ...r, rank: rankOf(r.route) }))
+            .sort((a, b) => a.rank - b.rank || (a.key < b.key ? -1 : 1));
+        const notRouted = new Set([3, 4, 5, 6, 10, 12, 16, 17, 18]);
+        for (const r of ranked) {
+            if (r.rank === 0) continue;
+            assert.strictEqual(r.rank, notRouted.has(Number(r.key.slice(2)) % 20) ? 1 : 2, `the reference reads ${r.key} as the forms say`);
+        }
+        assert.deepStrictEqual([0, 1, 2].map((n) => ranked.filter((r) => r.rank === n).length), [2, 5400 - 1, 6600 - 1]);
+        const keys = (body) => body.models.map((m) => m.model_key);
+        assert.deepStrictEqual([at[1].total, at[1].found, at[1].pages, at[1].pending_known], [12000, 12000, 240, true]);
+        for (const n of [1, 108, 109, 110, 240]) assert.deepStrictEqual(keys(at[n]), ranked.slice((n - 1) * 50, n * 50).map((r) => r.key), `page ${n} ranks as routeOf does`);
+        assert.deepStrictEqual(keys(at[1]).slice(0, 2), ['l-00003', 'l-11980'], 'the waiting ones lead');
+        assert.ok(at[109].models.some((m) => m.route.live) && at[109].models.some((m) => !m.route.live), 'page 109 holds the edge between not routed and live');
+        for (const n of [1, 108, 109, 110, 240]) {
+            for (const m of at[n].models) assert.strictEqual(m.route.live, ranked.find((r) => r.key === m.model_key).route.live, `${m.model_key}'s route`);
+        }
+        assert.deepStrictEqual(keys(search), ranked.filter((r) => r.name.toLowerCase().includes('legacy model 1198')).slice(0, 10).map((r) => r.key));
+    } finally {
+        db.query = query;
+        await h.stop();
+    }
+});
+
 t.run();
