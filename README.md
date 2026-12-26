@@ -1052,6 +1052,16 @@ per caller (also each caller named in the budget before its first call), `calls`
 `spent` (skipped on the local offer until the window turns) or `unchecked` (its time could not be read back, so it is
 refused). It reads the window's time back from `ai_local_model_usage` first, so a restart does not show zero.
 
+Before any machine is bought for the shared local model service, measure it: `node scripts/local-hardware-trial.js
+--url <its llama.cpp/vLLM server> --price-usd … --watts … --idle-watts … --usd-per-kwh … --target-tps …` runs five
+real network tasks (classify a chat line, read a stream title as JSON, sum up a chat, check a room rule, a tool call)
+three times each, and qualifies the machine only if 90% succeed (tool calls too), one stream decodes at least as fast
+as the DeepSeek Flash speed the Exchange measured, it costs at most $500, and a completed task costs no more than the
+same tokens from DeepSeek Flash at its list price, counting the price over 36 months and the power, idle hours
+included. An answer cut off at `max_tokens` or never finished is not a done task, an answer that arrives in one burst
+(a buffering proxy) gives no decode speed, and an address with a user or password is refused. It changes nothing and
+never approves a purchase: that stays the owner's decision.
+
 Local embeddings are off unless `AI_LOCAL_EMBED_MODEL` names an embedding model the server at `AI_LOCAL_LLM_URL`
 answers at `/embeddings`. Then `local` advertises `embed`, the model is registered as an `embedding` model, and
 `default.embedding` (a capability pool) offers it beside the shared provider's `AI_EMBEDDING_MODEL`; `local` is
@@ -1127,6 +1137,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Routing presets: the five built-in ones, a caller's own stored per account and per project, each knob applied (floor, ceiling, max_price, quantization, region, data policy, community), a hard max_price refused before the call with a problem document, every answer's receipt (offer, price, tokens, cache hits, latency, why, fallbacks, privacy label, BYOK at 0 %) in the headers and at `GET /v1/receipts/{id}`, and the Anthropic endpoint and the stream carrying the same receipt | `test/exchange-presets-receipts.test.js` |
 | Capability proposals are valid contracts documents matching what is enforced | `test/proposals.test.js` |
 | The living price book: every listing read in its own shape, the guard refusing an IP literal, a change of 20% or less applied at once, one of more than 20% waiting for the owner and applied only on approval, the change log, the catalog's "price checked" date, the public changelog, the job off under a drill, the book due-based (a restart before the week does not run it, a restart after it does) and two instances at the same moment never both running | `test/price-book.test.js` |
+| The local hardware trial: real tasks on the server under test, success and tool calls, one stream's speed against the DeepSeek Flash target, the $500 point and total cost per completed task against DeepSeek Flash's price; never a purchase approval | `test/local-trial.test.js` |
 | Search rate cards: every engine's price in one versioned table, one active card per engine and unit, the hold at the ceiling and the settle at the price in exact nano-USD (never a float), a draft that is never used until the owner activates it, the receipt naming the card and the terms, a card older than ninety days saying so, and the owner's own routes (list, add a version, activate) | `test/search-rate-cards.test.js` |
 | A search answer whose write fails or comes back blank is written once more, only by a writer that has not written it (none left: the receipt says `no_other_writer`), from the same read sources and inside the same answer hold, with every write's spend charged (the search owns the retry, and each write is one provider call under a hard limit of what is left of the hold, `providers/spend-cap.js`; never after a floor refusal); a write nobody can say the cost of is booked at its limit and not written again, and one the search stops waiting for is booked at its limit and charged what it did cost once it ends; a blank answer is never shown or remembered; with no answer, `no_answer` names the step that failed (search, sources or answer) and why | `test/search-answer-write-retry.test.js` |
 | A model call reports the spend and the writers of all its attempts, on its result and on its error; offers are named by the router's stable `provider:model` (never the name a provider answers with), an offer a caller excludes (`ctx.excludeOffers`) is never asked, and with no other eligible offer the pool fails `provider.no_other_offer` before calling anyone; `ctx.singleAttempt` is one provider call, and an offer the call's spend cap skips does not use it up (off unless set) | `test/deep-dive-retry-other-model.test.js`, `test/provider-exclude-offers.test.js` |
