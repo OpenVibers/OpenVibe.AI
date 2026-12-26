@@ -174,8 +174,11 @@ function runsRouter({ choices = null, runs, registry, auth, config, log = consol
 
     r.post('/api/v1/runs/:id/retry', create, async (req, res) => {
         try {
+            const body = req.body && typeof req.body === 'object' ? req.body : {};
             const created = await runs.retry(req.params.id, req.principal, { trace: req.ov.traceId, requestId: req.ov.requestId,
-                principalHas: has(req), shadowIngress: req.query.stream !== '1' && shadowIngress(req) });
+                principalHas: has(req), shadowIngress: req.query.stream !== '1' && shadowIngress(req),
+                authorizeWorkflow: (workflowKey) => checkNamespace(req, workflowKey),
+                ...(Object.prototype.hasOwnProperty.call(body, 'input') ? { input: body.input } : {}) });
             const wait = Math.max(0, Math.min(Number(req.query.wait) || 0, config.runs.maxWaitMs));
             const run = await runs.explained(await runs.wait(created, wait));
             res.status(runs.TERMINAL.has(run.status) ? 201 : 202).json({ run });

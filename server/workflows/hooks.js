@@ -821,6 +821,8 @@ const POSTPROCESS = {
 // People's own controls (2026-11-11): the layout suggestion's prepare and postprocess live with its template.
 { const ui = require('./ui-layout'); PREPARE['ui.layout.suggest'] = ui.prepare; POSTPROCESS['ui.layout.suggest'] = ui.postprocess; }
 { const d = require('./decide'); PREPARE['decide.fallback'] = d.prepare; POSTPROCESS['decide.fallback'] = d.postprocess; }
+// Deals and Coupons: a price, code or expiry no given source backs stays unknown (server/workflows/product-unknowns.js).
+Object.assign(POSTPROCESS, require('./product-unknowns').POSTPROCESS);
 
 /**
  * What the run cache keys on, for a workflow whose input carries parts that do not change the answer (item 151, C12:
@@ -842,4 +844,11 @@ const CACHE_INPUT = {
     },
 };
 
-module.exports = { PREPARE, POSTPROCESS, CACHE_INPUT, CATEGORIES, normalizeCategory, translatable, sourcesBlock, LANG_NAMES };
+/**
+ * Which runs a workflow lets into its cache, and which stored answers it lets out (plan #329, 12-22):
+ * { input(input) → may this run use the cache at all, output(output) → may this answer be stored or served }.
+ * network.guest_answer's rule lives with it (server/workflows/network-guest.js).
+ */
+const CACHE_KEEP = { 'network.guest_answer': require('./network-guest').CACHE };
+
+module.exports = { PREPARE, POSTPROCESS, CACHE_INPUT, CACHE_KEEP, CATEGORIES, normalizeCategory, translatable, sourcesBlock, LANG_NAMES };

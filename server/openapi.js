@@ -117,6 +117,26 @@ const creation = {
             properties: { guest: { type: 'boolean' }, signed_in: { type: 'boolean' }, floor_18: { type: 'boolean' } },
         },
         costs_coins: { type: 'boolean' }, start_url: str({ format: 'uri' }),
+        // The typed fields of ai.creation@1 1.1.0: optional, so an entry written before them is still a creation.
+        artifact_type: str({ enum: ['post', 'article', 'outline', 'image', 'icon', 'caption', 'alt_text', 'summary', 'comparison', 'analysis', 'documentation', 'app', 'recipe', 'check', 'text'] }),
+        prerequisites: arrayOf({
+            type: 'object', additionalProperties: false, required: ['code', 'text'],
+            properties: { code: str({ enum: ['sign_in', 'age_18', 'coins', 'product_role', 'connected_account', 'own_item'] }), text: str({ maxLength: 160 }) },
+        }),
+        destination: {
+            type: 'object', additionalProperties: false, required: ['product', 'lands_as'],
+            properties: {
+                product: str({ enum: ['ai', 'blog', 'codes', 'community', 'design', 'food', 'games', 'live', 'media', 'meme', 'news', 'pics', 'quest', 'rent', 'reviews', 'space', 'tools', 'trade', 'wiki'] }),
+                lands_as: str({ enum: ['draft', 'proposal', 'saved', 'shown'] }), place: str({ maxLength: 80 }), url: str({ format: 'uri' }),
+            },
+        },
+        evidence: {
+            type: 'object', additionalProperties: false, required: ['status'],
+            properties: {
+                status: str({ enum: ['verified', 'uncertain'] }), check: str({ maxLength: 200 }), result_contract: str(),
+                checked_at: str({ format: 'date-time' }), note: str({ maxLength: 200 }),
+            },
+        },
     },
 };
 const creationList = {
@@ -340,6 +360,12 @@ route('post', '/memory/services/{provider}/sync', {
     parameters: [path('provider', str({ enum: ['mem0', 'letta', 'zep'] }))],
     responses: { 200: json('What the sync found and imported', { type: 'object', additionalProperties: true }), 502: problem, 503: problem, ...errors([401, 403]) },
 });
+route('get', '/memory/discover', {
+    operationId: 'discoverMemory', summary: 'See what the named memory services hold, without writing anything', tags: ['memory'], security: memorySecurity,
+    description: 'ai.memory.read, the person’s own token only. Read-only and opt-in per source: only the services named in sources are read, and nothing is written (no item, no sync time, no connection health). Per source: found, new, same (already in the store) and skipped (only a secret) counts, and up to 200 redacted notes with their change. A source that is not connected or fails is reported on its own.',
+    parameters: [query('sources', str({ description: 'Comma-separated: mem0, letta, zep. Required; nothing is read unless named.' }))],
+    responses: { 200: json('What each named source holds', { type: 'object', additionalProperties: true }), 404: problem, 422: problem, 503: problem, ...errors([401, 403]) },
+});
 route('get', '/memory/export', {
     operationId: 'exportMemory', summary: 'The one portable memory file (ai.memory-export@1)', tags: ['memory'], security: memorySecurity,
     description: 'ai.memory.read. The person’s own items decrypted for their own export, at most 10,000, with no id, owner, merge link or conflict pair. The body is the person’s plaintext: answer it no-store.',
@@ -487,8 +513,9 @@ route('post', '/runs/{id}/cancel', {
 });
 route('post', '/runs/{id}/retry', {
     operationId: 'retryRun', summary: 'Retry a failed run as a new run (owner)', tags: ['runs'], security: SERVICE,
-    description: 'ai.run.create. The new run carries retry_of.',
+    description: 'ai.run.create. The new run carries retry_of. A failed or cancelled run whose input was not retained (passthrough or retain_input false) requires fresh input in the request body; the recovery run still retains no input, is idempotent per source run and fresh input, and is bounded to three recoveries in a retry lineage.',
     parameters: [path('id', str()), query('wait', integer({ minimum: 0 }))],
+    requestBody: body({ type: 'object', properties: { input: { type: 'object', description: 'Fresh input for a run whose input was not retained; ignored for ordinary retries.' } } }),
     responses: { 201: json('The new run', { type: 'object', required: ['run'], properties: { run: ref('Run') } }),
         202: json('Still running', { type: 'object', required: ['run'], properties: { run: ref('Run') } }), ...errors([401, 403, 404, 409, 429]) },
 });
@@ -825,6 +852,13 @@ route('get', '/exchange/estimate', {
     parameters: [query('model', str()), query('effort', effortFields.effort), query('kind', str()), query('input_tokens', integer({ minimum: 1 }))],
     responses: { 200: json('Under twenty observations: null prices with n and basis.status no_data', { type: 'object', required: ['low_usd', 'high_usd', 'n', 'basis'], properties: { low_usd: nullable('number'), high_usd: nullable('number'), n: integer(), basis: { type: 'object' } } }), ...errors([422]) },
 });
+route('get', '/exchange/curves', {
+    operationId: 'exchangeEffortCurves', summary: 'Matched Bench fidelity and receipt cost curves by provider, model and effort', tags: ['exchange'], security: [],
+    responses: { 200: json('Points need both a Bench fidelity score and >=20 receipts for the same provider/model', { type: 'object', required: ['points', 'basis'], properties: {
+        points: arrayOf({ type: 'object', properties: { provider: str(), model: str(), effort: str({ enum: ['low', 'medium', 'high', 'max'] }), quality_score: { type: 'number' }, fidelity_n: integer(), cost_low_usd: nullable('number'), cost_high_usd: nullable('number'), receipts_n: integer() } }),
+        basis: { type: 'object' },
+    } }), ...errors([422]) },
+});
 route('get', '/me/ladders/{id}', {
     operationId: 'myEffortLadder', summary: 'Your own ladder costs by rung', tags: ['exchange'], security: SERVICE,
     parameters: [path('id', str())], responses: { 200: json('Total cost and rung totals', { type: 'object' }), ...errors([401, 403, 404]) },
@@ -1113,11 +1147,12 @@ route('get', '/exchange/price-changes', {
 });
 
 // ── Webhooks: usage, earnings and offer.down (the design's "For builders", item 7) ─────────────
+const WEBHOOK_EVENTS = ['usage', 'earnings', 'offer.down', 'search.monitor', 'find.feed.new', 'find.feed.changed', 'find.feed.ending'];
 const exchangeWebhook = {
     type: 'object', required: ['id', 'url', 'events', 'created_at'], properties: {
         id: str({ pattern: '^whk_[0-9A-HJKMNP-TV-Z]{26}$' }),
         url: str({ description: 'The https receiver the signed deliveries go to' }),
-        events: arrayOf(str({ enum: ['usage', 'earnings', 'offer.down'] })),
+        events: arrayOf(str({ enum: WEBHOOK_EVENTS })),
         description: nullable('string'),
         created_at: str({ format: 'date-time' }), updated_at: str({ format: 'date-time' }),
         secret: str({ description: 'The HMAC signing secret (whsec_…), in the create answer only. Keep it; it is never shown again.' }),
@@ -1125,7 +1160,7 @@ const exchangeWebhook = {
 };
 const exchangeWebhookDelivery = {
     type: 'object', required: ['id', 'event_id', 'event_type', 'status', 'attempts'], properties: {
-        id: str({ pattern: '^whd_[0-9A-HJKMNP-TV-Z]{26}$' }), event_id: str(), event_type: str({ enum: ['usage', 'earnings', 'offer.down'] }),
+        id: str({ pattern: '^whd_[0-9A-HJKMNP-TV-Z]{26}$' }), event_id: str(), event_type: str({ enum: WEBHOOK_EVENTS }),
         status: str({ enum: ['pending', 'delivered', 'failed'] }), attempts: integer({ minimum: 0 }),
         last_status: nullable('integer'), last_error: nullable('string'),
         last_attempt_at: nullable('string', { format: 'date-time' }), next_attempt_at: nullable('string', { format: 'date-time' }),
@@ -1135,10 +1170,10 @@ const exchangeWebhookDelivery = {
 };
 route('post', '/exchange/webhooks', {
     operationId: 'createExchangeWebhook', summary: 'Register an https webhook receiver', tags: ['exchange'], security: SERVICE_OR_APP,
-    description: 'ai.app.run (a developer key) or a person\'s own token; a first-party service token is refused. The body is {url, events?, description?}. The receiver URL is judged at registration by the egress guard: https, a public DNS answer, never an IP literal, port 443 or 8443, no query or fragment. The signing secret (whsec_…) is in this answer only. Every delivery carries X-OpenVibe-Signature-V2: t=<unix seconds>, v2=<hex HMAC-SHA256 of "<t>.<raw body>">, exactly the header openvibe-sdk/exchange verifyWebhook checks.',
+    description: 'ai.app.run (a developer key) or a person\'s own token; a first-party service token is refused. The body is {url, events?, description?}; events defaults to every event offered, and find.feed.new|changed|ending are offered only while Find feeds are switched on (AI_FIND_FEEDS=1). The receiver URL is judged at registration by the egress guard: https, a public DNS answer, never an IP literal, port 443 or 8443, no query or fragment. The signing secret (whsec_…) is in this answer only. Every delivery carries X-OpenVibe-Signature-V2: t=<unix seconds>, v2=<hex HMAC-SHA256 of "<t>.<raw body>">, exactly the header openvibe-sdk/exchange verifyWebhook checks.',
     requestBody: body({ type: 'object', required: ['url'], properties: {
         url: str({ description: 'https receiver, a public host name' }),
-        events: arrayOf(str({ enum: ['usage', 'earnings', 'offer.down'] }), { minItems: 1, maxItems: 3 }),
+        events: arrayOf(str({ enum: WEBHOOK_EVENTS })),
         description: str({ maxLength: 200 }),
     } }),
     responses: { 201: json('The receiver, with its secret once', { type: 'object', required: ['webhook'], properties: { webhook: exchangeWebhook } }), 409: problem, 422: problem, ...errors([401, 403]) },

@@ -23,7 +23,8 @@ they return a validation error. Network routing does not silently bypass those p
 to token usage, including the final chat stream usage. `GET /v1/generation?id=<id>`
 returns `{ data: { id, model, provider, cost, total_cost, latency, tokens_prompt,
 tokens_completion, created_at } }` only to the original requester. It accepts the run
-id or the chat/message response id; another owner's id returns 404.
+id, the chat (`chatcmpl-`), message (`msg_`) or Responses (`resp_`) id, or a Gemini
+`responseId`; another owner's id returns 404.
 
 A person token can save via `POST /v1/presets/import` or
 `POST /api/v1/exchange/presets`, list via `GET /api/v1/exchange/presets`, and delete

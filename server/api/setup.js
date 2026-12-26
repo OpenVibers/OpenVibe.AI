@@ -18,7 +18,7 @@
  *                                                      answer (another one routing answered from is setup.test_failed)
  *   PUT    /api/v1/setup/routes/:step                 pin the model the route uses
  *   PUT    /api/v1/setup/caps/:step                   the monthly spend cap for the step
- *   POST   /api/v1/setup/recommended                  fill every route with its recommended model
+ *   POST   /api/v1/setup/recommended                  fill every route whose recommended model works
  *
  * A provider key is written through the same sealed store the owner settings use and is never
  * returned, logged or put in an error: the answer carries only the last four characters. A test
@@ -34,10 +34,11 @@ const path = require('path');
 const childProcess = require('child_process');
 const express = require('express');
 const { CAPS } = require('../auth');
-const { AiError, sendError, providerSecret } = require('../util');
+const { AiError, sendError, providerSecret, sha256 } = require('../util');
 const { STEPS, stepById, offersOf, keyPageOf } = require('../setup/catalog');
 const { KINDS } = require('../decisions/config');
 const { perThousand } = require('../search/rate-cards');
+const { datedLimit } = require('../providers/failure');
 const { KEY_REFUSED, adapters: searchAdapters } = require('../search');
 const { providerKeyState, providerKeyReport } = require('../owner-inputs');
 const { kindOfRoute, kindRunsWhere } = require('../setup/caps');
@@ -83,11 +84,18 @@ function priceOfModel(model, step) {
     return null;
 }
 
-/** An offer with the registry's price and display name when it has them. */
-function viewOffer(step, offer, { providers, models, configured, recommended = false }) {
+/** Whether an offer's provider has an open circuit (its own model, or the provider as a whole). */
+function failingOffer(offer, health) {
+    return Boolean(health && (health.has(`${offer.provider}/${offer.model || ''}`) || health.has(`${offer.provider}/`)));
+}
+
+/**
+ * Whether an offer can answer now: `ready` (on, with its key or address) and `working` (ready and its circuit is not
+ * open, 12-05: DeepSeek's empty account answered 402 while it stayed the recommended chat provider). When the circuits
+ * could not be read (`health` null), `failing` is null and the offer is not called working: unknown is not healthy.
+ */
+function readinessOf(offer, { providers, configured, health }) {
     const provider = providers.get(offer.provider) || null;
-    const model = models.get(`${offer.provider}/${offer.model}`) || null;
-    const price = priceOfModel(model, step) || offer.price;
     const keyless = Boolean(offer.keyless);
     const needsAddress = keyless && Boolean(offer.needs_address);
     // A keyless offer (OpenVibe Search, a local model) is ready as it is only without a provider row; one that names
@@ -103,6 +111,25 @@ function viewOffer(step, offer, { providers, models, configured, recommended = f
         else if (needsAddress && !provider.base_url) unavailable = 'missing_address';
         else unavailable = 'missing_credentials';
     }
+    const failing = !ready ? false : health ? failingOffer(offer, health) : null;
+    return { provider, keyless, ready, unavailable, failing, working: ready && failing === false };
+}
+
+/** Plain words for why the recommended set left a step's route as it was. */
+const KEPT_BECAUSE = Object.freeze({
+    provider_missing: 'the recommended provider is not set up here',
+    provider_disabled: 'the recommended provider is switched off',
+    missing_credentials: 'the recommended provider has no key yet',
+    missing_address: 'the recommended provider needs its address',
+    provider_failing: 'the recommended provider is failing right now',
+    health_unknown: 'the providers\' health could not be read just now; nothing was changed, try again',
+});
+
+/** An offer with the registry's price and display name when it has them. */
+function viewOffer(step, offer, { providers, models, configured, health = null, recommended = false }) {
+    const model = models.get(`${offer.provider}/${offer.model}`) || null;
+    const price = priceOfModel(model, step) || offer.price;
+    const { provider, keyless, ready, unavailable, failing, working } = readinessOf(offer, { providers, configured, health });
     return {
         provider: offer.provider,
         provider_name: (provider && provider.display_name) || offer.provider,
@@ -118,6 +145,9 @@ function viewOffer(step, offer, { providers, models, configured, recommended = f
         keyless,
         configured: ready,
         unavailable_reason: unavailable,
+        // Ready and its circuit closed: only a working offer is a recommendation the owner can rely on.
+        failing,
+        working,
         key_page: offer.key_page || keyPageOf(provider),
         // What else this provider can do: SVG and icons for the icon studio, reranking for a search
         // that has too many candidates. A flag is a fact about the provider, never a promise the
@@ -195,14 +225,43 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         } catch { return null; }
     }
 
-    async function healthOf() {
+    /**
+     * The open circuits, read the way the router reads them (server/providers/index.js health): a provider whose
+     * circuits were opened under another key than the one it has now has them reset, so none of them counts; once a
+     * provider has per-model circuits, its provider-level roll-up (provider_health) is not a failure of a model
+     * without one of its own, except a dated usage limit, which pauses every model of the provider (failure.js
+     * datedLimit, as skipReason reads it). Only a provider with no per-model rows still answers to its legacy
+     * provider_health row.
+     * A read that fails answers null, never an empty set: a failed read is not "nothing is failing" (both tables are
+     * made by the migrations at boot, so there is no older database without them).
+     */
+    async function healthOf(providers) {
         const out = new Set();
+        const withRows = new Set();
         try {
-            for (const row of await db.prepare("SELECT provider_key, model_key FROM provider_circuits WHERE state = 'open'").all()) out.add(`${row.provider_key}/${row.model_key || ''}`);
-        } catch { /* no circuit table yet: not failing */ }
-        try {
-            for (const row of await db.prepare("SELECT provider_key FROM provider_health WHERE state = 'open'").all()) out.add(`${row.provider_key}/`);
-        } catch { /* older database: no provider health */ }
+            const byProvider = new Map();
+            for (const row of await db.prepare('SELECT provider_key, model_key, state, key_stamp, failure_class, last_error FROM provider_circuits').all()) {
+                if (!byProvider.has(row.provider_key)) byProvider.set(row.provider_key, []);
+                byProvider.get(row.provider_key).push(row);
+            }
+            for (const [key, rows] of byProvider) {
+                withRows.add(key);
+                const p = providers.get(key) || null;
+                const secret = p && p.auth_mode !== 'none' ? providerSecret(p, env) : null;
+                const stamp = secret ? sha256(secret) : null;
+                if (!rows.every((row) => (row.key_stamp || null) === stamp)) continue;
+                for (const row of rows) if (row.state === 'open') out.add(`${key}/${row.model_key || ''}`);
+                // A usage limit with a date stops the key, not one model: the router skips every model of the provider
+                // while one of its circuits holds such a limit (provider_paused), so the whole provider is failing.
+                if (rows.some((row) => datedLimit(row))) out.add(`${key}/`);
+            }
+            for (const row of await db.prepare("SELECT provider_key FROM provider_health WHERE state = 'open'").all()) {
+                if (!withRows.has(row.provider_key)) out.add(`${row.provider_key}/`);
+            }
+        } catch (err) {
+            log.warn && log.warn('[setup] provider health unreadable:', scrub(err && err.message));
+            return null;
+        }
         return out;
     }
 
@@ -296,8 +355,8 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         const route = routes.get(step.route) || null;
         const current = currentOf(route);
         const offers = offersOf(step);
-        const recommended = viewOffer(step, step.recommended, { providers, models, configured: configured(providers.get(step.recommended.provider)), recommended: true });
-        const alternatives = step.alternatives.map((o) => viewOffer(step, o, { providers, models, configured: configured(providers.get(o.provider)) }));
+        const recommended = viewOffer(step, step.recommended, { providers, models, health, configured: configured(providers.get(step.recommended.provider)), recommended: true });
+        const alternatives = step.alternatives.map((o) => viewOffer(step, o, { providers, models, health, configured: configured(providers.get(o.provider)) }));
         recommended.key_hint = await hintOf(recommended.provider);
         for (const o of alternatives) o.key_hint = await hintOf(o.provider);
 
@@ -310,10 +369,14 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         // A step fails only when every provider on its route is failing (12-05: Chat and Vision showed "failing" while
         // DeepSeek answered thousands of calls, because Gemini, one offer among several, had a few minutes of 503 "high
         // demand"). One failing offer among working ones is a warning on that offer, not a failed step.
-        const unhealthy = (o) => health.has(`${o.provider}/${o.model || ''}`) || health.has(`${o.provider}/`);
-        const failingOffers = routedOffers.filter(unhealthy);
+        const failingOffers = routedOffers.filter((o) => failingOffer(o, health));
         const failing = Boolean(route && !route.disabled && routedOffers.length && failingOffers.length === routedOffers.length)
             || Boolean(route && route.disabled);
+        // The router leaves an offer with an open circuit out of the route's offers, so a route pinned to a provider
+        // that is failing has no offer left that answers: that step is failing, not "not set" (the step's dot reads
+        // `state`; 12-05: DeepSeek's empty account).
+        const pinnedFailing = Boolean(route && !route.disabled && current.provider && !readyOffer
+            && readinessOf({ provider: current.provider, model: current.model }, { providers, configured: configured(providers.get(current.provider)), health }).failing);
 
         let searchState = null;
         if (step.id === 'search') {
@@ -332,6 +395,7 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         else if (step.id === 'search') state = searchState.ready ? 'ready' : failing ? 'failing' : 'not_set';
         else if (failing) state = 'failing';
         else if (route && !route.disabled && readyOffer) state = 'ready';
+        else if (pinnedFailing) state = 'failing';
         else if (route && !route.disabled && routedOffers.length) state = 'not_set';
 
         const spend = step.route ? await spendOf(step.route) : { calls_30d: 0, cost_30d: 0, calls_month: 0, cost_month: 0 };
@@ -340,14 +404,14 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
 
         // The options the defaults table offers: the curated ones first, then the registry's own
         // active models of this kind, so a model the owner synced is never hidden.
-        const options = offers.map((o) => viewOffer(step, o, { providers, models, configured: configured(providers.get(o.provider)) }));
+        const options = offers.map((o) => viewOffer(step, o, { providers, models, health, configured: configured(providers.get(o.provider)) }));
         for (const model of models.values()) {
             if (step.modelType && model.type !== step.modelType && !(step.modelType === 'chat' && model.type === 'vision')) continue;
             if (!providers.has(model.provider_key)) continue;
             const key = `${model.provider_key}/${model.model_key}`;
             if (options.some((o) => `${o.provider}/${o.model}` === key)) continue;
             options.push(viewOffer(step, { provider: model.provider_key, model: model.model_key, label: model.display_name, price: null, source: model.cost && model.cost.source }, {
-                providers, models, configured: configured(providers.get(model.provider_key)),
+                providers, models, health, configured: configured(providers.get(model.provider_key)),
             }));
         }
         return {
@@ -382,10 +446,11 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
     }
 
     async function state() {
-        const [providers, models, routes, health, searchEngines] = await Promise.all([
-            providersOf(), modelsOf(), routesOf(), healthOf(),
+        const [providers, models, routes, searchEngines] = await Promise.all([
+            providersOf(), modelsOf(), routesOf(),
             search ? search.engines().catch(() => []) : Promise.resolve([]),
         ]);
+        const health = await healthOf(providers);
         const steps = [];
         for (const step of STEPS) steps.push(await stepView(step, { providers, models, routes, health, searchEngines }));
         return {
@@ -793,11 +858,21 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         return { ok: true, kind, decisions: saved };
     }));
 
+    // Only a working recommendation moves a route: one whose provider is off, has no key or is failing leaves the
+    // route as it was (12-05: an empty DeepSeek account left Chat and Vision failing), and the answer says why.
     r.post('/api/v1/setup/recommended', write, wrap(async (req) => {
+        const [providers, routes] = await Promise.all([providersOf(), routesOf()]);
+        const health = await healthOf(providers);
         const applied = [];
         for (const step of STEPS) {
             if (!step.route) continue;
             const offer = step.routeOffer || step.recommended;
+            const readiness = readinessOf(offer, { providers, configured: configured(providers.get(offer.provider)), health });
+            if (!readiness.working) {
+                const reason = readiness.unavailable || (readiness.failing === null ? 'health_unknown' : 'provider_failing');
+                applied.push({ step: step.id, ok: false, kept: true, reason, error: KEPT_BECAUSE[reason], provider: offer.provider, model: offer.model, current: currentOf(routes.get(step.route) || null) });
+                continue;
+            }
             try {
                 await ensureModel(step, offer.provider, offer.model);
                 const route = await routeFor(step);
