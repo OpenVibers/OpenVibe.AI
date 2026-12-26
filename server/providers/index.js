@@ -555,6 +555,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             return {
                 id: offerId(p.key, model), provider: p.key, model,
                 exactId: artifact ? artifact.id : null,
+                // The declared build: the exact id's level, else metadata.quant, else the price book's
+                // metadata.quantization (server/pricebook/propose.js), so a listed Q4 offer is penalized too.
+                quant: (artifact && artifact.quant) || (row && row.metadata && (row.metadata.quant || row.metadata.quantization)) || null,
+                contextWindow: row && row.context_window != null ? Number(row.context_window) : null,
                 access: modelCatalog.accessOf(p),
                 free: isFreeProvider(p),
                 retail: row ? modelCatalog.retailRate(row, p) : null,

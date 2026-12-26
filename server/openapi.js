@@ -851,6 +851,13 @@ route('get', '/exchange/estimate', {
     parameters: [query('model', str()), query('effort', effortFields.effort), query('kind', str()), query('input_tokens', integer({ minimum: 1 }))],
     responses: { 200: json('Under twenty observations: null prices with n and basis.status no_data', { type: 'object', required: ['low_usd', 'high_usd', 'n', 'basis'], properties: { low_usd: nullable('number'), high_usd: nullable('number'), n: integer(), basis: { type: 'object' } } }), ...errors([422]) },
 });
+route('get', '/exchange/curves', {
+    operationId: 'exchangeEffortCurves', summary: 'Matched Bench fidelity and receipt cost curves by provider, model and effort', tags: ['exchange'], security: [],
+    responses: { 200: json('Points need both a Bench fidelity score and >=20 receipts for the same provider/model', { type: 'object', required: ['points', 'basis'], properties: {
+        points: arrayOf({ type: 'object', properties: { provider: str(), model: str(), effort: str({ enum: ['low', 'medium', 'high', 'max'] }), quality_score: { type: 'number' }, fidelity_n: integer(), cost_low_usd: nullable('number'), cost_high_usd: nullable('number'), receipts_n: integer() } }),
+        basis: { type: 'object' },
+    } }), ...errors([422]) },
+});
 route('get', '/me/ladders/{id}', {
     operationId: 'myEffortLadder', summary: 'Your own ladder costs by rung', tags: ['exchange'], security: SERVICE,
     parameters: [path('id', str())], responses: { 200: json('Total cost and rung totals', { type: 'object' }), ...errors([401, 403, 404]) },
