@@ -43,7 +43,7 @@ function createMemoryJobs({ memory, memoryImport = null, config = {}, clock = { 
         if (running) return { skipped: 'running' };
         if (settings.enabled === false) return { skipped: 'disabled' };
         running = true;
-        const out = { owners: 0, scopes: 0, embeddings: 0, merged: 0, conflicts: 0, calls: 0, profiles: 0, drafts: 0, error: null };
+        const out = { owners: 0, scopes: 0, embeddings: 0, merged: 0, conflicts: 0, calls: 0, profiles: 0, drafts: 0, receipts: 0, error: null };
         try {
             if (await drillActive()) return { skipped: 'drill' };
             // M3: a preview that expired is deleted whether or not its person comes back.
@@ -52,6 +52,8 @@ function createMemoryJobs({ memory, memoryImport = null, config = {}, clock = { 
             for (const owner of owners) {
                 const who = owner.owner;
                 out.owners++;
+                // A receipt of a reviewed import or a settle is kept seven days, also for a person who writes no more.
+                if (memory.pruneReceipts) out.receipts += await memory.pruneReceipts(who);
                 const scopes = await memory.scopesFor(who, caps.scopes);
                 for (const scope of scopes) {
                     out.scopes++;

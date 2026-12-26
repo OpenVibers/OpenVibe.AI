@@ -10,6 +10,8 @@
 //   - a video without sound: no transcript, and the run says so
 //   - a URL that Media does not host is refused before a run is made
 //   - a video Media may not read: Media decides, and the run fails with that reason
+//   - Media is asked as the token's verified person, never the body's on_behalf_of: on the download, the frame
+//     uploads, the frames route, an idempotent retry and a run made before the viewer was stored
 //   - the price: per minute of video and per depth
 //   - the cost: every speech-to-text window and every try of a frame asked again is in the run's cost
 //   - a real run on the real ffprobe and ffmpeg (skipped without them)
@@ -100,10 +102,11 @@ async function modelSeam() {
 }
 
 /** A service with the stubbed tools, the model on the seam and Media on the local server. */
-async function service({ tools = null, media, seam, env = {} } = {}) {
+async function service({ tools = null, media, seam, env = {}, mediaStore = null } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ai-video-'));
     const h = await boot({
         ...(tools ? { spawnImpl: tools.spawnImpl } : {}),
+        ...(mediaStore ? { mediaStore } : {}),
         env: {
             OV_MEDIA_INTERNAL_URL: media.url, OV_MEDIA_URL: media.url,
             AI_HTTP_SEAM_URL: seam.url, AI_FREE_PROVIDERS: 'http-seam', AI_FREE_DAILY_TOKENS: '100000',
@@ -368,6 +371,101 @@ t.test('a video the requester may not read: Media decides, and the run fails wit
         const state = await waitFor(h.base, created.body.video_analysis.id);
         assert.strictEqual(state.status, 'failed');
         assert.strictEqual(state.error.code, 'media.not_readable');
+    } finally { await h.stop(); await media.close(); await seam.close(); }
+});
+
+t.test('a private video: Media is asked as the token\'s verified person, never the body\'s on_behalf_of', async () => {
+    const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+    const VIDEO = 'med_0123456789ABCDEFGHJKMNPQRS';
+    const PUBLIC = 'med_0123456789ABCDEFGHJKMNPQRT';
+    const media = await mediaServer();
+    const seam = await modelSeam();
+    const tools = fakeTools({ duration: 30, cuts: [5] });
+    // OpenVibe.Media: the video is PERSON's and private, PUBLIC is anyone's, and a frame is readable by whoever kept it.
+    const access = []; const uploads = []; let frameSeq = 0; const keptBy = new Map();
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    const mediaFetch = async (url, init = {}) => {
+        const u = String(url); const hd = init.headers || {};
+        if (u === 'http://media.test/api/v1/objects/access') {
+            const id = JSON.parse(init.body).objects[0].object_id;
+            const viewer = hd['X-OV-Viewer-Subject'] || null;
+            access.push({ id, viewer });
+            const allowed = id === PUBLIC || (keptBy.has(id) ? keptBy.get(id) === viewer : viewer === PERSON);
+            return json({ results: [{ allowed, object_id: id, app_id: 'ai' }] });
+        }
+        const dl = /\/api\/v2\/ai\/objects\/(med_[0-9A-Z]{26})\/download/.exec(u);
+        if (dl) return json({ url: dl[1] === VIDEO || dl[1] === PUBLIC ? media.url + '/video.mp4' : 'https://signed.test/f/' + dl[1] });
+        if (u.startsWith('https://signed.test/f/')) return new Response(PNG, { headers: { 'content-type': 'image/jpeg' } });
+        if (u === 'http://media.test/api/v2/ai/objects' && init.method === 'POST') {
+            const id = 'med_FRAME' + String(++frameSeq).padStart(21, '0');
+            uploads.push({ id, subject: hd['X-OV-Subject'] || null });
+            keptBy.set(id, hd['X-OV-Subject'] || null);
+            return json({ id, upload: { url: '/up/' + id } });
+        }
+        if (u.startsWith('http://media.test/up/')) return json({});
+        if (/\/objects\/med_[0-9A-Z]{26}\/complete$/.test(u)) return json({ object: { mime_type: 'image/jpeg' } });
+        return json({}, 404);
+    };
+    const mediaStore = require('../server/media-store').createMediaStore({
+        config: { media: { internalUrl: 'http://media.test', app: 'ai' }, networkInternalUrl: 'http://network.test' },
+        env: { OV_OAUTH_CLIENT_SECRET: 'not-a-secret' }, fetchImpl: mediaFetch,
+        tokens: { authHeaders: async () => ({ Authorization: 'Bearer ai-service-token' }) },
+    });
+    const h = await service({ tools, media, seam, mediaStore });
+    const body = { media_id: VIDEO, depth: 'quick', on_behalf_of: { type: 'user', id: PERSON } };
+    try {
+        // A plain service token that names PERSON in the body: Media is asked as nobody, and the run cannot read it.
+        const plain = await request(h.base, 'POST', '/api/v1/video-analyses', { tok, body });
+        assert.strictEqual(plain.status, 202, plain.text.slice(0, 300));
+        const denied = await waitFor(h.base, plain.body.video_analysis.id);
+        assert.strictEqual(denied.status, 'failed', JSON.stringify(denied));
+        assert.strictEqual(denied.error.code, 'media.not_readable');
+        assert.ok(access.length >= 1, 'Media was asked');
+        assert.ok(access.every((a) => a.viewer !== PERSON), 'no Media access call carries the body\'s person: ' + JSON.stringify(access));
+        const row = await h.db.prepare('SELECT on_behalf_of, options FROM runs WHERE id = ?').get(plain.body.video_analysis.id);
+        assert.deepStrictEqual(JSON.parse(row.on_behalf_of), { type: 'user', id: PERSON }, 'the run is still for PERSON');
+        assert.strictEqual(JSON.parse(row.options).media_viewer, null, 'the verified viewer is nobody');
+        const read = await request(h.base, 'GET', '/api/v1/video-analyses/' + plain.body.video_analysis.id, { tok });
+        assert.strictEqual(read.body.video_analysis.report, null, 'nothing of the video is there to read');
+        assert.strictEqual(uploads.length, 0, 'no frame was taken');
+
+        // A public video from the same token: it is read, and its frames are kept as nobody, never as PERSON.
+        const pub = await request(h.base, 'POST', '/api/v1/video-analyses', { tok, body: { ...body, media_id: PUBLIC } });
+        const pubDone = await waitFor(h.base, pub.body.video_analysis.id);
+        assert.strictEqual(pubDone.status, 'succeeded', JSON.stringify(pubDone.error));
+        assert.ok(uploads.length > 0 && uploads.every((u) => u.subject === null), 'no frame is kept as the body\'s person: ' + JSON.stringify(uploads));
+        const pubFrame = await request(h.base, 'GET', '/api/v1/video-analyses/' + pub.body.video_analysis.id + '/frames/0', { tok });
+        assert.strictEqual(pubFrame.status, 200, pubFrame.text.slice(0, 200));
+        uploads.length = 0;
+
+        // A run token that carries PERSON as its claim: Media is asked as PERSON, the frames are PERSON's.
+        const asPerson = token('live', ALL, { extra: { on_behalf_of: PERSON } });
+        const before = access.length;
+        const ok = await request(h.base, 'POST', '/api/v1/video-analyses', { tok: asPerson, body: { ...body, idempotency_key: 'va-viewer-0001' } });
+        assert.strictEqual(ok.status, 202, ok.text.slice(0, 300));
+        const id = ok.body.video_analysis.id;
+        const done = await waitFor(h.base, id);
+        assert.strictEqual(done.status, 'succeeded', JSON.stringify(done.error));
+        assert.deepStrictEqual(access.slice(before).map((a) => a.viewer), [PERSON], 'the download was asked as the verified person');
+        assert.ok(uploads.length > 0 && uploads.every((u) => u.subject === PERSON), 'the frames are kept as the verified person: ' + JSON.stringify(uploads));
+        const okRow = await h.db.prepare('SELECT options FROM runs WHERE id = ?').get(id);
+        assert.strictEqual(JSON.parse(okRow.options).media_viewer, PERSON);
+        const frame = await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/frames/0', { tok });
+        assert.strictEqual(frame.status, 200, frame.text.slice(0, 200));
+        assert.strictEqual(access[access.length - 1].viewer, PERSON, 'the frames route asks as the verified person');
+
+        // The same idempotency key from a token without that person is another viewer: refused, nothing replayed.
+        const retry = await request(h.base, 'POST', '/api/v1/video-analyses', { tok, body: { ...body, idempotency_key: 'va-viewer-0001' } });
+        assert.strictEqual(retry.status, 409, retry.text.slice(0, 300));
+        assert.strictEqual(retry.body.code, 'idempotency.conflict');
+
+        // A run stored before the viewer was: its body's on_behalf_of is not trusted for the frames.
+        const opts = JSON.parse(okRow.options); delete opts.media_viewer;
+        await h.db.prepare('UPDATE runs SET options = ? WHERE id = ?').run(JSON.stringify(opts), id);
+        const old = await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/frames/0', { tok });
+        assert.strictEqual(old.status, 404, old.text.slice(0, 200));
+        assert.strictEqual(old.body.code, 'media.not_readable');
+        assert.strictEqual(access[access.length - 1].viewer, null, 'an older run is asked as nobody');
     } finally { await h.stop(); await media.close(); await seam.close(); }
 });
 
