@@ -1583,6 +1583,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     return routed;
                 }
                 : null;
+            // Only the Balance session can refuse an offer (the disclosure hook's answer is not read): the pool may cut a
+            // slow model for a paid next one only when nothing here can refuse that one (server/providers/index.js).
+            if (onRoute) onRoute.mayRefuse = Boolean(credit);
             // A run on a person's behalf follows their ai.preferences (Network user module): style, length and
             // perspective shape the prompt; history: false keeps neither their input nor a cache entry.
             const preferences = userModules && row.on_behalf_of ? await userModules.preferencesFor(row.on_behalf_of) : {};
