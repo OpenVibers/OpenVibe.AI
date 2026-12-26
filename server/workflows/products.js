@@ -12,6 +12,7 @@
  *   - moderation follows OpenVibe policy: profanity is allowed; threats, minors and doxxing are not
  */
 const { SOURCES, CITES, GAPS, IMAGE } = require('./common-schemas');
+const { POSTPROCESS: UNKNOWNS } = require('./product-unknowns');
 
 const STR = (n) => ({ type: 'string', maxLength: n });
 const OBJ = (props, required) => ({ type: 'object', additionalProperties: false, required: required || Object.keys(props), properties: props });
@@ -420,6 +421,7 @@ const workflows = [
                 access: { guest: false, signed_in: true, floor_18: false }, costs_coins: true,
                 start_url: 'https://openvibe.rent/',
                 artifact_type: 'check', destination: { product: 'rent', lands_as: 'shown' },
+                evidence: { status: 'verified', check: 'OpenVibe.AI test/rental-check.test.js' },
             },
         },
     },
@@ -440,7 +442,10 @@ const workflows = [
 ].map(w => ({
     cache_mode: 'private',
     ...w,
-    steps: w.steps || [{ kind: 'llm', template: w.key, operation: w.key === 'moderation.classify' || w.key === 'rent.screen_listing' ? 'classify' : 'generate', output: 'json', prepare: 'sources', cite: true, params: { max_tokens: 2400, temperature: 0.3 } }],
+    steps: w.steps || [{ kind: 'llm', template: w.key, operation: w.key === 'moderation.classify' || w.key === 'rent.screen_listing' ? 'classify' : 'generate', output: 'json', prepare: 'sources', cite: true,
+        // Deals and Coupons keep unknowns unknown (server/workflows/product-unknowns.js); the rental check promises the
+        // listing's own words behind each sign (server/workflows/hooks.js).
+        ...(UNKNOWNS[w.key] || w.key === 'rent.screen_listing' ? { postprocess: w.key } : {}), params: { max_tokens: 2400, temperature: 0.3 } }],
     metadata: { draft: true, seed: true, ...(w.metadata || {}) },
 }));
 

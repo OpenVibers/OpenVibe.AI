@@ -5,6 +5,7 @@
  *
  *   POST /internal/config/:namespace/test/:key   (ai.config.manage, the same guard as the config routes)
  *     → 200 { ok, message, state, source, namespace, key, tested_at }   (409 config.not_set when nothing is set)
+ *       An account row (Vertex AI) also answers cap_control { state: none | provider | unknown, providers, message }.
  *       The shape of openvibe-shared 4.125.0's test hook ({ ok, message }, 409 config.not_set) with more beside it:
  *       state is connected (the provider accepted it) or not_working (refused, or no answer); source is where the
  *       value came from: vault (entered in the admin panel) or env (the server's settings file, which the code falls
@@ -134,11 +135,15 @@ const SPEECH_TEST_VOICE = Object.freeze({ polly: 'pl_joanna_neural', 'google-tts
 
 /** Speak "OpenVibe is ready." with the key; ok when audio comes back. The message never carries a secret. */
 async function testSpeechKey(provider, key, { fetchImpl, env, name }) {
-    const { createSpeechProvider } = require('./providers/speech');
+    const { createSpeechProvider, VOICES, pollyEngineServed } = require('./providers/speech');
     const secrets = [key, env.AI_POLLY_SECRET_ACCESS_KEY].filter(Boolean);
+    // A region without Polly's neural voices (us-east-2) is refused before any call, which tested no key at all: there
+    // the line is spoken by a standard voice, which every region has.
+    let voice = SPEECH_TEST_VOICE[provider.kind];
+    if (provider.kind === 'polly' && !pollyEngineServed(VOICES[voice].engine, env.AI_POLLY_REGION || 'us-east-1')) voice = 'pl_joanna_std';
     try {
         const sp = createSpeechProvider(provider, { apiKey: key, fetchImpl, env });
-        const out = await sp.speak({ model: provider.key, voice: SPEECH_TEST_VOICE[provider.kind], text: 'OpenVibe is ready.', format: 'mp3', timeoutMs: TEST_TIMEOUT_MS });
+        const out = await sp.speak({ model: provider.key, voice, text: 'OpenVibe is ready.', format: 'mp3', timeoutMs: TEST_TIMEOUT_MS });
         const bytes = out && out.audio ? out.audio.length : 0;
         if (!bytes) return { ok: false, authorization: 'unknown', message: `${name} answered without audio.` };
         return { ok: true, authorization: 'accepted', message: `${name} accepted the key and spoke a test line (${bytes} bytes of audio).` };
@@ -288,10 +293,13 @@ async function providerKeyState({ store, key, provider, own, pool = null, regist
         try { marker = await store.secretMarker(key); } catch { unread = true; }
     } else if (store) {
         // A key in use: its marker says which address its value is sealed to (savedRevision), nothing more.
-        marker = await store.secretMarker(key).catch(() => null);
+        try { marker = await store.secretMarker(key); } catch { unread = true; }
     }
     const saved = own ? 'in_use' : unread ? 'unknown' : marker && marker.fingerprint ? 'locked' : 'not_saved';
-    const revision = saved === 'not_saved' || saved === 'unknown' ? null : await savedRevision(store, key, active, { marker, saved });
+    // In a sealed store the marker tells the envelope sent from an older one with the same fingerprint (savedRevision):
+    // without it the revision that saved the opened key cannot be established, so none is named.
+    const revision = saved === 'not_saved' || saved === 'unknown' || (unread && store.sealed) ? null
+        : await savedRevision(store, key, active, { marker, saved });
     let staged = null;
     try { staged = store ? await stagedRevision(store, key, active) : null; } catch { staged = { revision: null, unknown: true }; }
     return { active, revision, saved, staged, availability: await availabilityOf(provider, { pool, registry, search }) };
@@ -695,6 +703,9 @@ function testRoute({ guard, basePath = '/internal/config', resolve, run, log = c
                 const lines = report.lines.map((x) => oneLine(x, secrets));
                 message = fitLine(oneLine(said, secrets), from ? [`${from}${lines.length ? ` ${lines[0]}` : ''}`, ...lines.slice(1)] : lines);
             }
+            // An account row also says whether AI holds any cap on it (cap_control; server/setup/account-caps.js).
+            const cap = out && out.cap_control;
+            if (cap) extra = { ...extra, cap_control: { ...cap, message: oneLine(cap.message, secrets) } };
             (log.info || log.log).call(log, `[config] test ${namespace} ${key}: ${state.replace('_', ' ')}`);
             return res.json({ ...base, ok, state, message, ...extra });
         });

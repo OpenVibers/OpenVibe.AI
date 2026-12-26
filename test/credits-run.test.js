@@ -193,6 +193,8 @@ async function upstream(kind = 'ok') {
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion', created: 1, model: 'gpt-up', choices: [{ index: 0, message: { role: 'assistant', content: 'an answer from upstream' }, finish_reason: 'stop' }], usage: { prompt_tokens: 60, completion_tokens: completion, total_tokens: 60 + completion } }));
                 };
+                // 'late': a model that answers, slowly (Gemma 4 on Gemini's 23 s, scaled down to 1.2 s).
+                if (state.kind === 'late') return void setTimeout(answer, 1200);
                 if (state.hold) return state.hold(answer);
                 answer();
             });
@@ -478,6 +480,38 @@ t.test('a fallback whose hold cannot be extended is skipped, not run', async () 
         assert.ok(attempts.some((a) => a.status === 'skipped' && a.error === 'hold_not_extended'), JSON.stringify(attempts));
         assert.strictEqual(billing.releases.length, 1, 'the first hold was released');
     } finally { await h.stop(); await bad.close(); await good.close(); await billing.close(); }
+});
+
+// 12-23: a person waits on a model measured slow, and the only next one costs more than their hold. The pool cut the slow
+// model after the first-answer limit, Billing then refused to extend the hold for the next one, and the person got no
+// answer where the slow model would have given one. A paid offer the Balance may refuse cannot take the run.
+t.test('a slow model is not cut for a pricier next one whose hold Billing may refuse: the slow model answers', async () => {
+    const billing = await fakeBilling();
+    const late = await upstream('late');
+    const good = await upstream('ok');
+    const h = await bootWith(billing, { AI_FIRST_ANSWER_MS: '300' });
+    try {
+        await seed(h, late, { cost: { in_per_mtok: 0, out_per_mtok: 0.001 } });
+        assert.ok((await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
+            key: 'up2', kind: 'openai', base_url: good.url, auth_mode: 'none', default_model: 'gpt-up2', capabilities: ['chat'],
+            provider_access: 'OWN_DEPLOYMENT', billing_profile: 'metered' } })).status < 300);
+        assert.ok((await request(h.base, 'POST', '/api/v1/models', { tok: service, body: {
+            provider_key: 'up2', model_key: 'gpt-up2', type: 'chat', cost: { in_per_mtok: 0, out_per_mtok: 0.004 }, metadata: { rate_version: 'retail-2' } } })).status < 300);
+        assert.ok((await request(h.base, 'POST', '/api/v1/routes/default.chat/versions', { tok: service, body: {
+            primary: { provider: 'up', model: 'gpt-up' }, fallbacks: [{ provider: 'up2', model: 'gpt-up2' }], timeout_ms: 5000 } })).status < 300);
+        // Measure the slow model: four answers of 1.2 s each (their median is over the 300 ms limit).
+        const route = await h.registry.resolveRoute('default.chat');
+        const measured = await Promise.all([1, 2, 3, 4].map(() => h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 12 }, { routeKey: route.key })));
+        assert.deepStrictEqual(measured.map((x) => x.provider), ['up', 'up', 'up', 'up']);
+        const goodBefore = good.calls;
+        billing.refuseExtend = true;
+        const r = await chat(h, { body: { max_tokens: 100 } });
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(r.body.choices[0].message.content, 'an answer from upstream');
+        assert.strictEqual(late.calls, 5, 'the slow model answered the person');
+        assert.strictEqual(good.calls, goodBefore, 'the pricier model was never asked');
+        assert.strictEqual(billing.settlements.size, 1, 'the slow model\'s answer was settled');
+    } finally { await h.stop(); await late.close(); await good.close(); await billing.close(); }
 });
 
 t.test('an abort mid-stream settles the partial usage, never a release', async () => {

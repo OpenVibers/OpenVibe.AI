@@ -342,6 +342,11 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         if (running) return { skipped: 'running' };
         running = true;
         try {
+            // A queued row whose run was cancelled (while the provider refused its group, say) is never sent
+            // nor re-routed: the batch service closes its customer item, uncharged (closeCancelledRuns).
+            // A row that is being sent (it has its provider batch, job_id) stays: the provider may take it.
+            await db.prepare(`DELETE FROM batch_queue WHERE status = 'queued' AND job_id IS NULL
+                AND run_id IN (SELECT id FROM runs WHERE status = 'cancelled')`).run();
             // BA3: an item whose deadline passed before the provider took it is never sent: it re-routes
             // to the ordinary (background) path now, exactly once.
             const rerouted = await reroutePending('the deadline passed before the provider took the batch');
