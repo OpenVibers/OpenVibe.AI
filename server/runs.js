@@ -21,7 +21,7 @@ const { shadowWorkflowMatches } = require('./budget/shadow-lineage');
 const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
 const { parseCostUsd, retailChargeNano } = require('./credits');
-const { CACHE_INPUT } = require('./workflows/hooks');
+const { CACHE_INPUT, CACHE_KEEP } = require('./workflows/hooks');
 const { preferenceLines } = require('./user-modules');
 const { preferredTarget } = require('./providers/task');
 const latency = require('./latency');
@@ -368,6 +368,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // person exactly as a body field would, so they pay, the run is theirs and caches never cross persons. The
         // body may repeat the claim but never change it; an app's run is its project's (server/api/runs.js appBody),
         // so the claim is left alone there.
+        // An app's run is its project's on every route (the runs API's appBody, /v1/audio/speech, /v1/chat/completions,
+        // /v1/messages): a person named in the body would put the run in their Action Center and their cache scope.
+        if (principal.kind === 'app' && body.on_behalf_of != null) throw new AiError(403, 'capability.denied', 'an app run is attributed to its project, never to a person');
         if (principal.kind !== 'app' && principal.onBehalfOf != null) {
             const claimed = String(principal.onBehalfOf);
             const given = body.on_behalf_of && body.on_behalf_of.id != null ? String(body.on_behalf_of.id) : null;
@@ -528,13 +531,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const askedDataPolicy = body.data_policy != null ? body.data_policy
             : (options && options.data_policy != null ? options.data_policy : null);
         if (askedDataPolicy != null) {
-            const wanted = String(askedDataPolicy).trim().toLowerCase();
-            if (!['private', 'anonymized', 'community'].includes(wanted)) throw new AiError(422, 'input.invalid', 'data_policy must be private, anonymized or community');
             // A key's default preset is the floor its owner set: the request may ask for stricter, never for less.
-            const held = principal.kind === 'app' && presetName === DEFAULT_PRESET && presetPolicy ? presetPolicy.data_policy : null;
-            const strictness = ['private', 'anonymized', 'community'];
-            if (!held || strictness.indexOf(wanted) <= strictness.indexOf(held)) presetPolicy = { ...(presetPolicy || {}), data_policy: wanted };
-            presetName = presetName || `caller data policy: ${wanted}`;
+            const keyDefault = principal.kind === 'app' && presetName === DEFAULT_PRESET;
+            presetPolicy = require('./exchange/presets').withCallerDataPolicy(presetPolicy, askedDataPolicy, { keyDefault });
+            presetName = presetName || `caller data policy: ${presetPolicy.data_policy}`;
         }
         if (presetPolicy && typeof presetPolicy.community === 'boolean') communityOptIn = presetPolicy.community;
         if (projectProvider) {
@@ -733,7 +733,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // and another model's answer under the same prompt would silently break the pin. A run that may use the
         // person's own key is never cached either: their key must be used, and the answer is theirs, not the scope's.
         // A community or adult-tier answer cannot be reused by a request without the same policy.
-        const scope = taskChoice || options.cache === false || credentialSubject !== null || projectProvider || pinned || selfKeys || communityOptIn || contentPolicy !== 'standard' || advisorPolicy.enabled || !answerCacheOn ? null : cache.scopeFor(wf.cache_mode, ctx);
+        // A workflow may keep some runs out of its cache (hooks.js CACHE_KEEP: a guest's question asked with page text).
+        const keep = CACHE_KEEP[wf.key] || null;
+        const scope = taskChoice || options.cache === false || credentialSubject !== null || projectProvider || pinned || selfKeys || communityOptIn || contentPolicy !== 'standard' || advisorPolicy.enabled || !answerCacheOn || (keep && !keep.input(input)) ? null : cache.scopeFor(wf.cache_mode, ctx);
         let cacheKey = null;
         if (scope) {
             // Some workflows key the cache on less than their whole input (hooks.js CACHE_INPUT: a signed URL's signature).
@@ -741,7 +743,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             cacheKey = cache.keyFor({ scope, workflowKey: wf.key, workflowVersion: wf.version, templateVersion: base.template_version, routeKey: base.route_key, routeVersion: base.route_version, inputHash: keyInput });
             const stored = await cache.get(cacheKey, scope);
             const home = stored && wf.key === 'ai.embed' && !input.compat_routing ? await embeddingHome() : null;
-            const hit = home && stored.model_key !== home ? null : stored;   // a miss: the new answer takes its place
+            // A miss: the new answer takes its place (another embedding home, or a stored answer the workflow no longer lets out).
+            const hit = (home && stored.model_key !== home) || (stored && keep && !keep.output(stored.output)) ? null : stored;
             if (hit) {
                 if (typeof engine.authorizeCachedInput === 'function') await engine.authorizeCachedInput(wf, input, ctx);
                 const cacheExplain = { objective: 'cache', reasons: ["the answer was already in this scope's cache; no provider was called"], paid_by: 'cache', selected: null, candidates: [], attempts: [] };
@@ -1733,7 +1736,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             }
             if (r.fallbackUsed) await registry.audit('system', 'run.fallback', 'run', id, { trace: row.trace_id, metadata: { workflow: row.workflow_key, provider: r.provider, route: r.route && r.route.key } });
             // Output shaped by someone's preferences, or kept for nobody (history off), is never cached for reuse.
-            if (scope && row.cache_key && !r.synthetic && wf.cache_mode !== 'none' && preferences.history !== false && !preferenceLines(preferences)) {
+            // A workflow's own rule may keep an answer out too (hooks.js CACHE_KEEP: a guest's refused or empty answer).
+            const keepOut = CACHE_KEEP[wf.key] && !CACHE_KEEP[wf.key].output(r.output);
+            if (scope && row.cache_key && !r.synthetic && wf.cache_mode !== 'none' && preferences.history !== false && !preferenceLines(preferences) && !keepOut) {
                 await cache.put({ key: row.cache_key, scope, privacy: wf.cache_mode, workflowKey: wf.key, workflowVersion: wf.version, templateVersion: row.template_version, routeKey: row.route_key, routeVersion: row.route_version, model: r.model, inputHash: row.input_hash, output: r.output, runId: id, ttlSec: wf.cache_ttl_sec || config.runs.defaultCacheTtlSec });
             }
         } catch (err) {

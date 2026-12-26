@@ -277,6 +277,10 @@ function load(env = process.env) {
             // In tests the wait caps at 2 s, not 20 s: queued local work still gets its turn (holders in tests run
             // hundreds of ms), but a stuck slot cannot stall a whole file for twenty seconds.
             waitMs: Math.max(0, int(env.AI_LOCAL_LLM_WAIT_MS, nodeEnv === 'test' ? 2000 : 20000)),
+            // One shared service across apps (plan new 243, server/budget/local-share.js): seconds of local model time per
+            // caller per window, e.g. `search=600,live=120,*=300`. Empty (the default) budgets nobody.
+            callerBudgets: String(env.AI_LOCAL_LLM_CALLER_BUDGETS || '').trim(),
+            budgetWindowSeconds: Math.max(1, int(env.AI_LOCAL_LLM_BUDGET_WINDOW_S, 3600)),
             // The same model on a Link machine (plan §AD.23 step 2, server/providers/machine-backed.js): a Bot machine
             // (dev_…), its owner (usr_…) and the model's name there (an Ollama tag, e.g. qwen2.5:1.5b). Unset: the host.
             machine: String(env.AI_LOCAL_LLM_MACHINE || '').trim(),
@@ -734,6 +738,8 @@ function load(env = process.env) {
             baseDelayMs: Math.max(100, Math.min(3600000, int(env.AI_WEBHOOK_BASE_DELAY_MS, 10000))),
             maxDelayMs: Math.max(1000, Math.min(86400000, int(env.AI_WEBHOOK_MAX_DELAY_MS, 3600000))),
             tickMs: Math.max(250, Math.min(60000, int(env.AI_WEBHOOK_TICK_MS, 1000))),
+            // find.feed.new|changed|ending (plan new 91): offered to receivers and sent only with Find feeds on.
+            findFeeds: bool(env.AI_FIND_FEEDS, false),
         },
 
         // ── Tier budgets (T6 step 8, server/govern.js): openvibe-sdk/govern in Valkey, off unless AI_GOVERN_TIERS=1.
