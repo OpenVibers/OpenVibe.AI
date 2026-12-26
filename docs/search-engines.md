@@ -355,6 +355,7 @@ engine. The page is [openvibe.exchange/search](https://openvibe.exchange/search)
 | `output` | `results` (default), `answer` (cited `[n]`, conflicts and changes first), `structured` (JSON shaped by `schema`) |
 | `queries` | up to 5 more queries merged into the same list |
 | `include_domains`, `exclude_domains`, `from`, `freshness`, `limit`, `engines`, `excerpts` | sites (checked again on where a read link led: a result that redirects to an excluded site, or out of the included ones, is left out, `receipt.steps` `redirected_off_domains`), a date, freshness, the list's length, named engines, page reads on or off |
+| `region`, `language` | two-letter codes (`jp`, `ja`): each engine searches as from that country, for pages in that language. Strict like `freshness`: only engines that can are asked (Serper and Google: `gl`, `hl`; SearXNG: a language, or a language in a country), a named engine that cannot is refused, and when none can the search answers 422. A category's free indexes are left out. A monitor's search takes them too. |
 | `max_cost_usd` | what the search may cost; the hold is the sum of every call's ceiling, capped by it |
 | `stream` | `true`: Server-Sent Events, sources first: `started` (the search id), `results` (stage `first`, `merged`, `second_round`, `read`, each a whole list), `answer` or `structured`, `done` with the receipt, or `error` |
 | `max_time_ms` | 300–120000: nothing new starts after this long; the search answers with what it has (`receipt.stopped: "time"`) |
