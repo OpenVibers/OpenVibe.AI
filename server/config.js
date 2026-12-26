@@ -277,6 +277,10 @@ function load(env = process.env) {
             // In tests the wait caps at 2 s, not 20 s: queued local work still gets its turn (holders in tests run
             // hundreds of ms), but a stuck slot cannot stall a whole file for twenty seconds.
             waitMs: Math.max(0, int(env.AI_LOCAL_LLM_WAIT_MS, nodeEnv === 'test' ? 2000 : 20000)),
+            // One shared service across apps (plan new 243, server/budget/local-share.js): seconds of local model time per
+            // caller per window, e.g. `search=600,live=120,*=300`. Empty (the default) budgets nobody.
+            callerBudgets: String(env.AI_LOCAL_LLM_CALLER_BUDGETS || '').trim(),
+            budgetWindowSeconds: Math.max(1, int(env.AI_LOCAL_LLM_BUDGET_WINDOW_S, 3600)),
             // The same model on a Link machine (plan §AD.23 step 2, server/providers/machine-backed.js): a Bot machine
             // (dev_…), its owner (usr_…) and the model's name there (an Ollama tag, e.g. qwen2.5:1.5b). Unset: the host.
             machine: String(env.AI_LOCAL_LLM_MACHINE || '').trim(),
@@ -510,8 +514,9 @@ function load(env = process.env) {
             failureThreshold: Math.max(1, int(env.AI_BREAKER_FAILURES, 3)),
             cooldownMs: int(env.AI_BREAKER_COOLDOWN_MS, 60000),
             // A provider that answered "insufficient balance" is out of money, not flaky: its circuit stays open this
-            // long (10 minutes), shared by every request, before one probe is allowed to spend again.
-            exhaustedCooldownMs: Math.max(60000, int(env.AI_BREAKER_EXHAUSTED_COOLDOWN_MS, 15 * 60000)),
+            // long (an hour), shared by every request, before one probe is allowed to spend again; each failed probe
+            // doubles it up to a day. A usage limit that names a date stays open until that date instead.
+            exhaustedCooldownMs: Math.max(60000, int(env.AI_BREAKER_EXHAUSTED_COOLDOWN_MS, 60 * 60000)),
             // A run of transient failures opens the offer for this long, doubling on every failed probe to the
             // ceiling. The first pause is 30 seconds and the offer is never away for more than 10 minutes.
             transientBackoffMs: Math.max(1000, int(env.AI_BREAKER_BACKOFF_MS, 30000)),

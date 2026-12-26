@@ -1,0 +1,60 @@
+'use strict';
+// Settling an Exchange key's hold moves the usage row and the month together: after any statement settle runs, the
+// call is either still held or settled with its hold given back, never settled with the hold still taken.
+const assert = require('node:assert/strict');
+const { boot } = require('./helpers');
+const { createKeys } = require('../server/platform/keys');
+(async () => {
+    const h = await boot();
+    try {
+        const keys = createKeys({ db: h.db });
+        const state = async (keyId, usageId) => ({
+            status: (await h.db.prepare('SELECT status FROM exchange_key_usage WHERE id = ?').get(usageId)).status,
+            ...(await h.db.prepare('SELECT spent, reserved FROM exchange_key_months WHERE key_id = ?').get(keyId)),
+        });
+        // A db that, after every statement settle runs, reads what another reader would see at that moment.
+        const watching = (seen, keyId, ref) => ({ prepare(sql) {
+            const statement = h.db.prepare(sql);
+            const wrap = (fn) => async (...args) => {
+                const out = await statement[fn](...args);
+                seen.push(await state(keyId, ref().id));
+                return out;
+            };
+            return { run: wrap('run'), get: wrap('get'), all: wrap('all') };
+        } });
+
+        for (const [label, cost, status, spent] of [['a known cost', 0.1, 'settled', 0.1], ['an unknown cost', undefined, 'unresolved', 0.5]]) {
+            const made = await keys.create('alice', { name: label, monthly_cap_usd: 2, allowed_models: [] });
+            const key = await keys.resolve(made.secret);
+            const hold = await keys.reserve(key, 'model', false, 0.5);
+            assert.equal(hold.amount, 0.5);
+            const seen = [];
+            const again = await createKeys({ db: watching(seen, key.id, () => hold.ref) }).resume(hold.ref);
+            assert.ok(again, 'the hold is taken up again');
+            seen.length = 0;
+            await again.settle({ cost_usd: cost });
+            assert.ok(seen.length >= 1);
+            for (const s of seen)
+                assert.ok(s.status === 'reserved' ? s.reserved === 0.5 && s.spent === 0 : s.reserved === 0,
+                    `${label}: a reader saw the call ${s.status} with ${s.reserved} still held (${JSON.stringify(seen)})`);
+            assert.deepEqual(await state(key.id, hold.ref.id), { status, spent, reserved: 0 }, label);
+            // The process that took the hold settles too: the month is charged once.
+            await hold.settle({ cost_usd: 0.3 });
+            assert.deepEqual(await state(key.id, hold.ref.id), { status, spent, reserved: 0 }, `${label}: charged once`);
+        }
+
+        // A free call takes no hold: its usage row settles and the month is not touched.
+        const made = await keys.create('alice', { name: 'free', monthly_cap_usd: 2, allowed_models: [] });
+        const key = await keys.resolve(made.secret);
+        const free = await keys.reserve(key, 'model', true);
+        assert.equal(free.amount, 0);
+        await free.settle({ cost_usd: 0 });
+        assert.deepEqual(await state(key.id, free.ref.id), { status: 'settled', spent: 0, reserved: 0 });
+        console.log('An Exchange key hold settles its usage row and its month in one step');
+    } finally {
+        await h.stop();
+    }
+})().catch((e) => {
+    console.error(e);
+    process.exitCode = 1;
+});
