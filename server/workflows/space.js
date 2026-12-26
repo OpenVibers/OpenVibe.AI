@@ -116,6 +116,8 @@ const workflows = [
                 returns: 'A working space: its name, what it does, the AI it may use and every file.',
                 access: { guest: false, signed_in: true, floor_18: false }, costs_coins: true,
                 start_url: 'https://openvibe.space/projects',
+                artifact_type: 'app', destination: { product: 'space', lands_as: 'saved' },
+                evidence: { status: 'verified', check: 'OpenVibe.AI test/space-workflows.test.js' },
             },
         },
     },

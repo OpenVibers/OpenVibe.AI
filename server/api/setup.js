@@ -4,7 +4,13 @@
  *
  *   GET    /api/v1/setup                              every step, its state, price, key page and spend
  *   PUT    /api/v1/setup/providers/:provider/key      write a provider key (ai.provider_keys) and turn it on
- *   POST   /api/v1/setup/providers/:provider/test     one tiny request with that provider
+ *   POST   /api/v1/setup/providers/:provider/test     one tiny request with that provider; it names the saved
+ *                                                      revision it tested (tested, authorization, availability,
+ *                                                      setup, as the Setup tab's Test), 409 setup.key_locked
+ *                                                      for a saved key that does not open, 409 setup.key_changed
+ *                                                      for a key saved while it ran, 503 setup.key_unknown when whether a
+ *                                                      key is saved in Setup cannot be read; only that provider's answer
+ *                                                      passes (a search binds that provider row's key)
  *   POST   /api/v1/setup/test/:step                   one tiny request through the step's own route
  *   PUT    /api/v1/setup/routes/:step                 pin the model the route uses
  *   PUT    /api/v1/setup/caps/:step                   the monthly spend cap for the step
@@ -28,12 +34,17 @@ const { AiError, sendError, providerSecret } = require('../util');
 const { STEPS, stepById, offersOf, keyPageOf } = require('../setup/catalog');
 const { KINDS } = require('../decisions/config');
 const { perThousand } = require('../search/rate-cards');
+const { KEY_REFUSED, adapters: searchAdapters } = require('../search');
+const { providerKeyState, providerKeyReport } = require('../owner-inputs');
+const { kindOfRoute, kindRunsWhere } = require('../setup/caps');
 
 const MONTH_MS = 30 * 24 * 3600 * 1000;
 /** The voice each speech provider's own test speaks with: one of that provider's own voices. */
 const TEST_VOICE = Object.freeze({ polly: 'pl_joanna_neural', 'google-tts': 'gc_neural_chad', elevenlabs: 'eleven_voice', 'gemini-tts': 'gm_kore' });
 const MAX_KEY = 400;
 const money = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
+/** A provider that only searches: its guided test is a web search on the engine named after it, not a chat. */
+const searchOnlyOf = (provider) => Array.isArray(provider.capabilities) && provider.capabilities.includes('web-search') && !provider.capabilities.some((c) => ['chat', 'speak', 'transcribe', 'embed', 'image'].includes(c));
 
 /** Split a route's choice into the provider and model it pins, if any. */
 function currentOf(route) {
@@ -195,14 +206,21 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         const since = new Date(clock.now() - MONTH_MS).toISOString();
         const monthStart = new Date(clock.now());
         monthStart.setUTCDate(1); monthStart.setUTCHours(0, 0, 0, 0);
-        const aliases = (await registry.listRoutes()).filter((x) => x.alias_of === routeKey).map((x) => x.key);
-        const keys = [routeKey, ...aliases];
-        const marks = keys.map(() => '?').join(', ');
+        // A task kind's route shows the whole kind's spend, the same runs its monthly cap counts
+        // (server/setup/caps.js); any other route shows its own runs and its aliases'.
+        const kind = kindOfRoute(routeKey);
+        let where;
+        if (kind) where = kindRunsWhere(kind);
+        else {
+            const aliases = (await registry.listRoutes()).filter((x) => x.alias_of === routeKey).map((x) => x.key);
+            const keys = [routeKey, ...aliases];
+            where = { sql: `route_key IN (${keys.map(() => '?').join(', ')})`, args: keys };
+        }
         try {
             const last30 = await db.prepare(`SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
-                WHERE created_at >= ? AND route_key IN (${marks}) AND status IN ('succeeded', 'cached')`).get(since, ...keys);
+                WHERE created_at >= ? AND ${where.sql} AND status IN ('succeeded', 'cached')`).get(since, ...where.args);
             const month = await db.prepare(`SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
-                WHERE created_at >= ? AND route_key IN (${marks}) AND status IN ('succeeded', 'cached')`).get(monthStart.toISOString(), ...keys);
+                WHERE created_at >= ? AND ${where.sql} AND status IN ('succeeded', 'cached')`).get(monthStart.toISOString(), ...where.args);
             return { calls_30d: Number(last30 && last30.calls) || 0, cost_30d: money(last30 && last30.cost), calls_month: Number(month && month.calls) || 0, cost_month: money(month && month.cost) };
         } catch { return { calls_30d: 0, cost_30d: 0, calls_month: 0, cost_month: 0 }; }
     }
@@ -453,7 +471,7 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
     }));
 
     /** One tiny request through the step's route, pinned to the offer being tested. */
-    async function runTest(step, { providerKey, modelKey, req }) {
+    async function runTest(step, { providerKey, modelKey, req, exact = false }) {
         // The key is the one thing that must never appear in an answer, a log line or an error.
         const provider = step.id === 'search' ? null : await registry.getProvider(providerKey);
         if (step.id !== 'search' && !provider) throw new AiError(404, 'ai.not_found', 'no such provider');
@@ -461,9 +479,19 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
 
         if (step.id === 'search') {
             if (!search) throw new AiError(503, 'search.unavailable', 'search is not configured on this service');
-            const out = await search.search('web', { q: 'OpenVibe network', limit: 3, engine: providerKey }).catch((err) => {
-                throw new AiError(err.status || 502, 'setup.test_failed', scrub(err.message, secret));
+            // A provider test binds the engine to that provider row: another row advertising the same engine never sends
+            // its key in its place. The answer must come from that row's own call.
+            const out = await search.search('web', { q: 'OpenVibe network', limit: 3, engine: providerKey }, exact ? { provider: providerKey } : {}).catch((err) => {
+                // The engine's own refusal (401, 403 or its refused-key code) is the provider refusing the key, kept apart
+                // from an engine that did not answer.
+                const refusedBy = err && err[KEY_REFUSED];
+                throw Object.assign(new AiError(err.status || 502, 'setup.test_failed', scrub(err.message, secret)),
+                    { keyRefused: Boolean(refusedBy && typeof refusedBy.has === 'function' && refusedBy.has(providerKey)) });
             });
+            const answered = out && out.receipt && Array.isArray(out.receipt.attempts) ? out.receipt.attempts.find((a) => a && a.status === 'ok') : null;
+            if (exact && (!answered || answered.provider !== providerKey)) {
+                throw Object.assign(new AiError(502, 'setup.test_failed', `no ${providerKey} answer reached the search; nothing proves its key. Test again.`), { keyRefused: false });
+            }
             return {
                 ok: true, step: step.id, route: null, provider: providerKey, model: providerKey,
                 answer: { title: (out.results[0] && out.results[0].title) || 'No results', url: (out.results[0] && out.results[0].url) || null, count: out.results.length },
@@ -489,6 +517,11 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         const route = await routeFor(step);
         if (!route) throw new AiError(503, 'route.unavailable', `there is no route for ${step.name} yet`);
         if (!pool) throw new AiError(503, 'route.unavailable', 'routing is not available on this service');
+        // Whether routing recorded this provider refusing the key (failure class auth) on the way to a fallback.
+        const refusedIn = (x) => {
+            const tried = x && x.explain && Array.isArray(x.explain.attempts) ? x.explain.attempts : [];
+            return tried.some((a) => a && a.provider === providerKey && a.error_class === 'auth');
+        };
         const testRoute = { ...route, constraints: { ...(route.constraints || {}), ...(modelKey ? { model: modelKey, authority: `${providerKey}:${modelKey}` } : { authority: providerKey }) } };
         const started = clock.now();
         let out;
@@ -524,12 +557,20 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
             }
         } catch (err) {
             const status = err && err.status && Number.isInteger(err.status) ? err.status : 502;
-            throw new AiError(status >= 400 && status < 600 ? status : 502, 'setup.test_failed', scrub((err && err.message) || 'the test did not answer', secret));
+            throw Object.assign(new AiError(status >= 400 && status < 600 ? status : 502, 'setup.test_failed', scrub((err && err.message) || 'the test did not answer', secret)),
+                { keyRefused: status === 401 || status === 403 || refusedIn(err && err.extra) });
         }
         // The stub is the network's safety net, never proof that a key works: a test that fell back
         // to it says so instead of showing synthetic text as the provider's answer.
         if (out.provider === 'stub' || (out.synthetic && providerKey !== 'stub')) {
-            throw new AiError(502, 'setup.test_failed', `no real ${providerKey} answer reached the route; it fell back to the stub. Check the key, the provider status and the model.`);
+            throw Object.assign(new AiError(502, 'setup.test_failed', `no real ${providerKey} answer reached the route; it fell back to the stub. Check the key, the provider status and the model.`),
+                { keyRefused: refusedIn(out) });
+        }
+        // A provider test proves that provider's key only: a route pin is tried first, not alone, so when the provider
+        // refused and routing answered from another one that lists the same model, its answer proves nothing here.
+        if (exact && out.provider !== providerKey) {
+            throw Object.assign(new AiError(502, 'setup.test_failed', `no ${providerKey} answer reached the route; another provider answered in its place. Check the key, the provider status and the model.`),
+                { keyRefused: refusedIn(out) });
         }
         const latency = clock.now() - started;
         const result = out.result || {};
@@ -565,16 +606,87 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         return tested;
     }));
 
+    /**
+     * Which saved value a provider test sends (plan 35), read before it runs: the key saved in Setup when it opens
+     * (tested.revision is the ai.provider_keys revision that saved it, as the Setup tab's own Test names it), else the
+     * settings file's key (revision null). Null for a provider that takes no key.
+     */
+    async function keyTestOf(provider) {
+        if (provider.auth_mode === 'none' || !settings || !settings.providerKeys) return null;
+        const vault = require('../vault');
+        const own = vault.get(provider.key);
+        // A search-only provider's test is a search, and search sends the provider's key or else its engine's own
+        // settings-file key (search/index.js binding: SEARCH_EXA_KEY for Exa): that one is the settings file's key too.
+        const engine = searchOnlyOf(provider) ? searchAdapters.find((a) => a.id === provider.key) : null;
+        const fileKey = () => (engine && engine.key_env ? String(env[engine.key_env] || '') : '');
+        // The value the test would send now, kept in this closure only (never in an answer) to tell whether it changed.
+        const sendable = (p) => providerSecret(p, env) || fileKey();
+        const value = sendable(provider);
+        const stateOf = (p, mine) => providerKeyState({ store: settings.providerKeys.store, key: `${p.key}.key`, provider: p, own: mine, pool, registry, search });
+        const state = await stateOf(provider, own);
+        const ref = /^env:[A-Z][A-Z0-9_]{0,63}$/.test(String(provider.secret_ref || ''));
+        const source = own ? 'vault' : providerSecret(provider, env) ? (ref ? 'env' : 'vault') : value ? 'env' : null;
+        // st: the state read after the test, when there is one: its availability is what the test left (a failed search
+        // pauses its engine for a minute), and its revision is the one read before (checked by recheck).
+        const fields = (out, st = state) => providerKeyReport(provider.display_name || provider.key, { ...out, source, state: st }).fields;
+        // Routing reads the key when it sends, after this read: a key saved meanwhile (another tab, a second owner) is
+        // the one sent. Whether the value and the revision that saved it are still the ones named, read after the send;
+        // the state read then (null when it could not be read or changed).
+        const recheck = async () => {
+            const now = await registry.getProvider(provider.key).catch(() => null);
+            if (!now) return null;
+            const mine = vault.get(provider.key);
+            if (Boolean(mine) !== Boolean(own) || sendable(now) !== value) return null;
+            const after = await stateOf(now, mine).catch(() => null);
+            return after && after.saved === state.saved && after.revision === state.revision ? after : null;
+        };
+        return { state, source, fields, recheck };
+    }
+
+    /** A provider test whose saved key changed while it ran names no revision: which one was sent is not known. */
+    async function keyChanged(provider) {
+        const current = (await registry.getProvider(provider.key).catch(() => null)) || provider;
+        const now = await keyTestOf(current).catch(() => null);
+        const rev = now && now.state.revision != null ? ` (now revision ${now.state.revision})` : '';
+        return new AiError(409, 'setup.key_changed', `the ${provider.display_name || provider.key} key changed while it was tested${rev}, so this test proves neither value; test again`,
+            now ? { ...now.fields({ ok: false, authorization: 'unknown' }), tested: { source: null, revision: null } } : { tested: { source: null, revision: null }, authorization: 'unknown' });
+    }
+
     r.post('/api/v1/setup/providers/:provider/test', write, wrap(async (req) => {
         const provider = await registry.getProvider(req.params.provider);
         if (!provider) throw new AiError(404, 'ai.not_found', 'no such provider');
-        const searchOnly = Array.isArray(provider.capabilities) && provider.capabilities.includes('web-search') && !provider.capabilities.some((c) => ['chat', 'speak', 'transcribe', 'embed', 'image'].includes(c));
+        const keyTest = await keyTestOf(provider);
+        // The owner audit of 12-08: a key saved in Setup that does not open (its provider moved) made the route send
+        // the settings file's key instead, and the test said the provider works. That key never stands in here.
+        // Whether a key is saved in Setup could not be read: it may be a locked one, so nothing is sent rather than the
+        // settings file's key behind it.
+        if (keyTest && keyTest.state.saved === 'unknown') {
+            throw new AiError(503, 'setup.key_unknown', `whether a ${provider.display_name || provider.key} key is saved in Setup could not be read, so nothing was tested${keyTest.source ? ' and the server\'s settings file key was not tried in its place' : ''}; test again`,
+                { ...keyTest.fields({ ok: false, authorization: 'unknown' }), tested: { source: null, revision: null } });
+        }
+        if (keyTest && keyTest.state.saved === 'locked') {
+            const rev = keyTest.state.revision != null ? ` (revision ${keyTest.state.revision})` : '';
+            throw new AiError(409, 'setup.key_locked', `the ${provider.display_name || provider.key} key saved in Setup${rev} does not open, so nothing was tested${keyTest.source ? ' and the server\'s settings file key was not tried in its place' : ''}; enter the key again`,
+                { ...keyTest.fields({ ok: false, authorization: 'unknown' }), tested: { source: null, revision: null } });
+        }
+        const searchOnly = searchOnlyOf(provider);
         const step = stepById(searchOnly ? 'search' : 'chat');
         const modelKey = searchOnly ? null : String(body(req).model || provider.default_model || step.recommended.model);
         if (!searchOnly) await ensureModel(step, provider.key, modelKey, { allowUnknown: true });
-        const tested = await runTest(step, { providerKey: provider.key, modelKey });
+        let tested;
+        try { tested = await runTest(step, { providerKey: provider.key, modelKey, exact: true }); }
+        catch (err) {
+            if (!keyTest || !(err instanceof AiError) || err.code !== 'setup.test_failed') throw err;
+            const after = await keyTest.recheck();
+            if (!after) throw await keyChanged(provider);
+            // A failed test names the same revision: refused only when the provider refused the key, else unknown.
+            err.extra = { ...(err.extra || {}), ...keyTest.fields({ ok: false, authorization: err.keyRefused ? 'refused' : 'unknown' }, after) };
+            throw err;
+        }
+        const after = keyTest ? await keyTest.recheck() : null;
+        if (keyTest && !after) throw await keyChanged(provider);
         if (tested && tested.ok && !searchOnly) tested.models_added = await seedProviderOffers(provider.key);
-        return tested;
+        return keyTest ? { ...tested, ...keyTest.fields({ ok: true, authorization: 'accepted' }, after) } : tested;
     }));
 
     r.put('/api/v1/setup/routes/:step', write, wrap(async (req) => {

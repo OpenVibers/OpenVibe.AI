@@ -33,6 +33,8 @@ const LIVE = ['starting', 'running', 'stopping'];
 const MAX_ACTIVE = 2;
 const MAX_IDLE_MINUTES = 120;
 const MAX_RUNTIME_MINUTES = 120;
+// own_endpoints.charged_nano is a PostgreSQL bigint.
+const BIGINT_MAX = 9223372036854775807n;
 // a claimed start untouched this long, and run by no pass of this process, was cut off (a restart)
 const STALE_START_MS = 10 * 60_000;
 const WEIGHTS_REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -500,18 +502,61 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
             byok: false,
             attempts: [],
         };
+        // The rent keeps the charge Billing answers (billing.credit-hold-settle-result@1 charge_nano_usd): Billing may
+        // charge less than AI asked (a lower price-book margin, a capped hold), and the rent must show what was paid.
+        // A settle queued for a retry has no answer yet, so it keeps AI's own figure until the queue delivers it
+        // (settledLater below).
+        let paid = charged;
+        let queued = false;
         try {
-            await mgr.settle(row.billing_hold_id, body, 'own-' + row.id);
+            const result = await mgr.settle(row.billing_hold_id, body, 'own-' + row.id);
+            const answered = billedCharge(result);
+            if (answered != null) {
+                if (answered !== charged) {
+                    log.info && log.info('[own-endpoint] Billing charged ' + answered + ' for ' + row.id + ' where AI asked ' + charged);
+                }
+                paid = answered;
+            }
         } catch (err) {
             if (typeof mgr.enqueueSettle === 'function') {
                 await mgr.enqueueSettle({ holdId: row.billing_hold_id, requestId: 'own-' + row.id, body, error: err });
+                queued = true;
             } else {
                 throw err;
             }
         }
-        await db.prepare('UPDATE own_endpoints SET billing_settled_at = ?, charged_nano = ?, updated_at = ? WHERE id = ?')
-            .run(at(now()), charged.toString(), at(now()), row.id);
-        return charged.toString();
+        // A queued settle the queue already delivered (settledLater) keeps the charge Billing answered there.
+        await db.prepare('UPDATE own_endpoints SET billing_settled_at = ?, charged_nano = ?, updated_at = ? WHERE id = ?' + (queued ? ' AND billing_settled_at IS NULL' : ''))
+            .run(at(now()), paid.toString(), at(now()), row.id);
+        return paid.toString();
+    }
+
+    /**
+     * The durable settle queue (server/credit-settlements.js) delivered a settle this module could not: record the
+     * charge Billing answered, on the rent whose key and hold it was. Any other queued settle is not ours.
+     */
+    async function settledLater(queued, answer) {
+        const key = String((queued && queued.id) || '');
+        if (!key.startsWith('gpu-settle:')) return false;
+        const paid = billedCharge(answer);
+        if (paid == null) return false;
+        const id = key.slice('gpu-settle:'.length);
+        const done = await db.prepare(`UPDATE own_endpoints SET charged_nano = ?, billing_settled_at = COALESCE(billing_settled_at, ?), updated_at = ?
+                WHERE id = ? AND billing_hold_id = ? RETURNING id`)
+            .get(paid.toString(), at(now()), at(now()), id, String(queued.hold_id || ''));
+        return Boolean(done);
+    }
+
+    /**
+     * Billing's settled charge in nano-USD, or null when the answer carries no valid one. It must fit the row's bigint
+     * column: a larger figure would make the write fail after Billing settled, the rent would never be marked settled,
+     * and every tick would send the settle again.
+     */
+    function billedCharge(result) {
+        const raw = result && result.charge_nano_usd;
+        if (typeof raw !== 'string' || !/^[0-9]{1,19}$/.test(raw)) return null;
+        const n = BigInt(raw);
+        return n <= BIGINT_MAX ? n : null;
     }
 
     /** The provisioner calls this when a rent becomes ready: the public URL is the AI proxy. */
@@ -636,7 +681,7 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         return { status: res.status, contentType: res.headers.get('content-type') || 'application/json', body: res.body };
     }
 
-    return { status, baseStatus, create, list, get, stop, tick, specFor, ready, afterDestroy, forward, describe, settle, preview: (key, options) => gpus.preview(key, options) };
+    return { status, baseStatus, create, list, get, stop, tick, specFor, ready, afterDestroy, forward, describe, settle, settledLater, preview: (key, options) => gpus.preview(key, options) };
 }
 
 module.exports = { createOwnEndpoints, MAX_ACTIVE, MAX_IDLE_MINUTES, MAX_RUNTIME_MINUTES, BILLING_OFF, plainGpuReason, reasonText };
