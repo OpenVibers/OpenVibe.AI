@@ -19,7 +19,7 @@
 const textStatus = require('./text-status');
 const fs = require('fs');
 const path = require('path');
-const { unreachable, AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction } = require('./common');
+const { unreachable, AGENT, ProviderError, postJson, deadline, describeAbort, approxTokens, schemaInstruction, scrubKey, sanitize, token, upstreamError } = require('./common');
 const { sseEvents, createAccumulator } = require('./stream');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
@@ -253,10 +253,12 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         try {
             res = await fetchImpl(`${baseUrl}/audio/transcriptions`, { method: 'POST', headers: headers(), body: form, signal: deadline(req.signal, req.timeoutMs) });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || unreachable(err);
+            throw describeAbort(err, req.signal, req.timeoutMs) || unreachable(err, undefined, apiKey);
         }
         const raw = await res.text();
-        if (!res.ok) throw new ProviderError(`Transcribe HTTP ${res.status}: ${raw.slice(0, 300)}`, { status: res.status, code: 'provider.http' });
+        // The upstream's words are sanitized before they are cut (a key cut at 300 characters would no longer match), and
+        // withheld when they cannot be (common.js sanitize).
+        if (!res.ok) throw new ProviderError(`Transcribe HTTP ${res.status}: ${sanitize(raw, apiKey, 300) ?? '[redacted]'}`, { status: res.status, code: 'provider.http' });
         // verbose_json has segments; some providers still answer plain text.
         try {
             const j = JSON.parse(raw);
@@ -309,7 +311,9 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 if (d && d.data) out.push({ b64: d.data, url: null, revised_prompt: null });
             }
             const blocked = (j && j.promptFeedback && j.promptFeedback.blockReason) || (cand && /SAFETY|PROHIBITED|BLOCK/i.test(String(cand.finishReason || '')) ? cand.finishReason : null);
-            if (blocked) why = `the picture was blocked by Gemini's safety rules (${blocked})`;
+            // The sentence is ours; the reason in it is Gemini's, kept only as its short machine word (SAFETY, OTHER …).
+            const reason = blocked ? token(blocked, apiKey) : null;
+            if (blocked) why = `the picture was blocked by Gemini's safety rules${reason ? ` (${reason})` : ''}`;
         }
         if (!out.length) throw new ProviderError(why || 'image response has no picture', { code: why ? 'provider.refused' : 'provider.output' });
         return { images: out, model: name, usage: { input: 0, output: out.length, cached: 0 } };
@@ -362,22 +366,19 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 signal: deadline(req.signal, req.timeoutMs), stream: true,
             });
         } catch (err) {
-            throw describeAbort(err, req.signal, req.timeoutMs) || unreachable(err);
+            throw describeAbort(err, req.signal, req.timeoutMs) || unreachable(err, undefined, apiKey);
         }
-        if (!res.ok) {
-            const text = await res.text().catch(() => '');
-            let j = {};
-            try { j = JSON.parse(text); } catch { /* not JSON */ }
-            const msg = (j.error && (j.error.message || j.error)) || `HTTP ${res.status}: ${String(text).slice(0, 200)}`;
-            throw new ProviderError(typeof msg === 'string' ? msg : JSON.stringify(msg), { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http', body: j });
-        }
+        // A refusal before the stream began: the same error (status, code, redacted message and body) as postJson's.
+        if (!res.ok) throw upstreamError(res.status, await res.text().catch(() => ''), apiKey);
         const acc = createAccumulator();
         let usage = null;
         let model = req.model;
         let fingerprint = null;
         try {
             for await (const chunk of sseEvents(res.body)) {
-                if (chunk.error) throw new ProviderError(String(chunk.error.message || chunk.error).slice(0, 300), { code: 'provider.http' });
+                // An error event in the stream is the provider's refusal like any other: classed from its raw words,
+                // kept sanitized and typed (no HTTP status: the stream had already begun with 200).
+                if (chunk.error) throw upstreamError(null, JSON.stringify({ error: chunk.error }), apiKey);
                 if (chunk.model) model = chunk.model;
                 if (chunk.system_fingerprint) fingerprint = chunk.system_fingerprint;
                 if (chunk.usage) usage = chunk.usage;
@@ -388,7 +389,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             }
         } catch (err) {
             if (err instanceof ProviderError) throw err;
-            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`the stream broke: ${err.message}`, { code: 'provider.unreachable' });
+            throw describeAbort(err, req.signal, req.timeoutMs) || new ProviderError(`the stream broke: ${sanitize(err && err.message, apiKey, 300) ?? '[redacted]'}`, { code: 'provider.unreachable' });
         }
         const choices = acc.result();
         if (!choices.length) throw new ProviderError('completion has no choices', { code: 'provider.output' });
@@ -405,18 +406,24 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         };
     }
 
+    // The upstream's words are sanitized where they enter an error (postJson, transcribe, the stream). This is the last
+    // net for any operation, the same as the Responses adapter's: an error that does not hold the key (everything the
+    // app writes itself) comes out as the very same object; one that does fails closed (common.js scrubKey).
+    const keyless = (fn) => async (req) => {
+        try { return await fn(req); } catch (e) { throw scrubKey(e, apiKey); }
+    };
     const adapter = {
         key: record.key,
         kind: 'openai',
         // complete is the chat endpoint as the caller wrote it: any upstream that chats completes; tools are declared.
         supports: (feature) => caps.has(feature) || (feature === 'complete' && caps.has('chat')),
-        chat,
-        complete,
-        embed,
-        transcribe,
-        image: images,
+        chat: keyless(chat),
+        complete: keyless(complete),
+        embed: keyless(embed),
+        transcribe: keyless(transcribe),
+        image: keyless(images),
     };
-    for (const op of TEXT_OPS) if (op !== 'chat') adapter[op] = chat;   // the engine shapes the prompt per operation
+    for (const op of TEXT_OPS) if (op !== 'chat') adapter[op] = adapter.chat;   // the engine shapes the prompt per operation
     return effortPolicy.wrapAdapter(adapter, { ...record, base_url: baseUrl });
 }
 

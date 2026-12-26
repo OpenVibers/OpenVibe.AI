@@ -28,7 +28,7 @@ let billingServer = null;
 let billingState = null;
 let billingUrl = null;
 async function fakeBilling({ balance = 10_000_000_000n } = {}) {
-    billingState = { balance, held: 0n, holds: new Map(), settlements: new Map(), releases: [], calls: [], gpuLocked: null };
+    billingState = { balance, held: 0n, holds: new Map(), settlements: new Map(), releases: [], calls: [], gpuLocked: null, pricesDown: false, bookGpu: null, bookDown: false, bookOther: false, chargeCap: null, lostSettles: 0, answerCharge: null };
     if (!billingServer) {
         billingServer = http.createServer((req, res) => {
             const state = billingState;
@@ -59,17 +59,29 @@ async function fakeBilling({ balance = 10_000_000_000n } = {}) {
                     if (!hold) return send(404, { code: 'billing.hold_not_found' });
                     const perM = body.retail.nano_usd_per_m || {};
                     const part = (n, r) => { const x = BigInt(n || 0) * BigInt(r || 0); return x === 0n ? 0n : (x % 1000000n === 0n ? x / 1000000n : x / 1000000n + 1n); };
-                    const charge = part(body.usage.input_tokens, perM.input) + part(body.usage.output_tokens, perM.output) + BigInt(body.retail.per_request_nano_usd || 0);
+                    let charge = part(body.usage.input_tokens, perM.input) + part(body.usage.output_tokens, perM.output) + BigInt(body.retail.per_request_nano_usd || 0);
+                    // Billing may charge less than asked (its own price book); chargeCap stands in for that.
+                    if (state.chargeCap != null && charge > BigInt(state.chargeCap)) charge = BigInt(state.chargeCap);
                     const out = { charge_nano_usd: String(charge), released_nano_usd: String(BigInt(hold.held) - charge), journal_id: 'txn_1', shortfall_nano_usd: '0' };
                     state.settlements.set(body.idempotency_key, out);
                     hold.status = 'settled';
                     state.held -= BigInt(hold.held);
                     state.balance -= charge;
+                    // Billing settled, but its answer never reached AI (a 5xx or a timeout after the commit).
+                    if (state.lostSettles > 0) { state.lostSettles--; return send(503, { code: 'billing.unavailable' }); }
+                    // An answer whose charge AI cannot store (answerCharge stands in for a broken or foreign one).
+                    if (state.answerCharge != null) return send(201, { ...out, charge_nano_usd: state.answerCharge });
                     return send(201, out);
                 }
                 // Billing's price book (12-08): one person's prices, the GPU margin locked as the test says.
                 m = /^\/internal\/credits\/prices\/([^/]+)$/.exec(path);
+                if (m && state.pricesDown) return send(503, { code: 'billing.unavailable' });
                 if (m) return send(200, { subject: decodeURIComponent(m[1]), prices: state.gpuLocked == null ? [] : [{ item: 'ai.gpu', kind: 'margin_percent', value: String(state.gpuLocked) }] });
+                // The public price list: the book's current rows (ai.gpu only when the test sets it).
+                if (path === '/api/v1/prices' && state.bookDown) return send(503, { code: 'billing.unavailable' });
+                if (path === '/api/v1/prices' && state.bookOther) return send(200, { prices: [{ item: 'ai.gpu', kind: 'margin_percent', value: String(state.bookGpu) }] });
+                // A number or a string goes out as Billing writes it, a string; any other value (an array) as it is.
+                if (path === '/api/v1/prices') return send(200, { current: state.bookGpu == null ? [] : [{ item: 'ai.gpu', kind: 'margin_percent', unit: null, value: typeof state.bookGpu === 'number' || typeof state.bookGpu === 'string' ? String(state.bookGpu) : state.bookGpu }] });
                 m = /^\/internal\/credits\/holds\/([^/]+)\/release$/.exec(path);
                 if (m) {
                     const id = decodeURIComponent(m[1]);
@@ -171,7 +183,7 @@ t.test('the two owner inputs are marked for Setup: key and cap, group gpus, need
 t.test('off without a GPU key or a cap, with a plain reason; nothing is rented', async () => {
     const h = await plainHarness();
     try {
-        const st = h.ownEndpoints.status();
+        const st = await h.ownEndpoints.status();
         assert.strictEqual(st.enabled, false);
         assert.match(st.reason, /GPU provider key/);
         const pub = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
@@ -185,7 +197,7 @@ t.test('off without a GPU key or a cap, with a plain reason; nothing is rented',
         assert.match(r.text, /GPU provider key/);
         // a key but no cap: still off, and it says which one is missing
         await setGpus(h, { cap: '0' });
-        const noCap = h.ownEndpoints.status();
+        const noCap = await h.ownEndpoints.status();
         assert.strictEqual(noCap.enabled, false);
         assert.match(noCap.reason, /monthly GPU cap/);
     } finally { await h.stop(); }
@@ -195,13 +207,216 @@ t.test('off when pay-as-you-go is not on, even with a key and a cap', async () =
     const h = await plainHarness();
     try {
         await setGpus(h);
-        const st = h.ownEndpoints.status();
+        const st = await h.ownEndpoints.status();
         assert.strictEqual(st.enabled, false);
         assert.match(st.reason, /Pay-as-you-go is not on/);
         const r = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
         assert.strictEqual(r.status, 409);
         assert.match(r.text, /Pay-as-you-go is not on/);
     } finally { await h.stop(); }
+});
+
+t.test('the public status carries the GPU policy in force: quotes only or renting, and the monthly cap', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        const none = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(none.body.monthly_cap_nano, null, 'no cap set reads as no cap, never as a number');
+        await setGpus(h, { cap: '50000000000' });
+        const renting = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(renting.body.enabled, true, renting.text);
+        assert.strictEqual(renting.body.quote_only, false, 'renting');
+        assert.strictEqual(renting.body.monthly_cap_nano, '50000000000', 'the cap, exact, as nano-USD text');
+        // The owner switches rentals to quotes only: the status says so in words, and a start is refused before any GPU or hold.
+        await h.settings.gpus.store.apply({ dry_run: true }, { merge: true, actor: OWNER, reason: 'the test' });
+        const quotes = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(quotes.body.enabled, false);
+        assert.strictEqual(quotes.body.quote_only, true);
+        assert.strictEqual(quotes.body.monthly_cap_nano, '50000000000');
+        assert.match(quotes.body.reason, /quotes only/, 'a plain reason, not an empty one');
+        const r = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        assert.strictEqual(r.status, 409);
+        assert.match(r.text, /quotes only/);
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
+        // The status reads the price book's ai.gpu margin; beside that read, Billing saw nothing: no hold, no money moved.
+        assert.strictEqual(billing.calls.filter((c) => c.path !== '/api/v1/prices').length, 0, 'no hold was taken');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('switched to quotes only, or the cap lowered, while a start waits: nothing is rented and the hold goes back', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    let during = null;   // what the owner does while the start waits: on the offer search, or on the Billing hold
+    currentFetch = async (url, opts) => {
+        const u = String(url);
+        const at = u.includes('/api/v0/bundles') ? 'search' : (u.startsWith(billing.url) && /\/internal\/credits\/holds$/.test(new URL(u).pathname) ? 'hold' : null);
+        if (during && at === during.at) { const act = during.act; during = null; await act(); }
+        return m.fetchImpl(url, opts);
+    };
+    const quotesOnly = () => h.settings.gpus.store.apply({ dry_run: true }, { merge: true, actor: OWNER, reason: 'the test' });
+    const renting = () => h.settings.gpus.store.apply({ dry_run: false }, { merge: true, actor: OWNER, reason: 'the test' });
+    const startOne = async () => {
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        assert.strictEqual(created.status, 201, created.text);
+        await h.ownEndpoints.tick();
+        return h.ownEndpoints.get(PERSON, created.body.endpoint.id);
+    };
+    try {
+        await setGpus(h, { cap: '50000000000' });
+        // 1. the switch flips while the offers are searched: refused before any hold
+        during = { at: 'search', act: quotesOnly };
+        let ep = await startOne();
+        assert.strictEqual(ep.status, 'refused');
+        assert.match(String(ep.error), /quote-only/);
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 0, 'no hold was taken');
+
+        // 2. the switch flips while the hold is taken: refused, and the hold is released
+        await renting();
+        during = { at: 'hold', act: quotesOnly };
+        ep = await startOne();
+        assert.strictEqual(ep.status, 'refused');
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
+        assert.strictEqual(billing.holds.size, 1, 'the hold was taken');
+        assert.deepStrictEqual([...billing.holds.values()].map((x) => x.status), ['released'], 'and given back');
+        assert.strictEqual(billing.held, 0n);
+
+        // 3. the cap is lowered while the hold is taken: refused, and the hold is released
+        await renting();
+        during = { at: 'hold', act: () => h.settings.gpus.store.apply({ monthly_cap: 1000000 }, { merge: true, actor: OWNER, reason: 'the test' }) };
+        ep = await startOne();
+        assert.strictEqual(ep.status, 'refused');
+        assert.match(String(ep.error), /cap/);
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented past the lowered cap');
+        assert.ok([...billing.holds.values()].every((x) => x.status === 'released'), 'every hold was given back');
+        assert.strictEqual(billing.held, 0n);
+    } finally { currentFetch = m.fetchImpl; await h.stop(); await billing.close(); }
+});
+
+t.test('policy-change-before-paid-handoff: switched to quotes only, off, or the cap lowered while the audit is written, nothing is rented', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    // The owner acts during the last writes before the marketplace is paid: the row and the hold already exist.
+    const realAudit = h.registry.audit;
+    let during = null;   // { action, act }
+    h.registry.audit = async (actor, action, ...rest) => {
+        const out = await realAudit(actor, action, ...rest);
+        if (during && action === during.action) { const act = during.act; during = null; await act(); }
+        return out;
+    };
+    const apply = (values) => h.settings.gpus.store.apply(values, { merge: true, actor: OWNER, reason: 'the test' });
+    const startOne = async () => {
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        assert.strictEqual(created.status, 201, created.text);
+        await h.ownEndpoints.tick();
+        return h.ownEndpoints.get(PERSON, created.body.endpoint.id);
+    };
+    const refusedCleanly = async (ep, label, pattern) => {
+        assert.strictEqual(during, null, label + ': the owner did act');
+        assert.strictEqual(ep.status, 'refused', label);
+        assert.match(String(ep.error), pattern, label);
+        assert.strictEqual(m.api.calls.create.length, 0, label + ': nothing was rented');
+        assert.ok(billing.holds.size >= 1, label + ': the hold had been taken');
+        assert.ok([...billing.holds.values()].every((x) => x.status === 'released'), label + ': every hold was given back');
+        assert.strictEqual(billing.held, 0n, label);
+        const live = await h.db.prepare("SELECT id FROM gpu_instances WHERE status IN ('starting', 'running', 'stopping')").all();
+        assert.strictEqual(live.length, 0, label + ': the reservation row was given back');
+        assert.strictEqual((await h.gpus.moneySummary()).reserved_nano, 0n, label + ': nothing is reserved against the month');
+    };
+    try {
+        await setGpus(h, { cap: '50000000000' });
+        // 1. quotes only, flipped on the last audit write before the marketplace call
+        during = { action: 'gpu.instance.requested', act: () => apply({ dry_run: true }) };
+        await refusedCleanly(await startOne(), 'quotes only', /quote-only/);
+
+        // 2. the cap lowered below the reservation on the placement write
+        await apply({ dry_run: false });
+        during = { action: 'gpu.placement', act: () => apply({ monthly_cap: 1000000 }) };
+        await refusedCleanly(await startOne(), 'cap lowered', /cap/);
+
+        // 3. the cap taken away altogether (rentals off) on the last write
+        await apply({ monthly_cap: 50000000000 });
+        during = { action: 'gpu.instance.requested', act: () => apply({ monthly_cap: 0 }) };
+        await refusedCleanly(await startOne(), 'rentals off', /cap/);
+
+        // and with nothing changed the same start still rents
+        await apply({ monthly_cap: 50000000000 });
+        const ok = await startOne();
+        assert.strictEqual(ok.status, 'starting', String(ok.error));
+        assert.strictEqual(m.api.calls.create.length, 1, 'an unchanged policy still rents');
+    } finally { h.registry.audit = realAudit; await h.stop(); await billing.close(); }
+});
+
+t.test('policy-change-during-final-budget-read: switched to quotes only or the cap lowered while the last budget summary is read, nothing is rented', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    // Armed once the last audit before the marketplace call is written, the owner acts while the final
+    // confirmation reads the month's reservations under the budget lock (the row and the hold already exist).
+    const realAudit = h.registry.audit;
+    const realTx = h.db.tx;
+    let pending = null;   // the act, waiting for the last audit
+    let armed = null;     // the act, waiting for the final budget read
+    h.registry.audit = async (actor, action, ...rest) => {
+        const out = await realAudit(actor, action, ...rest);
+        if (pending && action === 'gpu.instance.requested') { armed = pending; pending = null; }
+        return out;
+    };
+    h.db.tx = (fn, opts) => realTx((tdb) => {
+        const wrapped = Object.create(tdb);
+        wrapped.prepare = (text) => {
+            const st = tdb.prepare(text);
+            if (!/^SELECT \* FROM gpu_instances WHERE status IN/.test(text)) return st;
+            const reading = Object.create(st);
+            reading.all = async (...args) => {
+                const rows = await st.all(...args);
+                if (armed) { const act = armed; armed = null; await act(); }
+                return rows;
+            };
+            return reading;
+        };
+        return fn(wrapped);
+    }, opts);
+    const apply = (values) => h.settings.gpus.store.apply(values, { merge: true, actor: OWNER, reason: 'the test' });
+    const startOne = async () => {
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        assert.strictEqual(created.status, 201, created.text);
+        await h.ownEndpoints.tick();
+        return h.ownEndpoints.get(PERSON, created.body.endpoint.id);
+    };
+    const refusedCleanly = async (ep, label, pattern) => {
+        assert.strictEqual(pending, null, label + ': the last audit was written');
+        assert.strictEqual(armed, null, label + ': the owner acted during the final budget read');
+        assert.strictEqual(ep.status, 'refused', label);
+        assert.match(String(ep.error), pattern, label);
+        assert.strictEqual(m.api.calls.create.length, 0, label + ': nothing was rented');
+        assert.ok(billing.holds.size >= 1, label + ': the hold had been taken');
+        assert.ok([...billing.holds.values()].every((x) => x.status === 'released'), label + ': every hold was given back');
+        assert.strictEqual(billing.held, 0n, label);
+        const live = await h.db.prepare("SELECT id FROM gpu_instances WHERE status IN ('starting', 'running', 'stopping')").all();
+        assert.strictEqual(live.length, 0, label + ': the reservation row was given back');
+        assert.strictEqual((await h.gpus.moneySummary()).reserved_nano, 0n, label + ': nothing is reserved against the month');
+    };
+    try {
+        await setGpus(h, { cap: '50000000000' });
+        // 1. quotes only, switched while the final budget summary is read
+        pending = () => apply({ dry_run: true });
+        await refusedCleanly(await startOne(), 'quotes only', /quote-only/);
+
+        // 2. the cap lowered below the reservation while the final budget summary is read
+        await apply({ dry_run: false });
+        pending = () => apply({ monthly_cap: 1000000 });
+        await refusedCleanly(await startOne(), 'cap lowered', /cap/);
+
+        // and with nothing changed the same start still rents
+        await apply({ monthly_cap: 50000000000 });
+        const ok = await startOne();
+        assert.strictEqual(ok.status, 'starting', String(ok.error));
+        assert.strictEqual(m.api.calls.create.length, 1, 'an unchanged policy still rents');
+    } finally { h.registry.audit = realAudit; h.db.tx = realTx; await h.stop(); await billing.close(); }
 });
 
 t.test('a person starts a private endpoint: the hold is taken first, the rent is never an offer, and the proxy answers', async () => {
@@ -360,6 +575,100 @@ t.test('the owner margin (ai.gpus markup_percent 5): the hold and the charge are
     } finally { await h.stop(); await billing.close(); }
 });
 
+t.test('when Billing charges less than AI asked, the rent keeps Billing\'s charge', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        const ep = created.body.endpoint;
+        await h.ownEndpoints.tick();
+        now += 60_000;
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).status, 'running');
+        billing.chargeCap = '1234';
+        now += 61_000;
+        await h.gpus.tick();
+        const cur = await h.ownEndpoints.get(PERSON, ep.id);
+        assert.strictEqual(cur.status, 'stopped');
+        const settle = billing.calls.find((c) => /\/settle$/.test(c.path));
+        assert.ok(settle, 'the hold was settled');
+        const spent = BigInt((await h.db.prepare('SELECT spent_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(ep.id)).spent_nano);
+        assert.ok(spent > 1234n, 'AI asked for more than Billing charged');
+        const settled = [...billing.settlements.values()][0];
+        assert.strictEqual(settled.charge_nano_usd, '1234');
+        const row = await h.db.prepare('SELECT charged_nano FROM own_endpoints WHERE id = ?').get(ep.id);
+        assert.strictEqual(String(row.charged_nano), '1234', 'the rent records what Billing really charged');
+        assert.strictEqual(cur.charged_nano, '1234', 'and the person sees the same figure');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('a settle whose answer was lost keeps Billing\'s charge once the queued retry is answered', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await h.db.prepare('DELETE FROM credit_settle_queue').run();
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        const ep = created.body.endpoint;
+        await h.ownEndpoints.tick();
+        now += 60_000;
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).status, 'running');
+        billing.chargeCap = '1234';
+        billing.lostSettles = 1;
+        now += 61_000;
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).status, 'stopped');
+        const queued = await h.credits.pendingSettlements();
+        assert.ok(queued.some((q) => q.id === 'gpu-settle:' + ep.id && q.status === 'queued'), 'the lost settle is queued for a retry');
+        now += 10 * 60_000;
+        const out = await h.credits.drainSettlements({ force: true });
+        assert.strictEqual(out.sent, 1, JSON.stringify(out));
+        assert.strictEqual([...billing.settlements.values()][0].charge_nano_usd, '1234', 'Billing collected 1234 once');
+        const row = await h.db.prepare('SELECT charged_nano FROM own_endpoints WHERE id = ?').get(ep.id);
+        assert.strictEqual(String(row.charged_nano), '1234', 'the rent records what the retried settle says Billing charged');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).charged_nano, '1234', 'and the person sees the same figure');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('a settle answer whose charge does not fit the row still marks the rent settled, and the settle is not sent again', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await h.db.prepare('DELETE FROM credit_settle_queue').run();
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        const ep = created.body.endpoint;
+        await h.ownEndpoints.tick();
+        now += 60_000;
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).status, 'running');
+        // 19 digits, so it looks like a figure, but above what the bigint column holds.
+        billing.answerCharge = '9300000000000000000';
+        now += 61_000;
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).status, 'stopped');
+        const row = await h.db.prepare('SELECT charged_nano, billing_settled_at FROM own_endpoints WHERE id = ?').get(ep.id);
+        assert.ok(row.billing_settled_at, 'the rent is marked settled');
+        const spent = BigInt((await h.db.prepare('SELECT spent_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(ep.id)).spent_nano);
+        assert.strictEqual(String(row.charged_nano), String(spent), 'it keeps AI\'s own figure (no margin in this test)');
+        const sends = () => billing.calls.filter((c) => /\/settle$/.test(c.path)).length;
+        assert.strictEqual(sends(), 1);
+        now += 30_000;
+        await h.ownEndpoints.tick();
+        await h.ownEndpoints.tick();
+        assert.strictEqual(sends(), 1, 'the next ticks do not send the settle again');
+        assert.deepStrictEqual(await h.credits.pendingSettlements(), [], 'nothing was queued');
+    } finally { await h.stop(); await billing.close(); }
+});
+
 t.test('a person whose GPU margin is locked lower pays that one (Billing\'s price book, 12-08)', async () => {
     const billing = await fakeBilling();
     billing.gpuLocked = 2;
@@ -378,6 +687,230 @@ t.test('a person whose GPU margin is locked lower pays that one (Billing\'s pric
         assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 102n + 99n) / 100n), 'the hold is the cost +2 %, not +5 %');
         assert.strictEqual((await h.ownEndpoints.get(PERSON, created.body.endpoint.id)).markup_percent, 2);
         assert.ok(billing.calls.some((c) => c.path === `/internal/credits/prices/${PERSON}`), 'Billing was asked for the person\'s prices');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+/** A fresh boot (the person's prices and the book are cached five minutes), margin 5 %, and one rent ticked. */
+async function rentAtFive(billing) {
+    const m = marketplace(billing);
+    now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    await setGpus(h, { cap: '50000000000', idle: 1 });
+    await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+    const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+    assert.strictEqual(created.status, 201, created.text);
+    await h.ownEndpoints.tick();
+    return { h, m, id: created.body.endpoint.id };
+}
+
+t.test('the setting is above the price book\'s ai.gpu margin: the hold is the book\'s margin, the one the status shows', async () => {
+    const billing = await fakeBilling();
+    billing.bookGpu = 3;
+    const { h, id } = await rentAtFive(billing);
+    try {
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(id);
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.ok(hold, 'the rent took its hold');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 103n + 99n) / 100n), 'the hold is the cost +3 % (the book), not +5 % (the setting)');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).markup_percent, 3, 'the rent keeps 3 %, so the settle charges 3 %');
+        const pub = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(pub.body.markup_percent, 3, 'the status shows the margin the rent is charged');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('a person\'s locked GPU margin above the book\'s: the hold still keeps to the book', async () => {
+    const billing = await fakeBilling();
+    billing.gpuLocked = 4;
+    billing.bookGpu = 3;
+    const { h, id } = await rentAtFive(billing);
+    try {
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(id);
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 103n + 99n) / 100n), 'the cost +3 %, not the locked +4 %');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).markup_percent, 3);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('the book\'s ai.gpu row turns unreadable after a good 3 %: a locked 4 % is still held at the last confirmed 3 %', async () => {
+    const billing = await fakeBilling();
+    billing.gpuLocked = 4;
+    billing.bookGpu = 3;
+    const m = marketplace(billing);
+    now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+        const pub = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(pub.body.markup_percent, 3, 'the book\'s 3 % was read well');
+        billing.bookGpu = 'n/a';
+        now += 6 * 60 * 1000;   // past the book's five minutes, so the rent reads the unreadable row
+        const reads = billing.calls.filter((c) => c.path === '/api/v1/prices').length;
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        await h.ownEndpoints.tick();
+        assert.ok(billing.calls.filter((c) => c.path === '/api/v1/prices').length > reads, 'the newer book was read');
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(created.body.endpoint.id);
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.ok(hold, 'the rent took its hold');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 103n + 99n) / 100n), 'the cost +3 %, not the locked +4 %');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, created.body.endpoint.id)).markup_percent, 3);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('the book\'s ai.gpu value turns into the JSON array [7] after a good 3 %: a locked 4 % is still held at 3 %, not lifted to 4 %', async () => {
+    const billing = await fakeBilling();
+    billing.gpuLocked = 4;
+    billing.bookGpu = 3;
+    const m = marketplace(billing);
+    now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+        const pub = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(pub.body.markup_percent, 3, 'the book\'s 3 % was read well');
+        billing.bookGpu = [7];   // Number([7]) is 7: the value must be read as unreadable, not as 7 %
+        now += 6 * 60 * 1000;   // past the book's five minutes, so the rent reads the unreadable row
+        const reads = billing.calls.filter((c) => c.path === '/api/v1/prices').length;
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        await h.ownEndpoints.tick();
+        assert.ok(billing.calls.filter((c) => c.path === '/api/v1/prices').length > reads, 'the newer book was read');
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(created.body.endpoint.id);
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.ok(hold, 'the rent took its hold');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 103n + 99n) / 100n), 'the cost +3 %, not the locked +4 %');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, created.body.endpoint.id)).markup_percent, 3);
+        const after = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(after.body.markup_percent, 3, 'the status after the refresh still shows 3 %, not the setting\'s 5 %');
+        assert.strictEqual(after.body.markup_checked, true);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('the book never read and no locked margin: no hold and no rent at a margin nobody confirmed', async () => {
+    const billing = await fakeBilling();
+    billing.bookDown = true;
+    billing.bookGpu = 3;
+    const { h, m, id } = await rentAtFive(billing);
+    try {
+        assert.ok(billing.calls.some((c) => c.path === '/api/v1/prices'), 'the price list was asked');
+        assert.ok(!billing.calls.some((c) => c.path === '/internal/credits/holds'), 'no hold at the unchecked +5 %');
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
+        const cur = await h.ownEndpoints.get(PERSON, id);
+        assert.strictEqual(cur.status, 'refused');
+        assert.match(String(cur.error || ''), /prices could not be read/i);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('the book never read but the person\'s locked margin is: the rent goes ahead at the locked margin', async () => {
+    const billing = await fakeBilling();
+    billing.bookDown = true;
+    billing.gpuLocked = 2;
+    const { h, id } = await rentAtFive(billing);
+    try {
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(id);
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.ok(hold, 'Billing confirmed this person\'s margin, so the hold is taken');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 102n + 99n) / 100n));
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('a person\'s prices cannot be read: the hold still takes no more than the price book\'s current GPU margin', async () => {
+    const billing = await fakeBilling();
+    billing.pricesDown = true;
+    billing.bookGpu = 3;
+    const m = marketplace(billing);
+    now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        await h.ownEndpoints.tick();
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(created.body.endpoint.id);
+        assert.ok(billing.calls.some((c) => c.path === `/internal/credits/prices/${PERSON}`), 'Billing was asked for the person\'s prices first');
+        assert.ok(billing.calls.some((c) => c.path === '/api/v1/prices'), 'then the public price list');
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 103n + 99n) / 100n), 'the hold is the cost +3 % (the book), not +5 % (the setting)');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, created.body.endpoint.id)).markup_percent, 3, 'the rent keeps the book\'s 3 %');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('the price list read well once, then Billing answers 503: the hold keeps to the last book read, not the setting', async () => {
+    const billing = await fakeBilling();
+    billing.pricesDown = true;
+    billing.bookGpu = 3;
+    const m = marketplace(billing);
+    now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+        const first = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(first.status, 201, first.text);
+        await h.ownEndpoints.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, first.body.endpoint.id)).markup_percent, 3, 'the first rent read the book: +3 %');
+
+        // Past the book's five minutes, Billing's price list fails too; a second person starts a rent.
+        billing.bookDown = true;
+        now += 6 * 60 * 1000;
+        const other = 'usr_01JAB2C3D4E5F6G7H8J9K0MNP8';
+        const second = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(other), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(second.status, 201, second.text);
+        const before = billing.calls.length;
+        await h.ownEndpoints.tick();
+        assert.ok(billing.calls.slice(before).some((c) => c.path === '/api/v1/prices'), 'the book was asked again and failed');
+        const hold = billing.calls.slice(before).find((c) => c.path === '/internal/credits/holds');
+        assert.ok(hold, 'the rent still takes its hold');
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(second.body.endpoint.id);
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 103n + 99n) / 100n), 'the hold is the cost +3 % (the last book read), not +5 %');
+        assert.strictEqual((await h.ownEndpoints.get(other, second.body.endpoint.id)).markup_percent, 3);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('neither the person\'s prices nor the price list can be read, the setting above nothing confirmed: no hold, no rent', async () => {
+    const billing = await fakeBilling();
+    billing.pricesDown = true;
+    billing.bookDown = true;
+    billing.bookGpu = 3;
+    const m = marketplace(billing);
+    now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        await h.ownEndpoints.tick();
+        assert.ok(billing.calls.some((c) => c.path === '/api/v1/prices'), 'the price list was asked');
+        assert.ok(!billing.calls.some((c) => c.path === '/internal/credits/holds'), 'no hold at a margin nobody confirmed');
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
+        const cur = await h.ownEndpoints.get(PERSON, created.body.endpoint.id);
+        assert.strictEqual(cur.status, 'refused');
+        assert.match(String(cur.error || ''), /prices could not be read/i);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('the price list answers 200 with something other than the book: read as unreadable, not as an empty book; no hold above it', async () => {
+    const billing = await fakeBilling();
+    billing.pricesDown = true;
+    billing.bookOther = true;
+    billing.bookGpu = 3;
+    const m = marketplace(billing);
+    now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        await h.ownEndpoints.tick();
+        assert.ok(billing.calls.some((c) => c.path === '/api/v1/prices'), 'the price list was asked');
+        assert.ok(!billing.calls.some((c) => c.path === '/internal/credits/holds'), 'no hold at the unchecked +5 %');
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, created.body.endpoint.id)).status, 'refused');
     } finally { await h.stop(); await billing.close(); }
 });
 

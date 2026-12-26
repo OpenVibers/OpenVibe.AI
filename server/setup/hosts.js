@@ -296,7 +296,9 @@ const ACCOUNTS = Object.freeze([
         id: 'vertex', name: 'Vertex AI (Google Cloud)', group: 'ai-providers',
         keys_page: 'https://console.cloud.google.com/iam-admin/serviceaccounts',
         keys_how: 'Create a service account in a Google Cloud project, give it the Vertex AI User role, and create a JSON key for it.',
-        unlocks: 'Lets AI answer with Vertex AI models. Without a working service account, project and region, Vertex AI is skipped and its requests go to the next provider.',
+        // Plan item 36: only Setup's Test reads this account today; no provider adapter signs a call with it. The line says
+        // so, so a healthy test is never read as Vertex answering, or as a spend cap in AI covering it.
+        unlocks: 'Keeps a Vertex AI service account, project and region, and Test checks that they work. No AI provider answers with this account yet, so no spend cap in AI covers it. Set any limit on the Google Cloud project.',
         parts: [
             { key: 'project', title: 'Google Cloud project id', description: 'The id of the Google Cloud project the service account belongs to, as the console shows it (the project id, not the project name).' },
             { key: 'region', title: 'Vertex AI region', description: 'The region the models are served from, as Vertex names it (for example us-central1). A region may serve a model another does not.' },
@@ -304,6 +306,10 @@ const ACCOUNTS = Object.freeze([
         // 12-10 (Codex on the real project): the v1 project path answers 404; the publisher list is v1beta1, read with the
         // project as the quota project (x-goog-user-project), and two models are enough to prove the key.
         test: { url: 'https://{region}-aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=2', auth: 'google-jwt', quota_project: true, name: 'Vertex AI', list: 'publisher models', list_path: 'publisherModels' },
+        // The address an AI provider that sends Vertex AI calls has (us-central1-aiplatform.googleapis.com and the
+        // global one). With none, a spend cap in AI never holds this account (plan item 36): setup/account-caps.js.
+        provider_hosts: ['aiplatform.googleapis.com'],
+        billed_by: 'the Google Cloud project',
         price: null,
     },
 ]);

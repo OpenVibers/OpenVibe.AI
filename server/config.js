@@ -109,6 +109,10 @@ function load(env = process.env) {
         trafficShare: {
             k: Math.max(20, int(env.AI_TRAFFIC_SHARE_K, 20)),
         },
+        // The largest JSON answer a public read sends (plan 238, server/transfer-limit.js): 8 MiB, never under 1 KiB.
+        publicReads: {
+            maxAnswerBytes: Math.max(1024, int(env.AI_PUBLIC_MAX_ANSWER_BYTES, 8 * 1024 * 1024)),
+        },
 
         // PostgreSQL (ADR-035): DATABASE_URL serves (PgBouncer), DATABASE_DIRECT_URL migrates (owner role).
         db: { url: env.DATABASE_URL || '', directUrl: env.DATABASE_DIRECT_URL || '' },
@@ -277,6 +281,10 @@ function load(env = process.env) {
             // In tests the wait caps at 2 s, not 20 s: queued local work still gets its turn (holders in tests run
             // hundreds of ms), but a stuck slot cannot stall a whole file for twenty seconds.
             waitMs: Math.max(0, int(env.AI_LOCAL_LLM_WAIT_MS, nodeEnv === 'test' ? 2000 : 20000)),
+            // One shared service across apps (plan new 243, server/budget/local-share.js): seconds of local model time per
+            // caller per window, e.g. `search=600,live=120,*=300`. Empty (the default) budgets nobody.
+            callerBudgets: String(env.AI_LOCAL_LLM_CALLER_BUDGETS || '').trim(),
+            budgetWindowSeconds: Math.max(1, int(env.AI_LOCAL_LLM_BUDGET_WINDOW_S, 3600)),
             // The same model on a Link machine (plan §AD.23 step 2, server/providers/machine-backed.js): a Bot machine
             // (dev_…), its owner (usr_…) and the model's name there (an Ollama tag, e.g. qwen2.5:1.5b). Unset: the host.
             machine: String(env.AI_LOCAL_LLM_MACHINE || '').trim(),
@@ -399,6 +407,10 @@ function load(env = process.env) {
         // Let routes fall back to the deterministic stub when every real provider fails.
         // Off in production: synthetic output must never stand in for a real answer there.
         stubFallback: bool(env.AI_STUB_FALLBACK, !isProduction),
+        // Plan 210: a search's write step (the sourced answer, the structured fill, research's report) whose pinned
+        // route model cannot answer asks the route's other models once, within the pin's price (4x its output price,
+        // at least $2/Mtok). Off by default: with it off a pin that fails fails the step, as before.
+        searchPinFallback: bool(env.AI_SEARCH_PIN_FALLBACK, false),
         // Live speech streaming (Review 5): default off; AI_AUDIO_STREAM=1 enables /v1/audio/stream.
         audioStreamEnabled: bool(env.AI_AUDIO_STREAM, false),
 
@@ -734,6 +746,8 @@ function load(env = process.env) {
             baseDelayMs: Math.max(100, Math.min(3600000, int(env.AI_WEBHOOK_BASE_DELAY_MS, 10000))),
             maxDelayMs: Math.max(1000, Math.min(86400000, int(env.AI_WEBHOOK_MAX_DELAY_MS, 3600000))),
             tickMs: Math.max(250, Math.min(60000, int(env.AI_WEBHOOK_TICK_MS, 1000))),
+            // find.feed.new|changed|ending (plan new 91): offered to receivers and sent only with Find feeds on.
+            findFeeds: bool(env.AI_FIND_FEEDS, false),
         },
 
         // ── Tier budgets (T6 step 8, server/govern.js): openvibe-sdk/govern in Valkey, off unless AI_GOVERN_TIERS=1.

@@ -10,7 +10,13 @@ const poolSeed = require('../providers/pool-seed');
 const gpuCatalog = require('../gpu/catalog');
 const { tokenCosts } = require('../gpu/token-cost');
 const aliasPlan = require('../routing/alias-plan');
+const modelsPage = require('../console/models-page');
+const { capCoverage, countKinds } = require('../budget/cap-coverage');
+const setupCaps = require('../setup/caps');
+const vaultKeys = require('../vault');
 const usageSamples = require('../usage-samples');
+const { ACCOUNTS } = require('../setup/hosts');
+const { readAccountCap } = require('../setup/account-caps');
 
 /** Read-only JSON read models for Exchange's owner console. Every query is bounded and the query module redacts runs. */
 /** A provider key a credit record may name: Anthropic, OpenAI or any catalogued or registered provider (a lowercase key). */
@@ -88,6 +94,24 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
             res.status(status).json({ error: 'AI admin data is unavailable.', code: (err && err.code) || 'ai.internal' });
         }
     });
+    // The shared local model per caller (plan new 243): calls, seconds and refusals since the start, this window's
+    // seconds against each budget (AI_LOCAL_LLM_CALLER_BUDGETS). Callers are service ids, `app`, `person` or `other`.
+    // Every caller's budget is the owner's to see: only Exchange, naming the owner it verified, reads it; another
+    // service holding ai.usage.read is refused (review of #1039, point 1).
+    const localModelOwner = (req, res, next) => {
+        if (req.principal?.sub !== 'svc:exchange' || req.get('x-ov-role') !== 'owner' || !/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(req.get('x-ov-subject') || '')))
+            return res.status(403).json({ code: 'local_model.owner_only', error: 'Only the owner may read the local model\'s per-caller budgets.' });
+        return next();
+    };
+    r.get('/api/v1/admin/console/local-model', read, localModelOwner, wrap(async () => {
+        // Either local model is the shared one: local2 is budgeted with local. A model is on when its provider is
+        // seeded, which is when its URL is set (server/workflows/seed.js); a Link machine only answers for it.
+        const on = (lc) => Boolean(lc && lc.url);
+        const models = { local: on(config.localLlm) ? 'on' : 'off', local2: on(config.localLlm2) ? 'on' : 'off' };
+        const report = pool && typeof pool.localShareReport === 'function' ? await pool.localShareReport() : null;
+        return { local_model: models.local === 'on' || models.local2 === 'on' ? 'on' : 'off', local_models: models, ...(report || { budgets: 'off', ledger: 'off', window: null,
+            other_callers_budget_seconds: null, counted_since: null, callers: [], totals: { calls: 0, seconds: 0, refused: 0 } }) };
+    }));
     r.get('/api/v1/admin/console/:section', read, wrap(async (req) => {
         const section = req.params.section;
         if (section === 'gpu-policy') return gpuPolicy ? gpuPolicy.read() : { global: null, providers: [] };
@@ -127,6 +151,24 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         if (section === 'models') {
             const provider = typeof req.query.provider === 'string' ? req.query.provider : undefined;
             const providers = await registry.listProviders();
+            // ?per_page= asks for one provider's page (server/console/models-page.js) instead of the whole catalogue:
+            // the page is ranked and cut in the database, so only its rows are read however many models the provider
+            // has; the chips come from counts, and a malformed size is refused.
+            const perPage = modelsPage.perPageOf(req.query.per_page);
+            if (perPage) {
+                const [counts, waitingBy] = await Promise.all([registry.modelCounts(), offerRoutes.pendingProviders()]);
+                const chips = modelsPage.providerChips({ registered: providers.map((p) => p.key), counts, waitingBy });
+                const pick = modelsPage.pickProvider(chips, provider);
+                const q = modelsPage.searchOf(req.query.q);
+                const cut = pick
+                    ? await offerRoutes.page({ provider: pick, q, page: modelsPage.pageOf(req.query.page), perPage, counted: waitingBy !== null })
+                    : { rows: [], total: 0, found: 0, page: 1, pages: 1, provider: null };
+                return { models: cut.rows.map(({ model, pending }) => modelView(model, cut.provider, pending)),
+                    total: cut.total, found: cut.found, page: cut.page, pages: cut.pages, per_page: perPage, q, provider: pick, providers: chips,
+                    // false: some waiting counts could not be read; they are null (unknown), not 0.
+                    pending_known: waitingBy !== null,
+                    sync_log: modelSync && pick ? await modelSync.read(pick) : [] };
+            }
             const pendingBy = await offerRoutes.pendingByModel();
             return { models: (await registry.listModels({ provider })).map(m => modelView(m, providers.find(p => p.key === m.provider_key), offerRoutes.pendingOf(pendingBy, m.provider_key, m.model_key))),
                 provider: provider || null, sync_log: modelSync ? await modelSync.read(provider) : [] };
@@ -192,6 +234,29 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
         // Plan credits (12-13): each provider's monthly plan credit, what it spent this cycle and today, and today's pace.
         if (section === 'credits') return { credits: await ownerConfig.creditStates(),
             providers: (await registry.listProviders()).filter((p) => p.status === 'active').map((p) => ({ key: p.key, display_name: p.display_name || p.key })) };
+        // What each spend cap really holds (plan item 36): read only, it never sets or raises a cap.
+        // A lookup that fails is passed on as null and reported as unavailable, never as an empty list.
+        if (section === 'cap-coverage') {
+            const tryRead = async (fn) => { try { return await fn(); } catch (err) { log.warn(`[console-json] cap-coverage: a lookup failed (${err && err.code || 'ai.internal'})`); return null; } };
+            const providers = await tryRead(() => registry.listProviders());
+            const providerCaps = await tryRead(() => ownerConfig.getCaps());
+            // The spend each provider cap is checked against (owner-config spendFor, what capHit reads).
+            const providerSpend = {};
+            for (const c of providerCaps || []) providerSpend[c.provider_key] = await tryRead(() => ownerConfig.spendFor(c.provider_key));
+            // The key each provider would really send, as the router finds it (util.providerSecret): its own vault entry
+            // when that is open in this process (a locked or missing one is not), else secret_ref. Yes/no only, never a value.
+            const credentials = providers ? await tryRead(async () => Object.fromEntries(providers.map((p) =>
+                [p.key, { own: Boolean(vaultKeys.get(p.key)), sent: Boolean(providerSecret(p, env)) }]))) : null;
+            const routeCaps = await tryRead(() => db.prepare('SELECT task_kind, monthly_cap_usd FROM task_kind_caps').all());
+            const routes = await tryRead(() => registry.listRoutes());
+            // Each Setup cap's count is read with check()'s own query, one task kind at a time, so one failure stays its own.
+            const now = clock.now();
+            const kindCounts = {};
+            for (const kind of countKinds({ routeCaps })) kindCounts[kind] = await tryRead(() => setupCaps.kindSpend({ db, kind, now }));
+            return capCoverage({ providers, providerCaps, providerSpend, credentials, routeCaps, routes, kindCounts,
+                routeSpend: await tryRead(() => setupCaps.spendByRouteKey({ db, now })),
+                aliasHistory: await tryRead(() => setupCaps.aliasPairs({ db })) });
+        }
         if (section === 'owner-inference') {
             const providers = await registry.listProviders();
             const caps = await ownerConfig.getCaps();
@@ -213,6 +278,11 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
                 pricebook: { confirmed: await ownerConfig.confirmedPrices() },
                 prices, caps, routing: await ownerConfig.getRouting(), economy: await ownerConfig.getEconomy(),
                 costs_24h: await ownerConfig.costs('24h'), costs_7d: await ownerConfig.costs('7d'), kinds,
+                // Plan item 36: beside the provider caps, each Setup account (Vertex AI) and whether any spend cap in AI
+                // can hold it at all: the same answer as its Setup test (server/setup/account-caps.js). A failed read is
+                // unknown, never "none".
+                accounts: await Promise.all(ACCOUNTS.map(async (a) => ({ id: a.id, name: a.name,
+                    cap_control: await readAccountCap(a, { listProviders: () => registry.listProviders(), listControls: () => ownerConfig.controls() }) }))),
             };
         }
         throw Object.assign(new Error('no such console section'), { status: 404 });

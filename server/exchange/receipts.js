@@ -124,6 +124,30 @@ function buildReceipt({ run, explain = null, usage = {}, price = null, privacy =
     };
 }
 
+/**
+ * The receipt of a request AI refused before it made a run (status 'refused'): which workflow, the refusal's code and
+ * sentence, and that nothing was called or charged. No run, no offer, no price, never the input. `key` makes the id the
+ * same for the same refused request (a retry with the same idempotency key); without one each refusal has its own.
+ */
+function refusalReceipt({ workflow, version = null, code, detail = null, key = null, createdAt = null }) {
+    const crockford = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+    const id = key
+        ? `rcpt_${[...require('crypto').createHash('sha256').update(String(key)).digest()].slice(0, 26).map((b) => crockford[b % 32]).join('')}`
+        : `rcpt_${require('openvibe-contracts').ids.ulid()}`;
+    return {
+        id, run_id: null, status: 'refused', created_at: createdAt || new Date().toISOString(),
+        workflow: workflow || null, workflow_version: version == null ? null : Number(version),
+        refusal: { code: String(code || 'refused'), detail: detail == null ? null : String(detail).slice(0, 500) },
+        route: { key: null, version: null }, preset: null,
+        offer: { provider: null, model: null, deployment: null, provider_access: null, resolved_model: null, local: false, community: null },
+        price: { in_per_mtok: null, out_per_mtok: null, cached_per_mtok: null, source: null },
+        usage: { tokens_in: 0, tokens_out: 0, tokens_cached: 0, tokens_cache_write: 0, tokens_reasoning: 0 },
+        cost_usd: 0, fee_usd: 0, fee_rate: 0, paid_by: 'nobody', paid_by_detail: 'refused before any provider was called', byok: false,
+        latency_ms: null, ttft_ms: null, why: ['refused before a run was made: no provider was called and nothing was charged'],
+        fallbacks: [], privacy: null, attempts: 0,
+    };
+}
+
 /** The receipt as it travels in a header: the same facts, in fewer bytes. */
 function compact(receipt) {
     if (!receipt) return null;
@@ -156,6 +180,11 @@ function createReceipts({ db, clock = { now: () => Date.now() }, log = console }
     const insert = db.prepare(`INSERT INTO ai_receipts (id, run_id, requester_type, requester_id, owner_type, owner_id, body, created_at)
         VALUES (@id, @run_id, @requester_type, @requester_id, @owner_type, @owner_id, @body, @created_at)
         ON CONFLICT(id) DO UPDATE SET body = excluded.body`);
+    // A refusal receipt is written once and never taken over: its id is derived from the refused request, so a second
+    // writer with the same id must not rewrite it or inherit it under another requester or owner.
+    const insertOnce = db.prepare(`INSERT INTO ai_receipts (id, run_id, requester_type, requester_id, owner_type, owner_id, body, created_at)
+        VALUES (@id, @run_id, @requester_type, @requester_id, @owner_type, @owner_id, @body, @created_at)
+        ON CONFLICT(id) DO NOTHING`);
     const byId = db.prepare('SELECT * FROM ai_receipts WHERE id = ?');
     const byRun = db.prepare('SELECT * FROM ai_receipts WHERE run_id = ?');
     const setRun = db.prepare('UPDATE runs SET receipt_id = ? WHERE id = ?');
@@ -180,6 +209,24 @@ function createReceipts({ db, clock = { now: () => Date.now() }, log = console }
         return receipt;
     }
 
+    /**
+     * Write a refusal receipt (no run) once. The id it answers is only the caller's when the stored row is attributed to
+     * this very requester and owner; a row already held by anyone else answers null, so no caller is ever handed a
+     * receipt that names someone else.
+     */
+    async function recordRefusal(receipt, { requester = null, owner = null } = {}) {
+        if (!receipt || !receipt.id || receipt.run_id) return null;
+        const who = {
+            requester_type: requester ? requester.type : null, requester_id: requester ? requester.id : null,
+            owner_type: owner ? owner.type : null, owner_id: owner ? owner.id : null,
+        };
+        await insertOnce.run({ id: receipt.id, run_id: null, ...who, body: JSON.stringify(receipt), created_at: receipt.created_at || new Date(clock.now()).toISOString() });
+        const row = await byId.get(receipt.id);
+        const same = (a, b) => (a == null ? null : String(a)) === (b == null ? null : String(b));
+        if (!row || row.run_id || !Object.keys(who).every((k) => same(row[k], who[k]))) return null;
+        return receipt;
+    }
+
     async function get(id) {
         const row = await byId.get(String(id || ''));
         return decode(row);
@@ -198,7 +245,7 @@ function createReceipts({ db, clock = { now: () => Date.now() }, log = console }
         return old.length;
     }
 
-    return { record, get, forRun, prune };
+    return { record, recordRefusal, get, forRun, prune };
 }
 
-module.exports = { createReceipts, buildReceipt, compact, receiptId };
+module.exports = { createReceipts, buildReceipt, refusalReceipt, compact, receiptId };
