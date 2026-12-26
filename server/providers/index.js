@@ -560,6 +560,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             return {
                 id: offerId(p.key, model), provider: p.key, model,
                 exactId: artifact ? artifact.id : null,
+                // The declared build: the exact id's level, else metadata.quant, else the price book's
+                // metadata.quantization (server/pricebook/propose.js), so a listed Q4 offer is penalized too.
+                quant: (artifact && artifact.quant) || (row && row.metadata && (row.metadata.quant || row.metadata.quantization)) || null,
+                contextWindow: row && row.context_window != null ? Number(row.context_window) : null,
                 access: modelCatalog.accessOf(p),
                 free: isFreeProvider(p),
                 retail: row ? modelCatalog.retailRate(row, p) : null,
@@ -1582,9 +1586,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // 12-13: a route's named model is the model it wants while some enabled provider serves it. When none does (the
         // retire job took shared/gpt-5-mini on 12-11 17:14 after "You are not allowed to sample from this model", and
         // The Rundown, Space's builder and Wiki writing answered provider.unavailable for a day and a half), the route
-        // falls back to its pool's own models instead of refusing everything.
+        // falls back to its pool's own models instead of refusing everything. A caller whose pinned model was served but
+        // could not answer asks the same way (ctx.pinFallback, plan 210: a search's write step): the pin goes last.
         let pinnedModel = route.constraints && route.constraints.model;
-        if (pinnedModel && !(await pinServed(pinnedModel))) pinnedModel = null;
+        if (pinnedModel && (ctx.pinFallback || !(await pinServed(pinnedModel)))) pinnedModel = null;
         for (const p of await registry.listProviders()) {
             const caps = await offeredCapabilities(p);
             if (p.key === 'stub' || !caps.some(f => features.includes(f))) continue;
@@ -1929,15 +1934,27 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * then fit and cost: a light job takes the cheapest capable model, a heavy one the catalogue's strength
      * tier first. The explain says what the task was and why every candidate is there.
      */
-    /** The price ceiling for a route pinned to a model that is no longer active, or null (see the run). */
-    async function deadPinCeiling(route) {
-        const pin = route && route.constraints && typeof route.constraints.authority === 'string' ? route.constraints.authority : '';
+    /**
+     * The price ceiling for a route pinned to a model that is no longer active, or null (see the run). With live set
+     * (a caller falling back from a pin that is served but did not answer), an active pin prices the fallback too: by
+     * its authority's row, or else by the first enabled provider that lists the named model ($2/Mtok with no price).
+     */
+    async function deadPinCeiling(route, { live = false } = {}) {
+        const c = (route && route.constraints) || {};
+        const pin = typeof c.authority === 'string' ? c.authority : '';
         const at = pin.indexOf(':');
-        if (at < 1) return null;
-        const row = await registry.getModel(pin.slice(0, at), pin.slice(at + 1)).catch(() => null);
-        if (!row || row.status === 'active') return null;
-        const out = Number(row.cost && row.cost.out_per_mtok);
-        return Number.isFinite(out) && out >= 0 ? Math.max(2, out * 4) : null;
+        let row = at > 0 ? await registry.getModel(pin.slice(0, at), pin.slice(at + 1)).catch(() => null) : null;
+        if (!row && live && c.model) {
+            for (const p of await registry.listProviders()) {
+                if (p.status === 'disabled') continue;
+                row = await registry.getModel(p.key, c.model).catch(() => null);
+                if (row) break;
+            }
+        }
+        if (!live && (!row || row.status === 'active')) return null;
+        const out = Number(row && row.cost && row.cost.out_per_mtok);
+        // A live pin with no price on record still bounds its fallback, at the $2/Mtok floor.
+        return Number.isFinite(out) && out >= 0 ? Math.max(2, out * 4) : live ? 2 : null;
     }
 
     async function rankCandidates({ list, explain, task, route = null, warmProvider = null, preferred = null, ceiling = null, tierFirst = null, keepOrder = false, policy = null }) {
@@ -2664,8 +2681,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // them, and the fallback for background.creative took Claude Opus 5.5 at $20/Mtok out, 70 % of a day's $1 cap in
         // 39 requests): the fallback may cost at most 4x the pinned model's output price, and at least $2/Mtok, unless
         // the run already carries a ceiling. Dearer offers stay a last resort.
-        const pinCeiling = ceiling == null ? await deadPinCeiling(route) : null;
-        if (pinCeiling != null) explain.pin_gone = { authority: route.constraints.authority, ceiling_usd_per_mtok: pinCeiling };
+        const pinFallback = Boolean(ctx.pinFallback && route.constraints && route.constraints.model);
+        // A fallback from a pin that did not answer is priced by the pin even under a looser ceiling of the caller's, and
+        // that price is a hard limit below (it is a second try the caller asked for, not the route's only way to answer).
+        const pinCeiling = ceiling == null || pinFallback ? await deadPinCeiling(route, { live: pinFallback }) : null;
+        if (pinFallback) explain.pin_fallback = { model: route.constraints.model, ceiling_usd_per_mtok: pinCeiling };
+        else if (pinCeiling != null) explain.pin_gone = { authority: route.constraints.authority, ceiling_usd_per_mtok: pinCeiling };
         const ranked = exact
             // The exact id's own deployment order is already the only order there is: never re-rank in another model.
             ? { order: list, ranked: [], reasons: new Map(), keepOrder: true }
@@ -2769,6 +2790,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const avoid = new Set(ctx.avoidOffers.map(String));
             const isAvoided = (c) => avoid.has(`${c.provider}:${c.model || ''}`);
             list = [...list.filter((c) => !isAvoided(c)), ...list.filter(isAvoided)];
+        }
+        // A fallback from a pin that did not answer (plan 210) tries the route's other models first; the pin stays last.
+        if (pinFallback && list.length > 1) {
+            const isPin = (c) => c.model === route.constraints.model;
+            list = [...list.filter((c) => !isPin(c)), ...list.filter(isPin)];
         }
         // AI Exchange P7: an alias route (economy/fast/balanced/auto) is ranked by measured evidence when
         // AI_ROUTING_EVIDENCE is on. planAi (openvibe-sdk/placement) is the planner: this only prepares its
@@ -2963,6 +2989,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     continue;
                 }
             }
+            // Plan 210: the fallback from a pin that did not answer stays within the pin's price. A dearer offer is
+            // skipped, never a last resort: a search's write step held what the pin costs, and its caller pays the rest.
+            if (pinFallback && pinCeiling != null) {
+                const cards = await rateCardsFor(c.provider, model);
+                const outputPrice = cards ? Number(rates.pricesOf(cards).out) || 0 : 0;
+                if (outputPrice > Number(pinCeiling)) {
+                    if (preferState && preferMatches(c.provider, model, prefer)) { preferState.honoured = false; preferState.why = 'it is over the pinned model\'s price'; }
+                    statFor(c.provider).skipped++;
+                    tried.push({ provider: c.provider, skipped: 'over_pin_ceiling' });
+                    attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: `over_pin_ceiling (${outputPrice} > ${pinCeiling} USD/Mtok)` });
+                    if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'over_pin_ceiling' });
+                    continue;
+                }
+            }
             // AI Exchange F: a run with no payer (no person and no app project) must not be served a paid managed
             // offer that carries a versioned retail card: nobody could be charged for it. Offers without a card keep
             // today's behaviour, as do free and prepaid ones.
@@ -2987,6 +3027,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 tried.push({ provider: c.provider, skipped: why });
                 attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: why });
                 if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: why });
+                continue;
+            }
+            // A request the adapter refuses before sending anything (a Polly voice whose engine the configured region
+            // does not offer) is a skip with its reason: nothing reached the provider, so no failure, evidence or
+            // request is counted against it.
+            const refusal = typeof a.refuses === 'function' ? a.refuses(operation, req) : null;
+            if (refusal) {
+                statFor(c.provider).skipped++;
+                tried.push({ provider: c.provider, skipped: refusal.reason, error: String(refusal.message).slice(0, 300) });
+                attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: String(refusal.message).slice(0, 300) });
+                if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: refusal.reason });
                 continue;
             }
             // The host's local model is the last offer, and only for short text: never code or long reasoning, and
@@ -3443,7 +3494,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot };
+    /**
+     * What the provider's adapter refuses before any call ({ reason, message }), or null: a Polly voice whose engine the
+     * configured region does not offer. The speech step asks it before choosing a stand-in voice, so a refusal is never
+     * answered by another provider in another voice, whatever the circuit or key state that made the pin unusable.
+     * A lookup that fails (a database read of the provider row) is thrown, never read as "no refusal": that answer would
+     * send the text to the stand-in.
+     */
+    async function refuses(providerKey, operation, req) {
+        const entry = await adapter(providerKey);
+        const a = entry && entry.adapter;
+        return a && typeof a.refuses === 'function' ? a.refuses(operation, req) || null : null;
+    }
+
+    return { adapter, refuses, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

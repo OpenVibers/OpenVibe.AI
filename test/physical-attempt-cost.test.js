@@ -179,6 +179,27 @@ async function main() {
             assert.equal(snapshot().held, before.held + 1);
             assert.equal(summary(r).spent_nano_usd, '260000');
         });
+        await check('a failed capped run is not recovered with fresh input as an uncapped provider request', async () => {
+            // Main's fresh-input recovery (#974) replays a run that kept no input; a capped completion keeps none, so
+            // its own refusal must come first, or the replay would reach the provider without the physical cap.
+            const create = h.runs.create;
+            let input;
+            h.runs.create = (body, ...rest) => { input = body.input; return create(body, ...rest); };
+            let r;
+            try { r = await post({ max_cost_usd: '0.03', max_tokens: 1 }); } finally { h.runs.create = create; }
+            assert.equal(r.body.error?.code, 'billing.physical_cap', r.text);
+            const row = await h.db.prepare('SELECT status, options FROM runs WHERE id = ?').get(runId(r));
+            const opts = typeof row.options === 'string' ? JSON.parse(row.options) : row.options;
+            assert.equal(row.status, 'failed');
+            assert.equal(opts.input_retained, false, 'a capped completion keeps no input, so only fresh-input recovery could replay it');
+            assert.ok(opts.input_binding && input, 'the fresh input below is the one the run was bound to');
+            const before = snapshot();
+            const again = await request(h.base, 'POST', `/api/v1/runs/${runId(r)}/retry`, { tok: service, body: { input } });
+            assert.equal(again.status, 409, again.text);
+            assert.equal(again.body.code, 'run.not_retryable', again.text);
+            assert.deepEqual(snapshot(), before, 'no hold, provider request, settle or release');
+            assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE retry_of = ?').get(runId(r))).n * 1, 0, 'no recovery run');
+        });
         await check('a failed paid retry debits the task and daily consent before another request', async () => {
             const jti = JSON.parse(Buffer.from(service.split('.')[1], 'base64url')).jti;
             await h.spendConsents.put(person, 'actor', { task_cap_vibes: 3, day_cap_vibes: 3 });
