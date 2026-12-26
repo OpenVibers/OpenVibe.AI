@@ -88,11 +88,20 @@ An endpoint's uptime is observed from its own calls, not from a reporter.
 
 - **Canaries**: three known-answer prompts. A wrong answer marks the offer `failed`, reputation 0, and it is never
   chosen again until an operator resets it.
-- **Model fingerprint**: the model id the machine's own server reports must match the declared model (a quantization
-  suffix is allowed).
+- **Model fingerprint**: every canary answer and every served answer must carry the model id the machine's own server
+  reported, and it must match the declared model. Equivalent spellings match (a file path, `q4_k_m`/`Q4-K-M`, `fp16`/
+  `f16`, `.gguf`); a quantization on one side only is allowed; two different quantizations or formats contradict.
+  An echo of the request is not evidence: the Link ai plugin fills its answer's `model` from the request when its
+  model server names none, so that value counts only when it differs from the request, or when Link sends the
+  server's own id as `reported_model`. A round without evidence leaves the offer new (free tier only, not failed) and
+  is asked again after `AI_COMMUNITY_CANARY_MAX_AGE_MS`.
 - **Spot re-runs**: about 1% (`AI_COMMUNITY_SPOT_RATE`, default 0.01) of answers are re-run on a verified machine
-  serving the same model and compared by token overlap. A mismatch fails the offer and the request falls back.
-- **Reputation**: canaries 40, spot pass rate 40, observed uptime 20.
+  serving the same model, open now, and compared by token overlap. A peer whose own reported model is missing or
+  wrong is passed over for the next one (at most three are asked); the answer is kept. A valid peer's mismatch fails
+  the offer and the request falls back.
+- **Reputation**: canaries 40, spot pass rate 40, observed uptime 20, minus a latency factor (0 to 10) once the offer
+  and its model's cohort have three charged samples each. It is recomputed in the background, never inside an answer
+  or a canary round, and a recomputation that read counters which changed meanwhile writes nothing.
 - **New machines** serve the free tier only (`ctx.creditsRequired`: a run with no Balance payer) until verified.
   Verified tokens earn credits; new/free-tier tokens are recorded with 0 credits.
 

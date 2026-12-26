@@ -114,7 +114,18 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
         const calls = d.message && Array.isArray(d.message.tool_calls) && d.message.tool_calls.length ? d.message.tool_calls : null;
         // The whole message too, for a chat completion: the calls the model asked for, if any (none ran on the machine).
         const message = { role: 'assistant', content: calls && !said.trim() ? null : said, ...(calls ? { tool_calls: calls } : {}) };
-        return { ...textStatus.openAi(d), text: said.trim(), message, finish: typeof d.finish_reason === 'string' ? d.finish_reason : (calls ? 'tool_calls' : 'stop'), model: d.model || model, usage: { input: u.prompt_tokens || 0, output: u.completion_tokens || 0, cached: 0 } };
+        // For a community offer the model is evidence: the model server's own word, never the request's, because
+        // verification compares what the machine SAID it served, and an echo proves nothing. The Link ai plugin
+        // fills its answer's `model` with the requested one when its model server names none, so that field equal
+        // to the request is not evidence; a different id can only have come from the server. An explicit
+        // `reported_model` (the model server's own field, passed through untouched) is evidence either way.
+        // Missing stays missing (null). The person's own machine is not verified: its run keeps the model Bot
+        // names, or the one asked for, as before.
+        const bare = (m) => String(m).replace(/^community\//, '');
+        const named = typeof d.model === 'string' && d.model ? bare(d.model) : null;
+        const reported = typeof d.reported_model === 'string' && d.reported_model ? bare(d.reported_model)
+            : named && named !== bare(model) ? named : null;
+        return { ...textStatus.openAi(d), text: said.trim(), message, finish: typeof d.finish_reason === 'string' ? d.finish_reason : (calls ? 'tool_calls' : 'stop'), model: community ? reported : (d.model || model), usage: { input: u.prompt_tokens || 0, output: u.completion_tokens || 0, cached: 0 } };
     }
 
     /** One `ai` command to a machine through Bot as the person (X-OV-Subject) → Bot's ack body; a refusal or a miss throws. */
