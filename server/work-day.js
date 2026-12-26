@@ -5,7 +5,7 @@
  *   { as_of, from, hours: 24, total, work: [{ workflow, n }], by_hour: [{ hour, n }] }
  *
  * Counts of finished runs and nothing else: no person, prompt, answer, model, target or cost. Only the workflows named in
- * WORK are counted, the site's own work on what is public (streams, the Rundown, search, prices, news); what a person asks
+ * WORK are counted, the sites' own work (streams, the Rundown, search, prices, news); what a person asks
  * for themselves (a chat, a completion, their own picture or profile) is not in the list and so not in any number here.
  * A workflow with one to four runs is `n: null`, there but not counted out, and it is not in the total or its hour, so no
  * difference between two numbers says how many it was. Read at most once in `ttlMs`; an answer that fails keeps the last one.

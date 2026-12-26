@@ -182,7 +182,7 @@ const aiCompany = {
 };
 route('get', '/work-day', {
     operationId: 'getWorkDay', summary: 'What AI did for OpenVibe in the last 24 completed hours, as counts', tags: ['creations'], security: [],
-    description: 'Public, cached for five minutes and open to every origin. Finished runs of the sites\' own work on public things, by workflow and by hour (UTC): no person, prompt, answer, model or cost. What a person asks for themselves is in no number here. A workflow with one to four runs has n: null and is not in the total.',
+    description: 'Public, cached for five minutes and open to every origin. Finished runs of the sites\' own work, by workflow and by hour (UTC): no person, prompt, answer, model or cost. What a person asks for themselves is in no number here. A workflow with one to four runs has n: null and is not in the total.',
     responses: {
         200: json('The counts', {
             type: 'object', additionalProperties: false, required: ['as_of', 'from', 'hours', 'total', 'work', 'by_hour'],
