@@ -1,4 +1,5 @@
 'use strict';
+const { approxTokens } = require('../providers/common');
 /**
  * Community AI offers (the design's "Offer to the network"; plan E4): a person's Node runs a local model server and
  * advertises models, hours, concurrency, a price in credits per million tokens and who may use it. OpenVibe.Network's
@@ -391,7 +392,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         if (!subject || !USR.test(String(subject))) return subject || null;
         const hit = aliasCache.get(subject);
         if (hit && clock.now() - hit.at < 300000) return hit.subject;
-        let resolved = subject;
+        let resolved = null;
         if (identityTokens) {
             try {
                 const token = await identityTokens.getToken({ audience: 'openvibe.network' });
@@ -403,9 +404,9 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                     const id = body && body.subject && body.subject.id;
                     if (id && USR.test(String(id))) resolved = String(id);
                 }
-            } catch { /* Network down: the subject itself is the safe answer; a merge made it conservative */ }
+            } catch { /* unresolved: a raw comparison could mistake a folded account for a different person */ }
         }
-        aliasCache.set(subject, { at: clock.now(), subject: resolved });
+        if (resolved) aliasCache.set(subject, { at: clock.now(), subject: resolved });
         return resolved;
     }
 
@@ -502,59 +503,77 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
      * The seller ledger for one served request. Credits are recorded in integer micro-credits (1 credit = 1,000,000).
      *   - a run whose requester is the offer's owner, or an account merged into it, is self-served: 0 credits, labelled;
      *   - a new/free-tier machine's tokens are `free`;
-     *   - verified tokens are `pending` until the requester's own Balance was charged in the same request (then
-     *     `spendable`, with the charge id); until requester charging exists they never become spendable;
+     *   - verified tokens are `pending` until the requester's own Balance charge settles in the same request (then
+     *     `spendable`, with the charge id — see markSpendable);
      *   - until the machine has `trustDays` of verified service a seller earns at most the daily cap;
      *   - a volunteer (price 0) earns kudos instead, never cash.
      */
-    async function recordUsage(chosen, { requestId, usage, verified, requester = null, projectId = null, latencyMs = null, chargeId = null }) {
+    async function recordUsage(chosen, { requestId, usage, verified, owner, person = null, selfServed, freeUse = false, latencyMs = null, step = null }) {
         const tin = Math.max(0, Math.trunc(Number(usage && usage.input) || 0));
         const tout = Math.max(0, Math.trunc(Number(usage && usage.output) || 0));
-        const owner = await survivor(chosen.offer.owner);
-        const person = requester ? await survivor(requester) : null;
-        // Self-dealing: the owner themselves, an account merged into it, or the project that registered the endpoint.
-        const selfServed = Boolean((person && owner && person === owner)
-            || (projectId && chosen.offer.projectId && String(projectId) === String(chosen.offer.projectId)));
-        let credits = verified && !selfServed ? Math.round(tin * chosen.offer.price.in_per_million + tout * chosen.offer.price.out_per_million) : 0;
-        let earning = !verified ? 'free' : selfServed ? 'self' : (chargeId ? 'spendable' : 'pending');
-        let capped = false;
+        const priced = verified && !selfServed && !freeUse ? Math.round(tin * chosen.offer.price.in_per_million + tout * chosen.offer.price.out_per_million) : 0;
+        const offered = selfServed ? 'self' : !verified || freeUse ? 'free' : 'pending';
         const state = await stateOf(chosen.key);
-        if (credits > 0 && state && state.first_verified_at) {
-            const first = Date.parse(state.first_verified_at);
-            const trustEnds = first + (cfg.trustDays || 7) * 86400000;
-            if (Number.isFinite(first) && clock.now() < trustEnds) {
-                const dayStart = new Date(clock.now());
-                dayStart.setUTCHours(0, 0, 0, 0);
+        const first = state && state.first_verified_at ? Date.parse(state.first_verified_at) : NaN;
+        const trusting = priced > 0 && Number.isFinite(first) && clock.now() < first + (cfg.trustDays || 7) * 86400000;
+        const capMicro = Number(cfg.dailyEarningCapMicro == null ? 100000000 : cfg.dailyEarningCapMicro);
+        const dayStart = new Date(clock.now());
+        dayStart.setUTCHours(0, 0, 0, 0);
+        const request = String(requestId || `usage-${clock.now()}`);
+        const stepKey = step ? step.step : '';
+        const usageKey = step ? `settle-step:${step.step}` : request;
+        const id = `cu_${sha256(JSON.stringify([chosen.key, usageKey])).slice(0, 26)}`;
+        const createdAt = nowIso(clock);
+        const latency = latencyMs == null ? null : Math.max(0, Math.round(latencyMs));
+        // The daily-cap check and the accrual are one serialized operation per seller: the seller's earning lock is
+        // held from reading today's subtotal until this transaction (or the run's terminal one) commits, so two paid
+        // runs cannot both spend the same remaining allowance, and the settlement-staging retry recomputes the
+        // remaining allowance instead of reusing an amount calculated before other rows landed (AI#960 review).
+        const persist = () => db.tx(async () => {
+            let credits = priced, earning = offered, capped = false, kudos = 0;
+            if (priced > 0) await db.prepare("SELECT pg_advisory_xact_lock(hashtext('ai.community-earning'), hashtext(?))").get(String(owner));
+            if (step) {
+                // An immutable settled step is written once; its replay answers what was recorded.
+                const had = await db.prepare('SELECT credits_micro, earning_status FROM community_usage WHERE offer_key = ? AND request_id = ?').get(chosen.key, usageKey);
+                if (had) return { credits: Number(had.credits_micro), earning: had.earning_status, capped: had.earning_status === 'capped', kudos };
+            }
+            if (trusting) {
                 const row = await db.prepare(`SELECT COALESCE(SUM(credits_micro), 0)::bigint AS earned FROM community_usage
                     WHERE owner_subject = ? AND created_at >= ? AND earning_status IN ('pending', 'spendable', 'capped')`)
                     .get(owner, dayStart.toISOString());
-                const remaining = Math.max(0, Number(cfg.dailyEarningCapMicro == null ? 100000000 : cfg.dailyEarningCapMicro) - Number(row.earned));
+                const remaining = Math.max(0, capMicro - Number(row.earned));
                 if (credits > remaining) { credits = remaining; capped = true; earning = 'capped'; }
             }
-        }
-        const request = String(requestId || `usage-${clock.now()}`);
-        const id = `cu_${sha256(`${chosen.key}|${request}`).slice(0, 26)}`;
-        let kudos = 0;
-        try {
-            await db.tx(async () => {
-                await db.prepare(`INSERT INTO community_usage (id, offer_key, offer_id, machine_id, owner_subject, model, request_id, requester_subject,
-                    tokens_in, tokens_out, latency_ms, credits_micro, verified, self_served, earning_status, charge_id, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (offer_key, request_id) DO NOTHING`)
-                    .run(id, chosen.key, chosen.offer.offer_id, chosen.offer.machine_id, owner, chosen.model, request, person,
-                        tin, tout, latencyMs == null ? null : Math.max(0, Math.round(latencyMs)), credits, Boolean(verified), selfServed, earning,
-                        chargeId || null, nowIso(clock));
-                if (verified && !selfServed && chosen.offer.price.in_per_million === 0 && chosen.offer.price.out_per_million === 0 && tin + tout > 0) {
-                    kudos = Math.max(1, Math.floor((tin + tout) / 1000)) * (cfg.kudosPerThousandTokens || 1);
-                    const balance = await db.prepare(`SELECT COALESCE(SUM(delta), 0) AS balance FROM community_kudos_ledger WHERE owner_subject = ?`).get(owner);
-                    const after = Number(balance.balance) + kudos;
-                    const kid = `ku_${sha256(`${chosen.key}|${request}|kudos`).slice(0, 26)}`;
-                    await db.prepare(`INSERT INTO community_kudos_ledger (id, owner_subject, delta, reason, offer_key, offer_id, request_id, balance_after, created_at)
-                        VALUES (?, ?, ?, 'served', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
-                        .run(kid, owner, kudos, chosen.key, chosen.offer.offer_id, request, after, nowIso(clock));
-                }
-            });
-        } catch (err) { log.warn(`[community] usage ${chosen.key}: ${err.message}`); }
-        return { tokens_in: tin, tokens_out: tout, credits_micro: credits, earning_status: earning, self_served: selfServed, capped, kudos };
+            await db.prepare(`INSERT INTO community_usage (id, offer_key, offer_id, machine_id, owner_subject, model, request_id, requester_subject,
+                tokens_in, tokens_out, latency_ms, credits_micro, verified, self_served, earning_status, charge_id, created_at, settle_run_id, settle_step, settle_payer)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (offer_key, request_id)
+                DO UPDATE SET tokens_in = community_usage.tokens_in + EXCLUDED.tokens_in,
+                    tokens_out = community_usage.tokens_out + EXCLUDED.tokens_out,
+                    credits_micro = community_usage.credits_micro + EXCLUDED.credits_micro,
+                    latency_ms = ? WHERE community_usage.earning_status = 'pending' AND EXCLUDED.earning_status = 'pending' AND EXCLUDED.settle_step = ''`)
+                .run(id, chosen.key, chosen.offer.offer_id, chosen.offer.machine_id, owner, chosen.model, usageKey, person,
+                    tin, tout, latency, credits, Boolean(verified), selfServed, earning, null, createdAt,
+                    step ? request : null, stepKey, step?.payer || null, latency);
+            if (verified && !selfServed && chosen.offer.price.in_per_million === 0 && chosen.offer.price.out_per_million === 0 && tin + tout > 0) {
+                kudos = Math.max(1, Math.floor((tin + tout) / 1000)) * (cfg.kudosPerThousandTokens || 1);
+                const balance = await db.prepare(`SELECT COALESCE(SUM(delta), 0) AS balance FROM community_kudos_ledger WHERE owner_subject = ?`).get(owner);
+                const after = Number(balance.balance) + kudos;
+                const kid = `ku_${sha256(`${chosen.key}|${request}|kudos`).slice(0, 26)}`;
+                await db.prepare(`INSERT INTO community_kudos_ledger (id, owner_subject, delta, reason, offer_key, offer_id, request_id, balance_after, created_at)
+                    VALUES (?, ?, ?, 'served', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
+                    .run(kid, owner, kudos, chosen.key, chosen.offer.offer_id, request, after, nowIso(clock));
+            }
+            return { credits, earning, capped, kudos };
+        });
+        let recorded = null;
+        try { recorded = await persist(); } catch (err) { log.warn(`[community] usage ${chosen.key}: ${err.message}`); }
+        // Not yet recorded: the offered amount is provisional. Billing cannot send until stageSettlement records this
+        // exact row (re-checking the cap then); promotion reads the recorded row, never this provisional answer.
+        const credits = recorded ? recorded.credits : priced;
+        const earning = recorded ? recorded.earning : offered;
+        return { tokens_in: tin, tokens_out: tout, credits_micro: credits, earning_status: earning, self_served: selfServed,
+            capped: Boolean(recorded && recorded.capped), kudos: recorded ? recorded.kudos : 0,
+            ...(step ? { settlement: { eligible: earning === 'pending' && credits > 0, persist } } : {}) };
     }
 
     /**
@@ -583,8 +602,10 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         const timeoutMs = Math.max(5000, Math.min(Number(req.timeoutMs) || 60000, 300000));
         const requestId = String(ctx.runId || `community-${clock.now()}`);
         const requester = requesterOf(ctx);
-        const selfServed = Boolean((requester && (await survivor(requester)) === (await survivor(chosen.offer.owner)))
+        const [owner, person] = await Promise.all([survivor(chosen.offer.owner), requester ? survivor(requester) : null]);
+        const selfServed = Boolean((requester && (requester === chosen.offer.owner || (owner && person === owner)))
             || (ctx.projectId && chosen.offer.projectId && String(ctx.projectId) === String(chosen.offer.projectId)));
+        const identityKnown = Boolean(owner && (!requester || person));
         const isEndpoint = chosen.offer.kind === 'endpoint';
         const source = isEndpoint ? `community-endpoint:${chosen.offer.endpoint.id}` : `community:${chosen.offer.machine_id}`;
         const facts = {
@@ -595,20 +616,47 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                 owner: chosen.offer.owner, model: chosen.model, price: chosen.offer.price,
                 verification: chosen.status, reputation: chosen.reputation, free_tier: freeTier(ctx), self_served: selfServed },
         };
+        // A paid-intended answer (verified, priced, third-party) opens the requester's Billing hold like any
+        // managed route, on the offer's own price card (convert credits to Billing nanos per million);
+        // genuinely free (unverified), volunteer (price 0)
+        // and self-served work declares paid:false and never holds. The settle then promotes the earnings.
+        const wantsPaid = Number(chosen.offer.price.in_per_million) > 0 || Number(chosen.offer.price.out_per_million) > 0;
+        const freeUse = wantsPaid && Boolean(ctx.freeOnly || ctx.freeUse || ctx.communityFree);
+        const paidIntended = chosen.status === 'verified' && !selfServed && wantsPaid && !freeUse;
+        // A verified priced answer cannot be allocated when seller or paying-person alias resolution failed.
+        if (paidIntended && !identityKnown) return null;
+        let routed = null;
         if (typeof ctx.onRoute === 'function') {
-            const routed = await ctx.onRoute(facts, { model: chosen.model, maxTokens: req.maxTokens, paid: false, retail: null });
+            routed = await ctx.onRoute(facts, paidIntended
+                ? { tracked: true, provider: 'community', communityOfferKey: chosen.key, model: chosen.model, maxTokens: Math.max(1, Math.min(Number(req.maxTokens) || 1024, 32768)), inputTokens: approxTokens(JSON.stringify(messages)), paid: true, retail: {
+                    version: 'community',
+                    input_nano_usd_per_m: String(Math.round(Number(chosen.offer.price.in_per_million || 0) * 1e9)),
+                    cached_read_nano_usd_per_m: '0', cache_write_nano_usd_per_m: '0',
+                    output_nano_usd_per_m: String(Math.round(Number(chosen.offer.price.out_per_million || 0) * 1e9)),
+                    per_request_nano_usd: '0' } }
+                : { tracked: true, model: chosen.model, maxTokens: req.maxTokens, paid: false, retail: null });
             if (routed && routed.skip) return null;
+        }
+        const step = routed?.communityStep || null;
+        if (step && (step.runId !== ctx.runId || step.offerKey !== chosen.key
+            || (step.projectId && step.projectId !== ctx.projectId))) {
+            routed.finishUsage(null);
+            return null;
         }
         const t0 = clock.now();
         let answer;
         try {
+            // The hold prices an affordable output cap (session onRoute); dispatching past it would spend
+            // tokens the requester never held for (AI#960 review). The route's own cap wins when present.
+            const affordable = routed && Number(routed.maxTokens) > 0 ? Math.trunc(Number(routed.maxTokens)) : null;
             answer = await dispatch(chosen.offer, chosen.model, messages, {
-                maxTokens: Math.max(1, Math.min(Number(req.maxTokens) || 1024, 32768)),
+                maxTokens: Math.max(1, Math.min(Number(req.maxTokens) || 1024, 32768, affordable == null ? Infinity : affordable)),
                 temperature: req.temperature == null ? null : Number(req.temperature),
                 tools, timeoutMs, requestId,
             });
             await noteDispatch(chosen.offer, chosen.model, true);
         } catch (err) {
+            routed?.finishUsage?.(null);
             if (err && (err.code === 'community.busy' || err.code === 'community.not_open')) return null;
             await noteDispatch(chosen.offer, chosen.model, false);
             throw err;
@@ -616,10 +664,12 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         const usage = answer.usage || { input: 0, output: 0, cached: 0 };
         // A spot re-run that disagrees drops this answer (the router falls back to the network) and fails the offer,
         // for a pool as for one machine; a failed pool then serves the free tier only.
-        await spotCheck(chosen, messages, answer);
+        try { await spotCheck(chosen, messages, answer); }
+        catch (err) { routed?.finishUsage?.(null); throw err; }
         const latencyMs = clock.now() - t0;
-        const recorded = await recordUsage(chosen, { requestId, usage, verified: chosen.status === 'verified', requester, projectId: ctx.projectId || null, latencyMs,
-            chargeId: ctx.requesterChargeId || null });
+        const recorded = await recordUsage(chosen, { requestId, usage, verified: chosen.status === 'verified', owner: owner || chosen.offer.owner,
+            person, selfServed, freeUse, latencyMs, step });
+        routed?.finishUsage?.(usage, recorded.settlement);
         const text = answer.text || '';
         const message = answer.message || { role: 'assistant', content: text };
         const result = operation === 'complete'
@@ -662,6 +712,42 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
     /** Queue priority a run's person bought with kudos; 0 for a service/app or someone with none. */
     async function queuePriority(subject) {
         return (await kudosBenefits(subject)).queue_priority;
+    }
+
+    /** Apply only the paid share of the specific, durably recorded seller step. */
+    async function markSpendable({ queueId, runId, holdId, settlement } = {}) {
+        if (!queueId || !runId || !holdId || !settlement) return 0;
+        return db.tx(async () => {
+            const queued = await db.prepare(`SELECT receipt_binding FROM credit_settle_queue
+                WHERE id = ? AND run_id = ? AND hold_id = ? AND status IN ('queued','sent')`).get(queueId, runId, holdId);
+            if (!queued?.receipt_binding) return 0;
+            const binding = typeof queued.receipt_binding === 'string' ? JSON.parse(queued.receipt_binding) : queued.receipt_binding;
+            const receipt = require('../credits').boundSettlement({ runId, holdId, binding, settlement });
+            if (!receipt) return 0;
+            const shares = receipt.communityShares.filter(share => BigInt(share.nano) >= 1000n);
+            if (!shares.length) return 0;
+            const budget = shares.reduce((sum, share) => sum + BigInt(share.nano) / 1000n, 0n);
+            const claim = await db.prepare(`INSERT INTO community_paid_allocations (charge_id, hold_id, run_id, budget_micro)
+                VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING charge_id`).get(receipt.journalId, holdId, runId, String(budget));
+            if (!claim) return 0;
+            let flipped = 0;
+            for (const share of shares) {
+                const row = await db.prepare(`SELECT id, credits_micro, earning_status, verified, self_served FROM community_usage
+                    WHERE settle_run_id = ? AND settle_step = ? AND offer_key = ? AND settle_payer = ? FOR UPDATE`)
+                    .get(runId, share.step, share.offerKey, binding.payer);
+                // Roll back the claim as well as any first seller's update; the outbox can then recover.
+                if (!row) throw new Error('recorded seller step is not yet available');
+                if (!row.verified || row.self_served || row.earning_status !== 'pending') continue;
+                const earned = BigInt(row.credits_micro);
+                const paid = BigInt(share.nano) / 1000n;
+                const credits = earned < paid ? earned : paid;
+                if (credits <= 0n) continue;
+                const changed = await db.prepare(`UPDATE community_usage SET earning_status = 'spendable', charge_id = ?, credits_micro = ?
+                    WHERE id = ? AND earning_status = 'pending'`).run(receipt.journalId, String(credits), row.id);
+                flipped += changed.changes;
+            }
+            return flipped;
+        });
     }
 
     /** The /sell dashboard: this owner's offers, what they served, what they earned (credits, never cash). */
@@ -770,7 +856,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         }));
     }
 
-    return { enabled, offers, choose, execute, verify, sell, publicOffers, kudosBenefits, kudosBonus, queuePriority, _test: { normalize, withinHours, refreshReputation, fingerprintMatches, similar, messagesOf, freeTier } };
+    return { enabled, offers, choose, execute, verify, sell, markSpendable, publicOffers, kudosBenefits, kudosBonus, queuePriority, _test: { normalize, withinHours, refreshReputation, fingerprintMatches, similar, messagesOf, freeTier } };
 }
 
 module.exports = { createCommunity, CANARY_PROMPTS, withinHours, fingerprintMatches, similar, messagesOf };

@@ -39,7 +39,7 @@ const { createStubProvider } = require('./stub');
 const { createOpenAiProvider } = require('./openai');
 const { createResponsesProvider } = require('./responses');
 const { createAnthropicProvider } = require('./anthropic');
-const { billedUsage, num } = require('./usage');
+const { billedUsage, num, addUsage } = require('./usage');
 const { createGeminiProvider } = require('./gemini');
 const { createHttpSeamProvider } = require('./http');
 const { createWhisperProvider } = require('./whisper');
@@ -3190,7 +3190,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const modelMax = ownerCap != null && Number.isSafeInteger(ownerCap) && ownerCap >= 1
                     ? Math.min(Number(modelMaxBase) || ownerCap, ownerCap)
                     : modelMaxBase;
-                const attemptMeta = { provider: p ? p.key : null, model, maxTokens: modelMax, paid: !isFreeProvider(p), retail: modelCatalog.retailRate(attemptRow, p),
+                const attemptMeta = { tracked: true, provider: p ? p.key : null, model, maxTokens: modelMax, paid: !isFreeProvider(p), retail: modelCatalog.retailRate(attemptRow, p),
                     // A person's locked margin (Billing's price book) charges the lower one: the Balance session asks for it.
                     retailFor: (maxMarkup) => modelCatalog.retailRate(attemptRow, p, { maxMarkup }) };
                 const routed = typeof ctx.onRoute === 'function' ? await ctx.onRoute(attemptFacts, attemptMeta) : null;
@@ -3297,6 +3297,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (uncensored) { result.policy = 'uncensored'; result.label = tier.LABEL; }
                     const latency = Date.now() - t0;
                     if (quick) slowOffers.note(c.provider, model, latency);
+                    // This attempt's part of the Balance settle: the answer's billed counts, and the adapter's earlier call on
+                    // another model when it asked again (the run's totals carry that one too).
+                    // The synthetic or estimated part rides along as unaccepted, as its request row says (a live viewer
+                    // reply pays for neither, runs.js).
+                    const earlierBilled = result.measuredUsage ? billedUsage(result.measuredUsage) : null;
+                    routed?.finishUsage?.(earlierBilled ? addUsage(earlierBilled, usage) : usage, undefined, { unaccepted: addUsage(
+                        result.synthetic || a.synthetic || usage.estimated ? usage : null,
+                        earlierBilled && (a.synthetic || earlierBilled.estimated) ? earlierBilled : null) });
                     await recordEvidence({ provider: c.provider, model, ok: true, timeout: false, ttftMs, latencyMs: latency,
                         outputTokens: usage.output || 0, inputTokens: usage.input || 0, cachedTokens: usage.cached || 0 });
                     // An image is metered per image (usage.output = images). The image task (workflow image.picture)
@@ -3360,6 +3368,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     return { result, provider: c.provider, providerKind: p.kind, local, model: result.model || model, offer: offerOf(c.provider, model), fallbackUsed: fallback || selfAttempts.some(a => a.status !== 'skipped'), usage: runUsage, cost: cost + carried.cost, latencyMs: latency, ttftMs, synthetic: Boolean(result.synthetic || a.synthetic), tried, startedAt: started, serviceTier: ranOn, savedUsd: priced.saved, standardCostUsd: priced.standard, explain };
                 } catch (caught) {
                     let err = caught;
+                    // An attempt that did not answer still pays for what it measured (a blank or refused answer, a call cut
+                    // off and asked again), as the run's totals carry it; nothing measured gives the reservation back.
+                    // Each part carries whether its request row is synthetic or estimated (unaccepted, as above).
+                    const earlierPart = earlierUsage ? billedUsage(earlierUsage) : null;
+                    const thrownPart = !rejectedUsage && caught && typeof caught === 'object' && (caught.measuredUsage || caught.usageSoFar) ? billedUsage(caught.measuredUsage || caught.usageSoFar) : null;
+                    const parts = [
+                        earlierPart && { u: earlierPart, unaccepted: Boolean((a && a.synthetic) || earlierPart.estimated) },
+                        rejectedUsage && { u: { input: rejectedUsage.tokens_in, output: rejectedUsage.tokens_out, cached: rejectedUsage.tokens_cached, cache_write: rejectedUsage.tokens_cache_write },
+                            unaccepted: Boolean(rejectedUsage.synthetic || rejectedUsage.tokens_estimated) },
+                        thrownPart && { u: thrownPart, unaccepted: Boolean((a && a.synthetic) || thrownPart.estimated) },
+                    ].filter(Boolean);
+                    const unanswered = parts.reduce((sum, x) => addUsage(sum, x.u), null);
+                    const unacceptedPart = parts.filter((x) => x.unaccepted).reduce((sum, x) => addUsage(sum, x.u), null);
+                    routed?.finishUsage?.(unanswered, undefined, { unaccepted: unacceptedPart });
                     // Our own first-answer limit ended the attempt (not the caller): a timeout the next model answers past.
                     if (cut) {
                         cut.clear();

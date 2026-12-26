@@ -183,16 +183,20 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     }
 
     /** Who pays for the run, and at what discount: the payer's own view of it. */
-    function payerCtx(principal, { discount, maxCostNano, requestId }) {
+    function payerCtx(principal, { discount, maxCostNano, runId = null, run = null }) {
         const app = principal.kind === 'app';
-        const person = !app && principal.subject && principal.subject.type === 'user' ? String(principal.subject.id) : null;
+        // A run their yes pays (12-24): a service asked, and the person's Balance pays the run's own hold when the answer
+        // lands, so the probe holds theirs too (never the service's nobody, which would skip the check).
+        const consent = !app && run && run.paidBy === 'consent' && run.personPays && run.onBehalfOf ? String(run.onBehalfOf) : null;
+        const person = consent || (!app && principal.subject && principal.subject.type === 'user' ? String(principal.subject.id) : null);
         return {
             ...(app ? { appId: principal.appId || null, projectId: principal.projectId || null } : {}),
+            ...(consent ? { paidBy: 'consent', spendService: run.spendService || null } : {}),
             onBehalfOf: person,
             personPays: Boolean(person),
             discount: discount || null,
             maxCostNano: maxCostNano == null ? null : String(maxCostNano),
-            runId: requestId || null,
+            runId,
         };
     }
 
@@ -200,7 +204,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     function ctxSnapshot(ctx) {
         const out = {};
         for (const k of ['appRun', 'projectId', 'sandbox', 'appId', 'onBehalfOf', 'personSubject', 'personPays', 'serviceBudgeted',
-            'freeUse', 'byok', 'maxCostNano', 'communityOptIn', 'contentPolicy', 'presetPolicy', 'presetName',
+            'freeUse', 'byok', 'maxCostNano', 'communityOptIn', 'communityOfferId', 'contentPolicy', 'presetPolicy', 'presetName',
             // A run the person's yes pays (12-24): its end turns the hold on their caps into what it spent.
             'paidBy', 'spendService', 'spendConsentOn']) {
             if (ctx && ctx[k] !== undefined) out[k] = ctx[k];
@@ -240,24 +244,31 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             } catch { continue; }
             if (!body || !Array.isArray(body.messages) || !body.messages.length) continue;
             body.model = offer.model;
+            let maxTokens = prepared.maxTokens;
             // BA2's probe: a real hold, released at once. A payer who cannot cover the run is refused now,
             // so the network never owes a provider for an answer nobody can pay for.
             if (credits && typeof credits.probe === 'function') {
                 const verdict = await credits.probe({
                     requestId: requestId || String(ctx.runId || ''),
-                    ctx: payerCtx(principal, { discount: 'half', maxCostNano, requestId }),
+                    ctx: payerCtx(principal, { discount: 'half', maxCostNano, runId: ctx.runId || null, run: ctx }),
                     input, card: cards.retail, provider: offer.provider, model: offer.model, access: cards.access,
                     maxTokens: prepared.maxTokens,
                 });
                 if (!verdict.ok) throw new AiError(402, String(verdict.reason || 'billing.insufficient_funds'), String(verdict.detail || 'Not enough Balance'));
+                if (Number.isSafeInteger(verdict.maxTokens) && verdict.maxTokens > 0 && verdict.maxTokens < maxTokens) {
+                    maxTokens = verdict.maxTokens;
+                    // Reasoning-family adapters use max_completion_tokens; never add a conflicting field.
+                    const key = body.max_completion_tokens == null ? 'max_tokens' : 'max_completion_tokens';
+                    body[key] = Math.min(Number(body[key]) || maxTokens, maxTokens);
+                }
             }
             return {
                 provider: offer.provider, model: offer.model, body, prompt: prepared.prompt || '',
-                stepKind: prepared.stepKind, operation: prepared.operation, maxTokens: prepared.maxTokens,
+                stepKind: prepared.stepKind, operation: prepared.operation, maxTokens,
                 holdCard: cards.retail,
                 data: {
-                    principal: planOf({ principal, input, card: cards.retail, maxTokens: prepared.maxTokens, discount: 'half', maxCostNano, requestId, servicePaid: Boolean(ctx.serviceBudgeted) }).principal,
-                    input: input || null, card: cards.retail, maxTokens: Number(prepared.maxTokens) || 4096,
+                    principal: planOf({ principal, input, card: cards.retail, maxTokens, discount: 'half', maxCostNano, requestId, servicePaid: Boolean(ctx.serviceBudgeted) }).principal,
+                    input: input || null, card: cards.retail, maxTokens: Number(maxTokens) || 4096,
                     discount: 'half', maxCostNano: maxCostNano == null ? null : String(maxCostNano),
                     requestId: requestId || null, route: null, charge: null,
                     runLevel: true, stepKind: prepared.stepKind, ctx: ctxSnapshot(ctx),
@@ -304,7 +315,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         if (credits && holdCard) {
             const verdict = await credits.probe({
                 requestId,
-                ctx: payerCtx(principal, { discount, maxCostNano, requestId }),
+                ctx: payerCtx(principal, { discount, maxCostNano }),
                 input,
                 card: holdCard,
                 provider,
@@ -313,6 +324,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                 maxTokens,
             });
             if (!verdict.ok) throw new AiError(402, String(verdict.reason || 'billing.insufficient_funds'), String(verdict.detail || 'Not enough Balance'));
+            if (Number.isSafeInteger(verdict.maxTokens) && verdict.maxTokens > 0) maxTokens = Math.min(maxTokens, verdict.maxTokens);
         }
         // The principal carries the flag: only the batcher sets it, so no caller can hold a run open.
         const created = await runs.create(body, { ...principal, deferBatch: true, servicePaid: Boolean(servicePaid) }, { requestId, discount, prefer, costCheck, deferTarget: { provider, model } });

@@ -103,11 +103,20 @@ for verified tokens.
 
 - **Self-dealing is zero.** A run whose requester is the offer's owner, or an account merged into it (Network
   `identity.subject.resolve`), is `self_served`: 0 credits, labelled in the receipt and in `/sell`.
-- **Pending, not spendable.** Credits are earned only against a charge to the requester's Balance in the same request.
-  Until requester charging exists, every verified row is `pending`; `spendable` is reserved for a future Balance charge
-  id. `/sell` shows both and says plainly that pending credits cannot be spent.
+- **Pending until charged, then spendable.** Each verified, third-party paid step has its own seller accrual.
+  The run commits it and the Billing outbox before sending, with the immutable run, hold, payer/project and
+  selected offer. A matching, fully collected journal funds only that step's own paid amount after discounts
+  and the run-wide cap; it cannot shift a leftover share to another seller. Free, self-served and capped
+  accruals cannot be promoted. An interrupted write retries before a charge; an interrupted promotion retries
+  on the same immutable Billing receipt. Unbound legacy earnings remain pending for review.
 - **Daily cap until trusted.** Until a machine has 7 days of verified service (`AI_COMMUNITY_TRUST_DAYS`), its seller
-  earns at most `AI_COMMUNITY_DAILY_CAP_CREDITS` (100) a day; the row is `capped` when the cap binds.
+  earns at most `AI_COMMUNITY_DAILY_CAP_CREDITS` (100) a day; the row is `capped` when the cap binds. The check and
+  the accrual are one step under the seller's lock, so simultaneous runs, and a write retried when the run's
+  settlement is staged, see every earlier accrual of the day. A paid allocation also needs Network's identity
+  answer for the seller and the paying person; without it the offer takes no paid work (the free tier still runs).
+- **A staging fault ends the run uncharged.** If the seller accrual and the Billing outbox row cannot be written
+  with the run's terminal state, the run still ends (failed) and its hold is released: nothing is charged without
+  durable evidence.
 - **Reputation resets on failures.** A canary/spot failure rate over 10% sets reputation to 0; a failed offer is 0.
 - **Kudos for volunteers.** A price-0 offer earns kudos per 1,000 verified tokens (`AI_COMMUNITY_KUDOS_PER_1K`), in an
   append-only `community_kudos_ledger` with the same who/why/request audit shape as the credits. Kudos never expire and

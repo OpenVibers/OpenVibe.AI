@@ -13,7 +13,8 @@ const http = require('http');
 const { boot, request, token, suite, ALL, privateKey, ISSUER, trimProviders, resetTables, seamServer } = require('./helpers');
 
 const t = suite('credits-run');
-const service = token('live', ALL);
+// The helper's 300s token life is shorter than this suite under load (many boots); mint one that outlives it.
+const service = token('live', ALL, { exp: Math.floor(Date.now() / 1000) + 14400 });
 const ULID = '01JAB2C3D4E5F6G7H8J9K0MNPQ';
 const PRJ = `prj_${ULID}`;
 const APP = `app_${ULID}`;
@@ -53,7 +54,7 @@ async function fakeBilling() {
             const available = () => state.balance - state.held;
             let raw = '';
             req.on('data', (c) => { raw += c; });
-            req.on('end', () => {
+            req.on('end', async () => {
                 const path = new URL(req.url, 'http://x').pathname;
                 const body = (() => { try { return raw ? JSON.parse(raw) : {}; } catch { return {}; } })();
                 state.calls.push({ path, body });
@@ -74,7 +75,7 @@ async function fakeBilling() {
                     }
                     const amount = BigInt(String(body.max_nano_usd));
                     if (state.short || available() < amount) return send(402, { code: 'billing.insufficient_funds', detail: `need ${amount}, have ${state.short ? 0 : available()}` });
-                    const hold = { hold_id: `hld_${String(++state.seq).padStart(26, '0')}`, held_nano_usd: String(amount), fingerprint: body.request_fingerprint, status: 'active' };
+                    const hold = { hold_id: `hld_${String(++state.seq).padStart(26, '0')}`, held_nano_usd: String(amount), fingerprint: body.request_fingerprint, status: 'active', subject: body.subject, project_id: body.project_id || null };
                     state.holds.set(key, hold);
                     state.held += amount;
                     return send(201, { hold_id: hold.hold_id, held_nano_usd: hold.held_nano_usd, available_nano_usd: String(available()), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
@@ -91,6 +92,7 @@ async function fakeBilling() {
                 }
                 m = /^\/internal\/credits\/holds\/([^/]+)\/settle$/.exec(path);
                 if (m) {
+                    if (state.beforeSettle) { try { await state.beforeSettle(body); } catch (err) { return send(500, { detail: err.message }); } }
                     if (state.failSettle > 0) { state.failSettle--; return send(500, { code: 'billing.internal', detail: 'settle is down' }); }
                     const prev = state.settlements.get(body.idempotency_key);
                     if (prev) return send(201, prev);
@@ -98,7 +100,7 @@ async function fakeBilling() {
                     if (!hold) return send(404, { code: 'billing.hold_not_found' });
                     const charge = body.byok ? 0n : chargeOf(body.usage, body.retail);
                     const held = BigInt(hold.held_nano_usd);
-                    const out = { charge_nano_usd: String(charge), released_nano_usd: String(charge >= held ? 0n : held - charge), journal_id: `txn_${state.settlements.size + 1}`, shortfall_nano_usd: '0' };
+                    const out = { hold_id: hold.hold_id, subject: hold.subject, project_id: hold.project_id, charge_nano_usd: String(charge), released_nano_usd: String(charge >= held ? 0n : held - charge), journal_id: `txn_${state.settlements.size + 1}`, shortfall_nano_usd: '0' };
                     state.settlements.set(body.idempotency_key, out);
                     hold.status = 'settled';
                     state.held -= held;
@@ -234,7 +236,7 @@ let sharedStop = null;
 async function resetShared(h) {
     const tables = [
         'runs', 'requests', 'citations', 'ai_receipts', 'run_advisor_uses', 'usage_daily', 'usage_sample_outbox',
-        'event_outbox', 'credit_settle_queue', 'spend_consents', 'spend_task_spend', 'spend_task_holds', 'run_budgets',
+        'event_outbox', 'credit_settle_queue', 'community_paid_allocations', 'spend_consents', 'spend_task_spend', 'spend_task_holds', 'run_budgets',
         'budget_credit_attempts', 'budget_credit_balances', 'budget_shadow_run_lineage', 'free_allowance_usage',
         'cache_entries', 'provider_health', 'provider_circuits', 'provider_failure_counts', 'provider_metrics',
         'provider_stats_daily', 'placement_state', 'route_decisions', 'usage_counters', 'audit_log',
@@ -400,6 +402,29 @@ t.test('max_cost_usd clamps the provider\'s max_tokens and the settled charge ne
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+t.test('a two-step paid workflow uses one cap and reports the exact charged cost', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up, { cost: { in_per_mtok: 0, out_per_mtok: 0.002 } });
+        const workflow = await h.registry.getWorkflow('ai.complete');
+        const key = 'ai.credits-cap-fixture';
+        await h.registry.createWorkflowVersion(key, { ...workflow, name: 'Two-call synthetic ledger', cache_mode: 'none', steps: [workflow.steps[0], workflow.steps[0]] });
+        const run = await request(h.base, 'POST', '/api/v1/runs?wait=60000', {
+            tok: userToken('openvibe.ai'), body: { workflow: key, input: { messages: [{ role: 'user', content: 'hello' }], max_tokens: 100 }, max_cost_usd: '0.00000004' },
+        });
+        assert.equal(run.status, 201, run.text);
+        assert.equal(run.body.run.status, 'succeeded', run.text);
+        assert.deepEqual(up.bodies.map(call => call.max_tokens), [20, 8], 'first 12 output tokens leave exactly eight second-step tokens');
+        assert.equal(run.body.run.usage.cost_usd, 0.00000004);
+        const receipts = [...billing.settlements.values()];
+        assert.equal(receipts.length, 1);
+        assert.equal(receipts[0].charge_nano_usd, '40', 'the fake Billing computation also enforces the total cap');
+        assert.equal(billing.calls.find(call => call.path.endsWith('/settle')).body.usage.output_tokens, 20);
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('a pricier managed fallback extends the hold by the difference (clamped by max_cost_usd)', async () => {
     const billing = await fakeBilling();
     const bad = await upstream('fail');
@@ -545,20 +570,28 @@ t.test('an abort mid-stream settles the partial usage, never a release', async (
     }
 });
 
-t.test('one settle per request, even when the request is retried with the same request id', async () => {
+t.test('an idempotent retry shares its run; correlation id alone cannot reuse another run’s hold', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');
     const h = await bootWith(billing);
     try {
         await seed(h, up);
-        const headers = { 'x-openvibe-request-id': 'req_credits_retry_1' };
+        const headers = { 'x-openvibe-request-id': 'req_credits_retry_1', 'idempotency-key': 'idem_credits_retry_1' };
         const first = await chat(h, { headers });
         const second = await chat(h, { headers });
         assert.strictEqual(first.status, 200, first.text);
         assert.strictEqual(second.status, 200, second.text);
         const settles = billing.calls.filter((c) => c.path.endsWith('/settle'));
-        assert.strictEqual(settles.length, 2, 'each attempt asked Billing');
-        assert.strictEqual(billing.settlements.size, 1, '...and Billing settled once: the second is a replay');
+        assert.strictEqual(runIdOf(second), runIdOf(first), 'idempotency binds the original run');
+        assert.strictEqual(settles.length, 1, 'an idempotent retry never asks Billing again');
+        assert.strictEqual(billing.settlements.size, 1);
+        const another = await chat(h, { headers: { ...headers, 'idempotency-key': 'idem_credits_distinct' } });
+        assert.strictEqual(another.status, 200, another.text);
+        assert.notStrictEqual(runIdOf(another), runIdOf(first), 'the correlation id is not an idempotency key');
+        const holds = billing.calls.filter(c => c.path === '/internal/credits/holds');
+        assert.strictEqual(holds.length, 2);
+        assert.notStrictEqual(holds[0].body.idempotency_key, holds[1].body.idempotency_key);
+        assert.strictEqual(billing.settlements.size, 2);
         const settled = [...billing.settlements.values()][0];
         assert.ok(BigInt(settled.charge_nano_usd) > 0n);
         assert.strictEqual(settles[0].body.attempts.length, 1, 'the single managed attempt is reported');
@@ -576,6 +609,91 @@ t.test('a provider failure before the first token releases the hold', async () =
         assert.strictEqual(billing.releases.length, 1, 'the hold was released');
         assert.strictEqual(billing.settlements.size, 0, 'nothing was charged');
         assert.strictEqual(up.calls, 1);
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('terminal recovery evidence survives an interruption before any Billing send', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up);
+        const session = h.credits.begin({ requestId: 'req_promo_recovery_1', runId: 'run_promo_recovery',
+            ctx: { requesterType: 'app', requesterId: APP, appId: APP, projectId: PRJ }, input: {} });
+        await session.onRoute({ resolved_model: 'org/model@r1', provider_access: 'OWN_DEPLOYMENT' },
+            { retail: { version: 'retail-1', input_nano_usd_per_m: '1000000000', output_nano_usd_per_m: '2000000000' }, maxTokens: 100 });
+        const prepared = await session.prepareSettlement({ usage: { input: 100, output: 10 } });
+        // Inject a DB rollback after staging, then a committed stage with no inline send (as if the process exited).
+        await assert.rejects(h.db.tx(async () => { await session.stageSettlement(prepared); throw new Error('simulate transaction rollback'); }), /rollback/);
+        assert.equal((await h.credits.pendingSettlements()).length, 0);
+        await h.db.tx(() => session.stageSettlement(prepared));
+        assert.equal(billing.settlements.size, 0, 'no remote charge before durable recovery evidence');
+        const [queued] = await h.credits.pendingSettlements();
+        assert.equal(queued.id, prepared.body.idempotency_key);
+        assert.equal(queued.run_id, 'run_promo_recovery');
+        assert.equal(queued.status, 'queued');
+        assert.equal((await h.credits.drainSettlements({ force: true })).sent, 1);
+        assert.equal(billing.settlements.size, 1);
+        assert.equal((await h.credits.pendingSettlements())[0].status, 'sent');
+        assert.equal((await h.credits.drainSettlements({ force: true })).sent, 0);
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('a settlement-staging fault on the ordinary worker path still ends the run and releases its hold uncharged', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    const manager = h.credits.manager;
+    const enqueue = manager.enqueueSettle;
+    let faults = 0;
+    try {
+        await seed(h, up);
+        // The fault repeats: the success transaction's staging fails, then the failure transaction's does too.
+        manager.enqueueSettle = async () => { faults++; throw new Error('synthetic settlement staging fault'); };
+        const out = await chat(h, {});
+        assert.ok(out.status >= 500, out.text);
+        await Promise.allSettled([...h.runs.inflight.values()].map((entry) => entry.promise));
+        const runs = await h.db.prepare('SELECT id, status, error_code FROM runs').all();
+        assert.equal(runs.length, 1);
+        assert.equal(runs[0].status, 'failed', 'the run reaches a terminal state, not running with no owner');
+        assert.equal(h.runs.inflight.size, 0);
+        assert.equal(faults, 2, 'the success and failure transactions each tried to stage once');
+        assert.equal((await h.credits.pendingSettlements()).length, 0, 'no partial recovery row');
+        assert.equal(billing.settlements.size, 0, 'nothing is charged without durable recovery evidence');
+        assert.equal(billing.releases.length, 1, 'the hold is released instead of left without a delivery row');
+
+        // A transient fault: the failure transaction stages the evidence with the terminal state, and it is delivered.
+        manager.enqueueSettle = async (row) => { faults++; if (faults === 3) throw new Error('synthetic transient staging fault'); return enqueue(row); };
+        const again = await chat(h, {});
+        assert.ok(again.status >= 500, again.text);
+        await Promise.allSettled([...h.runs.inflight.values()].map((entry) => entry.promise));
+        const second = await h.db.prepare("SELECT id, status FROM runs WHERE id <> ?").get(runs[0].id);
+        assert.equal(second.status, 'failed');
+        const [queued] = await h.credits.pendingSettlements();
+        assert.equal(queued.run_id, second.id, 'the recovery row committed with the terminal state');
+        assert.equal(queued.status, 'sent');
+        assert.equal(billing.settlements.size, 1, 'the produced usage is charged once');
+        assert.equal(billing.releases.length, 1);
+    } finally { manager.enqueueSettle = enqueue; await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('ordinary run commits its immutable recovery row before the first attempted charge', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up);
+        let captured;
+        billing.beforeSettle = async (body) => {
+            captured = await h.db.prepare(`SELECT q.status AS queue_status, r.status AS run_status, q.run_id, q.receipt_binding
+                FROM credit_settle_queue q JOIN runs r ON r.id = q.run_id WHERE q.id = ?`).get(body.idempotency_key);
+        };
+        const out = await chat(h, {});
+        assert.equal(out.status, 200, out.text);
+        assert.ok(captured, 'recoverable payment row is already committed before the first Billing request');
+        assert.deepEqual([captured.run_status, captured.queue_status, captured.run_id], ['succeeded','queued',runIdOf(out)]);
+        assert.ok(captured.receipt_binding);
+        assert.equal(billing.settlements.size, 1);
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
@@ -799,6 +917,74 @@ t.test('receipt-parity: a retry answered by another model carries each call\'s o
             if (v === undefined) delete process.env[k]; else process.env[k] = v;
         }
     }
+});
+
+// The Balance settle counts what each attempt measured, as the run's totals do: the adapter's earlier call that another
+// model answered, and an offer whose blank answer was still billed before the next offer answered.
+t.test('balance-measured: the settle counts the cut-off call another model answered again, not only the answer', async () => {
+    const billing = await fakeBilling();
+    const ran = 'gemini-3.8-flash';
+    const script = [
+        { modelVersion: ran, candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 0, thoughtsTokenCount: 4 } },
+        { modelVersion: 'gemini-3-flash', candidates: [{ content: { parts: [{ text: 'what it costs' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 5, thoughtsTokenCount: 2 } },
+    ];
+    const seam = await seamServer(() => script.shift() || { status: 500, body: { error: { message: 'unscripted' } } });
+    const h = await freshBootWith(billing);
+    try {
+        const made = await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
+            key: 'gem', kind: 'openai', base_url: seam.url, auth_mode: 'none', default_model: 'gemini-3-flash', capabilities: ['chat', 'generate'],
+            provider_access: 'OWN_DEPLOYMENT', billing_profile: 'metered' } });
+        assert.ok(made.status < 300, made.text);
+        await h.db.prepare("UPDATE providers SET kind = 'gemini' WHERE key = 'gem'").run();
+        for (const model of ['gemini-3-flash', ran]) {
+            await h.registry.upsertModel({ provider_key: 'gem', model_key: model, type: 'chat', status: 'active',
+                cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' }, metadata: { rate_version: 'retail-1' } }, { actor: 'test' });
+        }
+        const route = await request(h.base, 'POST', '/api/v1/routes/default.chat/versions', { tok: service, body: {
+            primary: { provider: 'gem', model: 'gemini-3-flash' }, fallbacks: [], timeout_ms: 5000 } });
+        assert.ok(route.status < 300, route.text);
+        const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: userToken('openvibe.ai'), body: {
+            workflow: 'ai.generate', input: { prompt: 'what does this cost me' } } });
+        assert.ok(r.status < 300, r.text);
+        assert.strictEqual(r.body.run.status, 'succeeded', JSON.stringify(r.body.run.error));
+        const settles = billing.calls.filter((c) => /\/settle$/.test(c.path));
+        assert.strictEqual(settles.length, 1);
+        // Both calls: 31 + 31 input, and 4 thought tokens plus 5 output and 2 thought tokens.
+        assert.deepStrictEqual([settles[0].body.usage.input_tokens, settles[0].body.usage.output_tokens], [62, 11], JSON.stringify(settles[0].body.usage));
+    } finally { await h.stop(); await seam.close(); await billing.close(); }
+});
+
+t.test('balance-measured: an offer\'s blank answer that was billed is settled with the fallback that answered', async () => {
+    const billing = await fakeBilling();
+    const script = [
+        { id: 'c1', object: 'chat.completion', model: 'm-blank', choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 3, total_tokens: 23 } },
+        { id: 'c2', object: 'chat.completion', model: 'm-good', choices: [{ index: 0, message: { role: 'assistant', content: 'the answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 } },
+    ];
+    const seam = await seamServer(() => script.shift() || { status: 500, body: { error: { message: 'unscripted' } } });
+    const h = await freshBootWith(billing);
+    try {
+        for (const [key, model] of [['blank', 'm-blank'], ['good', 'm-good']]) {
+            const made = await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
+                key, kind: 'openai', base_url: seam.url, auth_mode: 'none', default_model: model, capabilities: ['chat', 'generate'],
+                provider_access: 'OWN_DEPLOYMENT', billing_profile: 'metered' } });
+            assert.ok(made.status < 300, made.text);
+            await h.registry.upsertModel({ provider_key: key, model_key: model, type: 'chat', status: 'active',
+                cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' }, metadata: { rate_version: 'retail-1' } }, { actor: 'test' });
+        }
+        const route = await request(h.base, 'POST', '/api/v1/routes/default.chat/versions', { tok: service, body: {
+            primary: { provider: 'blank', model: 'm-blank' }, fallbacks: [{ provider: 'good', model: 'm-good' }], timeout_ms: 5000 } });
+        assert.ok(route.status < 300, route.text);
+        const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: userToken('openvibe.ai'), body: {
+            workflow: 'ai.generate', input: { prompt: 'say something' } } });
+        assert.ok(r.status < 300, r.text);
+        assert.strictEqual(r.body.run.status, 'succeeded', JSON.stringify(r.body.run.error));
+        assert.strictEqual(script.length, 0, 'both offers were asked');
+        const rows = await h.db.prepare("SELECT status, provider_key, tokens_in, tokens_out FROM requests WHERE run_id = ? AND status <> 'skipped' ORDER BY seq").all(r.body.run.id);
+        assert.deepStrictEqual(rows.map((x) => [x.status, x.provider_key, Number(x.tokens_in), Number(x.tokens_out)]), [['error', 'blank', 20, 3], ['ok', 'good', 20, 5]]);
+        const settles = billing.calls.filter((c) => /\/settle$/.test(c.path));
+        assert.strictEqual(settles.length, 1);
+        assert.deepStrictEqual([settles[0].body.usage.input_tokens, settles[0].body.usage.output_tokens], [40, 8], JSON.stringify(settles[0].body.usage));
+    } finally { await h.stop(); await seam.close(); await billing.close(); }
 });
 
 t.test('a person whose price is locked lower is charged their locked margin (Billing\'s price book, 12-08)', async () => {
@@ -1422,4 +1608,209 @@ async function teardown() {
 }
 const realExit = process.exit.bind(process);
 process.exit = (code) => { teardown().finally(() => realExit(code)); };
+
+t.test('mounted community workflow binds each Balance receipt to that run and exact selected seller, for both payer kinds', async () => {
+    const billing = await fakeBilling();
+    const owner = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
+    const machine = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1';
+    const selected = [];
+    let seller;
+    const community = {
+        enabled: true,
+        execute: async (args) => {
+            selected.push({ runId: args.ctx.runId, projectId: args.ctx.projectId || null });
+            return seller.execute(args);
+        },
+        markSpendable: (info) => seller.markSpendable(info),
+        kudosBonus: (subject) => seller.kudosBonus(subject),
+        queuePriority: (subject) => seller.queuePriority(subject),
+    };
+    const h = await boot({ env: brokeredEnv(billing, { AI_COMMUNITY: '1' }), community });
+    try {
+        const offer = {
+            offer_id: 'ai:' + machine, machine_id: machine, owner, models: ['fixture-model'],
+            hours: { start: '00:00', end: '23:59', tz: 'UTC' }, concurrency: 1, ready: true,
+            price: { in_per_million: 10, out_per_million: 30 }, audience: 'everyone', health: { status: 'up' },
+        };
+        seller = require('../server/community').createCommunity({
+            db: h.db,
+            machines: { enabled: true, chat: async ({model,messages}) => {
+                const last = messages.at(-1).content;
+                const text = last.includes('OPENVIBE-CANARY') ? 'OPENVIBE-CANARY-7F3A' : last.includes('17 + 25') ? '42' : 'You said: '+last;
+                return { text, message: { role: 'assistant',content: text }, model, usage: { input:10,output:5 }, finish:'stop' };
+            } },
+            config: { networkInternalUrl:'http://fixture.invalid', console:{ clientId:'ai' },
+                community:{ enabled:true, refreshMs:1000, canaryMaxAgeMs:21600000, spotRate:0, canaryTimeoutMs:5000, trustDays:7, dailyEarningCapMicro:1e8 } },
+            clock: { now:()=>Date.parse('2026-11-06T12:00:00Z') }, random:()=>0, env:{}, tokens:{getToken:async()=> 'mounted-test-only'},
+            log:{warn(){},error(){}},
+            fetchImpl: async (url) => {
+                const selectedUrl = new URL(url);
+                if (selectedUrl.pathname === '/internal/identity/resolve') return json(200,{subject:{id:selectedUrl.searchParams.get('subject_id')}});
+                assert.equal(selectedUrl.pathname, '/internal/ai/offers');
+                return json(200,{offers:[offer]});
+            },
+        });
+        assert.ok(await seller.verify((await seller.offers())[0], 'fixture-model'));
+        const cases = [
+            { tok:userToken('openvibe.ai'), principal:{type:'user',id:PERSON}, project:null },
+            { tok:producer, principal:{type:'app',id:APP}, project:PRJ },
+        ];
+        const ids = [];
+        for (const e of cases) {
+            const response = e.project
+                ? await chat(h, {tok:e.tok,headers:{'x-openvibe-community':'1'}})
+                : await request(h.base,'POST','/api/v1/runs?wait=5000',{tok:e.tok,body:{
+                    workflow:'ai.complete', options:{ community:true }, input:{messages:[{role:'user',content:'licensed catalog lesson'}]},
+                }});
+            assert.ok(response.status<300,response.text);
+            if (!e.project) assert.equal(response.body.run.status,'succeeded',response.text);
+            const id=e.project ? runIdOf(response) : response.body.run.id;
+            assert.ok(id,response.text);
+            ids.push(id);
+            assert.deepEqual(selected.at(-1),{runId:id,projectId:e.project});
+            const queue=await h.db.prepare('SELECT hold_id, status, receipt_binding FROM credit_settle_queue WHERE run_id = ?').get(id);
+            const row=await h.db.prepare('SELECT settle_run_id,offer_id,earning_status,credits_micro,charge_id FROM community_usage WHERE settle_run_id = ?').get(id);
+            assert.equal(queue.status,'sent');
+            assert.equal(row.offer_id,offer.offer_id);
+            assert.equal(row.earning_status,'spendable');
+            assert.equal(Number(row.credits_micro),250);
+            const paid=[...billing.settlements.values()].find(r=>r.hold_id===queue.hold_id);
+            assert.deepEqual(paid.subject,e.principal);
+            assert.equal(paid.project_id,e.project);
+            assert.equal(row.charge_id,paid.journal_id);
+        }
+        assert.equal(new Set(ids).size,2);
+        assert.equal(billing.settlements.size,2);
+    } finally { await h.stop(); }
+});
+
+// AI#960 review of 9c579e99, point 2: a paid community answer measures no provider cost (its price is the seller's card), so
+// the task and day totals of a person's yes counted nothing for it and the next run of the task got the whole cap again.
+// Two runs of one task: each one's Balance debit is on the task, and the second run holds only what is left.
+t.test('a service spending their Vibes on paid community answers counts each debit on the task cap, run after run', async () => {
+    const billing = await fakeBilling();
+    const owner = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
+    const machine = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1';
+    let seller;
+    const community = {
+        enabled: true,
+        execute: (args) => seller.execute(args),
+        markSpendable: (info) => seller.markSpendable(info),
+        kudosBonus: (subject) => seller.kudosBonus(subject),
+        queuePriority: (subject) => seller.queuePriority(subject),
+    };
+    const h = await boot({ env: brokeredEnv(billing, { AI_COMMUNITY: '1' }), community });
+    try {
+        const offer = {
+            offer_id: 'ai:' + machine, machine_id: machine, owner, models: ['fixture-model'],
+            hours: { start: '00:00', end: '23:59', tz: 'UTC' }, concurrency: 1, ready: true,
+            price: { in_per_million: 10, out_per_million: 30 }, audience: 'everyone', health: { status: 'up' },
+        };
+        seller = require('../server/community').createCommunity({
+            db: h.db,
+            machines: { enabled: true, chat: async ({ model, messages }) => {
+                const last = messages.at(-1).content;
+                const text = last.includes('OPENVIBE-CANARY') ? 'OPENVIBE-CANARY-7F3A' : last.includes('17 + 25') ? '42' : 'You said: ' + last;
+                return { text, message: { role: 'assistant', content: text }, model, usage: { input: 10, output: 5 }, finish: 'stop' };
+            } },
+            config: { networkInternalUrl: 'http://fixture.invalid', console: { clientId: 'ai' },
+                community: { enabled: true, refreshMs: 1000, canaryMaxAgeMs: 21600000, spotRate: 0, canaryTimeoutMs: 5000, trustDays: 7, dailyEarningCapMicro: 1e8 } },
+            clock: { now: () => Date.parse('2026-11-06T12:00:00Z') }, random: () => 0, env: {}, tokens: { getToken: async () => 'mounted-test-only' },
+            log: { warn() {}, error() {} },
+            fetchImpl: async (url) => {
+                const u = new URL(url);
+                if (u.pathname === '/internal/identity/resolve') return json(200, { subject: { id: u.searchParams.get('subject_id') } });
+                return json(200, { offers: [offer] });
+            },
+        });
+        assert.ok(await seller.verify((await seller.offers())[0], 'fixture-model'));
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 1 } })).status, 200);
+        const CAP = 10000000n;   // 1 Vibe = $0.01
+        const task = token('live', ALL);
+        const jti = JSON.parse(Buffer.from(task.split('.')[1], 'base64url').toString()).jti;
+        const run = () => request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: task, body: {
+            workflow: 'ai.complete', options: { community: true }, input: { messages: [{ role: 'user', content: 'licensed catalog lesson' }] },
+            on_behalf_of: { type: 'user', id: PERSON }, pay: 'person' } });
+        const holdsMade = () => billing.calls.filter((c) => c.path === '/internal/credits/holds');
+        const debited = () => [...billing.settlements.values()].reduce((a, x) => a + BigInt(x.charge_nano_usd), 0n);
+
+        const first = await run();
+        assert.strictEqual(first.body.run.status, 'succeeded', first.text.slice(0, 300));
+        const answeredBy = await h.db.prepare('SELECT provider_key, cost_usd FROM runs WHERE id = ?').get(first.body.run.id);
+        assert.strictEqual(answeredBy.provider_key, `community:${machine}`, 'the paid community machine answered');
+        const one = debited();
+        assert.ok(one > 0n, 'their Balance was debited for the community answer');
+        const afterOne = await h.spendConsents.taskSpent(jti, PERSON);
+        assert.ok(afterOne >= one, `the task counts the ${one} nano-USD debit, not the answer's zero provider cost: ${afterOne}`);
+
+        const second = await run();
+        assert.strictEqual(second.body.run.status, 'succeeded', second.text.slice(0, 300));
+        const held = holdsMade().map((c) => BigInt(String(c.body.max_nano_usd)));
+        assert.strictEqual(held.length, 2);
+        assert.ok(held[1] <= CAP - afterOne, `the second run holds only what is left of the cap: ${held[1]} of ${CAP - afterOne}`);
+        const two = debited();
+        assert.ok(two > one);
+        const afterTwo = await h.spendConsents.taskSpent(jti, PERSON);
+        assert.ok(afterTwo >= two, `both debits are on the task: ${afterTwo} for ${two}`);
+        assert.strictEqual(await h.db.prepare('SELECT COUNT(*)::int AS n FROM spend_task_holds').get().then((x) => x.n), 0, 'no hold left behind');
+    } finally { await h.stop(); }
+});
+
+// AI#960 review of 9c579e99, point 3: a live viewer reply pays only for accepted answers. A metered HTTP provider that marks
+// its unusable reply synthetic measured tokens the run's own usage leaves out, yet the Balance session still settled them:
+// the hold must go back, nothing charged, nothing on the task.
+t.test('a metered viewer reply the provider marked synthetic and nothing accepted releases its hold and charges nothing', async () => {
+    const billing = await fakeBilling();
+    let replyText = 'Reply: NULL';
+    const seam = await seamServer(() => ({ text: replyText, synthetic: true, model: 'viewer-m', usage: { input: 31, output: 2 } }));
+    const h = await freshBootWith(billing);
+    try {
+        const made = await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
+            key: 'seam', kind: 'openai', base_url: seam.url, auth_mode: 'none', default_model: 'viewer-m', capabilities: ['chat', 'generate'],
+            provider_access: 'OWN_DEPLOYMENT', billing_profile: 'metered' } });
+        assert.ok(made.status < 300, made.text);
+        // The registry's API does not offer the seam kind; a stored row is how the pool builds that adapter.
+        await h.db.prepare("UPDATE providers SET kind = 'http' WHERE key = 'seam'").run();
+        await h.registry.upsertModel({ provider_key: 'seam', model_key: 'viewer-m', type: 'chat', status: 'active',
+            cost: { in_per_mtok: 1000, out_per_mtok: 2000, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' }, metadata: { rate_version: 'retail-1' } }, { actor: 'test' });
+        const route = await request(h.base, 'POST', '/api/v1/routes/live.chat/versions', { tok: service, body: {
+            primary: { provider: 'seam', model: 'viewer-m' }, fallbacks: [], timeout_ms: 5000 } });
+        assert.ok(route.status < 300, route.text);
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 50 } })).status, 200);
+        const task = token('live', ALL);
+        const jti = JSON.parse(Buffer.from(task.split('.')[1], 'base64url').toString()).jti;
+        const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: task, body: {
+            workflow: 'live.viewers.reply', input: { stable: 'roster', bot: 'goose', streamer_line: 'hey' },
+            on_behalf_of: { type: 'user', id: PERSON }, pay: 'person' } });
+        assert.ok(r.status < 300, r.text);
+        assert.strictEqual(seam.calls, 1, 'the provider answered once');
+        assert.strictEqual(r.body.run.status, 'failed', JSON.stringify(r.body.run).slice(0, 300));
+        const holds = billing.calls.filter((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual(holds.length, 1, 'the run held their Balance');
+        assert.deepStrictEqual(billing.calls.filter((c) => /\/settle$/.test(c.path)).map((c) => c.body.usage), [], 'no settle for usage nothing accepted');
+        assert.strictEqual(billing.releases.length, 1, 'the hold went back');
+        assert.strictEqual(billing.balance, 10_000_000_000n, 'nothing charged');
+        assert.strictEqual(await h.spendConsents.taskSpent(jti, PERSON), 0n, 'nothing on the task');
+        const queued = await h.db.prepare('SELECT COUNT(*)::int AS n FROM credit_settle_queue WHERE run_id = ?').get(r.body.run.id);
+        assert.strictEqual(queued.n, 0, 'no settle staged for later either');
+
+        // The twin path: an empty synthetic reply is a failed attempt in the pool (its spend kept on an error row), not an
+        // answer the workflow refused. Nothing accepted there either.
+        replyText = '';
+        const empty = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: task, body: {
+            workflow: 'live.viewers.reply', input: { stable: 'roster', bot: 'goose', streamer_line: 'hey again' },
+            on_behalf_of: { type: 'user', id: PERSON }, pay: 'person' } });
+        assert.ok(empty.status < 300, empty.text);
+        assert.strictEqual(seam.calls, 2);
+        assert.strictEqual(empty.body.run.status, 'failed', JSON.stringify(empty.body.run).slice(0, 300));
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, 2);
+        assert.strictEqual(billing.calls.filter((c) => /\/settle$/.test(c.path)).length, 0, 'no settle for the empty synthetic reply');
+        assert.strictEqual(billing.releases.length, 2, 'its hold went back too');
+        assert.strictEqual(billing.balance, 10_000_000_000n);
+        assert.strictEqual(await h.spendConsents.taskSpent(jti, PERSON), 0n);
+    } finally { await h.stop(); await seam.close(); await billing.close(); }
+});
+
 t.run();

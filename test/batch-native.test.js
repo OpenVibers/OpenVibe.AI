@@ -1186,7 +1186,7 @@ async function fakeBilling({ balance = 1000000000000n } = {}) {
                 const prev = state.holds.get(body.idempotency_key);
                 if (prev) return send(201, { hold_id: prev.hold_id, held_nano_usd: prev.held_nano_usd, available_nano_usd: String(state.balance - state.held), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
                 const id = `hld_${++state.seq}`;
-                state.holds.set(body.idempotency_key, { hold_id: id, held_nano_usd: String(body.max_nano_usd) });
+                state.holds.set(body.idempotency_key, { hold_id: id, held_nano_usd: String(body.max_nano_usd), subject: body.subject, project_id: body.project_id || null });
                 state.held += BigInt(String(body.max_nano_usd));
                 return send(201, { hold_id: id, held_nano_usd: String(body.max_nano_usd), available_nano_usd: String(state.balance - state.held), lease_expires_at: new Date(Date.now() + 300000).toISOString() });
             }
@@ -1201,7 +1201,9 @@ async function fakeBilling({ balance = 1000000000000n } = {}) {
                 state.settlements.push({ path, body });
                 const hold = [...state.holds.values()].find((x) => x.hold_id === decodeURIComponent(path.split('/')[4]));
                 const held = hold ? BigInt(hold.held_nano_usd) : 0n;
-                return send(201, { charge_nano_usd: '0', released_nano_usd: String(held), journal_id: `txn_${state.settlements.length}`, shortfall_nano_usd: '0' });
+                // Billing's settlement names its hold, payer and project (OpenVibe.Billing presentSettlement).
+                return send(201, { hold_id: hold ? hold.hold_id : null, subject: hold ? hold.subject : null, project_id: hold ? hold.project_id : null,
+                    charge_nano_usd: '0', released_nano_usd: String(held), journal_id: `txn_${state.settlements.length}`, shortfall_nano_usd: '0' });
             }
             if (path.startsWith('/internal/credits/holds/') && path.endsWith('/release')) {
                 return send(200, { released: true });
