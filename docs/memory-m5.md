@@ -48,6 +48,19 @@ the person, and dedupes by its text MAC. A sync never overwrites an item: a note
 already there is merged into that item, with the service added to its sources. The answer is counts only (`found`,
 `imported`, `deduped`, `skipped`), never text.
 
+### Discovery
+
+`GET /api/v1/memory/discover?sources=mem0,zep` shows what the named services hold before any sync. It is read-only and
+opt-in per source:
+
+- Only the services named in `sources` are read. Naming none is refused with 422 `memory.sources_required`, and an
+  unknown name with 404, before any service is called. A connected service that is not named is not read.
+- Nothing is written: no item, no sync time, and not the connection's health. A sync stays a separate, explicit step.
+- Each source answers `found`, `new`, `same` (the store already holds that text), `skipped` (only a secret) and up to
+  200 redacted notes, each with its `change`. A source that is not connected answers `not_connected`; one that fails
+  answers `failed` with a fixed sentence. Neither stops the other sources.
+- The person's own token only; a service token gets 403. The key is opened for the one read, as in a sync.
+
 ## Team sharing
 
 `server/memory/sharing.js` wires `openvibe-sdk/share` with one resource per person: service `ai`, kind
