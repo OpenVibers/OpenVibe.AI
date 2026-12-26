@@ -6,7 +6,8 @@
  *
  * Counts of finished runs and nothing else: no person, prompt, answer, model, target or cost. Only the workflows named in
  * WORK are counted, the sites' own work (streams, the Rundown, search, prices, news); what a person asks
- * for themselves (a chat, a completion, their own picture or profile) is not in the list and so not in any number here.
+ * for themselves (a chat, a completion, their own picture or profile) is not in the list, and a listed workflow run on
+ * somebody's behalf (their own recipe idea, their own draft) is left out: neither is in any number here.
  * A workflow with one to four runs is `n: null`, there but not counted out, and it is not in the total or its hour, so no
  * difference between two numbers says how many it was. Read at most once in `ttlMs`; an answer that fails keeps the last one.
  */
@@ -31,7 +32,7 @@ const shown = (n) => (n >= MIN_SHOWN ? n : null);
 async function count(db, now) {
     const to = Math.floor(now / HOUR) * HOUR, from = to - 24 * HOUR;
     const rows = await db.prepare(`SELECT workflow_key, source_service, substr(created_at, 1, 13) AS hour, COUNT(*) AS n FROM runs
-        WHERE workflow_key IN (${WORK.map(() => '?').join(', ')}) AND status = 'succeeded' AND created_at >= ? AND created_at < ?
+        WHERE workflow_key IN (${WORK.map(() => '?').join(', ')}) AND status = 'succeeded' AND on_behalf_of IS NULL AND created_at >= ? AND created_at < ?
         GROUP BY 1, 2, 3`).all(...WORK, stamp(from), stamp(to));
     const work = new Map(), hours = new Map();
     for (const r of rows) {
