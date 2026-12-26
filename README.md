@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.501.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.506.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -1092,6 +1092,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | The guided setup's provider test (`POST /api/v1/setup/providers/:provider/test`) names the same saved revision it tested (`tested`, `authorization`, `availability`, `setup`), passed or failed, with a refusal routing hid behind its stub fallback still called refused, and a search engine's own 401 or 403 called refused, not unknown; a saved key that does not open answers 409 `setup.key_locked` and sends nothing, so the settings file's key never stands in for it; an answer from another provider routing failed over to is a failure (refused when the provider refused), and a key saved while the test runs answers 409 `setup.key_changed` with no tested revision; a search test sends only the tested row's key (never another row's that advertises the same engine), counts the engine's own settings-file key (`SEARCH_EXA_KEY`) as `env`, calls Brave's 422 `SUBSCRIPTION_TOKEN_INVALID` refused and leaves the engine's pause after a failed search in its availability; when whether a key is saved in Setup cannot be read it answers 503 `setup.key_unknown` and sends nothing | `test/setup-api.test.js` |
 | Ported adapters against fake OpenAI/Anthropic servers, stub determinism, whisper filter, templates | `test/providers.test.js` |
 | OpenAI Chat Completions and Anthropic Messages pass the official-client fixtures (tool call + tool result, JSON response_format / structured tool, multi-turn system prompt, exact id, every alias) in JSON and SSE; usage is present and x_openvibe is top-level only | `test/protocol-compat.test.js` |
+| `GET /v1/generation` finds the accounting by the exact id each client path answered (Chat `chatcmpl-`, Messages `msg_`, Responses `resp_`, Gemini `responseId`, JSON and stream) for its own caller only; another caller and an unknown id get 404 | `test/generation-lookup-clients.test.js` |
 | Parakeet: engine by language, 30 s pieces past 45 s, fallback to whisper, `ASR_ENGINE=whisper` | `test/parakeet.test.js` |
 | Word timing (`live.media.transcribe` with `words: true`): whisper's `-ojf` tokens and Parakeet's token lines become each segment's words with their times; punctuation joins a word without moving its end; one unit per token in Japanese; fillers and control tokens are not words | `test/word-timing.test.js` |
 | `media.analyze` on a real 28 s fixture: signals, scenes and loud moments measured, highlights with evidence, the local model's overview from the facts only; the local model down → extractive and said; paid only with `allow_paid` and a `media.paid` budget, never past it; too little disk refused before downloading | `test/media-analysis.test.js` |
@@ -1100,6 +1101,8 @@ mix vectors from different providers (re-embed when the provider changes).
 | Capability proposals are valid contracts documents matching what is enforced | `test/proposals.test.js` |
 | The living price book: every listing read in its own shape, the guard refusing an IP literal, a change of 20% or less applied at once, one of more than 20% waiting for the owner and applied only on approval, the change log, the catalog's "price checked" date, the public changelog, the job off under a drill, the book due-based (a restart before the week does not run it, a restart after it does) and two instances at the same moment never both running | `test/price-book.test.js` |
 | Search rate cards: every engine's price in one versioned table, one active card per engine and unit, the hold at the ceiling and the settle at the price in exact nano-USD (never a float), a draft that is never used until the owner activates it, the receipt naming the card and the terms, a card older than ninety days saying so, and the owner's own routes (list, add a version, activate) | `test/search-rate-cards.test.js` |
+| A search answer whose write fails or comes back blank is written once more, only by a writer that has not written it (none left: the receipt says `no_other_writer`), from the same read sources and inside the same answer hold, with every write's spend charged (the search owns the retry, and each write is one provider call under a hard limit of what is left of the hold, `providers/spend-cap.js`; never after a floor refusal); a write nobody can say the cost of is booked at its limit and not written again, and one the search stops waiting for is booked at its limit and charged what it did cost once it ends; a blank answer is never shown or remembered; with no answer, `no_answer` names the step that failed (search, sources or answer) and why | `test/search-answer-write-retry.test.js` |
+| A model call reports the spend and the writers of all its attempts, on its result and on its error; offers are named by the router's stable `provider:model` (never the name a provider answers with), an offer a caller excludes (`ctx.excludeOffers`) is never asked, and with no other eligible offer the pool fails `provider.no_other_offer` before calling anyone; `ctx.singleAttempt` is one provider call, and an offer the call's spend cap skips does not use it up (off unless set) | `test/deep-dive-retry-other-model.test.js`, `test/provider-exclude-offers.test.js` |
 | Memory discovery reads only the services named in `sources`, refuses none or an unknown name (a prototype name such as `constructor` too) before any call, sends a key replaced mid-read only to its own host, shows `new`/`same`/`skipped` with redacted text and no key, and writes no item, sync time or connection health | `test/memory-discover.test.js` |
 
 ## Security
@@ -1202,7 +1205,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.501.0
-- openvibe-sdk: v0.249.0
-- openvibe-shared: v4.525.0
+- openvibe-contracts: v0.506.0
+- openvibe-sdk: v0.250.0
+- openvibe-shared: v4.526.0
 <!-- versions:end -->

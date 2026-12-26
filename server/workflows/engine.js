@@ -624,6 +624,11 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             // the deterministic stub in keyless environments — rather than failing a known voice. Any
             // other refusal (quota, payer, an unknown voice) still fails, never silently another voice.
             if (!err || err.code !== 'ai.model_unavailable') throw err;
+            // A voice its own provider refuses here (a Polly neural voice where AI_POLLY_REGION has none) is refused, never
+            // read by a stand-in: the pin can be unusable for another reason first (an open circuit, no key), and the
+            // caller's text must not then go to Gemini in another voice.
+            const refusal = typeof pool.refuses === 'function' ? await pool.refuses(entry.provider, 'speak', req) : null;
+            if (refusal) throw new AiError(503, 'provider.unavailable', String(refusal.message).slice(0, 300), { skipped: refusal.reason, provider: entry.provider });
             // A voice whose provider has no key (Google's and Polly's, 12-05) is read by the route's working voice
             // provider in a voice of the same gender, said in the output (stand_in), never silently.
             const standIn = standInVoice(entry, route);

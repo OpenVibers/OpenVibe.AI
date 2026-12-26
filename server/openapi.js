@@ -851,6 +851,13 @@ route('get', '/exchange/estimate', {
     parameters: [query('model', str()), query('effort', effortFields.effort), query('kind', str()), query('input_tokens', integer({ minimum: 1 }))],
     responses: { 200: json('Under twenty observations: null prices with n and basis.status no_data', { type: 'object', required: ['low_usd', 'high_usd', 'n', 'basis'], properties: { low_usd: nullable('number'), high_usd: nullable('number'), n: integer(), basis: { type: 'object' } } }), ...errors([422]) },
 });
+route('get', '/exchange/curves', {
+    operationId: 'exchangeEffortCurves', summary: 'Matched Bench fidelity and receipt cost curves by provider, model and effort', tags: ['exchange'], security: [],
+    responses: { 200: json('Points need both a Bench fidelity score and >=20 receipts for the same provider/model', { type: 'object', required: ['points', 'basis'], properties: {
+        points: arrayOf({ type: 'object', properties: { provider: str(), model: str(), effort: str({ enum: ['low', 'medium', 'high', 'max'] }), quality_score: { type: 'number' }, fidelity_n: integer(), cost_low_usd: nullable('number'), cost_high_usd: nullable('number'), receipts_n: integer() } }),
+        basis: { type: 'object' },
+    } }), ...errors([422]) },
+});
 route('get', '/me/ladders/{id}', {
     operationId: 'myEffortLadder', summary: 'Your own ladder costs by rung', tags: ['exchange'], security: SERVICE,
     parameters: [path('id', str())], responses: { 200: json('Total cost and rung totals', { type: 'object' }), ...errors([401, 403, 404]) },
@@ -1141,11 +1148,12 @@ route('get', '/exchange/price-changes', {
 });
 
 // ── Webhooks: usage, earnings and offer.down (the design's "For builders", item 7) ─────────────
+const WEBHOOK_EVENTS = ['usage', 'earnings', 'offer.down', 'search.monitor', 'find.feed.new', 'find.feed.changed', 'find.feed.ending'];
 const exchangeWebhook = {
     type: 'object', required: ['id', 'url', 'events', 'created_at'], properties: {
         id: str({ pattern: '^whk_[0-9A-HJKMNP-TV-Z]{26}$' }),
         url: str({ description: 'The https receiver the signed deliveries go to' }),
-        events: arrayOf(str({ enum: ['usage', 'earnings', 'offer.down'] })),
+        events: arrayOf(str({ enum: WEBHOOK_EVENTS })),
         description: nullable('string'),
         created_at: str({ format: 'date-time' }), updated_at: str({ format: 'date-time' }),
         secret: str({ description: 'The HMAC signing secret (whsec_…), in the create answer only. Keep it; it is never shown again.' }),
@@ -1153,7 +1161,7 @@ const exchangeWebhook = {
 };
 const exchangeWebhookDelivery = {
     type: 'object', required: ['id', 'event_id', 'event_type', 'status', 'attempts'], properties: {
-        id: str({ pattern: '^whd_[0-9A-HJKMNP-TV-Z]{26}$' }), event_id: str(), event_type: str({ enum: ['usage', 'earnings', 'offer.down'] }),
+        id: str({ pattern: '^whd_[0-9A-HJKMNP-TV-Z]{26}$' }), event_id: str(), event_type: str({ enum: WEBHOOK_EVENTS }),
         status: str({ enum: ['pending', 'delivered', 'failed'] }), attempts: integer({ minimum: 0 }),
         last_status: nullable('integer'), last_error: nullable('string'),
         last_attempt_at: nullable('string', { format: 'date-time' }), next_attempt_at: nullable('string', { format: 'date-time' }),
@@ -1163,10 +1171,10 @@ const exchangeWebhookDelivery = {
 };
 route('post', '/exchange/webhooks', {
     operationId: 'createExchangeWebhook', summary: 'Register an https webhook receiver', tags: ['exchange'], security: SERVICE_OR_APP,
-    description: 'ai.app.run (a developer key) or a person\'s own token; a first-party service token is refused. The body is {url, events?, description?}. The receiver URL is judged at registration by the egress guard: https, a public DNS answer, never an IP literal, port 443 or 8443, no query or fragment. The signing secret (whsec_…) is in this answer only. Every delivery carries X-OpenVibe-Signature-V2: t=<unix seconds>, v2=<hex HMAC-SHA256 of "<t>.<raw body>">, exactly the header openvibe-sdk/exchange verifyWebhook checks.',
+    description: 'ai.app.run (a developer key) or a person\'s own token; a first-party service token is refused. The body is {url, events?, description?}; events defaults to every event offered, and find.feed.new|changed|ending are offered only while Find feeds are switched on (AI_FIND_FEEDS=1). The receiver URL is judged at registration by the egress guard: https, a public DNS answer, never an IP literal, port 443 or 8443, no query or fragment. The signing secret (whsec_…) is in this answer only. Every delivery carries X-OpenVibe-Signature-V2: t=<unix seconds>, v2=<hex HMAC-SHA256 of "<t>.<raw body>">, exactly the header openvibe-sdk/exchange verifyWebhook checks.',
     requestBody: body({ type: 'object', required: ['url'], properties: {
         url: str({ description: 'https receiver, a public host name' }),
-        events: arrayOf(str({ enum: ['usage', 'earnings', 'offer.down'] }), { minItems: 1, maxItems: 3 }),
+        events: arrayOf(str({ enum: WEBHOOK_EVENTS })),
         description: str({ maxLength: 200 }),
     } }),
     responses: { 201: json('The receiver, with its secret once', { type: 'object', required: ['webhook'], properties: { webhook: exchangeWebhook } }), 409: problem, 422: problem, ...errors([401, 403]) },
