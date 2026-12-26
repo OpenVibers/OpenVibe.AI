@@ -146,8 +146,8 @@ function createOfferRoutes({ registry, priceBook = null, env = process.env, cloc
         const provider = providerKey ? await registry.getProvider(providerKey) : null;
         // The provider's own gates (off, no key, access) close every model alike; the model gates are ranked in SQL.
         const open = routeOf({ provider, model: null, env }).reasons.every((r) => r === 'no_model');
-        const cut = await registry.modelPage({ provider: providerKey, q, page: at, perPage, open, kinds: KINDS, waiting: Boolean(priceBook) && counted,
-            closedOf: (model) => !routeOf({ provider, model, env }).live });
+        // Every row, a legacy price stored as text included, is ranked there as routeOf reads it; none is read to rank it.
+        const cut = await registry.modelPage({ provider: providerKey, q, page: at, perPage, open, kinds: KINDS, waiting: Boolean(priceBook) && counted });
         const pendingOfRow = (row) => (!priceBook ? 0 : counted ? row.pending : null);
         return { ...cut, provider, rows: cut.rows.map((row) => ({ model: row.model, pending: pendingOfRow(row), route: routeOf({ provider, model: row.model, pending: pendingOfRow(row), env }) })) };
     }
