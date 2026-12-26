@@ -44,7 +44,6 @@ function stubProvider() {
             if (p === '/v1/batches' && req.method === 'POST') {
                 const id = `batch_${++state.seq}`;
                 state.batches.set(id, { input_file_id: body.input_file_id, status: 'in_progress', output_file_id: null });
-                // A test may act while the provider is taking the batch (before it answers the send).
                 // A test may act while the provider is taking the batch (before it answers the send), and may
                 // have the provider refuse the batch after all (a 5xx: it never took it).
                 return Promise.resolve(state.onBatch ? state.onBatch() : null)
