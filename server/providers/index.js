@@ -1374,13 +1374,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
 
     // ── Routing ────────────────────────────────────────────
-    /** Local execution never enters the media paid pool, even if a record has no explicit price flag. */
+    /**
+     * Local execution never enters the media paid pool, even if a record has no explicit price flag. A gateway passes
+     * the prompt on to providers it picks whatever its record's local mark says (server/exchange/privacy.js), so it is
+     * never the host's own: a provider_scope=local route (media.local) never sends it a recording's text.
+     */
     function isLocalProvider(p) {
-        return p.kind === 'whisper' || Boolean(p.metadata && p.metadata.local);
+        return p.kind === 'whisper' || isLocalModel(p);
     }
     /** The host's text model (local / local2), not its local speech-to-text: the caps below are for text generation. */
     function isLocalModel(p) {
-        return Boolean(p.metadata && p.metadata.local);
+        return Boolean(p.metadata && p.metadata.local && !exchangePrivacy.isGateway(p));
     }
     /**
      * What the host's local model is offered: short text only (summaries, titles, moderation hints, a chat line),
@@ -1530,9 +1534,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // The private objective means OpenVibe-run capacity only (openvibe/private: "never an external provider").
             // 11-29: only Anthropic was kept out, so a private request was answered by the shared pool's gpt-5-nano
             // (its own receipt said "anonymized"). Only a provider OpenVibe runs itself (metadata.local: the local
-            // models on its own hardware) receives one; with none up, the request fails rather than leaving.
+            // models on its own hardware) receives one; with none up, the request fails rather than leaving. A gateway
+            // passes the prompt on whatever its record's local mark says (server/exchange/privacy.js), so it never does.
             if ((ctx.aliasPolicy === 'private' || (route.constraints && route.constraints.objective === 'private'))
-                && !(p.metadata && p.metadata.local === true)) {
+                && !(p.metadata && p.metadata.local === true && !exchangePrivacy.isGateway(p))) {
                 accessExcluded.push({ provider: p.key, model, eligible: false, excluded_reason: 'private requests use only capacity OpenVibe runs itself', cost: null, latency: null });
                 return;
             }
@@ -1855,7 +1860,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const metricsStore = createProviderMetrics({ db, clock });
         return async (c, known = null) => {
             const d = known ? { row: known.row || null, record: known.record || null } : await describeCandidate(c);
-            const privacy = exchangePrivacy.dataPolicyOf(d.record) || {};
+            // A gateway's own policy counts only when its routing holds every upstream (server/exchange/privacy.js).
+            const privacy = exchangePrivacy.provenPolicyOf(d.record) || {};
             const metrics = await metricsStore.get(c.provider, c.model);
             // Report's board pages read Bench. Use the same event-fed ratings, never a declared tier.
             const rating = ratings.find(row => ratingEvidence.usable(row) && (
@@ -2181,6 +2187,22 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return 0;
     }
 
+    /**
+     * A request for a data policy (a preset's, the caller's data_policy, options.private) on a person's own key or a
+     * project's provider: the label its answer would get on the receipt (server/runs.js privacyLabelFor), read before
+     * the call, so a private request is never sent where the answer would be labelled below it. Null when it meets the
+     * request, else { wanted, label }. A record that cannot be read is no promise: that answer is not private.
+     */
+    async function ownKeyPrivacyMiss(cred, ctx = {}) {
+        const policy = ctx.presetPolicy || null;
+        const wanted = policy && policy.data_policy ? String(policy.data_policy).toLowerCase() : ctx.private === true ? 'private' : null;
+        if (!wanted || !cred) return null;
+        const byo = String(cred.providerKey || '').startsWith('byo:');
+        const record = await registry.getProvider(byo ? cred.provider : cred.providerKey).catch(() => null);
+        const label = (byo ? exchangePrivacy.ownKeyLabel(record, cred) : exchangePrivacy.labelFor({ record })).label;
+        return exchangePrivacy.satisfies(label, wanted) ? null : { wanted, label };
+    }
+
     async function executeWithCredential(cred, operation, req, ctx = {}) {
         if (cred.provider === 'link') return await executeOnMachine(cred, operation, req, ctx);
         // Text operations are all chat completions on the person's provider (templated workflows use generate).
@@ -2253,8 +2275,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     logged = ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0, tokens_reasoning: usage.reasoning || 0,
                         tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: keyCost, latency_ms: latency });
                 }
+                // A key stored with a gateway's endpoint (a base_url at OpenRouter on another provider's name): the receipt's
+                // privacy label must not read the house record of that name (server/exchange/privacy.js). Only the fact.
+                const atGateway = exchangePrivacy.isGateway({ kind: cred.provider, base_url: cred.base_url });
                 return { result, provider: cred.providerKey, providerKind: cred.provider, model: result.model || model, fallbackUsed: false, usage: result.usage || usage, cost, latencyMs: latency, synthetic: false, tried: [],
-                    startedAt: t0, explain: { ...explain, selected: `${cred.provider}/${result.model || model}`, openvibe: ownFacts } };
+                    startedAt: t0, explain: { ...explain, selected: `${cred.provider}/${result.model || model}`, openvibe: ownFacts, ...(atGateway ? { gateway: true } : {}) } };
             } catch (err) {
                 lastErr = err;
                 if (ctx.signal && ctx.signal.aborted) throw new AiError(409, 'run.cancelled', 'run was cancelled');
@@ -2433,6 +2458,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             if (contentPolicy === 'uncensored') throw new AiError(403, 'policy.uncensored_refused', 'the adult tier is served by network offers only; a personal key cannot answer it');
             const asked = floor.checkRequest(req);
             if (!asked.ok) throw refuseFloor(asked);
+            // A private request is checked here as the network's offers are (exchange/constraints.js): before the call.
+            const miss = await ownKeyPrivacyMiss(ctx.credential, ctx);
+            if (miss) {
+                throw new AiError(403, 'policy.privacy_unavailable', `Strict privacy is on: an answer on this key would be labelled ${miss.label}, not ${miss.wanted}. Nothing was sent to it.`,
+                    { data_policy: miss.wanted, label: miss.label });
+            }
             const out = await executeWithCredential(ctx.credential, operation, req, ctx);
             const answer = floorOnResult(operation, out.result);
             if (answer) throw refuseFloor(answer);
@@ -2522,6 +2553,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     continue;
                 }
                 const key = paidByOf(cred);
+                // A private request skips a key whose answer would be labelled below it, before anything is sent.
+                const miss = await ownKeyPrivacyMiss(cred, ctx);
+                if (miss) {
+                    selfAttempts.push({ key, provider: cred.provider, model: pick.model, why: pick.why, status: 'skipped', error: `data_policy (${miss.label} < ${miss.wanted})` });
+                    continue;
+                }
                 try {
                     const out = await executeWithCredential(cred, operation, req, { ...ctx, defaultModel: pick.model });
                     const answer = floorOnResult(operation, out.result);
@@ -2540,6 +2577,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                             objective: 'own-keys', reasons: ['your own keys are tried before the network\'s providers'],
                             paid_by: key, selected: `${cred.provider}/${pick.model}`, candidates: [], attempts,
                             prefer: preferState ? { ...preferState } : null,
+                            // The key's endpoint is a gateway (executeWithCredential): the receipt's label reads it.
+                            ...(out.explain && out.explain.gateway === true ? { gateway: true } : {}),
                         },
                     };
                 } catch (err) {

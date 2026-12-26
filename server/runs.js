@@ -1285,21 +1285,32 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     }
 
     /**
+     * The provider of the person's key that answered: the attempt that succeeded. Their own keys are tried in turn
+     * (providers/index.js), so the first attempt may be a key that failed or was skipped, whose house record is not
+     * what answered. A run with one attempt (an explicit key) reads that one, as before.
+     */
+    function answeredKeyProvider(explain) {
+        const attempts = explain && Array.isArray(explain.attempts) ? explain.attempts : [];
+        const ok = [...attempts].reverse().find((a) => a && a.status === 'ok' && a.provider);
+        const first = attempts[0] && attempts[0].provider ? attempts[0] : null;
+        return (ok || first || {}).provider || null;
+    }
+
+    /**
      * The privacy label of an answer, from the offer that answered: the provider's declared policy, the person's
      * own machine, or the host's own deployment (server/exchange/privacy.js). The receipt and the run's explain
      * both carry it, so every surface that reads the run shows the same label.
      */
     async function privacyLabelFor({ provider = null, explain = null } = {}) {
         const byok = Boolean(provider && String(provider).startsWith('byo:'));
-        const credentialProvider = byok && explain && Array.isArray(explain.attempts) && explain.attempts[0] && explain.attempts[0].provider
-            ? explain.attempts[0].provider : null;
+        const credentialProvider = byok ? answeredKeyProvider(explain) : null;
         const record = (provider ? await registry.getProvider(provider) : null)
             || (credentialProvider ? await registry.getProvider(credentialProvider) : null);
         // A community machine (`community:`) or a registered community endpoint (`community-endpoint:`) sees the prompt.
         const communityAnswer = Boolean(provider && /^community[:-]/.test(String(provider))) || Boolean(explain && explain.community);
         return communityAnswer
             ? privacy.labelFor({ record: { metadata: { data_policy: { trust: 'community' } } } })
-            : privacy.labelFor({ record, credential: byok ? { provider: credentialProvider } : null });
+            : privacy.labelFor({ record, credential: byok ? { provider: credentialProvider, gateway: Boolean(explain && explain.gateway === true) } : null });
     }
 
     /**
@@ -1315,8 +1326,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // A person's own key is metered under byo:<owner>:<subject>: the offer that answered is their key's
             // provider, and the price is that provider's list price (they pay it themselves, at no fee here).
             const byok = Boolean(answerProvider && String(answerProvider).startsWith('byo:'));
-            const credentialProvider = byok && explain && Array.isArray(explain.attempts) && explain.attempts[0] && explain.attempts[0].provider
-                ? explain.attempts[0].provider : null;
+            const credentialProvider = byok ? answeredKeyProvider(explain) : null;
             let cards = answerProvider && pool ? await pool.rateCardsFor(answerProvider, answerModel) : null;
             if (!cards && byok && credentialProvider && pool) cards = await pool.rateCardsFor(credentialProvider, answerModel);
             const prices = cards ? {

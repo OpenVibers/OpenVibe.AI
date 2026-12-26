@@ -411,6 +411,22 @@ declared data policy: the person's own machine is private, an offer that keeps n
 nothing is private, a community offer is community, and anything else is anonymized. The label is on the
 receipt and in the answer's `x_openvibe`.
 
+A gateway (OpenRouter by key, kind or host, or `metadata.gateway: true`) passes the prompt on to providers it picks
+and to the next one when the first fails, so its own declared policy is not theirs. It is private only when its
+record's `metadata.routing` holds `{ zdr: true, data_collection: 'deny' }`, which goes with every call and no offer
+can turn off; otherwise its label is anonymized with retention and training unknown. Only the OpenAI-format adapter
+(kind `openai`) sends that routing, on chat, completions, embeddings and pictures alike, and refuses an audio upload,
+which has no place for it; a gateway of another kind holds nothing. The same rule decides the private preset, private
+data (`options.private`), a compat `provider.zdr` / `data_collection` request and the "prefer no-train" order. An
+answer on a person's own gateway key, by its provider's name or by the endpoint they stored, is never private by the
+house record: that call carries none of its routing, whether they named the key or it was one of their own keys tried
+first, and the receipt reads the key that answered, not one that failed before it. A request for private data (a
+preset's or the caller's `data_policy`) is never sent to a person's own key whose answer would be labelled below it:
+a named key is refused before the call, and one of their own keys tried first is skipped. A host with a trailing dot
+(`openrouter.ai.`) is the same gateway, and a `metadata.local` mark never makes a gateway private or lets it answer
+`openvibe/private`, on the native route or the compatible one (a `provider` object or a models list), nor makes it a
+`provider_scope: local` offer (`media.local`).
+
 ## Memory
 
 Memory M2a (spec `research-2026-10-30/memory-m2-spec.md`): a person's own notes, sealed with `AI_MEMORY_KEY`
@@ -1134,6 +1150,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Word timing (`live.media.transcribe` with `words: true`): whisper's `-ojf` tokens and Parakeet's token lines become each segment's words with their times; punctuation joins a word without moving its end; one unit per token in Japanese; fillers and control tokens are not words | `test/word-timing.test.js` |
 | `media.analyze` on a real 28 s fixture: signals, scenes and loud moments measured, highlights with evidence, the local model's overview from the facts only; the local model down → extractive and said; paid only with `allow_paid` and a `media.paid` budget, never past it; too little disk refused before downloading | `test/media-analysis.test.js` |
 | Import from a Live snapshot: dry run, holds, idempotent re-run | `test/import.test.js` |
+| A gateway is private only when its routing holds every upstream to `zdr` and `deny`: the catalog label, the private preset, a compat `zdr` request (refused before any call), the private-data fence, the no-train order, a gateway on another adapter, embeddings and pictures carrying the routing (audio refused), a person's own key at a gateway's endpoint (named, or tried first on their own run, read off the key that answered), a private request never sent to an own key labelled below it, a trailing-dot host and a gateway marked local (native, compat and `provider_scope: local`) | `test/gateway-privacy.test.js` |
 | Routing presets: the five built-in ones, a caller's own stored per account and per project, each knob applied (floor, ceiling, max_price, quantization, region, data policy, community), a hard max_price refused before the call with a problem document, every answer's receipt (offer, price, tokens, cache hits, latency, why, fallbacks, privacy label, BYOK at 0 %) in the headers and at `GET /v1/receipts/{id}`, and the Anthropic endpoint and the stream carrying the same receipt | `test/exchange-presets-receipts.test.js` |
 | Capability proposals are valid contracts documents matching what is enforced | `test/proposals.test.js` |
 | The living price book: every listing read in its own shape, the guard refusing an IP literal, a change of 20% or less applied at once, one of more than 20% waiting for the owner and applied only on approval, the change log, the catalog's "price checked" date, the public changelog, the job off under a drill, the book due-based (a restart before the week does not run it, a restart after it does) and two instances at the same moment never both running | `test/price-book.test.js` |
