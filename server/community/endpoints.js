@@ -21,6 +21,7 @@
  * ~1% spot re-runs, the free tier only until verified, and the self-dealing rule. An endpoint is a community source:
  * it sees the prompt, and only requests that opt in ever reach it.
  */
+const textStatus = require('../providers/text-status');
 const net = require('net');
 const https = require('https');
 const { ids } = require('openvibe-contracts');
@@ -333,7 +334,7 @@ function createEndpointOffers({ db, config, env = process.env, clock = { now: ()
         }
         const usage = data.usage && typeof data.usage === 'object' ? data.usage : {};
         return {
-            text: answer.content, message: answer,
+            ...textStatus.openAi(choice), text: answer.content, message: answer,
             model: typeof data.model === 'string' ? data.model : null,
             usage: { input: Math.max(0, Math.trunc(Number(usage.prompt_tokens) || 0)), output: Math.max(0, Math.trunc(Number(usage.completion_tokens) || 0)), cached: 0 },
             finish: choice.finish_reason || (answer.tool_calls ? 'tool_calls' : 'stop'),

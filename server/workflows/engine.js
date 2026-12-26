@@ -163,7 +163,7 @@ function batchExec(b, result) {
     return {
         result,
         provider: b.provider || null, model: b.model || null,
-        usage: { input: Number(usage.input || 0), output: Number(usage.output || 0), cached: Number(usage.cached || 0) },
+        usage: { input: Number(usage.input || 0), output: Math.max(0, (usage.output || 0) - (usage.reasoning || 0)), reasoning: Number(usage.reasoning || 0), cache_write: Number(usage.cache_write || 0), cached: Number(usage.cached || 0) },
         cost: Number(b.cost) || 0, serviceTier: 'batch', savedUsd: 0,
         explain: b.explain || null, synthetic: false, fallbackUsed: false,
     };
@@ -264,6 +264,8 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             temperature: input.temperature !== undefined ? input.temperature : (p.temperature !== undefined ? p.temperature : null),
             timeoutMs: p.timeout_ms || route.timeout_ms || 30000,
             cacheKey: `${wf.key}:${wf.version}`,
+            // Live hands an unusable fast reply back to its director. Do not buy a second answer here.
+            ...(step.postprocess === 'live.viewers.reply' ? { retryEmpty: false } : {}),
         };
         return { template, prep, vars, system, user, route, jsonSchema, image, req };
     }
@@ -276,11 +278,18 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         // answer (JSON parse, postprocess, citations); no provider is called again.
         const batch = batchAnswerFor(ctx, 'llm');
         const exec = batch
-            ? batchExec(batch, { text: (batch.output && batch.output.text) || '' })
+            ? batchExec(batch, { text: batch.output?.text, incomplete: batch.incomplete })
             : await pool.execute(route, step.operation || 'chat', req, { ...ctx, routeKey: route.key, routeVersion: route.version, promptHash: sha256({ s: system, u: user, i: image ? image.base64.length : 0 }) });
+        // A resumed step has no live pool call to log. Its provider has already charged the batch rate,
+        // even if the workflow now rejects the answer.
+        if (batch && ctx.logRequest) {
+            await ctx.logRequest({ operation: step.operation || 'chat', provider_key: exec.provider, model_key: exec.model,
+                route_key: route.key, route_version: route.version, status: 'ok', cost_usd: exec.cost,
+                tokens_in: exec.usage.input, tokens_out: batch.usage?.output || 0, tokens_reasoning: exec.usage.reasoning, tokens_cached: exec.usage.cached, tokens_cache_write: exec.usage.cache_write });
+        }
         // synthetic: the stub answered (no provider configured, or a test); a postprocess that checks an answer's
         // substance (a space needs a real index.html) lets a synthetic answer through in the right shape.
-        const r = { text: exec.result.text || '', json: exec.result.json || null, synthetic: Boolean(exec.synthetic) };
+        const r = { incomplete: exec.result.incomplete, text: exec.result.text, json: exec.result.json || null, synthetic: Boolean(exec.synthetic) };
         if (step.postprocess === SCENE_HOOK) {
             r.finishReason = exec.result.finishReason ?? exec.result.finish
                 ?? exec.result.completion?.choices?.[0]?.finish_reason ?? exec.result.message?.stop_reason;
@@ -348,27 +357,11 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             const providers = new Map((await registry.listProviders()).map(p => [p.key, p]));
             const rows = await registry.listModels();
             const offers = [];
+            const firstParty = Boolean(ctx && ctx.requesterType === 'service');
+            const wantedType = base.capability === 'embed' ? 'embedding' : base.capability === 'image' ? 'image' : 'chat';
             for (const [group, entry] of entries.entries()) {
-                const dynamic = ['openvibe', 'openvibe/auto'].includes(entry.model);
-                for (const row of rows) {
-                    const provider = providers.get(row.provider_key);
-                    if (!provider || row.status !== 'active' || provider.status !== 'active') continue;
-                    const wantedType = base.capability === 'embed' ? 'embedding' : base.capability === 'image' ? 'image' : 'chat';
-                    if (row.type !== wantedType && !(wantedType === 'chat' && row.type === 'vision')) continue;
-                    // OpenVibe's own services (Blog's covers, Live's pictures) use a provider inside our products: first-party use,
-                    // not resale, as accessOffered says for the native routes (12-11: Blog's covers through this compatible route
-                    // were refused every image offer, "No requested model is available"; Codex's terms review of the image hosts
-                    // found them RESTRICTED: first-party use only). An outside caller still gets only what the network may resell.
-                    const firstParty = ctx && ctx.requesterType === 'service';
-                    if ((!firstParty && !modelCatalog.managedAccessAllowed(provider)) || provider.metadata?.hidden || provider.metadata?.synthetic) continue;
-                    // A listed id routes in every form the lists show it (12-07: /v1/models listed gemini/gemma-4-26b-a4b-it, the
-                    // provider's own key and model, and asking for it answered 404 because only the canonical id matched).
-                    if (!dynamic && ![require('../exchange/catalog').canonicalOf(row, provider), row.metadata?.id, `${row.provider_key}/${row.model_key}`].includes(entry.model)) continue;
-                    if (row.metadata?.hidden || row.metadata?.synthetic || row.metadata?.restricted || row.metadata?.byok) continue;
-                    const access = row.provider_access || row.metadata?.provider_access;
-                    if (access === 'CUSTOMER_BYOK' || (access === 'RESTRICTED' && !firstParty)) continue;
-                    offers.push({ provider: row.provider_key, model: row.model_key, group, variant: entry.variant });
-                }
+                for (const o of routing.eligibleOffers({ rows, providers, model: entry.model, wantedType, firstParty }))
+                    offers.push({ provider: o.provider, model: o.model, group, variant: entry.variant, requested: entry.model });
             }
             if (!offers.length) throw new AiError(404, 'ai.model_not_found', 'No requested model is available');
             return { route: base, selection: { kind: 'compat', offers, policy } };
@@ -758,7 +751,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
     }
 
     async function devblogStep(step, input, wf, run, ctx) {
-        const usage = { input: 0, output: 0, cached: 0 };
+        const usage = { input: 0, output: 0, reasoning: 0, cache_write: 0, cached: 0 };
         let cost = 0, savedUsd = 0, last;
         const output = await require('./devblog').execute({ input, call: async (phase, payload) => {
             last = await llmStep({ kind: 'llm', template: `content.devblog.${phase}`, output: 'json', operation: 'generate', params: { max_tokens: 6000, temperature: 0.3 } }, { payload: JSON.stringify(payload) }, wf, run, ctx);
@@ -779,7 +772,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
      */
     async function execute(wf, run, input, ctx) {
         let last = null;
-        const usage = { input: 0, output: 0, cached: 0, characters: 0 };
+        const usage = { input: 0, output: 0, reasoning: 0, cache_write: 0, cached: 0, characters: 0 };
         let cost = 0;
         // BA1: what the wait earned, over every call the run made (a run may call a provider more than once).
         let saved = 0;
@@ -804,7 +797,9 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             if (last.exec) {
                 exec = last.exec;
                 usage.input += exec.usage.input || 0;
-                usage.output += exec.usage.output || 0;
+                usage.output += (exec.usage.output || 0) + (exec.usage.reasoning || 0);
+                usage.reasoning += exec.usage.reasoning || 0;
+                usage.cache_write += exec.usage.cache_write || 0;
                 usage.cached += exec.usage.cached || 0;
                 usage.characters += exec.usage.characters || 0;
                 cost += exec.cost || 0;

@@ -37,7 +37,7 @@ for (const kind of ['web', 'images', 'icons']) {
             ...(kind === 'web' ? {
                 depth: { type: 'string', enum: ['instant', 'fast', 'standard', 'deep'], description: 'instant: one engine. fast (the v2 default): two engines of different kinds side by side. standard: three engines, two rewrites of the question, the top three pages read for the passage that answers it. deep: standard plus a second round for what the first did not cover and six pages read.' },
                 queries: { type: 'array', maxItems: 5, items: { type: 'string', minLength: 1, maxLength: 500 }, description: 'More queries searched with q (or instead of it), merged into one list.' },
-                output: { type: 'string', enum: ['results', 'answer', 'structured'], description: 'results (default); answer: a sourced answer, every claim cited [n] with the cited sources listed; structured: JSON shaped by schema, filled from the sources only.' },
+                output: { type: 'string', enum: ['results', 'answer', 'structured'], description: 'results (default); answer: a sourced answer, every claim cited [n] with the cited sources listed (a failed or blank write is tried once more, only by a writer that has not written it, within the same hold; with no answer, no_answer { step: search | sources | answer, reason, sources } names the step that failed); structured: JSON shaped by schema, filled from the sources only.' },
                 schema: { type: 'object', description: 'The JSON schema for output structured (at most 8 KB).' },
                 engines: { type: 'array', maxItems: 5, items: { type: 'string' }, description: '["auto"] (default) or engine ids searched side by side and merged.' },
                 include_domains: { type: 'array', maxItems: 20, items: { type: 'string' }, description: 'Only results from these sites (and searches aimed at them).' },
@@ -144,13 +144,14 @@ const factStatus = { type: 'string', enum: ['confirmed', 'reported', 'disputed']
 const factSources = { type: 'array', items: { type: 'integer' }, description: 'Numbers in sources' };
 paths['/v1/find'] = { post: {
     operationId: 'find', tags: ['exchange'], summary: 'What a link, a photo or a few words are about: the thing, its facts and the pages that say so', security: [{ bearer: [] }],
-    description: 'Reads what was given, searches, and answers the facts of the chosen profile. A fact is confirmed by the maker\'s own site or by `agree` separate sites (pages of one site, or with the same text, count once), else reported; when pages differ every value is kept in others, and two with the same standing are disputed. A value no cited page carries is dropped. gaps says what could not be found. Held at every step\'s ceiling and charged what ran.',
+    description: 'Reads what was given, searches, and answers the facts of the chosen profile. A fact is confirmed by the maker\'s own site or by `agree` separate sites (pages of one site, or with the same text, count once), else reported; when pages differ every value is kept in others, and two with the same standing are disputed. Prices in different currencies are separate facts, never a dispute; an amount whose currency no page tells has unknown: ["currency"]. A value no cited page carries is dropped. A link behind a sign-in or cookie wall counts as not read, and when a link or photo is given every thing answered is one it names. gaps says what could not be found. Held at every step\'s ceiling and charged what ran.',
     requestBody: { required: true, ...json({ ...find.BODY, properties: { ...find.BODY.properties, purpose: properties.purpose, private: properties.private } }) },
     responses: { 200: { description: 'The things found, the pages read, and the receipt', ...json({ type: 'object', required: ['things', 'sources', 'gaps', 'receipt'], properties: {
         things: { type: 'array', items: { type: 'object', required: ['name', 'facts'], properties: {
             name: { type: 'string' }, kind: { type: 'string' }, maker: { type: ['string', 'null'] }, confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
             facts: { type: 'array', items: { type: 'object', required: ['field', 'value', 'status', 'sources'], properties: {
                 field: { type: 'string' }, value: factValue, status: factStatus, sources: factSources, official: { type: 'boolean' },
+                unknown: { type: 'array', items: { type: 'string', enum: ['currency'] }, description: 'What no page tells of the value: currency, for an amount whose currency cannot be told' },
                 others: { type: 'array', items: { type: 'object', properties: { value: factValue, status: factStatus, sources: factSources } } },
             } } },
             matches: { type: 'array', items: { type: 'object', properties: { site: { type: 'string' }, title: { type: 'string' }, url: { type: 'string' } } }, description: 'The same thing on OpenVibe\'s own sites' },
