@@ -57,6 +57,9 @@ const kindOf = (row) => {
 
 const accessOf = (provider) => (provider && ACCESS.includes(provider.provider_access) ? provider.provider_access : 'UNVERIFIED');
 const managedAccessAllowed = (provider) => MANAGED_ACCESS.includes(accessOf(provider));
+// The Exchange catalog projects access from the exact registry offer before relabeling
+// pooled providers. A display label cannot re-establish that deployment's entitlement.
+const managedCatalogOfferAllowed = (offer) => MANAGED_ACCESS.includes(offer?.access);
 
 /**
  * A gateway's access is not catalog-wide (plan 37, provider-access-terms-1213.md:12): OpenRouter resells other
@@ -376,5 +379,5 @@ const isPrivateAlias = (model) => typeof model === 'string' && model.trim().toLo
 
 module.exports = { markupOf,
     ACCESS, MANAGED_ACCESS, ALIASES, EXACT_ID, FEATURE_KEYS, isPrivateAlias,
-    accessOf, managedAccessAllowed, perModelAccess, accessEvidenceOf, offerAccessOf, managedOfferAllowed, accessReason, artifactOf, entryOf, entries, exactOffers, select, facts, disclosureOf, retailRate, kindOf, featuresOf,
+    accessOf, managedAccessAllowed, managedCatalogOfferAllowed, perModelAccess, accessEvidenceOf, offerAccessOf, managedOfferAllowed, accessReason, artifactOf, entryOf, entries, exactOffers, select, facts, disclosureOf, retailRate, kindOf, featuresOf,
 };

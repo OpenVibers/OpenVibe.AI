@@ -195,10 +195,8 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     // the menu's Vibe waited on it (11-18).
     const { memo } = require('../api/exchange');
     const catalogs = new Map();
-    // The providers, kept 30 s like the catalogue: the OpenVibe group lists only what managed routing can run.
-    const providersNow = memo(async () => new Map((await registry.listProviders()).map((p) => [p.key, p])), 30_000, clock);
     const catalogFor = (kind) => {
-        if (!catalogs.has(kind)) catalogs.set(kind, memo(() => catalog.models({ kind }), 30_000, clock));
+        if (!catalogs.has(kind)) catalogs.set(kind, memo(() => catalog.models({ kind, imagePrices: kind === 'image', offerVision: kind === 'chat' }), 30_000, clock));
         return catalogs.get(kind)();
     };
     let cachedAt = 0;
@@ -459,36 +457,40 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
     /** What the chip's sheet shows: the resolved choice, why, and the options grouped by source. */
     async function get(name, { subject = null } = {}) {
         const resolved = await resolve(name, { subject });
+        // A saved or kind choice must not move the recommendation from the category's model to the built-in (Auto would
+        // show the cheapest model as Recommended), nor an image task's from the owner's image model to Auto.
+        const recommended = await recommendation(resolved, subject);
         if (resolved.task.kind === 'search') {
             return {
-                ...resolved, recommended: await recommendation(resolved, subject), adult: false,
+                ...resolved, picked: resolved.choice, recommended, recommended_pick: recommended, catalog_estimate: null, adult: false,
                 options: {
                     openvibe: ENGINES.map((engine) => ({ model: `search/${engine}`, source: 'openvibe', name: engine, maker: null, price_estimate_usd: engine === 'deepseek' ? null : 0, speed_ms: null, quality: null, adult: false })),
                     keys: [], machines: [],
                 },
             };
         }
-        const [qualityRows, adult, raw, keys, own, providerBy] = await Promise.all([
+        const [qualityRows, adult, raw, keys, own] = await Promise.all([
             ratings(),
             subject && adultStatus ? adultStatus.adultFor(subject).catch(() => false) : false,
             catalogFor(resolved.task.kind === 'image' ? 'image' : 'chat'),
             subject && credentials ? credentials.listSelf(subject) : [],
             subject && machines ? machines.mine(subject).catch(() => []) : [],
-            providersNow(),
         ]);
         const options = { openvibe: [], keys: [], machines: [] };
-        const { managedAccessAllowed, MANAGED_ACCESS } = require('../providers/model-catalog');
-        // The offer's own access (the catalogue's, per model: a gateway's model needs its own evidence), when it says one.
-        const offerManaged = (o) => o.access === undefined || MANAGED_ACCESS.includes(o.access);
+        const { managedCatalogOfferAllowed } = require('../providers/model-catalog');
         for (const m of raw.models) {
             if (m.uncensored && !adult) continue;
-            if (resolved.task.kind === 'vision' && !(m.capabilities && m.capabilities.vision)) continue;
+            // A vision task needs a deployment that sees images, read on each offer: the group's vision flag says only
+            // that some deployment does, and it may be one managed routing cannot use while a text-only one is priced.
+            const capable = resolved.task.kind === 'vision' ? m.offers.filter((o) => o.vision === true) : m.offers;
+            if (!capable.length) continue;
             // OpenVibe's own supply is what managed routing may run: offers the network may resell (12-11: Actor's
             // picker offered Free Gemma 4 26B from an UNVERIFIED provider, and the run answered "No requested model is
             // available"). The person's own key still reaches every offer of its provider (the Keys group below).
-            const managed = m.offers.filter((o) => { const p = providerBy && providerBy.get(o.provider); return !providerBy || (p && managedAccessAllowed(p) && offerManaged(o)); });
-            // An estimate for one run: 1,000 input and 1,000 output tokens, the plan's own measure.
-            const prices = managed.filter((o) => o.price).map((o) => (o.price.in + o.price.out) / 1000);
+            const managed = capable.filter(managedCatalogOfferAllowed);
+            // One picture for images; 1,000 input and 1,000 output tokens for text, code and vision.
+            const prices = managed.map((o) => resolved.task.kind === 'image' ? o.price_per_image_usd
+                : o.price && (o.price.in + o.price.out) / 1000).filter(Number.isFinite);
             const speeds = managed.map((o) => o.speed && o.speed.p50_ms).filter((n) => n != null).sort((a, b) => a - b);
             const rated = qualityRows.find((r) => r.id === m.canonical);
             const row = {
@@ -499,7 +501,7 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
                 adult: Boolean(m.uncensored),
             };
             if (managed.length) options.openvibe.push(row);
-            if (keys.some((key) => m.offers.some((o) => o.provider === key.provider))) options.keys.push({ ...row, source: 'keys', price_estimate_usd: 0 });
+            if (keys.some((key) => capable.some((o) => o.provider === key.provider))) options.keys.push({ ...row, source: 'keys', price_estimate_usd: 0 });
         }
         // A machine's model is offered only for what it does (12-13, UI note #693): text, code and vision tasks take its
         // chat models, an image task its image models; an embedding model answers neither.
@@ -512,16 +514,21 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
                 options.machines.push({ model, source: 'machines', machine: machine.id, name: model, maker: null, machine_name: machine.name, price_estimate_usd: 0, speed_ms: null, quality: null, adult: false });
             }
         }
-        // A saved or kind choice must not move the recommendation from the category's model to the built-in (Auto would
-        // show the cheapest model as Recommended), nor an image task's from the owner's image model to Auto.
-        const recommended = await recommendation(resolved, subject);
-        // A dynamic choice (openvibe/auto, openvibe/cheapest) shows the cheapest priced model it may use, so the chip
-        // names a real model before it runs; the run itself still goes through the router.
-        const priced = options.openvibe.filter((o) => o.price_estimate_usd != null && !o.adult).sort((a, b) => a.price_estimate_usd - b.price_estimate_usd);
-        const concrete = (c) => !c.model.startsWith('openvibe/') || !priced.length ? c : choice({ model: priced[0].model, source: 'openvibe' });
-        // picked: the choice as it was made (openvibe/auto stays Auto), so a chip can say Auto and name the model it runs on
-        // (UI note #1557: Chat's Vibe read back Claude Haiku 5.5 after Auto was saved).
-        return { ...resolved, choice: concrete(resolved.choice), picked: resolved.choice, recommended: concrete(recommended), options, adult };
+        // The catalogue example is a price only, never a route prediction: Auto leaves the model to the router, and even
+        // Cheapest can fall back. Only run.answered names the result. choice and recommended stay the selection as made
+        // (the same as picked and recommended_pick): Network's Frame read choice and showed a person who saved Auto a
+        // concrete model as their choice.
+        const lowest = options.openvibe.filter((o) => !o.adult && Number.isFinite(o.price_estimate_usd))
+            .sort((a, b) => a.price_estimate_usd - b.price_estimate_usd)[0];
+        const dynamic = (c) => c.source === 'openvibe' && (c.model === 'openvibe/auto' || c.model === 'openvibe/cheapest');
+        return {
+            ...resolved, picked: resolved.choice, recommended_pick: recommended,
+            choice: resolved.choice, recommended,
+            catalog_estimate: lowest && dynamic(resolved.choice)
+                ? { basis: 'lowest_priced_standard_offer', model: lowest.model, price_estimate_usd: lowest.price_estimate_usd }
+                : null,
+            options, adult,
+        };
     }
 
     return { seed, tasks, task, register, defaults, putDefaults, categoryDefaults, putCategoryDefaults, categories, taskQuality, save, resolve, get };

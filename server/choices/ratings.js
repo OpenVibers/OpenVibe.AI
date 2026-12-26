@@ -44,13 +44,13 @@ function createRatings({
 // a global rating or an empty category cannot substitute for measurement of the requested work.
 const ARENA_CATEGORIES = { writing: 'writing', coding: 'code', chat: 'chat', reasoning: 'reasoning', translating: 'translation' };
 
-function createCategoryModel({ catalog, registry, fetchImpl, clock, benchUrl = 'https://bench.openvibe.services' }) {
-    const { managedAccessAllowed, MANAGED_ACCESS } = require('../providers/model-catalog');
+function createCategoryModel({ catalog, fetchImpl, clock, benchUrl = 'https://bench.openvibe.services' }) {
+    const { managedCatalogOfferAllowed } = require('../providers/model-catalog');
     const { memo } = require('../api/exchange');
     const managedModels = memo(async () => {
-        const [{ models }, providers] = await Promise.all([catalog.models({ kind: 'chat' }), registry.listProviders()]);
-        const allowed = new Set(providers.filter((p) => p.status === 'active' && managedAccessAllowed(p)).map((p) => p.key));
-        return new Set(models.filter((m) => !m.uncensored && m.offers.some((o) => allowed.has(o.provider) && (o.access === undefined || MANAGED_ACCESS.includes(o.access)))).map((m) => m.canonical));
+        const { models } = await catalog.models({ kind: 'chat' });
+        return new Set(models.filter((m) => !m.uncensored && m.offers.some((o) => o?.status !== 'down' && managedCatalogOfferAllowed(o)))
+            .map((m) => m.canonical));
     }, 60000, clock);
     const boards = new Map(Object.entries(ARENA_CATEGORIES).map(([category, arena]) => [
         category, createRatings({
