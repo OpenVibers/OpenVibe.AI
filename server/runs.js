@@ -390,13 +390,20 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 : principal.kind === 'user' && requester.type === 'user' ? requester.id
                     : asked.on_behalf_of && asked.on_behalf_of.type === 'user' && typeof asked.on_behalf_of.id === 'string' ? asked.on_behalf_of.id : null;
             const idem = asked && asked.idempotency_key != null ? String(asked.idempotency_key) : null;
+            const owner = person ? { type: 'user', id: String(person) } : null;
+            // The owner is part of the key: one service refused with one key for two people leaves two receipts, each
+            // its own person's, never one shared (and attributed to whoever was refused first).
             const receipt = refusalReceipt({
                 workflow: seen.wf.key, version: seen.wf.version, code: err.code, detail: err.detail,
-                key: idem ? stableStringify([requester.type, requester.id, idem, seen.wf.key, err.code, err.detail, asked.input === undefined ? null : sha256(asked.input)]) : null,
+                key: idem ? stableStringify([requester.type, requester.id, owner ? owner.type : null, owner ? owner.id : null, idem, seen.wf.key, err.code, err.detail, asked.input === undefined ? null : sha256(asked.input)]) : null,
                 createdAt: iso(clock.now()),
             });
-            await receipts.record(receipt, { requester: { type: requester.type, id: requester.id }, owner: person ? { type: 'user', id: person } : null });
-            err.extra = { ...(err.extra || {}), receipt_id: receipt.id };
+            // Written once, and named only when the stored receipt is this requester's and this owner's.
+            if (await receipts.recordRefusal(receipt, { requester: { type: requester.type, id: requester.id }, owner })) {
+                err.extra = { ...(err.extra || {}), receipt_id: receipt.id };
+            } else {
+                log.warn(`[runs] ${seen.wf.key}: the refusal's receipt id is held by another requester or owner; not named`);
+            }
         } catch (writeErr) {
             log.warn(`[runs] ${seen.wf.key}: the refusal's receipt was not written: ${writeErr && writeErr.message}`);
         }

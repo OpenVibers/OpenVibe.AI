@@ -124,6 +124,33 @@ t.test("a recovery create inside its caller's transaction (pending) is refused p
     assert.match(String(plain && plain.extra && plain.extra.receipt_id), /^rcpt_/);
 });
 
+t.test('distinct-owner-receipt-isolation: one service, one key, two people: two receipts, each its own person\'s', async () => {
+    const send = (who) => request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: chat, body: VIBE({ idempotency_key: 'vibe-turn-0002', on_behalf_of: { type: 'user', id: who } }) });
+    const a = await send(PERSON);
+    const b = await send(OTHER);
+    assert.deepStrictEqual([a.status, b.status], [422, 422]);
+    assert.match(String(a.body.receipt_id), /^rcpt_/);
+    assert.match(String(b.body.receipt_id), /^rcpt_/);
+    assert.notStrictEqual(a.body.receipt_id, b.body.receipt_id, 'two owners never share one refusal receipt');
+    const owner = async (id) => (await request(h.base, 'GET', `/v1/receipts/${id}`, { tok: staff })).body.receipt.owner;
+    assert.deepStrictEqual(await owner(a.body.receipt_id), { type: 'user', id: PERSON });
+    assert.deepStrictEqual(await owner(b.body.receipt_id), { type: 'user', id: OTHER });
+    // Each person reads their own refusal and never the other's.
+    const asOther = token('wiki', ['ai.run.read'], { extra: { on_behalf_of: OTHER } });
+    assert.strictEqual((await request(h.base, 'GET', `/v1/receipts/${b.body.receipt_id}`, { tok: asOther })).status, 200);
+    assert.strictEqual((await request(h.base, 'GET', `/v1/receipts/${a.body.receipt_id}`, { tok: asOther })).status, 404);
+    // The same person again with the same key still keeps their one receipt.
+    assert.strictEqual((await send(OTHER)).body.receipt_id, b.body.receipt_id);
+
+    // A refusal receipt id already held by another requester or owner is never rewritten, taken over or handed out.
+    const held = (await h.db.prepare('SELECT * FROM ai_receipts WHERE id = ?').get(a.body.receipt_id));
+    const taken = await h.receipts.recordRefusal({ id: a.body.receipt_id, run_id: null, status: 'refused', created_at: new Date().toISOString() },
+        { requester: { type: 'service', id: 'chat' }, owner: { type: 'user', id: OTHER } });
+    assert.strictEqual(taken, null);
+    const after = await h.db.prepare('SELECT * FROM ai_receipts WHERE id = ?').get(a.body.receipt_id);
+    assert.deepStrictEqual([after.owner_id, String(after.body)], [held.owner_id, String(held.body)]);
+});
+
 t.test('a receipt that cannot be written leaves the refusal as it was', async () => {
     await h.db.exec('ALTER TABLE ai_receipts RENAME TO ai_receipts_away');
     try {
