@@ -243,6 +243,9 @@ t.test('the cost: every speech-to-text window and every try of a retried frame i
         assert.strictEqual(attempts.filter((a) => a.operation === 'chat').length, 3 + 2 + 1, 'three frames, two asked again, one analysis');
         assert.strictEqual(sum, round(2 * PRICE.transcribe + 5 * PRICE.frame + PRICE.analyse));
         assert.strictEqual(round(out.receipt.cost_usd), sum, 'the receipt counts every provider attempt');
+        // The analysis says succeeded from inside its run; the run row (its cost) is written when that run returns.
+        const live = h.runs.inflight.get(id);
+        assert.strictEqual((await h.runs.wait({ run: { id }, promise: live ? live.promise : null }, 30000)).status, 'succeeded');
         const run = await h.db.prepare('SELECT cost_usd, tokens_in, tokens_out FROM runs WHERE id = ?').get(id);
         assert.strictEqual(round(run.cost_usd), sum, 'the run (and so its settlement) counts every provider attempt');
         assert.strictEqual(Number(run.tokens_in), attempts.reduce((n, a) => n + Number(a.tokens_in), 0), 'and every attempt\'s tokens');
