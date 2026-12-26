@@ -106,6 +106,11 @@ const tier = require('../policy/tier');
 async function policyAllows(registry, provider, modelId, policy = 'standard') {
     if (!provider) return false;
     const row = modelId ? await registry.getModel(provider.key, modelId) : null;
+    return offerPolicyAllows(provider, row, policy);
+}
+/** policyAllows for a model row the caller already has. */
+function offerPolicyAllows(provider, row, policy = 'standard') {
+    if (!provider) return false;
     const offerUncensored = tier.offerIsUncensored(provider, row);
     return policy === 'uncensored' ? offerUncensored : !offerUncensored;
 }
@@ -327,6 +332,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (holder.limit) { probesInFlight.delete(holder.limit); holder.limit = null; }
     }
     let localActive = 0;
+    // Who held the shared local model, and (AI_LOCAL_LLM_CALLER_BUDGETS) how much each caller may (plan new 243).
+    // The budget is decided when the slot is claimed (handed over from the queue too), counting the caller's settled time
+    // and its calls still holding the slot; budgeted callers' time is kept in ai_local_model_usage across restarts.
+    const localShare = require('../budget/local-share').createLocalShare({ budgets: config.localLlm && config.localLlm.callerBudgets,
+        windowSeconds: config.localLlm && config.localLlm.budgetWindowSeconds, now: () => clock.now(), db, log });
     // Work only the local model may do waits its turn (2026-12-06): private data has nowhere else to go, and another model's vectors cannot be
     // compared with the stored ones. While Search embedded its backlog, every private request was refused within half a second.
     // First come, first served, a few at most; everything else still goes on to the next offer at once.
@@ -1031,6 +1041,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const p = await registry.getProvider(providerKey);
         if (!p || isFreeProvider(p)) return null;
         const row = model ? await registry.getModel(providerKey, model) : null;
+        return cardsOf(p, row, model, { supply });
+    }
+    /** rateCardsFor for a provider record and model row the caller already has. */
+    function cardsOf(p, row, model, { supply = false } = {}) {
+        if (!p || isFreeProvider(p)) return null;
+        const providerKey = p.key;
         const markup = supply ? 0 : (Number(p.metadata && p.metadata.markup_percent) || 0);
         const override = !supply && row && row.metadata && row.metadata.owner_override && row.metadata.owner_override.cost;
         const baseCost = row ? { ...row.cost, ...(override || {}) } : null;
@@ -1778,6 +1794,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return { order, explain, placement: result, rateCards: rest.rateCards || [], states: rest.states || [] };   // placement: the platform.placement-result@1 explain is built from (pool routes)
     }
 
+    /** describeCandidate for a provider record and model row the caller already has (priceFor: rateCardsFor's cards). */
+    function knownCandidate(c, { row = null, record = null }) {
+        const model = c.model || (record && record.default_model) || null;
+        const cards = cardsOf(record, row, model);
+        const prices = cards ? rates.pricesOf(cards) : { in: 0, out: 0 };
+        return { provider: c.provider, model, caps: capabilitiesOf(row, record), row, record, priceIn: Number(prices.in) || 0, priceOut: Number(prices.out) || 0 };
+    }
+
     /**
      * What the catalogue knows about one candidate (L36 Y7): its capabilities, its prices, its strength tier.
      */
@@ -1789,6 +1813,56 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const caps = capabilitiesOf(row, p);
         const prices = await priceFor(c.provider, model);
         return { provider: c.provider, model, caps, row, record: p, priceIn: Number(prices.in) || 0, priceOut: Number(prices.out) || 0 };
+    }
+
+    /**
+     * The facts a compatible run's provider policy is judged on, for one route and operation: the catalogue's prices,
+     * the provider's declared data policy, the measured latency and throughput (createProviderMetrics) and, for the
+     * quality and value sorts, Bench's event-fed rating. The prices are the billed ones: the retail card a Balance
+     * charge is settled on (modelCatalog.retailRate: the owner's override and the provider's margin), never the supply
+     * cost, so a max_price ceiling holds against what the caller pays (12-22: a $1.50/M ceiling admitted an offer billed
+     * at $2/M on $1/M supply). An offer with no card has no known price. → async (candidate, known?) => facts. Dispatch and the routing
+     * preview both call it, so a preview judges a sort on the same stored evidence a run does (12-22: the preview had
+     * no measurements and excluded every offer under latency, quality or value). `known` ({ row, record }) skips the
+     * registry read when the caller already has the rows. Reads only.
+     */
+    async function compatFacts({ route, operation, sort }) {
+        const ratingEvidence = require('../bench/evidence');
+        let ratings = [];
+        if (bench && ['quality', 'value'].includes(sort)) {
+            // Messages shares completion ratings; this is a provider method, not a public capability.
+            const ratingOperation = operation === 'messages' ? 'complete' : operation;
+            const ratingRoute = operation === 'messages' ? { ...route, capability: ratingOperation } : route;
+            for (const kind of bench.kindCandidates(ratingRoute, ratingOperation)) {
+                ratings = await bench.list(kind, bench.categoryFor(route));
+                if (ratings.length) break;
+            }
+        }
+        const metricsStore = createProviderMetrics({ db, clock });
+        return async (c, known = null) => {
+            const d = known ? { row: known.row || null, record: known.record || null } : await describeCandidate(c);
+            const privacy = exchangePrivacy.dataPolicyOf(d.record) || {};
+            const metrics = await metricsStore.get(c.provider, c.model);
+            // Report's board pages read Bench. Use the same event-fed ratings, never a declared tier.
+            const rating = ratings.find(row => ratingEvidence.usable(row) && (
+                ratingEvidence.matchesOffer(row, c) || ratingEvidence.matchesOffer(row, {
+                    ...c, model: require('../exchange/catalog').canonicalOf(d.row, d.record),
+                })
+            ));
+            const card = d.row ? modelCatalog.retailRate(d.row, d.record) : null;
+            const usd = (nano) => (nano == null ? null : Number(nano) / 1e9);
+            // The run is metered on rateCardsFor's cards (publishUsage, the run's cost_usd an Exchange key settles on),
+            // which take the row's price only when it names an input rate and otherwise AI_PRICING_JSON or the flat
+            // rates. A side is held at the higher of the two cards, so a ceiling holds against either charge (12-23: a
+            // row with only out_per_mtok 1 passed a $1/M completion ceiling and was metered at the $15/M flat rate).
+            // A side the Balance card does not price stays unknown, as before.
+            const metered = d.record ? cardsOf(d.record, d.row, c.model) : null;
+            const billed = (retail, side) => (retail == null ? null
+                : metered ? Math.max(retail, Number(metered[side].unit_price_usd) || 0) : retail);
+            return { priceIn: billed(usd(card?.input_nano_usd_per_m), 'in'), priceOut: billed(usd(card?.output_nano_usd_per_m), 'out'), training: privacy.training,
+                retention: privacy.retention, latency: metrics?.ttft_ms, throughput: metrics?.decode_tps,
+                quality: rating ? Number(rating.rating) : null };
+        };
     }
 
     /**
@@ -1806,8 +1880,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * catalogue's tier, its quantization, the region it runs in and its privacy class. Everything is read from the
      * catalogue, the rate cards and the provider's own record: nothing is guessed.
      */
-    async function constraintFacts(c) {
-        const d = await describeCandidate(c);
+    // `known` ({ row, record }): the rows the routing preview already has, described as describeCandidate does without
+    // reading the registry again, so its routing preset and data policy are judged on the facts a run judges them on.
+    async function constraintFacts(c, known = null) {
+        const d = known ? knownCandidate(c, known) : await describeCandidate(c);
         const meta = (d.row && d.row.metadata) || {};
         const artifact = d.row ? modelCatalog.artifactOf(d.row, d.record) : null;
         const declared = exchangePrivacy.dataPolicyOf(d.record);
@@ -1910,15 +1986,42 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return 'circuit_open';
     }
 
+    /**
+     * Why an offer cannot be dispatched from what the records say alone (no health, rate or probe state). skipReason
+     * starts with it, and the routing preview drops the offers it names (12-22: the preview listed a model sync had
+     * marked gone, which every run skips).
+     */
+    function recordSkipReason(p, row) {
+        if (p.status !== 'active') return 'disabled';
+        if (row?.metadata?.missing_since) return 'model_gone';
+        if (row && row.status !== 'active') return 'model_disabled';
+        if (p.auth_mode !== 'none' && !credentialNotRequired(p) && !providerSecret(p, env)) return 'no_credentials';
+        return null;
+    }
+
+    /**
+     * Why a compatible run would skip an offer before any live state is read, for the caller ctx describes: the gates
+     * the run's offer loop applies on the records (appOffered, the content policy, accessOffered), then
+     * recordSkipReason. The routing preview drops what it names, so its empty list and the run's refusal agree (12-22:
+     * the preview listed an uncensored offer a standard run always skips, and called "unavailable" what the run answers
+     * 400 ai.model_unavailable). The payer and free-use gates depend on who pays and stay with the run.
+     */
+    function compatRecordSkip(p, row, ctx = {}) {
+        if (!p) return 'unknown_provider';
+        if (!appOffered(ctx, p)) return 'app_provider_not_allowed';
+        if (!offerPolicyAllows(p, row, ctx.contentPolicy || 'standard')) return 'content_policy';
+        if (!accessOffered(p, ctx)) return 'provider_access';
+        return recordSkipReason(p, row);
+    }
+
     async function skipReason(p, a, features, model = undefined, { readOnly = false, probeHolder = null } = {}) {
         if (!p || !a) return 'unknown_provider';
         if (p.status !== 'active') return 'disabled';
         // Read the current model state even on pinned/default routes: a sync retirement or owner switch
         // must take effect before the next attempt, without requiring the route to be rebuilt.
         const row = model ? await registry.getModel(p.key, model) : null;
-        if (row?.metadata?.missing_since) return 'model_gone';
-        if (row && row.status !== 'active') return 'model_disabled';
-        if (p.auth_mode !== 'none' && !credentialNotRequired(p) && !providerSecret(p, env)) return 'no_credentials';
+        const recorded = recordSkipReason(p, row);
+        if (recorded) return recorded;
         if (features.some(f => !a.supports(f))) return 'unsupported';
         // Its published limit for this minute is used up (Altare's 60 a minute, 30 for each flagship): the next offer.
         if (rateGate.full(p, model)) return 'rate_limited';
@@ -2669,41 +2772,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             }
         }
         if (ctx.compatRouting) {
-            const { select, policyFor } = require('../exchange/compat-routing');
-            const ordered = [];
-            const ratingEvidence = require('../bench/evidence');
-            let ratings = [];
-            if (bench && ['quality', 'value'].includes(ctx.compatRouting.policy.sort)) {
-                // Messages shares completion ratings; this is a provider method, not a public capability.
-                const ratingOperation = operation === 'messages' ? 'complete' : operation;
-                const ratingRoute = operation === 'messages' ? { ...route, capability: ratingOperation } : route;
-                for (const kind of bench.kindCandidates(ratingRoute, ratingOperation)) {
-                    ratings = await bench.list(kind, bench.categoryFor(route));
-                    if (ratings.length) break;
-                }
-            }
-            for (const group of [...new Set(ctx.compatRouting.offers.map(o => o.group))]) {
-                const offers = ctx.compatRouting.offers.filter(o => o.group === group);
-                const variant = offers[0]?.variant;
-                const { policy: requestedPolicy } = policyFor({ model: 'openvibe/auto' + (variant ? ':' + variant : ''), provider: ctx.compatRouting.policy });
-                const groupList = list.filter(c => offers.some(o => o.provider === c.provider && o.model === c.model));
-                const result = await select(groupList, requestedPolicy, async c => {
-                    const d = await describeCandidate(c);
-                    const privacy = exchangePrivacy.dataPolicyOf(d.record) || {};
-                    const metrics = await createProviderMetrics({ db, clock }).get(c.provider, c.model);
-                    // Report's board pages read Bench. Use the same event-fed ratings, never a declared tier.
-                    const rating = ratings.find(row => ratingEvidence.usable(row) && (
-                        ratingEvidence.matchesOffer(row, c) || ratingEvidence.matchesOffer(row, {
-                            ...c, model: require('../exchange/catalog').canonicalOf(d.row, d.record),
-                        })
-                    ));
-                    return { priceIn: d.row?.cost?.in_per_mtok ?? null, priceOut: d.row?.cost?.out_per_mtok ?? null, training: privacy.training,
-                        retention: privacy.retention, latency: metrics?.ttft_ms, throughput: metrics?.decode_tps,
-                        quality: rating ? Number(rating.rating) : null };
-                });
-                ordered.push(...result.allowed);
-                for (const x of result.excluded) explain.candidates.push({ ...x, eligible: false, excluded_reason: x.reason });
-            }
+            const facts = await compatFacts({ route, operation, sort: ctx.compatRouting.policy.sort });
+            const result = await require('../exchange/compat-routing').selectGroups(list, ctx.compatRouting.offers, ctx.compatRouting.policy, facts);
+            const ordered = result.allowed;
+            for (const x of result.excluded) explain.candidates.push({ ...x, eligible: false, excluded_reason: x.reason });
             list = ordered;
             if (!list.length) throw new AiError(503, 'ai.routing_unavailable', 'No provider satisfies the requested routing policy', { explain });
         }
@@ -2778,6 +2850,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const r = next && next.record;
                     if (!r || (freeSources && !allowsProvider(other.provider, r, freeSources))) continue;
                     if (isLocalModel(r) && !localCanServe(route, operation, req)) continue;
+                    // A caller over its local model budget is skipped there (local_budget): that offer cannot take the run.
+                    if (isLocalModel(r) && localShare.enabled) { await localShare.ready(); if (!localShare.would(ctx)) continue; }
                     if (!await skipReason(r, next.adapter, features, other.model || r.default_model || null, { readOnly: true })) return true;
                 }
             } catch (err) { log.warn(`[ai] could not tell whether another offer can answer: ${String(err && err.message || err).slice(0, 160)}`); }
@@ -2885,6 +2959,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'unsupported' });
                 continue;
             }
+            // A first look, so a caller already over its budget does not wait in the queue for nothing; the decision
+            // itself is taken again when the slot is claimed (below).
+            if (local && localShare.enabled) await localShare.ready();
+            const share = local ? localShare.admit(ctx) : null;
+            if (share && !share.ok) {
+                statFor(c.provider).skipped++;
+                tried.push({ provider: c.provider, skipped: 'local_budget' });
+                attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: share.why });
+                if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'local_budget' });
+                continue;
+            }
             let holdsLocal = false;
             if (local && localActive >= localLimit && attemptsMade < maxAttempts) {
                 const privateOnly = (!allowPrivateTraining && traits.isPrivateRequest(ctx)) || Boolean(route.constraints && route.constraints.provider_scope === 'local');
@@ -2907,6 +2992,18 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             }
             // L36 Y7: the fallback chain stops after three providers.
             if (attemptsMade >= maxAttempts) break;
+            // The caller's local budget, decided with the claim (no await in between): work that waited for its turn, or
+            // was handed the slot while a sibling still holds the other lane, is counted with that sibling's time.
+            const localClaim = local ? localShare.claim(ctx) : null;
+            if (localClaim && !localClaim.ok) {
+                if (holdsLocal) releaseLocal();
+                statFor(c.provider).skipped++;
+                tried.push({ provider: c.provider, skipped: 'local_budget' });
+                attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: localClaim.why });
+                if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'local_budget' });
+                continue;
+            }
+            const localTicket = localClaim ? localClaim.ticket : null;
             attemptsMade += 1;
             rateGate.take(p, model);
             // Claim the local slot and the provider's concurrency slot synchronously, before any await, so two
@@ -3034,6 +3131,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
                     statFor(c.provider).calls += p.kind === 'stub' ? 0 : 1;   // stub counts its own calls
+                    localShare.dispatched(localTicket);   // a call is a request sent to the model, each retry its own
                     // BA1: a Flex attempt for a caller that waits gets only the part of the wait it may use, so a
                     // too-slow tier gives way to the standard one in time (ctx.flexBudgetMs, server/runs.js).
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
@@ -3194,12 +3292,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     }
                     // A person who waits is not kept on a model that just timed out: the next one answers instead of a retry.
                     if (err && err.code === 'provider.timeout' && (err.firstAnswerCut || await anotherCanAnswer(i))) break;
-                    if (attempt < retries && !insufficientBalance(err) && retryable(err) && !(operation === 'image' && err.code === 'provider.timeout')) { attempt += 1; await sleep(config.retryDelayMs + Math.floor(Math.random() * Math.min(700, config.retryDelayMs)), ctx.signal).catch(() => {}); continue; }
+                    // A retry on the local model is more of the caller's budget: not once it is spent.
+                    if (attempt < retries && !insufficientBalance(err) && retryable(err) && !(operation === 'image' && err.code === 'provider.timeout') && localShare.within(localTicket)) { attempt += 1; await sleep(config.retryDelayMs + Math.floor(Math.random() * Math.min(700, config.retryDelayMs)), ctx.signal).catch(() => {}); continue; }
                     break;
                 }
             }
             } finally {
-                if (local) releaseLocal();
+                if (local) { localShare.settle(localTicket); releaseLocal(); }
                 if (concurrencyCap != null) activeCalls.set(c.provider, Math.max(0, (activeCalls.get(c.provider) || 1) - 1));
             }
             if (lastErr && lastErr.code === 'media.unreadable') unreadable = lastErr;
@@ -3245,7 +3344,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence };
+    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

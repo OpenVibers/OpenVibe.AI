@@ -1,0 +1,201 @@
+'use strict';
+/**
+ * The host's local model is one shared service (plan new 243): every app's work waits for the same slot. This keeps
+ * the account of who used it, and (only when the owner sets AI_LOCAL_LLM_CALLER_BUDGETS) a budget of local model
+ * seconds per caller per window, so one app's backlog cannot take the whole model from the others.
+ *
+ * A caller is the first-party service by its id (`search`, `live`, …), `app` for developer apps, `person` for people
+ * and `other` for anything else. People and apps are counted together, never by id: the account is for operators.
+ *
+ * The budget spec: `search=600,live=120,*=300` (seconds per window; `*` is every caller not named). Empty is off:
+ * every caller is admitted, as before, and nothing is written. A caller over its budget is skipped on the local
+ * offer with `local_budget`; the next offer answers, exactly as when the model is busy.
+ *
+ * The rules that keep a budget a budget:
+ * - It is decided when the slot is claimed (claim), not when the request first looked at the offer: work that waited
+ *   in the queue, or was handed the slot by another call, is checked again at that moment.
+ * - A caller's use is what it settled in this window plus what its calls still holding the slot have held so far,
+ *   so a second lane (AI_LOCAL_LLM_CONCURRENCY > 1) or a hand-off while a sibling still runs sees the sibling's time.
+ * - Windows are fixed (epoch-aligned, AI_LOCAL_LLM_BUDGET_WINDOW_S): a hold that crosses a boundary is split, each
+ *   part counted in the window it fell in.
+ * - Budgeted callers' settled time is kept in ai_local_model_usage, so a restart does not hand every caller a fresh
+ *   window; until that ledger has been read, budgeted callers are not admitted.
+ * - Calls are counted when one is sent to the model (dispatched), once per send (a retry is another call); the
+ *   seconds are how long the slot was held, sent or not.
+ */
+
+const SERVICE_ID_RE = /^[a-z][a-z0-9_.-]{0,40}$/;
+
+function parseBudgets(spec) {
+    const out = new Map();
+    for (const part of String(spec || '').split(',')) {
+        const m = part.trim().match(/^([a-z*][a-z0-9_.*-]{0,40})\s*=\s*(\d+(?:\.\d+)?)$/);
+        if (!m) continue;
+        out.set(m[1], Number(m[2]));
+    }
+    return out;
+}
+
+function callerOf(ctx = {}) {
+    const type = ctx && ctx.requesterType;
+    // A developer app's run is its project's (server/auth.js: requester { type: 'project' }, ctx.appRun); a batch's
+    // principal says 'app'. Both are `app`, so a budget for apps holds on every path.
+    if ((ctx && ctx.appRun) || type === 'project' || type === 'app') return 'app';
+    if (type === 'service') {
+        const id = String(ctx.requesterId || '').toLowerCase();
+        return SERVICE_ID_RE.test(id) ? id : 'other';
+    }
+    if (type === 'user') return 'person';
+    return 'other';
+}
+
+function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date.now(), db = null, log = console } = {}) {
+    const limits = parseBudgets(budgets);
+    const enabled = limits.size > 0;
+    const windowMs = Math.max(1, Number(windowSeconds) || 3600) * 1000;
+    const windowOf = (t) => Math.floor(t / windowMs) * windowMs;
+    const totals = new Map();   // caller -> { calls, heldMs, refused } since this process started (/metrics)
+    const ledger = new Map();   // window start -> Map(caller -> settled ms in that window)
+    const active = new Set();   // tickets still holding the slot: { caller, since, budget }
+    let loaded = !enabled || !db;   // nothing to read when budgets are off or there is no database
+    let loading = null;
+    let writes = Promise.resolve();
+
+    function total(caller) {
+        let e = totals.get(caller);
+        if (!e) { e = { calls: 0, heldMs: 0, refused: 0 }; totals.set(caller, e); }
+        return e;
+    }
+
+    function budgetOf(caller) {
+        if (limits.has(caller)) return limits.get(caller);
+        if (limits.has('*')) return limits.get('*');
+        return null;
+    }
+
+    function forget(t) {
+        const current = windowOf(t);
+        for (const w of ledger.keys()) if (w < current) ledger.delete(w);
+    }
+
+    /** Settled plus still-held milliseconds of this caller in the window that holds t. */
+    function usedMs(caller, t) {
+        const w = windowOf(t);
+        let ms = (ledger.get(w) && ledger.get(w).get(caller)) || 0;
+        for (const k of active) if (k.caller === caller) ms += Math.max(0, t - Math.max(k.since, w));
+        return ms;
+    }
+
+    /** Reads this and later windows' settled time back from the ledger (once; again after a failed read). */
+    function ready() {
+        if (loaded) return Promise.resolve();
+        if (!loading) {
+            loading = (async () => {
+                const t = now();
+                const rows = await db.prepare('SELECT caller, window_start, held_ms FROM ai_local_model_usage WHERE window_ms = ? AND window_start >= ?')
+                    .all(windowMs, windowOf(t));
+                for (const r of rows || []) {
+                    const w = Number(r.window_start);
+                    if (!ledger.has(w)) ledger.set(w, new Map());
+                    ledger.get(w).set(r.caller, Number(r.held_ms) || 0);
+                }
+                loaded = true;
+            })().catch((err) => {
+                log.warn(`[ai] the local model's budget ledger could not be read: ${err && err.message}`);
+            }).finally(() => { loading = null; });
+        }
+        return loading;
+    }
+
+    function refuse(caller, why) {
+        total(caller).refused++;
+        return { ok: false, caller, why };
+    }
+
+    function verdict(ctx, count = true) {
+        const caller = callerOf(ctx);
+        const budget = budgetOf(caller);
+        if (budget == null) return { ok: true, caller, budget };
+        const no = (why) => (count ? refuse(caller, why) : { ok: false, caller, why });
+        if (!loaded) return no(`${caller}'s local model budget cannot be checked: its ledger has not been read`);
+        if (usedMs(caller, now()) >= budget * 1000) return no(`${caller} has used its ${budget} s of the local model for this window`);
+        return { ok: true, caller, budget };
+    }
+
+    /** Whether the caller would be admitted now, counting nothing (the router's read-only look ahead). */
+    function would(ctx) {
+        return verdict(ctx, false).ok;
+    }
+
+    /** A look before waiting for the slot, so a caller already over its budget does not queue for nothing. */
+    function admit(ctx) {
+        const v = verdict(ctx);
+        return v.ok ? { ok: true, caller: v.caller } : v;
+    }
+
+    /**
+     * The decision itself, synchronous with taking the slot: → { ok: true, ticket } (the caller now holds the slot
+     * until settle(ticket)) or { ok: false, why }.
+     */
+    function claim(ctx) {
+        const v = verdict(ctx);
+        if (!v.ok) return v;
+        const ticket = { caller: v.caller, since: now(), budget: v.budget };
+        active.add(ticket);
+        return { ok: true, caller: v.caller, ticket };
+    }
+
+    /** Whether the ticket's caller still has time left, for sending the same work again (a retry). */
+    function within(ticket) {
+        if (!ticket || ticket.budget == null) return true;
+        return usedMs(ticket.caller, now()) < ticket.budget * 1000;
+    }
+
+    /** One request sent to the model under this ticket. */
+    function dispatched(ticket) {
+        if (ticket) total(ticket.caller).calls++;
+    }
+
+    function persist(caller, w, ms) {
+        writes = writes.then(() => db.prepare(`INSERT INTO ai_local_model_usage (caller, window_ms, window_start, held_ms, updated_at) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (caller, window_ms, window_start) DO UPDATE SET held_ms = ai_local_model_usage.held_ms + excluded.held_ms, updated_at = excluded.updated_at`)
+            .run(caller, windowMs, w, ms, new Date(now()).toISOString()))
+            .catch((err) => { log.warn(`[ai] the local model's budget ledger could not be written: ${err && err.message}`); });
+    }
+
+    /** The ticket gave the slot back: its hold is settled, each part in the window it fell in. */
+    function settle(ticket) {
+        if (!ticket || !active.delete(ticket)) return;
+        const end = Math.max(ticket.since, now());
+        total(ticket.caller).heldMs += end - ticket.since;
+        for (let from = ticket.since; from < end;) {
+            const w = windowOf(from);
+            const to = Math.min(end, w + windowMs);
+            if (!ledger.has(w)) ledger.set(w, new Map());
+            const byCaller = ledger.get(w);
+            byCaller.set(ticket.caller, (byCaller.get(ticket.caller) || 0) + (to - from));
+            if (enabled && db && ticket.budget != null) persist(ticket.caller, w, to - from);
+            from = to;
+        }
+        forget(end);
+    }
+
+    /** Resolves when every settled hold so far has been written. */
+    function flush() { return writes; }
+
+    /** Per caller: calls, seconds held, refusals, this window's seconds (settled and held) and the budget (null: none). */
+    function snapshot() {
+        const t = now();
+        const w = ledger.get(windowOf(t));
+        const names = new Set([...totals.keys(), ...(w ? w.keys() : []), ...[...active].map((k) => k.caller)]);
+        return [...names].sort().map((caller) => {
+            const e = totals.get(caller) || { calls: 0, heldMs: 0, refused: 0 };
+            return { caller, calls: e.calls, seconds: e.heldMs / 1000, refused: e.refused,
+                window_seconds: usedMs(caller, t) / 1000, budget_seconds: budgetOf(caller) };
+        });
+    }
+
+    return { admit, would, claim, within, dispatched, settle, ready, flush, snapshot, enabled };
+}
+
+module.exports = { createLocalShare, parseBudgets, callerOf };
