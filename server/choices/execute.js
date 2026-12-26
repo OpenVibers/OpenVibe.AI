@@ -36,7 +36,7 @@ async function reserveTaskOffers({ offers, maxCost, budget, req, registry, poolR
     return limited;
 }
 
-async function executeChoice({ execute, registry, poolRates, maxAttempts = 1, route, operation, req, ctx }) {
+async function executeChoice({ execute, registry, poolRates, recordSkip = null, maxAttempts = 1, route, operation, req, ctx }) {
     const plan = ctx.taskChoice;
     const candidates = [plan.choice, ...plan.fallbacks];
     let streamed = false;
@@ -80,8 +80,17 @@ async function executeChoice({ execute, registry, poolRates, maxAttempts = 1, ro
                     // A dynamic choice picks among the standard offers; an uncensored model is never chosen in silence.
                     if (dynamic && adult) continue;
                     if (adult) next.contentPolicy = 'uncensored';
-                    offers.push({ provider: provider.key, model: row.model_key });
+                    offers.push({ provider: provider.key, model: row.model_key, p: provider, row });
                 }
+                // A pin can name a direct and a pooled deployment of one model (openai/dall-e-3). An offer the pool
+                // would skip on its records for this caller (catalog access, app, content policy) is dropped before
+                // ordering and reservation, so it never takes the cost ceiling a usable offer needs. When none would
+                // run, the list stays whole and the pool's own refusal explains why.
+                if (recordSkip && picked.source !== 'keys') {
+                    const usable = offers.filter((o) => !recordSkip(o.p, o.row, next));
+                    if (usable.length) offers = usable;
+                }
+                offers = offers.map(({ provider, model }) => ({ provider, model }));
                 if (picked.source === 'keys') {
                     // The person's own key: only a provider they have a key for may answer, and their key pays.
                     const provider = picked.model.split('/')[0];

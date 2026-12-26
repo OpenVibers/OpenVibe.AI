@@ -118,7 +118,7 @@ t.test('the OpenVibe group lists only what managed routing can run (12-11: Free 
  const out=await store.get('chat.reply');
  assert.deepEqual(out.options.openvibe.map((o)=>o.model),['deepseek/deepseek-chat'],'the Gemma no managed offer can run is not offered');
  assert.equal(out.options.openvibe[0].price_estimate_usd,0.0006,'priced from the offers routing may use (not the UNVERIFIED one)');
- assert.equal(out.choice.model,'deepseek/deepseek-chat','legacy preview still names a catalogue model');
+ assert.deepEqual([out.choice,out.recommended],[c('openvibe/auto'),c('openvibe/auto')],'choice and recommended stay Auto, never the catalogue example');
  assert.deepEqual(out.picked,c('openvibe/auto'));
  assert.deepEqual(out.recommended_pick,c('openvibe/auto'));
  assert.deepEqual(out.catalog_estimate,{basis:'lowest_priced_standard_offer',model:'deepseek/deepseek-chat',price_estimate_usd:0.0006});
@@ -136,7 +136,10 @@ t.test('a saved mode, a catalogue price example and the model that answered are 
  const sheet=async pick=>{await store.save(person,'chat.reply',pick);return store.get('chat.reply',{subject:person});};
  const auto=await sheet(c('openvibe/auto'));
  assert.equal(auto.why,'saved');assert.deepEqual(auto.picked,c('openvibe/auto'));
- assert.deepEqual(auto.choice,c('ds/small'));
+ // Network's Frame reads choice (review point 4 on 44254c94): a person who saved Auto must read Auto there,
+ // and the example model lives only in catalog_estimate.
+ assert.deepEqual([auto.choice,auto.recommended],[c('openvibe/auto'),auto.recommended_pick]);
+ assert.equal(auto.catalog_estimate.model,'ds/small');
  assert.equal(auto.catalog_estimate.price_estimate_usd,0,'zero is a measured price');
  const plan=await store.resolve('chat.reply',{subject:person});
  const result=await executeChoice({registry,route:{},operation:'chat',req:{},ctx:{taskChoice:plan},execute:async(r,o,q,ctx)=>{
@@ -146,7 +149,7 @@ t.test('a saved mode, a catalogue price example and the model that answered are 
  assert.deepEqual(result.explain.task_choice.requested,auto.picked);
  assert.deepEqual(result.explain.task_choice.answered,c('large'));
  const cheapest=await sheet(c('openvibe/cheapest'));
- assert.deepEqual(cheapest.picked,c('openvibe/cheapest'));assert.equal(cheapest.catalog_estimate.model,'ds/small');
+ assert.deepEqual([cheapest.picked,cheapest.choice],[c('openvibe/cheapest'),c('openvibe/cheapest')]);assert.equal(cheapest.catalog_estimate.model,'ds/small');
  for(const pick of [c('ds/large'),{source:'machines',model:'openvibe/local',machine:'any'}]){
   const pinned=await sheet(pick);
   assert.deepEqual(pinned.choice,pick);assert.deepEqual(pinned.picked,pick);assert.strictEqual(pinned.catalog_estimate,null);
@@ -436,6 +439,70 @@ t.test('a pooled-only pin saved from the picker runs on its deployment',async()=
  const quote=await pictures.step({},{mode:'make',prompt:'a goose',dry_run:true},{},{},
   {taskChoice:{...plan,image_model:null,daily_cap:null},onBehalfOf:{type:'user',id:person}});
  assert.deepEqual(quote.output.estimate,{model:'openai/dall-e-3',source:'openvibe',images:1,per_image_usd:0.04,price_usd:0.04});
+});
+
+// Review point 2 on 44254c94: a pin can name a verified direct offer ($0.04) and an unverified pool ($0.01) of
+// openai/dall-e-3. With the catalog on, a person on their own AI token may run only the direct one, so the picture is
+// quoted, sent and answered there, through the real pool; a task run under a cost ceiling reserves it, not the pool.
+t.test('a pin with a verified direct offer and a cheaper unverified pool runs on the direct offer',async()=>{
+ const {createCatalog}=require('../server/exchange/catalog');
+ const {createPictures}=require('../server/workflows/pictures');
+ const {createProviderPool}=require('../server/providers');
+ const {load}=require('../server/config');
+ const person='usr_01ARZ3NDEKTSV4RRFFQ69G5FB0';
+ const providers=[
+  {key:'openai',display_name:'OpenAI',kind:'openai',status:'active',auth_mode:'none',provider_access:'AUTHORIZED_WHOLESALE',
+   base_url:'https://direct.fixture.invalid/v1',capabilities:['image','chat'],timeout_ms:5000,metadata:{}},
+  {key:'shared',kind:'openai',status:'active',auth_mode:'none',provider_access:'UNVERIFIED',
+   base_url:'https://pool.fixture.invalid/v1',capabilities:['image','chat'],timeout_ms:5000,metadata:{provider_name:'openai'}},
+ ];
+ // The pool's row comes first, as the cheaper one: neither order nor price may let it displace the direct offer.
+ const rows=[
+  {provider_key:'shared',model_key:'dall-e-3',status:'active',type:'image',metadata:{price_per_image_usd:0.01},supports:{},cost:{}},
+  {provider_key:'openai',model_key:'dall-e-3',status:'active',type:'image',metadata:{price_per_image_usd:0.04},supports:{},cost:{}},
+  {provider_key:'shared',model_key:'gpt-4o-mini',status:'active',type:'chat',metadata:{},supports:{},cost:{}},
+  {provider_key:'openai',model_key:'gpt-4o-mini',status:'active',type:'chat',metadata:{},supports:{},cost:{}},
+ ];
+ const route={key:'default.image',version:1,capability:'image',timeout_ms:5000};
+ const registry={...h.registry,listProviders:async()=>providers,listModels:async()=>rows,
+  getProvider:async(k)=>providers.find(p=>p.key===k)||null,
+  getModel:async(p,m)=>rows.find(r=>r.provider_key===p&&r.model_key===m)||null,
+  getRoute:async()=>route,resolveRoute:async()=>route,audit:async()=>{}};
+ const PNG='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk';
+ const hosts=[];
+ const env={NODE_ENV:'test',AI_MODEL_CATALOG:'1',AI_STUB_FALLBACK:'false',AI_PROVIDER_RETRIES:'0',AI_PROVIDER_RETRY_DELAY_MS:'0'};
+ const noop={get:async()=>undefined,all:async()=>[],run:async()=>({changes:1})};
+ const pool=createProviderPool({db:{prepare:()=>noop},registry,env,config:load(env),log:{warn(){},error(){},info(){}},
+  fetchImpl:async(url)=>{hosts.push(new URL(url).host);return new Response(JSON.stringify({created:1,data:[{b64_json:PNG}]}),{status:200,headers:{'content-type':'application/json'}});}});
+ const catalog=createCatalog({db:h.db,registry,pool:{rateCardsFor:async()=>null},env:{}});
+ const store=createChoices({db:h.db,registry,catalog});
+ const name='design.mixed-image-pin';
+ await store.register({name,kind:'image',sentence:'Make a picture.',default:c('openvibe/auto'),workflow:'ai.generate'},'design');
+ const sheet=await store.get(name);
+ assert.deepEqual(sheet.options.openvibe.map(o=>[o.model,o.price_estimate_usd]),[['openai/dall-e-3',0.04]],'the sheet prices the offer that may run');
+ await store.save(person,name,c('openai/dall-e-3'));
+ const plan=await store.resolve(name,{subject:person});
+ const ctx={requesterType:'user',onBehalfOf:{type:'user',id:person},taskChoice:{...plan,image_model:null,daily_cap:null}};
+ const stored=[];
+ const pictures=createPictures({registry,pool,routeFor:async()=>route,config:{pictures:{defaultDailyCap:24}},
+  db:{prepare:()=>({get:async()=>({n:0})})},
+  mediaStore:{put:async(m)=>{stored.push(m.metadata.model);return {media_id:'med_fixture',url:'https://media.fixture.invalid/med_fixture'};},publicUrl:id=>id}});
+ const quote=await pictures.step({},{mode:'make',prompt:'a goose',dry_run:true},{},{},ctx);
+ assert.deepEqual(quote.output.estimate,{model:'openai/dall-e-3',source:'openvibe',images:1,per_image_usd:0.04,price_usd:0.04},'quoted at the direct offer, not the pool card');
+ const made=await pictures.step({},{mode:'make',prompt:'a goose'},{},{},ctx);
+ assert.deepEqual([made.exec.provider,made.output.count,hosts],['openai',1,['direct.fixture.invalid']],'the direct offer answers; the pool is never called');
+ assert.deepEqual(made.output.estimate.per_image_usd,0.04);
+ // A task run (image or text) through the pool's task-choice path: the pool's offer the catalog refuses never takes
+ // the cost ceiling's reservation, so the direct one is reserved and answers.
+ hosts.length=0;
+ const imageRun=await pool.execute(route,'image',{prompt:'a goose',n:1,timeoutMs:5000},{...ctx,choiceBudget:{used:0}});
+ assert.deepEqual([imageRun.provider,hosts],['openai',['direct.fixture.invalid']]);
+ const seen=[];
+ const textPlan={...plan,choice:c('openai/gpt-4o-mini'),fallbacks:[],max_cost_usd:0.01};
+ const card={in:{unit_price_usd:1},out:{unit_price_usd:1},cached:{unit_price_usd:0}};
+ await executeChoice({registry,poolRates:async()=>card,recordSkip:pool.compatRecordSkip,route:{},operation:'chat',req:{maxTokens:3000},
+  ctx:{...ctx,taskChoice:textPlan,choiceBudget:{used:0}},execute:async(r,o,q,next)=>{seen.push(next.exact);return {model:'gpt-4o-mini'};}});
+ assert.deepEqual(seen,[{id:'openai/gpt-4o-mini',offers:[{provider:'openai',model:'gpt-4o-mini'}]}],'the ceiling fits one offer, and it is the one that may run');
 });
 
 // Vision and managed access must hold on the same deployment: a verified text-only deployment does not make an

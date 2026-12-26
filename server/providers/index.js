@@ -2424,7 +2424,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const singleAttempt = ctx.singleAttempt === true;
         /** The stable id of an offer, 'provider:model' as the router lists it (never the name a provider answers with). */
         const offerOf = (provider, model) => `${provider}:${model || ''}`;
-        if (ctx.taskChoice && !ctx.routePin) return require('../choices/execute').executeChoice({ execute, registry, poolRates: rateCardsFor, maxAttempts: config.providerRetries + 1, route, operation, req, ctx });
+        if (ctx.taskChoice && !ctx.routePin) return require('../choices/execute').executeChoice({ execute, registry, poolRates: rateCardsFor, recordSkip: compatRecordSkip, maxAttempts: config.providerRetries + 1, route, operation, req, ctx });
         const contentPolicy = ctx.contentPolicy || 'standard';
         const refuseFloor = (r) => new AiError(403, 'policy.floor_refused', r.detail, { rule: r.rule, policy: contentPolicy });
         if (ctx.credential) {

@@ -514,15 +514,16 @@ function createChoices({ db, registry, preferences, credentials, machines, catal
                 options.machines.push({ model, source: 'machines', machine: machine.id, name: model, maker: null, machine_name: machine.name, price_estimate_usd: 0, speed_ms: null, quality: null, adult: false });
             }
         }
-        // Keep the concrete catalogue previews for existing clients. They are not route predictions:
-        // Auto leaves the model to the router, and even Cheapest can fall back. Only run.answered names the result.
+        // The catalogue example is a price only, never a route prediction: Auto leaves the model to the router, and even
+        // Cheapest can fall back. Only run.answered names the result. choice and recommended stay the selection as made
+        // (the same as picked and recommended_pick): Network's Frame read choice and showed a person who saved Auto a
+        // concrete model as their choice.
         const lowest = options.openvibe.filter((o) => !o.adult && Number.isFinite(o.price_estimate_usd))
             .sort((a, b) => a.price_estimate_usd - b.price_estimate_usd)[0];
         const dynamic = (c) => c.source === 'openvibe' && (c.model === 'openvibe/auto' || c.model === 'openvibe/cheapest');
-        const preview = (c) => lowest && dynamic(c) ? choice(built(lowest.model)) : c;
         return {
             ...resolved, picked: resolved.choice, recommended_pick: recommended,
-            choice: preview(resolved.choice), recommended: preview(recommended),
+            choice: resolved.choice, recommended,
             catalog_estimate: lowest && dynamic(resolved.choice)
                 ? { basis: 'lowest_priced_standard_offer', model: lowest.model, price_estimate_usd: lowest.price_estimate_usd }
                 : null,

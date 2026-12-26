@@ -129,9 +129,12 @@ function createPictures({ registry, pool, fetcher, config = {}, db = null, clock
     /**
      * The model offers the owner's image choice names, cheapest first, with a per-image price. A paid
      * offer without metadata.price_per_image_usd is refused rather than guessed at; a prepaid, free or
-     * local offer costs 0.
+     * local offer costs 0. A pin can name a direct and a pooled deployment of one model (openai/dall-e-3): the one
+     * quoted and sent is the cheapest the pool would run for this caller (catalog access, app and content policy), so
+     * an unverified pool's lower card never displaces a usable direct offer and then fails as ai.model_unavailable.
+     * When none would run, the list stays whole and the pool's own refusal explains why.
      */
-    async function pricedOffers(picked) {
+    async function pricedOffers(picked, ctx = {}) {
         const [rows, providers] = await Promise.all([registry.listModels(), registry.listProviders()]);
         const byKey = new Map(providers.map((p) => [p.key, p]));
         const dynamic = String(picked.model || '').startsWith('openvibe/');
@@ -146,11 +149,13 @@ function createPictures({ registry, pool, fetcher, config = {}, db = null, clock
             const adult = Boolean(row.metadata && row.metadata.uncensored) || /uncensor|abliterat/i.test(`${id} ${(row.metadata && row.metadata.variant) || ''}`);
             if (dynamic && adult) continue;
             const price = perImagePrice(row);
-            out.push({ id, provider: provider.key, model: row.model_key, row, free: freeProvider(provider), price });
+            const skip = pool && typeof pool.compatRecordSkip === 'function' ? pool.compatRecordSkip(provider, row, ctx || {}) : null;
+            out.push({ id, provider: provider.key, model: row.model_key, row, free: freeProvider(provider), price, eligible: !skip });
         }
         out.sort((a, b) => (a.price == null ? Infinity : a.price) - (b.price == null ? Infinity : b.price));
         if (!out.length) throw new AiError(422, 'choice.unavailable', `no deployment of ${picked.model} is available`);
-        return out;
+        const eligible = out.filter((o) => o.eligible);
+        return eligible.length ? eligible : out;
     }
 
     /** Pictures the subject has made today (UTC), in images: the owner's daily cap counts what was actually made. */
@@ -247,7 +252,7 @@ function createPictures({ registry, pool, fetcher, config = {}, db = null, clock
             if (!credential) throw new AiError(422, 'ai.needs_key', 'add your OpenAI key on Exchange before making this image');
             chosen = { id: picked.model, model, provider };
         } else {
-            const offers = await pricedOffers(picked);
+            const offers = await pricedOffers(picked, ctx);
             chosen = offers[0];
             perImage = chosen.price == null ? (chosen.free ? 0 : null) : chosen.price;
             if (perImage == null) throw new AiError(402, 'image.price_required', `the image model ${chosen.id} has no per-image price; set metadata.price_per_image_usd on the model before a paid picture can be made`);

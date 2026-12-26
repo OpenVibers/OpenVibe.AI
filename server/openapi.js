@@ -249,7 +249,7 @@ route('post', '/tasks', {
 });
 route('get', '/choices', {
     operationId: 'getChoice', summary: 'The resolved selection for a task and the options to choose from', tags: ['choices'], security: [],
-    description: 'The person\'s own token is optional: with none, the signed-out default resolves. Use picked for the selection, why for its source (run, saved, kind, owner, category, builtin), and recommended_pick for the recommendation. Legacy choice and recommended can show a catalogue example for Auto or Cheapest. Only run.answered tells you what answered. Options are grouped by source (openvibe, keys, machines); an unknown price stays null.',
+    description: 'The person\'s own token is optional: with none, the signed-out default resolves. Use picked for the selection, why for its source (run, saved, kind, owner, category, builtin), and recommended_pick for the recommendation. choice and recommended carry the same selections (Auto stays openvibe/auto); a catalogue example for Auto or Cheapest is only in catalog_estimate. Only run.answered tells you what answered. Options are grouped by source (openvibe, keys, machines); an unknown price stays null.',
     parameters: [query('task', str({ pattern: '^[a-z][a-z0-9_-]*\\.[a-z0-9_.-]{1,100}$' }), 'The task (design.icon). Omitted, the route answers 404.')],
     responses: { 200: json('The resolved choice and the options', ref('ChoiceView')), 401: problem, 404: problem, 422: problem, ...errors([429]) },
 });
