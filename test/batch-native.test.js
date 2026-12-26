@@ -358,6 +358,39 @@ t.test('a run cancelled before it was sent cancels its batch item, uncharged, an
     } finally { await h.stop(); await stub.close(); }
 });
 
+t.test('cancelled-item-parent-finish-retry: a batch whose finish failed after its last unsent item was cancelled closes on the next tick', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const { tok, id, items } = await personNativeBatch(h, ['a prompt nobody needs now']);
+        // The item is cancelled, then the batch's own finish fails once.
+        const prepare = h.db.prepare;
+        let refused = false;
+        h.db.prepare = function (sql, ...rest) {
+            const stmt = prepare.call(this, sql, ...rest);
+            if (!refused && /^UPDATE batches SET status = \?, claimed_until = NULL/.test(sql)) {
+                refused = true;
+                return { ...stmt, run: async () => { throw new Error('the database went away for a moment'); } };
+            }
+            return stmt;
+        };
+        let cancel;
+        try { cancel = await request(h.base, 'POST', `/api/v1/runs/${items[0].run_id}/cancel`, { tok }); } finally { h.db.prepare = prepare; }
+        assert.strictEqual(cancel.status, 200, cancel.text);
+        assert.ok(refused, 'the batch finish was the write that failed');
+        const half = await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok });
+        assert.strictEqual(half.body.batch.items[0].status, 'cancelled', 'the item was cancelled');
+        assert.notStrictEqual(half.body.batch.status, 'cancelled', 'and its batch was left open');
+        // The worker's next tick has no item left to cancel, and still closes the batch.
+        await h.batches.runOnce();
+        const got = await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok });
+        assert.strictEqual(got.body.batch.status, 'cancelled', 'the next tick closes the batch');
+        assert.ok(got.body.batch.finished_at, 'and says when');
+        assert.strictEqual(String(got.body.batch.items[0].charged_nano_usd), '0', 'nothing was charged');
+        assert.strictEqual(await h.batches.closeCancelledRuns(), 0, 'and a later sweep changes nothing');
+    } finally { await h.stop(); await stub.close(); }
+});
+
 t.test('a cancelled run whose work was already sent keeps its batch item open, to be settled and charged', async () => {
     const stub = await stubProvider();
     const h = await bootWith(stub);

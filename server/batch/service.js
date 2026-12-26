@@ -303,6 +303,10 @@ function createBatchService({ db, runs, registry = null, community = null, price
      * it 'waiting' with that run's id, and it is tried again as before, never called unsent or uncharged.
      * An ordinary item whose slow run the worker still checks (run_check) is left to checkRunning, which
      * writes that run's own outcome onto it.
+     * The item's write and its batch's finish are two writes: when the finish fails after the item was
+     * cancelled, the next sweep finds no item to cancel, so the tick (no runId) also finishes every batch still
+     * open whose items are all done and one of which this sweep cancelled. Every batch is tried; the first
+     * failure is thrown after.
      * A failed query throws: it never counts as "nothing to close" with half a write.
      * → the number of items cancelled.
      */
@@ -314,11 +318,23 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 AND run_id IN (SELECT id FROM runs WHERE status = 'cancelled' AND latency_class = 'batch')
                 AND NOT EXISTS (SELECT 1 FROM batch_queue q WHERE q.run_id = batch_items.run_id)
             RETURNING batch_id`).all(RUN_CANCELLED_REASON, at, ...(runId ? [String(runId)] : []));
-        const ids = [...new Set((rows || []).map((r) => r.batch_id))];
-        for (const id of ids) {
-            const batch = await db.prepare('SELECT * FROM batches WHERE id = ?').get(id);
-            if (batch) await finishBatch(batch);
+        const ids = new Set((rows || []).map((r) => r.batch_id));
+        if (!runId) {
+            // A batch left open by a finish that failed after its last item was cancelled here.
+            const left = await db.prepare(`SELECT b.id FROM batches b WHERE b.status IN ('queued', 'running')
+                AND EXISTS (SELECT 1 FROM batch_items i WHERE i.batch_id = b.id AND i.status = 'cancelled' AND i.reason = ?)
+                AND NOT EXISTS (SELECT 1 FROM batch_items i WHERE i.batch_id = b.id AND i.status IN ('queued', 'waiting', 'running'))`)
+                .all(RUN_CANCELLED_REASON);
+            for (const r of left || []) ids.add(r.id);
         }
+        let failure = null;
+        for (const id of ids) {
+            try {
+                const batch = await db.prepare('SELECT * FROM batches WHERE id = ?').get(id);
+                if (batch) await finishBatch(batch);
+            } catch (err) { failure = failure || err; }
+        }
+        if (failure) throw failure;
         return (rows || []).length;
     }
 
