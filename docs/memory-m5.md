@@ -48,6 +48,21 @@ the person, and dedupes by its text MAC. A sync never overwrites an item: a note
 already there is merged into that item, with the service added to its sources. The answer is counts only (`found`,
 `imported`, `deduped`, `skipped`), never text.
 
+A **reviewed sync** writes only what the person ticked in a discovery: `POST …/sync { "keep": [0, 3], "discovery_hash":
+"…" }`, with the `index` of each ticked note and the source's `discovery_hash` from the same discovery.
+
+- The sync reads the service again and hashes the notes a discovery would show (the first 200, redacted, in order).
+  If that is not the hash the person saw, nothing is written: 409 `memory.discovery_changed`. Discover again, then
+  choose.
+- `keep` without the hash, the hash without `keep`, or an index that is not a whole number from 0 to 199 is refused with
+  422 before the service is read. A malformed choice never falls back to syncing everything. An index past the notes
+  shown is refused with 422 and writes nothing.
+- Sent twice, the second answer dedupes: the note is stored once. `keep: []` writes nothing.
+- Without `keep` or `discovery_hash` a sync writes every note, as before (OpenVibe.Codes' *Sync now* sends neither).
+- A service disconnected while a sync reads it gets nothing more written, reviewed or not: 409
+  `memory.service_disconnected`. Connected again with another key or host during the sync counts as disconnected:
+  the notes came with the key the person took back, and the new connection is not marked as synced.
+
 ### Discovery
 
 `GET /api/v1/memory/discover?sources=mem0,zep` shows what the named services hold before any sync. It is read-only and
@@ -57,7 +72,7 @@ opt-in per source:
   unknown name with 404, before any service is called. A connected service that is not named is not read.
 - Nothing is written: no item, no sync time, and not the connection's health. A sync stays a separate, explicit step.
 - Each source answers `found`, `new`, `same` (the store already holds that text), `skipped` (only a secret) and up to
-  200 redacted notes, each with its `change`. A source that is not connected answers `not_connected`; one that fails
+  200 redacted notes, each with its `index` and `change`, and a `discovery_hash` of exactly those notes. A source that is not connected answers `not_connected`; one that fails
   answers `failed` with a fixed sentence. Neither stops the other sources.
 - The person's own token only; a service token gets 403. The key is opened for the one read, as in a sync.
 
