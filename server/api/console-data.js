@@ -15,6 +15,8 @@ const { capCoverage, countKinds } = require('../budget/cap-coverage');
 const setupCaps = require('../setup/caps');
 const vaultKeys = require('../vault');
 const usageSamples = require('../usage-samples');
+const { ACCOUNTS } = require('../setup/hosts');
+const { readAccountCap } = require('../setup/account-caps');
 
 /** Read-only JSON read models for Exchange's owner console. Every query is bounded and the query module redacts runs. */
 /** A provider key a credit record may name: Anthropic, OpenAI or any catalogued or registered provider (a lowercase key). */
@@ -276,6 +278,11 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
                 pricebook: { confirmed: await ownerConfig.confirmedPrices() },
                 prices, caps, routing: await ownerConfig.getRouting(), economy: await ownerConfig.getEconomy(),
                 costs_24h: await ownerConfig.costs('24h'), costs_7d: await ownerConfig.costs('7d'), kinds,
+                // Plan item 36: beside the provider caps, each Setup account (Vertex AI) and whether any spend cap in AI
+                // can hold it at all: the same answer as its Setup test (server/setup/account-caps.js). A failed read is
+                // unknown, never "none".
+                accounts: await Promise.all(ACCOUNTS.map(async (a) => ({ id: a.id, name: a.name,
+                    cap_control: await readAccountCap(a, { listProviders: () => registry.listProviders(), listControls: () => ownerConfig.controls() }) }))),
             };
         }
         throw Object.assign(new Error('no such console section'), { status: 404 });
