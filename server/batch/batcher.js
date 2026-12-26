@@ -481,6 +481,13 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                 finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ? AND ${expired}`).run(iso(), iso(), job.id, now, before);
             if (marked.changes) await releaseDispatch(job.id);
         }
+        // A dispatch marked failed before the provider named it (refused, or lost above) whose release was cut off
+        // (a stop, a database error between the two statements), or items claimed for a batch row that is gone:
+        // nothing else picks them up, and the run would wait for ever. They are released as a refused batch's are.
+        const stranded = await db.prepare(`SELECT DISTINCT job_id FROM batch_queue q WHERE q.status = 'queued' AND q.job_id IS NOT NULL
+            AND (NOT EXISTS (SELECT 1 FROM provider_batches pb WHERE pb.id = q.job_id)
+              OR EXISTS (SELECT 1 FROM provider_batches pb WHERE pb.id = q.job_id AND pb.status = 'failed' AND pb.provider_batch_id IS NULL))`).all().catch(() => []);
+        for (const row of stranded || []) await releaseDispatch(row.job_id);
     }
 
     /** Claim one submitted provider batch: the claim is the database's, so two workers never share one. */

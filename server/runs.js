@@ -41,6 +41,12 @@ const exchangeConstraints = require('./exchange/constraints');
 const { DEFAULT_PRESET } = require('./exchange/presets');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'cached']);
+// What a cancel of a batch-class run says about its work: never sent, being sent, or already sent. A run cancelled
+// after the provider took its item stays cancelled, and the provider's answer is still settled on it once
+// (completeBatch), so the cancel never tells anyone that work the provider charges for was free.
+const BATCH_UNSENT_DETAIL = 'Cancelled before it was sent to the provider. You were not charged.';
+const BATCH_SENT_DETAIL = 'Cancelled, but it was already sent to the provider\'s batch: the provider still answers it, and that answer is charged.';
+const BATCH_SENDING_DETAIL = 'Cancelled while it was being sent to the provider\'s batch: if the provider takes it, its answer is charged; if the send fails, you are not charged.';
 const QUEUE_RETRY_AFTER_S = 5;
 // A no-retention workflow keeps no input, so a failed or cancelled run recovers only when its owner supplies fresh
 // input. Bound the retry lineage so a broken caller cannot loop recovery forever.
@@ -2071,9 +2077,55 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             await registry.audit(principal.sub, 'run.cancel', 'run', id, { trace, metadata: { from: row.status, changed: 1 } });
             return finished;
         }
-        const r = await db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = 'cancelled by caller', finished_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(iso(clock.now()), id);
-        // BA3: a run that has not been handed to a provider yet leaves its batch queue, so the provider is
-        // never given work for a run nobody will read; a submitted one finishes and is charged as it must.
+        // BA3: a run that has not been handed to a provider yet leaves its batch queue first (one statement, so the
+        // batcher cannot take it at the same moment): the provider is never given work for a run nobody will read,
+        // and the cancel says it was not charged. An item that is being sent (it has its provider batch already) or
+        // was sent stays: the provider may take it or has it, its answer is settled on the cancelled run and charged
+        // (completeBatch), and the cancel says so. A lookup that fails is never read as "no batch item": nothing is
+        // changed, so nobody is told work was not charged when it may be, and the caller may ask again.
+        let unsent = [];
+        let batched = null;
+        try {
+            unsent = await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL RETURNING id").all(id) || [];
+            if (!unsent.length) batched = await db.prepare("SELECT id FROM batch_queue WHERE run_id = ? AND status IN ('queued', 'submitted', 'settling') LIMIT 1").get(id);
+        } catch (err) {
+            log.warn(`[runs] ${id}: the cancel could not read the batch queue: ${(err && err.message) || err}`);
+            throw new AiError(503, 'run.cancel_unavailable', 'Could not tell whether this run was already sent to the provider, so nothing was cancelled. Try again.', { retry_after_seconds: QUEUE_RETRY_AFTER_S });
+        }
+        const r = await markCancelled(id, unsent.length ? BATCH_UNSENT_DETAIL : 'cancelled by caller');
+        const batch = unsent.length ? 'unsent' : (batched && r.changes ? await tellBatch(id) : null);
+        await registry.audit(principal.sub, 'run.cancel', 'run', id, { trace, metadata: { from: row.status, changed: r.changes, ...(batch ? { batch } : {}) } });
+        return await get(id);
+    }
+
+    /**
+     * A batch run cancelled while its item was claimed for a send or was with the provider: the run is cancelled
+     * first, so a send that fails from now on drops the item (the batcher's releaseDispatch) instead of sending it
+     * again. What became of the item then says what the cancel tells: given back (removed here) or dropped is
+     * unsent; still claimed is being sent; taken or answered is sent. Anything else (re-routed, failed uncharged) or a
+     * read that fails leaves the plain detail.
+     */
+    async function tellBatch(id) {
+        try {
+            const back = await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL RETURNING id").all(id) || [];
+            const item = back.length ? null : await db.prepare('SELECT status, job_id FROM batch_queue WHERE run_id = ? ORDER BY created_at DESC LIMIT 1').get(id);
+            const told = !item ? 'unsent'
+                : item.status === 'queued' && item.job_id ? 'sending'
+                : ['submitted', 'settling', 'succeeded'].includes(item.status) ? 'sent' : null;
+            if (!told) return null;
+            const detail = told === 'unsent' ? BATCH_UNSENT_DETAIL : told === 'sending' ? BATCH_SENDING_DETAIL : BATCH_SENT_DETAIL;
+            await db.prepare("UPDATE runs SET error_detail = ? WHERE id = ? AND status = 'cancelled' AND error_code = 'run.cancelled'").run(detail, id);
+            return told;
+        } catch (err) {
+            log.warn(`[runs] ${id}: the cancel could not tell whether the batch work was sent: ${(err && err.message) || err}`);
+            return null;
+        }
+    }
+
+    /** The run is cancelled: a batch wait ends (its tier hold goes back), a queued or running run stops. */
+    async function markCancelled(id, detail) {
+        const h = inflight.get(id);
+        const r = await db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(detail, iso(clock.now()), id);
         // An item that is being sent (it has its provider batch already) stays: the provider may take it.
         await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL").run(id).catch(() => null);
         // A customer batch item whose run this was is cancelled with it, uncharged, so its batch can close
@@ -2107,8 +2159,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (r.changes && !executing && !sent && spendConsents) {
             await settleHeldHold(id).catch((err) => log.warn(`[runs] ${id}: the stopped run's hold was not settled: ${(err && err.message) || err}`));
         }
-        await registry.audit(principal.sub, 'run.cancel', 'run', id, { trace, metadata: { from: row.status, changed: r.changes } });
-        return await get(id);
+        return r;
     }
 
     async function retry(id, principal, { trace = null, requestId = null, principalHas, shadowIngress = false, input: freshInput, authorizeWorkflow = null } = {}) {

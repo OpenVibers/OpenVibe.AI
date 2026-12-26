@@ -44,7 +44,11 @@ function stubProvider() {
             if (p === '/v1/batches' && req.method === 'POST') {
                 const id = `batch_${++state.seq}`;
                 state.batches.set(id, { input_file_id: body.input_file_id, status: 'in_progress', output_file_id: null });
-                return send(200, { id, object: 'batch', status: 'in_progress' });
+                // A test may act while the provider is taking the batch (before it answers the send), and may
+                // have the provider refuse the batch after all (a 5xx: it never took it).
+                return Promise.resolve(state.onBatch ? state.onBatch() : null)
+                    .then(() => (state.refuseBatch ? (state.batches.delete(id), send(503, { error: { message: 'overloaded' } }))
+                        : send(200, { id, object: 'batch', status: 'in_progress' })));
             }
             if (p.startsWith('/v1/batches/')) {
                 const b = state.batches.get(p.split('/')[3]);
@@ -111,7 +115,7 @@ async function sharedStub() {
         theStub.close = async () => {};
         theStub.realClose = realClose;
     }
-    theStub.state.files.clear(); theStub.state.batches.clear(); theStub.state.calls.length = 0; theStub.state.seq = 0;
+    theStub.state.files.clear(); theStub.state.batches.clear(); theStub.state.calls.length = 0; theStub.state.seq = 0; theStub.state.onBatch = null; theStub.state.refuseBatch = false;
     return theStub;
 }
 let sharedH = null;
@@ -168,6 +172,10 @@ async function ageGroup(h) {
 
 const tok = () => token('all', ALL, { sub: 'svc:test' });
 const body = (extra = {}) => ({ workflow: 'ai.generate', input: { prompt: 'take your time' }, options: { latency: 'batch', cache: false }, ...extra });
+// What a cancel of a batch-class run says about its work (server/runs.js).
+const UNSENT = 'Cancelled before it was sent to the provider. You were not charged.';
+const SENT = 'Cancelled, but it was already sent to the provider\'s batch: the provider still answers it, and that answer is charged.';
+const SENDING = 'Cancelled while it was being sent to the provider\'s batch: if the provider takes it, its answer is charged; if the send fails, you are not charged.';
 
 t.test('a batch-class run is queued, answered by the provider\'s batch, and charged the batch price', async () => {
     const stub = await sharedStub();
@@ -357,6 +365,184 @@ t.test('the ordinary payer is charged the batch price, and the Balance is checke
         assert.strictEqual(run.service_tier, 'batch');
         assert.strictEqual(String(settle.body.supply_cost_nano_usd), String(Math.round(Number(run.cost_usd) * 1e9)));
     } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+t.test('cancelling a batch run before it is sent: cancelled, never sent, and it says it was not charged', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    try {
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        const cancel = await request(h.base, 'POST', `/api/v1/runs/${res.body.run.id}/cancel`, { tok: tok() });
+        assert.strictEqual(cancel.status, 200, cancel.text);
+        assert.strictEqual(cancel.body.run.status, 'cancelled');
+        assert.strictEqual(cancel.body.run.error.detail, UNSENT);
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM batch_queue WHERE run_id = ?').get(res.body.run.id)).n, 0, 'it left the queue');
+        await ageGroup(h);
+        await h.batcher.submitOnce();
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/batches').length, 0, 'the provider was never given it');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('cancelling a batch run already sent says so plainly: it stays cancelled and the answer the provider returns is charged', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    try {
+        await h.db.prepare('DELETE FROM provider_batches').run();
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+        const cancel = await request(h.base, 'POST', `/api/v1/runs/${res.body.run.id}/cancel`, { tok: tok() });
+        assert.strictEqual(cancel.status, 200, cancel.text);
+        assert.strictEqual(cancel.body.run.status, 'cancelled');
+        assert.strictEqual(cancel.body.run.error.detail, SENT);
+        assert.doesNotMatch(cancel.body.run.error.detail, /not charged/);
+        const audit = await h.db.prepare("SELECT metadata FROM audit_log WHERE action = 'run.cancel' AND target_id = ?").get(res.body.run.id);
+        assert.strictEqual(JSON.parse(audit.metadata).batch, 'sent');
+        stub.answer(stub.state.batches.keys().next().value, { text: 'the answer it paid for' });
+        await h.batcher.pollOnce();
+        const run = await h.db.prepare('SELECT status, error_detail, cost_usd FROM runs WHERE id = ?').get(res.body.run.id);
+        assert.strictEqual(run.status, 'cancelled', 'it stays cancelled');
+        assert.strictEqual(run.error_detail, SENT, 'the settle keeps what the cancel said');
+        assert.ok(Number(run.cost_usd) > 0, 'the batch cost the provider charged is on the run');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('cancelling a batch run while it is being sent says both outcomes: the provider took it, so it is charged', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    try {
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        let cancel = null;
+        stub.state.onBatch = async () => { cancel = await request(h.base, 'POST', `/api/v1/runs/${res.body.run.id}/cancel`, { tok: tok() }); };
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+        assert.ok(cancel, 'the cancel ran while the provider took the batch');
+        assert.strictEqual(cancel.status, 200, cancel.text);
+        assert.strictEqual(cancel.body.run.status, 'cancelled');
+        assert.strictEqual(cancel.body.run.error.detail, SENDING);
+        assert.notStrictEqual(cancel.body.run.error.detail, UNSENT, 'work the provider may take is never called free');
+        const item = await h.db.prepare('SELECT status FROM batch_queue WHERE run_id = ?').get(res.body.run.id);
+        assert.strictEqual(item.status, 'submitted', 'the item the provider has is tracked to its answer');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a cancel made while the send fails: the run stays cancelled, is never sent again, and is not charged', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    try {
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        let cancel = null;
+        stub.state.onBatch = async () => { cancel = await request(h.base, 'POST', `/api/v1/runs/${res.body.run.id}/cancel`, { tok: tok() }); };
+        stub.state.refuseBatch = true;
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 0, 'the provider refused the batch');
+        assert.ok(cancel, 'the cancel ran while the provider took the batch');
+        assert.strictEqual(cancel.status, 200, cancel.text);
+        assert.strictEqual(cancel.body.run.error.detail, SENDING, 'while the send is open nobody knows it was taken');
+        const run = await h.db.prepare('SELECT status, cost_usd FROM runs WHERE id = ?').get(res.body.run.id);
+        assert.strictEqual(run.status, 'cancelled');
+        assert.ok(!(Number(run.cost_usd) > 0), 'nothing is charged');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM batch_queue WHERE run_id = ?').get(res.body.run.id)).n, 0, 'it left the queue');
+        stub.state.onBatch = null;
+        stub.state.refuseBatch = false;
+        await ageGroup(h);
+        await h.batcher.submitOnce();
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/batches').length, 1, 'it was never sent again');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a cancel made during a send cut off by a restart: the run is never sent when the claim is released', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    try {
+        await h.db.prepare('DELETE FROM provider_batches').run();
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        // The service stopped while it was sending: the item is claimed for a provider batch still 'submitting'.
+        const old = new Date(Date.now() - 3600 * 1000).toISOString();
+        await h.db.prepare(`INSERT INTO provider_batches (id, provider, model, adapter, status, item_count, discount, created_at, updated_at)
+            VALUES ('pb_cut', 'shared', ?, 'openai-compatible', 'submitting', 1, 0.5, ?, ?)`).run(MODEL, old, old);
+        await h.db.prepare("UPDATE batch_queue SET job_id = 'pb_cut' WHERE run_id = ?").run(res.body.run.id);
+        const cancel = await request(h.base, 'POST', `/api/v1/runs/${res.body.run.id}/cancel`, { tok: tok() });
+        assert.strictEqual(cancel.status, 200, cancel.text);
+        assert.strictEqual(cancel.body.run.error.detail, SENDING);
+        await ageGroup(h);
+        await h.batcher.submitOnce();
+        assert.strictEqual((await h.db.prepare('SELECT status FROM runs WHERE id = ?').get(res.body.run.id)).status, 'cancelled');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM batch_queue WHERE run_id = ?').get(res.body.run.id)).n, 0, 'it left the queue');
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/batches').length, 0, 'it was never sent');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a send that fails with no cancel gives the run back to the queue, and it is sent later', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    try {
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        stub.state.refuseBatch = true;
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 0);
+        stub.state.refuseBatch = false;
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1, 'it was sent on the next pass');
+        const item = await h.db.prepare('SELECT status, error_code FROM batch_queue WHERE run_id = ?').get(res.body.run.id);
+        assert.strictEqual(item.status, 'submitted');
+        assert.strictEqual(item.error_code, null);
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a cancel whose batch lookup fails changes nothing: nobody is told work was free that may be charged', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    const realPrepare = h.db.prepare.bind(h.db);
+    try {
+        // Only this test's provider batch is polled (the shared boot keeps the batches earlier tests sent).
+        await h.db.prepare('DELETE FROM provider_batches').run();
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+        // The batch queue cannot be read for this one request (a lock timeout, a dropped connection).
+        h.db.prepare = (sql) => (/batch_queue WHERE run_id/.test(sql)
+            ? (() => { const boom = () => Promise.reject(new Error('canceling statement due to lock timeout')); return { all: boom, get: boom, run: boom }; })()
+            : realPrepare(sql));
+        let cancel;
+        try { cancel = await request(h.base, 'POST', `/api/v1/runs/${res.body.run.id}/cancel`, { tok: tok() }); } finally { h.db.prepare = realPrepare; }
+        assert.strictEqual(cancel.status, 503, cancel.text);
+        assert.strictEqual(cancel.body.code, 'run.cancel_unavailable');
+        assert.doesNotMatch(cancel.body.detail, /not charged/);
+        assert.strictEqual((await h.db.prepare('SELECT status FROM runs WHERE id = ?').get(res.body.run.id)).status, 'queued', 'nothing was cancelled');
+        // The provider answers the work it was given: the run finishes and carries the cost.
+        stub.answer(stub.state.batches.keys().next().value, { text: 'the answer it paid for' });
+        await h.batcher.pollOnce();
+        const run = await h.db.prepare('SELECT status, cost_usd FROM runs WHERE id = ?').get(res.body.run.id);
+        assert.strictEqual(run.status, 'succeeded');
+        assert.ok(Number(run.cost_usd) > 0, 'the batch cost is on the run');
+    } finally { h.db.prepare = realPrepare; await h.stop(); await stub.close(); }
+});
+
+t.test('a send the provider refused, cut off before its items were released: they are sent on a later pass', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    try {
+        await h.db.prepare('DELETE FROM provider_batches').run();
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
+        assert.strictEqual(res.status, 202, res.text);
+        const at = new Date().toISOString();
+        await h.db.prepare(`INSERT INTO provider_batches (id, provider, model, adapter, status, item_count, discount, error_code, created_at, updated_at, finished_at)
+            VALUES ('pb_refused', 'shared', ?, 'openai-compatible', 'failed', 1, 0.5, 'batch.provider_error', ?, ?, ?)`).run(MODEL, at, at, at);
+        await h.db.prepare("UPDATE batch_queue SET job_id = 'pb_refused' WHERE run_id = ?").run(res.body.run.id);
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1, 'it was sent on the next pass');
+        const item = await h.db.prepare('SELECT status, job_id FROM batch_queue WHERE run_id = ?').get(res.body.run.id);
+        assert.strictEqual(item.status, 'submitted');
+        assert.notStrictEqual(item.job_id, 'pb_refused', 'it belongs to the batch the provider took');
+    } finally { await h.stop(); await stub.close(); }
 });
 
 // 12-24 review point 3: a batch run the person's yes pays, finished after a restart, counts what it spent on their caps
