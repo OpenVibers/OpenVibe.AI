@@ -177,23 +177,38 @@ function createGpuProvisioner({
      * reservation leaves the month) and the refusal returned. Null when the rent may go ahead.
      */
     async function confirmBeforeRent(id, launchCap) {
+        // The settings are read only after every await they could change during (the budget read, then the
+        // commit): the owner's switch to quotes only or a lower cap while either waits still refuses.
+        const verdict = (committed) => {
+            const changed = stillAllowed();
+            if (changed) return changed;
+            const capNow = config().cap_nano;
+            const capFor = capNow == null || capNow < launchCap ? capNow : launchCap;
+            // This row's reservation is already in the committed sum.
+            if (capFor == null || capFor <= 0n || committed > capFor) {
+                return { ok: false, code: 'gpu.cap', reason: 'the monthly cap has no room for another reservation' };
+            }
+            return null;
+        };
+        const giveBack = (tdb, refusal) => tdb.prepare("UPDATE gpu_instances SET status = 'destroyed', destroyed_at = ?, error = ?, updated_at = ? WHERE id = ? AND status = 'starting' AND remote_id IS NULL")
+            .run(iso(now()), String(refusal.reason || 'refused before it was rented').slice(0, 400), iso(now()), id);
         let refusal = null;
+        let committed = 0n;
         await db.tx(async (tdb) => {
             await tdb.maybe('SELECT id FROM gpu_budget_lock WHERE id=1 FOR UPDATE');
-            refusal = stillAllowed();
-            if (!refusal) {
-                const capNow = config().cap_nano;
-                const capFor = capNow == null || capNow < launchCap ? capNow : launchCap;
-                // This row's reservation is already in the committed sum.
-                const latest = await moneySummary(tdb);
-                if (capFor == null || capFor <= 0n || latest.committed_nano > capFor) {
-                    refusal = { ok: false, code: 'gpu.cap', reason: 'the monthly cap has no room for another reservation' };
-                }
-            }
-            if (!refusal) return;
-            await tdb.prepare("UPDATE gpu_instances SET status = 'destroyed', destroyed_at = ?, error = ?, updated_at = ? WHERE id = ? AND status = 'starting' AND remote_id IS NULL")
-                .run(iso(now()), String(refusal.reason || 'refused before it was rented').slice(0, 400), iso(now()), id);
+            committed = (await moneySummary(tdb)).committed_nano;
+            refusal = verdict(committed);
+            if (refusal) await giveBack(tdb, refusal);
         });
+        if (refusal) return refusal;
+        // Once more after the commit, with nothing awaited between this answer and the marketplace call.
+        refusal = verdict(committed);
+        if (refusal) {
+            await db.tx(async (tdb) => {
+                await tdb.maybe('SELECT id FROM gpu_budget_lock WHERE id=1 FOR UPDATE');
+                await giveBack(tdb, refusal);
+            });
+        }
         return refusal;
     }
 
