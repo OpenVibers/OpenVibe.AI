@@ -33,6 +33,7 @@ const { render } = require('../templates');
 const { preferenceLines } = require('../user-modules');
 const schemas = require('../schemas');
 const { PREPARE, POSTPROCESS } = require('./hooks');
+const { uncheckedHook } = require('./product-unknowns');
 const { SCENE_HOOK } = require('./scene-tags');
 const modelCatalog = require('../providers/model-catalog');
 const { buildBody, buildCompleteBody } = require('../providers/openai');
@@ -810,6 +811,13 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
                 saved += Number(exec.savedUsd) || 0;
             }
             if (last.jsonSchema) jsonSchema = last.jsonSchema;
+        }
+        // Deals and Coupons keep an unknown unknown on every version (product-unknowns.js): a version whose step does
+        // not name the check (pinned by the caller, queued by the previous release, edited by an admin) gets it here.
+        const unchecked = uncheckedHook(wf);
+        if (unchecked) {
+            last = { ...last, output: unchecked({ json: last.output, text: '' }, input) };
+            if (last.output == null) throw new AiError(502, 'output.empty', 'the provider answered, but not with anything usable');
         }
         const sources = Array.isArray(input.sources) ? input.sources : [];
         const citeStep = wf.steps.some(s => s.cite);
