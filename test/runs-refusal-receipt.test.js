@@ -6,7 +6,7 @@
 // key keeps the same receipt, a corrected retry with that key still runs, and a receipt that cannot be written leaves
 // the refusal as it was.
 const assert = require('assert');
-const { boot, request, token, suite, ALL, silent } = require('./helpers');
+const { boot, request, token, suite, ALL } = require('./helpers');
 
 const t = suite('runs-refusal-receipt');
 const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPY';
@@ -151,12 +151,11 @@ t.test('distinct-owner-receipt-isolation: one service, one key, two people: two 
     assert.deepStrictEqual([after.owner_id, String(after.body)], [held.owner_id, String(held.body)]);
 });
 
-// DDL for the test only. On PostgreSQL (npm run test:pg) the service's runtime role may only read and write rows
-// ("must be owner of table ai_receipts"), so the statement runs as the schema's owner (h.testdb.directUrl); PGlite's
-// single handle is the owner already.
+// DDL for the test only. On PostgreSQL (npm run test:pg) the service's runtime role may only read and write rows, so
+// the statements run as the schema's owner (h.testdb.directUrl); PGlite's single handle is the owner already.
 async function asOwner(sql) {
-    if (!h.testdb || !h.testdb.directUrl) return await h.db.exec(sql);
-    const owner = require('openvibe-sdk/db').createDb({ url: h.testdb.directUrl, service: 'ai-test-owner', max: 1, log: silent });
+    if (!h.testdb.directUrl) return await h.db.exec(sql);
+    const owner = require('openvibe-sdk/db').createDb({ url: h.testdb.directUrl, service: 'ai-test-owner', max: 1, log: { log() {}, warn() {}, error() {} } });
     try { await owner.exec(sql); } finally { await owner.close(); }
 }
 

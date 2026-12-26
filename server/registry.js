@@ -284,11 +284,9 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         // An owner's price: the override's own field when it has one (null included), else the model's column.
         const priced = (field) => `(CASE WHEN json_typeof(x.md -> 'owner_override' -> 'cost') = 'object' AND (x.md -> 'owner_override' -> 'cost' -> '${field}') IS NOT NULL
             THEN x.md -> 'owner_override' -> 'cost' -> '${field}' ELSE to_json(m.cost_${field}) END)`;
-        // Each step is fenced with OFFSET 0, so it is worked out once per row. Unfenced, the planner pulls every step up
-        // into the next and copies its whole expression into each place that reads it (x.md into the prices, the prices
-        // into the number text, that into each test of the trimmed text): the ORDER BY grew to almost a megabyte of
-        // plan, a cost of over two million on 12,000 rows, and so a JIT compile on PostgreSQL that took the page past
-        // its 15 s statement limit (500, ai.internal) whenever CI was busy.
+        // Each step is its own subquery (OFFSET 0 keeps the planner from inlining it into the next): inlined, every
+        // reference to x.md, p.pin or s.sin would parse the metadata and run its regexes again, many times per row,
+        // and a large provider's page would run out of the runtime role's statement_timeout.
         const parsed = `CROSS JOIN LATERAL (SELECT CASE WHEN f.raw IS JSON OBJECT THEN f.raw::json ELSE '{}'::json END AS md
                 FROM (SELECT regexp_replace(m.metadata, '\\\\u(0000|d[89a-f][0-9a-f]{2})', '\\\\u0001', 'gi') AS raw OFFSET 0) f OFFSET 0) x
             CROSS JOIN LATERAL (SELECT ${priced('in_per_mtok')} AS pin, ${priced('out_per_mtok')} AS pout OFFSET 0) p
