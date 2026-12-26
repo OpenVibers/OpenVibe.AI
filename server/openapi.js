@@ -906,9 +906,12 @@ route('get', '/exchange/catalog', {
     operationId: 'exchangeCatalog', summary: 'Every model and every offer that serves it', tags: ['exchange'], security: [],
     description: 'Public. The live offers: measured status (up/degraded/down, with a plain reason and since when), price in, out and cached per million tokens, measured p50/p95, uptime, requests, and the provider data policy. Speed and uptime are read from the last seven days of real runs (time to the first token where a receipt recorded one, else the answering attempt\'s total); cached answers are counted apart and excluded from speed, uptime and requests. Uptime is succeeded / (succeeded + failed); null when no data, never 0. A prepaid offer has no price (free: true); free_tier says whether the free allowance and the anonymous Try it may use an offer at all (a named AI_FREE_PROVIDERS source under the output price ceiling). Models carry a kind (chat, embedding, stt, image); chat lists must use kind "chat" and never mix embeddings or speech-to-text.',
     parameters: [query('kind', str({ enum: ['chat', 'embedding', 'stt', 'image'] }), 'Only models of this kind'),
-        query('window', str({ enum: ['24h', '7d', '30d', 'all'] }), 'The window the measured uptime, speed and counts cover: the rolling day, the week (default), 30 days or all time. requests_7d, cached_7d and cache_hit_share_7d are there on the week only; requests and cached on every window')],
-    responses: { 200: json('The models, grouped by model, with their offers', { type: 'object', required: ['models'], properties: {
-        generated_at: str({ format: 'date-time' }), window_days: integer(), window: str({ enum: ['24h', '7d', '30d', 'all'] }), count: integer(),
+        query('window', str({ enum: ['24h', '7d', '30d', 'all'] }), 'The window the measured uptime, speed and counts cover: the rolling day, the week (default), 30 days or all time. requests_7d, cached_7d and cache_hit_share_7d are there on the week only; requests and cached on every window'),
+        query('limit', integer({ minimum: 1, maximum: 500, default: 100 }), 'Page the models (at most 500 a page, in slug order). Without limit or cursor the whole catalogue, unless it is over the 8 MiB answer limit (503 exchange.answer_too_large)'),
+        query('cursor', str(), 'Continue with next_cursor and the same filters')],
+    responses: { 422: problem, 503: problem, 200: json('The models, grouped by model, with their offers', { type: 'object', required: ['models'], properties: {
+        generated_at: str({ format: 'date-time' }), window_days: integer(), window: str({ enum: ['24h', '7d', '30d', 'all'] }), count: integer({ description: 'Models in the whole catalogue, on a page too' }),
+        limit: integer({ description: 'On a page only' }), cursor: nullable('string', { description: 'On a page only; the cursor this page continues from, null on the first page' }), next_cursor: nullable('string', { description: 'On a page only; null on the last page' }),
         kind: str({ enum: ['chat', 'embedding', 'stt', 'image'] }),
         families: arrayOf({ type: 'object', properties: { name: str(), models: integer(), offers: integer() } }),
         kinds: arrayOf({ type: 'object', properties: { kind: str(), models: integer(), offers: integer() } }),
@@ -952,12 +955,14 @@ route('get', '/exchange/abliteration-tax', {
 });
 route('get', '/exchange/endpoints', {
     operationId: 'exchangeOwnEndpointStatus', summary: 'Your own endpoint: whether it is on, and the plain reason when it is not', tags: ['exchange'], security: [],
-    description: 'Public. Your own endpoint (the Exchange remake, product line 6) is a private GPU rent: a chosen model or your own Hugging Face weights, reached only by its owner, scaled to zero when idle, and paid for by the owner\'s Balance. It is off while the owner has no GPU provider key (ai.gpus vast.key or runpod.key), no monthly GPU cap (ai.gpus monthly_cap), or Balance billing is not on. `reason` is a plain sentence the Exchange page shows; `reasons` lists each missing piece. `models` is what a private endpoint may serve today.',
+    description: 'Public. Your own endpoint (the Exchange remake, product line 6) is a private GPU rent: a chosen model or your own Hugging Face weights, reached only by its owner, scaled to zero when idle, and paid for by the owner\'s Balance. It is off while the owner has no GPU provider key (ai.gpus vast.key or runpod.key), no monthly GPU cap (ai.gpus monthly_cap), Balance billing is not on, or rentals are set to quotes only (ai.gpus dry_run). `quote_only` and `monthly_cap_nano` are the GPU policy in force. `reason` is a plain sentence the Exchange page shows; `reasons` lists each missing piece. `models` is what a private endpoint may serve today.',
     responses: { 200: json('The status', { type: 'object', required: ['enabled', 'reason'], properties: {
         enabled: { type: 'boolean' },
         reason: str(),
         reasons: arrayOf(str()),
         billing: { type: 'boolean' },
+        quote_only: { type: 'boolean', description: 'The owner set GPU rentals to quotes only (ai.gpus dry_run): prices can be compared, nothing is rented' },
+        monthly_cap_nano: nullable('string', { description: 'The owner\'s monthly GPU cap in nano-USD, or null when none is set (then nothing is rented)' }),
         marketplace: nullable('string'),
         idle_minutes: integer(), max_idle_minutes: integer(), max_runtime_minutes: integer(),
         markup_percent: integer({ description: 'OpenVibe\'s margin on the GPU\'s cost: the owner\'s setting, never above the ai.gpu margin in Billing\'s price book' }),
@@ -1581,14 +1586,14 @@ function routes() {
     return [...Object.entries(PATHS).flatMap(([p, item]) => Object.keys(item).map((method) => `${method.toUpperCase()} ${MOUNT}${p}`)), ...Object.entries(searchPaths).flatMap(([p, item]) => Object.keys(item).map(method => `${method.toUpperCase()} ${p}`))].sort();
 }
 
-/** Serve GET /openapi.json here; GET /api/v1/openapi.json redirects to it (308). */
+/**
+ * Serve GET /openapi.json here, and the same bytes at /openapi.<hash>.json for a year (server/agent-files.js);
+ * GET /api/v1/openapi.json redirects to it (308).
+ */
 function mount(app, document = openapi()) {
-    const send = (_req, res) => {
-        res.set('Cache-Control', 'public, max-age=300');
-        res.type('application/json; charset=utf-8').send(JSON.stringify(document));
-    };
-    app.get('/openapi.json', send);
+    const served = require('./agent-files').mountDocument(app, '/openapi.json', document);
     app.get('/api/v1/openapi.json', (_req, res) => res.redirect(308, '/openapi.json'));
+    return served;
 }
 
 module.exports = { openapi, routes, mount, MOUNT };

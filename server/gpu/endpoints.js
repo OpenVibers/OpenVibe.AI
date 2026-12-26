@@ -40,6 +40,16 @@ const STALE_START_MS = 10 * 60_000;
 const WEIGHTS_REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const WEIGHTS_FILE = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,180}\.gguf$/;
 const BILLING_OFF = 'Pay-as-you-go is not on yet, so an endpoint cannot be paid for. The owner must turn it on first.';
+const QUOTE_ONLY = 'GPU rentals are set to quotes only: you can compare prices, but nothing is rented.';
+
+/** The owner's monthly GPU cap as nano-USD text, or null when none is set (no cap: nothing is rented). */
+function capText(cap) {
+    if (cap == null) return null;
+    try {
+        const n = BigInt(cap);
+        return n > 0n ? n.toString() : null;
+    } catch { return null; }
+}
 
 function plainGpuReason(reason) {
     if (/GPU provider key|Vast\.ai or RunPod API key/.test(String(reason || ''))) return 'The owner has not added a GPU provider key (Vast.ai or RunPod) yet, so no endpoint can start.';
@@ -120,11 +130,16 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         const reasons = [];
         if (!cfg.enabled) reasons.push(plainGpuReason(cfg.reason));
         if (!billing) reasons.push(BILLING_OFF);
+        // The quote-only switch the provisioner obeys (ai.gpus dry_run): said in words, not left as an empty reason.
+        if (cfg.dry_run) reasons.push(QUOTE_ONLY);
         const marketplace = cfg.vast_key ? 'vast' : (cfg.runpod_key ? 'runpod' : null);
         return {
             enabled: Boolean(cfg.enabled && billing && !cfg.dry_run),
             strategy: cfg.strategy || 'cheapest',
             dry_run: Boolean(cfg.dry_run),
+            // The GPU policy in force, for the Exchange page: quotes only or renting, and the monthly cap.
+            quote_only: Boolean(cfg.dry_run),
+            monthly_cap_nano: capText(cfg.cap_nano),
             reason: reasons.join(' '),
             reasons,
             marketplace,

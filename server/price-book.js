@@ -13,6 +13,9 @@
  *     no Billing is configured. A newer book whose row is not a number keeps the last margin a book confirmed for that
  *     item (an unreadable row never lifts the bound); it throws when no book ever confirmed one (Billing never read, or
  *     only unreadable rows), so a person is not charged a margin that no book confirmed.
+ *   margin('ai.gpu') → { read, value }: the same row, read fresh, with a book that could not be read told apart (the
+ *     ai.gpus markup_percent guard in server/settings.js refuses a raise then; it does not fall back to bound()'s last
+ *     book, since a stale book could allow a raise above a lower row now in force).
  */
 const TTL_MS = 5 * 60 * 1000;
 
@@ -21,9 +24,9 @@ function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { n
     let at = 0;
     let last = null;   // the last book read well, kept past its five minutes for bound()
     const confirmed = new Map();   // item → the last margin bound() found readable (null: that book had no such row)
-    async function current() {
+    async function current({ fresh = false } = {}) {
         if (!billingUrl || typeof fetchImpl !== 'function') return null;
-        if (cached && clock.now() - at < TTL_MS) return cached;
+        if (!fresh && cached && clock.now() - at < TTL_MS) return cached;
         try {
             const res = await fetchImpl(`${String(billingUrl).replace(/\/+$/, '')}/api/v1/prices`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(3000) });
             if (!res.ok) throw new Error(`Billing answered ${res.status}`);
@@ -39,14 +42,14 @@ function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { n
             return null;
         }
     }
-    function margin(book, item) {
+    function rowMargin(book, item) {
         const row = book && book.get(item);
         if (!row || row.kind !== 'margin_percent') return null;
         const n = Number(row.value);
         return Number.isFinite(n) ? n : null;
     }
     async function ceiling(item) {
-        return margin(await current(), item);
+        return rowMargin(await current(), item);
     }
     async function bound(item) {
         if (!billingUrl || typeof fetchImpl !== 'function') return null;
@@ -71,7 +74,19 @@ function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { n
         }
         throw new Error(`Billing's ${item} margin is not a number`);
     }
-    return { ceiling, bound, reset: () => { cached = null; at = 0; last = null; confirmed.clear(); } };
+    /**
+     * The book's margin for one item, an unreadable book told apart from one without the row (a guard that must not
+     * read a failed lookup as "no limit"): { read: false } when Billing could not be read (or no Billing is set),
+     * { read: true, value: null } when the book has no such margin row, { read: true, value: n } otherwise. Always a
+     * fresh read: the guard runs only when the owner raises the margin.
+     */
+    async function margin(item) {
+        // Read now, not from the 5-minute copy: a row that took effect since (a lower margin) is the limit at once.
+        const book = await current({ fresh: true });
+        if (!book) return { read: false, value: null };
+        return { read: true, value: rowMargin(book, item) };
+    }
+    return { ceiling, bound, margin, configured: Boolean(billingUrl && typeof fetchImpl === 'function'), reset: () => { cached = null; at = 0; last = null; confirmed.clear(); } };
 }
 
 module.exports = { createPriceBook };

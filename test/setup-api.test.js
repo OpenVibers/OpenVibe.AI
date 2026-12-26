@@ -564,4 +564,90 @@ t.test('when whether a key is saved in Setup cannot be read, the settings file k
     }
 });
 
+t.test('a step test names the saved revision routing sent, passes only on its provider\'s own answer, and refuses a saved key that does not open (plan 35)', async () => {
+    const FILE_KEY = 'made-up-file-key-STEP-TEST-SETTINGS-FILE-3a1c';
+    const GOOD_KEY = 'made-up-good-key-STEP-TEST-SAVED-8e2f';
+    const BAD_KEY = 'made-up-bad-key-STEP-TEST-SAVED-47d0';
+    const auths = [];
+    let down = false;
+    const srv = await seamServer((b, req) => {
+        const auth = String(req.headers.authorization || '');
+        auths.push(auth);
+        if (down) return { status: 500, body: { error: { message: 'upstream is down' } } };
+        return auth === `Bearer ${FILE_KEY}` || auth === `Bearer ${GOOD_KEY}` ? ready(b) : { status: 401, body: { error: { message: 'Incorrect API key provided' } } };
+    });
+    const other = await seamServer((b) => ready(b));
+    h.env.SETUP_STEP_KEY = FILE_KEY;
+    h.env.SETUP_STEP_OTHER_KEY = 'made-up-other-step-provider-key-c3d4';
+    const revision = () => h.settings.providerKeys.store.revision();
+    const test = () => request(h.base, 'POST', '/api/v1/setup/test/chat', { tok: owner, body: { provider: 'setup-step', model: 'step-model' } });
+    try {
+        for (const [key, url] of [['setup-step', srv.url], ['setup-step-other', other.url]]) {
+            await h.registry.upsertProvider({ key, display_name: key === 'setup-step' ? 'Setup Step' : 'Setup Step Other', kind: 'openai', status: 'active', base_url: url,
+                auth_mode: 'bearer', secret_ref: `env:${key === 'setup-step' ? 'SETUP_STEP_KEY' : 'SETUP_STEP_OTHER_KEY'}`, default_model: 'step-model', capabilities: ['chat'] }, { actor: 'test' });
+        }
+        await h.registry.upsertModel({ provider_key: 'setup-step', model_key: 'step-model', type: 'chat', status: 'active' }, { actor: 'test' });
+
+        // The settings file's key alone: tested, and named as no saved revision.
+        let r = await test();
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(r.body.provider, 'setup-step');
+        assert.deepStrictEqual([r.body.tested, r.body.authorization, r.body.setup.current], [{ source: 'env', revision: null }, 'accepted', { revision: null, value: 'not_saved' }], r.text);
+
+        // A good key saved in Setup: routing sent it, and its revision is the one named.
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/setup-step/key', { tok: owner, body: { key: GOOD_KEY } })).status, 200);
+        const goodAt = revision();
+        r = await test();
+        assert.strictEqual(r.status, 200, r.text);
+        assert.deepStrictEqual([r.body.tested, r.body.authorization, r.body.setup.current], [{ source: 'vault', revision: goodAt }, 'accepted', { revision: goodAt, value: 'in_use' }], r.text);
+        assert.strictEqual(auths[auths.length - 1], `Bearer ${GOOD_KEY}`, 'the saved key reached the provider');
+
+        // Another provider that lists the same model answers when the tested one does not. Network's guided setup reads
+        // only the answer's status (any 2xx shows "It works" and counts the job as passed), so the step test fails
+        // unless the tested provider answered itself: a down provider is unknown, a bad saved key refused.
+        await h.registry.upsertModel({ provider_key: 'setup-step-other', model_key: 'step-model', type: 'chat', status: 'active' }, { actor: 'test' });
+        down = true;
+        let otherSent = other.calls;
+        r = await test();
+        down = false;
+        assert.strictEqual(r.status, 502, r.text);
+        assert.strictEqual(r.body.code, 'setup.test_failed');
+        assert.ok(other.calls > otherSent, 'routing fell back to the other provider');
+        assert.match(r.body.detail, /no setup-step answer reached the route; another provider answered in its place/);
+        assert.deepStrictEqual([r.body.tested, r.body.authorization, r.body.setup.current], [{ source: 'vault', revision: goodAt }, 'unknown', { revision: goodAt, value: 'in_use' }], r.text);
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/setup/providers/setup-step/key', { tok: owner, body: { key: BAD_KEY } })).status, 200);
+        const badAt = revision();
+        assert.ok(badAt > goodAt);
+        otherSent = other.calls;
+        r = await test();
+        assert.strictEqual(r.status, 502, r.text);
+        assert.strictEqual(r.body.code, 'setup.test_failed');
+        assert.ok(other.calls > otherSent, 'routing fell back to the other provider');
+        assert.strictEqual(auths[auths.length - 1], `Bearer ${BAD_KEY}`);
+        assert.deepStrictEqual([r.body.tested, r.body.authorization, r.body.setup.current], [{ source: 'vault', revision: badAt }, 'refused', { revision: badAt, value: 'in_use' }], r.text);
+        for (const k of ['answeredBy', 'keyRefused', 'answer', 'models_added']) assert.ok(!(k in r.body), `${k} stays off the answer`);
+
+        // Moving the provider locks the saved bad key; routing would now send the file's good key. The step test refuses
+        // instead, and sends nothing.
+        const moved = await request(h.base, 'PATCH', '/api/v1/providers/setup-step', { tok: owner, body: { base_url: srv.url.replace('127.0.0.1', 'localhost') } });
+        assert.strictEqual(moved.status, 200, moved.text);
+        assert.strictEqual(providerSecret(await h.registry.getProvider('setup-step'), h.env), FILE_KEY, 'the locked saved key falls back to the file key');
+        const sent = auths.length;
+        otherSent = other.calls;
+        r = await test();
+        assert.strictEqual(r.status, 409, r.text);
+        assert.strictEqual(r.body.code, 'setup.key_locked');
+        assert.deepStrictEqual([r.body.tested, r.body.authorization, r.body.setup.current], [{ source: null, revision: null }, 'unknown', { revision: badAt, value: 'locked' }], r.text);
+        assert.match(r.body.detail, new RegExp(`Setup Step key saved in Setup \\(revision ${badAt}\\) does not open, so nothing was tested and the server's settings file key was not tried in its place`));
+        assert.deepStrictEqual([auths.length, other.calls], [sent, otherSent], 'nothing was sent to either provider');
+        for (const k of [FILE_KEY, GOOD_KEY, BAD_KEY]) assert.ok(!r.text.includes(k), 'no key in the answer');
+    } finally {
+        delete h.env.SETUP_STEP_KEY;
+        delete h.env.SETUP_STEP_OTHER_KEY;
+        for (const key of ['setup-step', 'setup-step-other']) await h.registry.upsertProvider({ key, status: 'disabled' }, { actor: 'test' });
+        await srv.close();
+        await other.close();
+    }
+});
+
 t.run();

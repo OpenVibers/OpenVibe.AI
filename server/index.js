@@ -57,7 +57,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     }
     // D11 owner settings: ai.exchange and ai.provider_keys on openvibe-shared/config. The provider-key store also
     // refreshes the synchronous vault cache, and its one-time migration runs before any provider is built.
-    const settings = await require('./settings').createSettings({ db, config, registry, clock, env, log, onExchange: () => ensureCredits() });
+    const settings = await require('./settings').createSettings({ db, config, registry, clock, env, log, fetchImpl, onExchange: () => ensureCredits() });
     // The GPU provisioner (the design's "OpenVibe GPUs"): it is off until the owner has set a marketplace
     // API key and a monthly cap in the owner settings (ai.gpus). The reconciler rents, health-checks and
     // scales the instances to zero; it never spends past the cap.

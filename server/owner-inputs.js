@@ -292,10 +292,13 @@ async function providerKeyState({ store, key, provider, own, pool = null, regist
         try { marker = await store.secretMarker(key); } catch { unread = true; }
     } else if (store) {
         // A key in use: its marker says which address its value is sealed to (savedRevision), nothing more.
-        marker = await store.secretMarker(key).catch(() => null);
+        try { marker = await store.secretMarker(key); } catch { unread = true; }
     }
     const saved = own ? 'in_use' : unread ? 'unknown' : marker && marker.fingerprint ? 'locked' : 'not_saved';
-    const revision = saved === 'not_saved' || saved === 'unknown' ? null : await savedRevision(store, key, active, { marker, saved });
+    // In a sealed store the marker tells the envelope sent from an older one with the same fingerprint (savedRevision):
+    // without it the revision that saved the opened key cannot be established, so none is named.
+    const revision = saved === 'not_saved' || saved === 'unknown' || (unread && store.sealed) ? null
+        : await savedRevision(store, key, active, { marker, saved });
     let staged = null;
     try { staged = store ? await stagedRevision(store, key, active) : null; } catch { staged = { revision: null, unknown: true }; }
     return { active, revision, saved, staged, availability: await availabilityOf(provider, { pool, registry, search }) };
