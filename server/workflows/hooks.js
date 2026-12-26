@@ -842,4 +842,11 @@ const CACHE_INPUT = {
     },
 };
 
-module.exports = { PREPARE, POSTPROCESS, CACHE_INPUT, CATEGORIES, normalizeCategory, translatable, sourcesBlock, LANG_NAMES };
+/**
+ * Which runs a workflow lets into its cache, and which stored answers it lets out (plan #329, 12-22):
+ * { input(input) → may this run use the cache at all, output(output) → may this answer be stored or served }.
+ * network.guest_answer's rule lives with it (server/workflows/network-guest.js).
+ */
+const CACHE_KEEP = { 'network.guest_answer': require('./network-guest').CACHE };
+
+module.exports = { PREPARE, POSTPROCESS, CACHE_INPUT, CACHE_KEEP, CATEGORIES, normalizeCategory, translatable, sourcesBlock, LANG_NAMES };
