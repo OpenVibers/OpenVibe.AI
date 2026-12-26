@@ -19,6 +19,17 @@
  */
 const TTL_MS = 5 * 60 * 1000;
 
+/**
+ * A margin row's value as a number, or NaN when it is not one: only a finite number or a plain decimal string
+ * ("3", "2.5") is read. Anything else (an array such as [7], a boolean, an object, "0x10", "1e2", "") is a row that
+ * could not be read, since Number() would turn [7] into 7 and true into 1 and so lift a bound no book confirmed.
+ */
+function boundValue(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+    if (typeof value === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(value)) return Number(value);
+    return NaN;
+}
+
 function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { now: () => Date.now() }, log = console } = {}) {
     let cached = null;
     let at = 0;
@@ -60,7 +71,7 @@ function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { n
             confirmed.set(item, null);
             return null;
         }
-        const n = row.value == null || String(row.value).trim() === '' ? NaN : Number(row.value);
+        const n = boundValue(row.value);
         if (Number.isFinite(n) && n >= 0) {
             confirmed.set(item, n);
             return n;

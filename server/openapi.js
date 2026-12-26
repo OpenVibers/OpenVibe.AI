@@ -966,7 +966,7 @@ route('get', '/exchange/endpoints', {
         marketplace: nullable('string'),
         idle_minutes: integer(), max_idle_minutes: integer(), max_runtime_minutes: integer(),
         markup_percent: integer({ description: 'OpenVibe\'s margin on the GPU\'s cost: the owner\'s setting, never above the ai.gpu margin in Billing\'s price book' }),
-        markup_checked: { type: 'boolean', description: 'false when Billing\'s price book could not be read, so markup_percent is the setting unchecked' },
+        markup_checked: { type: 'boolean', description: 'false when no Billing is set up or its price book could not be read, so markup_percent is the setting unchecked' },
         public_base: str(),
         models: arrayOf({ type: 'object', properties: { key: str(), display_name: str(), context_window: integer(), vram_mb: integer(), gpu_names: arrayOf(str()) } }),
     } }) },

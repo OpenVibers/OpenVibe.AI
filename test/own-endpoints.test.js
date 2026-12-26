@@ -80,7 +80,8 @@ async function fakeBilling({ balance = 10_000_000_000n } = {}) {
                 // The public price list: the book's current rows (ai.gpu only when the test sets it).
                 if (path === '/api/v1/prices' && state.bookDown) return send(503, { code: 'billing.unavailable' });
                 if (path === '/api/v1/prices' && state.bookOther) return send(200, { prices: [{ item: 'ai.gpu', kind: 'margin_percent', value: String(state.bookGpu) }] });
-                if (path === '/api/v1/prices') return send(200, { current: state.bookGpu == null ? [] : [{ item: 'ai.gpu', kind: 'margin_percent', unit: null, value: String(state.bookGpu) }] });
+                // A number or a string goes out as Billing writes it, a string; any other value (an array) as it is.
+                if (path === '/api/v1/prices') return send(200, { current: state.bookGpu == null ? [] : [{ item: 'ai.gpu', kind: 'margin_percent', unit: null, value: typeof state.bookGpu === 'number' || typeof state.bookGpu === 'string' ? String(state.bookGpu) : state.bookGpu }] });
                 m = /^\/internal\/credits\/holds\/([^/]+)\/release$/.exec(path);
                 if (m) {
                     const id = decodeURIComponent(m[1]);
@@ -754,6 +755,36 @@ t.test('the book\'s ai.gpu row turns unreadable after a good 3 %: a locked 4 % i
         assert.ok(hold, 'the rent took its hold');
         assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 103n + 99n) / 100n), 'the cost +3 %, not the locked +4 %');
         assert.strictEqual((await h.ownEndpoints.get(PERSON, created.body.endpoint.id)).markup_percent, 3);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('the book\'s ai.gpu value turns into the JSON array [7] after a good 3 %: a locked 4 % is still held at 3 %, not lifted to 4 %', async () => {
+    const billing = await fakeBilling();
+    billing.gpuLocked = 4;
+    billing.bookGpu = 3;
+    const m = marketplace(billing);
+    now = T0;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env: billingEnv(billing) });
+    try {
+        await setGpus(h, { cap: '50000000000', idle: 1 });
+        await h.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+        const pub = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(pub.body.markup_percent, 3, 'the book\'s 3 % was read well');
+        billing.bookGpu = [7];   // Number([7]) is 7: the value must be read as unreadable, not as 7 %
+        now += 6 * 60 * 1000;   // past the book's five minutes, so the rent reads the unreadable row
+        const reads = billing.calls.filter((c) => c.path === '/api/v1/prices').length;
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+        assert.strictEqual(created.status, 201, created.text);
+        await h.ownEndpoints.tick();
+        assert.ok(billing.calls.filter((c) => c.path === '/api/v1/prices').length > reads, 'the newer book was read');
+        const inst = await h.db.prepare('SELECT reserved_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(created.body.endpoint.id);
+        const hold = billing.calls.find((c) => c.path === '/internal/credits/holds');
+        assert.ok(hold, 'the rent took its hold');
+        assert.strictEqual(hold.body.max_nano_usd, String((BigInt(inst.reserved_nano) * 103n + 99n) / 100n), 'the cost +3 %, not the locked +4 %');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, created.body.endpoint.id)).markup_percent, 3);
+        const after = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+        assert.strictEqual(after.body.markup_percent, 3, 'the status after the refresh still shows 3 %, not the setting\'s 5 %');
+        assert.strictEqual(after.body.markup_checked, true);
     } finally { await h.stop(); await billing.close(); }
 });
 

@@ -20,7 +20,9 @@ async function fetchImpl(url, opts) {
         billing.reads += 1;
         if (billing.gate) await billing.gate;
         if (!billing.up) return new Response(JSON.stringify({ code: 'billing.unavailable' }), { status: 503, headers: { 'content-type': 'application/json' } });
-        const current = billing.gpu == null ? [] : [{ item: 'ai.gpu', kind: 'margin_percent', unit: null, value: String(billing.gpu) }];
+        // A number or a string is sent as Billing writes it, a string; any other value (an array, a boolean) as it is.
+        const value = typeof billing.gpu === 'number' || typeof billing.gpu === 'string' ? String(billing.gpu) : billing.gpu;
+        const current = billing.gpu == null ? [] : [{ item: 'ai.gpu', kind: 'margin_percent', unit: null, value }];
         return new Response(JSON.stringify({ current }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
@@ -33,16 +35,28 @@ async function harness() {
     return h;
 }
 const setMargin = (n) => h.settings.gpus.store.apply({ markup_percent: n }, { merge: true, actor: OWNER, reason: 'the test' });
-const personToken = () => token('a-person', [], { sub: PERSON, actorType: 'user', aud: 'openvibe.network', ns: null, exp: Math.floor(Date.now() / 1000) + 3600 });
-async function shown() {
-    const pub = await request(h.base, 'GET', '/api/v1/exchange/endpoints');
+const personToken = () => token('a-person', [], { sub: PERSON, actorType: 'user', aud: 'openvibe.network', ns: null, exp: Math.floor((Date.now() + shift) / 1000) + 3600 });   // the server's clock runs `shift` ahead
+async function shown(base = h.base) {
+    const pub = await request(base, 'GET', '/api/v1/exchange/endpoints');
     assert.strictEqual(pub.status, 200, pub.text);
-    const mine = await request(h.base, 'GET', '/api/v1/own-endpoints', { tok: personToken() });
+    const mine = await request(base, 'GET', '/api/v1/own-endpoints', { tok: personToken() });
     assert.strictEqual(mine.status, 200, mine.text);
     assert.strictEqual(mine.body.status.markup_percent, pub.body.markup_percent, 'the person\'s list shows the same margin as the public status');
     assert.strictEqual(mine.body.status.markup_checked, pub.body.markup_checked);
     return pub.body;
 }
+
+t.test('no Billing set up: both status routes show the setting and say it was not checked, and no price list was asked', async () => {
+    const before = billing.reads;
+    const plain = await boot({ fetchImpl });
+    try {
+        await plain.settings.gpus.store.apply({ markup_percent: 5 }, { merge: true, actor: OWNER, reason: 'the test' });
+        const st = await shown(plain.base);
+        assert.strictEqual(st.markup_percent, 5);
+        assert.strictEqual(st.markup_checked, false, 'no Billing checked the margin: no request was made');
+        assert.strictEqual(billing.reads, before, 'no price list was asked');
+    } finally { await plain.stop(); }
+});
 
 t.test('Billing never read: the status shows the setting and says it was not checked', async () => {
     await harness();
@@ -158,7 +172,7 @@ t.test('malformed-refresh-keeps-last-valid-bound: a newer book whose ai.gpu row 
     value = '';
     t0 += 6 * 60 * 1000;
     assert.strictEqual(await book.bound('ai.gpu'), 3, 'an empty value neither');
-    for (const bad of ['-1', '3 %abc']) {
+    for (const bad of ['-1', '3 %abc', [7], ['7'], true, { value: 7 }, '0x10', '1e2', -1]) {
         value = bad;
         t0 += 6 * 60 * 1000;
         assert.strictEqual(await book.bound('ai.gpu'), 3, `nor ${JSON.stringify(bad)}`);
@@ -166,6 +180,27 @@ t.test('malformed-refresh-keeps-last-valid-bound: a newer book whose ai.gpu row 
     value = '2';
     t0 += 6 * 60 * 1000;
     assert.strictEqual(await book.bound('ai.gpu'), 2, 'a newer readable row is the bound');
+});
+
+t.test('a newer book whose ai.gpu value is a JSON array [7]: the last confirmed 3 % stays, the setting\'s 5 % is not shown', async () => {
+    billing.up = true;
+    billing.gpu = 3;
+    shift += 6 * 60 * 1000;
+    await setMargin(5);
+    assert.strictEqual((await shown()).markup_percent, 3, 'the book\'s 3 % was read well');
+    for (const bad of [[7], true, '1e2']) {
+        billing.gpu = bad;
+        shift += 6 * 60 * 1000;
+        const before = billing.reads;
+        const st = await shown();
+        assert.ok(billing.reads > before, 'the newer book was read');
+        assert.strictEqual(st.markup_percent, 3, `${JSON.stringify(bad)} does not lift the bound to the setting`);
+        assert.strictEqual(st.markup_checked, true);
+    }
+    // Never confirmed: the array is not a margin at all, so bound() refuses rather than answer 7.
+    billing.gpu = [7];
+    const book = require('../server/price-book').createPriceBook({ billingUrl: BILLING, fetchImpl, log: { warn() {} } });
+    await assert.rejects(book.bound('ai.gpu'), /not a number/);
 });
 
 // The suite exits through process.exit: stop the boot and close the shared database first, and fail on a failed close.

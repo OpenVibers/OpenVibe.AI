@@ -98,7 +98,8 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
     // row, so the status never shows one. Calls that arrive together share one read.
     let bookRead = null;
     function bookMargin() {
-        if (!priceBook || typeof priceBook.bound !== 'function') return Promise.resolve({ top: null, checked: false });
+        // No Billing set up: bound() answers null without asking anyone, so nothing was checked and the status says so.
+        if (!priceBook || typeof priceBook.bound !== 'function' || !priceBook.configured) return Promise.resolve({ top: null, checked: false });
         if (!bookRead) {
             bookRead = Promise.resolve()
                 .then(() => priceBook.bound('ai.gpu'))
@@ -119,7 +120,8 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         let markup = Math.max(0, Math.min(100, Math.trunc(Number(gpuConfig().markup_percent) || 0)));
         const top = book.top == null ? NaN : Number(book.top);
         if (Number.isFinite(top) && top >= 0 && top < markup) markup = Math.max(0, Math.trunc(top));
-        // markup_checked false: Billing's price list could not be read, so the margin is the setting, not checked.
+        // markup_checked false: no Billing is set up, or its price list could not be read, so the margin is the setting,
+        // not checked.
         return { ...st, markup_percent: markup, markup_checked: book.checked };
     }
 
