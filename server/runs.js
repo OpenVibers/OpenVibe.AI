@@ -22,6 +22,7 @@ const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
 const { parseCostUsd, retailChargeNano } = require('./credits');
 const { CACHE_INPUT, CACHE_KEEP } = require('./workflows/hooks');
+const viewerPlan = require('./workflows/viewer-plan-v3');
 const { uncheckedHook } = require('./workflows/product-unknowns');
 const { preferenceLines } = require('./user-modules');
 const { preferredTarget } = require('./providers/task');
@@ -450,6 +451,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             return { run: decode(prev), created: false, promise: inflight.get(prev.id) ? inflight.get(prev.id).promise : null };
         }
 
+        // A local V3 result (or input insufficiency) needs no estimate, but still goes through
+        // the same authorization, request quotas, queue, audit and run lifecycle below.
+        const noInference = viewerPlan.noInference(wf, input);
         const llmStep = wf.steps.find(s => s.kind === 'llm');
         const tpl = llmStep ? await registry.activeTemplate(llmStep.template) : null;
         const routeKey = (wf.steps[0] && wf.steps[0].route) || (tpl && tpl.default_route) || wf.default_route || null;
@@ -468,7 +472,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
         // The Setup page's monthly cap for this task kind: checked before any cache, quota or provider
         // call, so a cap refuses the run before it can spend. 0 is no cap.
-        if (caps && route && route.key) await caps.check({ db, routeKey: route.key, now: clock.now() });
+        if (!noInference && caps && route && route.key) await caps.check({ db, routeKey: route.key, now: clock.now() });
         const options = body.options && typeof body.options === 'object' ? body.options : {};
         // BA1: the latency class of this run. The workflow's own class is the route it uses
         // (constraints.latency_class); a caller may ask for a SLOWER class with options.latency and never a
@@ -712,7 +716,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (abuse && requestAbuse) {
             let admission = null;
             try {
-                admission = await abuse.admit({ principal, ctx, request: requestAbuse, inputHash, free: freeUse, anonymous: freeUse && anonymousTryIt, selfKeys });
+                admission = await abuse.admit({ principal, ctx, request: requestAbuse, inputHash, free: freeUse, anonymous: freeUse && anonymousTryIt, selfKeys, noInference });
             } catch (err) {
                 // Their free allowance is spent and they said yes to this service: from here their Vibes pay (12-11).
                 if (!(err instanceof AiError && err.code === 'ai.allowance_spent' && spendConsent && freeUse)) throw err;
@@ -829,7 +833,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             let prepared = null;
             // A recovery create (pending) runs inside its caller's transaction and must not hand work to the batch
             // queue before that commits: it answers in the background class at once instead.
-            if (batch && typeof batch.planRun === 'function' && engine.prepareBatch && !pending
+            if (!noInference && batch && typeof batch.planRun === 'function' && engine.prepareBatch && !pending
                 && credentialSubject === null && !projectProvider && !selfKeys && !freeUse && !communityOptIn && !appFreeOnly && !effortPolicy.role_default) {
                 try {
                     prepared = await engine.prepareBatch(wf, { template_key: tpl ? tpl.key : null, template_version: tpl ? tpl.version : null }, input, { ...ctx, runId: id });
@@ -914,7 +918,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const holdAmount = PRICED_RUNS.has(wf.key) && body.options && body.options.hold && typeof body.options.hold === 'object'
             ? { usd: Math.max(0, Math.min(100, Number(body.options.hold.usd) || 0)), tokens: Math.max(0, Math.min(50000000, Number(body.options.hold.tokens) || 0)) }
             : null;
-        const hold = credentialSubject !== null || projectProvider || selfKeys || !tiers ? null : await tiers.admit(ctx, id, holdAmount);
+        const hold = noInference || credentialSubject !== null || projectProvider || selfKeys || !tiers ? null : await tiers.admit(ctx, id, holdAmount);
         // A recovery create (retry with fresh input) runs inside its caller's transaction. Its tier hold lives outside
         // the database, so the caller discards it when that transaction does not commit; the run itself is tracked in
         // memory (inflight, queue, with its input) only by start(), after the commit. Database counters roll back.
@@ -924,7 +928,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         let reserved;
         try {
             // BA2/BA3: a batch run reserves its quota when the answer is here, not while it waits.
-            reserved = credentialSubject !== null || selfKeys || (principal && principal.deferBatch) || autoBatch ? null : await quotas.reserve(ctx);
+            reserved = noInference ? await quotas.reserve(ctx, { requestsOnly: true })
+                : credentialSubject !== null || selfKeys || (principal && principal.deferBatch) || autoBatch ? null : await quotas.reserve(ctx);
         } catch (err) { if (hold) await tiers.release(hold); throw err; }
         // Files on the turn (ai.file@1): the per-turn caps first, then the per-person quota's file limits
         // (server/quota.js chargeFiles). Both are checked before the run is stored or a provider is called;

@@ -16,6 +16,7 @@ const { parseJsonLoose } = require('../util');
 const { CHAT_GLOBAL_LEGACY, CHAT_GLOBAL_SOURCED } = require('./live');
 const { sceneTags } = require('./scene-tags');
 const { heroActivitiesOf } = require('./hero-activities');
+const VIEWER_V3 = require('./viewer-plan-v3');
 
 // ── Live: shared bits ────────────────────────────────────
 const LANG_NAMES = {
@@ -206,6 +207,7 @@ const PREPARE = {
         const n = input.max_lines || 3;
         return { vars: { stable: input.stable, volatile: input.volatile, max_lines: n }, params: { max_tokens: 70 * n + 120 } };
     },
+    [VIEWER_V3.KEY]: VIEWER_V3.prepare,
     'live.viewers.reply'(input) {
         return { vars: { stable: input.stable, situation: input.situation || '', bot: input.bot, streamer_line: input.streamer_line, max_words: input.max_words || 18 } };
     },
@@ -567,6 +569,7 @@ const POSTPROCESS = {
         }));
         return { skip: !!p.skip && !lines.length, notes: String(p.notes || '').slice(0, 200), lines, threads_close: Array.isArray(p.threads_close) ? p.threads_close.map(String).slice(0, 20) : [] };
     },
+    [VIEWER_V3.KEY]: VIEWER_V3.postprocess,
     'live.viewers.reply'(r) { return r.incomplete ? null : viewerReply(r.text); },
     'live.viewers.fold'(r) {
         const j = r.json || parseJsonLoose(r.text);

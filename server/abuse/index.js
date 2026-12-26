@@ -271,8 +271,11 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
      *
      *   free       the run has no payer (ctx.freeUse)
      *   anonymous  the Exchange's anonymous Try it (no account, no Balance)
+     *   noInference  the server proved from the workflow and its validated input that no model is called
+     *              (server/workflows/viewer-plan-v3.js noInference): the daily token allowance is not asked,
+     *              the rate limit, proof of work and velocity throttle still are
      */
-    async function admit({ principal = null, ctx = {}, request = null, inputHash = null, free = false, anonymous = false, selfKeys = false } = {}) {
+    async function admit({ principal = null, ctx = {}, request = null, inputHash = null, free = false, anonymous = false, selfKeys = false, noInference = false } = {}) {
         if (!enabled) return null;
         const at = now();
         const meta = request || {};
@@ -326,7 +329,8 @@ function createAbuse({ db, reviewDb = null, config, env = process.env, clock = {
             if (!ok) throw new AiError(403, 'ai.pow_invalid', 'That proof of work is missing, used, expired or wrong. Ask for a new challenge.');
         }
 
-        if (subject) {
+        // A local plan spends no tokens, so an allowance that is off or spent has nothing to refuse.
+        if (subject && !noInference) {
             const used = await db.prepare('SELECT COALESCE(tokens, 0) AS tokens FROM abuse_daily_usage WHERE subject = ? AND day = ?').get(key, admission.day);
             const spent = Number(used && used.tokens) || 0;
             if (allowance <= 0 || spent >= allowance) {

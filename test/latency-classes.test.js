@@ -347,7 +347,7 @@ t.test('the price book job writes the blocks it read from the listing', async ()
 
 const BACKGROUND = ['trade.summarize_market_context', 'trade.summarize_person', 'live.rundown.today', 'live.rundown.topic', 'live.rundown.segment', 'live.rundown.episode',
     'live.stream.summarize', 'live.stream.describe_frame', 'live.moments.pick', 'live.moments.rank', 'live.moments.verify',
-    'live.streamer.overview', 'live.person.overview', 'live.media.overview', 'live.viewers.plan', 'live.viewers.fold',
+    'live.streamer.overview', 'live.person.overview', 'live.media.overview', 'live.viewers.plan', 'live.viewers.plan.v3', 'live.viewers.fold',
     'live.hero.slogans', 'live.home.star', 'live.easter_egg', 'live.paste.describe_image', 'live.paste.summarize_text',
     'blog.draft_post', 'blog.write_digest', 'blog.write_satire', 'news.summarize_story', 'news.review_brief', 'publishing.review_cited', 'food.suggest_recipes',
     'media.analyze', 'pics.describe_image', 'pics.orientation'];
