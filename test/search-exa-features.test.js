@@ -55,6 +55,12 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
     assert.deepEqual(ans.answers.status, { type: 'choice', value: 'unknown', confidence: 1, probabilities: { operating: 0.75, acquired: 0.25 }, citations: [{ n: 2, title: 'Two', url: 'https://two.com' }] });
     assert.equal(ans.answers.b2b.value, 'yes');
     assert.deepEqual([ans.answers.fit.value, ans.answers.fit.legend['2'], ans.answers.fit.probabilities['2']], [2, 'strong', 0.75]);
+    // A number the model left blank is unknown (null), never 0: Number(' ') and Number([]) are 0, Number(true) is 1.
+    const counted = extras.decisionsOf({ questions: { staff: { type: 'number', instructions: 'How many staff?' } } });
+    for (const blank of [' ', '', 'N/A', true, [], '0x10']) {
+        assert.equal(extras.decisionsAnswers(counted, { answers: { staff: { value: blank, confidence: 0.5 } } }, pool).answers.staff.value, null, `staff ${JSON.stringify(blank)} is unknown`);
+    }
+    assert.deepEqual([' 42 ', '1,500', 0].map((v) => extras.decisionsAnswers(counted, { answers: { staff: { value: v } } }, pool).answers.staff.value), [42, 1500, 0]);
     const g = extras.groundedOf({ value: { name: 'X' }, grounding: [{ field: 'name', cited: [1, 7], confidence: 0.9 }] }, pool);
     assert.deepEqual(g, { structured: { name: 'X' }, grounding: [{ field: 'name', citations: [{ n: 1, title: 'One', url: 'https://one.com' }], confidence: 0.9 }] });
     assert.deepEqual(extras.groundedOf({ name: 'bare' }, pool), { structured: { name: 'bare' }, grounding: [] }, 'a bare object still counts');
