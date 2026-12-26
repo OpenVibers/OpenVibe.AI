@@ -219,6 +219,15 @@ const templates = [
         default_route: 'live.legacy', owner: 'live', metadata: { json_name: 'session_titles' },
     },
     {
+        key: 'live.clip.title', name: "Live: improve one clip's title",
+        description: "From Live's clip trim dialog (clip-title.js assist): the person's draft plus the clip's context in, one improved 3-8 word title out.",
+        input_schema: { type: 'object' },
+        output_schema: {"type": "object", "additionalProperties": false, "required": ["title"], "properties": {"title": {"type": "string"}}},
+        system_prompt: "",
+        user_prompt: "You improve the title of a short video clip from a livestream.\n\nWhat happens in the clip:\n{{context}}\n\nThe person's draft title: {{draft}}\n\nWrite ONE improved title: 3 to 8 words, no surrounding quotes, no trailing period. Keep the person's meaning and their best words; make it specific to what happens in the clip. When there is no draft, name what happens. Return STRICT JSON only: {\"title\": \"...\"}",
+        default_route: 'live.legacy', owner: 'live', metadata: { json_name: 'clip_title' },
+    },
+    {
         key: 'live.moments.rank', name: "Live: rank VODs for the highlights showcase",
         description: "From ai-moments-job.js (moment_vod_rank).",
         input_schema: { type: 'object' },
@@ -505,6 +514,14 @@ const structured = [
         input_schema: TEXT_OUT({ summaries: { type: 'array', minItems: 1, maxItems: 20, items: STR(1000) } }, ['summaries']),
         output_schema: {"type": "object", "additionalProperties": false, "required": ["titles"], "properties": {"titles": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["index", "title"], "properties": {"index": {"type": "integer"}, "title": {"type": "string"}}}}}},
         steps: [{ kind: 'llm', template: 'live.stream.titles', operation: 'generate', output: 'json', prepare: 'live.stream.titles', postprocess: 'live.stream.titles', params: { max_tokens: 700 } }],
+        cache_mode: 'none',
+    },
+    {
+        key: 'live.clip.title', name: "Improve one clip's title", namespace: 'live',
+        description: "The clip maker's draft wording plus what happens in the clip (stream title, transcript, frame, chat) in, one improved title out. Live's trim dialog renders the prompt (clip-title.js).",
+        input_schema: TEXT_OUT({ draft: STR(200), context: STR(1500) }, ['draft', 'context']),
+        output_schema: {"type": "object", "additionalProperties": false, "required": ["title"], "properties": {"title": {"type": "string"}}},
+        steps: [{ kind: 'llm', template: 'live.clip.title', operation: 'generate', output: 'json', prepare: 'live.clip.title', postprocess: 'live.clip.title', params: { max_tokens: 200 } }],
         cache_mode: 'none',
     },
     {

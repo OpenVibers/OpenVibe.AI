@@ -290,6 +290,12 @@ const PREPARE = {
     'live.stream.titles'(input) {
         return { vars: { list: input.summaries.map((t, i) => `${i}. ${String(t).replace(/\s+/g, ' ').slice(0, 200)}`).join('\n') } };
     },
+    'live.clip.title'(input) {
+        return { vars: {
+            draft: String(input.draft || '').replace(/\s+/g, ' ').trim().slice(0, 200) || '(none yet)',
+            context: String(input.context || '').replace(/\s+/g, ' ').trim().slice(0, 1500) || '(nothing known)',
+        } };
+    },
     'live.moments.rank'(input) {
         const vods = input.vods || [];
         const list = vods.map((v, i) => `${i}. [${v.views || 0} views · ${v.clips || 0} clips · peak ${v.peak_viewers || 0}] "${String(v.title || '').replace(/\s+/g, ' ').trim().slice(0, 70)}" — ${String(v.overview || '').replace(/\s+/g, ' ').trim().slice(0, 260) || '(no summary)'}`).join('\n');
@@ -526,6 +532,78 @@ const PREPARE = {
     },
 };
 
+// This title can replace someone's draft, so never trust the engine's repaired r.json.
+function clipTitleAnswer(r) {
+    if (typeof r.text !== 'string') return null;
+    const reply = r.text.trim();
+    const fenced = /^(\x60{3}|~{3})(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n\1$/i.exec(reply);
+    const wire = (fenced ? fenced[2] : reply).trim();
+    // Require one string member on the wire too: JSON.parse alone discards duplicate keys.
+    if (!/^\{\s*"(?:[^"\\]|\\.)*"\s*:\s*"(?:[^"\\]|\\.)*"\s*\}$/s.test(wire)) return null;
+    let j;
+    try { j = JSON.parse(wire); } catch { return null; }
+    if (!Object.hasOwn(j, 'title')) return null;
+
+    // The prompt asks for no enclosing quotes or trailing full stop. Keep expressive ? and ! in the title.
+    const withoutStop = (s) => s.trim().replace(/[.…。．｡۔।॥።։။]+$/u, '').trimEnd();
+    const quotes = {
+        '"': '"', "'": "'", '\x60': '\x60', '“': '”', '‘': '’', '«': '»', '‹': '›',
+        '»': '«', '›': '‹',
+        '„': '“', '‚': '‘', '「': '」', '『': '』', '《': '》', '〈': '〉', '〝': '〞', '＂': '＂', '＇': '＇',
+    };
+    let text = withoutStop(j.title.replace(/\s+/g, ' '));
+    while (text.length >= 2 && quotes[text[0]] === text.at(-1)) text = withoutStop(text.slice(1, -1));
+
+    // Refuse task-directed boilerplate, not first-person titles. Punctuation after "I can't answer" alone
+    // isn't evidence of a refusal: it can introduce the rest of a real title.
+    const lower = text.replace(/[‘’ʼ＇]/g, "'").toLowerCase();
+    const speaker = /^(?:as an ai(?: language model| assistant)?|as a language model)(?:\s*[,.:;—–-]\s*|\s+|$)/;
+    const sep = String.raw`(?:\s*[,.:;—–-]\s*|\s+|$)`;
+    const opener = new RegExp('^(?:unfortunately|regrettably|sadly|(?:i\'m|i am|we\'re|we are) afraid(?: that)?)' + sep);
+    const apology = /^(?:(?:(?:i'm|i am|we're|we are)\s+)?(?:(?:very|so|really|truly|terribly|deeply|extremely|awfully|incredibly)\s+)?(?:sorry|apologies)|(?:i|we) apolog(?:ize|ise))(?:\s*[,.:;—–-]\s*|\s+|$)(?:but\s+)?/;
+    const refusal = lower.replace(speaker, '').replace(opener, '').replace(apology, '').replace(/[!?！？]+$/u, '').trimEnd();
+    // Things the engine says when it lacks material: "I need a bit more context", "There's not enough context",
+    // "Please provide more context". Only a bare statement or one that ends in a help-style action counts.
+    const need = String.raw`(?:(?:some|a bit|a little bit|a little|a few|a couple of|a lot|much) (?:of )?)?(?:more|additional|further|extra)`;
+    const stuff = String.raw`(?:context|information|details)`;
+    // A polite tail ("I need more context, please") is still the bare statement.
+    const toDo = String.raw`(?:(?:\s*[,;:—–-]?\s*(?:please|thanks|thank you))?$| to (?:help|assist|answer|generate|provide|create|write|suggest|craft|title|work with|proceed|determine)\b)`;
+    const noContext = new RegExp('^(?:'
+        + String.raw`(?:i|we) (?:(?:don't|do not) have (?:enough|any|the necessary)|(?:need|require) ` + need + ')'
+        + String.raw`|(?:(?:there(?:'s| is| are)|(?:it|that|this)(?:'s| is)) )?(?:not (?:enough|sufficient)|insufficient|too little|no (?:further|additional|more)|no)`
+        + String.raw`|(?:please |kindly )?(?:provide|share|give|send|add|include)(?: (?:me|us))? (?:` + need + '|enough|the necessary|any)'
+        + ') ' + stuff + toDo);
+    const decline = /^(?:i|we)(?:'ll| will)? (?:(?:must|have to|need to) )?(?:decline|refuse)(?:$| to (?:help|assist|answer|comply|generate|provide|create|write|suggest|craft|title)\b| (?:this|that|your|the) (?:request|prompt|task|question)\b)/;
+    if ((!refusal && speaker.test(lower)) || noContext.test(refusal) || decline.test(refusal)) return null;
+    const lead = /^(?:(?:(?:i|we) )?(?:cannot|can not|can't|won't|will not|couldn't|could not)(?: be able to)?|(?:(?:i|we) )?(?:wouldn't|would not) be able to|(?:(?:i'm|i am|we're|we are) )?(?:unable|not able|not allowed) to)(?:\s+|$)/;
+    if (lead.test(refusal)) {
+        const action = refusal.replace(lead, '');
+        // A terminal "I can't" (the apology and "but" already stripped) names no action: it's still the refusal.
+        if (!action) return null;
+        if (/^(?:help|assist|answer|comply)(?: you)?(?:$| (?:because|since|without)\b|[,.!?;]\s*(?:sorry|apologies|i apolog(?:ize|ise)|i (?:don't|do not) have)\b| (?:with |on )?(?:(?:this|that|it)$|(?:this|that|your|the) (?:request|prompt|question|task|clip|video|footage|title)\b))/.test(action)
+            || /^(?:generate|provide|create|write|suggest|improve|offer|return|produce|give|craft)(?: you)? (?:(?:a|an|the|this|that|your|another|any|one) )?(?:(?:suitable|appropriate|helpful|accurate|specific|proper|good|better|meaningful|new|valid|short|catchy) ){0,3}(?:clip )?(?:title|response|answer|suggestion)s?\b/.test(action)
+            || /^(?:title|name) (?:it$|(?:this|that|your|the) (?:clip|video|footage)\b)/.test(action)
+            || /^(?:do|complete|fulfill|handle|generate|provide) (?:(?:this|that)(?: for you)?$|(?:this|that|your|the) (?:request|prompt|task)\b)/.test(action)) return null;
+    }
+
+    const tokens = text.split(' ');
+    const word = (s) => /[\p{L}\p{N}]/u.test(s);
+    // Real answers must already have the requested word count. The deterministic stub need only return its shape.
+    const words = tokens.filter(word).length;
+    if (words < 3 || (words > 8 && !r.synthetic)) return null;
+    const kept = [];
+    let size = 0;
+    let count = 0;
+    for (const token of tokens) {
+        const nextSize = size + (kept.length ? 1 : 0) + token.length;
+        if (nextSize > 80 || (word(token) && count === 8)) break;
+        kept.push(token);
+        size = nextSize;
+        if (word(token)) count++;
+    }
+    return count >= 3 ? { title: withoutStop(kept.join(' ')) } : null;
+}
+
 // The rental check's catalogue entry promises "the exact words behind each scam sign": a span is kept only when its
 // quote is in the listing's title or description as written (case and spacing aside) and names a sign the answer
 // itself reports. An invented, paraphrased or merged quote is dropped, so a person never sees words the listing
@@ -703,6 +781,7 @@ const POSTPROCESS = {
             .map((x) => ({ index: Number(x.index), title: String(x.title).replace(/^["'\s]+|["'\s]+$/g, '').slice(0, 80) }));
         return { titles };
     },
+    'live.clip.title': clipTitleAnswer,
     'live.moments.rank'(r, input) {
         const j = r.json || parseJsonLoose(r.text);
         const arr = Array.isArray(j) ? j : j && Array.isArray(j.ranked) ? j.ranked : null;

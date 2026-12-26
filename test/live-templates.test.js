@@ -416,6 +416,154 @@ t.test("The Rundown's Today card: the prompt carries the takes and the ids, and 
     assert.ok(live.workflows.find((w) => w.key === 'live.rundown.today' && w.steps[0].template === 'live.rundown.today'));
 });
 
+t.test('live.clip.title uses only a complete wire object and preserves complete, genuine titles', async () => {
+    const { createEngine } = require('../server/workflows/engine');
+    const workflow = live.workflows.find((w) => w.key === 'live.clip.title');
+    const template = live.templates.find((t) => t.key === workflow.key);
+    const wire = (title) => JSON.stringify({ title });
+    const three = 'Cat Glides Away';
+    const eight = 'One two three four five six seven eight';
+    const prefix = ['A'.repeat(25), 'B'.repeat(25), 'C'.repeat(29)].join(' '); // 81 with the last word
+    const long = ['A'.repeat(25), 'B'.repeat(25), 'C'.repeat(28)].join(' '); // exactly 80
+    const cases = [
+        [wire(three), three],
+        ['\x60\x60\x60json\r\n' + wire(eight) + '\r\n\x60\x60\x60', eight],
+        ['~~~\n' + wire(three) + '\n~~~', three],
+        ['\x60\x60\x60json\n' + wire(three) + '\n~~~', null],
+        [wire('"Cat falls off desk."'), 'Cat falls off desk'],
+        [wire(' “   I Can’t Stop Laughing  ”. '), 'I Can’t Stop Laughing'],
+        [wire('‘My cat’s warm keyboard.’'), 'My cat’s warm keyboard'],
+        [wire("'Cat naps on desk'."), 'Cat naps on desk'],
+        [wire('“I Won’t Stop Building”'), 'I Won’t Stop Building'],
+        [wire("I Can't Stop Laughing"), "I Can't Stop Laughing"],
+        [wire('As an AI I Built A Camera'), 'As an AI I Built A Camera'],
+        [wire('I am sorry I missed dinner'), 'I am sorry I missed dinner'],
+        [wire('I can’t help laughing today'), 'I can’t help laughing today'],
+        [wire('I cannot generate electricity'), 'I cannot generate electricity'],
+        [wire('猫 video deuxième jour'), '猫 video deuxième jour'],
+        [wire('Cat - naps'), null],
+        [wire('Cat'), null],
+        [wire('Cat falls'), null],
+        [wire('Cat falls off'), 'Cat falls off'],
+        [wire(eight), eight],
+        [wire(eight + ' nine'), null],
+        [wire(eight + ' nine'), eight, null, true],
+        [wire(long), long],
+        [wire(long + ' ending'), long],
+        [wire(prefix), null],
+        ['', null],
+        ['  ', null],
+        [wire('  '), null],
+        ['{"title":', null],
+        ['{"title":"Cat naps on desk"', null, { title: 'Cat naps on desk' }],
+        ['{"title":"Cat naps on desk",}', null, { title: 'Cat naps on desk' }],
+        ['Here you go: ' + wire(three), null, { title: three }],
+        [wire(three) + '\nExplanation follows.', null, { title: three }],
+        ['Here:\n\x60\x60\x60json\n' + wire(three) + '\n\x60\x60\x60', null],
+        [wire(three) + '\n' + wire(three), null],
+        ['{"title":"Cat naps on desk","note":"extra"}', null],
+        ['{"title":"Cat naps on desk","title":"Cat knocked over mug"}', null],
+        ['["Cat naps on desk"]', null],
+        ['"Cat naps on desk"', null],
+        ['{"name":"Cat naps on desk"}', null],
+        ['{"title":42}', null],
+        ['{"title":null}', null],
+        ['bare prose that sounds like a title', null],
+        ['', null, { title: three }],
+        [wire('I cannot help with that request today'), null],
+        [wire('I’m sorry, I can’t do that'), null],
+        [wire('I’m unable to generate a title'), null],
+        [wire('As an AI I can’t help'), null],
+        [wire('As an AI language model'), null],
+        [wire('I don’t have enough context'), null],
+        [wire('Sorry, unable to provide a title'), null],
+        [wire('I am not allowed to comply'), null],
+        ['Sorry, I cannot generate a title for that.', null],
+        // Match task refusals, not first-person titles, including localized quote and stop marks.
+        [wire("I cannot write a suitable title"), null],
+        [wire("I don’t have enough context to help"), null],
+        [wire("Sorry, I cannot title this clip"), null],
+        [wire("I apologize, I cannot help"), null],
+        [wire("I can’t help with this clip"), null],
+        [wire("I’m sorry—I can’t assist with this video!"), null],
+        [wire("I do not have enough information to craft a title"), null],
+        [wire("I can’t answer. I don’t have enough context."), null],
+        [wire("I can't answer without more details"), null],
+        [wire("I cannot help, sorry."), null],
+        [wire("« I cannot write an appropriate clip title。 »"), null],
+        [wire("＂I can’t name this clip．＂"), null],
+        [wire("I Can’t Answer, Then I Win"), "I Can’t Answer, Then I Win"],
+        [wire("I Can’t Answer? Watch Me Win"), "I Can’t Answer? Watch Me Win"],
+        [wire("“I Can’t Help Laughing!”"), "I Can’t Help Laughing!"],
+        [wire("I Don’t Have Enough Context To Win"), "I Don’t Have Enough Context To Win"],
+        [wire("I Can’t Answer The Door"), "I Can’t Answer The Door"],
+        [wire("I Apologize, Then I Win"), "I Apologize, Then I Win"],
+        [wire("«Le chat gagne encore。»"), "Le chat gagne encore"],
+        [wire("„Die Katze gewinnt heute.“"), "Die Katze gewinnt heute"],
+        [wire("『猫 video deuxième jour』｡"), "猫 video deuxième jour"],
+        [wire("«“La fête commence ici…”»"), "La fête commence ici"],
+        [wire("‹هذه أفضل لقطة اليوم۔›"), "هذه أفضل لقطة اليوم"],
+        [wire('I need more context to write a title'), null],
+        [wire('Unfortunately, I can’t generate a title'), null],
+        [wire('I’m very sorry, I cannot generate a title'), null],
+        [wire('I cannot generate titles'), null],
+        [wire('I’m afraid I can’t generate a clip title'), null],
+        [wire('I need additional information to suggest a title'), null],
+        [wire('I Need More Context To Win'), 'I Need More Context To Win'],
+        [wire('Unfortunately He Lost Again'), 'Unfortunately He Lost Again'],
+        [wire('»I cannot help with this clip«'), null],
+        [wire('›I need more context to write a title‹'), null],
+        [wire('»Le chat gagne encore«'), 'Le chat gagne encore'],
+        [wire('›Le chat gagne encore.‹'), 'Le chat gagne encore'],
+        [wire('»›Le chat gagne encore‹«'), 'Le chat gagne encore'],
+        // Review points: "be able to", a terminal "can't", impersonal / imperative missing-context lines, decline verbs.
+        [wire("I won't be able to help with this"), null],
+        [wire("I won't be able to help you"), null],
+        [wire("I'm sorry, but I can't"), null],
+        [wire("I’m sorry, but I can’t."), null],
+        [wire("There's not enough context to generate a title"), null],
+        [wire("Please provide more context"), null],
+        [wire("I must decline this request"), null],
+        [wire("I need a bit more context to help"), null],
+        [wire('I need more context, please'), null],
+        [wire('I need more context please.'), null],
+        [wire('Please provide more context, thanks!'), null],
+        [wire("There's not enough information — please"), null],
+        [wire("I'll have to decline to answer"), null],
+        [wire("I Won't Be Able To Stop Laughing"), "I Won't Be Able To Stop Laughing"],
+        [wire("I Must Decline The Last Slice"), "I Must Decline The Last Slice"],
+        [wire("I Refuse To Lose Again"), "I Refuse To Lose Again"],
+        [wire("There Is Not Enough Context For This"), "There Is Not Enough Context For This"],
+        [wire("«猫 本日。»"), null],
+        [wire("«One two three four five six seven eight nine。»"), null],
+    ];
+    let result, synthetic, calls = 0;
+    const engine = createEngine({
+        registry: {
+            activeTemplate: async (key) => key === template.key ? template : null,
+            resolveRoute: async (key) => ({ key, version: 1 }),
+        },
+        pool: { async execute(route, operation, req) {
+            calls++;
+            assert.strictEqual(route.key, 'live.legacy');
+            assert.strictEqual(operation, 'generate');
+            assert.deepStrictEqual(req.json.schema.required, ['title']);
+            return { result, synthetic, usage: {}, cost: 0 };
+        } },
+    });
+    const direct = POSTPROCESS['live.clip.title'];
+    for (const [text, expected, json, isSynthetic = false] of cases) {
+        result = { text, ...(json ? { json } : {}) };
+        synthetic = isSynthetic;
+        assert.deepStrictEqual(direct({ ...result, synthetic }), expected === null ? null : { title: expected }, JSON.stringify(result));
+        const pending = engine.execute(workflow, {}, { draft: 'Original human draft', context: 'The cat is on a desk.' }, {});
+        if (expected === null) await assert.rejects(pending, { code: 'output.empty' }, JSON.stringify(result));
+        else assert.deepStrictEqual((await pending).output, { title: expected });
+    }
+    assert.strictEqual(calls, cases.length);
+    console.log('live.clip.title: ' + cases.length + ' raw/engine cases (including repaired JSON, refusals and full words)');
+});
+
 t.test('the fast reply is its own prompt, grounded, and quiet when it has nothing (review of AI #964)', () => {
     const tpl2 = (key) => (live.templates || []).find((x) => x.key === key);
     const reply = tpl2('live.viewers.reply').system_prompt, plan = tpl2('live.viewers.plan').system_prompt;
