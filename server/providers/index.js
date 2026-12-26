@@ -2984,6 +2984,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: why });
                 continue;
             }
+            // A request the adapter refuses before sending anything (a Polly voice whose engine the configured region
+            // does not offer) is a skip with its reason: nothing reached the provider, so no failure, evidence or
+            // request is counted against it.
+            const refusal = typeof a.refuses === 'function' ? a.refuses(operation, req) : null;
+            if (refusal) {
+                statFor(c.provider).skipped++;
+                tried.push({ provider: c.provider, skipped: refusal.reason, error: String(refusal.message).slice(0, 300) });
+                attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: String(refusal.message).slice(0, 300) });
+                if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: refusal.reason });
+                continue;
+            }
             // The host's local model is the last offer, and only for short text: never code or long reasoning, and
             // one request at a time (AI_LOCAL_LLM_CONCURRENCY) so a paid outage cannot starve the streams it shares
             // the machine with. Its answer is labelled local on the run's receipt (provider_key = local / local2).
@@ -3391,7 +3402,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
 
-    return { adapter, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot };
+    /**
+     * What the provider's adapter refuses before any call ({ reason, message }), or null: a Polly voice whose engine the
+     * configured region does not offer. The speech step asks it before choosing a stand-in voice, so a refusal is never
+     * answered by another provider in another voice, whatever the circuit or key state that made the pin unusable.
+     * A lookup that fails (a database read of the provider row) is thrown, never read as "no refusal": that answer would
+     * send the text to the stand-in.
+     */
+    async function refuses(providerKey, operation, req) {
+        const entry = await adapter(providerKey);
+        const a = entry && entry.adapter;
+        return a && typeof a.refuses === 'function' ? a.refuses(operation, req) || null : null;
+    }
+
+    return { adapter, refuses, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

@@ -146,11 +146,52 @@ for (const [id, v] of Object.entries(VOICES)) {
         : v.provider === 'gemini-tts' ? GEMINI_TTS_PRICE : POLLY_PRICE[v.engine];
 }
 
+/**
+ * The regions where Polly offers each engine beyond standard (AWS's "Feature and region compatibility" tables on the
+ * neural, long-form and generative voice pages, read 2026-12-22). Standard voices are in every Polly region. A voice
+ * whose engine is not offered in AI_POLLY_REGION is refused before any call, saying so: never sent to a region that
+ * would refuse it, and never quietly spoken in another voice. Neural is not in us-east-2 (12-05).
+ */
+const POLLY_ENGINE_REGIONS = {
+    neural: ['us-east-1', 'us-west-2', 'af-south-1', 'ap-northeast-1', 'ap-northeast-2', 'ap-northeast-3', 'ap-south-1',
+        'ap-southeast-1', 'ap-southeast-2', 'ap-southeast-5', 'ap-southeast-7', 'ca-central-1', 'eu-central-1', 'eu-west-1',
+        'eu-west-2', 'eu-west-3', 'eu-south-2', 'eu-central-2', 'us-gov-west-1'],
+    'long-form': ['us-east-1'],
+    generative: ['us-east-1', 'eu-central-1', 'us-west-2', 'ap-northeast-1', 'ap-northeast-2', 'ap-southeast-1',
+        'ap-southeast-2', 'eu-west-2', 'ca-central-1', 'eu-central-2', 'us-gov-west-1'],
+};
+const pollyEngineServed = (engine, region) => !POLLY_ENGINE_REGIONS[engine] || POLLY_ENGINE_REGIONS[engine].includes(region);
+
+/** The region Polly is asked in (AI_POLLY_REGION, default us-east-1), or null when it is not an AWS region name. */
+function pollyRegion(env = process.env) {
+    const region = String(env.AI_POLLY_REGION || 'us-east-1');
+    return /^[a-z]{2}(-[a-z]+)+-\d{1,2}$/.test(region) ? region : null;
+}
+/** The one origin the adapter sends a region's requests to (SigV4 signs that host): the key check binds to it. */
+const pollyOrigin = (region) => `https://polly.${region}.amazonaws.com`;
+
+/**
+ * Why this voice cannot be spoken by Polly here, before anything is sent, or null: its engine is not offered in the
+ * configured region. The pool records it as a skip (no request, no failure), so a local refusal never counts against
+ * Polly. The words avoid "model ... not supported" on purpose: that phrase would retire the voice's catalogue row.
+ */
+function pollyRefusal(voiceId, env = process.env) {
+    const entry = VOICES[voiceId];
+    if (!entry || entry.provider !== 'polly') return null;
+    const region = env.AI_POLLY_REGION || 'us-east-1';
+    if (pollyEngineServed(entry.engine, region)) return null;
+    return `polly has no ${entry.engine} voices in ${region}: ${entry.id} needs AI_POLLY_REGION set to one of ${POLLY_ENGINE_REGIONS[entry.engine].join(', ')}`;
+}
+
 const FORMATS = {
     mp3: { google: 'MP3', polly: 'mp3', elevenlabs: 'mp3_44100_128', mime: 'audio/mpeg' },
     ogg_opus: { google: 'OGG_OPUS', polly: 'ogg_vorbis', elevenlabs: 'opus_48000_128', mime: 'audio/ogg' },
     wav: { google: 'LINEAR16', polly: 'pcm', elevenlabs: 'pcm_44100', mime: 'audio/wav' },
 };
+// "wav" from Polly (pcm) and ElevenLabs (pcm_44100) is headerless 16-bit mono PCM: the adapter adds the RIFF header at
+// the rate it asked for, so the bytes labelled audio/wav are a WAV file. Google's LINEAR16 already carries one.
+const POLLY_PCM_RATE = 16000;
+const ELEVEN_PCM_RATE = 44100;
 
 const payoffOf = (err, def) => { throw err instanceof ProviderError ? err : new ProviderError(def, { code: 'provider.unreachable' }); };
 
@@ -288,7 +329,11 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         const secret = env.AI_POLLY_SECRET_ACCESS_KEY || '';
         const region = env.AI_POLLY_REGION || 'us-east-1';
         if (!apiKey || !secret) throw new ProviderError('amazon Polly is not configured', { code: 'provider.auth' });
-        const body = JSON.stringify({ OutputFormat: f.polly, Text: text, TextType: 'text',
+        // The pool skips such a voice before dispatch (refuses below); a direct caller is still never sent to Polly with it.
+        const refusal = pollyRefusal(entry.id, env);
+        if (refusal) throw new ProviderError(refusal, { code: 'provider.unsupported' });
+        const pcm = f.polly === 'pcm';
+        const body = JSON.stringify({ OutputFormat: f.polly, ...(pcm ? { SampleRate: String(POLLY_PCM_RATE) } : {}), Text: text, TextType: 'text',
             VoiceId: entry.voiceId, Engine: entry.engine, ...(entry.locale ? { LanguageCode: entry.locale } : {}) });
         const { host, headers } = pollyHeaders({ region, accessKey: apiKey, secretKey: secret, body });
         const ctrl = new AbortController();
@@ -300,7 +345,8 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             const buf = await audioOf(res, 'polly');
             if (!res.ok) throw new ProviderError(`polly HTTP ${res.status}: ${buf.toString('utf8').slice(0, 300)}`,
                 { status: res.status, code: res.status === 429 ? 'provider.rate_limited' : res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http' });
-            return { audio: buf, mimeType: f.mime };
+            // An empty answer stays empty (the step refuses it as no audio), never a header without samples.
+            return { audio: pcm && buf.length ? wavFromPcm(buf, POLLY_PCM_RATE) : buf, mimeType: f.mime };
         } catch (err) {
             if (err instanceof ProviderError) throw err;
             payoffOf(err, `polly request failed: ${String((err && err.message) || err).slice(0, 200)}`);
@@ -377,7 +423,9 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
                 throw new ProviderError(`elevenlabs HTTP ${res.status}: ${raw.slice(0, 300)}`, { status: res.status, code: res.status === 401 || res.status === 403 ? 'provider.auth' : 'provider.http' });
             }
             try {
-                return { audio: await audioOf(res, 'elevenlabs', both), mimeType: f.mime };
+                const audio = await audioOf(res, 'elevenlabs', both);
+                // pcm_44100 is headerless: a wav request gets a RIFF WAV file. An empty answer stays empty.
+                return { audio: f.elevenlabs === 'pcm_44100' && audio.length ? wavFromPcm(audio, ELEVEN_PCM_RATE) : audio, mimeType: f.mime };
             } catch (err) {
                 if (err instanceof ProviderError) throw err;
                 if (signal && signal.aborted) throw new ProviderError('cancelled', { code: 'provider.cancelled' });
@@ -407,7 +455,14 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         return { ...out, model: entry.id, usage: { input: characters, output: 0, cached: 0, characters } };
     }
 
-    return { key: record.key, kind: 'speech', synthetic: false, speak, supports: (f) => f === 'speak' };
+    /** A request this provider refuses before any call ({ reason, message }), or null: the pool skips it before dispatch. */
+    function refuses(operation, req) {
+        if (operation !== 'speak' || kind !== 'polly' || !req) return null;
+        const message = pollyRefusal(req.voice, env);
+        return message ? { reason: 'region_unsupported', message } : null;
+    }
+
+    return { key: record.key, kind: 'speech', synthetic: false, speak, refuses, supports: (f) => f === 'speak' };
 }
 
-module.exports = { createSpeechProvider, pollyHeaders, VOICES, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };
+module.exports = { createSpeechProvider, pollyHeaders, POLLY_ENGINE_REGIONS, pollyEngineServed, pollyRegion, pollyOrigin, pollyRefusal, VOICES, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };

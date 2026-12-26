@@ -368,6 +368,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // person exactly as a body field would, so they pay, the run is theirs and caches never cross persons. The
         // body may repeat the claim but never change it; an app's run is its project's (server/api/runs.js appBody),
         // so the claim is left alone there.
+        // An app's run is its project's on every route (the runs API's appBody, /v1/audio/speech, /v1/chat/completions,
+        // /v1/messages): a person named in the body would put the run in their Action Center and their cache scope.
+        if (principal.kind === 'app' && body.on_behalf_of != null) throw new AiError(403, 'capability.denied', 'an app run is attributed to its project, never to a person');
         if (principal.kind !== 'app' && principal.onBehalfOf != null) {
             const claimed = String(principal.onBehalfOf);
             const given = body.on_behalf_of && body.on_behalf_of.id != null ? String(body.on_behalf_of.id) : null;
