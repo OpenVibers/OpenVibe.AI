@@ -1490,6 +1490,22 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     }
 
     /**
+     * What a prepared settle debits their Balance, in nano-USD: the charge of its frozen body on its own card (what
+     * Billing recomputes, and what the receipt binding's total must match). No projection of streamed characters.
+     * null when it cannot be worked out (the caller then counts high, never low).
+     */
+    function frozenChargeNano(prepared) {
+        try {
+            const body = prepared && prepared.body;
+            if (body && body.retail && body.usage) {
+                const u = body.usage;
+                return retailChargeNano(body.retail, { input: u.input_tokens, cached: u.cached_read_tokens, cacheWrite: u.cache_write_tokens, output: u.output_tokens });
+            }
+            return 0n;
+        } catch { return null; }
+    }
+
+    /**
      * What a failed run's settle charges their Balance, in nano-USD: Billing's own answer (the charge and any shortfall
      * they owe), else the charge of the prepared settle body on its own card (what Billing recomputes), never less than
      * the streamed output's projection.
@@ -1498,14 +1514,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (reply && reply.charge_nano_usd != null) {
             try { return BigInt(String(reply.charge_nano_usd)) + BigInt(String(reply.shortfall_nano_usd || '0')); } catch { /* the computed charge below */ }
         }
-        let charge = 0n;
-        try {
-            const body = prepared && prepared.body;
-            if (body && body.retail && body.usage) {
-                const u = body.usage;
-                charge = retailChargeNano(body.retail, { input: u.input_tokens, cached: u.cached_read_tokens, cacheWrite: u.cache_write_tokens, output: u.output_tokens });
-            }
-        } catch { charge = 0n; }
+        let charge = frozenChargeNano(prepared) ?? 0n;
         try { if (credit.chargedNano != null && BigInt(credit.chargedNano) > charge) charge = BigInt(credit.chargedNano); } catch { /* the computed charge */ }
         let projected = 0n;
         try { projected = BigInt(credit.projectedNano().charge || 0n); } catch { projected = 0n; }
@@ -1771,8 +1780,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (prepared && !prepared.exceeded && credit.cappedNano != null) r.cost = Number(credit.cappedNano) / 1e9;
             // What their yes pays for this run goes on the task and day totals at what the settle debits their Balance,
             // never less: a paid community answer measures no provider cost (its price is the seller's card), so its
-            // logged cost alone would count nothing and the next run of the task would get the whole cap again.
-            const consentSpend = Math.max(Number(r.cost) || 0, prepared && !prepared.exceeded ? Number(settleChargeNano(credit, prepared, null)) / 1e9 : 0);
+            // logged cost alone would count nothing and the next run of the task would get the whole cap again. That is
+            // the frozen settle (the measured usage Billing charges), never the streamed characters' projection: a
+            // stream that measured fewer tokens than its characters project would use up the cap early.
+            const consentSpend = Math.max(Number(r.cost) || 0, prepared && !prepared.exceeded
+                ? Number(frozenChargeNano(prepared) ?? settleChargeNano(credit, prepared, null)) / 1e9 : 0);
             // The status, its citations, the settle it owes (with the seller earnings that settle pays) and the
             // ai.run.succeeded event commit together (with a batch answer's accounting: accountAnswered below).
             const usedOwnKey = String(r.provider || '').startsWith('byo:self:');

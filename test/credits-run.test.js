@@ -177,6 +177,14 @@ async function upstream(kind = 'ok') {
                 if (body.stream) {
                     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
                     const chunk = (o) => res.write(`data: ${JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion.chunk', model: 'gpt-up', ...o })}\n\n`);
+                    // 'wordy': 80 characters streamed (20 tokens by the 4-characters projection) for 10 measured output tokens.
+                    if (state.kind === 'wordy') {
+                        for (let i = 0; i < 4; i++) chunk({ choices: [{ index: 0, delta: { ...(i ? {} : { role: 'assistant' }), content: 'twenty characters!! ' }, finish_reason: null }] });
+                        chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+                        chunk({ choices: [], usage: { prompt_tokens: 60, completion_tokens: 10, total_tokens: 70 } });
+                        res.write('data: [DONE]\n\n');
+                        return res.end();
+                    }
                     chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: 'from ' }, finish_reason: null }] });
                     chunk({ choices: [{ index: 0, delta: { content: 'the upstream' }, finish_reason: null }] });
                     if (state.kind === 'slow') {
@@ -1449,6 +1457,57 @@ t.test('a paid stream stopped part way counts what Billing charged for it on the
         await Promise.allSettled(inflight.map((entry) => entry.promise));
         await h.stop(); await billing.close();
     }
+});
+
+// AI#960 review of 576a3a7c, point 2: a successful stream measured fewer output tokens than its characters project (80
+// characters, 10 measured tokens). Billing debits the frozen settle (the measured usage); the cap counted the larger
+// projection, so the next paid run of the task was given less than was left, or refused. The cap counts the frozen charge.
+t.test('a paid stream that succeeds counts the frozen settle on the cap, not its streamed projection, and the next run gets the rest', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('wordy');
+    const h = await bootWith(billing);
+    try {
+        // Output at $400 per million tokens: 10 tokens are about 41 % of a 1 Vibe cap, the 20 projected about 82 %.
+        await seed(h, up, { cost: { in_per_mtok: 1, out_per_mtok: 400 } });
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 1 } })).status, 200);
+        const CAP = 10000000n;   // 1 Vibe = $0.01
+        const task = token('live', ALL);
+        const jti = JSON.parse(Buffer.from(task.split('.')[1], 'base64url').toString()).jti;
+        const counted = (nano) => BigInt(Math.ceil((Number(nano) / 1e9) * 1.05 * 1e9));   // spend-consents' margin
+        const res = await fetch(`${h.base}/v1/chat/completions`, { method: 'POST',
+            headers: { Authorization: `Bearer ${task}`, 'Content-Type': 'application/json', 'x-openvibe-pay': 'person' },
+            body: JSON.stringify({ stream: true, max_tokens: 2000, messages: [{ role: 'user', content: 'stream please' }], x_openvibe: { on_behalf_of: { type: 'user', id: PERSON } } }) });
+        assert.strictEqual(res.status, 200);
+        const runId = res.headers.get('x-openvibe-run-id');
+        const text = await res.text();
+        assert.ok(text.includes('twenty characters!!'), text.slice(0, 300));
+        const entry = h.runs.inflight.get(runId);
+        if (entry) await entry.promise;
+        const run = await h.db.prepare('SELECT status FROM runs WHERE id = ?').get(runId);
+        assert.strictEqual(run.status, 'succeeded');
+        const settle = billing.calls.filter((c) => c.path.endsWith('/settle'));
+        assert.strictEqual(settle.length, 1);
+        assert.strictEqual(settle[0].body.usage.output_tokens, 10, 'the settle is the measured output');
+        const charged = BigInt([...billing.settlements.values()][0].charge_nano_usd);
+        const projected = chargeOf({ ...settle[0].body.usage, output_tokens: 20 }, settle[0].body.retail);
+        assert.ok(projected > charged, `the projection (${projected}) is above the debit (${charged})`);
+        const spent = await h.spendConsents.taskSpent(jti, PERSON);
+        assert.strictEqual(spent, counted(charged), `the task counts the ${charged} nano-USD debit with the margin, not the projection's ${counted(projected)}`);
+        assert.strictEqual(await h.spendConsents.daySpent(PERSON, 'live'), counted(charged), 'and so does the day');
+
+        // The next paid run of the task holds what is left of the cap after the debit, not after the projection.
+        const second = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: task, body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person', max_tokens: 2000 } });
+        assert.strictEqual(second.body.run && second.body.run.status, 'succeeded', second.text.slice(0, 300));
+        const holds = billing.calls.filter((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual(holds.length, 2);
+        const left = CAP - counted(charged);
+        const held = BigInt(String(holds[1].body.max_nano_usd));
+        const oneToken = chargeOf({ input_tokens: 0, cached_read_tokens: 0, cache_write_tokens: 0, output_tokens: 1 }, settle[0].body.retail);
+        assert.ok(held <= left && held > left - oneToken, `the second run holds what is left of the cap (${left}), within a token: ${held}`);
+        assert.ok(held > CAP - counted(projected), 'more than a cap that counted the projection would have left');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
 t.test('a paid run the restart failed counts what it spent and holds nothing more', async () => {
