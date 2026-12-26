@@ -291,8 +291,13 @@ t.test('an account\'s cap control follows the address the pool calls, the owner\
     assert.strictEqual(notThere.body.cap_control.state, 'none', notThere.text);
     assert.match(notThere.body.message, /No cap control in AI/);
 
-    // The saved endpoints could not be read: the answer is unknown, never "none" and never a provider.
-    await h.db.exec('ALTER TABLE provider_controls RENAME TO provider_controls_away');
+    // The saved endpoints could not be read: the answer is unknown, never "none" and never a provider. Only that one
+    // read fails (no DDL: on PostgreSQL the test role does not own the table).
+    const prepare = h.db.prepare;
+    h.db.prepare = function (sql) {
+        if (/FROM provider_controls ORDER BY provider_key/.test(String(sql))) throw new Error('connection reset while reading the saved endpoints');
+        return prepare.call(this, sql);
+    };
     try {
         const unread = await cfg(h, 'POST', '/internal/config/ai.accounts/test/vertex.key');
         assert.strictEqual(unread.body.ok, true, unread.text);
@@ -304,7 +309,7 @@ t.test('an account\'s cap control follows the address the pool calls, the owner\
         const consoleNote = (await readAccountCap(ACCOUNTS.find((a) => a.id === 'vertex'), { listProviders: async () => [], listControls: async () => { throw new Error('down'); } })).note;
         assert.ok(unread.body.message.endsWith(` ${consoleNote}`), unread.text);
     } finally {
-        await h.db.exec('ALTER TABLE provider_controls_away RENAME TO provider_controls');
+        h.db.prepare = prepare;
     }
     await h.registry.upsertProvider({ key: 'runpod-vllm', base_url: elsewhere, status: 'disabled' }, { actor: 'test', origin: 'admin' });
 });

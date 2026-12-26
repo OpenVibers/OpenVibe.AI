@@ -473,4 +473,41 @@ t.test('full durable receipt replays only its one run; legacy, zero and refused 
     assert.equal(boundSettlement({runId:'r',holdId:'h',binding:null,settlement:{journal_id:'j',charge_nano_usd:'999'}}),null);
 });
 
+t.test('a promoted earning enters its model\'s latency cohort: the settle refreshes the offer\'s reputation (main\'s item 118 cohort)', async () => {
+    const h = await getH();
+    const c = await communityFor(h.db);
+    const key = `${offerDoc().offer_id}|llama3.1:8b`;
+    const at = '2026-11-06T11:00:00.000Z';
+    // A cohort of three comparable peers, each with three charged answers of 100 ms (the median is 100 ms).
+    for (const peer of ['p1', 'p2', 'p3']) {
+        const peerKey = `ai:peer-${peer}|llama3.1:8b`;
+        await h.db.prepare(`INSERT INTO community_offers (offer_key, offer_id, machine_id, owner_subject, model, models, price_in, price_out, status,
+            canary_passes, canary_failures, checks, up_checks, reputation, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'llama3.1:8b', '["llama3.1:8b"]', 10, 30, 'verified', 9, 0, 4, 4, 90, now(), now())`)
+            .run(peerKey, `ai:peer-${peer}`, `peer-${peer}`, SECOND);
+        for (let i = 0; i < 3; i++) await chargedSample(h, `cu_${peer}_${i}`, peerKey, 100, SECOND, at);
+    }
+    const f = paidFixture(h, c, 'run-cohort');
+    assert.ok(await f.route(), 'the paid answer was placed');
+    // Two earlier charged answers of this offer, slow: with the paid answer still pending it has only two samples.
+    for (let i = 0; i < 2; i++) await chargedSample(h, `cu_mine_${i}`, key, 3000, OWNER, at);
+    await c._test.reputationIdle();   // the answer's own queued refresh has run (it saw two samples)
+    await c._test.refreshReputation(key);
+    const before = await h.db.prepare('SELECT latency_samples, latency_penalty FROM community_offers WHERE offer_key = ?').get(key);
+    assert.strictEqual(before.latency_samples, null, 'a pending answer nobody was charged for is not a sample');
+    await f.session.deliverSettlement(await f.stage());
+    assert.equal((await usageFor(h, 'run-cohort'))[0].earning_status, 'spendable');
+    await c._test.reputationIdle();
+    const after = await h.db.prepare('SELECT latency_samples, latency_penalty, latency_median_ms FROM community_offers WHERE offer_key = ?').get(key);
+    assert.strictEqual(Number(after.latency_samples), 3, 'the promoted answer is the third charged sample, counted at the settle');
+    assert.strictEqual(Number(after.latency_median_ms), 100);
+    assert.ok(Number(after.latency_penalty) > 0, 'the slow offer carries its latency penalty without waiting for its next answer');
+});
+
+function chargedSample(h, id, offerKey, latencyMs, owner, at) {
+    return h.db.prepare(`INSERT INTO community_usage (id, offer_key, offer_id, machine_id, owner_subject, model, request_id, tokens_in, tokens_out, latency_ms, credits_micro, verified, self_served, earning_status, charge_id, created_at)
+        VALUES (?, ?, ?, ?, ?, 'llama3.1:8b', ?, 10, 5, ?, 100, true, false, 'spendable', ?, ?)`)
+        .run(id, offerKey, offerKey.split('|')[0], `m-${id}`, owner, id, latencyMs, `chg_${id}`, at);
+}
+
 t.run();
