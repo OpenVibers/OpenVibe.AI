@@ -408,6 +408,39 @@ t.test('a batch run their yes pays, finished after a restart, counts its spend o
     } finally { await stub.close(); await billing.close(); }
 });
 
+// A batch run their yes pays, stopped before its group went to the provider: it stops waiting (its promise ends, so a
+// shutdown is not held by it), the provider never gets it, and its hold on their caps goes back at once, counting nothing.
+t.test('a batch run their yes pays, cancelled before it was sent, gives its hold back at once and spends nothing', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-batch-run-consent-cancel-'));
+    const h = await bootWith(stub, { dir, env: { AI_CREDITS: '1', USAGE_SAMPLES: 'off', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai' } });
+    try {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2C6';
+        await h.spendConsents.put(PERSON, 'live', { task_cap_vibes: 100 });
+        const tok = token('live', ALL);
+        const res = await request(h.base, 'POST', '/api/v1/runs', { tok, body: {
+            workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person',
+            options: { latency: 'batch', cache: false } } });
+        assert.strictEqual(res.status, 202, res.text.slice(0, 300));
+        assert.strictEqual(res.body.run.latency_class, 'batch', res.text.slice(0, 300));
+        const id = res.body.run.id;
+        assert.ok(h.runs.deferred.has(id), 'the run waits for a batch answer');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n), 1, 'the waiting run holds its limit');
+        const stopped = await request(h.base, 'POST', `/api/v1/runs/${id}/cancel`, { tok });
+        assert.strictEqual(stopped.body.run.status, 'cancelled', stopped.text.slice(0, 300));
+        assert.ok(!h.runs.inflight.has(id) && !h.runs.deferred.has(id), 'the cancelled run stops waiting');
+        assert.strictEqual(await h.db.prepare('SELECT run_id FROM batch_queue WHERE run_id = ?').get(id), undefined, 'the unsent run left the queue');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n), 0, 'its hold is given back now, not ten minutes later');
+        assert.strictEqual(await h.spendConsents.taskSpent(JSON.parse(Buffer.from(tok.split('.')[1], 'base64url').toString()).jti, PERSON), 0n, 'the task counts nothing');
+        assert.strictEqual(await h.spendConsents.daySpent(PERSON, 'live'), 0n, 'the day counts nothing');
+        await ageGroup(h);
+        await h.batcher.submitOnce();
+        assert.strictEqual(stub.state.batches.size, 0, 'the provider is never given it');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
 t.test('a batch run their yes pays that the queue cannot take and the quota refuses gives its hold back', async () => {
     const stub = await stubProvider();
     const billing = await fakeBilling();

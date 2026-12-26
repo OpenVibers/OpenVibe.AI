@@ -20,6 +20,7 @@ const { CAPS } = require('../auth');
 const { appAttribution } = require('../apps');
 const { VOICES, FORMATS } = require('../providers/speech');
 const { compact, receiptId } = require('../exchange/receipts');
+const { nameRefusalReceipt } = require('../util');
 
 const gatewaySafe = (status) => (status === 502 || status === 504 ? 503 : status === 422 ? 400 : status);
 
@@ -78,6 +79,7 @@ function speechRouter({ runs, auth, config, presets = null, receipts = null, db 
             const status = gatewaySafe((err && err.status) || 500);
             if (status === 429 && err.retryAfter) res.setHeader('Retry-After', String(err.retryAfter));
             if (status >= 500) log.warn(`[ai] /v1/audio/speech: ${err && err.message}`);
+            nameRefusalReceipt(res, err);
             return openaiError(res, status, err && (err.detail || err.message), err && err.code);
         }
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);
