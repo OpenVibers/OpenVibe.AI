@@ -556,7 +556,7 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
  * `tokens` is injectable for tests; production mints a service token for openvibe.billing (the four hold
  * capabilities). Network is reached only for the OAuth token, never to resolve a project's owner (D12).
  */
-function createCredits({ config, db = null, registry = null, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, tokens = null, networkUrl = '' }) {
+function createCredits({ config, db = null, registry = null, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, tokens = null, networkUrl = '', onSettled = null }) {
     const cfg = (config && config.credits) || {};
     // On for everyone, or the owner's testers try it first (12-08): the facade decides per person (server/index.js).
     if (!cfg.enabled && !(Array.isArray(cfg.testers) && cfg.testers.length)) return null;
@@ -579,6 +579,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
         ? require('./credit-settlements').createCreditSettlements({
             db, clock, log, registry,
             send: (row) => billing.settle(row.hold_id, row.body, row.request_id),
+            onSent: onSettled,
             retryMs: cfg.settleRetryMs, maxRetryMs: cfg.settleMaxRetryMs,
         })
         : null;

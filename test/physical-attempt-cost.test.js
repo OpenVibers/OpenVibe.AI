@@ -362,6 +362,13 @@ async function main() {
             assert.deepEqual(providerCalls.slice(before.called).map(x => x.key), ['cheap']);
             assert.equal(holds.at(-1).max_nano_usd, '2064000');
             assert.equal((await attempts(r)).length, 1);
+            // Main's rule (#995): every attempt names its offer by the router's stable 'provider:model', a physical skip too.
+            const run = await h.runs.get(runId(r));
+            assert.deepEqual(run.explain.attempts.map(a => [a.offer, a.status, a.error]), [
+                ['unknown:fixture-unknown', 'skipped', 'billing.physical_rate_unavailable'],
+                ['costly:fixture-costly', 'skipped', 'billing.physical_cap'],
+                ['cheap:fixture-cheap', 'ok', null],
+            ]);
         });
         await check('a priced zero is not the same as unknown or a legacy default', async () => {
             const noProof = await define('noproof', { attested: false });
