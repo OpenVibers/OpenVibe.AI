@@ -36,8 +36,18 @@ const PROBLEMS = { name: 'api', internalCode: 'ai.internal', internalDetail: 'in
  * 429 refusal and for a 503 ai.resting alike). Anything else is logged and answers 500 ai.internal: it is passed
  * on as its stack alone, so a provider error's upstream HTTP status never becomes AI's answer.
  */
+/**
+ * A request refused before its run has a receipt (server/runs.js withRefusalReceipt): every route that answers the
+ * refusal names it in X-OpenVibe-Receipt-Id, whatever the shape of its error body.
+ */
+function nameRefusalReceipt(res, err) {
+    const id = err && err.extra && err.extra.receipt_id;
+    if (id && res && !res.headersSent) res.setHeader('X-OpenVibe-Receipt-Id', String(id));
+}
+
 function sendError(res, err, ctx, log = console) {
     const req = { ov: ctx };
+    nameRefusalReceipt(res, err);
     // A key in a query string must never reach a log or an answer: the one redaction for the whole service.
     if (!(err instanceof AiError)) return svc.sendError(res, req, { stack: redact((err && err.stack) || String(err)) }, log, PROBLEMS);
     if (err.detail) err.detail = redact(err.detail);
@@ -90,4 +100,4 @@ function parseJsonLoose(text) {
     } catch { return null; }
 }
 
-module.exports = { stableStringify, sha256, parseJson, iso, AiError, sendError, resolveSecret, providerSecret, secretRefValid, parseJsonLoose };
+module.exports = { stableStringify, sha256, parseJson, iso, AiError, sendError, nameRefusalReceipt, resolveSecret, providerSecret, secretRefValid, parseJsonLoose };

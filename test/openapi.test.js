@@ -70,7 +70,7 @@ const excluded = (key) => {
         const r = await H.request(h.base, 'GET', '/openapi.json');
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.headers.get('content-type'), 'application/json; charset=utf-8');
-        assert.strictEqual(r.headers.get('cache-control'), 'public, max-age=300');
+        assert.strictEqual(r.headers.get('cache-control'), 'public, max-age=300, stale-while-revalidate=300');
         assert.ok(r.body, 'the response is JSON');
 
         const doc = r.body;
