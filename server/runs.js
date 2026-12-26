@@ -21,7 +21,8 @@ const { shadowWorkflowMatches } = require('./budget/shadow-lineage');
 const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
 const { parseCostUsd, retailChargeNano } = require('./credits');
-const { CACHE_INPUT } = require('./workflows/hooks');
+const { CACHE_INPUT, CACHE_KEEP } = require('./workflows/hooks');
+const { uncheckedHook } = require('./workflows/product-unknowns');
 const { preferenceLines } = require('./user-modules');
 const { preferredTarget } = require('./providers/task');
 const latency = require('./latency');
@@ -41,6 +42,9 @@ const { DEFAULT_PRESET } = require('./exchange/presets');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'cached']);
 const QUEUE_RETRY_AFTER_S = 5;
+// A no-retention workflow keeps no input, so a failed or cancelled run recovers only when its owner supplies fresh
+// input. Bound the retry lineage so a broken caller cannot loop recovery forever.
+const MAX_FRESH_INPUT_RETRIES = 3;
 const newRunId = () => `run_${ids.ulid()}`;
 // The runs whose price the API route computes and the run holds on the tier budgets: a deep dive and a video analysis.
 const PRICED_RUNS = new Set(['design.deep_dive', 'research.deep_dive', 'video.analyze']);
@@ -93,14 +97,30 @@ function rowMediaViewer(row) {
 }
 
 /**
+ * A workflow whose metadata says retain_input: false keeps no input on its run and no raw prompt or answer in its
+ * request log, even with AI_DEBUG_RAW_LOG and options.debug both on (AI#974: the debug opt-in is for passthrough
+ * prompts, never for a workflow that promised not to keep its input).
+ */
+function keepsNoInput(wf) {
+    return Boolean(wf && wf.metadata && wf.metadata.retain_input === false);
+}
+
+/** Integer nano-USD as an exact decimal string (parseCostUsd reads it back to the same value). */
+function usdOfNano(nano) {
+    const n = BigInt(nano);
+    return `${n / 1000000000n}.${String(n % 1000000000n).padStart(9, '0')}`;
+}
+
+/**
  * What a run record keeps of its input. Inline images are replaced by their hash and size (they
  * would bloat every row and are not needed after the call). A passthrough workflow's input IS the
  * caller's raw prompt, so it is not kept at all unless raw debug logging is on and the caller
- * opted in — only its hash (the run still has input_hash). Such runs cannot be retried.
+ * opted in — only its hash (the run still has input_hash). A workflow that says retain_input: false
+ * keeps nothing whatever the debug settings (keepsNoInput). Such runs retry only with fresh input.
  */
 function retainedInput(input, wf, debugRaw) {
     const passthrough = wf.metadata && (wf.metadata.passthrough || wf.metadata.retain_input === false);
-    if (passthrough && !debugRaw) return { value: { not_retained: 'passthrough prompt; see input_hash' }, full: false };
+    if (passthrough && (!debugRaw || keepsNoInput(wf))) return { value: { not_retained: 'passthrough prompt; see input_hash' }, full: false };
     let redacted = false;
     const walk = (v) => {
         if (Array.isArray(v)) return v.map(walk);
@@ -344,7 +364,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return model && model.status === 'active' ? key : null;
     }
 
-    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, deferTarget = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false } = {}) {
+    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, deferTarget = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false, forceNoRetention = false, pending = null } = {}) {
         if (!body || typeof body !== 'object') throw new AiError(400, 'input.invalid', 'JSON body required');
         const requester = principal.subject;
         const idem = body.idempotency_key != null ? String(body.idempotency_key) : null;
@@ -368,6 +388,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // person exactly as a body field would, so they pay, the run is theirs and caches never cross persons. The
         // body may repeat the claim but never change it; an app's run is its project's (server/api/runs.js appBody),
         // so the claim is left alone there.
+        // An app's run is its project's on every route (the runs API's appBody, /v1/audio/speech, /v1/chat/completions,
+        // /v1/messages): a person named in the body would put the run in their Action Center and their cache scope.
+        if (principal.kind === 'app' && body.on_behalf_of != null) throw new AiError(403, 'capability.denied', 'an app run is attributed to its project, never to a person');
         if (principal.kind !== 'app' && principal.onBehalfOf != null) {
             const claimed = String(principal.onBehalfOf);
             const given = body.on_behalf_of && body.on_behalf_of.id != null ? String(body.on_behalf_of.id) : null;
@@ -528,13 +551,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const askedDataPolicy = body.data_policy != null ? body.data_policy
             : (options && options.data_policy != null ? options.data_policy : null);
         if (askedDataPolicy != null) {
-            const wanted = String(askedDataPolicy).trim().toLowerCase();
-            if (!['private', 'anonymized', 'community'].includes(wanted)) throw new AiError(422, 'input.invalid', 'data_policy must be private, anonymized or community');
             // A key's default preset is the floor its owner set: the request may ask for stricter, never for less.
-            const held = principal.kind === 'app' && presetName === DEFAULT_PRESET && presetPolicy ? presetPolicy.data_policy : null;
-            const strictness = ['private', 'anonymized', 'community'];
-            if (!held || strictness.indexOf(wanted) <= strictness.indexOf(held)) presetPolicy = { ...(presetPolicy || {}), data_policy: wanted };
-            presetName = presetName || `caller data policy: ${wanted}`;
+            const keyDefault = principal.kind === 'app' && presetName === DEFAULT_PRESET;
+            presetPolicy = require('./exchange/presets').withCallerDataPolicy(presetPolicy, askedDataPolicy, { keyDefault });
+            presetName = presetName || `caller data policy: ${presetPolicy.data_policy}`;
         }
         if (presetPolicy && typeof presetPolicy.community === 'boolean') communityOptIn = presetPolicy.community;
         if (projectProvider) {
@@ -629,6 +649,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // decimal into integer nano-USD, never through a float (0.000000001 is one nano, 0.0000000011 rounds up).
         const rawMaxCost = body.max_cost_usd != null ? body.max_cost_usd : options.max_cost_usd != null ? options.max_cost_usd : input.max_cost_usd;
         let maxCostNano = rawMaxCost == null ? null : parseCostUsd(rawMaxCost);
+        // The caller's own ceiling is kept on the run (options.max_cost_usd), so a retry or a fresh-input recovery
+        // is bound by it again instead of silently running without it (AI#974). Task and consent caps are re-read.
+        const askedMaxCostNano = maxCostNano;
         const taskCostCap = taskChoice?.max_cost_usd ?? (pinned ? taskDefaults?.max_cost_usd : null);
         if (taskCostCap != null) {
             const cap = parseCostUsd(taskCostCap);
@@ -698,7 +721,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             }
             if (admission) ctx.abuse = admission;
         }
-        const kept = retainedInput(input, wf, Boolean(config.debugRawLog && options.debug));
+        // Fresh-input recovery keeps the original no-retention guarantee even if the workflow metadata or the
+        // debug-logging setting changed after the original run was created; a retain_input: false workflow keeps no
+        // input and logs no raw prompt even with both debug flags on (keepsNoInput).
+        const noRetention = forceNoRetention || keepsNoInput(wf);
+        const kept = noRetention
+            ? { value: { not_retained: 'passthrough prompt; see input_hash' }, full: false }
+            : retainedInput(input, wf, Boolean(config.debugRawLog && options.debug));
         const base = {
             id, workflow_key: wf.key, workflow_version: wf.version, template_key: tpl ? tpl.key : null, template_version: tpl ? tpl.version : null,
             route_key: route && !route.disabled ? route.key : routeKey, route_version: route && !route.disabled ? route.version : null,
@@ -711,8 +740,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             task_key: taskChoice?.task.name || registeredTask?.name || null,
             input: null, input_hash: inputHash, idempotency_key: idem, trace_id: trace, request_id: requestId, retry_of: retryOf,
             latency_class: latencyClass,
-            options: JSON.stringify({ effort_policy: effortPolicy, ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: Boolean(options.debug), input_retained: kept.full,
+            options: JSON.stringify({ effort_policy: effortPolicy, ...(advisorPolicy.enabled ? { advisor_policy: advisorPolicy } : {}), ...(taskChoice ? { task_choice: taskChoice } : {}), cache: options.cache !== false && credentialSubject === null && !projectProvider && !pinned && !selfKeys && !communityOptIn && !advisorPolicy.enabled, debug: noRetention ? false : Boolean(options.debug), input_retained: kept.full,
+                ...(!kept.full ? { input_binding: sha256(stableStringify(input)) } : {}),
                 ...(options.latency_clamped ? { latency_clamped: options.latency_clamped } : {}),
+                ...(askedMaxCostNano != null ? { max_cost_usd: usdOfNano(askedMaxCostNano) } : {}),
                 ...(credentialSubject !== null ? { credential_subject: credentialSubject } : {}), ...(credentialProvider !== null ? { credential_provider: credentialProvider } : {}),
                 ...((selfKeys || keysNotAllowed || taskChoice && runPerson) ? { self_subject: runPerson } : {}),
                 ...(runPerson ? { person_pays: personPays } : {}),
@@ -733,7 +764,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // and another model's answer under the same prompt would silently break the pin. A run that may use the
         // person's own key is never cached either: their key must be used, and the answer is theirs, not the scope's.
         // A community or adult-tier answer cannot be reused by a request without the same policy.
-        const scope = taskChoice || options.cache === false || credentialSubject !== null || projectProvider || pinned || selfKeys || communityOptIn || contentPolicy !== 'standard' || advisorPolicy.enabled || !answerCacheOn ? null : cache.scopeFor(wf.cache_mode, ctx);
+        // A Deals or Coupons version whose step does not run the unknowns check may have cached an unchecked draft
+        // (the previous release made those entries): it is neither served from nor written to the cache.
+        // A workflow may keep some runs out of its cache (hooks.js CACHE_KEEP: a guest's question asked with page text).
+        const keep = CACHE_KEEP[wf.key] || null;
+        const scope = taskChoice || options.cache === false || uncheckedHook(wf) || credentialSubject !== null || projectProvider || pinned || selfKeys || communityOptIn || contentPolicy !== 'standard' || advisorPolicy.enabled || !answerCacheOn || (keep && !keep.input(input)) ? null : cache.scopeFor(wf.cache_mode, ctx);
         let cacheKey = null;
         if (scope) {
             // Some workflows key the cache on less than their whole input (hooks.js CACHE_INPUT: a signed URL's signature).
@@ -741,7 +776,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             cacheKey = cache.keyFor({ scope, workflowKey: wf.key, workflowVersion: wf.version, templateVersion: base.template_version, routeKey: base.route_key, routeVersion: base.route_version, inputHash: keyInput });
             const stored = await cache.get(cacheKey, scope);
             const home = stored && wf.key === 'ai.embed' && !input.compat_routing ? await embeddingHome() : null;
-            const hit = home && stored.model_key !== home ? null : stored;   // a miss: the new answer takes its place
+            // A miss: the new answer takes its place (another embedding home, or a stored answer the workflow no longer lets out).
+            const hit = (home && stored.model_key !== home) || (stored && keep && !keep.output(stored.output)) ? null : stored;
             if (hit) {
                 if (typeof engine.authorizeCachedInput === 'function') await engine.authorizeCachedInput(wf, input, ctx);
                 const cacheExplain = { objective: 'cache', reasons: ["the answer was already in this scope's cache; no provider was called"], paid_by: 'cache', selected: null, candidates: [], attempts: [] };
@@ -791,7 +827,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // provider; a free-only app run cannot be placed on paid capacity either.
             const appFreeOnly = Boolean(ctx.appRun && (ctx.sandbox || !(tiers && tiers.enabled)));
             let prepared = null;
-            if (batch && typeof batch.planRun === 'function' && engine.prepareBatch
+            // A recovery create (pending) runs inside its caller's transaction and must not hand work to the batch
+            // queue before that commits: it answers in the background class at once instead.
+            if (batch && typeof batch.planRun === 'function' && engine.prepareBatch && !pending
                 && credentialSubject === null && !projectProvider && !selfKeys && !freeUse && !communityOptIn && !appFreeOnly && !effortPolicy.role_default) {
                 try {
                     prepared = await engine.prepareBatch(wf, { template_key: tpl ? tpl.key : null, template_version: tpl ? tpl.version : null }, input, { ...ctx, runId: id });
@@ -877,6 +915,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             ? { usd: Math.max(0, Math.min(100, Number(body.options.hold.usd) || 0)), tokens: Math.max(0, Math.min(50000000, Number(body.options.hold.tokens) || 0)) }
             : null;
         const hold = credentialSubject !== null || projectProvider || selfKeys || !tiers ? null : await tiers.admit(ctx, id, holdAmount);
+        // A recovery create (retry with fresh input) runs inside its caller's transaction. Its tier hold lives outside
+        // the database, so the caller discards it when that transaction does not commit; the run itself is tracked in
+        // memory (inflight, queue, with its input) only by start(), after the commit. Database counters roll back.
+        const pendingRun = pending ? { id, start: null, started: false, discarded: false,
+            discard: async () => { if (pendingRun.started || pendingRun.discarded) return; pendingRun.discarded = true; if (hold) await tiers.release(hold); } } : null;
+        if (pendingRun) pending.push(pendingRun);
         let reserved;
         try {
             // BA2/BA3: a batch run reserves its quota when the answer is here, not while it waits.
@@ -995,9 +1039,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const gate = new Promise((r) => { release = r; });
         // Whatever the run's end, a tier hold it did not settle (accounted) goes back.
         const promise = gate.then(async () => { try { await execute(id, { controller, reserved, scope, ctx, input, hold }); } finally { if (hold) await tiers.release(hold); } }).catch((err) => { log.error(`[runs] ${id}: ${err.stack || err}`); });
-        inflight.set(id, { controller, promise, release, caller, priority });
-        queue.push(id);
-        pump();
+        const track = () => { inflight.set(id, { controller, promise, release, caller, priority }); queue.push(id); pump(); };
+        // A recovery create runs inside a transaction: other PostgreSQL connections cannot see the queued row until it
+        // commits, and a rollback must leave nothing behind, so its caller starts it after the commit (retry()).
+        if (pendingRun) {
+            pendingRun.start = () => { if (pendingRun.started || pendingRun.discarded) return; pendingRun.started = true; track(); };
+            return { run: await get(id), created: true, promise };
+        }
+        track();
         return { run: await get(id), created: true, promise };
     }
 
@@ -1454,6 +1503,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
         const wf = await registry.getWorkflow(row.workflow_key, row.workflow_version);
         const opts = parseJson(row.options, {});
+        // Raw prompt/answer logging needs both debug flags, and never for a workflow that keeps no input (keepsNoInput).
+        const debugRaw = Boolean(config.debugRawLog && opts.debug) && !keepsNoInput(wf);
         if (bindsMediaViewer(row.workflow_key)) ctx.mediaViewer = rowMediaViewer(row);
         // A taken-over run keeps any row an older release left, after it.
         let seq = takeover ? Number((await db.prepare('SELECT COALESCE(MAX(seq) + 1, 0) AS n FROM requests WHERE run_id = ?').get(id)).n) || 0 : 0;
@@ -1478,7 +1529,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 status: e.status, skip_reason: e.skip_reason || null, fallback: e.fallback || 0, prompt_hash: e.prompt_hash || null, input_hash: row.input_hash, output_hash: e.output_hash || null,
                 tokens_in: e.tokens_in || 0, tokens_out: e.tokens_out || 0, tokens_cached: e.tokens_cached || 0, tokens_cache_write: e.tokens_cache_write || 0, tokens_estimated: e.tokens_estimated || 0, cost_usd: e.cost_usd || 0,
                 latency_ms: e.latency_ms == null ? null : e.latency_ms, error: e.error || null, error_class: e.error_class || null,
-                debug_prompt: config.debugRawLog && opts.debug ? e.debug_prompt || null : null, debug_response: config.debugRawLog && opts.debug ? e.debug_response || null : null,
+                debug_prompt: debugRaw ? e.debug_prompt || null : null, debug_response: debugRaw ? e.debug_response || null : null,
                 created_at: iso(clock.now()),
             };
             if (pendingRequests) pendingRequests.push(request);
@@ -1597,7 +1648,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 const answered = batchAnswer.output || { text: '' };
                 r = { output: batchAnswer.incomplete ? { ...answered, incomplete: true, stop_reason: String(batchAnswer.stopReason || 'the provider stopped before the answer was complete') } : answered, usage: batchAnswer.usage || { input: 0, output: 0, cached: 0, cache_write: 0 }, cost: Number(batchAnswer.cost) || 0, provider: batchAnswer.provider || null, model: batchAnswer.model || null, citations: [], explain: batchAnswer.explain || null, grounding: null, synthetic: false, fallbackUsed: false };
             }
-            if (!r) r = await engine.execute(wf, row, input, { effortPolicy: opts.effort_policy, signal: controller.signal, logRequest, debugRaw: Boolean(config.debugRawLog && opts.debug), inputHash: row.input_hash, preferences,
+            if (!r) r = await engine.execute(wf, row, input, { effortPolicy: opts.effort_policy, signal: controller.signal, logRequest, debugRaw, inputHash: row.input_hash, preferences,
                 // A developer app's run (ADR-014): the provider pool excludes a person's byok key, and the run is
                 // limited to free and local capacity when it is a sandbox run or when no tier budget governs its
                 // project (AI_GOVERN_TIERS off): metered capacity is only ever spent under a project budget.
@@ -1733,7 +1784,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             }
             if (r.fallbackUsed) await registry.audit('system', 'run.fallback', 'run', id, { trace: row.trace_id, metadata: { workflow: row.workflow_key, provider: r.provider, route: r.route && r.route.key } });
             // Output shaped by someone's preferences, or kept for nobody (history off), is never cached for reuse.
-            if (scope && row.cache_key && !r.synthetic && wf.cache_mode !== 'none' && preferences.history !== false && !preferenceLines(preferences)) {
+            // A workflow's own rule may keep an answer out too (hooks.js CACHE_KEEP: a guest's refused or empty answer).
+            const keepOut = CACHE_KEEP[wf.key] && !CACHE_KEEP[wf.key].output(r.output);
+            if (scope && row.cache_key && !r.synthetic && wf.cache_mode !== 'none' && preferences.history !== false && !preferenceLines(preferences) && !keepOut) {
                 await cache.put({ key: row.cache_key, scope, privacy: wf.cache_mode, workflowKey: wf.key, workflowVersion: wf.version, templateVersion: row.template_version, routeKey: row.route_key, routeVersion: row.route_version, model: r.model, inputHash: row.input_hash, output: r.output, runId: id, ttlSec: wf.cache_ttl_sec || config.runs.defaultCacheTtlSec });
             }
         } catch (err) {
@@ -1999,13 +2052,76 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return await get(id);
     }
 
-    async function retry(id, principal, { trace = null, requestId = null, principalHas, shadowIngress = false } = {}) {
+    async function retry(id, principal, { trace = null, requestId = null, principalHas, shadowIngress = false, input: freshInput, authorizeWorkflow = null } = {}) {
         const row = await getRow(id);
         if (!row) throw new AiError(404, 'run.not_found', 'no such run');
         assertOwner(row, principal, 'ai.workflow.manage', principalHas);
         if (!['failed', 'cancelled'].includes(row.status)) throw new AiError(409, 'run.not_retryable', `only failed or cancelled runs can be retried (this one is ${row.status})`);
         const opts = parseJson(row.options, {});
-        if (opts.input_retained === false) throw new AiError(409, 'run.input_not_retained', 'this run did not keep its input (inline media or a passthrough prompt); submit it again');
+        if (opts.input_retained === false) {
+            // Recheck the caller's current workflow permission before creating any recovery run: ownership of the old
+            // run alone must not let a token whose namespace access was narrowed recover it.
+            if (authorizeWorkflow) authorizeWorkflow(row.workflow_key);
+            if (freshInput === undefined) throw new AiError(409, 'run.input_not_retained', 'this run did not keep its input (inline media or a passthrough prompt); submit it again with the input');
+            // Fresh input must match the original run's input binding exactly (same revision/content), so a recovery
+            // can never swap in unrelated text under the same no-retention run.
+            const binding = sha256(stableStringify(freshInput));
+            if (!opts.input_binding || opts.input_binding !== binding) {
+                throw new AiError(409, 'run.input_mismatch', 'fresh input does not match the original run input');
+            }
+            const chain = await db.prepare(`WITH RECURSIVE chain(id, retry_of) AS (
+                SELECT id, retry_of FROM runs WHERE id = ?
+                UNION ALL
+                SELECT r.id, r.retry_of FROM runs r JOIN chain c ON r.id = c.retry_of
+            ) SELECT id, retry_of FROM chain`).all(id);
+            const root = (chain || []).find((r) => !r.retry_of);
+            // Retention removes the root run and its budget row together. A surviving descendant must not start a
+            // fresh budget: refuse orphaned recovery instead, with a new run as the caller's ordinary path.
+            if (!root) throw new AiError(409, 'run.recovery_orphaned', 'the original run of this recovery is no longer available; submit fresh input as a new run');
+            const rootId = String(root.id);
+            const recoveryKey = `retry:${sha256(`${id}\n${binding}`).slice(0, 48)}`;
+            // One cumulative recovery budget per original run, enforced atomically under an advisory lock so
+            // concurrent callers and retries across the lineage cannot exceed the cap or create two children.
+            // Every create attempt inside the transaction (db.tx may run it again) is collected in `pending`: only the
+            // committed one is started; any other, and all of them on a rollback, give their tier hold back.
+            const pending = [];
+            let created;
+            try {
+                created = await db.tx(async () => {
+                    await db.prepare('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked').get(`run-recovery:${rootId}`);
+                    const existing = await db.prepare('SELECT 1 AS x FROM runs WHERE requester_type = ? AND requester_id = ? AND idempotency_key = ?')
+                        .get(principal.subject.type, principal.subject.id, recoveryKey);
+                    if (!existing) {
+                        await db.prepare(`INSERT INTO run_recovery_budgets (root_id, input_binding, used)
+                            VALUES (?, ?, 0) ON CONFLICT (root_id) DO NOTHING`).run(rootId, binding);
+                        const budget = await db.prepare('SELECT input_binding, used FROM run_recovery_budgets WHERE root_id = ? FOR UPDATE').get(rootId);
+                        if (!budget || budget.input_binding !== binding) throw new AiError(409, 'run.input_mismatch', 'fresh input does not match the original run input');
+                        if (Number(budget.used) >= MAX_FRESH_INPUT_RETRIES) {
+                            throw new AiError(409, 'run.retry_limit', `a run without retained input can be retried with fresh input at most ${MAX_FRESH_INPUT_RETRIES} times`);
+                        }
+                        await db.prepare('UPDATE run_recovery_budgets SET used = used + 1 WHERE root_id = ?').run(rootId);
+                    }
+                    return await create({
+                        workflow: row.workflow_key, version: row.workflow_version, input: freshInput,
+                        target: parseJson(row.target, null) || undefined,
+                        attribution: parseJson(row.attribution, null) || undefined, on_behalf_of: parseJson(row.on_behalf_of, null) || undefined,
+                        route: opts.pinned_offer || undefined, idempotency_key: recoveryKey,
+                        ...((row.task_key || opts.task_choice?.task?.name) ? { task: row.task_key || opts.task_choice.task.name } : {}),
+                        ...(!opts.pinned_offer && opts.task_choice ? { choice: opts.task_choice.choice } : {}),
+                        // Recovery keeps the original no-retention guarantee even through workflow or debug-setting changes.
+                        options: { ...opts, cache: false, debug: false },
+                    }, principal, { trace, requestId, retryOf: id, shadowIngress, forceNoRetention: true, pending });
+                });
+            } catch (err) {
+                for (const p of pending) await p.discard();
+                throw err;
+            }
+            for (const p of pending) {
+                if (created.created && created.run && p.id === created.run.id && p.start) p.start();
+                else await p.discard();
+            }
+            return created;
+        }
         const task = row.task_key || opts.task_choice?.task?.name;
         return await create({
             workflow: row.workflow_key, input: parseJson(row.input, {}), target: parseJson(row.target, null) || undefined,
