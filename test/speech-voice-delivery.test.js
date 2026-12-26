@@ -216,7 +216,7 @@ t.test('with Polly\'s circuit open on a route with Gemini\'s voices, a voice the
     await open('pl_joanna_neural');
     await open('pl_joanna_std');
     const calls = () => polly.requests.length + google.requests.length + gemini.requests.length;
-    // The fixture does reach Gemini: a voice the region has, whose circuit is open, is read by Kore and says so.
+    // The fixture does reach Gemini: a voice the region has, whose circuit is open, is read by its Gemini stand-in and says so.
     const standard = await speak(h.base, { model: 'tts-1', input: 'hello', voice: 'pl_joanna_std' });
     assert.strictEqual(standard.status, 200, standard.text.slice(0, 300));
     assert.strictEqual(gemini.requests.length, 1, 'the open circuit sends a voice the region has to its stand-in');

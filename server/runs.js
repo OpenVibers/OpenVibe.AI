@@ -35,7 +35,7 @@ const usageSamples = require('./usage-samples');
 const effortDefaults = require('./effort/defaults');
 const { receiptEffort } = require('./effort/receipt');
 const advisor = require('./advisor');
-const { buildReceipt } = require('./exchange/receipts');
+const { buildReceipt, refusalReceipt } = require('./exchange/receipts');
 const privacy = require('./exchange/privacy');
 const exchangeConstraints = require('./exchange/constraints');
 const { DEFAULT_PRESET } = require('./exchange/presets');
@@ -364,7 +364,53 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return model && model.status === 'active' ? key : null;
     }
 
-    async function create(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, deferTarget = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false, forceNoRetention = false, pending = null } = {}) {
+    async function create(body, principal, opts = {}) {
+        // A recovery create (pending) runs inside its caller's transaction (retry()): a receipt written there would roll
+        // back with it, and the refusal would name a receipt that does not exist. Its refusal stays a plain one.
+        if (opts && opts.pending) return await createRun(body, principal, opts);
+        const seen = {};
+        try { return await createRun(body, principal, opts, seen); } catch (err) { throw await withRefusalReceipt(err, seen, principal); }
+    }
+
+    /**
+     * 12-09: Vibe's Compare sent ai.complete the temperature "1" (Chat's numeric column, read back as text). AI refused it
+     * with 422 before any run existed, so there was no receipt, and Chat could only say "AI answered 422". A request
+     * refused with 422 once its workflow is known now leaves a refusal receipt: no run, no provider call, nothing charged,
+     * never the input. The problem names it (receipt_id). The same refused request with the same idempotency key keeps the
+     * same receipt. A receipt that could not be written leaves the refusal exactly as it was.
+     */
+    async function withRefusalReceipt(err, seen, principal) {
+        if (!receipts || !(err instanceof AiError) || err.status !== 422 || !seen.wf || (err.extra && err.extra.receipt_id)) return err;
+        try {
+            const requester = principal.subject;
+            const asked = seen.body;
+            // Whose refusal it is, by the run's own rule: a person's own token is theirs; a service names a person only
+            // with a valid on_behalf_of (seen.body is set once the refs are checked); an app's run is its project's.
+            const person = !asked || principal.kind === 'app' ? null
+                : principal.kind === 'user' && requester.type === 'user' ? requester.id
+                    : asked.on_behalf_of && asked.on_behalf_of.type === 'user' && typeof asked.on_behalf_of.id === 'string' ? asked.on_behalf_of.id : null;
+            const idem = asked && asked.idempotency_key != null ? String(asked.idempotency_key) : null;
+            const owner = person ? { type: 'user', id: String(person) } : null;
+            // The owner is part of the key: one service refused with one key for two people leaves two receipts, each
+            // its own person's, never one shared (and attributed to whoever was refused first).
+            const receipt = refusalReceipt({
+                workflow: seen.wf.key, version: seen.wf.version, code: err.code, detail: err.detail,
+                key: idem ? stableStringify([requester.type, requester.id, owner ? owner.type : null, owner ? owner.id : null, idem, seen.wf.key, err.code, err.detail, asked.input === undefined ? null : sha256(asked.input)]) : null,
+                createdAt: iso(clock.now()),
+            });
+            // Written once, and named only when the stored receipt is this requester's and this owner's.
+            if (await receipts.recordRefusal(receipt, { requester: { type: requester.type, id: requester.id }, owner })) {
+                err.extra = { ...(err.extra || {}), receipt_id: receipt.id };
+            } else {
+                log.warn(`[runs] ${seen.wf.key}: the refusal's receipt id is held by another requester or owner; not named`);
+            }
+        } catch (writeErr) {
+            log.warn(`[runs] ${seen.wf.key}: the refusal's receipt was not written: ${writeErr && writeErr.message}`);
+        }
+        return err;
+    }
+
+    async function createRun(body, principal, { trace = null, requestId = null, retryOf = null, onDelta = null, onRoute = null, abuse: requestAbuse = null, discount = null, exact = null, costCheck = null, communityOfferId = null, deferTarget = null, callerWaitMs = 0, advisorInternal = false, taskParent = null, mediaViewer = undefined, shadowIngress = false, forceNoRetention = false, pending = null } = {}, seen = {}) {
         if (!body || typeof body !== 'object') throw new AiError(400, 'input.invalid', 'JSON body required');
         const requester = principal.subject;
         const idem = body.idempotency_key != null ? String(body.idempotency_key) : null;
@@ -378,6 +424,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const wf = prev ? await registry.getWorkflow(wfKey, Number(prev.workflow_version))
             : body.version ? await registry.getWorkflow(wfKey, Number(body.version)) : await registry.activeWorkflow(wfKey);
         if (!wf) throw new AiError(404, 'workflow.not_found', `no active workflow ${wfKey}${body.version ? ` v${body.version}` : ''}`);
+        seen.wf = wf;
         if (!prev && body.version && !['active', 'deprecated'].includes(wf.status)) throw new AiError(409, 'workflow.inactive', `${wfKey} v${wf.version} is ${wf.status}`);
         const viewer = bindsMediaViewer(wf.key)
             ? (mediaViewer !== undefined ? normaliseMediaViewer(mediaViewer) : verifiedMediaViewer(principal))
@@ -398,6 +445,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (body.on_behalf_of == null) body = { ...body, on_behalf_of: { type: 'user', id: claimed } };
         }
         validateRefs(body);
+        seen.body = body;
         // The Exchange remake's content policy. It is a control field, never part of the workflow's input; the pool
         // enforces the 18+ gate and the offer filter (server/providers/index.js), and the answer carries the label.
         const askedPolicy = tier.parsePolicy(body.policy != null ? body.policy : body.options && body.options.policy);
@@ -1583,6 +1631,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     return routed;
                 }
                 : null;
+            // Only the Balance session can refuse an offer (the disclosure hook's answer is not read): the pool may cut a
+            // slow model for a paid next one only when nothing here can refuse that one (server/providers/index.js).
+            if (onRoute) onRoute.mayRefuse = Boolean(credit);
             // A run on a person's behalf follows their ai.preferences (Network user module): style, length and
             // perspective shape the prompt; history: false keeps neither their input nor a cache entry.
             const preferences = userModules && row.on_behalf_of ? await userModules.preferencesFor(row.on_behalf_of) : {};
@@ -2025,10 +2076,18 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // never given work for a run nobody will read; a submitted one finishes and is charged as it must.
         // An item that is being sent (it has its provider batch already) stays: the provider may take it.
         await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL").run(id).catch(() => null);
+        // A customer batch item whose run this was is cancelled with it, uncharged, so its batch can close
+        // (server/batch/service.js closeCancelledRuns; the batch worker's tick does it too if this fails).
+        if (batch && typeof batch.runCancelled === 'function') {
+            await batch.runCancelled(id).catch((err) => log.warn(`[batch] ${id}: the batch item was not closed yet: ${err && err.message}`));
+        }
         // Whoever waits on a batch run is released now, so a shutdown never waits for it; a submitted one
         // is settled by completeBatch when the provider answers, and stays cancelled.
         const waiting = deferred.get(id);
         const waited = deferred.delete(id);
+        // The run waited for a batch answer that will never come to it: its tier hold goes back too (a submitted
+        // one that the provider still answers is finished by completeBatch's rebuild, which admits its own hold).
+        if (waiting && waiting.hold && tiers && tiers.release) await tiers.release(waiting.hold).catch(() => {});
         if (waiting) { waiting.resolveDone(); inflight.delete(id); }
         let executing = false;
         if (h) {

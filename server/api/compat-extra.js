@@ -14,7 +14,7 @@
 const express = require('express');
 const { CAPS, namespaceAllowed } = require('../auth');
 const { appAttribution } = require('../apps');
-const { AiError, sendError } = require('../util');
+const { AiError, sendError, nameRefusalReceipt } = require('../util');
 const { isPrivateClipRequest } = require('./local-clip');
 
 function accounting(run) {
@@ -745,6 +745,7 @@ function compatExtra({ runs, auth, config, log }) {
             if (res.headersSent) { try { res.end(); } catch { /* already closed */ } return; }
             const status = gatewaySafe((err && err.status) || 500);
             if (status >= 500) log.warn(`[ai] ${label}: ${err && err.message}`);
+            nameRefusalReceipt(res, err);
             return openaiError(res, status, err && (err.detail || err.message), err && err.code);
         }
     };

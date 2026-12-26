@@ -603,7 +603,30 @@ function clipTitleAnswer(r) {
     return count >= 3 ? { title: withoutStop(kept.join(' ')) } : null;
 }
 
+// The rental check's catalogue entry promises "the exact words behind each scam sign": a span is kept only when its
+// quote is in the listing's title or description as written (case and spacing aside) and names a sign the answer
+// itself reports. An invented, paraphrased or merged quote is dropped, so a person never sees words the listing
+// does not have presented as the listing's own. Typographic quotes count as plain ones, as OpenVibe.Rent's own
+// grounding (server/listings/screen.js) counts them: a phone types "I’m abroad", a model quotes "I'm abroad", and
+// Rent flags a listing only for the quotes that come back, so dropping that one would clear a scam listing.
+const flatWords = (s) => String(s == null ? '' : s).replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"')
+    .replace(/\s+/g, ' ').trim().toLowerCase();
+function rentSpans(r, input) {
+    const j = r.json || parseJsonLoose(r.text);
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
+    if (!Array.isArray(j.spans)) return j;          // the output schema refuses it: a missing list is not "no quotes"
+    const listing = (input && input.listing) || {};
+    const fields = [listing.title, listing.description].map(flatWords).filter(Boolean);
+    const signs = new Set((Array.isArray(j.signals) ? j.signals : []).filter((s) => s !== 'none'));
+    const spans = j.spans.filter((s) => {
+        const quote = flatWords(s && s.quote);
+        return quote.length >= 3 && signs.has(s.signal) && fields.some((f) => f.includes(quote));
+    });
+    return { ...j, spans };
+}
+
 const POSTPROCESS = {
+    'rent.screen_listing': rentSpans,
     // The segment translation must come back one-for-one; anything else would misalign the cues,
     // so the run fails and the caller retries whole (the service cache makes unchanged chunks free).
     'ai.translate-segments'(r, input) {
