@@ -156,6 +156,14 @@ The feature is off while **any** of the three is missing, and the public
 2. `ai.gpus` `monthly_cap` (the monthly reservation cap), plus `costs_bounded=true` and an explicit `extra_hourly_nano`,
 3. Balance billing (`AI_CREDITS` and Billing), because an endpoint is paid for per second.
 
+The status also carries `markup_percent`, OpenVibe's margin on the GPU's cost (`ai.gpus` `markup_percent`), never
+shown above the `ai.gpu` margin in Billing's price book (the book in force, or the last one read when Billing fails;
+a newer row whose value is not a number keeps the last margin a book confirmed); `markup_checked` is false when no Billing is set up
+or no book has ever confirmed one, so the margin shown is the setting unchecked.
+A rent's hold uses the same top (the lower of the setting, the person's locked margin and the book's), so no one is
+charged a margin above the one shown; when neither the book nor the person's prices were ever read, nothing is held
+and nothing rented.
+
 The first two are `x-owner-input` fields (group `GPUs`, `x-required-for: "own endpoints"`) so the admin
 panel's Setup tab lists them with what they turn on and where to get them.
 
