@@ -46,6 +46,29 @@ t.test('the access rule: a gateway model without its own evidence is UNVERIFIED'
     assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, key: 'workers-ai', base_url: 'https://api.cloudflare.com/client/v4/accounts/a/ai/v1' }, row(), now), 'UNVERIFIED', 'Cloudflare by its host');
     assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, key: 'shared', base_url: 'https://api.openai.com/v1', metadata: { provider_name: 'openai' } }, row(), now),
         'AUTHORIZED_WHOLESALE', 'shared on a direct provider is unchanged');
+    // The host in any spelling DNS reads as the gateway's (12-26 review): the fully qualified name with its trailing
+    // dot, an escaped dot, upper case, a port. The adapter fetches the stored base_url verbatim, so each is that gateway.
+    for (const url of ['https://openrouter.ai./api/v1', 'https://OPENROUTER.AI../api/v1', 'https://openrouter.ai%2E:443/api/v1',
+        'https://api.cloudflare.com./client/v4/accounts/a/ai/v1']) {
+        assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, key: 'or-team', base_url: url }, row(), now), 'UNVERIFIED', url);
+        assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, key: 'shared', base_url: url, metadata: { provider_name: '' } }, row(), now),
+            'UNVERIFIED', `shared with no AI_PROVIDER on ${url}`);
+        assert.strictEqual(modelCatalog.entryOf(row(), { ...plain, key: 'or-team', base_url: url }).availability, 'unavailable', `listed on ${url}`);
+        assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, key: 'or-team', base_url: url }, row({ access_evidence: EVIDENCE }), now),
+            'AUTHORIZED_WHOLESALE', `with evidence on ${url}`);
+    }
+    // A base_url nobody can read is no proof the record is not a gateway; an absent one is the adapter's own default.
+    assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, base_url: 'https://openrouter.ai:99999/api/v1' }, row(), now), 'UNVERIFIED', 'unreadable base_url');
+    assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, base_url: null }, row(), now), 'AUTHORIZED_WHOLESALE', 'no base_url');
+    assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, base_url: 'https://api.deepseek.com./v1' }, row(), now), 'AUTHORIZED_WHOLESALE',
+        'a trailing dot on a direct provider changes nothing');
+    // access_per_model is on unless it plainly says off (12-26 review: the string "true" ungated the record).
+    for (const on of ['true', ' TRUE ', 1, '1', 'yes', 'on', {}]) {
+        assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, metadata: { access_per_model: on } }, row(), now), 'UNVERIFIED', `access_per_model ${JSON.stringify(on)}`);
+    }
+    for (const off of [false, 'false', 'off', 'no', 0, '0', '', null]) {
+        assert.strictEqual(modelCatalog.offerAccessOf({ ...plain, metadata: { access_per_model: off } }, row(), now), 'AUTHORIZED_WHOLESALE', `access_per_model ${JSON.stringify(off)}`);
+    }
     // A day that does not exist is no day the page was read.
     assert.strictEqual(modelCatalog.offerAccessOf(gw, row({ access_evidence: { ...EVIDENCE, checked: '2026-02-30' } }), now), 'UNVERIFIED', 'no such day');
     assert.strictEqual(modelCatalog.offerAccessOf(gw, row({ access_evidence: { ...EVIDENCE, checked: '2024-02-29' } }), now), 'AUTHORIZED_WHOLESALE', 'a leap day is a day');
@@ -81,9 +104,18 @@ t.test('boot: a gateway with resale access and two models, one with evidence', a
         // Free to the caller, so an app's free-only run may reach it: only the access rule decides here.
         metadata: { access_per_model: true, paid: false } } });
     assert.strictEqual(made.status, 201, made.text);
-    for (const [key, extra] of [['listed', {}], ['proven', { access_evidence: EVIDENCE }]]) {
+    // Two more gateways an outside caller must not be resold (12-26 review): one marked per model with the JSON string
+    // "true", and one whose base URL is OpenRouter's fully qualified name (trailing dot), which DNS reads as openrouter.ai.
+    for (const [key, extra] of [['gw-str', { base_url: `http://127.0.0.1:${server.address().port}/v1`, metadata: { access_per_model: 'true', paid: false } }],
+        ['gw-dot', { base_url: 'https://openrouter.ai./api/v1', metadata: { paid: false } }]]) {
+        const other = await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
+            key, kind: 'openai', auth_mode: 'none', capabilities: ['chat', 'complete', 'json'], default_model: 'listed',
+            provider_access: 'AUTHORIZED_WHOLESALE', ...extra } });
+        assert.strictEqual(other.status, 201, other.text);
+    }
+    for (const [provider, key, extra] of [['gw', 'listed', {}], ['gw', 'proven', { access_evidence: EVIDENCE }], ['gw-str', 'listed', {}], ['gw-dot', 'listed', {}]]) {
         const model = await request(h.base, 'POST', '/api/v1/models', { tok: service, body: {
-            provider_key: 'gw', model_key: key, type: 'chat', status: 'active', context_window: 8192, max_output: 1024,
+            provider_key: provider, model_key: key, type: 'chat', status: 'active', context_window: 8192, max_output: 1024,
             supports: { json: true, tools: false, streaming: true, vision: false },
             cost: { in_per_mtok: 0.1, out_per_mtok: 0.2, source: 'https://example.com/pricing', verified_at: '2026-11-01' },
             metadata: { org: 'acme', model: key, listed: true, ...extra } } });
@@ -119,6 +151,28 @@ t.test('the routing preview, sharing the compatible run\'s rule, lists only the 
     assert.deepStrictEqual((await preview(app, 'gw/proven')).candidates, [{ provider: 'gw', model: 'proven' }]);
     assert.deepStrictEqual((await preview(service, 'gw/listed')).candidates, [{ provider: 'gw', model: 'listed' }],
         'OpenVibe\'s own service still previews it');
+});
+
+t.test('a record marked per model with the string "true" is gated too: an app is not answered', async () => {
+    const before = upstream.calls.length;
+    const r = await ask(app, 'gw-str/listed');
+    assert.notStrictEqual(r.status, 200, `an app was answered by a gateway marked "true": ${r.text}`);
+    assert.strictEqual(upstream.calls.length, before, 'the gateway was not called');
+    const { called, explain } = await poolAsk({ key: 'gate.gw-str-pin', body: { primary: { provider: 'gw-str', model: 'listed' } } }, { requesterType: 'user' });
+    assert.deepStrictEqual(called, [], 'the pool resold it to a person');
+    const entry = explain && explain.candidates.find((c) => c.provider === 'gw-str');
+    assert.match(String(entry && entry.excluded_reason), /needs its own access evidence/, JSON.stringify(explain));
+});
+
+t.test('OpenRouter by its fully qualified name (trailing dot) is gated: an app\'s preview lists nothing, its model list says unavailable', async () => {
+    const r = await request(h.base, 'POST', '/v1/routing/preview', { tok: app, body: { model: 'gw-dot/listed', messages: [{ role: 'user', content: 'hello' }] } });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.deepStrictEqual(r.body.candidates, [], `an app's preview listed OpenRouter's model with no evidence: ${JSON.stringify(r.body)}`);
+    const own = await request(h.base, 'POST', '/v1/routing/preview', { tok: service, body: { model: 'gw-dot/listed', messages: [{ role: 'user', content: 'hello' }] } });
+    assert.deepStrictEqual(own.body.candidates, [{ provider: 'gw-dot', model: 'listed' }], 'OpenVibe\'s own service still previews it');
+    const p = await h.registry.getProvider('gw-dot');
+    const row = await h.registry.getModel('gw-dot', 'listed');
+    assert.strictEqual(modelCatalog.entryOf(row, p).availability, 'unavailable');
 });
 
 t.test('OpenVibe’s own service still gets the unverified model (integrated use)', async () => {

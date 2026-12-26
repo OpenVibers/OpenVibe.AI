@@ -110,7 +110,9 @@ These are the lowest prices confirmed among the listed provider-owned source pag
 3. **Unknown providers** are listed as `UNVERIFIED`. Before enabling any paid forwarding, obtain current terms, an executed commercial agreement, and legal review.
 4. The comparison above records the lowest confirmed list price from provider-owned pages; these are not resale quotes. Managed prices still follow the accepted model price plus the owner-set markup, and commercial eligibility stays gated by `access_mode`.
 5. **A gateway's access is per model** (2026-12-23). OpenRouter and Cloudflare (by key, kind, base URL host, or the
-   `shared` record's `AI_PROVIDER`), and any provider whose metadata says `access_per_model: true`, resell other companies' models under each one's own terms. Their
+   `shared` record's `AI_PROVIDER`; the host in any spelling DNS reads as theirs, such as `openrouter.ai.` with its trailing
+   dot, and a base URL that cannot be read counts as a gateway), and any provider whose metadata sets `access_per_model`
+   to anything but an explicit off (`false`, `0`, `"false"`, `"no"`, `"off"`, empty), resell other companies' models under each one's own terms. Their
    `provider_access` covers only the models whose row carries its own evidence,
    `metadata.access_evidence: { "source": "https://…", "checked": "YYYY-MM-DD" }` (an https page read on a real day not
    in the future), recorded with `PATCH /api/v1/models/:provider/:model`. Any other gateway model counts as `UNVERIFIED`:

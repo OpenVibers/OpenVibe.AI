@@ -64,17 +64,34 @@ const managedCatalogOfferAllowed = (offer) => MANAGED_ACCESS.includes(offer?.acc
 /**
  * A gateway's access is not catalog-wide (plan 37, provider-access-terms-1213.md:12): OpenRouter resells other
  * companies' models, each under its own upstream terms, and Cloudflare serves Workers AI and third-party models
- * under per-model terms. A provider record with metadata.access_per_model true is read the same way. An agreement
+ * under per-model terms. A provider record with metadata.access_per_model on (any value but an explicit off) is read the same way. An agreement
  * with the gateway lets the network resell only the models that carry their own evidence.
  */
 const GATEWAYS = new Set(['openrouter', 'cloudflare']);
 // The gateway is who the record calls, not what the record is named: the seeded `shared` record with
 // AI_PROVIDER=openrouter, or a record under another key whose base URL is OpenRouter's or Cloudflare's, is that gateway.
 const GATEWAY_HOSTS = /(^|\.)(openrouter\.ai|cloudflare\.com)$/i;
-const hostOf = (url) => { try { return new URL(String(url || '')).hostname; } catch { return ''; } };
+// The host the adapter reaches, in one spelling: DNS reads `openrouter.ai.` (the fully qualified name, also
+// `openrouter.ai%2E`) as openrouter.ai, and the adapter fetches the stored base_url verbatim (12-26 review: a trailing
+// dot resold OpenRouter's whole list with no evidence). A base_url nobody can read says nothing about who it calls, so
+// it is no proof the record is not a gateway (null: treated as one).
+function gatewayHost(url) {
+    if (url == null || String(url).trim() === '') return false;
+    let host;
+    try { host = new URL(String(url)).hostname.toLowerCase().replace(/\.+$/, ''); } catch { return null; }
+    return host ? GATEWAY_HOSTS.test(host) : null;
+}
+// metadata.access_per_model is on unless it plainly says off: a JSON string "true" (or 1, "yes") written by a form or a
+// seed is the same assertion as true, and reading it as off would resell every model of the record (12-26 review).
+const OFF = new Set(['', 'false', '0', 'no', 'off']);
+function perModelFlag(value) {
+    if (value === undefined || value === null || value === false || value === 0) return false;
+    if (typeof value === 'string') return !OFF.has(value.trim().toLowerCase());
+    return true;
+}
 const perModelAccess = (provider) => Boolean(provider) && (GATEWAYS.has(provider.key) || GATEWAYS.has(provider.kind)
-    || Boolean(provider.metadata && provider.metadata.access_per_model === true)
-    || GATEWAY_HOSTS.test(hostOf(provider.base_url))
+    || perModelFlag(provider.metadata && provider.metadata.access_per_model)
+    || gatewayHost(provider.base_url) !== false
     || GATEWAYS.has((require('./upstream').upstreamOf(provider) || {}).key));
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 /**
