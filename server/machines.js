@@ -27,6 +27,11 @@ const MACHINE_RE = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ANY = 'any';
 const MAX_TRIED = 5;   // machines tried for one answer with machine any
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+// Read-aloud on the person's own machine (bot.command@1 1.2.0): its limits, and the sound Link may answer with.
+const SPEECH_VOICE_RE = /^[A-Za-z0-9_.:-]{1,100}$/;
+const SPEECH_MAX_CHARS = 1000;
+const SPEECH_MAX_AUDIO = 384 * 1024;   // Link holds the sound to 360 KB so it fits Bot's 512 KB answer
+const SPEECH_MIMES = new Set(['audio/mpeg', 'audio/wav', 'audio/ogg']);
 
 function createMachineModels({ config, env = process.env, fetchImpl = globalThis.fetch, tokens: override = null }) {
     const base = String((config.bot && config.bot.url) || '').replace(/\/+$/, '');
@@ -55,7 +60,10 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
         }
         const body = await res.json().catch(() => null);
         if (!res.ok) throw new AiError(res.status === 403 ? 403 : 502, (body && body.code) || 'machine.refused', String((body && (body.detail || body.title)) || `OpenVibe.Bot answered ${res.status}`).slice(0, 300));
-        return (body && body.machines) || [];
+        // An answer that is not Bot's list (a proxy's page, {} or a list that is not one) is Bot failing, never "none of
+        // the person's machines": that would tell them their computers are off.
+        if (!body || typeof body !== 'object' || !Array.isArray(body.machines)) throw new AiError(502, 'machine.failed', 'OpenVibe.Bot did not answer with a list of machines');
+        return body.machines;
     }
 
     async function candidates(subject, model, signal, { tools = false } = {}) {
@@ -164,6 +172,43 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
     }
 
     /**
+     * Read-aloud in a voice on the person's own machine (plan 141; contracts bot.command@1 1.2.0's speech value
+     * { model, input, voice, speed? }, Link ai plugin 0.7.0). Only a machine of theirs that is on, lets their AI use
+     * it, says ai.speech and lists both the voice and the model is asked, one after another; never anyone else's
+     * machine and never another voice. The words are sent once a machine and kept nowhere here.
+     *   → { audio: Buffer, mimeType, model, voice, machine }
+     */
+    async function speak({ subject, model, voice, input, speed = 1, signal = null, timeoutMs = 60000 } = {}) {
+        if (!enabled) throw new AiError(503, 'machine.unavailable', 'a person\'s own machine cannot be reached from this service (OV_BOT_INTERNAL_URL)');
+        if (!SUBJECT_RE.test(String(subject)) || typeof model !== 'string' || !model || model.length > 200 || !SPEECH_VOICE_RE.test(String(voice))
+            || typeof input !== 'string' || !input.trim() || input.length > SPEECH_MAX_CHARS || !(Number(speed) >= 0.5 && Number(speed) <= 2)) {
+            throw new AiError(422, 'input.invalid', `a reading on your own computer is 1 to ${SPEECH_MAX_CHARS} characters, a voice and a model it lists, at a speed of 0.5 to 2`);
+        }
+        const machines = await listed(subject, signal);
+        const ids = machines.filter((m) => m && MACHINE_RE.test(String(m.id)) && m.online && m.ai_models !== false && m.computer && m.computer.ai
+            && m.computer.ai.ready !== false && m.computer.ai.speech === true && Array.isArray(m.computer.ai.voices) && m.computer.ai.voices.includes(voice)
+            && Array.isArray(m.computer.ai.models) && m.computer.ai.models.includes(model)).map((m) => m.id).slice(0, MAX_TRIED);
+        if (!ids.length) throw new AiError(503, 'machine.none', 'none of your own computers is on with this voice and lets your AI use it');
+        const value = { model, input, voice, ...(Number(speed) !== 1 ? { speed: Number(speed) } : {}) };
+        const tried = [];
+        for (const id of ids) {
+            try {
+                const d = (await post(id, subject, value, { signal, timeoutMs, privatePayload: true })).data || {};
+                const audio = typeof d.audio === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(d.audio) ? Buffer.from(d.audio, 'base64') : null;
+                if (d.model !== model || d.voice !== voice || !SPEECH_MIMES.has(d.mime_type) || !audio || !audio.length || audio.length > SPEECH_MAX_AUDIO) {
+                    throw new AiError(502, 'machine.failed', 'the machine gave no reading in that voice');
+                }
+                return { audio, mimeType: d.mime_type, model, voice, machine: id };
+            } catch (err) {
+                if (signal && signal.aborted) throw err;
+                if (err && (err.status === 403 || err.status === 422)) throw err;
+                tried.push(String((err && err.code) || 'machine.failed').slice(0, 60));
+            }
+        }
+        throw new AiError(503, 'machine.none', `none of your own computers read it (${tried.join(', ')})`);
+    }
+
+    /**
      * The person's computers that let their AI use their models, for their own settings page: name, whether it is on,
      * its models (with kinds: what each one does, modelKind) and whether its Link can pass tools. [] when Bot cannot be
      * reached.
@@ -179,7 +224,7 @@ function createMachineModels({ config, env = process.env, fetchImpl = globalThis
         }));
     }
 
-    return { enabled, chat, embed, mine };
+    return { enabled, chat, embed, speak, mine };
 }
 
 /**
