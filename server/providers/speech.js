@@ -146,6 +146,41 @@ for (const [id, v] of Object.entries(VOICES)) {
         : v.provider === 'gemini-tts' ? GEMINI_TTS_PRICE : POLLY_PRICE[v.engine];
 }
 
+// Polly's entries name a person, not a gender: these are its male voices, the rest are female.
+const POLLY_MALE = new Set(['Matthew', 'Brian', 'Joey', 'Stephen', 'Arthur', 'Gregory', 'Kevin', 'Justin', 'Russell']);
+const genderOf = (v) => String(v.gender || (v.provider === 'polly' ? (POLLY_MALE.has(v.voiceId) ? 'MALE' : 'FEMALE') : 'FEMALE')).toUpperCase();
+
+/**
+ * The Gemini voice that reads for each other voice when that voice's own provider cannot answer (no key): the gender's
+ * Gemini voices are dealt out in catalogue order, so the voices of one provider each get a different one. Before 12-23
+ * every male voice was read by Charon and every female one by Kore, so all of a provider's equipped voices sounded alike.
+ * Across providers a Gemini voice can repeat (23 male voices, 16 male Gemini voices); within one provider it never does.
+ */
+const GEMINI_BY_GENDER = { MALE: [], FEMALE: [] };
+for (const v of Object.values(VOICES)) if (v.provider === 'gemini-tts') GEMINI_BY_GENDER[genderOf(v)].push(v.id);
+const STAND_INS = (() => {
+    const dealt = { MALE: 0, FEMALE: 0 };
+    const out = {};
+    for (const v of Object.values(VOICES)) {
+        if (v.provider === 'gemini-tts') continue;
+        const g = genderOf(v);
+        out[v.id] = GEMINI_BY_GENDER[g][dealt[g]++ % GEMINI_BY_GENDER[g].length];
+    }
+    return Object.freeze(out);
+})();
+
+/**
+ * The Gemini voices that may read for a voice, in order: its own (STAND_INS) first, then the rest of its gender after it.
+ * An operator can switch one Gemini voice off; the voice it stood in for is then read by the next one, not refused.
+ */
+function standInsOf(id) {
+    const first = STAND_INS[id];
+    if (!first) return [];
+    const list = GEMINI_BY_GENDER[genderOf(VOICES[id])];
+    const at = list.indexOf(first);
+    return [...list.slice(at), ...list.slice(0, at)];
+}
+
 /**
  * The regions where Polly offers each engine beyond standard (AWS's "Feature and region compatibility" tables on the
  * neural, long-form and generative voice pages, read 2026-12-22). Standard voices are in every Polly region. A voice
@@ -465,4 +500,4 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     return { key: record.key, kind: 'speech', synthetic: false, speak, refuses, supports: (f) => f === 'speak' };
 }
 
-module.exports = { createSpeechProvider, pollyHeaders, POLLY_ENGINE_REGIONS, pollyEngineServed, pollyRegion, pollyOrigin, pollyRefusal, VOICES, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };
+module.exports = { createSpeechProvider, pollyHeaders, POLLY_ENGINE_REGIONS, pollyEngineServed, pollyRegion, pollyOrigin, pollyRefusal, VOICES, STAND_INS, standInsOf, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };
