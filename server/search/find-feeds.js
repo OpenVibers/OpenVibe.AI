@@ -19,6 +19,7 @@
  */
 const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
+const { plainNumber } = require('./find-amounts');
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 const notFound = (id) => new AiError(404, 'find.feed_not_found', `no feed ${String(id).slice(0, 40)}`);
@@ -64,7 +65,7 @@ function factsOf(feed, raw) {
     for (const [name, f] of Object.entries(feed.fields)) {
         const v = raw[name];
         if (v == null) continue;
-        if (f.type === 'number') { const n = typeof v === 'number' ? v : Number(String(v).replace(/[, ]/g, '')); if (Number.isFinite(n)) out[name] = n; }
+        if (f.type === 'number') { const n = plainNumber(v); if (n != null) out[name] = n; }   // " " or "N/A" is unknown (left out), never 0
         else if (f.type === 'yes_no') { if (typeof v === 'boolean') out[name] = v; }
         else if (f.type === 'date') { const m = /^(\d{4}-\d{2}-\d{2})/.exec(String(v)); if (m && Number.isFinite(Date.parse(m[1]))) out[name] = m[1]; }
         else if (f.type === 'url') { if (typeof v === 'string' && /^https?:\/\/\S+$/i.test(v) && v.length <= 2000) out[name] = v; }

@@ -186,6 +186,23 @@ const FEED = {
         assert.deepEqual(told.map((x) => x.event.type), ['new', 'changed'], 'and each sent once');
         ok('runs that overlap neither insert a thing twice nor tell its change twice');
 
+        // A number a page leaves blank (" ", "", "N/A", true, []) is unknown: left out, so the price stays and nothing is told.
+        // Number(" ") is 0, and before this a blank price was a change to $0 sent to the owner's receivers.
+        for (const blank of [' ', '', '  ', 'N/A', '0x10', '12,5', true, []]) {
+            assert.deepEqual(factsOf(feed, { model: 'Harbor Trail', price_usd: blank, pairs: blank }), { model: 'Harbor Trail' }, `price ${JSON.stringify(blank)} is unknown`);
+        }
+        const byNumber = feedOf({ fields: { sku: { type: 'number' } }, key: 'sku' });
+        assert.equal(keyOf(byNumber, factsOf(byNumber, { sku: ' ' })), null, 'a blank number key is no thing, never thing "0"');
+        assert.equal(keyOf(byNumber, factsOf(byNumber, { sku: '0' })), '0', 'a real 0 is still a value');
+        told.length = 0;
+        const blankRun = await absorb(dbh.db, row, page(' '), 'monr_blank', clock + 2, sendTo);
+        assert.deepEqual(blankRun, { new: 0, changed: 0, ending: 0 }, 'a blank price is no change');
+        const harborAfter = (await feeds.things(OWNER, twice.id)).data[0];
+        assert.deepEqual([harborAfter.facts.price_usd, harborAfter.version], [95, 2], 'the price stays 95, never 0');
+        assert.deepEqual((await feeds.thing(OWNER, twice.id, harbor.id)).history.map((e) => e.type), ['new', 'changed'], 'no event written');
+        assert.equal(told.length, 0, 'and nothing sent');
+        ok('a blank or unreadable number is unknown, never 0: no change, no event, no webhook');
+
         // An ending whose event cannot be written is not lost: the claim goes back with it and the next run tells it.
         const ends = await feeds.create(OWNER, { ...FEED, name: 'Ends' });
         const endsRow = await dbh.db.prepare('SELECT * FROM search_monitors WHERE id = ?').get(ends.id);
