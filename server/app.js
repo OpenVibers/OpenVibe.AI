@@ -287,7 +287,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
                     if (!provider || provider.kind === 'stub' || provider.kind === 'whisper' || provider.auth_mode === 'none') return null;
                     const own = require('./vault').get(provider.key);
                     // Which saved revision the test sends, whether the Setup value opened, a staged change and availability.
-                    const keyState = await ownerInputs.providerKeyState({ store: settings.providerKeys.store, key, provider, own, pool, registry });
+                    const keyState = await ownerInputs.providerKeyState({ store: settings.providerKeys.store, key, provider, own, pool, registry, search });
                     const name = provider.display_name || provider.key;
                     if (own) return { value: own, source: 'vault', provider, keyState, name };
                     const ref = /^env:([A-Z][A-Z0-9_]{0,63})$/.exec(String(provider.secret_ref || ''));
