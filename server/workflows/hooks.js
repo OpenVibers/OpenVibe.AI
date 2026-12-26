@@ -566,7 +566,8 @@ function clipTitleAnswer(r) {
     // "Please provide more context". Only a bare statement or one that ends in a help-style action counts.
     const need = String.raw`(?:(?:some|a bit|a little bit|a little|a few|a couple of|a lot|much) (?:of )?)?(?:more|additional|further|extra)`;
     const stuff = String.raw`(?:context|information|details)`;
-    const toDo = String.raw`(?:$| to (?:help|assist|answer|generate|provide|create|write|suggest|craft|title|work with|proceed|determine)\b)`;
+    // A polite tail ("I need more context, please") is still the bare statement.
+    const toDo = String.raw`(?:(?:\s*[,;:—–-]?\s*(?:please|thanks|thank you))?$| to (?:help|assist|answer|generate|provide|create|write|suggest|craft|title|work with|proceed|determine)\b)`;
     const noContext = new RegExp('^(?:'
         + String.raw`(?:i|we) (?:(?:don't|do not) have (?:enough|any|the necessary)|(?:need|require) ` + need + ')'
         + String.raw`|(?:(?:there(?:'s| is| are)|(?:it|that|this)(?:'s| is)) )?(?:not (?:enough|sufficient)|insufficient|too little|no (?:further|additional|more)|no)`
