@@ -41,6 +41,11 @@ const safeUrl = (s) => {
     } catch { return null; }
 };
 const credentialId = a => a.credential_id || a.id;
+/**
+ * On a search's 503 search.unavailable: the engines (provider, engine and credential ids) that refused the key itself
+ * (401 or 403), kept off the answer (the receipt's reasons are the contract's) for Setup's key test to read.
+ */
+const KEY_REFUSED = Symbol('search.keyRefused');
 // An amount as plain decimal text, never in exponent form: the billing routes parse money the same way.
 const plainDecimal = (value) => {
     const text = String(value);
@@ -224,9 +229,11 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     // What each v2 depth really costs and takes, from its last 200 receipts (plan AD.34 item 5).
     const depthStats = require('./depth-stats').createDepthStats({ db, valkey, now, log });
     const assetEvents = events || createMemoryEvents();
-    const providerFor = (a, providers) => providers.find(p => p.metadata?.search_adapters?.includes(a.id));
-    function binding(a, providers) {
-        const provider = providerFor(a, providers);
+    // pinned: the one provider row a key test binds (Setup's provider test); another row advertising the same engine
+    // never stands in for it, so its key is never the one sent.
+    const providerFor = (a, providers, pinned = null) => providers.find(p => (!pinned || p.key === pinned) && p.metadata?.search_adapters?.includes(a.id));
+    function binding(a, providers, pinned = null) {
+        const provider = providerFor(a, providers, pinned);
         // Existing environment-backed search stays available until the owner manages its registry row.
         // New adapters require an enabled registry entry when running inside the service.
         const managed = Boolean(registry && (a.registry_required || provider && (provider.origin === 'admin' || provider.status === 'active' || providerSecret(provider, env))));
@@ -293,7 +300,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         if (isMulti(body)) return multi.prepareMulti(kind, body, context);
         return prepareOne(kind, body, context);
     }
-    async function prepareOne(kind, body, { subject = null } = {}) {
+    async function prepareOne(kind, body, { subject = null, provider: pinned = null } = {}) {
         const b = inputFor(kind, body);
         if (b.type === 'icon') kind = 'icons';
         if (kind === 'reverse_image' && (!b.engine || b.engine === 'auto'))
@@ -352,7 +359,9 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                 continue;
             }
             const own = a.byok && subject && credentials ? await credentials.searchForRun(subject, credentialId(a)) : null;
-            const state = binding(a, providers);
+            const state = binding(a, providers, pinned);
+            // A key test of one provider row: an engine that row does not advertise is not that row's key.
+            if (pinned && (!state.provider || state.provider.key !== pinned)) continue;
             // The hold is the card's ceiling × the units this call may use, and never less than the reserve the
             // engine declares for itself. Both are integer nano-USD.
             const card = cardOf(a.id);
@@ -470,6 +479,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         const budgetNano = budget === Infinity ? null : BigInt(Math.max(0, Math.round(Number(budget) * 1e9)));
         const capNano = plan.b.max_cost_usd == null ? null : parseCostUsd(plainDecimal(plan.b.max_cost_usd));
         const attempts = [];
+        const keyRefused = new Set();
         const attempt = (c, status, started, cost, reason) => ({ provider: c.provider || credentialId(c.a), engine: c.a.id, class: c.a.class, status,
             ...(reason ? { reason } : {}), time_ms: Math.max(0, now() - started), cost_usd: cost });
         for (const c of plan.candidates) {
@@ -550,13 +560,19 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                     : ['AbortError', 'TimeoutError'].includes(error.name) || error.code === 'provider.timeout' ? 'timeout'
                         : /usage is missing|Invalid engine cost|Invalid search response/.test(error.message || '') ? 'invalid_response' : 'upstream_error';
                 attempts.push(attempt(c, 'error', attemptStart, rateCards.usdOf(failedNano), reason));
+                // Only the service's saved key: a person's own key refused says nothing about it. A refusal is a 401 or
+                // 403, or the code the engine names a refused key with on another status (Brave: 422 SUBSCRIPTION_TOKEN_INVALID).
+                const refusedCode = Boolean(error.upstreamCode) && Array.isArray(c.a.refused_codes) && c.a.refused_codes.includes(error.upstreamCode);
+                if (!error.target && !c.own && (error.upstreamStatus === 401 || error.upstreamStatus === 403 || refusedCode)) {
+                    for (const id of [c.provider, c.a.id, credentialId(c.a)]) if (id) keyRefused.add(id);
+                }
                 if (failedNano) { incurredNano += failedNano; if (!c.own) { chargeNano += failedNano; openNano += failedNano; } }
                 // A page that refused a reader (its status, its redirects, its size) says nothing about the reader: only
                 // the reader's own failures open its breaker (11-20: one picky site switched page reading off for all).
                 if (!error.target) await circuit.trip(c.scope, c.engine, now() + 60000);
             }
         }
-        throw priced(new AiError(503, 'search.unavailable', 'The selected engines did not answer', { attempts }), chargeNano);
+        throw Object.assign(priced(new AiError(503, 'search.unavailable', 'The selected engines did not answer', { attempts }), chargeNano), { [KEY_REFUSED]: keyRefused });
     }
     async function search(kind, b, context = {}) {
         const plan = context.plan || await prepare(kind, b, context);
@@ -627,7 +643,16 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     }
     multi = createMulti({ prepare: prepareOne, execute, llm, now, CHARGE, usdOf: rateCards.usdOf, log });
     contents = createContents({ prepare: prepareOne, execute, llm, now, CHARGE, usdOf: rateCards.usdOf, fetchImpl, log });
+    /** The engines among `ids` whose shared circuit is open now: automatic search skips them until it closes. */
+    async function paused(ids) {
+        const out = [];
+        for (const id of ids || []) {
+            const until = await circuit.openUntil('shared', id);
+            if (until > now()) out.push({ engine: id, until });
+        }
+        return out;
+    }
     find = createFind({ prepare, search, contents: readContents, llm, withCaller, fetchImpl, targetGuard, now, CHARGE, usdOf: rateCards.usdOf, log, profiles: findProfiles });
-    return { engines, depths, search, read, contents: readContents, find: findThings, findProfiles: () => find.listFindProfiles(), prepare, trackDownload, pixabayImage };
+    return { engines, depths, search, read, contents: readContents, find: findThings, findProfiles: () => find.listFindProfiles(), prepare, trackDownload, pixabayImage, paused };
 }
-module.exports = { createSearch, adapters, credentialId, CHARGE, rightsOf, shortQuery };
+module.exports = { createSearch, adapters, credentialId, CHARGE, KEY_REFUSED, rightsOf, shortQuery };

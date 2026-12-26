@@ -42,10 +42,13 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // AI Exchange F: Billing Credits for paid managed inference (AI_CREDITS, off). The manager is created when the
     // flag is on, including when an owner turns it on live (D11 onExchange below); runs use the facade.
     let credits = null;
+    // Who records Billing's answer to a settle the durable queue delivered later (the own endpoints, below).
+    const settledListeners = [];
+    const onSettled = async (row, answer) => { for (const fn of settledListeners) await fn(row, answer); };
     function ensureCredits() {
         const testers = config.credits && Array.isArray(config.credits.testers) ? config.credits.testers : [];
         if (credits || !(config.credits && (config.credits.enabled || testers.length))) return credits;
-        credits = require('./credits').createCredits({ config, db, registry, env, fetchImpl, clock, log, networkUrl: config.networkInternalUrl });
+        credits = require('./credits').createCredits({ config, db, registry, env, fetchImpl, clock, log, networkUrl: config.networkInternalUrl, onSettled });
         if (credits && !(config.modelCatalog && config.modelCatalog.enabled)) {
             log.warn('[credits] AI_CREDITS is on but AI_MODEL_CATALOG is off: no offer declares managed access, so no request is charged');
         }
@@ -211,6 +214,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         // Billing's public price list: the GPU hold's top margin when a person's own prices cannot be read.
         priceBook: require('./price-book').createPriceBook({ billingUrl: config.credits && config.credits.billingUrl, fetchImpl, clock, log }) });
     gpus.attachEndpoints(ownEndpoints);
+    settledListeners.push((row, answer) => ownEndpoints.settledLater(row, answer));
     // BA3: the runs and the batcher need each other (a batch-class run is created first, then queued), so
     // the runs hold this facade and the batcher fills it in below, before any request can arrive.
     const batchRef = {};
@@ -455,7 +459,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'ai service close failed');
     }
 
-    return { spendConsents, config, db, registry, pool, quotas, tiers, cache, fetcher, engine, runs, keys, keyLoaded, auth, app, server, choices, bench, benchEvents, memory, memoryJobs, memoryServices, memorySharing, priceBook, modelSync, modelDiscovery, refusal, willingness, abliterationTax, batches, batcher, credits: creditsRef, settings, vault, community, endpoints, webhooks, gpus, gpuMarket, supply, abuse, ownEndpoints, close };
+    return { spendConsents, config, db, registry, pool, quotas, tiers, cache, fetcher, engine, runs, keys, keyLoaded, auth, app, server, choices, bench, benchEvents, memory, memoryJobs, memoryServices, memorySharing, priceBook, modelSync, modelDiscovery, refusal, willingness, abliterationTax, batches, batcher, credits: creditsRef, receipts, settings, vault, community, endpoints, webhooks, gpus, gpuMarket, supply, abuse, ownEndpoints, close };
 }
 
 if (require.main === module) {
