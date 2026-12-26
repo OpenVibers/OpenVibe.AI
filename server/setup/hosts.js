@@ -296,7 +296,9 @@ const ACCOUNTS = Object.freeze([
         id: 'vertex', name: 'Vertex AI (Google Cloud)', group: 'ai-providers',
         keys_page: 'https://console.cloud.google.com/iam-admin/serviceaccounts',
         keys_how: 'Create a service account in a Google Cloud project, give it the Vertex AI User role, and create a JSON key for it.',
-        unlocks: 'Lets AI answer with Vertex AI models. Without a working service account, project and region, Vertex AI is skipped and its requests go to the next provider.',
+        // Plan item 36: only Setup's Test reads this account today; no provider adapter signs a call with it. The line says
+        // so, so a healthy test is never read as Vertex answering, or as a spend cap in AI covering it.
+        unlocks: 'Keeps a Vertex AI service account, project and region, and Test checks that they work. No AI provider answers with this account yet, so no spend cap in AI covers it. Set any limit on the Google Cloud project.',
         parts: [
             { key: 'project', title: 'Google Cloud project id', description: 'The id of the Google Cloud project the service account belongs to, as the console shows it (the project id, not the project name).' },
             { key: 'region', title: 'Vertex AI region', description: 'The region the models are served from, as Vertex names it (for example us-central1). A region may serve a model another does not.' },

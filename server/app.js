@@ -21,11 +21,12 @@ const { consoleRouter } = require('./console');
 const { createPersonSessions } = require('./person-session');
 const { runPageRouter } = require('./run-pages');
 const ovServe = require('openvibe-shared/serve');
+const agentFiles = require('./agent-files');
 const pkg = require('../package.json');
 
 const { adminRoutes } = require('openvibe-shared/config');
 const ownerInputs = require('./owner-inputs');
-const { accountCapControl } = require('./setup/account-caps');
+const { readAccountCap } = require('./setup/account-caps');
 
 function createApp({ machines = null, choices = null, spendConsents = null, searchFetch = null, config, db, registry, pool, quotas, cache, runs, auth, keys, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, credentials = null, preferences = null, grants = null, vault = null, settings = null, benchEvents = null, runBudgets = null, memory = null, memoryImport = null, memoryServices = null, memorySharing = null, community = null, endpoints = null, webhooks = null, presets = null, receipts = null, balance = null, creditGrants = null, sessionCookies = null, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, modelDiscovery = null, ownEndpoints = null, refusal = null, willingness = null, abliterationTax = null, batches = null, share = null, deepDive = null, videoAnalysis = null, mediaStore = null, search = null, valkey = null, decisionModels = null }) {
     const app = express();
@@ -144,7 +145,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     app.get('/api/v1/ai-companies', require('./companies').companiesRoute({ registry, env, clock, log }));
     // The public price table (plan §AB.10, §AB.17): what a GPU hour and an agent desktop cost, read from the
     // providers themselves. Cached for an hour; no token, and nothing here spends anything.
-    app.use('/api/v1/prices', require('./api/prices').pricesRouter({ settings, gpuMarket, fetchImpl, clock, log }));
+    app.use('/api/v1/prices', require('./api/prices').pricesRouter({ settings, gpuMarket, fetchImpl, clock, log, maxBytes: config.publicReads ? config.publicReads.maxAnswerBytes : undefined }));
     app.get('/llms.txt', async (req, res, next) => {
         try {
             res.setHeader('Cache-Control', 'public, max-age=300');
@@ -293,7 +294,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
                     if (!provider || provider.kind === 'stub' || provider.kind === 'whisper' || provider.auth_mode === 'none') return null;
                     const own = require('./vault').get(provider.key);
                     // Which saved revision the test sends, whether the Setup value opened, a staged change and availability.
-                    const keyState = await ownerInputs.providerKeyState({ store: settings.providerKeys.store, key, provider, own, pool, registry });
+                    const keyState = await ownerInputs.providerKeyState({ store: settings.providerKeys.store, key, provider, own, pool, registry, search });
                     const name = provider.display_name || provider.key;
                     if (own) return { value: own, source: 'vault', provider, keyState, name };
                     const ref = /^env:([A-Z][A-Z0-9_]{0,63})$/.exec(String(provider.secret_ref || ''));
@@ -339,11 +340,9 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
                     // sends calls to it, so a spend cap in AI could hold it at all (server/setup/account-caps.js).
                     const out = await ownerInputs.testAccountKey(found.account, value, { fetchImpl, parts: found.parts });
                     // The pool calls a provider at the owner's saved endpoint when there is one (provider_controls), so
-                    // both are read; either read failing is unknown, never "none".
-                    const providers = await registry.listProviders().catch(() => null);
-                    const controls = providers ? await capControls().catch(() => null) : null;
-                    if (!providers || !controls) return { ...out, cap_control: { state: 'unknown', providers: [], message: 'AI could not read its providers, so it cannot say whether any spend cap in AI covers this account.' } };
-                    const cap = accountCapControl(found.account, providers, controls);
+                    // both are read; either read failing is unknown, never "none". A healthy test's line always ends
+                    // with the cap note, unknown's too, so a failed read never leaves a bare green test.
+                    const cap = await readAccountCap(found.account, { listProviders: () => registry.listProviders(), listControls: capControls });
                     return { ...out, message: out.ok ? `${out.message} ${cap.note}` : out.message, cap_control: { state: cap.state, providers: cap.providers, message: cap.message } };
                 }
                 if (found.host) {
@@ -441,44 +440,61 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // and no API path is ever redirected. The site's page list, price page, update log, legal pages and
     // crawl artifacts moved with it.
     const EXCHANGE = config.exchangeUrl;
-    const moved = (to) => (_req, res) => res.redirect(301, `${EXCHANGE}${to}`);
+    // A moved address keeps its query, and an old page asked for as Markdown (?format=markdown or Accept: text/markdown,
+    // the twin forms it answered before the move) goes to its Exchange twin, not to the HTML page.
+    const queryOf = (req) => (req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '');
+    // Accept counts only when the client prefers Markdown to HTML, as Exchange decides it (server/app.js there): a
+    // refusal (text/markdown;q=0) or a lower weight than HTML (text/html, text/markdown;q=0.1) gets the HTML page.
+    const wantsTwin = (req) => req.query.format === 'markdown' || Boolean(req.get('accept') && req.accepts(['text/html', 'text/markdown']) === 'text/markdown');
+    // A moved page is short and public (server/agent-files.js); one that switches on Accept says so in Vary.
+    const moved = (to, twin) => (req, res) => {
+        if (twin) res.vary('Accept');
+        res.set('Cache-Control', agentFiles.PAGE_CACHE).redirect(301, `${EXCHANGE}${twin && wantsTwin(req) ? twin : to}${queryOf(req)}`);
+    };
     app.get('/', (req, res) => {
         res.vary('Accept');
-        const html = req.accepts(['text/plain', 'text/html']) === 'text/html';
-        const markdown = req.query.format === 'markdown' || /text\/markdown/i.test(String(req.get('accept') || ''));
+        // The home has three answers, so the three formats are weighed together: a separate HTML-against-Markdown
+        // comparison let a wildcard pick Markdown for a client that put text/plain first and refused HTML
+        // (text/plain, text/html;q=0, */*;q=0.1). On a tie the curl index wins, so */* stays plain text; ?format=markdown
+        // still overrides Accept.
+        const pick = req.accepts(['text/plain', 'text/html', 'text/markdown']);
+        const markdown = req.query.format === 'markdown' || pick === 'text/markdown';
+        const html = !markdown && pick === 'text/html';
         if (html || markdown) {
-            res.set('Cache-Control', 'public, max-age=300');
-            return res.redirect(301, markdown ? `${EXCHANGE}/index.md` : `${EXCHANGE}/`);
+            res.set('Cache-Control', agentFiles.PAGE_CACHE);
+            return res.redirect(301, `${EXCHANGE}${markdown ? '/index.md' : '/'}${queryOf(req)}`);
         }
-        res.type('text/plain').send([
-            'OpenVibe.AI: providers, models, routing, versioned prompt templates and workflows, runs, citations, scoped cache, quotas and audit.',
-            '',
-            'The public pages (home, prices and latency, the changelog, the FAQ) are OpenVibe.Exchange now:',
-            `${EXCHANGE}/`,
-            '',
-            'POST /api/v1/runs {workflow, input, target?, idempotency_key}   run a workflow (?wait=ms)',
-            'GET  /api/v1/runs/:id    POST /api/v1/runs/:id/cancel|retry',
-            'POST /api/v1/{chat,generate,summarize,classify,extract,enrich,embed}',
-            'GET  /api/v1/workflows | templates | routes | providers | models | quotas | usage | audit',
-            'GET  /api/v1/creations      what AI can make (public, cached, CORS open); .md for Markdown',
-            'GET  /llms.txt              the same catalogue for AI readers',
-            'GET  /api/health, /api/ready, /release.json',
-            'GET  /runs/:id  your run receipt (OpenVibe.Network sign-in; your own runs only)',
-            `GET  ${EXCHANGE}/privacy/keys   your own provider keys and session cookies`,
-            `GET  ${EXCHANGE}/console        owner-only AI operator console`,
-            '',
-            'Callers authenticate with OpenVibe.Network tokens (audience openvibe.ai): first-party service tokens, or a',
-            "developer app's token (ai.app.run) on the six direct operations and GET /api/v1/runs/:id.",
-            'Developer apps: https://openvibe.services/projects',
-            'AI output is a draft/evidence package attributed to a workflow, model and run, never to a person.',
-            '',
-            'Source: https://github.com/OpenVibers/OpenVibe.AI',
-            '',
-        ].join('\n'));
+        return textIndex(req, res);
     });
+    // The text index for curl: a fixed name, so the short rule and a 304 for a reader who has it (server/agent-files.js).
+    const textIndex = agentFiles.namedFile('text/plain; charset=utf-8', () => [
+        'OpenVibe.AI: providers, models, routing, versioned prompt templates and workflows, runs, citations, scoped cache, quotas and audit.',
+        '',
+        'The public pages (home, prices and latency, the changelog, the FAQ) are OpenVibe.Exchange now:',
+        `${EXCHANGE}/`,
+        '',
+        'POST /api/v1/runs {workflow, input, target?, idempotency_key}   run a workflow (?wait=ms)',
+        'GET  /api/v1/runs/:id    POST /api/v1/runs/:id/cancel|retry',
+        'POST /api/v1/{chat,generate,summarize,classify,extract,enrich,embed}',
+        'GET  /api/v1/workflows | templates | routes | providers | models | quotas | usage | audit',
+        'GET  /api/v1/creations      what AI can make (public, cached, CORS open); .md for Markdown',
+        'GET  /llms.txt              the same catalogue for AI readers',
+        'GET  /api/health, /api/ready, /release.json',
+        'GET  /runs/:id  your run receipt (OpenVibe.Network sign-in; your own runs only)',
+        `GET  ${EXCHANGE}/privacy/keys   your own provider keys and session cookies`,
+        `GET  ${EXCHANGE}/console        owner-only AI operator console`,
+        '',
+        'Callers authenticate with OpenVibe.Network tokens (audience openvibe.ai): first-party service tokens, or a',
+        "developer app's token (ai.app.run) on the six direct operations and GET /api/v1/runs/:id.",
+        'Developer apps: https://openvibe.services/projects',
+        'AI output is a draft/evidence package attributed to a workflow, model and run, never to a person.',
+        '',
+        'Source: https://github.com/OpenVibers/OpenVibe.AI',
+        '',
+    ].join('\n'));
     // The exact page map. A Markdown twin points at its Exchange twin, not at the HTML page.
-    app.get('/stats', moved('/models'));
-    app.get('/updates', moved('/status'));
+    app.get('/stats', moved('/models', '/models.md'));
+    app.get('/updates', moved('/status', '/status.md'));
     app.get('/index.md', moved('/index.md'));
     app.get('/stats.md', moved('/models.md'));
     app.get('/updates.md', moved('/status.md'));
@@ -486,17 +502,16 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
 
     // Discovery: the human site is Exchange, so this origin asks crawlers to leave it alone and names the map
     // that matters. Machine routes (the API, release.json, a run's receipt) are not crawled anyway.
-    app.get('/robots.txt', (_req, res) => {
-        res.type('text/plain').send(`User-agent: *\nAllow: /llms.txt\nAllow: /api/v1/creations\nAllow: /api/v1/creations.md\nDisallow: /\nDisallow: /runs\nDisallow: /console\nDisallow: /auth/\nDisallow: /api/\n\n# The human site is OpenVibe.Exchange; the API stays here.\nSitemap: ${EXCHANGE}/sitemap.xml\n`);
-    });
+    app.get('/robots.txt', agentFiles.namedFile('text/plain; charset=utf-8', () => `User-agent: *\nAllow: /llms.txt\nAllow: /api/v1/creations\nAllow: /api/v1/creations.md\nDisallow: /\nDisallow: /runs\nDisallow: /console\nDisallow: /auth/\nDisallow: /api/\n\n# The human site is OpenVibe.Exchange; the API stays here.\nSitemap: ${EXCHANGE}/sitemap.xml\n`));
 
     // A browser asking for a page that is not here goes to the same path on Exchange: the human site moved, so a
     // stale link lands on the page of that name, and a page that never existed is Exchange's honest 404 (11-12: sending
     // every miss to the home was a soft 404 the release browser check failed on). An API or session path still answers
-    // as it did.
-    const MACHINE_PATH = /^\/(?:api|v1|internal|metrics|shared|release\.json|release-metrics|auth|console|runs|favicon\.ico|robots\.txt)(?:\/|$)/;
+    // as it did (the Gemini /v1beta and Exa /exa API paths included). HEAD is answered as GET is, so a link checker or crawler probing an old address sees the same move.
+    // Case-insensitive, as Express's own routing is: /API/v1/… reaches the API handlers, so a mixed-case miss is an API miss too.
+    const MACHINE_PATH = /^\/(?:api|v1|v1beta|exa|internal|metrics|shared|release\.json|release-metrics|auth|console|runs|favicon\.ico|robots\.txt)(?:\/|$)/i;
     app.use((req, res) => {
-        if (req.method === 'GET' && !MACHINE_PATH.test(req.path) && req.accepts(['application/json', 'text/html']) === 'text/html') {
+        if ((req.method === 'GET' || req.method === 'HEAD') && !MACHINE_PATH.test(req.path) && req.accepts(['application/json', 'text/html']) === 'text/html') {
             return res.redirect(301, `${EXCHANGE}${req.originalUrl.startsWith('/') ? req.originalUrl : '/'}`);
         }
         return http.sendProblem(res, 404, 'ai.not_found', { detail: `no route ${req.method} ${req.path}`, ctx: req.ov });

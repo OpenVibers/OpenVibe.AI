@@ -269,6 +269,8 @@ const workflows = [
                 returns: 'One to four images.',
                 access: { guest: false, signed_in: true, floor_18: false }, costs_coins: true,
                 start_url: 'https://openvibe.pics/',
+                artifact_type: 'image', destination: { product: 'pics', lands_as: 'shown' },
+                evidence: { status: 'verified', check: 'OpenVibe.AI test/provider-image.test.js' },
             },
         },
     },

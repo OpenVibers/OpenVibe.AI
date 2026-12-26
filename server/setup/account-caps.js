@@ -69,4 +69,26 @@ function accountCapControl(account, providers = [], controls = []) {
     };
 }
 
-module.exports = { accountCapControl, callAddress, hostMatches, hostOf };
+/** The answer when the providers or the saved endpoints could not be read: unknown, never "none" and never a provider. */
+const UNKNOWN = Object.freeze({
+    state: 'unknown',
+    providers: [],
+    note: 'AI could not read its providers, so it cannot say whether any AI spend cap covers it.',
+    message: 'AI could not read its providers, so it cannot say whether any spend cap in AI covers this account.',
+});
+
+/**
+ * Read the providers and the owner's saved endpoints, then say what AI can hold of the account's spend. The one reader
+ * of both the Setup account test (server/app.js) and the console's spend caps read (server/api/console-data.js), so the
+ * two never disagree. Either read failing answers unknown.
+ * @param account    a row of setup/hosts ACCOUNTS
+ * @param read       { listProviders: () => registry rows, listControls: () => provider_controls rows }
+ */
+async function readAccountCap(account, { listProviders, listControls }) {
+    const providers = await Promise.resolve().then(listProviders).catch(() => null);
+    const controls = providers ? await Promise.resolve().then(listControls).catch(() => null) : null;
+    if (!Array.isArray(providers) || !Array.isArray(controls)) return { ...UNKNOWN };
+    return accountCapControl(account, providers, controls);
+}
+
+module.exports = { accountCapControl, readAccountCap, callAddress, hostMatches, hostOf };

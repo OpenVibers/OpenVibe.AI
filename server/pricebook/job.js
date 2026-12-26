@@ -396,6 +396,8 @@ function createPriceBook({ db, registry, config = {}, clock = { now: () => Date.
 
     /** The pending changes, and the ones that are live. */
     const pending = (limit) => store.pending(limit);
+    const pendingCounts = (opts) => store.pendingCounts(opts);
+    const pendingProviders = () => store.pendingProviders();
     const live = (limit) => store.live(limit);
     const changes = (opts) => store.list(opts);
 
@@ -466,7 +468,7 @@ function createPriceBook({ db, registry, config = {}, clock = { now: () => Date.
         if (first) { clearTimeout(first); first = null; }
     }
 
-    return { runOnce, tick, due, start, stop, decide, pending, live, changes, propose, store, state, settings, threshold: limit, get last() { return last; } };
+    return { runOnce, tick, due, start, stop, decide, pending, pendingCounts, pendingProviders, live, changes, propose, store, state, settings, threshold: limit, get last() { return last; } };
 }
 
 module.exports = { createPriceBook, eligible, findPrice, catalogueSources, EPSILON, DEFAULT_THRESHOLD, WEEK_MS };

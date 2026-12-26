@@ -15,7 +15,7 @@ const crypto = require('crypto');
 const { boot, request, token, suite } = require('./helpers');
 const { lintSchema } = require('./lint-schema');
 const { GPU_HOSTS, SERVER_HOSTS, ACCOUNTS } = require('../server/setup/hosts');
-const { accountCapControl } = require('../server/setup/account-caps');
+const { accountCapControl, readAccountCap } = require('../server/setup/account-caps');
 const { createOwnerConfig } = require('../server/owner-config');
 
 const t = suite('setup-hosts');
@@ -303,6 +303,11 @@ t.test('an account\'s cap control follows the address the pool calls, the owner\
         assert.strictEqual(unread.body.ok, true, unread.text);
         assert.strictEqual(unread.body.cap_control.state, 'unknown', unread.text);
         assert.doesNotMatch(unread.body.message, /No cap control|AI sends its calls/);
+        // The one line the Setup panel shows still says the read failed: a green test alone is never read as covered,
+        // and it is the same note the console's spend caps read gives for the same failure (readAccountCap's unknown).
+        assert.match(unread.body.message, /in us-central1\. AI could not read its providers, so it cannot say whether any AI spend cap covers it\.$/, unread.text);
+        const consoleNote = (await readAccountCap(ACCOUNTS.find((a) => a.id === 'vertex'), { listProviders: async () => [], listControls: async () => { throw new Error('down'); } })).note;
+        assert.ok(unread.body.message.endsWith(` ${consoleNote}`), unread.text);
     } finally {
         h.db.prepare = prepare;
     }
@@ -322,6 +327,56 @@ t.test('an account\'s cap control matches only its own hosts', () => {
     assert.strictEqual(accountCapControl(vertex, [at('f', 'https://us-central1-aiplatform.googleapis.com./v1')]).state, 'provider', 'the trailing-dot name');
     assert.deepStrictEqual(accountCapControl(vertex, [at('b', 'https://aiplatform.googleapis.com/v1'), at('a', 'https://us-aiplatform.googleapis.com/v1')]).providers, ['a', 'b']);
     assert.match(accountCapControl(vertex, [at('b', 'https://aiplatform.googleapis.com/v1'), at('a', 'https://us-aiplatform.googleapis.com/v1')]).message, /through a, b\. A spend cap in AI holds only what those providers send/);
+});
+
+t.test('the Vertex row says only Test reads it, and the console spend caps read says the Setup test\'s cap line', async () => {
+    // Plan item 36: no provider adapter answers with the saved account, so the Setup row never claims Vertex answers.
+    const accounts = (await cfg(h, 'GET', '/internal/config/ai.accounts')).body.schema.properties;
+    for (const field of ['vertex.key', 'vertex.project', 'vertex.region']) {
+        const line = accounts[field]['x-owner-input'].unlocks;
+        assert.doesNotMatch(line, /Lets AI answer with Vertex AI models/, field);
+        assert.match(line, /Test checks that they work\. No AI provider answers with this account yet, so no spend cap in AI covers it\. Set any limit on the Google Cloud project\.$/, field);
+    }
+
+    // The console's spend caps read carries each account's cap line beside the provider caps, the same as its Setup test.
+    const usage = token('network', ['ai.usage.read']);
+    const view = async () => {
+        const res = await request(h.base, 'GET', '/api/v1/admin/console/owner-inference', { tok: usage });
+        assert.strictEqual(res.status, 200, res.text);
+        return res.body;
+    };
+    const setupTest = async () => (await cfg(h, 'POST', '/internal/config/ai.accounts/test/vertex.key')).body.cap_control;
+    let body = await view();
+    assert.deepStrictEqual(body.accounts.map((a) => a.id), ACCOUNTS.map((a) => a.id));
+    let vertex = body.accounts.find((a) => a.id === 'vertex');
+    assert.strictEqual(vertex.name, 'Vertex AI (Google Cloud)');
+    assert.strictEqual(vertex.cap_control.state, 'none');
+    assert.strictEqual(vertex.cap_control.note, 'No cap control in AI: no AI provider sends calls here, so no AI spend cap covers it.');
+    const none = await setupTest();
+    assert.strictEqual(vertex.cap_control.message, none.message, 'the console and the Setup test say the same line');
+    assert.ok(Array.isArray(body.caps) && Array.isArray(body.providers), 'the provider caps are still there beside it');
+
+    // A provider switched on at a Vertex address: both name it, and neither claims a cap.
+    await h.registry.upsertProvider({ key: 'vertex-chat', status: 'active' }, { actor: 'test', origin: 'admin' });
+    try {
+        vertex = (await view()).accounts.find((a) => a.id === 'vertex');
+        assert.strictEqual(vertex.cap_control.state, 'provider');
+        assert.deepStrictEqual(vertex.cap_control.providers, ['vertex-chat']);
+        assert.strictEqual(vertex.cap_control.message, (await setupTest()).message);
+        assert.doesNotMatch(vertex.cap_control.note, /No cap control/);
+    } finally {
+        await h.registry.upsertProvider({ key: 'vertex-chat', status: 'disabled' }, { actor: 'test', origin: 'admin' });
+    }
+    assert.strictEqual((await view()).accounts.find((a) => a.id === 'vertex').cap_control.state, 'none', 'switched off again');
+
+    // A read that fails is unknown, never "none": both reads, a throw and a non-list.
+    const row = ACCOUNTS.find((a) => a.id === 'vertex');
+    const fail = () => { throw new Error('down'); };
+    for (const read of [{ listProviders: fail, listControls: () => [] }, { listProviders: async () => [], listControls: async () => { throw new Error('down'); } }, { listProviders: async () => null, listControls: async () => [] }]) {
+        const cap = await readAccountCap(row, read);
+        assert.strictEqual(cap.state, 'unknown');
+        assert.doesNotMatch(cap.note + cap.message, /No cap control/);
+    }
 });
 
 t.test('the price table is public, cached, and every row says when it was read and where it came from', async () => {
