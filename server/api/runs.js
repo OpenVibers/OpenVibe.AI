@@ -142,7 +142,11 @@ function runsRouter({ choices = null, runs, registry, auth, config, log = consol
             const wait = Math.max(0, Math.min(Number(req.query.wait) || 0, config.runs.maxWaitMs));
             if (req.query.stream === '1') return await createAndStream(req, res, req.body || {}, wait || config.runs.maxWaitMs);
             await createAndRespond(req, res, req.body || {}, wait);
-        } catch (err) { if (!res.headersSent) sendError(res, err, req.ov, log); else if (!res.writableEnded) res.end(); }
+        } catch (err) {
+            // A request refused before its run has a receipt (server/runs.js): receipt_id in the problem, and in the header.
+            if (!res.headersSent && err && err.extra && err.extra.receipt_id) res.setHeader('X-OpenVibe-Receipt-Id', err.extra.receipt_id);
+            if (!res.headersSent) sendError(res, err, req.ov, log); else if (!res.writableEnded) res.end();
+        }
     });
 
     r.get('/api/v1/runs', read, async (req, res) => {
