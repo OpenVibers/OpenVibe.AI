@@ -1052,6 +1052,7 @@ mix vectors from different providers (re-embed when the provider changes).
 
 | Guarantee | Test |
 |---|---|
+| The floor's classifiers are openvibe-shared/text-policy's `ai` profile, the video analysis and description gate its `live` profile; each holds the shared invariants, and the floor refuses every `minor_sexual` one | `test/text-policy-shared.test.js` |
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
 | The rental check quotes only the listing's own words for a sign it reports, refuses a verdict other than allow or review, and is the catalogue's verified rental-check | `test/rental-check.test.js` |
 | Deals and Coupons drafts keep unknowns unknown: a price no given source is cited for is empty, an uncited code is left out, an expiry or price time that is not an ISO date is unknown, each said in gaps (before the model's own); a version whose step does not name the check (pinned, queued before, admin-edited) is checked too and never answered from the cache; the cached repeat carries the same checked draft; a caller without the capability or namespace is refused before any model call | `test/product-unknowns.test.js` |

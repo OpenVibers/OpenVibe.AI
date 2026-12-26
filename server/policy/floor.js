@@ -16,7 +16,7 @@
  * delivered with the finding on it for the caller's moderation (server/providers/index.js floorOnResult, 2026-11-15).
  *
  * The lines are decided by the house's own text classifiers, not by a third set of words written here
- * (server/policy/classifiers.js):
+ * (server/policy/classifiers.js, the `ai` profile of openvibe-shared/text-policy):
  *
  *   the first line   Live's rule (a child together with a bare body) and Vision's `classifyText` (`minor_sexual`)
  *   the second line  no house classifier has a word for consent, so narrow lists name it (unambiguous words alone;
