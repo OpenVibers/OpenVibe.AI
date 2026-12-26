@@ -24,14 +24,15 @@ const WORK = Object.freeze([
 // Two shared workflows serve everybody: only the sites' own use of them counts (the search index, the travel guide).
 const SHARED = Object.freeze({ 'ai.embed': ['search'], 'ai.summarize': ['tours'] });
 
-const sqlTime = (ms) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+// runs.created_at is the ISO text util.iso() writes: compared as text, and its first 13 letters are the UTC hour.
+const stamp = (ms) => new Date(ms).toISOString();
 const shown = (n) => (n >= MIN_SHOWN ? n : null);
 
 async function count(db, now) {
     const to = Math.floor(now / HOUR) * HOUR, from = to - 24 * HOUR;
     const rows = await db.prepare(`SELECT workflow_key, source_service, substr(created_at, 1, 13) AS hour, COUNT(*) AS n FROM runs
         WHERE workflow_key IN (${WORK.map(() => '?').join(', ')}) AND status = 'succeeded' AND created_at >= ? AND created_at < ?
-        GROUP BY 1, 2, 3`).all(...WORK, sqlTime(from), sqlTime(to));
+        GROUP BY 1, 2, 3`).all(...WORK, stamp(from), stamp(to));
     const work = new Map(), hours = new Map();
     for (const r of rows) {
         const only = SHARED[r.workflow_key];
@@ -50,7 +51,7 @@ async function count(db, now) {
         work: list.sort((a, b) => (b.n || 0) - (a.n || 0) || a.workflow.localeCompare(b.workflow)),
         by_hour: Array.from({ length: 24 }, (_, i) => {
             const at = from + i * HOUR;
-            return { hour: new Date(at).toISOString(), n: hours.get(sqlTime(at).slice(0, 13)) || 0 };
+            return { hour: new Date(at).toISOString(), n: hours.get(stamp(at).slice(0, 13)) || 0 };
         }),
     };
 }

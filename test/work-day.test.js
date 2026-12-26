@@ -8,12 +8,12 @@ const { count, WORK } = require('../server/work-day');
 
 const t = suite('work-day');
 const NOW = Date.parse('2026-12-26T21:15:00Z');
-const sql = (iso) => iso.replace('T', ' ').slice(0, 19);
+const { iso } = require('../server/util');
 let h, n = 0;
 const add = (workflow, at, times = 1, { status = 'succeeded', service = 'live' } = {}) => Promise.all(Array.from({ length: times }, () => h.db.prepare(`INSERT INTO runs
     (id, workflow_key, workflow_version, status, requester_type, requester_id, source_service, input, input_hash, output, created_at)
     VALUES (?, ?, 1, ?, 'service', 'svc:secret-requester', ?, '{"text":"a private prompt"}', 'x', '{"text":"a private answer"}', ?)`)
-    .run(`run_workday_${++n}`, workflow, status, service, sql(at))));
+    .run(`run_workday_${++n}`, workflow, status, service, iso(Date.parse(at)))));   // the text runs.js writes
 
 t.test('it counts the finished work of the last 24 completed hours, by workflow and by hour', async () => {
     h = await boot();
