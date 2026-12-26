@@ -85,7 +85,7 @@ function createAnthropicAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch,
         if (!res.ok) {
             let detail = text.slice(0, 300);
             try { const j = JSON.parse(text); detail = (j && j.error && (j.error.message || j.error.code)) || detail; } catch { /* keep the text */ }
-            throw new BatchProviderError(`the provider's batch API refused the request (${res.status}): ${detail}`, { code: 'batch.provider_refused', status: 502 });
+            throw new BatchProviderError(`the provider's batch API refused the request (${res.status}): ${detail}`, { code: 'batch.provider_refused', status: 502, upstreamStatus: res.status, retryAfter: res.headers?.get('Retry-After') });
         }
         if (raw) return text;
         try { return JSON.parse(text || '{}'); } catch { return {}; }
@@ -124,7 +124,7 @@ function createAnthropicAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch,
             if (!fileId) return '';
             if (/^https?:\/\//.test(fileId)) {
                 const res = await fetchImpl(fileId, { headers: { Accept: 'application/json', 'x-api-key': apiKey || '' }, signal: AbortSignal.timeout(timeoutMs) });
-                if (!res.ok) throw new BatchProviderError(`the provider's results file could not be read (${res.status})`, { code: 'batch.provider_refused', status: 502 });
+                if (!res.ok) throw new BatchProviderError(`the provider's results file could not be read (${res.status})`, { code: 'batch.provider_refused', status: 502, upstreamStatus: res.status, retryAfter: res.headers?.get('Retry-After') });
                 return res.text();
             }
             return call('GET', `/messages/batches/${encodeURIComponent(fileId)}`, { raw: true });

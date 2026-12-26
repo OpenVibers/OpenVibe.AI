@@ -95,8 +95,8 @@ function stubProvider() {
 }
 
 /** A booted service whose shared provider is the stub, with a price card for the model. */
-async function bootWith(stub, { env = {}, dir = undefined, priced = true } = {}) {
-    const h = await boot({ dir, env: { AI_BATCH_NATIVE_MAX_ITEMS: '2', AI_BATCH_NATIVE_MAX_AGE_MS: '60000', ...env } });
+async function bootWith(stub, { env = {}, dir = undefined, priced = true, clock = undefined } = {}) {
+    const h = await boot({ dir, clock, env: { AI_BATCH_NATIVE_MAX_ITEMS: '2', AI_BATCH_NATIVE_MAX_AGE_MS: '60000', ...env } });
     await trimProviders(h, ['shared', 'local', 'stub']);
     await h.registry.upsertProvider({ key: 'shared', base_url: `${stub.url}/v1`, auth_mode: 'none', provider_access: 'OWN_DEPLOYMENT' }, { actor: 'test' });
     if (priced) await h.registry.upsertModel({ provider_key: 'shared', model_key: MODEL, type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
@@ -431,7 +431,7 @@ t.test('cancelling a batch run while it is being sent says both outcomes: the pr
 
 t.test('a cancel made while the send fails: the run stays cancelled, is never sent again, and is not charged', async () => {
     const stub = await sharedStub();
-    const h = await bootShared(stub);
+    const h = await bootWith(stub); // this refusal opens a pause; other tests use a different worker
     try {
         const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
         assert.strictEqual(res.status, 202, res.text);
@@ -480,7 +480,8 @@ t.test('a cancel made during a send cut off by a restart: the run is never sent 
 
 t.test('a send that fails with no cancel gives the run back to the queue, and it is sent later', async () => {
     const stub = await sharedStub();
-    const h = await bootShared(stub);
+    let now = Date.now();
+    const h = await bootWith(stub, { clock: { now: () => now } });
     try {
         const res = await request(h.base, 'POST', '/api/v1/runs', { tok: tok(), body: body() });
         assert.strictEqual(res.status, 202, res.text);
@@ -489,7 +490,9 @@ t.test('a send that fails with no cancel gives the run back to the queue, and it
         assert.strictEqual((await h.batcher.submitOnce()).sent, 0);
         stub.state.refuseBatch = false;
         await ageGroup(h);
-        assert.strictEqual((await h.batcher.submitOnce()).sent, 1, 'it was sent on the next pass');
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 0, 'a transient refusal waits before sending again');
+        now += 64_000; // one-minute pause and its positive jitter, without sleeping
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1, 'it was sent on the next due pass');
         const item = await h.db.prepare('SELECT status, error_code FROM batch_queue WHERE run_id = ?').get(res.body.run.id);
         assert.strictEqual(item.status, 'submitted');
         assert.strictEqual(item.error_code, null);
