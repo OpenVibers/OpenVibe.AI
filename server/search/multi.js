@@ -249,7 +249,9 @@ function bounded(llm, policy, maxCostUsd) {
 /** The model, with who asked added to each call's context (the resale gate in server/providers reads it). */
 function withCaller(llm, caller) {
     if (!llm || !caller || !caller.requesterType) return llm;
-    const who = { requesterType: String(caller.requesterType), ...(caller.siteSession === true ? { siteSession: true } : {}) };
+    const who = { requesterType: String(caller.requesterType), ...(caller.siteSession === true ? { siteSession: true } : {}),
+        // Which service (never a person's or an app's id): the local model's per-service budget (server/budget/local-share.js).
+        ...(caller.requesterType === 'service' && caller.requesterId ? { requesterId: String(caller.requesterId) } : {}) };
     return {
         ...llm,
         call: (req = {}) => llm.call({ ...req, ctx: { ...(req.ctx || {}), ...who } }),

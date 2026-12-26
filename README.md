@@ -1035,6 +1035,23 @@ retry on the local model stops once the budget is spent, and a call is counted e
 When a person waits, a local offer the caller has no budget left for does not count as another model that can take
 the run, so a slow or timed-out model keeps its time and its retry.
 
+Every request after a call's first (the pool's retry, a Link machine asked again, then the host's own server) is
+decided just before it is sent, so none starts after the caller's time ran out. A ledger write that fails is kept and
+tried again with the next write and at shutdown; until it is written the view says `ledger: unwritten`. Each write is
+the window's whole settled time and never lowers the row, so a write that landed although its reply was lost is not
+counted twice when it is sent again. A service's search (`/v1/search`) counts its model steps as that service.
+
+The owner reads the same account in the owner console: `GET /api/v1/admin/console/local-model` (`ai.usage.read`, and
+only Exchange's service token naming the owner it verified in `X-OV-Role: owner` and `X-OV-Subject`; any other
+service, an app or Exchange without the owner gets 403 `local_model.owner_only`) answers `local_model` (`on` when
+either local model is set, `AI_LOCAL_LLM_URL` or `AI_LOCAL_LLM2_URL`), `local_models` (`local` and `local2`, each
+`on`/`off`), `budgets` (`on`/`off`), `ledger` (`off`, `read`, `memory`, `unreadable` or `unwritten`), `unwritten_seconds`, the current
+`window` (`seconds`, `started_at`, `ends_at`), `other_callers_budget_seconds` (the `*` budget), `counted_since` and,
+per caller (also each caller named in the budget before its first call), `calls`, `seconds` and `refused` since then,
+`window_seconds` (settled plus still held), `budget_seconds`, `left_seconds` and `state`: `no_budget`, `within`,
+`spent` (skipped on the local offer until the window turns) or `unchecked` (its time could not be read back, so it is
+refused). It reads the window's time back from `ai_local_model_usage` first, so a restart does not show zero.
+
 Local embeddings are off unless `AI_LOCAL_EMBED_MODEL` names an embedding model the server at `AI_LOCAL_LLM_URL`
 answers at `/embeddings`. Then `local` advertises `embed`, the model is registered as an `embedding` model, and
 `default.embedding` (a capability pool) offers it beside the shared provider's `AI_EMBEDDING_MODEL`; `local` is
@@ -1082,7 +1099,8 @@ mix vectors from different providers (re-embed when the provider changes).
 | Tier budgets: enforced per subject and per project and reset per window, two concurrent runs never both take the last unit, the free allowance's numbers unchanged on the Valkey store, one reading per accounted run from govern's `onUsage`, Valkey unreachable (paid 503, free admitted), off by default | `test/govern-tiers.test.js` |
 | The cache never crosses requester, actor, target or attribution scope | `test/cache.test.js` |
 | Queue caps: one caller cannot fill the run queue (per-caller and global 429 `queue.full` + Retry-After) | `test/queue.test.js` |
-| The shared local model: each caller's time and calls on `/metrics`, a caller over `AI_LOCAL_LLM_CALLER_BUDGETS` skipped on it while others are served, decided at the claim (a queued hand-off in either order, a spare lane, a running sibling), windows split at their boundary, the ledger kept across a restart, calls counted per request sent (none for a refusal before sending, one per retry), a timed-out model keeps its retry when only an over-budget local offer follows, off by default | `test/local-share.test.js` |
+| The shared local model: each caller's time and calls on `/metrics`, a caller over `AI_LOCAL_LLM_CALLER_BUDGETS` skipped on it while others are served, decided at the claim (a queued hand-off in either order, a spare lane, a running sibling), windows split at their boundary, the ledger kept across a restart, calls counted per request sent (none for a refusal before sending, one per retry, one per Link machine re-ask), no retry or re-ask sent after the budget ran out, a failed ledger write kept and written again, a lost write reply not counted twice, a service's search steps counted as that service, a timed-out model keeps its retry when only an over-budget local offer follows, off by default | `test/local-share.test.js` |
+| The console's view of the shared local model: per caller calls, seconds, refusals, this window against its budget, left and state (`within`, `spent`, `unchecked`, `no_budget`), named callers before their first call, a restart read back, people never by id, budgets off, only the second local model set, behind the real token check (the owner through Exchange only) | `test/console-local-model.test.js` |
 | Idempotency, cancel (running and queued), retry, async polling, audit rows, restart recovery, no raw prompts or inline images kept | `test/runs.test.js` |
 | Media fetched only from allow-listed https OpenVibe hosts; DNS answers and every redirect hop re-checked (a public hop never reaches internal Media); size caps | `test/ssrf.test.js` |
 | The shared compiled-schema cache (caller-supplied schemas) is an LRU bounded by count and bytes, in Ajv too | `test/schemas.test.js` |
@@ -1214,6 +1232,6 @@ The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, pro
 
 <!-- versions:start -->
 - openvibe-contracts: v0.507.0
-- openvibe-sdk: v0.250.0
+- openvibe-sdk: v0.254.0
 - openvibe-shared: v4.532.0
 <!-- versions:end -->

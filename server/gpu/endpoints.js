@@ -94,8 +94,39 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         return gpus && typeof gpus.config === 'function' ? gpus.config() : { enabled: false, reason: 'no Vast.ai or RunPod API key', idle_minutes: 10, max_runtime_minutes: 720, vast_key: '', runpod_key: '' };
     }
 
-    /** The public status the Exchange page reads: on, or off with a plain sentence. */
-    function status() {
+    // Billing's price book is the authority on margins (12-08): no person can be charged a GPU margin above its ai.gpu
+    // row, so the status never shows one. Calls that arrive together share one read.
+    let bookRead = null;
+    function bookMargin() {
+        // No Billing set up: bound() answers null without asking anyone, so nothing was checked and the status says so.
+        if (!priceBook || typeof priceBook.bound !== 'function' || !priceBook.configured) return Promise.resolve({ top: null, checked: false });
+        if (!bookRead) {
+            bookRead = Promise.resolve()
+                .then(() => priceBook.bound('ai.gpu'))
+                .then((top) => ({ top, checked: true }), (err) => {
+                    log.warn && log.warn(`[own-endpoints] the GPU margin shown could not be checked against Billing's price book: ${err && err.message}`);
+                    return { top: null, checked: false };
+                })
+                .finally(() => { bookRead = null; });
+        }
+        return bookRead;
+    }
+
+    /** The public status the Exchange page reads: on, or off with a plain sentence, and the GPU margin shown. */
+    async function status() {
+        const book = await bookMargin();
+        // The setting is read after the book, so a change made while Billing answered is the one shown.
+        const st = baseStatus();
+        let markup = Math.max(0, Math.min(100, Math.trunc(Number(gpuConfig().markup_percent) || 0)));
+        const top = book.top == null ? NaN : Number(book.top);
+        if (Number.isFinite(top) && top >= 0 && top < markup) markup = Math.max(0, Math.trunc(top));
+        // markup_checked false: no Billing is set up, or its price list could not be read, so the margin is the setting,
+        // not checked.
+        return { ...st, markup_percent: markup, markup_checked: book.checked };
+    }
+
+    /** On, or off with a plain sentence (no margin: only status() shows one, checked against the book). */
+    function baseStatus() {
         const cfg = gpuConfig();
         const billing = Boolean(manager());
         const reasons = [];
@@ -121,7 +152,6 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
                 gpu_names: (m.requirements && m.requirements.gpu_names) || [],
             })),
             idle_minutes: cfg.idle_minutes,
-            markup_percent: Math.max(0, Math.min(100, Math.trunc(Number(cfg.markup_percent) || 0))),
             max_idle_minutes: MAX_IDLE_MINUTES,
             max_runtime_minutes: Math.min(cfg.max_runtime_minutes || MAX_RUNTIME_MINUTES, MAX_RUNTIME_MINUTES),
             public_base: publicBase(),
@@ -245,7 +275,7 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
 
     /** Validate what a person asked for and write the request row. The reconciler starts it. */
     async function create({ subject, body = {} }) {
-        const st = status();
+        const st = baseStatus();
         if (!st.enabled) throw new AiError(409, 'own_endpoint.off', st.reason || 'Your own endpoint is off.');
         const cfg = gpuConfig();
         const strategy = body.strategy || cfg.strategy || 'cheapest';
@@ -305,21 +335,22 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
             locked = await mgr.lockedMargin({ type: 'user', id: row.subject }, 'ai.gpu').catch(() => null);
             if (locked != null && locked < markup) markup = Math.max(0, Math.trunc(locked));
         }
-        // Their prices could not be read (or name no GPU margin): the hold still never goes above the book's ai.gpu
-        // margin (the one in force, or the last one read when Billing's list fails now), so a setting left above the
-        // book is not charged. No book row: the setting. No book ever read: nothing is held and nothing rented, since
-        // no one confirmed the margin.
-        if (markup > 0 && locked == null && priceBook && typeof priceBook.bound === 'function') {
-            let top;
+        // The book's ai.gpu margin (the one in force, or the last one read when Billing's list fails now) is the top for
+        // everyone, the same one status() shows, so no rent is charged above the margin on the page. No book row: the
+        // setting. No book ever read and no locked margin either: nothing is held and nothing rented, since no one
+        // confirmed the margin.
+        if (markup > 0 && priceBook && typeof priceBook.bound === 'function') {
+            let top = null;
             try {
                 top = await priceBook.bound('ai.gpu');
             } catch (err) {
                 log.warn && log.warn(`[own-endpoints] ${row.id}: the GPU margin could not be checked against Billing's price book: ${err && err.message}`);
-                throw new AiError(503, 'billing.unavailable', 'Your prices could not be read from Billing, so nothing was held and no GPU was rented. Try again in a minute.');
+                if (locked == null) throw new AiError(503, 'billing.unavailable', 'Your prices could not be read from Billing, so nothing was held and no GPU was rented. Try again in a minute.');
             }
-            if (top != null && top >= 0 && top < markup) {
-                log.warn && log.warn(`[own-endpoints] ${row.id}: the GPU margin ${markup} % is above the price book's ${top} %; the hold uses ${Math.trunc(top)} %`);
-                markup = Math.max(0, Math.trunc(top));
+            const n = top == null ? NaN : Number(top);
+            if (Number.isFinite(n) && n >= 0 && n < markup) {
+                log.warn && log.warn(`[own-endpoints] ${row.id}: the GPU margin ${markup} % is above the price book's ${n} %; the hold uses ${Math.trunc(n)} %`);
+                markup = Math.max(0, Math.trunc(n));
             }
         }
         const costHourly = hourly;
@@ -667,7 +698,7 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         return { status: res.status, contentType: res.headers.get('content-type') || 'application/json', body: res.body };
     }
 
-    return { status, create, list, get, stop, tick, specFor, ready, afterDestroy, forward, describe, settle, settledLater, preview: (key, options) => gpus.preview(key, options) };
+    return { status, baseStatus, create, list, get, stop, tick, specFor, ready, afterDestroy, forward, describe, settle, settledLater, preview: (key, options) => gpus.preview(key, options) };
 }
 
 module.exports = { createOwnEndpoints, MAX_ACTIVE, MAX_IDLE_MINUTES, MAX_RUNTIME_MINUTES, BILLING_OFF, plainGpuReason, reasonText };

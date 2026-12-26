@@ -3289,13 +3289,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     delete result.measuredUsage;
                     if (ctx.logRequest && !physicalOffer) ctx.logRequest({ ...base, ...earlier, status: 'error', latency_ms: 0, error: 'cut off before any answer; asked again with more room' });
                 };
+                // Each request to the local model is decided here, with no await before it is sent: the first is the
+                // claim's, a retry only while the caller's budget lasts (it may have run out during the wait before it).
+                // The adapter asks the same before it sends again on its own (a Link machine, then the host's server).
+                // A capped (physical) attempt is never sent to a local model (refused just below), so it sends nothing.
+                if (localTicket && !physicalOffer) {
+                    if (!localShare.send(localTicket)) break;
+                    callReq = { ...callReq, sendAgain: () => localShare.send(localTicket) };
+                }
                 try {
                     if (physicalOffer && (p.kind !== 'openai' || local || a.machine))
                         throw new AiError(402, 'billing.physical_rate_unavailable', 'this transport has no bounded physical tariff');
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
                     if (!physicalOffer && p.kind !== 'stub') statFor(c.provider).calls++;   // stub counts its own calls
-                    localShare.dispatched(localTicket);   // a call is a request sent to the model, each retry its own
                     // BA1: a Flex attempt for a caller that waits gets only the part of the wait it may use, so a
                     // too-slow tier gives way to the standard one in time (ctx.flexBudgetMs, server/runs.js).
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
@@ -3468,7 +3475,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     }
                     // A person who waits is not kept on a model that just timed out: the next one answers instead of a retry.
                     if (err && err.code === 'provider.timeout' && (err.firstAnswerCut || await anotherCanAnswer(i))) break;
-                    // A retry on the local model is more of the caller's budget: not once it is spent.
+                    // A retry on the local model is more of the caller's budget: not once it is spent (and again before it is sent).
                     if (attempt < retries && !insufficientBalance(err) && retryable(err) && !(operation === 'image' && err.code === 'provider.timeout') && localShare.within(localTicket)) { attempt += 1; await sleep(config.retryDelayMs + Math.floor(Math.random() * Math.min(700, config.retryDelayMs)), ctx.signal).catch(() => {}); continue; }
                     break;
                 }
@@ -3543,7 +3550,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return a && typeof a.refuses === 'function' ? a.refuses(operation, req) || null : null;
     }
 
-    return { adapter, refuses, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot };
+    return { adapter, refuses, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot, localShareReport: localShare.report, flushLocalShare: localShare.flush };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

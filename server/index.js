@@ -211,7 +211,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // Billing hold before it starts and the exact seconds settled when it stops. It is off until the owner has
     // a GPU key and a monthly cap AND Balance billing is on; the public status says which one is missing.
     const ownEndpoints = require('./gpu/endpoints').createOwnEndpoints({ db, gpus, credits: creditsRef, config, clock, fetchImpl, log,
-        // Billing's public price list: the GPU hold's top margin when a person's own prices cannot be read.
+        // Billing's public price list: the most GPU margin the own-endpoints status may show and a rent's hold may take.
         priceBook: require('./price-book').createPriceBook({ billingUrl: config.credits && config.credits.billingUrl, fetchImpl, clock, log }) });
     gpus.attachEndpoints(ownEndpoints);
     settledListeners.push((row, answer) => ownEndpoints.settledLater(row, answer));
@@ -448,6 +448,9 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
             }));
         }
         await attempt(() => runs.drain());
+        // The shared local model's budget ledger: settled time a failed write kept is tried once more, and still
+        // unwritten it is reported here rather than lost silently (a restart would not count it).
+        await attempt(() => (typeof pool.flushLocalShare === 'function' ? pool.flushLocalShare() : null));
         await attempt(() => require('./events').stop());   // after the runs: their last ai.run.* rows are queued first
         await attempt(() => require('./usage-samples').stop());   // the readings the runs queued get one last send; unsent rows wait for the next start
         await attempt(async () => {
