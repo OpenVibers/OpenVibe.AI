@@ -360,12 +360,16 @@ for (const kind of ['image','text','code','vision']) {
   const per=price=>kind==='image'?price/100:price*2/1000;
   const view=sheet=>Object.fromEntries(sheet.options.openvibe.map(o=>[o.model,o.price_estimate_usd]));
   const table={};
-  for(const [label,poolAccess,displayAccess] of [
+  // OpenRouter is a gateway: its access is per model (plan 37), so each fixture row carries its own evidence, and the
+  // last case shows that without it neither OpenRouter offer is priced, whatever the record's agreement says.
+  const evidence={source:'https://example.com/terms/offer-fixture',checked:'2026-12-01'};
+  for(const [label,poolAccess,displayAccess,proven=true] of [
    ['missing display record',yes,null],
    ['unverified display record',yes,no],
    ['unverified pool with verified display',no,yes],
    ['unknown pool with verified display',undefined,yes],
    ['both verified',yes,own],
+   ['both verified, no model evidence',yes,own,false],
   ]){
    const providers=[provider('shared',poolAccess,{provider_name:'openrouter'}),provider('own-fixture',own)];
    if(displayAccess) providers.push(provider('openrouter',displayAccess));
@@ -373,7 +377,7 @@ for (const kind of ['image','text','code','vision']) {
    if(displayAccess) costs.push(['openrouter','paired',3],['openrouter','label-only',3]);
    const prices=new Map(costs.map(([source,model,price])=>[source+'/'+key(model),price]));
    const rows=costs.map(([provider_key,model,price])=>({provider_key,model_key:key(model),status:'active',type,
-    metadata:{price_per_image_usd:price/100},supports:{},cost:{}}));
+    metadata:{price_per_image_usd:price/100,...(proven?{access_evidence:evidence}:{})},supports:{},cost:{}}));
    const registry={...h.registry,listProviders:async()=>providers,listModels:async()=>rows};
    const rateCardsFor=async(source,model)=>{
     const price=prices.get(source+'/'+model);
@@ -385,7 +389,7 @@ for (const kind of ['image','text','code','vision']) {
    const raw=await catalog.models({kind:kind==='image'?'image':'chat'});
    const paired=raw.models.find(m=>m.canonical===key('paired')).offers;
    assert.deepEqual(paired.map(o=>[o.provider,o.access]),[
-    ['openrouter',poolAccess||no],...(displayAccess?[['openrouter',displayAccess]]:[]),
+    ['openrouter',proven?poolAccess||no:no],...(displayAccess?[['openrouter',proven?displayAccess:no]]:[]),
    ],'the exact catalog keeps access distinct on offers with an identical public label');
    assert(paired.every(o=>!Object.hasOwn(o,'provider_key')),'do not expose the private registry key');
 
@@ -407,6 +411,7 @@ for (const kind of ['image','text','code','vision']) {
    'unverified pool with verified display':[labelOnly,per(3),per(3)],
    'unknown pool with verified display':[labelOnly,per(3),per(3)],
    'both verified':[{...pooled,[key('label-only')]:per(3)},per(1),per(1)],
+   'both verified, no model evidence':[ownOnly,per(4),per(4)],
   });
  });
 }

@@ -176,7 +176,7 @@ const isLocalProvider = (p) => p.kind === 'whisper' || Boolean(p.metadata && p.m
  * unverified providers that a chat run never dispatches to).
  */
 function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstParty = false, named = false }) {
-    const { managedAccessAllowed, artifactOf } = require('../providers/model-catalog');
+    const { managedOfferAllowed, artifactOf } = require('../providers/model-catalog');
     const { canonicalOf } = require('./catalog');
     const dynamic = DYNAMIC.includes(model);
     const out = [];
@@ -188,7 +188,8 @@ function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstPart
         // not resale, as accessOffered says for the native routes (12-11: Blog's covers through this compatible route
         // were refused every image offer, "No requested model is available"; Codex's terms review of the image hosts
         // found them RESTRICTED: first-party use only). An outside caller still gets only what the network may resell.
-        if ((!firstParty && !managedAccessAllowed(provider)) || provider.metadata?.hidden || provider.metadata?.synthetic) continue;
+        // A gateway's agreement is not every model's (plan 37): its model is resold only with its own access evidence.
+        if ((!firstParty && !managedOfferAllowed(provider, row)) || provider.metadata?.hidden || provider.metadata?.synthetic) continue;
         if (isPrivateAlias(model) && !isLocalProvider(provider)) continue;
         // A listed id routes in every form the lists show it (12-07: /v1/models listed gemini/gemma-4-26b-a4b-it, the
         // provider's own key and model, and asking for it answered 404 because only the canonical id matched).

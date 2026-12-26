@@ -61,6 +61,67 @@ const managedAccessAllowed = (provider) => MANAGED_ACCESS.includes(accessOf(prov
 // pooled providers. A display label cannot re-establish that deployment's entitlement.
 const managedCatalogOfferAllowed = (offer) => MANAGED_ACCESS.includes(offer?.access);
 
+/**
+ * A gateway's access is not catalog-wide (plan 37, provider-access-terms-1213.md:12): OpenRouter resells other
+ * companies' models, each under its own upstream terms, and Cloudflare serves Workers AI and third-party models
+ * under per-model terms. A provider record with metadata.access_per_model on (any value but an explicit off) is read the same way. An agreement
+ * with the gateway lets the network resell only the models that carry their own evidence.
+ */
+const GATEWAYS = new Set(['openrouter', 'cloudflare']);
+// The gateway is who the record calls, not what the record is named: the seeded `shared` record with
+// AI_PROVIDER=openrouter, or a record under another key whose base URL is OpenRouter's or Cloudflare's, is that gateway.
+const GATEWAY_HOSTS = /(^|\.)(openrouter\.ai|cloudflare\.com)$/i;
+// The host the adapter reaches, in one spelling: DNS reads `openrouter.ai.` (the fully qualified name, also
+// `openrouter.ai%2E`) as openrouter.ai, and the adapter fetches the stored base_url verbatim (12-26 review: a trailing
+// dot resold OpenRouter's whole list with no evidence). A base_url nobody can read says nothing about who it calls, so
+// it is no proof the record is not a gateway (null: treated as one).
+function gatewayHost(url) {
+    if (url == null || String(url).trim() === '') return false;
+    let host;
+    try { host = new URL(String(url)).hostname.toLowerCase().replace(/\.+$/, ''); } catch { return null; }
+    return host ? GATEWAY_HOSTS.test(host) : null;
+}
+// metadata.access_per_model is on unless it plainly says off: a JSON string "true" (or 1, "yes") written by a form or a
+// seed is the same assertion as true, and reading it as off would resell every model of the record (12-26 review).
+const OFF = new Set(['', 'false', '0', 'no', 'off']);
+function perModelFlag(value) {
+    if (value === undefined || value === null || value === false || value === 0) return false;
+    if (typeof value === 'string') return !OFF.has(value.trim().toLowerCase());
+    return true;
+}
+const perModelAccess = (provider) => Boolean(provider) && (GATEWAYS.has(provider.key) || GATEWAYS.has(provider.kind)
+    || perModelFlag(provider.metadata && provider.metadata.access_per_model)
+    || gatewayHost(provider.base_url) !== false
+    || GATEWAYS.has((require('./upstream').upstreamOf(provider) || {}).key));
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+/**
+ * The evidence one model row carries for its own access (metadata.access_evidence: { source, checked }): an https page
+ * that says this model may be resold through this route, and the day it was read. Anything else is no evidence.
+ */
+function accessEvidenceOf(row, now = Date.now()) {
+    const e = row && row.metadata && row.metadata.access_evidence;
+    if (!e || typeof e !== 'object') return null;
+    let url;
+    try { url = new URL(String(e.source || '')); } catch { return null; }
+    if (url.protocol !== 'https:' || !DAY.test(String(e.checked || ''))) return null;
+    const at = Date.parse(`${e.checked}T00:00:00Z`);
+    // A day that does not exist (2026-02-30) is not a day anybody read the page.
+    if (!Number.isFinite(at) || new Date(at).toISOString().slice(0, 10) !== String(e.checked) || at > now) return null;
+    return { source: url.href, checked: String(e.checked) };
+}
+/** The access of one offer: the provider's, except a gateway model without its own evidence stays UNVERIFIED. */
+function offerAccessOf(provider, row, now = Date.now()) {
+    const access = accessOf(provider);
+    if (!MANAGED_ACCESS.includes(access) || !perModelAccess(provider)) return access;
+    return accessEvidenceOf(row, now) ? access : 'UNVERIFIED';
+}
+const managedOfferAllowed = (provider, row, now = Date.now()) => MANAGED_ACCESS.includes(offerAccessOf(provider, row, now));
+/** Why an offer is out of managed routing, in the explain's words. */
+function accessReason(provider, row, now = Date.now()) {
+    const access = offerAccessOf(provider, row, now);
+    return access !== accessOf(provider) ? `provider_access ${access} (a ${provider.key} model needs its own access evidence)` : `provider_access ${access}`;
+}
+
 /** The artifact an exact id names, from a model row's metadata (or its own metadata.id). Null when unknown. */
 function artifactOf(row, provider) {
     const meta = (row && row.metadata) || {};
@@ -135,7 +196,7 @@ function availabilityOf(row, provider) {
     // Managed routing (every API caller: an Exchange key, an app, a person paying from their allowance) runs only on
     // offers the network may resell (OWN_DEPLOYMENT, AUTHORIZED_WHOLESALE). A model listed as available from an
     // UNVERIFIED provider answered 404 ai.model_not_found when asked for (12-07: 867 listed, 2 answered).
-    if (!managedAccessAllowed(provider)) return 'unavailable';
+    if (!managedOfferAllowed(provider, row)) return 'unavailable';
     return 'available';
 }
 
@@ -335,5 +396,5 @@ const isPrivateAlias = (model) => typeof model === 'string' && model.trim().toLo
 
 module.exports = { markupOf,
     ACCESS, MANAGED_ACCESS, ALIASES, EXACT_ID, FEATURE_KEYS, isPrivateAlias,
-    accessOf, managedAccessAllowed, managedCatalogOfferAllowed, artifactOf, entryOf, entries, exactOffers, select, facts, disclosureOf, retailRate, kindOf, featuresOf,
+    accessOf, managedAccessAllowed, managedCatalogOfferAllowed, perModelAccess, accessEvidenceOf, offerAccessOf, managedOfferAllowed, accessReason, artifactOf, entryOf, entries, exactOffers, select, facts, disclosureOf, retailRate, kindOf, featuresOf,
 };
