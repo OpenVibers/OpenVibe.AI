@@ -10,7 +10,7 @@ const contractsLib = require('openvibe-contracts');
 const assert = require('assert');
 const crypto = require('crypto');
 const http = require('http');
-const { boot, request, token, suite, ALL, privateKey, ISSUER, trimProviders, resetTables } = require('./helpers');
+const { boot, request, token, suite, ALL, privateKey, ISSUER, trimProviders, resetTables, seamServer } = require('./helpers');
 
 const t = suite('credits-run');
 const service = token('live', ALL);
@@ -698,6 +698,73 @@ t.test('the charge carries the provider\'s margin, and the supply cost is the pr
         const supply = Number(settle.body.supply_cost_nano_usd);
         assert.ok(Math.abs(supply - own * 1000) <= 2, `the supply cost is the provider's own price (${supply} vs ${own * 1000})`);
     } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+// A Gemini call cut off before any answer is asked again with more room; when another model answers the second call, each
+// call is priced at its own model, and the supply cost Billing books is each one's own price, not the answering model's.
+t.test('receipt-parity: a retry answered by another model carries each call\'s own amount on the run, receipt and Report record, and settles each call at its own supply cost', async () => {
+    const billing = await fakeBilling();
+    const ran = 'gemini-3.8-flash';
+    const cutOff = { modelVersion: ran, candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }], usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 0, thoughtsTokenCount: 4 } };
+    const answer = { modelVersion: 'gemini-3-flash', candidates: [{ content: { parts: [{ text: 'what it costs' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 5, thoughtsTokenCount: 2 } };
+    const script = [cutOff, answer];
+    const seam = await seamServer(() => script.shift() || { status: 500, body: { error: { message: 'unscripted' } } });
+    // The Report record is an outbox row only while publishing is on: an unreachable Events keeps it there.
+    const saved = { url: process.env.EVENTS_URL, secret: process.env.OV_OAUTH_CLIENT_SECRET };
+    process.env.EVENTS_URL = 'http://127.0.0.1:9';
+    process.env.OV_OAUTH_CLIENT_SECRET = 'test-secret';
+    const h = await freshBootWith(billing);
+    try {
+        const made = await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
+            key: 'gem', kind: 'openai', base_url: seam.url, auth_mode: 'none', default_model: 'gemini-3-flash', capabilities: ['chat', 'generate'],
+            provider_access: 'OWN_DEPLOYMENT', billing_profile: 'metered' } });
+        assert.ok(made.status < 300, made.text);
+        // The registry's API does not offer the native kind; a stored row is how the pool builds that adapter.
+        await h.db.prepare("UPDATE providers SET kind = 'gemini' WHERE key = 'gem'").run();
+        await h.registry.upsertModel({ provider_key: 'gem', model_key: 'gemini-3-flash', type: 'chat', status: 'active',
+            cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' }, metadata: { rate_version: 'retail-1' } }, { actor: 'test' });
+        // The model that ran the cut-off call: its own price is the route model's, the owner's override charges four times it.
+        await h.registry.upsertModel({ provider_key: 'gem', model_key: ran, type: 'chat', status: 'active',
+            cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' },
+            metadata: { rate_version: 'retail-1', owner_override: { cost: { in_per_mtok: 4, out_per_mtok: 8 } } } }, { actor: 'test' });
+        const route = await request(h.base, 'POST', '/api/v1/routes/default.chat/versions', { tok: service, body: {
+            primary: { provider: 'gem', model: 'gemini-3-flash' }, fallbacks: [], timeout_ms: 5000 } });
+        assert.ok(route.status < 300, route.text);
+        const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: userToken('openvibe.ai'), body: {
+            workflow: 'ai.generate', input: { prompt: 'what does this cost me' } } });
+        assert.ok(r.status < 300, r.text);
+        assert.strictEqual(r.body.run.status, 'succeeded', JSON.stringify(r.body.run.error));
+        assert.strictEqual(script.length, 0, 'both calls were made');
+        const rows = await h.db.prepare("SELECT status, model_key, cost_usd FROM requests WHERE run_id = ? AND status <> 'skipped' ORDER BY seq").all(r.body.run.id);
+        // 31 input and 4 thought tokens at the override's $4/$8 a million; 31 input and 7 output at $1/$2.
+        assert.deepStrictEqual(rows.map((x) => [x.status, x.model_key, Math.round(x.cost_usd * 1e9)]), [['error', ran, 156000], ['ok', 'gemini-3-flash', 45000]]);
+        const settles = billing.calls.filter((c) => /\/settle$/.test(c.path));
+        assert.strictEqual(settles.length, 1);
+        // Supply: the cut-off call at its own $1/$2 (39,000 nano-USD) and the answer at $1/$2 (45,000), not the 201,000 charged.
+        assert.ok(Math.abs(Number(settles[0].body.supply_cost_nano_usd) - 84000) <= 2, `supply ${settles[0].body.supply_cost_nano_usd}`);
+        // The customer's amount is the same everywhere: the run, its receipt and the Report record (ai.call.recorded)
+        // carry each measured call at the price it was charged, 156,000 + 45,000 nano-USD, never the whole usage at
+        // the answering model's price (84,000) and never the supply cost.
+        const run = await h.db.prepare('SELECT cost_usd FROM runs WHERE id = ?').get(r.body.run.id);
+        assert.strictEqual(Math.round(Number(run.cost_usd) * 1e9), 201000);
+        const receipt = await h.db.prepare('SELECT body FROM ai_receipts WHERE run_id = ?').get(r.body.run.id);
+        assert.ok(receipt, 'the run has its receipt');
+        const body = typeof receipt.body === 'string' ? JSON.parse(receipt.body) : receipt.body;
+        assert.strictEqual(Math.round(Number(body.cost_usd) * 1e9), 201000);
+        const recorded = (await h.db.prepare("SELECT envelope FROM event_outbox WHERE envelope->>'event_type' = 'ai.call.recorded'").all())
+            .map((x) => (typeof x.envelope === 'string' ? JSON.parse(x.envelope) : x.envelope).payload)
+            .filter((x) => x.run_id === r.body.run.id);
+        assert.strictEqual(recorded.length, 1);
+        assert.deepStrictEqual([Math.round(recorded[0].list_cost_usd * 1e9), Math.round(recorded[0].charged_usd * 1e9)], [201000, 201000],
+            JSON.stringify(recorded[0]));
+        assert.deepStrictEqual([recorded[0].input, recorded[0].output, recorded[0].reasoning], [62, 5, 6]);
+    } finally {
+        await h.stop(); await seam.close(); await billing.close();
+        for (const [k, v] of [['EVENTS_URL', saved.url], ['OV_OAUTH_CLIENT_SECRET', saved.secret]]) {
+            if (v === undefined) delete process.env[k]; else process.env[k] = v;
+        }
+    }
 });
 
 t.test('a person whose price is locked lower is charged their locked margin (Billing\'s price book, 12-08)', async () => {

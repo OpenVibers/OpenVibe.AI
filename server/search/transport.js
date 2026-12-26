@@ -3,6 +3,14 @@ const { guardedFetch } = require('../providers/guarded-fetch');
 const { safeLookup } = require('../fetcher');
 const net = require('node:net');
 
+/** An error answer's own code ({ error: { code } } or { code }) when it is a bare code, else null. Never its text. */
+async function errorCodeOf(r) {
+    try {
+        const body = typeof r.json === 'function' ? await r.json() : null;
+        const code = body && typeof body === 'object' ? (body.error && typeof body.error === 'object' ? body.error.code : body.code) : null;
+        return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : null;
+    } catch { return null; }
+}
 function requestFor(hosts, fetchImpl = guardedFetch) {
     return async (input, init = {}) => {
         const url = new URL(String(input));
@@ -13,8 +21,11 @@ function requestFor(hosts, fetchImpl = guardedFetch) {
             ...init, redirect: 'error', signal: AbortSignal.timeout(15000),
             headers: { accept: 'application/json', 'user-agent': 'OpenVibe.Exchange/1.0 (https://openvibe.exchange)', ...init.headers },
         });
-        // Never include an upstream error or URL: some providers put keys in the query string.
-        if (!r.ok) throw Object.assign(new Error('Search engine unavailable'), { unbilled: true });
+        // Never include an upstream error or URL: some providers put keys in the query string. The status is kept
+        // (upstreamStatus), and the answer's own error code when it is a bare code (upstreamCode, never its message),
+        // so the provider refusing the key can be told apart: a 401 or 403, or a code such as Brave's 422
+        // SUBSCRIPTION_TOKEN_INVALID.
+        if (!r.ok) throw Object.assign(new Error('Search engine unavailable'), { unbilled: true, upstreamStatus: r.status, upstreamCode: await errorCodeOf(r) });
         const body = await r.json();
         if (body.error || body.code && body.code !== 200) throw new Error('Search engine refused the request');
         return body;

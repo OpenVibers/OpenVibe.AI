@@ -269,4 +269,22 @@ async function resolveRequest({ presets, principal, body = {} } = {}) {
     return { name: resolved ? resolved.name : (name || 'request'), scope, policy };
 }
 
-module.exports = { createPresets, normalizePolicy, checkName, ownersOf, resolveRequest, BUILTINS, builtinNames, isBuiltin, NAME_RE, OBJECTIVES, FLOORS, DATA_POLICIES, REGIONS, PRESET_MODEL_PREFIX, DEFAULT_PRESET };
+/** Caller data policies, strictest first. */
+const CALLER_DATA_POLICIES = ['private', 'anonymized', 'community'];
+/**
+ * The caller's own data policy (2026-11-10) laid over a preset's rules: private means a person's private data, so no
+ * offer that trains on or retains a prompt may answer it; anonymized (or community) marks work that is not sensitive.
+ * The run (runs.js) and the routing preview both keep it this way. An absent one leaves the policy as it is.
+ * `keyDefault` says the policy is a developer key's saved default preset (#1145): that one is the floor its owner set,
+ * so the request may ask for stricter, never for less, and a weaker ask leaves the policy as it is.
+ */
+function withCallerDataPolicy(policy, asked, { keyDefault = false } = {}) {
+    if (asked == null) return policy;
+    const wanted = String(asked).trim().toLowerCase();
+    if (!CALLER_DATA_POLICIES.includes(wanted)) throw new AiError(422, 'input.invalid', 'data_policy must be private, anonymized or community');
+    const held = keyDefault && policy ? policy.data_policy : null;
+    if (held && CALLER_DATA_POLICIES.indexOf(wanted) > CALLER_DATA_POLICIES.indexOf(held)) return policy;
+    return { ...(policy || {}), data_policy: wanted };
+}
+
+module.exports = { createPresets, normalizePolicy, checkName, ownersOf, resolveRequest, withCallerDataPolicy, BUILTINS, builtinNames, isBuiltin, NAME_RE, OBJECTIVES, FLOORS, DATA_POLICIES, REGIONS, PRESET_MODEL_PREFIX, DEFAULT_PRESET };

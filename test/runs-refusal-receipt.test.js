@@ -108,6 +108,22 @@ t.test('no receipt when the workflow is unknown or the refusal is not a 422', as
     assert.strictEqual(replay.body.receipt_id, undefined);
 });
 
+t.test("a recovery create inside its caller's transaction (pending) is refused plainly: no receipt that would roll back", async () => {
+    const receiptsBefore = Number((await h.db.prepare('SELECT COUNT(*) AS n FROM ai_receipts').get()).n);
+    const principal = { kind: 'service', sub: 'svc:chat', subject: { type: 'service', id: 'chat' }, ns: ['*'], caps: new Set(['ai.run.create', 'ai.run.read']) };
+    const pending = [];
+    let refused = null;
+    try { await h.runs.create(VIBE(), principal, { pending }); } catch (err) { refused = err; }
+    assert.ok(refused, 'the request is refused');
+    assert.deepStrictEqual([refused.status, refused.code], [422, 'input.invalid']);
+    assert.strictEqual(refused.extra && refused.extra.receipt_id, undefined);
+    assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM ai_receipts').get()).n), receiptsBefore);
+    // The same request outside a transaction still has its receipt.
+    let plain = null;
+    try { await h.runs.create(VIBE(), principal); } catch (err) { plain = err; }
+    assert.match(String(plain && plain.extra && plain.extra.receipt_id), /^rcpt_/);
+});
+
 t.test('a receipt that cannot be written leaves the refusal as it was', async () => {
     await h.db.exec('ALTER TABLE ai_receipts RENAME TO ai_receipts_away');
     try {

@@ -43,4 +43,17 @@ const reads = /location ~ "\^\/api\/v1\/\(([a-z|-]+)\)\/usr_[^"]+" \{([\s\S]*?)\
 assert.ok(reads && reads[1].split('|').sort().join(',') === 'allowance,allowed-keys', 'GET /api/v1/{allowed-keys,allowance}/usr_… reaches the app');
 assert.ok(/limit_except GET \{ deny all; \}/.test(reads[2]) && /proxy_pass http:\/\/127\.0\.0\.1:4700;/.test(reads[2]), 'GET only, to the app');
 assert.ok(conf.indexOf('(allowed-keys|allowance)') < conf.indexOf('    location /api/ {'), 'before the /api/ 404');
+// 2026-12-23: OpenVibe Find on api.openvibe.exchange. nginx waits longer than a find may run (it answers what it has by
+// FIND_TIME_MS), else the caller gets a 504 for a find that ran on and was charged; a 5 MB photo fits as base64 JSON.
+{
+    const { FIND_TIME_MS } = require('../server/search/find-profiles');
+    const find = /location = \/v1\/find \{([\s\S]*?)\n    \}/.exec(exchangeConf);
+    assert.ok(find && /limit_except POST \{ deny all; \}/.test(find[1]) && /proxy_pass http:\/\/127\.0\.0\.1:4700;/.test(find[1]), 'POST /v1/find reaches the app');
+    const wait = /proxy_read_timeout (\d+)s;/.exec(find[1]);
+    assert.ok(wait && Number(wait[1]) * 1000 >= FIND_TIME_MS + 10000, `nginx waits ${wait && wait[1]} s for a find that may run ${FIND_TIME_MS / 1000} s`);
+    const body = /client_max_body_size (\d+)m;/.exec(find[1]);
+    assert.ok(body && Number(body[1]) * 1024 * 1024 >= Math.ceil(5 * 1024 * 1024 / 3) * 4 + 64 * 1024, 'a 5 MB photo as a data URL fits');
+    const profiles = /location = \/v1\/find\/profiles \{([\s\S]*?)\n    \}/.exec(exchangeConf);
+    assert.ok(profiles && /limit_except GET \{ deny all; \}/.test(profiles[1]), 'GET /v1/find/profiles');
+}
 console.log('vhost catch-all: GET/HEAD reach the app (favicon, 404 page); other methods refused; /metrics refused; POST /release-metrics passes; POST /api/v1/decisions passes; the public price table passes');

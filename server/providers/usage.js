@@ -182,4 +182,12 @@ const uncachedInput = (usage = {}) => Math.max(0, num(usage.input) - num(usage.c
 /** The cache tokens of a usage shape, read and written. */
 const cacheTokens = (usage = {}) => ({ read: num(usage.cached), write: num(usage.cache_write) });
 
-module.exports = { num, empty, addUsage, withFirst, anthropicUsage, openAiUsage, responsesUsage, deepSeekUsage, geminiUsage, openAiCompatibleUsage, uncachedInput, cacheTokens };
+// Runs, requests and quota counters have one billed output count. Keep its reasoning subset
+// so receipts and telemetry can report the two disjoint counts. Never price this shape: costOfUsage
+// (rate-cards.js) bills the disjoint output and reasoning itself, so priced here the reasoning would count twice.
+function billedUsage(usage) {
+    if (!usage) return empty();
+    return usage.reasoning ? { ...usage, output: num(usage.output) + num(usage.reasoning) } : usage;
+}
+
+module.exports = { billedUsage, num, empty, addUsage, withFirst, anthropicUsage, openAiUsage, responsesUsage, deepSeekUsage, geminiUsage, openAiCompatibleUsage, uncachedInput, cacheTokens };
