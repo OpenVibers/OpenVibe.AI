@@ -238,7 +238,8 @@ t.test('the public status carries the GPU policy in force: quotes only or rentin
         assert.strictEqual(r.status, 409);
         assert.match(r.text, /quotes only/);
         assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
-        assert.strictEqual(billing.calls.length, 0, 'no hold was taken');
+        // The status reads the price book's ai.gpu margin; beside that read, Billing saw nothing: no hold, no money moved.
+        assert.strictEqual(billing.calls.filter((c) => c.path !== '/api/v1/prices').length, 0, 'no hold was taken');
     } finally { await h.stop(); await billing.close(); }
 });
 
