@@ -204,7 +204,7 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
             }
         }
         try {
-            if (b.provider !== undefined || b.models !== undefined || (typeof b.model === 'string' && /:(free|floor|nitro)$/.test(b.model)) || (typeof b.model === 'string' && b.model.includes('/') && !b.model.startsWith('@preset/') && !b.model.startsWith('openvibe') && !EXACT_ID.test(b.model))) {
+            if (require('../exchange/compat-routing').takesCompatRouting(b)) {
                 input.compat_routing = require('../exchange/compat-routing').request(b);
                 delete input.model;
             }
@@ -266,6 +266,8 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
             const status = gatewaySafe((err && err.status) || 500);
             if (status === 429 && err.retryAfter) res.setHeader('Retry-After', String(err.retryAfter));
             if (status >= 500) log.warn(`[ai] /v1/chat/completions: ${err && err.message}`);
+            // A request refused before its run still has a receipt (server/runs.js withRefusalReceipt): its id goes in the header.
+            if (err && err.extra && err.extra.receipt_id && !res.headersSent) res.setHeader('x-openvibe-receipt-id', err.extra.receipt_id);
             return openaiError(res, status, err && (err.detail || err.message), err && err.code);
         }
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);

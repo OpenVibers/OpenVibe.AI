@@ -21,20 +21,13 @@
  * only the grounded sound cues come back.
  */
 
-// ── The explicit-content gate (ported from Live's server/ai/explicit.js classifyText) ──
+// ── The explicit-content gate: Live's rule, the `live` profile of openvibe-shared/text-policy ──
 // Sex acts and pornography are never described; nudity and body words are not in this (nudity
 // is allowed — the owner, 2026-10-31). A child together with nudity is always sexual content
-// involving a minor. Only the pure classifier is ported; Live's reporting side stays in Live.
-const EXPLICIT = /\b(?:sexual(?:ly)?\s+(?:acts?|activity|intercourse)|sex\s+acts?|having\s+sex|(?:pornographic|sexually\s+explicit|explicit\s+adult)\s+(?:content|material|footage|scenes?|imagery|videos?|acts?)|adult\s+(?:films?|videos?)|porn(?:o|ography|ographic)?|masturbat\w*|intercourse|oral\s+sex|penetrat\w*)\b/i;
-const MINOR = /\b(?:child(?:ren)?|kids?|minors?|teen(?:age(?:rs?)?|s)?|toddlers?|bab(?:y|ies)|infants?|boys?|girls?|underage)\b/i;
-const NUDE = /\b(?:naked|nude|nudity|undress(?:ed|ing)?|topless|bottomless|genital(?:s|ia)?|penis(?:es)?|vaginas?|vulvas?|breasts?|nipples?)\b/i;
-function classifyText(...texts) {
-    const all = texts.filter((t) => t != null).map(String).join('\n').trim();
-    if (!all) return 'fine';
-    if (MINOR.test(all) && NUDE.test(all)) return 'minor_sexual';
-    if (EXPLICIT.test(all)) return 'sex_acts';
-    return 'fine';
-}
+// involving a minor. Only the pure classifier is used; Live's reporting side stays in Live.
+const LIVE_TEXT_POLICY = require('openvibe-shared/text-policy').profile('live');
+/** The category alone: 'fine' | 'sex_acts' | 'minor_sexual'. */
+const classifyText = (...texts) => LIVE_TEXT_POLICY.classifyText(...texts).category;
 const isExplicit = (...texts) => classifyText(...texts) !== 'fine';
 
 // ── Sound cues (ported from Live's sound-captions.js) ──
@@ -210,4 +203,4 @@ function sceneCues(notes, speech, duration) {
     return picked;
 }
 
-module.exports = { soundCues, sceneCues, tagOf, isExplicit, classifyText, plainText, TAGS };
+module.exports = { soundCues, sceneCues, tagOf, isExplicit, classifyText, plainText, TAGS, textPolicy: LIVE_TEXT_POLICY };

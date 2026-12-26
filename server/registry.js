@@ -35,6 +35,67 @@ async function lockTable(db, table) {
     await db.prepare(`LOCK TABLE ${table} IN SHARE ROW EXCLUSIVE MODE`).run();
 }
 
+/*
+ * The model page's rank reads a model's metadata in SQL exactly as offers.routeOf reads it in JavaScript, so a page
+ * is ranked and cut in storage for every row, legacy ones included: no row is read into JavaScript to be ranked.
+ * routeOf reads a price with Number() (offers.js `number`: null, undefined and '' are no price; else finite and >= 0)
+ * and a gone model by the truthiness of missing_since. These builders take SQL expressions and return SQL; every
+ * literal is fixed text, never a value from a request.
+ */
+// JavaScript's StrWhiteSpaceChar (WhiteSpace and LineTerminator), which Number() trims, as a regex class.
+const JS_SPACE = String.raw`[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]`;
+// A decimal literal Number() reads (StrUnsignedDecimalLiteral, signed; "Infinity" is never a price).
+const JS_DECIMAL = String.raw`^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$`;
+/**
+ * Whether a decimal literal (s, matching JS_DECIMAL) is 1 or more in size, from its digits and exponent: only asked
+ * when a double cannot hold it, so it says whether Number() makes it Infinity (true) or 0 (false).
+ */
+const decimalAtLeastOne = (s) => `(SELECT CASE WHEN pg_input_is_valid(d.e, 'numeric') THEN d.lead + d.e::numeric >= 0 ELSE d.e NOT LIKE '-%' END
+    FROM (SELECT CASE WHEN b.ip <> '' THEN length(b.ip) - 1 ELSE length(ltrim(b.fp, '0')) - length(b.fp) - 1 END AS lead, b.e
+        FROM (SELECT ltrim(split_part(a.mant, '.', 1), '0') AS ip, split_part(a.mant, '.', 2) AS fp, a.e
+            FROM (SELECT substring(ltrim(${s}, '+-') from '^[0-9.]*') AS mant, COALESCE(substring(${s} from '[eE]([+-]?[0-9]+)$'), '0') AS e) a) b) d)`;
+/** Whether a decimal literal's mantissa is all zeros: Number() reads 0 whatever the exponent. */
+const decimalZero = (s) => `(substring(${s} from '^[+-]?[0-9.]*') !~ '[1-9]')`;
+/** Number(s) is finite and >= 0, for s already trimmed of JavaScript white space ('' is 0). */
+const jsPrice = (s) => `(CASE WHEN ${s} = '' THEN TRUE
+    WHEN ${s} ~ '${JS_DECIMAL}' THEN (CASE WHEN ${decimalZero(s)} THEN TRUE
+        WHEN pg_input_is_valid(${s}, 'float8') THEN ${s}::float8 >= 0 ELSE NOT ${decimalAtLeastOne(s)} END)
+    WHEN ${s} ~ '^0[xX][0-9a-fA-F]+$' THEN ${radixFinite(s, 256, `'FFFFFFFFFFFFFC'`, 14)}
+    WHEN ${s} ~ '^0[oO][0-7]+$' THEN ${radixFinite(s, 342, `'1' || repeat('7', 17) || '6'`, 19)}
+    WHEN ${s} ~ '^0[bB][01]+$' THEN ${radixFinite(s, 1024, `repeat('1', 54)`, 54)}
+    ELSE FALSE END)`;
+/**
+ * A 0x/0o/0b literal is finite under Number() when it is below 2^1024 - 2^970 (what rounds up to Infinity): fewer
+ * significant digits than that bound has, or as many and a smaller leading part (the rest of the bound is zeros).
+ */
+function radixFinite(s, digits, lead, leadLength) {
+    const d = `upper(ltrim(substr(${s}, 3), '0'))`;
+    return `(length(${d}) < ${digits} OR (length(${d}) = ${digits} AND substr(${d}, 1, ${leadLength}) COLLATE "C" < (${lead}) COLLATE "C"))`;
+}
+/**
+ * The text Number() reads from a JSON value v (json), or NULL when offers.js `number` has no price before Number()
+ * (null, '', absent) or the value is an object. A boolean is 1 or 0. An array is read as Array.prototype.join reads
+ * it: a chain of one-element arrays down to its end, which is '' when empty or null, the end itself when a number or
+ * string, and never a number when it has two or more elements (a comma), an object or a boolean ("true").
+ */
+const jsNumberText = (value) => { const v = `(${value})`; return `(CASE json_typeof(${v})
+    WHEN 'number' THEN ${v}::text
+    WHEN 'boolean' THEN CASE WHEN btrim(${v}::text) = 'true' THEN '1' ELSE '0' END
+    WHEN 'string' THEN NULLIF(${v} #>> '{}', '')
+    WHEN 'array' THEN (SELECT CASE json_typeof(c.j) WHEN 'array' THEN CASE WHEN json_array_length(c.j) = 0 THEN '' ELSE 'NaN' END
+            WHEN 'number' THEN c.j::text WHEN 'string' THEN c.j #>> '{}' WHEN 'null' THEN '' ELSE 'NaN' END
+        FROM (WITH RECURSIVE chain(j, depth) AS (SELECT ${v}, 0 UNION ALL
+            SELECT chain.j -> 0, chain.depth + 1 FROM chain WHERE json_typeof(chain.j) = 'array' AND json_array_length(chain.j) = 1)
+            SELECT j, depth FROM chain ORDER BY depth DESC LIMIT 1) c)
+    ELSE NULL END)`; };
+/** The truthiness of a JSON value v (json; NULL when absent): a number is false when JSON.parse makes it 0. */
+const jsTruthy = (value) => { const v = `(${value})`; return `(CASE json_typeof(${v})
+    WHEN 'boolean' THEN btrim(${v}::text) = 'true'
+    WHEN 'string' THEN ${v} #>> '{}' <> ''
+    WHEN 'number' THEN (CASE WHEN ${decimalZero(`btrim(${v}::text)`)} THEN FALSE
+        WHEN pg_input_is_valid(btrim(${v}::text), 'float8') THEN btrim(${v}::text)::float8 <> 0 ELSE ${decimalAtLeastOne(`btrim(${v}::text)`)} END)
+    WHEN 'array' THEN TRUE WHEN 'object' THEN TRUE ELSE FALSE END)`; };
+
 function createRegistry(db, { clock = { now: () => Date.now() }, env = process.env } = {}) {
     const now = () => iso(clock.now());
 
@@ -182,6 +243,69 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
         const decoded = rows.map(decodeModel);
         if (m) { m.set(lk, decoded.map(cloneRow)); for (const r of decoded) m.set(`model:${r.provider_key}\0${r.model_key}`, cloneRow(r)); }
         return decoded;
+    }
+    /** How many models each provider has, counted in the database rather than by reading every model row. */
+    async function modelCounts() {
+        const rows = await db.prepare('SELECT provider_key, COUNT(*) AS n FROM models GROUP BY provider_key ORDER BY provider_key').all();
+        return (rows || []).map((r) => ({ provider_key: r.provider_key, count: Number(r.n) || 0 }));
+    }
+    /**
+     * One page of one provider's models, ranked and cut in the database (the console's Models read,
+     * server/console/models-page.js): only the page's rows are read and decoded, however many models the provider has.
+     *
+     * Rank, as Exchange shows it: 0 a price waits for the owner, 1 not routed, 2 live; ties in model_key order (the
+     * registry's order, unique per provider), so every page of the same read is stable and no row repeats or drops.
+     * "Not routed" is the model's own gates of server/exchange/offers.js routeOf (switched off, gone from the provider's
+     * list, a kind not offered, no in or out price after the owner's override) or `open: false` when the provider's own
+     * gates close every model. `waiting: true` counts every pending price change of each model (never a capped list);
+     * false leaves the waiting rank out and `pending` null (unknown). `q` matches the name or key, ASCII case-insensitive.
+     * Every row is ranked in SQL as routeOf reads it, legacy ones too (an owner's price stored as "2", " 2 ", "0x10",
+     * true or [2], which Number() and so routeOf and billing take as a price; a number out of a double's range): no row
+     * is read into JavaScript to be ranked, so a page reads only its own rows whatever the provider's rows hold.
+     * → { rows: [{ model, pending }], total (the provider's models), found (those matching q), page, pages }
+     */
+    async function modelPage({ provider, q = '', page = 1, perPage, open = false, kinds = [], waiting = false } = {}) {
+        const limit = Math.max(1, Math.floor(Number(perPage)) || 1);
+        const needle = String(q || '').replace(/[A-Z]/g, (c) => c.toLowerCase());
+        const like = `%${needle.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+        const match = needle ? `(LOWER(COALESCE(m.display_name, '')) LIKE ? ESCAPE '\\' OR LOWER(m.model_key) LIKE ? ESCAPE '\\')` : 'TRUE';
+        const matchArgs = needle ? [like, like] : [];
+        const counted = await db.prepare(`SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE ${match}) AS found FROM models m WHERE m.provider_key = ?`)
+            .get(...matchArgs, provider);
+        const total = Number(counted && counted.total) || 0;
+        const found = Number(counted && counted.found) || 0;
+        const pages = Math.max(1, Math.ceil(found / limit));
+        const at = Math.min(pages, Math.max(1, Math.floor(Number(page)) || 1));
+        if (!found) return { rows: [], total, found, page: at, pages };
+        // The metadata is JSON text, read once per row as json, which (unlike jsonb) keeps every number as written and,
+        // like JSON.parse, the last of a repeated key; a row whose text is not a JSON object has no override and no
+        // missing_since. A \u0000 or a lone surrogate escape (a provider's model list can put one in a string) is read as
+        // \u0001: every string keeps its length, and so its truthiness, and is still not a number, as routeOf reads it.
+        // An owner's price: the override's own field when it has one (null included), else the model's column.
+        const priced = (field) => `(CASE WHEN json_typeof(x.md -> 'owner_override' -> 'cost') = 'object' AND (x.md -> 'owner_override' -> 'cost' -> '${field}') IS NOT NULL
+            THEN x.md -> 'owner_override' -> 'cost' -> '${field}' ELSE to_json(m.cost_${field}) END)`;
+        // Each step is its own subquery (OFFSET 0 keeps the planner from inlining it into the next): inlined, every
+        // reference to x.md, p.pin or s.sin would parse the metadata and run its regexes again, many times per row,
+        // and a large provider's page would run out of the runtime role's statement_timeout.
+        const parsed = `CROSS JOIN LATERAL (SELECT CASE WHEN f.raw IS JSON OBJECT THEN f.raw::json ELSE '{}'::json END AS md
+                FROM (SELECT regexp_replace(m.metadata, '\\\\u(0000|d[89a-f][0-9a-f]{2})', '\\\\u0001', 'gi') AS raw OFFSET 0) f OFFSET 0) x
+            CROSS JOIN LATERAL (SELECT ${priced('in_per_mtok')} AS pin, ${priced('out_per_mtok')} AS pout OFFSET 0) p
+            CROSS JOIN LATERAL (SELECT ${jsNumberText('p.pin')} AS tin, ${jsNumberText('p.pout')} AS tout OFFSET 0) nt
+            CROSS JOIN LATERAL (SELECT regexp_replace(nt.tin, '^${JS_SPACE}+|${JS_SPACE}+$', '', 'g') AS sin,
+                regexp_replace(nt.tout, '^${JS_SPACE}+|${JS_SPACE}+$', '', 'g') AS sout OFFSET 0) s`;
+        const kindList = kinds.length ? kinds.map(() => '?').join(', ') : 'NULL';
+        const closed = `(${open ? 'FALSE' : 'TRUE'} OR m.status <> 'active'
+            OR ${jsTruthy(`x.md -> 'missing_since'`)}
+            OR COALESCE(NULLIF(m.type, ''), 'chat') NOT IN (${kindList})
+            OR nt.tin IS NULL OR NOT ${jsPrice('s.sin')} OR nt.tout IS NULL OR NOT ${jsPrice('s.sout')})`;
+        const join = waiting
+            ? `LEFT JOIN (SELECT model_key, COUNT(*) AS n FROM price_changes WHERE status = 'pending' AND provider_key = ? GROUP BY model_key) w ON w.model_key = m.model_key`
+            : '';
+        const rows = await db.prepare(`SELECT m.*, ${waiting ? 'COALESCE(w.n, 0)' : 'NULL'} AS pending_n FROM models m ${join} ${parsed}
+            WHERE m.provider_key = ? AND ${match}
+            ORDER BY CASE WHEN ${waiting ? 'COALESCE(w.n, 0) > 0' : 'FALSE'} THEN 0 WHEN ${closed} THEN 1 ELSE 2 END, m.model_key
+            LIMIT ? OFFSET ?`).all(...(waiting ? [provider] : []), provider, ...matchArgs, ...kinds, limit, (at - 1) * limit);
+        return { rows: (rows || []).map((r) => ({ model: decodeModel(r), pending: waiting ? Number(r.pending_n) || 0 : null })), total, found, page: at, pages };
     }
     async function upsertModel(input, { actor = 'system', trace = null } = {}) {
         if (!await getProvider(input.provider_key)) throw new AiError(404, 'ai.not_found', `no provider ${input.provider_key}`);
@@ -530,7 +654,7 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
     return {
         audit, listAudit,
         getProvider, listProviders, upsertProvider, publicProvider,
-        getModel, listModels, upsertModel,
+        getModel, listModels, modelCounts, modelPage, upsertModel,
         createRouteVersion, getRoute, resolveRoute, listRoutes,
         createTemplateVersion, getTemplate, activeTemplate, listTemplates,
         createWorkflowVersion, getWorkflow, activeWorkflow, listWorkflows,
