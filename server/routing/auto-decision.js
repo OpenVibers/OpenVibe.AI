@@ -109,7 +109,8 @@ function createAutoDecision({ db, decider = null, clock = { now: () => Date.now(
      * Writes explain.route_decision and a reason when it asked.
      */
     async function step({ list, ctx = {}, req, route, operation, explain, describe, exact = false }) {
-        if (!decider || ctx.aliasPolicy !== 'auto' || exact || ctx.routePin || ctx.taskChoice || ctx.compatRouting) return list;
+        // Decisions calls a separate provider outside the physical attempt ledger.
+        if (!decider || ctx.physicalBudget || ctx.aliasPolicy !== 'auto' || exact || ctx.routePin || ctx.taskChoice || ctx.compatRouting) return list;
         if (explain && explain.owner_routing) return list;
         if (route && route.constraints && route.constraints.objective === 'private') return list;
         if (!Array.isArray(list) || list.length < 2) return list;

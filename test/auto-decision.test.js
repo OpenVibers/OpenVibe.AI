@@ -108,6 +108,14 @@ t.test('skips: private, exact, a pin, the owner order, one candidate, cheapest f
     assert.strictEqual(quiet.explain.route_decision, undefined, 'a failed decision leaves no receipt');
 });
 
+t.test('a capped Auto request keeps its candidate order without a paid routing question', async () => {
+    const d = decider(0.99);
+    const result = await run(make(d), { ctx: { physicalBudget: {} } });
+    assert.strictEqual(d.calls.length, 0);
+    assert.deepStrictEqual(result.out, [STRONG, MID, CHEAP]);
+    assert.strictEqual(result.explain.route_decision, undefined);
+});
+
 t.test('the cost guard: the decision must cost under 5% of the stronger model\'s expected answer', async () => {
     const calls = [];
     const cheapStrong = { cheapco: { priceIn: 0.001, priceOut: 0.002 }, bigco: { priceIn: 0.01, priceOut: 0.02 } };
