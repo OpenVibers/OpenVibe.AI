@@ -26,6 +26,10 @@ const CHAT_ENDPOINT = '/v1/chat/completions';
 /** The window the provider promises for its answers. */
 const COMPLETION_WINDOW = '24h';
 
+// The provider's words are sanitized before they are kept or cut, the same as the immediate path's
+// (server/providers/common.js): a provider may echo the key it was sent.
+const { sanitize } = require('../../providers/common');
+
 class BatchProviderError extends Error {
     constructor(message, { code = 'batch.provider_error', status = 502 } = {}) {
         super(message);
@@ -84,13 +88,15 @@ function createOpenAiCompatibleAdapter({ baseUrl, apiKey, fetchImpl = globalThis
                 signal: AbortSignal.timeout(timeoutMs),
             });
         } catch (err) {
-            throw new BatchProviderError(`the provider's batch API is unreachable: ${err && err.message}`, { code: 'batch.provider_unreachable', status: 503 });
+            throw new BatchProviderError(`the provider's batch API is unreachable: ${sanitize(err && err.message, apiKey, 300) ?? '[redacted]'}`, { code: 'batch.provider_unreachable', status: 503 });
         }
         const text = await res.text().catch(() => '');
         if (!res.ok) {
-            // The provider's own error, without the key and without the body of the request.
-            let detail = text.slice(0, 300);
-            try { const j = JSON.parse(text); detail = (j && (j.error && (j.error.message || j.error.code) || j.message)) || detail; } catch { /* keep the text */ }
+            // The provider's own error, without the key and without the body of the request: the key is redacted
+            // before the page is cut (a key cut in half no longer matches), and the words are withheld when it cannot be.
+            let said = null;
+            try { const j = JSON.parse(text); said = (j && (j.error && (j.error.message || j.error.code) || j.message)) || null; } catch { /* keep the text */ }
+            const detail = (said != null ? sanitize(typeof said === 'string' ? said : JSON.stringify(said), apiKey) : sanitize(text, apiKey, 300)) ?? '[redacted]';
             throw new BatchProviderError(`the provider's batch API refused the request (${res.status}): ${detail}`, { code: 'batch.provider_refused', status: 502 });
         }
         if (raw) return text;
@@ -185,8 +191,9 @@ function createOpenAiCompatibleAdapter({ baseUrl, apiKey, fetchImpl = globalThis
                         custom_id: row.custom_id,
                         ok: false,
                         error: {
-                            code: String((err && (err.code || err.type)) || 'batch.item_failed'),
-                            detail: String((err && (err.message || err.detail)) || 'the provider failed this request').slice(0, 500),
+                            code: sanitize(String((err && (err.code || err.type)) || 'batch.item_failed'), apiKey, 80) || 'batch.item_failed',
+                            // The provider's words reach the item's run record: sanitized like any refusal.
+                            detail: sanitize(String((err && (err.message || err.detail)) || 'the provider failed this request'), apiKey, 500) || 'the provider failed this request',
                         },
                     });
                     continue;

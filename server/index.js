@@ -43,10 +43,14 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // flag is on, including when an owner turns it on live (D11 onExchange below); runs use the facade.
     let credits = null;
     const communityRef = { current: null };
+    // Who records Billing's answer to a settle the durable queue delivered later (the own endpoints, below).
+    const settledListeners = [];
+    const onSettled = async (row, answer) => { for (const fn of settledListeners) await fn(row, answer); };
     function ensureCredits() {
         const testers = config.credits && Array.isArray(config.credits.testers) ? config.credits.testers : [];
         if (credits || !(config.credits && (config.credits.enabled || testers.length))) return credits;
         credits = require('./credits').createCredits({ config, db, registry, env, fetchImpl, clock, log, networkUrl: config.networkInternalUrl,
+            onSettled,
             settledHook: (info) => {
                 if (!communityRef.current) throw new Error('community settlement hook is not ready');
                 return communityRef.current.markSpendable(info);
@@ -220,6 +224,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // a GPU key and a monthly cap AND Balance billing is on; the public status says which one is missing.
     const ownEndpoints = require('./gpu/endpoints').createOwnEndpoints({ db, gpus, credits: creditsRef, config, clock, fetchImpl, log });
     gpus.attachEndpoints(ownEndpoints);
+    settledListeners.push((row, answer) => ownEndpoints.settledLater(row, answer));
     // BA3: the runs and the batcher need each other (a batch-class run is created first, then queued), so
     // the runs hold this facade and the batcher fills it in below, before any request can arrive.
     const batchRef = {};

@@ -13,7 +13,11 @@ const QUIET_MS = 5000;
 const MAX_MS = 5 * 60 * 1000;
 const BATCH = 20;
 
-function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = console, registry = null, send, onSettled = null, retryMs = QUIET_MS, maxRetryMs = MAX_MS, batch = BATCH }) {
+// onSettled(info) runs in the transaction that marks a delivered row sent (the community promotion): if it throws,
+// the row stays queued and is delivered again under the same key. onSent(row, answer) is told Billing's answer to a
+// delivered settle (billing.credit-hold-settle-result@1) after that commit, so the caller that queued it can record
+// what Billing really charged; a failure there never undoes the delivery.
+function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = console, registry = null, send, onSettled = null, onSent = null, retryMs = QUIET_MS, maxRetryMs = MAX_MS, batch = BATCH }) {
     const iso = (ms) => new Date(ms).toISOString();
     const base = Math.max(1000, Number(retryMs) || QUIET_MS);
     const ceiling = Math.max(base, Number(maxRetryMs) || MAX_MS);
@@ -86,13 +90,23 @@ function createCreditSettlements({ db, clock = { now: () => Date.now() }, log = 
 
     async function finishRow(row, now) {
         const settlement = await send({ ...row, body: parse(row.settle_body, {}) });
-        await db.tx(async () => {
+        const delivered = await db.tx(async () => {
             const state = await db.prepare('SELECT status FROM credit_settle_queue WHERE id = ? FOR UPDATE').get(row.id);
-            if (!state || state.status !== 'queued') return;
+            if (!state || state.status !== 'queued') return false;
             if (onSettled) await onSettled(settleInfo(row, settlement));
             await sent(row.id, settlement, now);
+            return true;
         });
+        if (delivered) await told(row, settlement);
         return settlement;
+    }
+
+    /** Hand Billing's answer to the caller that queued the settle, once, after the row is sent. */
+    async function told(row, answer) {
+        if (typeof onSent !== 'function') return;
+        try { await onSent({ id: row.id, hold_id: row.hold_id, request_id: row.request_id }, answer); } catch (err) {
+            log.warn(`[credits] recording the answer to settle ${row.id} failed: ${String((err && err.message) || err).slice(0, 180)}`);
+        }
     }
 
     async function failedRow(row, err, now) {
