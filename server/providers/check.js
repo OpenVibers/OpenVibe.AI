@@ -79,6 +79,9 @@ async function checkProvider(provider, { env = process.env, fetchImpl = guardedF
         }
         const result = await testProviderKey(provider, key, { fetchImpl: once });
         models = result.models || [];
+        // Setup's Test passes a key an empty account answers 402 to (the key opened); this check asks whether the
+        // provider can serve now, and an empty account cannot, so 402 stays a failed check here.
+        if (httpStatus === 402) return finish(false, failure, method);
         return finish(result.ok, result.ok ? null : httpStatus >= 200 && httpStatus < 300 ? 'invalid_response' : failure, method);
     } catch {
         return finish(false, failure, method);

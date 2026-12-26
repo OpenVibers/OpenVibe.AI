@@ -11,7 +11,7 @@ const { createKeys } = require('../server/platform/keys');
         req.on('end', () => {
             const b = JSON.parse(raw); seen.push(b);
             res.setHeader('Content-Type', 'application/json');
-            if (b.model === 'broken') { res.statusCode = 503; return res.end('{"error":{"message":"fixture failure"}}'); }
+            if (b.model === 'broken' || b.model === 'shaky') { res.statusCode = 503; return res.end('{"error":{"message":"fixture failure"}}'); }
             if (req.url.endsWith('/messages')) return res.end(JSON.stringify({ id: 'msg_fixture', type: 'message', role: 'assistant', model: b.model, content: [{ type: 'text', text: 'fixture message' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 3 } }));
             if (req.url.endsWith('/embeddings')) return res.end(JSON.stringify({ data: b.input.map((_, index) => ({ index, embedding: [1, 2] })), usage: { prompt_tokens: 2, total_tokens: 2 } }));
             if (req.url.endsWith('/images/generations')) return res.end(JSON.stringify({ data: [{ b64_json: 'Zml4dHVyZQ==' }] }));
@@ -28,7 +28,7 @@ const { createKeys } = require('../server/platform/keys');
             metadata: { paid: false, data_policy: { training: false, retention: 'none' } },
         } });
         assert.equal(added.status, 201, added.text);
-        for (const [model, type] of [['broken', 'chat'], ['good', 'chat'], ['embed', 'embedding'], ['image', 'image']]) {
+        for (const [model, type] of [['broken', 'chat'], ['good', 'chat'], ['embed', 'embedding'], ['image', 'image'], ['shaky', 'chat']]) {
             const out = await request(h.base, 'POST', '/api/v1/models', { tok: svc, body: {
                 provider_key: 'fixture', model_key: model, type, status: 'active', context_window: 8192, max_output: 4096,
                 supports: { streaming: true }, cost: { in_per_mtok: 0, out_per_mtok: 0, cached_per_mtok: 0 },
@@ -135,6 +135,52 @@ const { createKeys } = require('../server/platform/keys');
         assert.equal(rows.length, 10, 'fallback and replay share one hold; other calls each have one');
         assert.ok(rows.every(row => row.status === 'settled'));
         assert.equal((await h.db.prepare('SELECT reserved FROM exchange_key_months WHERE key_id = ?').get(key.key.id)).reserved, 0);
+        // Every supported alias routes beside a provider object, as the preview lists it (12-22: openvibe/fast answered 404
+        // ai.model_not_found); openvibe/private never leaves the host's own capacity, and these fixtures have none.
+        const aliasKey = await keys.create(owner, { name: 'alias', monthly_cap_usd: 1, allowed_models: [] });
+        // Fast keeps its own policy beside a provider object: the quickest measured offer is tried first (12-22: the
+        // registry's order tried the 700 ms offer ahead of the 70 ms one).
+        const measured = require('../server/providers/metrics').createProviderMetrics({ db: h.db });
+        await measured.record({ provider: 'fixture', model: 'broken', ok: true, ttftMs: 700, latencyMs: 900, outputTokens: 40 });
+        await measured.record({ provider: 'fixture', model: 'good', ok: true, ttftMs: 70, latencyMs: 300, outputTokens: 40 });
+        const beforeFast = seen.length;
+        const fast = await request(h.base, 'POST', '/v1/chat/completions', { tok: aliasKey.secret,
+            body: { model: 'openvibe/fast', provider: { only: ['fixture'] }, messages: body.messages } });
+        assert.equal(fast.status, 200, fast.text);
+        assert.equal(fast.body.model, 'good');
+        assert.deepEqual(seen.slice(beforeFast).map((b) => b.model), ['good'], 'the 70 ms offer leads; the 700 ms one is never tried first');
+        // Overlapping groups: one failing offer named under three variants is tried once, then the distinct fallback
+        // answers (12-22: it filled the three-attempt chain and the run failed 503 before fixture/good was tried).
+        const overlapKey = await keys.create(owner, { name: 'overlap', monthly_cap_usd: 1, allowed_models: [] });
+        const beforeOverlap = seen.length;
+        const overlap = await request(h.base, 'POST', '/v1/chat/completions', { tok: overlapKey.secret,
+            body: { model: 'fixture/shaky', models: ['fixture/shaky:free', 'fixture/shaky:floor', 'fixture/good'], provider: { only: ['fixture'] }, messages: body.messages } });
+        assert.equal(overlap.status, 200, overlap.text);
+        assert.equal(overlap.body.model, 'good');
+        assert.deepEqual(seen.slice(beforeOverlap).map((b) => b.model), ['shaky', 'good'], 'the shared offer is attempted once');
+        const beforePrivate = seen.length;
+        const own = await request(h.base, 'POST', '/v1/chat/completions', { tok: aliasKey.secret,
+            body: { model: 'openvibe/private', provider: {}, messages: body.messages } });
+        assert.equal(own.status, 404, own.text);
+        assert.equal(seen.length, beforePrivate, 'openvibe/private never reaches an external provider');
+        // A price ceiling holds against the rate the run is metered on (12-23): a paid row that names only out_per_mtok 1
+        // is metered on the flat rates (rate-cards.js buildCards), so a $1/M completion ceiling refuses it before any call.
+        assert.equal((await request(h.base, 'POST', '/api/v1/providers', { tok: svc, body: {
+            key: 'paidout', kind: 'openai', base_url: `http://127.0.0.1:${upstream.address().port}/v1`, auth_mode: 'none',
+            capabilities: ['chat', 'complete'], default_model: 'outonly', provider_access: 'OWN_DEPLOYMENT',
+        } })).status, 201);
+        assert.equal((await request(h.base, 'POST', '/api/v1/models', { tok: svc, body: {
+            provider_key: 'paidout', model_key: 'outonly', type: 'chat', status: 'active', context_window: 8192, max_output: 4096,
+            supports: { streaming: true }, cost: { out_per_mtok: 1 }, metadata: { org: 'fixture', model: 'outonly' },
+        } })).status, 201);
+        const metered = Number((await h.pool.priceFor('paidout', 'outonly')).out);
+        assert.ok(metered > 1, 'the run is metered above the row\'s $1/M');
+        const ceilingKey = await keys.create(owner, { name: 'ceiling', monthly_cap_usd: 1, allowed_models: [] });
+        const beforeCeiling = seen.length;
+        const ceiling = await request(h.base, 'POST', '/v1/chat/completions', { tok: ceilingKey.secret,
+            body: { model: 'paidout/outonly', provider: { max_price: { completion: 1 } }, messages: body.messages } });
+        assert.equal(ceiling.status, 503, ceiling.text);
+        assert.equal(seen.length, beforeCeiling, 'an offer metered above the ceiling is never called');
         console.log('exchange-c2-execution: ok');
     } finally { await h.close(); upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve)); }
 })().catch(err => { console.error(err); process.exitCode = 1; });
