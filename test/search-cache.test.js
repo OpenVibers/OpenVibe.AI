@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // The search caches follow each provider's own terms (plan §W.2 step 6, 11-14):
 //   - every reviewed provider says what may be kept: Brave the same person's for five minutes, Pixabay shared

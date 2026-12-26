@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // A recording read over HTTP gives up on a stalled read and reconnects instead of holding whisper until the 10-minute
 // kill (2026-11-15: five Live windows a day ended "ffmpeg exited null" after 600 s). ffmpeg is stubbed: the test reads

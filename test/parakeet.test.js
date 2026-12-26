@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // Parakeet in the speech-to-text provider (as Live has had since 10-16): with PARAKEET_MODEL set, English and the 24
 // European languages go to parakeet-cli, audio over 45 s in 30 s pieces whose times shift by the piece's start, fillers

@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // Plan T0/T1: Network tokens verify through openvibe-sdk/auth's JWKS client, not a hand-written copy.
 // A token signed by a key in a stub JWKS verifies; with the keys cached a JWKS outage still verifies;

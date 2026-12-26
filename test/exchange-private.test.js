@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 /**
  * Private AI (the plan of 2026-11-06, "Product lines and features", item 2):

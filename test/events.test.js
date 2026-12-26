@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // ai.run.* events: queued, cached, succeeded and failed runs each queue one event in the run's own
 // transaction, the payloads validate against openvibe-contracts, and nothing of the input or output travels.
