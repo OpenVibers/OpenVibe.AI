@@ -26,7 +26,10 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     });
     // Search monitors (12-04, Exa's Monitors; server/search/monitors.js): searches on a schedule as their owner, billed to
     // the Exchange key that made them (or on free engines only), new results to the owner's webhooks.
-    const monitors = require('../search/monitors').createMonitors({ db, search, keys, webhooks, now: () => clock.now(), log, CHARGE });
+    // Find feeds (plan new 91; server/search/find-feeds.js) are off until reviewed: AI_FIND_FEEDS=1 mounts their routes, lets
+    // an Exchange key reach them, and lets a feed run (on its schedule or by hand). Off, a feed made earlier stays put.
+    const findFeeds = /^(1|true|on)$/i.test(String(env.AI_FIND_FEEDS || ''));
+    const monitors = require('../search/monitors').createMonitors({ db, search, keys, webhooks, now: () => clock.now(), log, CHARGE, feeds: findFeeds });
     // Search batches (12-04, Exa's Batch API; server/search/batches.js): many requests, answered later.
     const batches = require('../search/batches').createBatches({ db, search, keys, now: () => clock.now(), log, CHARGE });
     // Search lists (12-04, Exa's Websets; server/search/lists.js): a list found, each item checked against criteria.
@@ -99,7 +102,11 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         // Who asked, for the resale gate on the search's model steps (the answer, the rewrites): OpenVibe's own service,
         // a person on Exchange's own search page (their forwarded site session), or an outside caller. An Exchange key's
         // search arrives with its plan already made, without this, and stays an outside caller.
-        caller: { requesterType: req.principal?.subject?.type || null, siteSession: req.principal?.siteSession === true },
+        // A service also says which one (svc:live -> live): the shared local model's budget is per service (plan new 243,
+        // server/budget/local-share.js), so its search steps count as that service, not `other`. People and apps never
+        // carry an id here.
+        caller: { requesterType: req.principal?.subject?.type || null, siteSession: req.principal?.siteSession === true,
+            ...(req.principal?.subject?.type === 'service' && req.principal.subject.id ? { requesterId: String(req.principal.subject.id) } : {}) },
     });
     // Searches that can be stopped (search v2): id -> { stop, owner }. One process serves the API, so the stop call
     // finds the search here. Only whoever started a search may stop it.
@@ -290,6 +297,20 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     r.delete('/v1/search/monitors/:id', allow, wrap((req) => monitors.remove(monitorOwner(req), req.params.id)));
     r.post('/v1/search/monitors/:id/run', allow, searchLimit, wrap((req) => monitors.runNow(monitorOwner(req), req.params.id)));
     r.get('/v1/search/monitors/:id/runs', allow, wrap((req) => monitors.runs(monitorOwner(req), req.params.id, { limit: req.query.limit })));
+    // Find feeds (plan new 91; server/search/find-feeds.js): a monitor that keeps one record per thing and new, changed and
+    // ending events. Off until reviewed: only AI_FIND_FEEDS=1 mounts these routes.
+    if (findFeeds) {
+        const feeds = require('../search/find-feeds').createFindFeeds({ db, monitors });
+        r.post('/v1/find/feeds', allow, wrap((req, res) => feeds.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((f) => { res.status(201); return f; })));
+        r.get('/v1/find/feeds', allow, wrap((req) => feeds.list(monitorOwner(req))));
+        r.get('/v1/find/feeds/:id', allow, wrap((req) => feeds.get(monitorOwner(req), req.params.id)));
+        r.patch('/v1/find/feeds/:id', allow, wrap((req) => feeds.update(monitorOwner(req), req.params.id, req.body || {})));
+        r.delete('/v1/find/feeds/:id', allow, wrap((req) => feeds.remove(monitorOwner(req), req.params.id)));
+        r.post('/v1/find/feeds/:id/run', allow, searchLimit, wrap((req) => feeds.runNow(monitorOwner(req), req.params.id)));
+        r.get('/v1/find/feeds/:id/things', allow, wrap((req) => feeds.things(monitorOwner(req), req.params.id, { limit: req.query.limit })));
+        r.get('/v1/find/feeds/:id/things/:thing', allow, wrap((req) => feeds.thing(monitorOwner(req), req.params.id, req.params.thing)));
+        r.get('/v1/find/feeds/:id/events', allow, wrap((req) => feeds.events(monitorOwner(req), req.params.id, { type: req.query.type || null, since: req.query.since || null, limit: req.query.limit })));
+    }
     // Search batches: an Exchange key's batch is billed to that key item by item; a person's runs on free engines only.
     r.post('/v1/search/batches', allow, searchLimit, wrap((req, res) => batches.create(monitorOwner(req), req.body || {}, { keyId: req.exchangePrincipal ? req.exchangePrincipal.exchangeKeyId : null }).then((b) => { res.status(201); return b; })));
     r.get('/v1/search/batches', allow, wrap((req) => batches.list(monitorOwner(req))));
@@ -390,7 +411,9 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             const monitorCall = /^\/v1\/search\/monitors(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|runs))?)?$/.test(req.path)
                 || /^\/v1\/search\/batches(\/sbat_[0-9A-HJKMNP-TV-Z]{26}(\/(results|cancel))?)?$/.test(req.path)
                 || /^\/v1\/search\/lists(\/slst_[0-9A-HJKMNP-TV-Z]{26}(\/(items\.csv|cancel))?)?$/.test(req.path)
-                || /^\/v1\/search\/research(\/sres_[0-9A-HJKMNP-TV-Z]{26}(\/(events|cancel))?)?$/.test(req.path);
+                || /^\/v1\/search\/research(\/sres_[0-9A-HJKMNP-TV-Z]{26}(\/(events|cancel))?)?$/.test(req.path)
+                // A Find feed is a monitor: the key that made it pays each run. Only while AI_FIND_FEEDS=1 mounts the routes.
+                || (findFeeds && /^\/v1\/find\/feeds(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|things|events)|\/things\/fthg_[0-9A-HJKMNP-TV-Z]{26})?)?$/.test(req.path));
             if (monitorCall || exaCall) {
                 const key = await keys.resolve(token);
                 if (!key) throw new AiError(401, 'token.invalid', 'Invalid, expired or revoked Exchange key');
