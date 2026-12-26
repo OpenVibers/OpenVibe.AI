@@ -219,6 +219,9 @@ address is no proof of what a page shows, and a bare number is no price ("bake a
   is empty and `gaps` asks for a photo or a few words. When a link or a photo is given, every thing answered is one it
   names (most of its name, or a price, day, code or address the link's page writes whole); a thing only other pages name
   is left out (`receipt.things_dropped`).
+- **Time.** A find answers within 150 s (`FIND_TIME_MS`): then nothing more starts, the model step or search still running
+  is stopped (`reason: "time"` on its step), and the answer is what was found by then, charged for what ran, with a gap
+  that says so. api.openvibe.exchange waits 180 s for it and the MCP tool 170 s, so the answer always reaches the caller.
 - **Money.** Held at each step's ceiling, at least $0.02 allowed; `sources: 0` reads only what you gave. Each model step has
   a hard limit over every model it tries (`server/providers/spend-cap.js`): an offer that doesn't fit is passed over, a
   step no offer fits is skipped, and the provider is asked for no more tokens than the money left buys, its thinking
@@ -268,6 +271,12 @@ also answers `title`, `published`, `final_url`, `links` and `images` on `/v1/fet
 the results no earlier run of the monitor returned (by canonical address; the first run's are all new). A run that
 finds something new sends `search.monitor` to the owner's Exchange webhooks (signed and retried like every Exchange
 event): `{ monitor: { id, name }, run: { id, at, new_count, cost_usd }, results: [up to 25] }`.
+
+A Find feed's events go to the same webhooks, each as its own type, so a receiver can take only the ones it wants:
+`find.feed.new`, `find.feed.changed` and `find.feed.ending` (`server/exchange/webhooks.js` `findFeed`). The body is
+`{ feed: { id, name }, event: { id, type, at, run }, thing: { id, version, facts, ends_at }, changes?: { field: { from,
+to } }, source?: <the page's address> }`: only the feed's own facts, never a page's text. The delivery's event id comes from the feed
+event's id, so a receiver can drop a repeat. They are offered and sent only while `AI_FIND_FEEDS=1` (off by default).
 
 - **Money:** made with an Exchange key, each run is held and settled on that key's monthly cap, never more than
   `max_cost_usd` (0.05 by default, at most 5; 0 means free engines only). Made with a person's own sign-in, it runs on
@@ -352,6 +361,7 @@ engine. The page is [openvibe.exchange/search](https://openvibe.exchange/search)
 | `output` | `results` (default), `answer` (cited `[n]`, conflicts and changes first), `structured` (JSON shaped by `schema`) |
 | `queries` | up to 5 more queries merged into the same list |
 | `include_domains`, `exclude_domains`, `from`, `freshness`, `limit`, `engines`, `excerpts` | sites (checked again on where a read link led: a result that redirects to an excluded site, or out of the included ones, is left out, `receipt.steps` `redirected_off_domains`), a date, freshness, the list's length, named engines, page reads on or off |
+| `region`, `language` | two-letter codes (`jp`, `ja`): each engine searches as from that country, for pages in that language. Strict like `freshness`: only engines that can are asked (Serper and Google: `gl`, `hl`; SearXNG: a language, or a language in a country), a named engine that cannot is refused, and when none can the search answers 422. A category's free indexes are left out. A monitor's search takes them too. |
 | `max_cost_usd` | what the search may cost; the hold is the sum of every call's ceiling, capped by it |
 | `stream` | `true`: Server-Sent Events, sources first: `started` (the search id), `results` (stage `first`, `merged`, `second_round`, `read`, each a whole list), `answer` or `structured`, `done` with the receipt, or `error` |
 | `max_time_ms` | 300–120000: nothing new starts after this long; the search answers with what it has (`receipt.stopped: "time"`) |

@@ -48,7 +48,25 @@ const workflow = {
     // guest answer took 10 s on gpt-5-nano.
     metadata: { effort: 'low' },
 };
+/**
+ * What the shared hour of cache may hold (plan #329, 12-22). The cache is by service, so one guest's answer is served
+ * to every guest who asks the same: it keeps only a confirmed public answer.
+ *   input:  a question asked with no page text. `context` is what the guest's browser says they are looking at, and
+ *           nothing here can tell a public page from a private one, so a question with it is answered and not shared.
+ *   output: a real answer: words in it (not blank or only marks), and not the model saying it will not or cannot
+ *           answer (a refusal shared for an hour would refuse everyone who asks, and Network counts it).
+ * The output check runs on the way in and on the way out, so an entry written before this rule is not served.
+ * "can not" is the two-word spelling of "cannot", and "Je suis désolé" is how a French answer usually says sorry.
+ */
+const REFUSAL = /^\s*(?:i['’]m\s+(?:so\s+|very\s+)?sorry|i\s+am\s+(?:so\s+|very\s+)?sorry|sorry\b|my apologies|apologies\b|as an ai\b|lo siento|(?:je\s+suis\s+)?désolée?|es tut mir leid|desculpe)|\b(?:can(?:\s*no|['’])t|won['’]t|will not|unable to|not able to)\s+(?:help|assist|answer|respond|provide|share|write|comply|give|do that|discuss)/i;
+const CACHE = {
+    input: (input) => !String((input && input.context) || '').trim(),
+    output: (output) => {
+        const text = output && typeof output.text === 'string' ? output.text.trim() : '';
+        return /[\p{L}\p{N}]/u.test(text) && !REFUSAL.test(text.slice(0, 200));
+    },
+};
 /** The route's pool settings (seed.js): cheapest model that answers interactively, 450 tokens at most. */
 const ROUTE = { timeoutMs: 30000, settings: { constraints: { objective: 'cheapest', latency_class: 'interactive' }, options: { temperature: 0.3 }, max_output_tokens: 450 } };
 
-module.exports = { templates: [template], workflows: [workflow], ROUTE, SYSTEM };
+module.exports = { templates: [template], workflows: [workflow], ROUTE, SYSTEM, CACHE };

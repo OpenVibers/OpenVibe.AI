@@ -101,6 +101,8 @@ const workflows = [{
             returns: 'Pictures in OpenVibe.Media, with their licence and author or the model that made them.',
             access: { guest: false, signed_in: true, floor_18: false }, costs_coins: true,
             start_url: 'https://openvibe.media/',
+            artifact_type: 'image', destination: { product: 'media', lands_as: 'saved' },
+            evidence: { status: 'verified', check: 'OpenVibe.AI test/image-picture.test.js' },
         },
     },
 }];
