@@ -871,7 +871,7 @@ through an OpenAI-compatible listener and registers it on the existing endpoint-
   `news.summarize_story`, `news.compare_perspectives`, `reviews.summarize_entity`,
   `deals.enrich_deal`, `coupons.extract_coupon`, `trade.summarize_market_context`,
   `codes.generate_docs`, `games.generate_lore`, `moderation.classify`, `food.suggest_recipes`,
-  `rent.screen_listing` (a rental listing's scam signs for Rent's staff: `allow` or `review`, quoting the words). They take numbered
+  `rent.screen_listing` (a rental listing's scam signs for Rent's staff: `allow` or `review`, quoting the words; a quote the listing's title or description does not have, or one for a sign the answer does not report, is dropped). They take numbered
   `sources`, return `citations` (indices the engine bounds to the sources given) and `gaps`, and
   never invent facts: Reviews has no rating field, a Deals price is null unless cited, a Coupons
   expiry stays unknown unless stated, Trade carries its informational-only disclaimer. The
@@ -1053,6 +1053,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Guarantee | Test |
 |---|---|
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
+| The rental check quotes only the listing's own words for a sign it reports, refuses a verdict other than allow or review, and is the catalogue's verified rental-check | `test/rental-check.test.js` |
 | Deals and Coupons drafts keep unknowns unknown: a price no given source is cited for is empty, an uncited code is left out, an expiry or price time that is not an ISO date is unknown, each said in gaps (before the model's own); a version whose step does not name the check (pinned, queued before, admin-edited) is checked too and never answered from the cache; the cached repeat carries the same checked draft; a caller without the capability or namespace is refused before any model call | `test/product-unknowns.test.js` |
 | `GET /api/v1/ai-companies` lists every company the router may send work to now (on, with its key; hidden ones too) and Google whenever `POST /api/v1/decisions` can call its Decisions API (its record on or off), with what it keeps and whether it trains, each fact with its page, "we don't know" when nobody recorded it, the weaker reading when two records share a company (whichever was read first), a name that never folds a provider into OpenVibe's own, community or unnamed line, a 503 (never an empty list) when the read fails, and no key, base URL, price or internal name; one line per company by its own name (Google for the Gemini key and both voices, Amazon for Polly, OpenRouter, Cloudflare), CLIP on OpenVibe's node on its own line and on a person's on the community one, a record's use from its capabilities when it has no model rows (and no line when it has none), where the company keeps the data when its page says, Anthropic, DeepSeek and Cloudflare (Workers AI's own models only) read from their own pages on 2026-12-23, and that reading reaching a Setup row that held the old placeholder | `test/ai-companies.test.js` |
 | Every model the Exchange catalog lists carries its own company's rules (age, places, business, what it may not be used for), each line with the company's own page and the day it was read: the 23 models listed on 2026-12-24 (`test/fixtures/exchange-catalog/callable-2026-12-24.json`) and every model the seed gives their providers; Gemma 4 follows its Apache 2.0 license, Muse Meta's Model API terms, whisper.cpp and CLIP OpenAI's MIT releases and BGE its MIT license, a license with no such rule saying so; a model on OpenVibe's own machines says no key is needed | `test/company-rules.test.js` |
@@ -1208,5 +1209,5 @@ The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, pro
 <!-- versions:start -->
 - openvibe-contracts: v0.506.0
 - openvibe-sdk: v0.253.0
-- openvibe-shared: v4.528.0
+- openvibe-shared: v4.530.0
 <!-- versions:end -->
