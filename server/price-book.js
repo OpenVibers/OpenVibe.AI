@@ -8,12 +8,17 @@
  *   createPriceBook({ billingUrl, fetchImpl, clock }) → { ceiling(item) }
  *     ceiling('ai.credits') → the book's margin in force now (a number), or null when Billing has no such row or
  *     cannot be read (then the setting is not limited here, and the refusal would only stop the owner's own work).
+ *   bound('ai.gpu') → the margin a charge to a person may not pass: the book's row in force now, or the last book read
+ *     well when a newer read fails (a stale book only ever lowers a price here); null when the book has no such row or
+ *     no Billing is configured; it throws when Billing has never been read, so a person is not charged a margin that
+ *     no book confirmed.
  */
 const TTL_MS = 5 * 60 * 1000;
 
 function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { now: () => Date.now() }, log = console } = {}) {
     let cached = null;
     let at = 0;
+    let last = null;   // the last book read well, kept past its five minutes for bound()
     async function current() {
         if (!billingUrl || typeof fetchImpl !== 'function') return null;
         if (cached && clock.now() - at < TTL_MS) return cached;
@@ -21,22 +26,33 @@ function createPriceBook({ billingUrl, fetchImpl = globalThis.fetch, clock = { n
             const res = await fetchImpl(`${String(billingUrl).replace(/\/+$/, '')}/api/v1/prices`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(3000) });
             if (!res.ok) throw new Error(`Billing answered ${res.status}`);
             const body = await res.json();
-            cached = new Map((Array.isArray(body.current) ? body.current : []).map((p) => [p.item, p]));
+            // An answer without the book's list is not an empty book: it is a book that could not be read.
+            if (!body || !Array.isArray(body.current)) throw new Error('Billing answered without a price list');
+            cached = new Map(body.current.filter((p) => p && typeof p === 'object').map((p) => [p.item, p]));
             at = clock.now();
+            last = cached;
             return cached;
         } catch (err) {
             log.warn && log.warn('[price-book] Billing\'s price list could not be read: ' + String(err && err.message));
             return null;
         }
     }
-    async function ceiling(item) {
-        const book = await current();
+    function margin(book, item) {
         const row = book && book.get(item);
         if (!row || row.kind !== 'margin_percent') return null;
         const n = Number(row.value);
         return Number.isFinite(n) ? n : null;
     }
-    return { ceiling, reset: () => { cached = null; at = 0; } };
+    async function ceiling(item) {
+        return margin(await current(), item);
+    }
+    async function bound(item) {
+        if (!billingUrl || typeof fetchImpl !== 'function') return null;
+        const book = (await current()) || last;
+        if (!book) throw new Error('Billing\'s price list could not be read');
+        return margin(book, item);
+    }
+    return { ceiling, bound, reset: () => { cached = null; at = 0; last = null; } };
 }
 
 module.exports = { createPriceBook };

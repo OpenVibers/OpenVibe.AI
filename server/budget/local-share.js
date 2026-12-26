@@ -125,22 +125,19 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
         return { ok: false, caller, why };
     }
 
-    function verdict(ctx, { count = true } = {}) {
+    function verdict(ctx, count = true) {
         const caller = callerOf(ctx);
         const budget = budgetOf(caller);
-        const no = (why) => (count ? refuse(caller, why) : { ok: false, caller, why });
         if (budget == null) return { ok: true, caller, budget };
+        const no = (why) => (count ? refuse(caller, why) : { ok: false, caller, why });
         if (!loaded) return no(`${caller}'s local model budget cannot be checked: its ledger has not been read`);
         if (usedMs(caller, now()) >= budgetMs(budget)) return no(`${caller} has used its ${budget} s of the local model for this window`);
         return { ok: true, caller, budget };
     }
 
-    /**
-     * Read-only: would the local offer take this caller now? Counts no refusal. The router's "can another model answer?"
-     * (a person who waits, server/providers/index.js anotherCanAnswer) asks it, so a spent budget is not counted on.
-     */
+    /** Whether the caller would be admitted now, counting nothing (the router's read-only look ahead). */
     function would(ctx) {
-        return verdict(ctx, { count: false }).ok;
+        return verdict(ctx, false).ok;
     }
 
     /** A look before waiting for the slot, so a caller already over its budget does not queue for nothing. */

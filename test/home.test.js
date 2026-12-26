@@ -149,6 +149,9 @@ t.test('/llms.txt stays on AI and carries the creation catalogue', async () => {
                 `- You get back: ${c.returns}`,
                 `- Who: ${who}${c.access.floor_18 ? ', 18+ only' : ''}`,
                 `- Cost: ${c.costs_coins ? 'a run may use paid AI after your free allowance' : 'free'}`,
+                ...[c.prerequisites.filter((p) => p.code !== 'coins').map((p) => p.text).join(' ')].filter(Boolean).map((text) => `- Needs: ${text}`),
+                `- Lands in: ${productName(c.destination.product)}, ${{ draft: 'as a draft you edit', proposal: 'as a proposal a person reviews', saved: 'saved as yours', shown: 'shown to you and not kept' }[c.destination.lands_as]}`,
+                `- Proof: ${c.evidence.status === 'verified' ? `checked by ${c.evidence.check}` : `not proven yet. ${c.evidence.note}`}`,
                 `- Start here: ${c.start_url}`,
                 `- Behind it: ${c.workflow ? `workflow \`${c.workflow}\`` : ''}${c.workflow && c.task ? ' · ' : ''}${c.task ? `task \`${c.task}\`` : ''}`, '');
         }

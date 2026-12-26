@@ -17,6 +17,7 @@ const { redactError } = require('../redact');
 const { createMulti, isMulti, withCaller } = require('./multi');
 const { createFind } = require('./find');
 const { createContents } = require('./contents');
+const searchLocale = require('./locale');
 const adapters = ['openverse', 'commons', 'searxng', 'openvibe', 'iconify',
     'deepseek', 'brave', 'exa', 'tavily', 'serper', 'serpapi', 'jina',
     'openvibe-egress', 'perplexity', 'kagi', 'google', 'unsplash', 'pexels', 'pixabay', 'brave-images',
@@ -41,6 +42,11 @@ const safeUrl = (s) => {
     } catch { return null; }
 };
 const credentialId = a => a.credential_id || a.id;
+/**
+ * On a search's 503 search.unavailable: the engines (provider, engine and credential ids) that refused the key itself
+ * (401 or 403), kept off the answer (the receipt's reasons are the contract's) for Setup's key test to read.
+ */
+const KEY_REFUSED = Symbol('search.keyRefused');
 // An amount as plain decimal text, never in exponent form: the billing routes parse money the same way.
 const plainDecimal = (value) => {
     const text = String(value);
@@ -56,6 +62,9 @@ function inputFor(kind, b) {
         const unknown = wanted.filter(c => !searchClasses.isClass(c));
         if (unknown.length) throw invalid(`class must be one of ${searchClasses.CLASS_NAMES.join(', ')}`);
     }
+    // Where and in which language (server/search/locale.js): checked, lower-cased, and only for a web search.
+    const locale = searchLocale.localeOf(b);
+    if (Object.keys(locale).length && kind !== 'web') throw invalid('region and language are for web search');
     if (kind === 'reverse_image') {
         const imageUrl = typeof b.image_url === 'string' && b.image_url.startsWith('https://') && b.image_url.length <= 8192 && safeUrl(b.image_url);
         const upload = typeof b.image === 'string' && /^data:image\/(?:png|jpe?g|gif|bmp|tiff|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(b.image);
@@ -85,7 +94,7 @@ function inputFor(kind, b) {
     if (b.private != null && typeof b.private !== 'boolean') throw invalid('private must be true or false');
     if (b.require_known_rights != null && typeof b.require_known_rights !== 'boolean') throw invalid('require_known_rights must be true or false');
     if (b.allow_provider_license != null && typeof b.allow_provider_license !== 'boolean') throw invalid('allow_provider_license must be true or false');
-    return { ...b, q: kind === 'fetch' ? undefined : b.q.trim(), limit: b.limit || 10 };
+    return { ...b, ...locale, q: kind === 'fetch' ? undefined : b.q.trim(), limit: b.limit || 10 };
 }
 // ── Image rights (plan §W.2 step 1, 11-13) ─────────────────────────────────────────────────────────────────────────────
 // What a result says about reuse, kept apart from what it IS. A web-image discovery engine finds where a picture appears;
@@ -224,9 +233,11 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     // What each v2 depth really costs and takes, from its last 200 receipts (plan AD.34 item 5).
     const depthStats = require('./depth-stats').createDepthStats({ db, valkey, now, log });
     const assetEvents = events || createMemoryEvents();
-    const providerFor = (a, providers) => providers.find(p => p.metadata?.search_adapters?.includes(a.id));
-    function binding(a, providers) {
-        const provider = providerFor(a, providers);
+    // pinned: the one provider row a key test binds (Setup's provider test); another row advertising the same engine
+    // never stands in for it, so its key is never the one sent.
+    const providerFor = (a, providers, pinned = null) => providers.find(p => (!pinned || p.key === pinned) && p.metadata?.search_adapters?.includes(a.id));
+    function binding(a, providers, pinned = null) {
+        const provider = providerFor(a, providers, pinned);
         // Existing environment-backed search stays available until the owner manages its registry row.
         // New adapters require an enabled registry entry when running inside the service.
         const managed = Boolean(registry && (a.registry_required || provider && (provider.origin === 'admin' || provider.status === 'active' || providerSecret(provider, env))));
@@ -260,6 +271,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         }
         if (b.upstream && !(a.upstreams || []).includes(b.upstream)) out.push('upstream');
         if (kind === 'reverse_image' && b.image && !a.uploads) out.push('image upload');
+        out.push(...searchLocale.unsupported(a, b));
         return [...new Set(out)];
     }
     async function engines() {
@@ -293,7 +305,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         if (isMulti(body)) return multi.prepareMulti(kind, body, context);
         return prepareOne(kind, body, context);
     }
-    async function prepareOne(kind, body, { subject = null } = {}) {
+    async function prepareOne(kind, body, { subject = null, provider: pinned = null } = {}) {
         const b = inputFor(kind, body);
         if (b.type === 'icon') kind = 'icons';
         if (kind === 'reverse_image' && (!b.engine || b.engine === 'auto'))
@@ -352,7 +364,9 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                 continue;
             }
             const own = a.byok && subject && credentials ? await credentials.searchForRun(subject, credentialId(a)) : null;
-            const state = binding(a, providers);
+            const state = binding(a, providers, pinned);
+            // A key test of one provider row: an engine that row does not advertise is not that row's key.
+            if (pinned && (!state.provider || state.provider.key !== pinned)) continue;
             // The hold is the card's ceiling × the units this call may use, and never less than the reserve the
             // engine declares for itself. Both are integer nano-USD.
             const card = cardOf(a.id);
@@ -404,11 +418,15 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         selected.sort((a, b) => (a.estimateNano < b.estimateNano ? -1 : a.estimateNano > b.estimateNano ? 1 : 0));
         const runnable = selected.filter(c => !c.skipReason);
         if (!runnable.length) {
-            const requested = FILTER_KEYS.filter(k => b[k] != null && b[k] !== '' && b[k] !== false && !(k === 'type' && b.type === 'icon'));
+            const requested = [...FILTER_KEYS, ...searchLocale.KEYS].filter(k => b[k] != null && b[k] !== '' && b[k] !== false && !(k === 'type' && b.type === 'icon'));
             const TERMS_REASONS = ['terms_unreviewed', 'terms_disallow_purpose', 'privacy_incompatible', 'retention_incompatible'];
             if (selected.length && selected.every(c => TERMS_REASONS.includes(c.skipReason)))
                 throw new AiError(422, 'search.terms', `No engine's terms allow this request (${searchTerms.purposeOf(b)}${b.private ? ', private' : ''})`);
-            if (skippedForFilters.size)
+            // Every engine left honours the filters: one that is resting after a failure or above the caller's price is
+            // a 503 below, not a request no engine can honour (12-23: one Serper 502 turned a minute of region searches
+            // into "cannot honour region", and a monitor's run said its feed could never work).
+            const resting = selected.some(c => FREE_SKIPS.has(c.skipReason));
+            if (skippedForFilters.size && !resting)
                 throw new AiError(422, 'search.unsupported', `No configured engine can honour the requested filters (${[...new Set(requested)].join(', ') || 'engine limitation'})`);
             if (named && named.length)
                 throw new AiError(422, 'search.unsupported', `No ${named.join(' or ')} engine serves this search`);
@@ -470,6 +488,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         const budgetNano = budget === Infinity ? null : BigInt(Math.max(0, Math.round(Number(budget) * 1e9)));
         const capNano = plan.b.max_cost_usd == null ? null : parseCostUsd(plainDecimal(plan.b.max_cost_usd));
         const attempts = [];
+        const keyRefused = new Set();
         const attempt = (c, status, started, cost, reason) => ({ provider: c.provider || credentialId(c.a), engine: c.a.id, class: c.a.class, status,
             ...(reason ? { reason } : {}), time_ms: Math.max(0, now() - started), cost_usd: cost });
         for (const c of plan.candidates) {
@@ -550,13 +569,19 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                     : ['AbortError', 'TimeoutError'].includes(error.name) || error.code === 'provider.timeout' ? 'timeout'
                         : /usage is missing|Invalid engine cost|Invalid search response/.test(error.message || '') ? 'invalid_response' : 'upstream_error';
                 attempts.push(attempt(c, 'error', attemptStart, rateCards.usdOf(failedNano), reason));
+                // Only the service's saved key: a person's own key refused says nothing about it. A refusal is a 401 or
+                // 403, or the code the engine names a refused key with on another status (Brave: 422 SUBSCRIPTION_TOKEN_INVALID).
+                const refusedCode = Boolean(error.upstreamCode) && Array.isArray(c.a.refused_codes) && c.a.refused_codes.includes(error.upstreamCode);
+                if (!error.target && !c.own && (error.upstreamStatus === 401 || error.upstreamStatus === 403 || refusedCode)) {
+                    for (const id of [c.provider, c.a.id, credentialId(c.a)]) if (id) keyRefused.add(id);
+                }
                 if (failedNano) { incurredNano += failedNano; if (!c.own) { chargeNano += failedNano; openNano += failedNano; } }
                 // A page that refused a reader (its status, its redirects, its size) says nothing about the reader: only
                 // the reader's own failures open its breaker (11-20: one picky site switched page reading off for all).
                 if (!error.target) await circuit.trip(c.scope, c.engine, now() + 60000);
             }
         }
-        throw priced(new AiError(503, 'search.unavailable', 'The selected engines did not answer', { attempts }), chargeNano);
+        throw Object.assign(priced(new AiError(503, 'search.unavailable', 'The selected engines did not answer', { attempts }), chargeNano), { [KEY_REFUSED]: keyRefused });
     }
     async function search(kind, b, context = {}) {
         const plan = context.plan || await prepare(kind, b, context);
@@ -627,7 +652,16 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     }
     multi = createMulti({ prepare: prepareOne, execute, llm, now, CHARGE, usdOf: rateCards.usdOf, log });
     contents = createContents({ prepare: prepareOne, execute, llm, now, CHARGE, usdOf: rateCards.usdOf, fetchImpl, log });
+    /** The engines among `ids` whose shared circuit is open now: automatic search skips them until it closes. */
+    async function paused(ids) {
+        const out = [];
+        for (const id of ids || []) {
+            const until = await circuit.openUntil('shared', id);
+            if (until > now()) out.push({ engine: id, until });
+        }
+        return out;
+    }
     find = createFind({ prepare, search, contents: readContents, llm, withCaller, fetchImpl, targetGuard, now, CHARGE, usdOf: rateCards.usdOf, log, profiles: findProfiles });
-    return { engines, depths, search, read, contents: readContents, find: findThings, findProfiles: () => find.listFindProfiles(), prepare, trackDownload, pixabayImage };
+    return { engines, depths, search, read, contents: readContents, find: findThings, findProfiles: () => find.listFindProfiles(), prepare, trackDownload, pixabayImage, paused };
 }
-module.exports = { createSearch, adapters, credentialId, CHARGE, rightsOf, shortQuery };
+module.exports = { createSearch, adapters, credentialId, CHARGE, KEY_REFUSED, rightsOf, shortQuery };
