@@ -118,7 +118,7 @@ async function main() {
         assert.ok(a.status < 300, a.text);
         const b = await request(h.base, 'POST', '/api/v1/models', { tok: service, body: {
             provider_key: key, model_key: model, type: 'chat', context_window: options.context || 2048, cost: options.cost || price,
-            metadata: { rate_version: 'fixture-existing-table-v1', ...(options.retail ? { owner_override: { cost: options.retail } } : {}), ...(options.attested !== false ? {
+            metadata: { rate_version: 'fixture-existing-table-v1', ...(options.modelMetadata || {}), ...(options.retail ? { owner_override: { cost: options.retail } } : {}), ...(options.attested !== false ? {
                 physical_meter: { protocol: 'openai-text-v1', request_fee: false, tiers: options.tiers || ['standard'] },
             } : {}) },
         } });
@@ -542,6 +542,29 @@ async function main() {
             assert.equal(row.state, 'unknown');
             assert.equal(row.tariff.tiers.standard.supply.output, '10000000000');
             assert.notEqual(row.tariff.version, prior.tariff.version);
+        });
+        await check('a gateway model whose own access evidence is withdrawn gets no further capped request', async () => {
+            // Main's rule (#1060): a gateway's agreement is not every model's, so its model is resold only with its own
+            // evidence. The capped ledger re-reads the offer on every wire attempt; the reasoning retry is one.
+            let i = 0;
+            const gateway = await define('gateway', { model: 'gpt-5-mini', metadata: { access_per_model: true },
+                modelMetadata: { access_evidence: { source: 'https://example.com/terms/gpt-5-mini', checked: '2026-01-05' } },
+                answer: async req => {
+                    if (++i > 1) return json(200, ok(req));
+                    const row = await h.db.prepare('SELECT metadata FROM models WHERE provider_key = ?').get('gateway');
+                    const meta = JSON.parse(row.metadata);
+                    delete meta.access_evidence;
+                    await h.db.prepare('UPDATE models SET metadata = ? WHERE provider_key = ?').run(JSON.stringify(meta), 'gateway');
+                    return json(200, ok(req, { text: '', output: 121, reasoning: 121, finish: 'length' }));
+                } });
+            await pin(gateway);
+            const before = snapshot();
+            const r = await post({ max_cost_usd: '0.060', max_tokens: 1 });
+            assert.equal(r.status, 402, r.text);
+            assert.equal(r.body.error.code, 'billing.physical_rate_unavailable');
+            assert.deepEqual(providerCalls.slice(before.called).map(x => x.key), ['gateway'], 'no request after the evidence went');
+            assert.deepEqual((await attempts(r)).map(a => a.state), ['settled'], 'the answered attempt is still charged');
+            assert.equal(snapshot().paid, before.paid + 1);
         });
         await check('charged result is durable and does not get another provider when Billing acknowledgement is lost', async () => {
             const paidOffer = await define('outbox');

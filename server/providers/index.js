@@ -3159,7 +3159,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const sameProvider = current?.status === 'active' && ['kind', 'base_url', 'auth_mode', 'secret_ref', 'provider_access', 'billing_profile']
                         .every(field => current[field] === p[field]);
                     const row = model && sameProvider ? await registry.getModel(p.key, model) : null;
-                    if (local || !sameProvider || row?.status !== 'active' || row.metadata?.missing_since || !modelCatalog.managedAccessAllowed(current))
+                    // The offer's own access, as the router read it (#1060): a gateway's model needs its own evidence.
+                    if (local || !sameProvider || row?.status !== 'active' || row.metadata?.missing_since || !modelCatalog.managedOfferAllowed(current, row, clock.now()))
                         throw new AiError(402, 'billing.physical_rate_unavailable', 'the exact provider offer is no longer available to cap');
                     const meta = { retail: modelCatalog.retailRate(row, current), retailFor: (m) => modelCatalog.retailRate(row, current, { maxMarkup: m }) };
                     const retail = ctx.physicalBalance
