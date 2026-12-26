@@ -7,9 +7,13 @@ const { boot, token } = require('./helpers');
 const { createKeys } = require('../server/platform/keys');
 const { createSearch, CHARGE } = require('../server/search');
 const { inputOf, STEP_USD, createFind } = require('../server/search/find');
-const { PROFILES, TYPES } = require('../server/search/find-profiles');
+const { siteOf } = require('../server/search/fusion');
+const extras = require('../server/search/extras');
+const exa = require('../server/search/exa-compat');
+const { PROFILES, TYPES, FIND_TIME_MS } = require('../server/search/find-profiles');
 const { read, same, carries, support, voices, ownSite, agreeOn } = require('../server/search/find-agree');
-const { createMulti } = require('../server/search/multi');
+const { localCurrency } = require('../server/search/find-amounts');
+const { createMulti, inputOf: searchInputOf } = require('../server/search/multi');
 const { LATE, createLate, seal, openOf } = require('../server/search/late-read');
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -60,8 +64,8 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
     for (const bad of ['2026-12-45', '2026-13-01', '2026-02-31T10:00', '9999-99-99', '2026-12-23T99:99', '2026-12-21T24:00', '2026-12-21T10:60', '2026-12-21T10:00+15:00', '2026-12-21T10:00+09:07']) assert.equal(read('date', bad), null, bad);
     {
         const facts = (rows, sources, name, type) => agreeOn(rows.map((r) => ({ field: name, ...r })), { fields: [{ name, type, about: '' }], sources: sources.map((x, i) => ({ url: `https://s${i + 1}.com/x`, title: '', text: x })) });
-        const money = facts([{ value: 'JPY 39600', cited: [1, 2] }, { value: 'USD 39600', cited: [3] }], ['39,600円', 'costs 39,600', 'US$39,600'], 'price', 'money').facts[0];
-        assert.deepEqual([money.value, money.status, money.others.map((o) => o.value)], [{ amount: 39600, currency: 'JPY' }, 'disputed', [{ amount: 39600, currency: 'USD' }]], 'two currencies are two prices; an amount without one settles neither and is no third');
+        const money = facts([{ value: 'JPY 39600', cited: [1, 2] }, { value: 'USD 39600', cited: [3] }], ['39,600円', 'costs 39,600', 'US$39,600'], 'price', 'money').facts;
+        assert.deepEqual(money.map((f) => [f.value, f.status, f.others]), [[{ amount: 39600, currency: 'JPY' }, 'reported', undefined], [{ amount: 39600, currency: 'USD' }, 'reported', undefined]], 'two currencies are two prices, not a dispute; an amount without one settles neither and is no third');
         const day = facts([{ value: '2026-12-21T10:00+09:00', cited: [1, 2] }], ['December 21, 2026, 10:00 JST', 'on December 21, 2026'], 'opens', 'date').facts[0];
         assert.equal(day.value, '2026-12-21T10:00+09:00');
         const noZone = facts([{ value: '2026-12-21T10:00+09:00', cited: [1, 2] }], ['December 21, 2026, 10:00', 'on December 21, 2026'], 'opens', 'date').facts[0];
@@ -242,6 +246,238 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
     assert.match(wallPost.gaps[0], /add a photo or a few words/);
     readable = true;
     ok('a post only signed-in people see: it says what to add, and guesses nothing');
+
+    // ── The two wrong answers of 12-23 (POST /v1/find, profile shoe_release), on recorded pages ──
+    // (1) An Instagram post behind a sign-in was read "ok" holding only the account's name, and came back as "Moc Toe Mid"
+    // and "6-inch Premium Waterproof Boots", things of other pages the link never named. (2) The boot is $240 on two US
+    // pages and ¥39,600 on a Japanese one, and the answer said 240 "disputed" against 39600, both with currency null.
+    {
+        const POST_GAP = 'The post could not be read. Some sites only show it to people who are signed in: add a photo or a few words.';
+        const RECORDED = {
+            'https://www.instagram.com/p/DhKiivujaVU/': ['timberland_jp • Instagram', 'timberland_jp\nLog in\nSign up'],
+            'https://www.instagram.com/p/DhSonicPost1/': ['timberland_jp on Instagram', 'timberland_jp on Instagram: "Sonic the Hedgehog × Timberland. The 6-inch boot for Sonic\'s 35th, out 12.23. Raffle opens 12.21, sign up at the link in bio." Log in Sign up'],
+            'https://news.example.jp/sonic-boot': ['Before you continue', 'We use cookies to improve your experience on our site. Accept all Reject all Manage preferences Privacy policy'],
+            'https://www.timberland.co.jp/news/sonic-jp': ['ティンバーランド', 'ソニック35周年記念モデル。価格 ¥39,600(税込)。'],
+            'https://www.timberland.com/en-us/p/sonic-x-timberland-6-inch-boot': ['Sonic x Timberland 6-Inch Boot', `Sonic x Timberland 6-Inch Boot. $240.00. Free shipping. ${filler('u')}`],
+            'https://sneakernews.com/2026/12/20/sonic-timberland/': ['Sonic x Timberland 6-Inch Boot drops December 23', `The Sonic x Timberland 6-Inch Boot releases on December 23 for $240. ${filler('n')}`],
+            'https://www.timberland.com/en-us/p/moc-toe-mid': ['Moc Toe Mid', `Timberland Moc Toe Mid boot. $190.00. ${filler('m')}`],
+            'https://www.timberland.com/en-us/p/6-inch-premium': ['6-inch Premium Waterproof Boots', `Timberland 6-inch Premium Waterproof Boots. $210.00. ${filler('p')}`],
+            // Google's consent page, word for word: long, and none of it the link's.
+            'https://consent.google.com/ml': ['Before you continue to Google', 'We use cookies and data to deliver and maintain Google services, track outages and protect against spam, fraud and abuse, measure audience engagement and site statistics to understand how our services are used and enhance the quality of those services. If you choose to "Accept all", we will also use cookies and data to develop and improve new services, deliver and measure the effectiveness of ads, show personalised content depending on your settings, show personalised ads depending on your settings. If you choose "Reject all", we will not use cookies for these additional purposes. Non-personalised content is influenced by things like the content that you\'re currently viewing, activity in your active Search session, and your location. Non-personalised ads are influenced by the content that you\'re currently viewing and your general location. Personalised content and ads can also include more relevant results, recommendations and tailored ads based on your past activity from this browser, like previous Google searches. We also use cookies and data to tailor the experience to be age-appropriate, if relevant. Select "More options" to see additional information, including details about managing your privacy settings. You can also visit g.co/privacytools at any time.\nReject all\nAccept all\nMore options'],
+            'https://shop.example.ca/p/trail-boot': ['Trail Boot', 'Trail Boot — CAD 240.'],
+            'https://www.trailco.com/p/trail-boot': ['Trail Boot', 'Trail Boot. $30. Ships from Portland, Oregon.'],
+            'https://shop.example.ca/p/trail-boot-usd': ['Trail Boot', 'All prices in USD. Trail Boot $30. Ships from Portland, Oregon.'],
+            // The maker's page a catalog's link leads to: the boot is gone, and no price is written on it.
+            'https://www.trailco.com/p/trail-boot-gone': ['Trailco Trail Boot', 'Trail Boot. This item is out of stock.'],
+            // The maker's news of November 2024 (its own date, the third), and one of this month: "opens December 23" of each.
+            'https://www.trailco.com/p/trail-boot-store-2024': ['Trailco Trail Boot store', 'The Trail Boot store opens December 23.', '2024-11-05T09:00:00Z'],
+            'https://www.trailco.com/p/trail-boot-store-2026': ['Trailco Trail Boot store', 'The Trail Boot store opens December 23.', '2026-12-01T09:00:00Z'],
+            // A shop's own words that a wall also says: cookies, a privacy screen.
+            'https://bakery.example.ca/p/cookies': ['Chocolate Chip Cookies', 'A dozen hand-baked chocolate chip cookies with toasted walnuts cost CAD 24.'],
+            'https://shop.example.com/p/privacy-screen': ['Privacy Screen Protector', 'Privacy screen protector for the phone. Two in a box.'],
+        };
+        const MOVED = { 'https://trail.example.ca/go/boot': 'https://www.trailco.com/p/trail-boot', 'https://boots.example.ca/r/trail-boot': 'https://www.trailco.com/p/trail-boot', 'https://catalog.example.com/r/trail-boot': 'https://www.trailco.com/p/trail-boot-gone',
+            'https://boots.example.ca/r/trail-boot-dot': 'https://www.trailco.com./p/trail-boot',
+            'https://boots.example.ca/r/store-2024': 'https://www.trailco.com/p/trail-boot-store-2024', 'https://boots.example.ca/r/store-2026': 'https://www.trailco.com/p/trail-boot-store-2026' };
+        const unsearched = (l) => l.includes('instagram') || l.includes('example.jp') || l.includes('google') || l.includes('trail') || l.includes('bakery') || l.includes('privacy');
+        let searchMoved = false;   // the search finds only a .ca address that redirects to the US shop
+        const searched = [], steps = [];
+        let ownAddress = false;   // the model gives another boot the link's own address as its page
+        let trailPrice = '$30';   // what the model writes of the trail boot's price
+        const fetch12 = async (url) => {
+            // A host may end in the root's dot ("www.trailco.com." is www.trailco.com): the same page.
+            const u = new URL(url), at = `${u.origin}${u.pathname}`.replace(/^(https:\/\/[^/]+)\.(?=\/)/, '$1');
+            if (u.hostname === 'api.search.brave.com') {
+                searched.push(u.searchParams.get('q'));
+                if (searchMoved === 'dot') return json({ web: { results: [{ title: 'Trail Boot', url: 'https://boots.example.ca/r/trail-boot-dot', description: 'Trail Boot. $30.' }] } });
+                if (searchMoved === 'dotted') return json({ web: { results: [{ title: 'Trail Boot', url: 'https://www.trailco.com./p/trail-boot', description: 'Trail Boot. $30.' }] } });
+                // A listing dated November 2024, as the address searched is: its date is not where the link led.
+                if (/^store-/.test(searchMoved)) return json({ web: { results: [{ title: 'Trail Boot store', url: `https://boots.example.ca/r/${searchMoved}`, description: 'The Trail Boot store.', page_age: '2024-11-04T00:00:00' }] } });
+                if (searchMoved === 'catalog') return json({ web: { results: [{ title: 'Trail Boot USD 30', url: 'https://catalog.example.com/r/trail-boot', description: 'Trail Boot. USD 30.' }] } });
+                if (searchMoved) return json({ web: { results: [{ title: 'Trail Boot', url: 'https://boots.example.ca/r/trail-boot', description: 'Trail Boot. $30.' }] } });
+                return json({ web: { results: Object.entries(RECORDED).filter(([l]) => !unsearched(l)).map(([link, [title, body]]) => ({ title, url: link, description: body.slice(0, 200) })) } });
+            }
+            if (u.hostname === 'search.openvibe.network') return json({ results: [] });
+            if (MOVED[at]) return new Response(null, { status: 302, headers: { location: MOVED[at] } });
+            const page = RECORDED[at];
+            return page ? new Response(`<html><head><title>${page[0]}</title>${page[2] ? `<meta property="article:published_time" content="${page[2]}">` : ''}</head><body><p>${page[1].replace(/\n/g, '</p><p>')}</p></body></html>`, { status: 200, headers: { 'content-type': 'text/html' } }) : new Response('no', { status: 404 });
+        };
+        // The model of 12-23: from a page that names nothing it still names a boot, and lists what other pages sell.
+        const model = { call: async (req) => {
+            steps.push(req.schemaName);
+            // A question of its own (the dated store pages) is searched as asked, so no kept search of another answers it.
+            const store = /The person asks: (Trail Boot store-\d+)/.exec(req.user);
+            if (req.schemaName === 'find_plan') return { json: { name: 'Timberland 6-inch Premium Waterproof Boots', queries: [store ? store[1] : 'Timberland boots'] }, model: 'fake/small', cost_usd: 0.0004 };
+            const n = (path) => { const m = [...req.user.matchAll(/^\[(\d+)\] .*\n(https:\S+)/gm)].find((x) => x[2].includes(path)); return m ? [Number(m[1])] : []; };
+            const row = (field, value, ...cited) => ({ field, value, cited: cited.flat() });
+            const sonic = { name: 'Sonic x Timberland 6-Inch Boot', kind: 'shoe', maker: 'Timberland', maker_cited: n('sneakernews'), facts: [
+                row('price', '$240', n('sonic-x-timberland'), n('sneakernews')), row('price', '¥39,600', n('sonic-jp')), row('release', '2026-12-23', n('sneakernews')),
+            ].filter((r) => r.cited.length) };
+            const trail = /Trail Boot/.test(req.user) && { name: 'Trail Boot', kind: 'shoe', maker: null, facts: [/opens December 23/.test(req.user) ? row('release', '2026-12-23', n('trail-boot')) : row('price', /CAD 240/.test(req.user) ? 'CAD 240' : trailPrice, n('trail-boot'))] };
+            const shop = [/Chocolate Chip Cookies/.test(req.user) && { name: 'Chocolate Chip Cookies', kind: 'product', maker: null, facts: [row('price', 'CAD 24', n('cookies'))] },
+                /Privacy Screen Protector/.test(req.user) && { name: 'Privacy Screen Protector', kind: 'product', maker: null, facts: [row('variant', 'Two in a box', n('privacy-screen'))] }].filter(Boolean);
+            return { json: { things: [
+                ...(trail ? [trail] : []), ...shop,
+                ...(sonic.facts.length ? [sonic] : []),
+                { name: 'Moc Toe Mid', kind: 'shoe', maker: 'Timberland', facts: [row('price', 'USD 190', n('moc-toe-mid')), ...(ownAddress ? [row('official_page', 'https://www.instagram.com/p/DhSonicPost1/', n('DhSonicPost1'))] : [])] },
+                { name: '6-inch Premium Waterproof Boots', kind: 'shoe', maker: 'Timberland', facts: [row('price', 'USD 210', n('6-inch-premium'))] },
+            ] }, model: 'fake/reader', cost_usd: 0.003 };
+        } };
+        const s12 = createSearch({ fetchImpl: fetch12, llm: model, targetGuard: async () => {}, env: { SEARCH_BRAVE_KEY: 'k' }, log: { warn() {}, log() {}, error() {} } });
+
+        for (const url of ['https://www.instagram.com/p/DhKiivujaVU/', 'https://news.example.jp/sonic-boot', 'https://consent.google.com/ml?continue=https://www.google.com/search?q=boot']) {
+            searched.length = 0; steps.length = 0;
+            const got = await s12.find({ url, profile: 'shoe_release' });
+            assert.deepEqual([got.things, got.gaps, got.sources, searched, steps], [[], [POST_GAP], [], [], []], `${url}: a wall is no page, and nothing is guessed from the site's name`);
+            assert.ok(got.receipt.steps.some((x) => x.step === 'source' && x.reason === 'unread'), JSON.stringify(got.receipt.steps));
+        }
+        ok('a post behind a sign-in or a cookie wall is not read: no thing, and the gap says what to add');
+
+        // A short product card is a page: its name and its price, read; nothing searched with sources 0, no sign-in gap.
+        searched.length = 0;
+        const card = await s12.find({ url: 'https://shop.example.ca/p/trail-boot', sources: 0, profile: 'shoe_release' });
+        assert.deepEqual([card.things.map((t) => [t.name, t.facts.map((f) => [f.field, f.value])]), card.gaps.includes(POST_GAP), card.sources.map((x) => x.url)],
+            [[['Trail Boot', [['price', { amount: 240, currency: 'CAD' }]]]], false, ['https://shop.example.ca/p/trail-boot']], JSON.stringify([card.things, card.gaps]));
+        ok('a product card of a few words is read: "Trail Boot — CAD 240" keeps its name and price');
+
+        // A .ca link that redirects to a shop of no one country: the page is the shop's, its "$30" no Canadian price.
+        const moved = await s12.find({ url: 'https://trail.example.ca/go/boot', sources: 0, profile: 'shoe_release' });
+        const movedPrice = moved.things[0].facts.find((f) => f.field === 'price');
+        assert.deepEqual([moved.sources.map((x) => x.url), movedPrice.value, movedPrice.unknown], [['https://www.trailco.com/p/trail-boot'], { amount: 30, currency: null }, ['currency']], JSON.stringify(moved));
+        // Sent again (the kept read answers) and two at once beside the card: each keeps where its own link led.
+        const [movedAgain, cardAgain] = await Promise.all([s12.find({ url: 'https://trail.example.ca/go/boot', sources: 0, profile: 'shoe_release' }), s12.find({ url: 'https://shop.example.ca/p/trail-boot', sources: 0, profile: 'shoe_release' })]);
+        assert.deepEqual([movedAgain.sources.map((x) => x.url), movedAgain.things[0].facts[0].value, cardAgain.sources.map((x) => x.url), cardAgain.things[0].facts[0].value],
+            [['https://www.trailco.com/p/trail-boot'], { amount: 30, currency: null }, ['https://shop.example.ca/p/trail-boot'], { amount: 240, currency: 'CAD' }]);
+        // The page names its currency: on a .ca site "All prices in USD. $30" is no Canadian price, and the model's USD row is kept.
+        for (const price of ['$30', 'USD 30']) {
+            trailPrice = price;
+            const usdPage = await s12.find({ url: 'https://shop.example.ca/p/trail-boot-usd', sources: 0, profile: 'shoe_release', official_domains: ['shop.example.ca'] });
+            const f = usdPage.things.length ? usdPage.things[0].facts.find((x) => x.field === 'price') : null;
+            assert.deepEqual(f && [f.value, f.status, f.unknown], [{ amount: 30, currency: null }, 'reported', ['currency']], `${price}: ${JSON.stringify(usdPage.things)}`);
+        }
+        trailPrice = '$30';
+        // A page found by the search is where its link led too: the .ca address redirects to the US shop, so "$30" is no Canadian price.
+        searchMoved = true;
+        const searchedMoved = await s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release' });
+        searchMoved = false;
+        const searchedPrice = searchedMoved.things.length ? searchedMoved.things[0].facts.find((f) => f.field === 'price') : null;
+        assert.deepEqual([searchedMoved.sources.map((x) => x.url), searchedPrice && searchedPrice.value, searchedPrice && searchedPrice.unknown],
+            [['https://www.trailco.com/p/trail-boot'], { amount: 30, currency: null }, ['currency']], JSON.stringify([searchedMoved.sources, searchedMoved.things]));
+        ok('the page\'s address is where the link led, given or searched, and a currency the page names comes before its site\'s country');
+
+        // The search's title and snippet are of the address searched: a catalog's "Trail Boot USD 30" that leads to the maker's
+        // page saying only "out of stock" is no price on the maker's page, and the source is titled as that page titles itself.
+        searchMoved = 'catalog'; trailPrice = 'USD 30';
+        const catalog = await s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release', official_domains: ['trailco.com'] });
+        const catalogPrices = catalog.things.flatMap((t) => t.facts.filter((f) => f.field === 'price'));
+        assert.deepEqual([catalog.sources.map((x) => [x.url, x.title]), catalogPrices], [[['https://www.trailco.com/p/trail-boot-gone', 'Trailco Trail Boot']], []], JSON.stringify([catalog.sources, catalog.things]));
+        // Sent again, and beside the first redirect at once: neither borrows the other's title.
+        searchMoved = 'catalog';
+        const [catalogAgain] = await Promise.all([s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release', official_domains: ['trailco.com'] })]);
+        assert.deepEqual([catalogAgain.sources.map((x) => x.title), catalogAgain.things.flatMap((t) => t.facts.filter((f) => f.field === 'price'))], [['Trailco Trail Boot'], []]);
+        searchMoved = false; trailPrice = '$30';
+        ok('a searched page that redirects keeps its own title and words: the search\'s "USD 30" is not confirmed by the maker\'s page');
+
+        // Its date is the page's own too (the review of 1fb2bccb): the listing and the maker's page both say November 2024,
+        // so the page's "opens December 23" is no December 23 of 2026. A page of this month that says it is, whatever the listing.
+        for (const [mode, day, release] of [['store-2024', '2024-11-05T09:00:00Z', []], ['store-2026', '2026-12-01T09:00:00Z', [['2026-12-23', 'reported']]]]) {
+            searchMoved = mode;
+            const dated = await s12.find({ q: `Trail Boot ${mode}`, sources: 1, profile: 'shoe_release' });
+            assert.deepEqual([dated.sources.map((x) => [x.url, x.published]), dated.things.flatMap((t) => t.facts.filter((f) => f.field === 'release').map((f) => [f.value, f.status]))],
+                [[[`https://www.trailco.com/p/trail-boot-${mode}`, day]], release], `${mode}: ${JSON.stringify([dated.sources, dated.things])}`);
+            const listed = await s12.search('web', { q: `Trail Boot ${mode}`, depth: 'fast', steps: { pages_read: 1 }, text: true });
+            assert.deepEqual(listed.results.map((r) => [r.final_url, r.final_published]), [[`https://www.trailco.com/p/trail-boot-${mode}`, day]], `${mode}: ${JSON.stringify(listed.results)}`);
+        }
+        searchMoved = false;
+        ok('a searched page that redirects keeps its own date: a November 2024 page\'s "opens December 23" is no 2026 day');
+
+        // The caller's domains hold for where the link led: an allowed .ca address that redirects to an excluded shop (or out
+        // of the included sites) is that shop's page, never a source, never read into the facts or the search's results.
+        searchMoved = true;
+        for (const limits of [{ exclude_domains: ['trailco.com'] }, { include_domains: ['example.ca'] }]) {
+            const fenced = await s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release', ...limits });
+            assert.deepEqual([fenced.sources, fenced.things], [[], []], `${JSON.stringify(limits)}: ${JSON.stringify([fenced.sources, fenced.things])}`);
+            const listed = await s12.search('web', { q: 'Trail Boot', depth: 'fast', steps: { pages_read: 1 }, text: true, ...limits });
+            assert.deepEqual(listed.results.map((r) => r.final_url || r.url), [], `${JSON.stringify(limits)}: ${JSON.stringify(listed.results)}`);
+            assert.ok(listed.receipt.steps.some((x) => x.reason === 'redirected_off_domains' && x.left_out === 1), JSON.stringify(listed.receipt));
+        }
+        const open = await s12.search('web', { q: 'Trail Boot', depth: 'fast', steps: { pages_read: 1 }, text: true, exclude_domains: ['other.example'] });
+        assert.deepEqual(open.results.map((r) => [r.url, r.final_url, r.title, r.final_title]), [['https://boots.example.ca/r/trail-boot', 'https://www.trailco.com/p/trail-boot', 'Trail Boot', 'Trail Boot']], 'a redirect to an allowed site stays');
+        searchMoved = false;
+        ok('exclude_domains and include_domains hold for where a read link led, in /v1/find and /v1/search');
+
+        // A host written with the root's trailing dot is the same site: "www.trailco.com." is trailco.com, excluded when
+        // trailco.com is, and included when it is. Where the link led (a redirect), and the address the search found.
+        assert.deepEqual(['https://www.trailco.com./p', 'https://shop.trailco.co.uk./p'].map((u) => [siteOf(u), extras.hostOf(u)]), [['trailco.com', 'trailco.com'], ['trailco.co.uk', 'shop.trailco.co.uk']]);
+        assert.deepEqual(searchInputOf(exa.searchBody({ url: 'https://www.trailco.com./p/trail-boot', excludeSourceDomain: true }, {}, { similar: true })).exclude, ['trailco.com'], 'excludeSourceDomain of a dotted address');
+        for (const mode of ['dot', 'dotted']) {
+            searchMoved = mode;
+            const fenced = await s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release', exclude_domains: ['trailco.com'] });
+            assert.deepEqual([fenced.sources, fenced.things], [[], []], `${mode}: ${JSON.stringify([fenced.sources, fenced.things])}`);
+            const listed = await s12.search('web', { q: 'Trail Boot', depth: 'fast', steps: { pages_read: 1 }, text: true, exclude_domains: ['trailco.com'] });
+            assert.deepEqual(listed.results.map((r) => [r.url, r.final_url]), [], `${mode}: ${JSON.stringify(listed.results)}`);
+            // The redirect goes after its read; the dotted address the search found goes before anything reads it.
+            assert.equal((listed.receipt.steps || []).some((x) => x.reason === 'redirected_off_domains' && x.left_out === 1), mode === 'dot', `${mode}: ${JSON.stringify(listed.receipt)}`);
+            // Sent again, and two at once: each refuses it again.
+            const twice = await Promise.all([1, 2].map(() => s12.search('web', { q: 'Trail Boot', depth: 'fast', steps: { pages_read: 1 }, text: true, exclude_domains: ['trailco.com'] })));
+            assert.deepEqual(twice.map((x) => x.results.length), [0, 0], mode);
+        }
+        searchMoved = 'dotted';
+        const included = await s12.search('web', { q: 'Trail Boot', depth: 'fast', steps: { pages_read: 1 }, text: true, include_domains: ['trailco.com'] });
+        assert.deepEqual(included.results.map((r) => r.url), ['https://www.trailco.com./p/trail-boot'], JSON.stringify(included.results));
+        const includedFind = await s12.find({ q: 'Trail Boot', sources: 1, profile: 'shoe_release', include_domains: ['trailco.com'] });
+        assert.deepEqual(includedFind.things.map((t) => t.name), ['Trail Boot'], JSON.stringify([includedFind.sources, includedFind.things]));
+        searchMoved = false;
+        ok('a host with the root\'s trailing dot is its site: excluded and included as written without it');
+
+        // A shop's page that says "cookies" or "privacy" is no wall: its name and price are read, nothing about signing in.
+        const cookies = await s12.find({ url: 'https://bakery.example.ca/p/cookies', sources: 0, profile: 'product' });
+        assert.deepEqual([cookies.things.map((t) => [t.name, t.facts.map((f) => [f.field, f.value, f.status])]), cookies.gaps.includes(POST_GAP), cookies.sources.map((x) => x.url)],
+            [[['Chocolate Chip Cookies', [['price', { amount: 24, currency: 'CAD' }, 'reported']]]], false, ['https://bakery.example.ca/p/cookies']], JSON.stringify([cookies.things, cookies.gaps]));
+        const screen = await s12.find({ url: 'https://shop.example.com/p/privacy-screen', sources: 0, profile: 'product' });
+        assert.deepEqual([screen.things.map((t) => t.name), screen.gaps.includes(POST_GAP)], [['Privacy Screen Protector'], false], JSON.stringify([screen.things, screen.gaps]));
+        ok('a shop\'s page about cookies or a privacy screen is read, not taken for a wall');
+
+        const words = await s12.find({ url: 'https://www.instagram.com/p/DhKiivujaVU/', q: 'Sonic x Timberland boot', profile: 'shoe_release' });
+        assert.deepEqual(words.things.map((t) => t.name), ['Sonic x Timberland 6-Inch Boot'], 'a few words beside it name the thing');
+        assert.match(words.gaps[0], /link could not be read/);
+
+        const post = await s12.find({ url: 'https://www.instagram.com/p/DhSonicPost1/', profile: 'shoe_release' });
+        assert.deepEqual([post.things.map((t) => t.name), post.receipt.things_dropped], [['Sonic x Timberland 6-Inch Boot'], 2], 'only the thing the post names; the others are left out');
+        assert.ok(!post.gaps.includes(POST_GAP));
+        ownAddress = true;
+        const own = await s12.find({ url: 'https://www.instagram.com/p/DhSonicPost1/', profile: 'shoe_release' });
+        ownAddress = false;
+        assert.deepEqual([own.things.map((t) => t.name), own.receipt.things_dropped], [['Sonic x Timberland 6-Inch Boot'], 2], 'the link\'s own address, given another boot as its page, does not name that boot');
+        const jp = await s12.find({ url: 'https://www.timberland.co.jp/news/sonic-jp', sources: 0, profile: 'shoe_release' });
+        assert.deepEqual(jp.things.map((t) => t.name), ['Sonic x Timberland 6-Inch Boot'], 'a page in another script names it by the price it writes whole');
+        const [wallAgain, postAgain] = await Promise.all([s12.find({ url: 'https://www.instagram.com/p/DhKiivujaVU/', profile: 'shoe_release' }), s12.find({ url: 'https://www.instagram.com/p/DhSonicPost1/', profile: 'shoe_release' })]);
+        assert.deepEqual([wallAgain.things, wallAgain.gaps, postAgain.things.map((t) => t.name)], [[], [POST_GAP], ['Sonic x Timberland 6-Inch Boot']], 'two finds at once keep their own pages');
+        ok('a link that names a thing: every thing in the answer is that one');
+
+        // (2) Money keeps its currency: the sign, the code, or the country of the page's own site.
+        const prices = post.things[0].facts.filter((f) => f.field === 'price');
+        assert.deepEqual(prices.map((f) => [f.value, f.status === 'disputed', f.unknown]), [[{ amount: 240, currency: 'USD' }, false, undefined], [{ amount: 39600, currency: 'JPY' }, false, undefined]], JSON.stringify(prices));
+        assert.equal(prices[0].sources.length, 2, 'the page that writes "$240" on a site of no one country is a source of it, not a second currency');
+        assert.deepEqual(['https://www.timberland.co.jp/x', 'https://shop.com/en-us/x', 'https://shop.com/x', 'https://www.timberland.co.jp/en-us/x', 'https://shop.com.au/x', 'https://shop.co.uk/x'].map(localCurrency), ['JPY', 'USD', null, null, 'AUD', 'GBP']);
+        const one = (value, pages) => agreeOn([{ field: 'price', value, cited: pages.map((_, i) => i + 1) }], { fields: [{ name: 'price', type: 'money', about: '' }], sources: pages.map(([url, text]) => ({ url, title: '', text })) }).facts;
+        assert.deepEqual(one('$240', [['https://s1.com/x', 'Boot $240'], ['https://s2.com/x', 'Now $240 only']]).map((f) => [f.value, f.status, f.unknown]), [[{ amount: 240, currency: null }, 'reported', ['currency']]], 'a currency no page tells is said to be unknown');
+        assert.deepEqual(one('$240', [['https://shop.ca/x', 'Boot $240'], ['https://shop.de/x', 'Boot $240']]).map((f) => [f.value, f.sources, f.unknown]), [[{ amount: 240, currency: 'CAD' }, [1, 2], undefined]], '"$" on a Canadian site is Canadian; on a German one it says no currency, and joins the price it fits');
+        assert.deepEqual(one('$240', [['https://shop.de/x', 'Boot $240']]).map((f) => [f.value, f.unknown]), [[{ amount: 240, currency: null }, ['currency']]]);
+        const official = (value, text) => agreeOn([{ field: 'price', value, cited: [1] }], { fields: [{ name: 'price', type: 'money', about: '' }], official: ['shop.ca'], sources: [{ url: 'https://shop.ca/x', title: '', text }] }).facts.map((f) => [f.value, f.status, f.unknown]);
+        assert.deepEqual([official('$30', 'All prices in USD. Boot $30'), official('USD 30', 'All prices in USD. Boot $30'), official('30', 'Prices in USD and CAD. Boot 30')],
+            [[[{ amount: 30, currency: null }, 'reported', ['currency']]], [[{ amount: 30, currency: null }, 'reported', ['currency']]], [[{ amount: 30, currency: null }, 'reported', ['currency']]]], 'a currency the page names comes before its site\'s country');
+        assert.deepEqual(official('$30', 'Prices in CAD. Boot $30'), [[{ amount: 30, currency: 'CAD' }, 'confirmed', undefined]], 'the page and its country agree');
+        // A range's end is no price, however its dash is written or its currency placed; the official page confirms none of it.
+        assert.deepEqual(['Trail Boot price range: 20 USD — 30 USD', 'Trail Boot price range: 20 USD – 30 USD', 'Trail Boot: 20 € — 30 €', 'Trail Boot: $20 — $30'].map((t) => official(t.includes('€') ? 'EUR 30' : 'USD 30', t)), [[], [], [], []], 'a range written with dashes');
+        assert.deepEqual(official('USD 30', 'Trail Boot price range: 20 USD to 30 USD'), [[{ amount: 30, currency: 'USD' }, 'reported', undefined]], 'a range written with words: its end is not whole, so not confirmed');
+        assert.deepEqual(official('CAD 240', 'Trail Boot — CAD 240'), [[{ amount: 240, currency: 'CAD' }, 'confirmed', undefined]], 'a dash after words is still a pause');
+        assert.deepEqual(one('240', [['https://s1.com/x', 'Boot US$240'], ['https://s2.com/x', 'Boot 240 USD']]).map((f) => [f.value, f.status]), [[{ amount: 240, currency: 'USD' }, 'confirmed']], 'the page\'s currency is answered when the model left it out');
+        assert.deepEqual(one('JPY 39600', [['https://www.timberland.co.jp/a', '価格 ¥39,600(税込)'], ['https://www.abc-mart.co.jp/b', '¥39,600']]).map((f) => [f.value, f.status]), [[{ amount: 39600, currency: 'JPY' }, 'confirmed']], '"¥" on Japanese sites is yen');
+        const two = agreeOn([{ field: 'price', value: 'USD 240', cited: [1] }, { field: 'price', value: 'USD 250', cited: [2] }], { fields: [{ name: 'price', type: 'money', about: '' }], sources: [{ url: 'https://a.com/x', text: 'US$240' }, { url: 'https://b.com/x', text: 'US$250' }] }).facts;
+        assert.deepEqual(two.map((f) => [f.value.amount, f.status, (f.others || []).length]), [[240, 'disputed', 1]], 'two amounts in one currency are still a dispute');
+        ok('a price keeps the currency its page tells; two currencies are two facts; one no page tells says so');
+    }
 
     // ── Money and stopping ──
     calls.length = 0; asked.length = 0;
@@ -459,6 +695,116 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
         assert.ok(paidAsks > 0, 'without it, the paid reader is asked for a page the free one cannot open');
     }
     ok('free_only: the link itself is only read by a free reader');
+
+    // A find has a time limit under the proxy's wait (12-23, the review of the api.openvibe.exchange route: nginx gives up on
+    // /v1/find after 180 s, the MCP tool after less, and a find with none went on, so its caller got a 504 and was charged for
+    // the answer it never got). DeepSeek, the steps' first choice, may take 90 s a try. A moved clock, the timer fired by hand.
+    {
+        assert.ok(FIND_TIME_MS > 0 && FIND_TIME_MS + 10000 <= 180000, 'the limit leaves room under nginx\'s 180 s');
+        const CH = Symbol('charge');
+        let t = 1e9, timer = null;
+        const after = (ms, fn) => { const me = { at: t + ms, fn }; timer = me; return () => { if (timer === me) timer = null; }; };
+        const move = (ms) => { t += ms; if (timer && t >= timer.at) { const { fn } = timer; timer = null; fn(); } };
+        const page = { url: 'https://shop.example/sonic', title: 'Sonic boot', text: 'Sonic Timberland boot, 150 pairs.' };
+        const findWith = async (llm, search, signal) => {
+            const f = createFind({ prepare: async () => ({ ceilingNano: 1000000n }), search, contents: async () => ({}), llm, now: () => t, after, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, log: { warn() {} } });
+            return f.executeFind(await f.prepareFind({ q: 'Sonic Timberland boot', profile: 'shoe_release' }), Infinity, signal ? { signal } : {});
+        };
+        const searched = [];
+        const search = async (kind, body, ctx) => { searched.push(ctx.signal); move(20000); return Object.defineProperty({ results: [page] }, CH, { value: 0.001 }); };
+        const nearly = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} is not ${b}`);
+        const slowFacts = (planMs) => ({ call: (req) => {
+            if (req.schemaName === 'find_plan') { move(planMs); return Promise.resolve({ json: { queries: ['sonic boot'] }, model: 'fake', cost_usd: 0.001 }); }
+            // the facts: an upstream that has not answered when the limit comes, and tells what the try cost when it is stopped
+            return new Promise((_, no) => {
+                if (req.signal) req.signal.addEventListener('abort', () => no(Object.assign(new Error('stopped'), { name: 'AbortError', cost_usd: 0.0004 })), { once: true });
+                move(60000);
+            });
+        } });
+
+        // The model is still writing the facts at the limit: it is stopped, and the caller gets what was found, at what ran.
+        const t0 = t;
+        const got = await findWith(slowFacts(90000), search);
+        const facts = got.receipt.steps.find((x) => x.step === 'facts');
+        assert.deepEqual([facts.status, facts.reason, facts.cost_usd], ['error', 'time', 0.0004], JSON.stringify(got.receipt.steps));
+        assert.ok(got.gaps.some((g) => /ran out of time/.test(g)), JSON.stringify(got.gaps));
+        assert.deepEqual(got.sources.map((x) => x.url), [page.url], 'what it found by then');
+        assert.ok(t - t0 <= FIND_TIME_MS + 30000 && got.receipt.time_ms === t - t0, `answered at ${t - t0} ms`);
+        nearly(got[CH], 0.001 + 0.001 + 0.0004, 'the plan, the search and the stopped try');
+        assert.equal(timer, null, 'the timer is gone');
+
+        // The plan alone outlasts the limit: nothing starts after it, not the search, not the facts.
+        searched.length = 0;
+        const late = await findWith(slowFacts(FIND_TIME_MS + 10000), search);
+        assert.deepEqual([searched.length, late.receipt.steps.map((x) => `${x.step}:${x.reason || x.status}`)], [0, ['plan:ok', 'search:time']], JSON.stringify(late.receipt.steps));
+        assert.ok(late.gaps.some((g) => /ran out of time/.test(g)));
+        nearly(late[CH], 0.001, 'only the plan ran');
+
+        // A quick find is not touched: the limit's timer goes when it answers, and the search is told the caller's stop and the limit's.
+        searched.length = 0;
+        const quick = { call: async (req) => ({ json: req.schemaName === 'find_plan' ? { queries: ['sonic boot'] } : { things: [] }, model: 'fake', cost_usd: 0.001 }) };
+        const fast = await findWith(quick, search);
+        assert.ok(!fast.gaps.some((g) => /ran out of time/.test(g)) && fast.receipt.steps.every((x) => x.reason !== 'time') && timer === null, JSON.stringify(fast));
+        assert.ok(searched[0] && searched[0].aborted === false);
+        move(FIND_TIME_MS * 2);
+        assert.equal(searched[0].aborted, false, 'a finished find stops nothing later');
+
+        // The caller leaving is still the caller leaving (499), not a time out.
+        const gone = new AbortController();
+        const left = await findWith({ call: (req) => { if (req.schemaName === 'find_plan') gone.abort('gone'); return quick.call(req); } }, search, gone.signal).then(() => null, (e) => e);
+        assert.equal(left && left.code, 'search.cancelled');
+        assert.equal(timer, null);
+
+        // A photo by address whose host does not answer (12-25, the review: its fetch was told only the caller's signal, so the
+        // limit never stopped it and the caller waited for nginx's 504). The host may hear the stop, or not, or hang in the body.
+        const stopped = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
+        const hangs = {
+            'a host that hears the stop': (seen) => (u, init) => new Promise((_, no) => {
+                seen.push(init.signal);
+                if (init.signal) init.signal.addEventListener('abort', () => no(stopped()), { once: true });
+                move(FIND_TIME_MS + 1000);
+            }),
+            'a host that never answers': (seen) => (u, init) => { seen.push(init.signal); move(FIND_TIME_MS + 1000); return new Promise(() => {}); },
+            'a body that never ends': (seen) => async (u, init) => {
+                seen.push(init.signal);
+                return { status: 200, ok: true, headers: new Headers({ 'content-type': 'image/png' }), arrayBuffer: () => { move(FIND_TIME_MS + 1000); return new Promise(() => {}); } };
+            },
+        };
+        const findPhoto = async (fetchImpl, body, signal) => {
+            const asked = [], read = [];
+            const llm = { call: async (req) => { asked.push(req.schemaName); return quick.call(req); } };
+            const f = createFind({ prepare: async () => ({ ceilingNano: 1000000n }), search, contents: async (b) => { read.push(b); return {}; }, llm, fetchImpl, targetGuard: async (u) => u, now: () => t, after, CHARGE: CH, usdOf: (n) => Number(n) / 1e9, log: { warn() {} } });
+            const out = await f.executeFind(await f.prepareFind(body), Infinity, signal ? { signal } : {});
+            return { out, asked, read };
+        };
+        for (const [what, make] of Object.entries(hangs)) {
+            const seen = [], caller = new AbortController();
+            searched.length = 0;
+            const p0 = t;
+            const { out, asked, read } = await findPhoto(make(seen), { url: 'https://shop.example/sonic', image: { url: 'https://slow.example/boot.jpg' }, q: 'Sonic boot', profile: 'shoe_release' }, caller.signal);
+            assert.deepEqual(out.receipt.steps.map((x) => `${x.step}:${x.reason || x.status}`), ['photo:time', 'read:time', 'plan:time', 'search:time'], `${what}: ${JSON.stringify(out.receipt.steps)}`);
+            assert.ok(out.gaps.some((g) => /photo's address did not answer in time/.test(g)) && out.gaps.some((g) => /ran out of time/.test(g)), `${what}: ${JSON.stringify(out.gaps)}`);
+            assert.ok(!out.gaps.some((g) => /no model that keeps nothing/.test(g)), `${what}: no model was asked`);
+            assert.deepEqual([asked, read.length, searched.length], [[], 0, 0], `${what}: nothing starts after the limit`);
+            assert.ok(seen[0] && seen[0] !== caller.signal && seen[0].aborted === true && caller.signal.aborted === false, `${what}: the fetch is told the limit's stop, the caller is not stopped`);
+            assert.ok(t - p0 <= FIND_TIME_MS + 30000, `${what}: answered at ${t - p0} ms`);
+            nearly(out[CH], 0, `${what}: nothing ran, nothing is charged`);
+            assert.equal(timer, null, `${what}: the timer is gone`);
+        }
+        // The caller leaving while the photo loads is still the caller leaving, not a time out; a photo that comes is looked at.
+        {
+            const gone2 = new AbortController();
+            const err = await findPhoto((u, init) => new Promise((_, no) => { init.signal.addEventListener('abort', () => no(stopped()), { once: true }); gone2.abort('gone'); }),
+                { image: { url: 'https://slow.example/boot.jpg' }, profile: 'shoe_release' }, gone2.signal).then(() => null, (e) => e);
+            assert.ok(err && err.name === 'AbortError', String(err));
+            assert.equal(timer, null);
+            const sharp = require('sharp');
+            const jpg = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#888' } }).jpeg().toBuffer();
+            const { out, asked } = await findPhoto(async () => new Response(jpg, { status: 200, headers: { 'content-type': 'image/jpeg' } }), { image: { url: 'https://quick.example/boot.jpg' }, profile: 'shoe_release' });
+            assert.ok(asked[0] === 'find_look' && out.receipt.steps.every((x) => x.reason !== 'time') && !out.gaps.some((g) => /in time/.test(g)), JSON.stringify(out.receipt.steps));
+        }
+    }
+    ok('a find answers within its time limit with what it found, charged for what ran, and nothing starts after it');
 
     // ── Over HTTP, on an Exchange key ──
     const h = await boot({ env: { SEARCH_BRAVE_KEY: 'k' }, searchFetch: fetchImpl });

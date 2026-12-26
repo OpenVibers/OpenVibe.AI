@@ -117,6 +117,26 @@ const creation = {
             properties: { guest: { type: 'boolean' }, signed_in: { type: 'boolean' }, floor_18: { type: 'boolean' } },
         },
         costs_coins: { type: 'boolean' }, start_url: str({ format: 'uri' }),
+        // The typed fields of ai.creation@1 1.1.0: optional, so an entry written before them is still a creation.
+        artifact_type: str({ enum: ['post', 'article', 'outline', 'image', 'icon', 'caption', 'alt_text', 'summary', 'comparison', 'analysis', 'documentation', 'app', 'recipe', 'check', 'text'] }),
+        prerequisites: arrayOf({
+            type: 'object', additionalProperties: false, required: ['code', 'text'],
+            properties: { code: str({ enum: ['sign_in', 'age_18', 'coins', 'product_role', 'connected_account', 'own_item'] }), text: str({ maxLength: 160 }) },
+        }),
+        destination: {
+            type: 'object', additionalProperties: false, required: ['product', 'lands_as'],
+            properties: {
+                product: str({ enum: ['ai', 'blog', 'codes', 'community', 'design', 'food', 'games', 'live', 'media', 'meme', 'news', 'pics', 'quest', 'rent', 'reviews', 'space', 'tools', 'trade', 'wiki'] }),
+                lands_as: str({ enum: ['draft', 'proposal', 'saved', 'shown'] }), place: str({ maxLength: 80 }), url: str({ format: 'uri' }),
+            },
+        },
+        evidence: {
+            type: 'object', additionalProperties: false, required: ['status'],
+            properties: {
+                status: str({ enum: ['verified', 'uncertain'] }), check: str({ maxLength: 200 }), result_contract: str(),
+                checked_at: str({ format: 'date-time' }), note: str({ maxLength: 200 }),
+            },
+        },
     },
 };
 const creationList = {
@@ -125,7 +145,7 @@ const creationList = {
 };
 route('get', '/creations', {
     operationId: 'listCreations', summary: 'What AI can make: every creation that is live now', tags: ['creations'], security: [],
-    description: 'Public, cached for five minutes and open to every origin (Access-Control-Allow-Origin: *). One entry per thing AI can make, built from the registered workflows and tasks (ai.creation-list@1): the product, a plain name, what the person gives it and what comes back, the workflow or task behind it, who may use it, whether it can cost coins and where to start. Only a workflow whose status is active is listed. The same list as Markdown is GET /api/v1/creations.md, or this path with ?format=markdown, and it is in /llms.txt.',
+    description: 'Public, cached for five minutes and open to every origin (Access-Control-Allow-Origin: *). Each answer carries an ETag over what it says (generated_at and the "as of" time in the Markdown left out); send it back in If-None-Match and an unchanged list answers 304 with no body. One entry per thing AI can make, built from the registered workflows and tasks (ai.creation-list@1): the product, a plain name, what the person gives it and what comes back, the workflow or task behind it, who may use it, whether it can cost coins and where to start. Only a workflow whose status is active is listed. The same list as Markdown is GET /api/v1/creations.md, or this path with ?format=markdown, and it is in /llms.txt.',
     responses: { 200: json('The live catalogue', creationList), ...errors([429]) },
 });
 route('get', '/creations.md', {
@@ -134,6 +154,37 @@ route('get', '/creations.md', {
     responses: { 200: { description: 'The catalogue as Markdown', content: { 'text/markdown': { schema: { type: 'string' } } } }, ...errors([429]) },
 });
 
+
+// ── The AI companies OpenVibe sends work to now (server/companies.js) ───────────────────────
+const answer = str({ enum: ['yes', 'no', 'unknown'] });
+const aiCompany = {
+    type: 'object', additionalProperties: false,
+    required: ['id', 'company', 'label', 'says', 'uses', 'models', 'keeps', 'trains', 'our_account', 'region', 'wording', 'policy_url', 'checked_on'],
+    properties: {
+        id: str({ pattern: '^[a-z0-9-]{1,80}$' }), company: str(),
+        label: str({ enum: ['private', 'anonymized', 'community'] }),
+        says: str({ description: 'What the company does with what you send, in plain words; "We don\'t know" when nobody recorded it' }),
+        uses: arrayOf(str()), models: arrayOf(str()),
+        keeps: { type: 'object', additionalProperties: false, required: ['answer', 'days', 'source'], properties: { answer, days: nullable('integer'), source: nullable('string', { format: 'uri' }) } },
+        trains: { type: 'object', additionalProperties: false, required: ['answer', 'source'], properties: { answer, source: nullable('string', { format: 'uri' }) } },
+        our_account: arrayOf({
+            type: 'object', additionalProperties: false, required: ['switch', 'on', 'proof', 'source', 'checked_on'],
+            description: 'Where the company trains unless an account turns it off: which side our account is on. on is null when nobody checked in the last 90 days, and then it may train.',
+            properties: {
+                switch: str({ description: 'The side where it does not train, in words ("on the Gemini API paid tier")' }), on: nullable('boolean'),
+                proof: nullable('string', { description: 'What was seen on our account, and where' }), source: nullable('string', { format: 'uri' }),
+                checked_on: nullable('string', { format: 'date' }),
+            },
+        }),
+        region: nullable('string'), wording: nullable('string', { description: 'The company\'s own words, as read on its page' }),
+        policy_url: nullable('string', { format: 'uri' }), checked_on: nullable('string', { format: 'date' }),
+    },
+};
+route('get', '/ai-companies', {
+    operationId: 'listAiCompanies', summary: 'The AI companies OpenVibe sends work to now, and what each does with it', tags: ['privacy'], security: [],
+    description: 'Public, cached for five minutes and open to every origin. One entry per company the router may send work to right now (switched on, with its key present), and Google whenever POST /api/v1/decisions can call its Decisions API: its name, what it is used for and which models, whether it keeps what it is sent and for how long, whether it trains on it, each fact with the page it was read from, its policy link and the day it was checked. A fact nobody recorded is "unknown". No key, price, spend or internal name is in it. A failed read answers 503, never an empty list.',
+    responses: { 200: json('The companies in use now', { type: 'object', additionalProperties: false, required: ['companies', 'count', 'generated_at'], properties: { companies: arrayOf(aiCompany), count: integer({ minimum: 0 }), generated_at: str({ format: 'date-time' }) } }), ...errors([429, 503]) },
+});
 
 // ── The owner's hosts and what they cost (plan §AB.10, §AB.17) ───────────────────────────────────────
 const priceRow = {
@@ -237,9 +288,9 @@ route('get', '/memory/items', {
     responses: { 200: json('The person’s items', memoryResult), 403: problem, 503: problem, ...errors([401]) },
 });
 route('delete', '/memory/items', {
-    operationId: 'deleteMemorySource', summary: 'Delete everything from one source', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. Delete means gone: the rows are removed and the profiles that used them are rebuilt.',
-    parameters: [{ ...query('source', str(), 'The adapter id or service to delete'), required: true }, query('on_behalf_of', str())],
+    operationId: 'deleteMemorySource', summary: 'Delete everything from one source, one scope, or both', tags: ['memory'], security: memorySecurity,
+    description: 'ai.memory.write. Name a source, a scope (user or project:<slug>), or both; naming neither is refused. Delete means gone: the rows are removed and the profiles of every scope that changed are rebuilt. A note another source also holds in its own words is kept with the named source removed (unlinked), and a note merged into a deleted one comes back (restored).',
+    parameters: [query('source', str(), 'The adapter id or service to delete'), query('scope', str(), 'user or project:<slug>'), query('on_behalf_of', str())],
     responses: { 200: json('How many rows were removed', memoryResult), 422: problem, 503: problem, ...errors([401, 403]) },
 });
 route('get', '/memory/items/{id}', {
@@ -266,7 +317,7 @@ route('post', '/memory/items/{id}/split', {
 });
 route('post', '/memory/items/{id}/settle', {
     operationId: 'settleMemoryConflict', summary: 'Settle a conflict between two notes', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. The person’s own token only. keep names the item that stays (active again); the other one is archived. A conflict never reaches an agent until it is settled.',
+    description: 'ai.memory.write. The person’s own token only. keep names the item that stays (active again); every other item of the conflict both belong to now is archived (archived_ids). Both must be marked conflict and in the same conflict when it runs, or it is refused with 409 memory.not_conflict and changes nothing; the same settle sent again after it committed answers with its receipt and replayed: true. A conflict never reaches an agent until it is settled.',
     parameters: [path('id', str())],
     requestBody: body({ type: 'object', required: ['keep'], properties: { keep: str({ description: 'The id of the item that stays' }) } }),
     responses: { 200: json('The kept item and the archived one', memoryResult), 404: problem, 409: problem, 422: problem, 503: problem, ...errors([401, 403]) },
@@ -309,15 +360,27 @@ route('post', '/memory/services/{provider}/sync', {
     parameters: [path('provider', str({ enum: ['mem0', 'letta', 'zep'] }))],
     responses: { 200: json('What the sync found and imported', { type: 'object', additionalProperties: true }), 502: problem, 503: problem, ...errors([401, 403]) },
 });
+route('get', '/memory/discover', {
+    operationId: 'discoverMemory', summary: 'See what the named memory services hold, without writing anything', tags: ['memory'], security: memorySecurity,
+    description: 'ai.memory.read, the person’s own token only. Read-only and opt-in per source: only the services named in sources are read, and nothing is written (no item, no sync time, no connection health). Per source: found, new, same (already in the store) and skipped (only a secret) counts, and up to 200 redacted notes with their change. A source that is not connected or fails is reported on its own.',
+    parameters: [query('sources', str({ description: 'Comma-separated: mem0, letta, zep. Required; nothing is read unless named.' }))],
+    responses: { 200: json('What each named source holds', { type: 'object', additionalProperties: true }), 404: problem, 422: problem, 503: problem, ...errors([401, 403]) },
+});
 route('get', '/memory/export', {
     operationId: 'exportMemory', summary: 'The one portable memory file (ai.memory-export@1)', tags: ['memory'], security: memorySecurity,
     description: 'ai.memory.read. The person’s own items decrypted for their own export, at most 10,000, with no id, owner, merge link or conflict pair. The body is the person’s plaintext: answer it no-store.',
-    parameters: [query('scope', str({ description: 'user or project:<slug>; empty for every scope' }))],
+    parameters: [query('scope', str({ description: 'user or project:<slug>; empty for every scope' })), query('source', str({ description: 'one source: the notes it holds in its own words, written under that source; empty for every source' }))],
     responses: { 200: json('The portable file', { type: 'object', additionalProperties: true }), 503: problem, ...errors([401, 403]) },
+});
+route('post', '/memory/import:preview', {
+    operationId: 'previewMemoryImport', summary: 'What a portable memory file would do to the store', tags: ['memory'], security: memorySecurity,
+    description: 'ai.memory.write, the person’s own token. Writes nothing. Each item is new, same (already kept), conflict (the store holds a different text from the same source, file and heading; the answer shows both) or skip (empty or only a secret). A conflict is also two or more texts in the file for one source, file and heading (alternatives). The file_hash names this file and the store_revision the part of the store it was compared with, for a reviewed import.',
+    requestBody: body({ type: 'object', additionalProperties: true }),
+    responses: { 200: json('The preview', { type: 'object', additionalProperties: true }), 422: problem, 503: problem, ...errors([401, 403]) },
 });
 route('post', '/memory/import', {
     operationId: 'importMemory', summary: 'Import a portable memory file', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. The body must validate ai.memory-export@1. Each item is redacted again; a secret-only item is skipped and a conflict is imported as a suggestion. Dedupe is by text MAC within owner and scope.',
+    description: 'ai.memory.write. The body must validate ai.memory-export@1. Each item is redacted again; a secret-only item is skipped and a conflict is imported as a suggestion. Dedupe is by text MAC within owner and scope. The whole file is written in one transaction. With keep (indexes into items) and the preview’s file_hash and store_revision beside the file, only the ticked items are written; any one of the three makes it a reviewed import and all three are then required. A different file (409 memory.file_changed) or a store that moved since the preview (409 memory.store_changed) is refused, and kept items that conflict with the store or with each other are marked as one conflict. The same approval sent again after it committed answers with its receipt and replayed: true; nothing is written twice.',
     requestBody: body({ type: 'object', additionalProperties: true }),
     responses: { 200: json('What was imported', { type: 'object', additionalProperties: true }), 422: problem, 503: problem, ...errors([401, 403]) },
 });
@@ -707,6 +770,7 @@ const exchangeOffer = {
         status: { type: 'string', enum: ['up', 'degraded', 'down'], description: 'Measured, never guessed: down while this offer\'s circuit is open; degraded when more than 5% of at least 10 requests in the last hour failed; up otherwise.' },
         status_reason: nullable('string', { description: 'Plain words for a degraded or down offer: "the provider says the account is out of credit", "the key was refused" or "too many errors in the last hour"' }),
         status_since: nullable('string', { description: 'When the current status began (ISO 8601)' }),
+        paused_until: nullable('string', { description: 'The provider stopped this offer until this moment (ISO 8601), e.g. its usage limit; the offer is skipped until then and tried once after' }),
         status_class: nullable('string', { enum: ['balance', 'auth', 'rate_limit', 'transient', 'request'], description: 'The failure class behind a degraded or down status' }),
         price: nullable('object', { properties: { in: { type: 'number' }, out: { type: 'number' }, cached: { type: 'number' }, per: str(), currency: str() } }),
         price_source: nullable('string', { description: 'The price page the card was read from, when recorded' }),
@@ -728,6 +792,8 @@ const exchangeOffer = {
         updated_at: nullable('string'),
     },
 };
+// One of a company's rules on its model: its words, its own page and the day it was read (both null: not checked yet).
+const ruleLine = { type: 'object', additionalProperties: false, required: ['says', 'source', 'read_on'], properties: { says: str(), source: nullable('string', { format: 'uri' }), read_on: nullable('string', { format: 'date' }) } };
 const exchangeModel = {
     type: 'object', required: ['slug', 'name', 'family', 'kind', 'uncensored', 'offers'],
     properties: {
@@ -743,6 +809,14 @@ const exchangeModel = {
         cached_7d: integer({ minimum: 0 }), cached_today: integer({ minimum: 0 }), community: { type: 'boolean' },
         cache_hit_share_7d: nullable('number', { minimum: 0, maximum: 1, description: 'The prompt-cache share over this model\'s offers in the window (cached prompt tokens / reported prompt tokens). Null when no offer has enough attempts to measure one.' }),
         offers: arrayOf(exchangeOffer),
+        rules: {
+            type: 'object', additionalProperties: false, required: ['company', 'age', 'places', 'business', 'may_not', 'key'],
+            description: 'The model\'s own company\'s rules, each line with the company\'s page and the day it was read; a line nobody has read says "Not checked yet" with no page or day. What is kept or trained on is each offer\'s data_policy.',
+            properties: {
+                company: nullable('string'), age: ruleLine, places: ruleLine, business: ruleLine, may_not: arrayOf(ruleLine),
+                key: { type: 'object', additionalProperties: false, required: ['answer', 'says'], properties: { answer: str({ enum: ['ours', 'yours', 'open'] }), says: str() } },
+            },
+        },
     },
 };
 route('get', '/exchange/market', {
@@ -776,6 +850,13 @@ route('get', '/exchange/estimate', {
     operationId: 'exchangeEffortEstimate', summary: 'A current-price p25–p75 cost estimate from 30 days of receipts', tags: ['exchange'], security: [],
     parameters: [query('model', str()), query('effort', effortFields.effort), query('kind', str()), query('input_tokens', integer({ minimum: 1 }))],
     responses: { 200: json('Under twenty observations: null prices with n and basis.status no_data', { type: 'object', required: ['low_usd', 'high_usd', 'n', 'basis'], properties: { low_usd: nullable('number'), high_usd: nullable('number'), n: integer(), basis: { type: 'object' } } }), ...errors([422]) },
+});
+route('get', '/exchange/curves', {
+    operationId: 'exchangeEffortCurves', summary: 'Matched Bench fidelity and receipt cost curves by provider, model and effort', tags: ['exchange'], security: [],
+    responses: { 200: json('Points need both a Bench fidelity score and >=20 receipts for the same provider/model', { type: 'object', required: ['points', 'basis'], properties: {
+        points: arrayOf({ type: 'object', properties: { provider: str(), model: str(), effort: str({ enum: ['low', 'medium', 'high', 'max'] }), quality_score: { type: 'number' }, fidelity_n: integer(), cost_low_usd: nullable('number'), cost_high_usd: nullable('number'), receipts_n: integer() } }),
+        basis: { type: 'object' },
+    } }), ...errors([422]) },
 });
 route('get', '/me/ladders/{id}', {
     operationId: 'myEffortLadder', summary: 'Your own ladder costs by rung', tags: ['exchange'], security: SERVICE,

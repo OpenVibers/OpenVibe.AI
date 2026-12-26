@@ -158,7 +158,7 @@ const TOOLS = [
     },
     {
         name: 'exchange_find',
-        description: 'Find out what a link, a photo or a few words are about: the thing, its facts (price, release, version, licence, tickets … by profile) and which pages say so. A fact is confirmed by the maker\'s own site or by two separate sites, else reported; differing values are all kept. Use it for a product, a deal, a shoe drop, an AI model, a software release, an event or a film; use exchange_search for a plain question.',
+        description: 'Find out what a link, a photo or a few words are about: the thing, its facts (price, release, version, licence, tickets … by profile) and which pages say so. A fact is confirmed by the maker\'s own site or by two separate sites, else reported; differing values are all kept, and prices in two currencies are two facts. A post behind a sign-in is not read: add a photo or a few words. Use it for a product, a deal, a shoe drop, an AI model, a software release, an event or a film; use exchange_search for a plain question.',
         inputSchema: require('../search/find-profiles').BODY,
     },
     {
@@ -352,6 +352,8 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
             }),
         };
         if (d.answer) out.answer = d.answer;
+        // No answer: the step that failed, so an agent does not take a bare list for the answer.
+        if (!d.answer && d.no_answer) out.no_answer = d.no_answer;
         if (d.structured !== undefined) out.structured = d.structured;
         const r = d.receipt || null;
         if (r) {
@@ -413,12 +415,13 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
             return { results, statuses: (data && data.statuses) || [], receipt: data && data.receipt ? { id: data.receipt.id || null, cost_usd: data.receipt.cost_usd } : null };
         }
         if (name === 'exchange_find') {
-            const { BODY } = require('../search/find-profiles');
+            const { BODY, FIND_TIME_MS } = require('../search/find-profiles');
             const a = args && typeof args === 'object' ? args : {};
             if (!a.url && !a.image && !a.q) throw new McpError('give a url, an image or q', 'input.invalid');
             const body = {};
             for (const k of Object.keys(BODY.properties)) if (a[k] != null) body[k] = a[k];
-            return call('/v1/find', { method: 'POST', body, timeout: SEARCH_TIMEOUT_MS.deep * 2 });   // it reads, searches and reads again
+            // A find answers within FIND_TIME_MS with what it has; this waits longer, so its answer (and what it cost) is never dropped.
+            return call('/v1/find', { method: 'POST', body, timeout: FIND_TIME_MS + 20000 });
         }
         if (name === 'exchange_research' || name === 'exchange_list') {
             const research = name === 'exchange_research';

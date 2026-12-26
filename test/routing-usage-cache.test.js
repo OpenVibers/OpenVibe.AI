@@ -100,6 +100,25 @@ t.test('a recorded run clears the totals, and the next decision sees it', async 
     assert.strictEqual(reads.length, 4);
 });
 
+// A batch answer's accounting commits inside the caller's transaction (deferTiers): the totals are dropped when it is
+// recorded and again once that transaction has committed, so a decision read in between is never kept.
+t.test('an account inside a caller\'s transaction clears the totals again after its commit', async () => {
+    const reads = [];
+    const pool = poolOver(rdb.db, reads, 5000);
+    let forgets = 0;
+    const quotas = createQuotas(rdb.db, { clock, onUsage: () => { forgets++; pool.forgetUsage(); } });
+    const card = { 'uc-a': cardsOf('uc-a', 'a', 'month') };
+    const before = inputOf(await pool.providerStates(card, { readOnly: true }), 'uc-a', 'a');
+    const deferred = await quotas.account(ctx, [], { provider: 'uc-a', model: 'a', tokensIn: 5, tokensOut: 0, deferTiers: true });
+    assert.strictEqual(forgets, 1, 'dropped when recorded');
+    await pool.providerStates(card, { readOnly: true });
+    assert.strictEqual(reads.length, 2);
+    await deferred.settleTiers();
+    assert.strictEqual(forgets, 2, 'and again after the commit');
+    assert.strictEqual(inputOf(await pool.providerStates(card, { readOnly: true }), 'uc-a', 'a'), before + 5);
+    assert.strictEqual(reads.length, 3, 'the read made before the commit was not kept');
+});
+
 t.test('a kept total expires', async () => {
     const reads = [];
     const pool = poolOver(rdb.db, reads, 5000);

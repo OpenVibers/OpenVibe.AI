@@ -172,7 +172,17 @@ Every provider API call uses a module-owned host allowlist, HTTPS, disabled redi
 `POST /v1/find` (`server/search/find.js`, 12-21) answers what a thing is, the facts worth knowing about it, and which
 pages say so. One finder for every site: `profile` picks the facts (`any`, `shoe_release`, `product`, `deal`, `ai_model`,
 `software_release`, `event`, `media_release`; `GET /v1/find/profiles` lists their fields), and `fields` chooses among them
-or adds your own.
+or adds your own; `schema` instead gives your own JSON schema, and only its properties are answered (each a string, number,
+integer or boolean, or an array of one; `format` `date`, `date-time`, `uri`, `money` or `code`).
+
+A profile is data (`server/search/find-profiles.js`): `{ about, kinds, fields, look? }`, checked at boot. Nothing in the
+code names a profile or a field: a field marked `owner` (a brand, a publisher, a shop) names whose own site settles a fact,
+`earlier` holds a value from before (a deal's `was`: "was $59" speaks for it and never for the price now), `many` has
+several at once (a card's part number and UPC), and `look` says what names one in a photo. A new kind of thing is one
+row and no code; `test/find-profiles.test.js` proves every profile over recorded pages and adds a `board_game` as data
+only. A thing stands only when a page the model cites for it names it, or writes one of its numbers, prices, days, codes
+or addresses whole in its own words: a page about something else gives `things: []` and says so in `gaps`. Being at an
+address is no proof of what a page shows, and a bare number is no price ("bake at 250 degrees" is no US$250).
 
 ```json
 { "url": "https://…", "image": { "data_url": "…" }, "q": "limited to 150 pairs?", "profile": "shoe_release" }
@@ -182,19 +192,36 @@ or adds your own.
   of your `official_domains`) or by `agree` separate sites (2 unless you say). Pages of one site, and pages with the same
   text, are one voice. Everything else is `reported`. Only a page that says the whole value, in one place, counts as a
   voice: a price with the currency written beside it and meaning one currency (`US$30`, `30 USD`, `39,600円`; `$30` and
-  `¥30` are some dollar or yen, and a currency named elsewhere on the page never fills one in, though it rules one out:
-  `$30` on a page in CAD is no US price), a number with its sign (a dash with a space after it, a range such as `10-30`
-  or `10 -30`, and a piece of a code such as `TB-30` are neither 30 nor -30), a day with its year beside it (not the
+  `¥30` are some dollar or yen, unless the page's own site is of a country whose currency the sign can mean: `¥` on a
+  `.jp` site is yen, `$` on a `.ca` site or a `/en-us/` page of a shop is Canadian or US dollars, when the page names
+  no other currency the sign could be (`All prices in USD. $30` on a `.ca` site stays some dollar); the site is the one
+  the link led to, after its redirects, for a page found by the search too, whose title, date and words are then that page's own, never the search's title, date or snippet of the address searched; a currency named elsewhere on the page never fills one in, though it rules one
+  out: `$30` on a page in CAD is no US price), a number with its sign (a dash with a space after it, a range such as `10-30`
+  or `10 -30`, and a piece of a code such as `TB-30` are neither 30 nor -30, while a spaced em dash after words, or an
+  en dash before a currency, is a pause: `Trail Boot — CAD 240` is 240, but after an amount it is a range:
+  `20 USD — 30 USD` gives no price, and the end of `20 USD to 30 USD` is no whole one), a day with its year beside it (not the
   page's only year, not its publication date), an hour beside that mention of the day and in the zone the page writes
   there, a code whole (not `TB0A2X-001`, `TB0A2X–001` nor `TB0A2X 001`). A page that says only a part is listed among the
   sources and confirms nothing, and a value that is no whole fact itself (a price without its currency, an hour without
   its zone) is never confirmed. When pages differ, `others` keeps every value with its pages, and two values with the
-  same standing are `disputed`.
+  same standing are `disputed`. Prices in different currencies are separate facts (US$240 and ¥39,600 are both
+  answered, never disputed), and an amount whose currency no page tells is a fact of its own with `unknown: ["currency"]`.
 - **Decided in code.** A model reads the pages; `server/search/find-agree.js` decides. A number, price, day, code or
   address that no cited page carries, or a value that is none (an object, two currencies, `24:00`), is dropped
-  (`receipt.facts_dropped`). A field of your own takes only `name`, `type`, `about` and `many` (true or false).
+  (`receipt.facts_dropped`). A field of your own takes only `name`, `type`, `about`, `many`, `owner` and `earlier` (each true or false).
 - **Photos** are read once, never kept, and never used to name a person. A photo that shows nothing with a name says so.
-- **Posts behind a sign-in** (many Instagram posts) can't be read: `gaps` asks for a photo or a few words.
+- **Posts behind a sign-in** (many Instagram posts) can't be read: a page that is a sign-in or cookie wall, or says next
+  to nothing but the account's or site's name, counts as not read. The wall's sentences (cookies, consent, privacy,
+  signing in, personalised ads) are left out however long they are; cookies, privacy and personalised are a wall's
+  words only as a footer link or beside what a wall does with them (`we use cookies`, `privacy settings`), so a page of
+  `Chocolate Chip Cookies` or a privacy screen is read; what is left needs six words, or three on a page
+  with no wall, or a price with its currency (`Trail Boot — CAD 240` is a product card, read). With nothing else given, nothing is searched, `things`
+  is empty and `gaps` asks for a photo or a few words. When a link or a photo is given, every thing answered is one it
+  names (most of its name, or a price, day, code or address the link's page writes whole); a thing only other pages name
+  is left out (`receipt.things_dropped`).
+- **Time.** A find answers within 150 s (`FIND_TIME_MS`): then nothing more starts, the model step or search still running
+  is stopped (`reason: "time"` on its step), and the answer is what was found by then, charged for what ran, with a gap
+  that says so. api.openvibe.exchange waits 180 s for it and the MCP tool 170 s, so the answer always reaches the caller.
 - **Money.** Held at each step's ceiling, at least $0.02 allowed; `sources: 0` reads only what you gave. Each model step has
   a hard limit over every model it tries (`server/providers/spend-cap.js`): an offer that doesn't fit is passed over, a
   step no offer fits is skipped, and the provider is asked for no more tokens than the money left buys, its thinking
@@ -327,7 +354,8 @@ engine. The page is [openvibe.exchange/search](https://openvibe.exchange/search)
 | `depth` | `instant` (one engine), `fast` (two of different kinds, the default), `standard` (three engines, two rewritten queries, ranked by meaning, the top 3 pages read), `deep` (standard, then a second round for what is missing, 6 pages read) |
 | `output` | `results` (default), `answer` (cited `[n]`, conflicts and changes first), `structured` (JSON shaped by `schema`) |
 | `queries` | up to 5 more queries merged into the same list |
-| `include_domains`, `exclude_domains`, `from`, `freshness`, `limit`, `engines`, `excerpts` | sites, a date, freshness, the list's length, named engines, page reads on or off |
+| `include_domains`, `exclude_domains`, `from`, `freshness`, `limit`, `engines`, `excerpts` | sites (checked again on where a read link led: a result that redirects to an excluded site, or out of the included ones, is left out, `receipt.steps` `redirected_off_domains`), a date, freshness, the list's length, named engines, page reads on or off |
+| `region`, `language` | two-letter codes (`jp`, `ja`): each engine searches as from that country, for pages in that language. Strict like `freshness`: only engines that can are asked (Serper and Google: `gl`, `hl`; SearXNG: a language, or a language in a country), a named engine that cannot is refused, and when none can the search answers 422. A category's free indexes are left out. A monitor's search takes them too. |
 | `max_cost_usd` | what the search may cost; the hold is the sum of every call's ceiling, capped by it |
 | `stream` | `true`: Server-Sent Events, sources first: `started` (the search id), `results` (stage `first`, `merged`, `second_round`, `read`, each a whole list), `answer` or `structured`, `done` with the receipt, or `error` |
 | `max_time_ms` | 300–120000: nothing new starts after this long; the search answers with what it has (`receipt.stopped: "time"`) |
@@ -338,7 +366,7 @@ engine. The page is [openvibe.exchange/search](https://openvibe.exchange/search)
 | `own_index`, `cache` | `false` leaves OpenVibe's own index out, or never answers from memory |
 | `category` | `news`, `tech_news`, `research`, `company`, `people`, `code`, `financial`, `pdf`, `security`, `personal_site`, `podcast`: one more query with the category's words, searches on its sites, its free vertical index (research: OpenAlex; tech_news: Hacker News; security: NVD), and its pages ranked first; Exa is told the category in its own words |
 | `highlights` | `true` or `{ "max_characters": 100–8000 }`: every result gets the passages of its page that answer the query, in page order |
-| `text` | `true` or `{ "max_characters": 200–20000 }`: every read result gets its page text |
+| `text` | `true` or `{ "max_characters": 200–20000 }`: every read result gets its page text (a read that was redirected also says `final_url`, the page the text is from, `final_title`, that page's own title when it has one, and `final_published`, that page's own date when it gives one) |
 | `summary` | `true` or `{ "query", "schema" }`: every read result gets a short summary, or an object shaped by `schema` (one model step) |
 | `include_text`, `exclude_text` | up to 5 phrases each: every result must contain / must not contain them (checked on the page when it was read) |
 | `to` | YYYY-MM-DD: nothing published after it (with `from`, a date range) |

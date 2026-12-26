@@ -415,21 +415,19 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
         return { input_tokens: Math.max(0, whole - cached - cacheWrite), cached_read_tokens: cached, cache_write_tokens: cacheWrite, output_tokens: Math.max(0, Math.trunc(Number(usage.output) || 0)) };
     }
 
-    /** One settle, with the four token counts, the answering card, the supply cost and the attempts. */
-    async function settle({ usage = {}, supplyCostUsd = 0, attempts = [] } = {}) {
+    /**
+     * The settle this answer owes, worked out without telling Billing: null when there is nothing to settle,
+     * { exceeded } when a batch's route cost more than the customer was charged (the hold is released instead),
+     * otherwise { body }.
+     */
+    async function prepareSettle({ usage = {}, supplyCostUsd = 0, attempts = [] } = {}) {
         if (!s.holdId || s.settled || s.released) return null;
         if (s.pending) await s.pending;
         // A batch settles only when the route it really used costs at most what the customer was charged.
         // When it does not, the hold is released, nothing is charged, and the caller keeps waiting.
         if (s.costCheck) {
             const check = await s.costCheck({ usage: usageOf(usage), retail: s.retail, retailBase: s.retailBase, provider: s.answeredProvider, model: s.answeredModel, supplyCostUsd });
-            if (check && check.ok === false) {
-                await release();
-                const err = new Error(check.reason || 'the route cost more than the customer was charged');
-                err.code = 'batch.cost_exceeded';
-                err.status = 409;
-                throw err;
-            }
+            if (check && check.ok === false) return { exceeded: check.reason || 'the route cost more than the customer was charged' };
         }
         // The provider's own cost comes as a float from the rate cards; turn it into integer nano-USD through a
         // decimal string (never a nano conversion by float multiplication).
@@ -445,9 +443,45 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
             byok: false,
             attempts: Array.isArray(attempts) ? attempts : [],
         };
+        return { body };
+    }
+
+    /**
+     * Write a prepared settle as owed, in the caller's transaction: it commits with the run it pays for, so a
+     * worker that stops before Billing hears of it (or Billing's answer is lost) leaves the same body and key
+     * for the outbox to deliver, never a run that is finished and unpaid. Throws when it cannot be written.
+     */
+    async function owe(prepared) {
+        if (!prepared || !prepared.body || !s.holdId || s.settled || s.released) return null;
+        if (!manager.enqueueSettle) throw new AiError(503, 'billing.unavailable', 'Billing is not configured on this service, so a settle cannot be kept');
+        const key = await manager.enqueueSettle({ holdId: s.holdId, requestId: s.requestId, body: prepared.body, error: null });
+        s.owed = key || prepared.body.idempotency_key;
+        return s.owed;
+    }
+
+    /** One settle, with the four token counts, the answering card, the supply cost and the attempts. */
+    async function settle(args = {}, { prepared = null } = {}) {
+        if (!s.holdId || s.settled || s.released) return null;
+        const p = prepared || await prepareSettle(args);
+        if (!p) return null;
+        if (p.exceeded) {
+            await release();
+            const err = new Error(p.exceeded);
+            err.code = 'batch.cost_exceeded';
+            err.status = 409;
+            throw err;
+        }
+        const body = p.body;
         s.settled = true;
         try {
-            return await manager.settle(s.holdId, body, s.requestId);
+            const out = await manager.settle(s.holdId, body, s.requestId);
+            // An owed settle Billing took at once: its queued row is closed (Billing's own key makes a second
+            // delivery harmless; closing it saves one).
+            if (s.owed && manager.settleSent) {
+                try { await manager.settleSent(s.owed); }
+                catch (merr) { manager.log.warn(`[credits] settle ${settleKey} was taken; its queued row stays for the outbox: ${merr && merr.message}`); }
+            }
+            return out;
         } catch (err) {
             s.settled = false;
             // Durable: Billing may be down or slow now; the same body and key are retried by the outbox.
@@ -472,7 +506,7 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
     }
 
     return {
-        onRoute, holdRoute, observe, settle, release, projectedNano, usageOf, requestId: s.requestId,
+        onRoute, holdRoute, observe, prepareSettle, owe, settle, release, projectedNano, usageOf, requestId: s.requestId,
         get holdId() { return s.holdId; }, get heldNano() { return s.heldNano; }, get retail() { return s.retail; },
         get streamedChars() { return s.streamedChars; }, get settled() { return s.settled; }, get released() { return s.released; },
         get inputTokens() { return s.inputTokens; }, get payer() { return s.payer; },
@@ -486,7 +520,7 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
  * `tokens` is injectable for tests; production mints a service token for openvibe.billing (the four hold
  * capabilities). Network is reached only for the OAuth token, never to resolve a project's owner (D12).
  */
-function createCredits({ config, db = null, registry = null, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, tokens = null, networkUrl = '' }) {
+function createCredits({ config, db = null, registry = null, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, tokens = null, networkUrl = '', onSettled = null }) {
     const cfg = (config && config.credits) || {};
     // On for everyone, or the owner's testers try it first (12-08): the facade decides per person (server/index.js).
     if (!cfg.enabled && !(Array.isArray(cfg.testers) && cfg.testers.length)) return null;
@@ -509,6 +543,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
         ? require('./credit-settlements').createCreditSettlements({
             db, clock, log, registry,
             send: (row) => billing.settle(row.hold_id, row.body, row.request_id),
+            onSent: onSettled,
             retryMs: cfg.settleRetryMs, maxRetryMs: cfg.settleMaxRetryMs,
         })
         : null;
@@ -571,6 +606,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
             return billing.release(holdId, requestId);
         },
         enqueueSettle: settlements ? (row) => settlements.enqueue(row) : null,
+        settleSent: settlements ? (id) => settlements.markSent(id) : null,
         drainSettlements: settlements ? (opts) => settlements.runOnce(opts) : async () => ({ skipped: 'disabled' }),
         pendingSettlements: settlements ? () => settlements.pending() : async () => [],
         startSettlements: settlements ? () => settlements.start() : () => null,
