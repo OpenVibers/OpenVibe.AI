@@ -513,8 +513,9 @@ route('post', '/runs/{id}/cancel', {
 });
 route('post', '/runs/{id}/retry', {
     operationId: 'retryRun', summary: 'Retry a failed run as a new run (owner)', tags: ['runs'], security: SERVICE,
-    description: 'ai.run.create. The new run carries retry_of.',
+    description: 'ai.run.create. The new run carries retry_of. A failed or cancelled run whose input was not retained (passthrough or retain_input false) requires fresh input in the request body; the recovery run still retains no input, is idempotent per source run and fresh input, and is bounded to three recoveries in a retry lineage.',
     parameters: [path('id', str()), query('wait', integer({ minimum: 0 }))],
+    requestBody: body({ type: 'object', properties: { input: { type: 'object', description: 'Fresh input for a run whose input was not retained; ignored for ordinary retries.' } } }),
     responses: { 201: json('The new run', { type: 'object', required: ['run'], properties: { run: ref('Run') } }),
         202: json('Still running', { type: 'object', required: ['run'], properties: { run: ref('Run') } }), ...errors([401, 403, 404, 409, 429]) },
 });
