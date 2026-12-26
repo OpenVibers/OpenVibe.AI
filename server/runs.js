@@ -2037,12 +2037,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // is settled by completeBatch when the provider answers, and stays cancelled.
         const waiting = deferred.get(id);
         const waited = deferred.delete(id);
-        if (waiting) {
-            // The run waited for a batch answer that will never come to it: its tier hold goes back too.
-            if (waiting.hold && tiers && tiers.release) await tiers.release(waiting.hold).catch(() => {});
-            waiting.resolveDone();
-            inflight.delete(id);
-        }
+        // The run waited for a batch answer that will never come to it: its tier hold goes back too (a submitted
+        // one that the provider still answers is finished by completeBatch's rebuild, which admits its own hold).
+        if (waiting && waiting.hold && tiers && tiers.release) await tiers.release(waiting.hold).catch(() => {});
+        if (waiting) { waiting.resolveDone(); inflight.delete(id); }
         let executing = false;
         if (h) {
             h.controller.abort();
