@@ -565,10 +565,11 @@ async function main() {
             assert.equal(paid.at(-1).idempotency_key, bill.idempotency_key);
             assert.equal(commits.size, committed, 'an already committed charge is not paid again after lost acknowledgement');
         });
-        await check('the first-answer cut on a slow offer never turns an unconfirmed capped charge into a timeout', async () => {
-            // Main's rule (#1083): a person who waits gets the next model once an offer is measured slow. A capped attempt
-            // that was already dispatched and answered 200 but whose body the cut ended has an unknown charge: that ends
-            // the run (billing.charge_unknown), it is not relabelled a timeout that buys another offer's attempt.
+        await check('a capped attempt on a slow offer is never cut for the next offer: it keeps its time and settles', async () => {
+            // Main's rule (#1083, #1086): a person who waits gets the next model once an offer is measured slow, but only
+            // when the next offer would really be called, and a hook that holds money inside the attempt cannot be asked
+            // ahead. The capped ledger is one: the next attempt needs its own tariff and reserve against what is left of
+            // max_cost_usd, and a cut attempt's reserve stays held as unknown. So no cut is armed and the slow one answers.
             const LIMIT = 4321;
             const slowOffer = await define('slowcap');
             const next = await define('nextcap');
@@ -585,11 +586,12 @@ async function main() {
                     const out = await h.pool.execute(route, 'complete', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 8 }, { routeKey: route.key, latencyClass: 'interactive' });
                     assert.equal(out.provider, 'slowcap');
                 }
-                // The capped attempt: dispatched, 200 headers, then the cut fires while its body is read.
-                offers.get('slowcap').answer = (req, _h, init) => new Response(new ReadableStream({ pull(controller) {
-                    assert.ok(fire, 'the slow offer runs under the first-answer limit');
-                    fire();
-                    controller.error(init.signal.reason || new DOMException('aborted', 'AbortError'));
+                // The capped attempt: dispatched, 200 headers; a first-answer limit armed for it is reached while its body is read.
+                offers.get('slowcap').answer = (req, _h, init) => new Response(new ReadableStream({ async pull(controller) {
+                    if (fire) await fire();
+                    if (init.signal.aborted) return controller.error(init.signal.reason || new DOMException('aborted', 'AbortError'));
+                    controller.enqueue(new TextEncoder().encode(JSON.stringify(ok(req))));
+                    controller.close();
                 } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
                 global.setTimeout = (fn, ms, ...rest) => {
                     if (ms !== LIMIT) return realSetTimeout(fn, ms, ...rest);
@@ -599,12 +601,12 @@ async function main() {
                 const before = snapshot();
                 const r = await post({ max_cost_usd: '1' });
                 global.setTimeout = realSetTimeout;
-                assert.ok(fire, 'the cut was armed');
-                assert.equal(r.status, 503, r.text);
-                assert.equal(r.body.error.code, 'billing.charge_unknown');
+                assert.equal(fire, null, 'no first-answer limit is armed on a capped attempt');
+                assert.equal(r.status, 200, r.text);
+                assert.equal(r.body.choices[0].message.content, 'ordinary answer');
                 assert.deepEqual(providerCalls.slice(before.called).map(x => x.key), ['slowcap'], 'the next offer is never dispatched');
-                assert.deepEqual((await attempts(r)).map(x => x.state), ['unknown']);
-                assert.equal(snapshot().released, before.released, 'an unconfirmed charge is not released');
+                assert.deepEqual((await attempts(r)).map(x => x.state), ['settled']);
+                assert.equal(summary(r).attempts, 1);
             } finally {
                 global.setTimeout = realSetTimeout;
                 Date.now = realNow;

@@ -274,6 +274,8 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
             const status = gatewaySafe((err && err.status) || 500);
             if (status === 429 && err.retryAfter) res.setHeader('Retry-After', String(err.retryAfter));
             if (status >= 500) log.warn(`[ai] /v1/chat/completions: ${err && err.message}`);
+            // A request refused before its run still has a receipt (server/runs.js withRefusalReceipt): its id goes in the header.
+            if (err && err.extra && err.extra.receipt_id && !res.headersSent) res.setHeader('x-openvibe-receipt-id', err.extra.receipt_id);
             return openaiError(res, status, err && (err.detail || err.message), err && err.code);
         }
         if (strictCost) {

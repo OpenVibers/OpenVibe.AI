@@ -109,6 +109,10 @@ function load(env = process.env) {
         trafficShare: {
             k: Math.max(20, int(env.AI_TRAFFIC_SHARE_K, 20)),
         },
+        // The largest JSON answer a public read sends (plan 238, server/transfer-limit.js): 8 MiB, never under 1 KiB.
+        publicReads: {
+            maxAnswerBytes: Math.max(1024, int(env.AI_PUBLIC_MAX_ANSWER_BYTES, 8 * 1024 * 1024)),
+        },
 
         // PostgreSQL (ADR-035): DATABASE_URL serves (PgBouncer), DATABASE_DIRECT_URL migrates (owner role).
         db: { url: env.DATABASE_URL || '', directUrl: env.DATABASE_DIRECT_URL || '' },
