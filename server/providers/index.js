@@ -657,17 +657,24 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
           exhausted_at = excluded.exhausted_at, last_error = excluded.last_error, last_success_at = excluded.last_success_at, last_failure_at = excluded.last_failure_at`);
     const getCircuit = db.prepare('SELECT * FROM provider_circuits WHERE provider_key = ? AND model_key = ?');
     const listCircuits = db.prepare('SELECT * FROM provider_circuits WHERE provider_key = ? ORDER BY model_key');
+    // A row is written only for the key it names: never over another key's row, and never beside one (Setup and the
+    // reset read a provider's rows as one key's). The check of the key comes before the write; this keeps an outcome of
+    // a key replaced in between (a late answer, a slow write) off the new key's rows. → changes 0 when it did not land.
     // Two requests that fail together may both read the circuit closed: the later write must not clear the claim the
     // earlier one made on the same open circuit (announceOnce), or the owner hears it twice.
     const putCircuit = db.prepare(`INSERT INTO provider_circuits
             (provider_key, model_key, state, failure_class, consecutive_failures, opened_at, retry_at, backoff_ms, key_stamp, last_error, last_success_at, last_failure_at, notified_at)
-        VALUES (@provider_key, @model_key, @state, @failure_class, @consecutive_failures, @opened_at, @retry_at, @backoff_ms, @key_stamp, @last_error, @last_success_at, @last_failure_at, @notified_at)
+        SELECT CAST(@provider_key AS text), CAST(@model_key AS text), CAST(@state AS text), CAST(@failure_class AS text), CAST(@consecutive_failures AS bigint),
+            CAST(@opened_at AS bigint), CAST(@retry_at AS bigint), CAST(@backoff_ms AS bigint), CAST(@key_stamp AS text), CAST(@last_error AS text),
+            CAST(@last_success_at AS bigint), CAST(@last_failure_at AS bigint), CAST(@notified_at AS bigint)
+        WHERE NOT EXISTS (SELECT 1 FROM provider_circuits other WHERE other.provider_key = CAST(@provider_key AS text) AND NULLIF(other.key_stamp, '') IS DISTINCT FROM CAST(@key_stamp AS text))
         ON CONFLICT(provider_key, model_key) DO UPDATE SET
             state = excluded.state, failure_class = excluded.failure_class, consecutive_failures = excluded.consecutive_failures,
             opened_at = excluded.opened_at, retry_at = excluded.retry_at, backoff_ms = excluded.backoff_ms, key_stamp = excluded.key_stamp,
             last_error = excluded.last_error, last_success_at = excluded.last_success_at, last_failure_at = excluded.last_failure_at,
             notified_at = CASE WHEN excluded.notified_at IS NULL AND excluded.state = 'open' AND provider_circuits.state = 'open'
-                AND provider_circuits.failure_class = excluded.failure_class AND excluded.failure_class IN ('balance', 'auth') THEN provider_circuits.notified_at ELSE excluded.notified_at END`);
+                AND provider_circuits.failure_class = excluded.failure_class AND excluded.failure_class IN ('balance', 'auth') THEN provider_circuits.notified_at ELSE excluded.notified_at END
+        WHERE NULLIF(provider_circuits.key_stamp, '') IS NOT DISTINCT FROM excluded.key_stamp`);
     const putFailureCount = db.prepare(`INSERT INTO provider_failure_counts (provider_key, failure_class, count, updated_at)
         VALUES (@provider_key, @failure_class, 1, @updated_at)
         ON CONFLICT(provider_key, failure_class) DO UPDATE SET count = provider_failure_counts.count + excluded.count, updated_at = excluded.updated_at`);
@@ -690,12 +697,31 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const rows = await listCircuits.all(key);
         return rows.length > 0 && !rows.every((r) => (r.key_stamp || null) === (stamp || null));
     }
-    async function resetForNewKey(key, stamp) {
+    /**
+     * `since` is when `stamp` was read. Only rows from before then go: a row written after it is a newer key's own
+     * (its answer, its refusal) when `stamp` was replaced in between, and a caller still holding the old key must not
+     * delete it. A row of the key in use now is never newer than that key's own reading, so a real key change still
+     * clears every old row. → whether any row went.
+     */
+    async function resetForNewKey(key, stamp, since = clock.now()) {
         if (!(await keyChanged(key, stamp))) return false;
-        await db.prepare('DELETE FROM provider_circuits WHERE provider_key = ?').run(key);
+        const gone = await db.prepare(`DELETE FROM provider_circuits WHERE provider_key = @key
+            AND GREATEST(COALESCE(last_success_at, 0), COALESCE(last_failure_at, 0), COALESCE(opened_at, 0)) <= CAST(@since AS bigint)
+            AND EXISTS (SELECT 1 FROM provider_circuits other WHERE other.provider_key = @key AND NULLIF(other.key_stamp, '') IS DISTINCT FROM CAST(@stamp AS text))`)
+            .run({ key, since: Number(since), stamp: stamp || null });
+        if (!gone || !gone.changes) return false;
         await db.prepare('DELETE FROM provider_health WHERE provider_key = ?').run(key);
+        if ((await listCircuits.all(key)).length) await syncProviderHealth(key);
         await registry.audit('system', 'provider.circuit_reset', 'provider', key, { metadata: { reason: 'the provider key changed' } });
         return true;
+    }
+    /** putCircuit, once more after the old key's rows are reset when they blocked it; → whether the row landed. */
+    async function putOwnCircuit(row, since) {
+        const first = await putCircuit.run(row);
+        if (first && first.changes) return true;
+        if (!(await resetForNewKey(row.provider_key, row.key_stamp, since))) return false;
+        const again = await putCircuit.run(row);
+        return Boolean(again && again.changes);
     }
 
     const CLOSED = Object.freeze({ state: 'closed', consecutive_failures: 0, opened_at: null, retry_at: null, backoff_ms: 0, failure_class: null, last_error: null, last_success_at: null, last_failure_at: null, notified_at: null });
@@ -827,18 +853,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      */
     async function sentWithReplacedKey(key, sent, stamp) {
         const current = stamp !== undefined ? stamp : await keyStamp(key);
-        return { stale: sent !== undefined && (sent || null) !== (current || null), current };
+        return { stale: sent !== undefined && (sent || null) !== (current || null), current, at: clock.now() };
     }
 
     async function recordSuccess(key, model = '', { stamp, sentAt = null, sentStamp } = {}) {
         const modelKey = String(model || '');
         // An answer to a call sent with a key that has since been replaced is not the current key's answer: no circuit
-        // is closed and no last_success_at is written for it (Setup reports it per key, server/api/setup.js).
-        if (sentStamp !== undefined) {
-            const late = await sentWithReplacedKey(key, sentStamp, stamp);
-            if (late.stale) { countAnswer(key, modelKey, false); slowOffers.answered(key, modelKey); return; }
-            stamp = late.current;
-        }
+        // is closed and no last_success_at is written for it (Setup reports it per key, server/api/setup.js). A key
+        // replaced after this check is kept off the new key's rows by putCircuit and resetForNewKey themselves.
+        const late = await sentWithReplacedKey(key, sentStamp, stamp);
+        if (late.stale) { countAnswer(key, modelKey, false); slowOffers.answered(key, modelKey); return; }
+        const current = late.current;
         const row = await getCircuit.get(key, modelKey);
         const sent = sentAt == null ? null : Number(sentAt);
         // A call sent before the provider said the account cannot pay (or its usage limit) answered late: it says nothing
@@ -849,13 +874,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         }
         const wasOpen = row && row.state && row.state !== 'closed';
         if (wasOpen) await registry.audit('system', 'provider.circuit_closed', 'provider', key, { metadata: { after_failures: Number(row.consecutive_failures) || 0, model: modelKey } });
-        const current = stamp !== undefined ? stamp : await keyStamp(key);
         const prev = row || {};
-        await putCircuit.run({
+        const landed = await putOwnCircuit({
             provider_key: key, model_key: modelKey, state: 'closed', failure_class: null, consecutive_failures: 0,
             opened_at: null, retry_at: null, backoff_ms: 0, key_stamp: current,
             last_error: prev.last_error || null, last_success_at: clock.now(), last_failure_at: prev.last_failure_at || null, notified_at: null,
-        });
+        }, late.at);
+        if (!landed) { countAnswer(key, modelKey, false); slowOffers.answered(key, modelKey); return; }
         // The key answered, so a usage limit it named on another of its models is over too (sent after that pause opened).
         for (const other of await listCircuits.all(key)) {
             if ((other.model_key || '') === modelKey || other.state !== 'open' || !datedLimit(other)) continue;
@@ -896,15 +921,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return { answers: w.length, empty: n };
     }
     /** Takes an offer off the routes for an hour after too many empty answers, and tells the owner once. */
-    async function emptyBreak(key, modelKey, counted, current, row) {
+    async function emptyBreak(key, modelKey, counted, current, row, since) {
         const now = clock.now();
-        await putCircuit.run({
+        const landed = await putOwnCircuit({
             provider_key: key, model_key: modelKey, state: 'open', failure_class: 'empty',
             consecutive_failures: (Number(row && row.consecutive_failures) || 0), opened_at: now, retry_at: now + EMPTY_OFF_MS,
             backoff_ms: EMPTY_OFF_MS, key_stamp: current,
             last_error: `empty on ${counted.empty} of ${counted.answers} answers in 15 minutes`,
             last_success_at: row && row.last_success_at != null ? Number(row.last_success_at) : null, last_failure_at: now, notified_at: null,
-        });
+        }, since);
+        if (!landed) return { opened: false, stale_key: true };
         await registry.audit('system', 'provider.circuit_opened', 'provider', key, {
             metadata: { failure_class: 'empty', model: modelKey, answers: counted.answers, empty: counted.empty },
         });
@@ -930,20 +956,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (counts) await putFailureCount.run({ provider_key: key, failure_class: failure.class, updated_at: now });
         // The twin of recordSuccess: a failure of a key that was replaced while the call waited opens, closes or retires
         // nothing on the key in use now (it would mark the new key failing in Setup and pause it for every caller).
-        if (sentStamp !== undefined) {
-            const late = await sentWithReplacedKey(key, sentStamp, stamp);
-            if (late.stale) return { ...failure, opened: false, stale_key: true };
-            stamp = late.current;
-        }
+        const late = await sentWithReplacedKey(key, sentStamp, stamp);
+        if (late.stale) return { ...failure, opened: false, stale_key: true };
+        stamp = late.current;
         // An empty answer is a 'request' failure (it moves this request on); it also counts toward the empty-answer
         // breaker, which may take the offer off the routes for an hour.
         if (err && err.code === 'provider.empty') {
             const counted = countAnswer(key, String(model || ''), true);
             if (counted) {
-                const current = stamp !== undefined ? stamp : await keyStamp(key);
-                await resetForNewKey(key, current);
+                await resetForNewKey(key, stamp, late.at);
                 const row = await getCircuit.get(key, String(model || '')) || {};
-                return { ...failure, class: 'empty', ...(await emptyBreak(key, String(model || ''), counted, current, row)) };
+                return { ...failure, class: 'empty', ...(await emptyBreak(key, String(model || ''), counted, stamp, row, late.at)) };
             }
         }
         // The model is gone at this provider: switch its catalogue row off with the provider's words, so routes and the
@@ -964,8 +987,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (!['balance', 'auth', 'transient'].includes(failure.class)) return { ...failure, opened: false };
 
         const modelKey = String(model || '');
-        const current = stamp !== undefined ? stamp : await keyStamp(key);
-        await resetForNewKey(key, current);
+        const current = stamp;
+        await resetForNewKey(key, current, late.at);
         const row = await getCircuit.get(key, modelKey) || { state: 'closed' };
         const failures = (Number(row.consecutive_failures) || 0) + 1;
         const wasOpen = row.state === 'open' || row.state === 'half_open';
@@ -1025,7 +1048,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             last_success_at: row.last_success_at == null ? null : Number(row.last_success_at),
             last_failure_at: now, notified_at: notified,
         };
-        await putCircuit.run(saved);
+        // Another key's row took this place after the check (the key was replaced meanwhile): nothing opened, no alert.
+        if (!(await putOwnCircuit(saved, late.at))) return { ...failure, opened: false, stale_key: true };
         await syncProviderHealth(key);
         if (state === 'open' && (failure.class === 'balance' || failure.class === 'auth') && !notified) {
             await announceOnce(key, modelKey, failure.class, now, null, pausedUntil(saved, now));
@@ -1038,7 +1062,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * requests that fail together cannot both send. A failed push releases the claim for a later try.
      */
     async function announceOnce(key, model, failureClass, at = clock.now(), counted = null, until = null) {
-        const claimed = await db.prepare('UPDATE provider_circuits SET notified_at = ? WHERE provider_key = ? AND model_key = ? AND notified_at IS NULL')
+        const claimed = await db.prepare("UPDATE provider_circuits SET notified_at = ? WHERE provider_key = ? AND model_key = ? AND notified_at IS NULL AND state = 'open'")
             .run(at, key, String(model || ''));
         if (!claimed || !claimed.changes) return false;
         if (await alertOwner(key, model, failureClass, counted, until)) return true;
