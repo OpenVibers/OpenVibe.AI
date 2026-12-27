@@ -52,6 +52,31 @@ t.test('licensed-excerpt-preserves-meaning: a changed currency or number, or a p
     await assert.rejects(check('The ticket costs €20 at the door, said the organiser'), /could not be confirmed/, '$ is not €');
     await assert.rejects(check('The ticket costs $21 at the door, said the organiser'), /could not be confirmed/, '20 is not 21');
     for (const unusable of ['...', ' , . ! ', '—', '$', '…']) await assert.rejects(check(unusable), /could not be confirmed/, JSON.stringify(unusable));
+    // A compatibility form is another number: 10² is not 102, ½ is not 1/2.
+    const quantity = (snippet, on) => readSources({ writer_model: 'writer', sources: [{ source_type: 'news.article', url: 'https://example.org/news', snippet }] },
+        { fetchImpl: text(`Background paragraph about the delivery and its route. ${on} were delivered to the depot on Friday. More text follows.`) });
+    await assert.rejects(quantity('A synthetic source quantity of 102 units were delivered', 'A synthetic source quantity of 10² units'), /could not be confirmed/, '10² is not 102');
+    await assert.rejects(quantity('A synthetic source quantity of 1/2 tonne were delivered', 'A synthetic source quantity of ½ tonne'), /could not be confirmed/, '½ is not 1/2');
+    assert.equal((await quantity('A synthetic source quantity of 10² units were delivered', 'A synthetic source quantity of 10² units')).sources[0].content,
+        'A synthetic source quantity of 10² units were delivered', 'the same superscript is confirmed');
+    // The excerpt must not end or start in the middle of a number or word on the source.
+    const priced = (on) => readSources({ writer_model: 'writer', sources: [{ source_type: 'news.article', url: 'https://example.org/news', snippet: 'The organiser said on Friday the ticket costs $20' }] },
+        { fetchImpl: text(`Background paragraph about the event and its venue. The organiser said on Friday the ticket costs ${on} More text follows here.`) });
+    for (const on of ['$200 at the door.', '$20.50 at the door.', '$20,000 at the door.', '$20-30 at the door.', '$20% of the door.', '$20m at the door.']) {
+        await assert.rejects(priced(on), /could not be confirmed/, `$20 is not ${on}`);
+    }
+    for (const on of ['$20 at the door.', '$20.', '$20, at the door.', '$20) at the door.']) {
+        assert.equal((await priced(on)).sources[0].content, 'The organiser said on Friday the ticket costs $20', `$20 stands on ${on}`);
+    }
+    await assert.rejects(check('ticket costs $20 at the door, said the organiser on Fri'), /could not be confirmed/, 'Fri is not Friday');
+    await assert.rejects(check('he ticket costs $20 at the door, said the organiser'), /could not be confirmed/, 'he is not The');
+    await assert.rejects(check('0 at the door, said the organiser on Friday'), /could not be confirmed/, '0 is not $20');
+    await assert.rejects(check('Background paragraph about the event and its venue. The ticket costs $2'), /could not be confirmed/, '$2 is not $20');
+    const dollars = (on) => readSources({ writer_model: 'writer', sources: [{ source_type: 'news.article', url: 'https://example.org/news', snippet: '$20 at the door, said the organiser on Friday' }] },
+        { fetchImpl: text(`Background paragraph about the event and its venue. The ticket costs ${on} at the door, said the organiser on Friday. More text.`) });
+    await assert.rejects(dollars('A$20'), /could not be confirmed/, '$20 is not A$20');
+    await assert.rejects(dollars('-$20'), /could not be confirmed/, '$20 is not -$20');
+    assert.equal((await dollars('$20')).sources[0].content, '$20 at the door, said the organiser on Friday');
 });
 
 let h;

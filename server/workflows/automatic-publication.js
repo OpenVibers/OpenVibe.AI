@@ -26,10 +26,42 @@ const isAutomatic = (wf, input) => REVIEWS.includes(wf.key) && Boolean(input) &&
 /** A run that must read its sources now: an automatic check, or a repair. Never cached, never batched. */
 const readsLiveSources = (wf, input) => isAutomatic(wf, input) || REPAIRS.includes(wf && wf.key);
 // Comparable text for a licensed excerpt: case, spacing and typographic quotes/dashes may differ; every letter,
-// digit and symbol ($ against €, 20 against 21, % or a minus) must be on the source as written.
-const comparable = (s) => String(s).normalize('NFKC').toLowerCase()
+// digit and symbol ($ against €, 20 against 21, % or a minus) must be on the source as written. NFC only: NFKC
+// would fold 10² into 102, ½ into 1⁄2 or ² into 2, which states another number.
+const comparable = (s) => String(s).normalize('NFC').toLowerCase()
     .replace(/[\u2018\u2019\u201a\u201b\u2032]/g, "'").replace(/[\u201c\u201d\u201e\u201f\u2033]/g, '"').replace(/[\u2010-\u2015\u2212]/g, '-')
     .replace(/\s+/g, ' ').trim();
+const WORD = /[\p{L}\p{N}\p{M}]/u;
+const DIGIT = /\p{N}/u;
+// Where an excerpt starts with a digit or currency sign, or ends with a digit, the source may continue only with a
+// space or plain punctuation that does not carry the number on: $20 must not stand for $200, $20.50, $20-30, 20% or -20; nor $20 for A$20 or -$20.
+const NUMBER_BEFORE = /[\s([{"']/u;
+const NUMBER_AFTER = /[\s)\]}"'.,;:!?]/u;
+/** The excerpt stands on the source as a whole: never the middle of a word or number, so its meaning is the source's. */
+function confirmed(text, excerpt) {
+    const page = comparable(text);
+    const part = comparable(excerpt);
+    if (!part) return false;
+    const first = part[0];
+    const last = part[part.length - 1];
+    for (let at = page.indexOf(part); at !== -1; at = page.indexOf(part, at + 1)) {
+        const before = page[at - 1];
+        const after = page[at + part.length];
+        const after2 = page[at + part.length + 1];
+        if (before !== undefined) {
+            if (WORD.test(first) && WORD.test(before)) continue;
+            if (/[\p{N}\p{Sc}]/u.test(first) && !NUMBER_BEFORE.test(before)) continue;
+            if (/[.,]/.test(first) && DIGIT.test(part[1] || '') && DIGIT.test(before)) continue;
+        }
+        if (after !== undefined) {
+            if (WORD.test(last) && WORD.test(after)) continue;
+            if (DIGIT.test(last) && (!NUMBER_AFTER.test(after) || (/[.,]/.test(after) && DIGIT.test(after2 || '')))) continue;
+            if (/[.,]/.test(last) && DIGIT.test(part[part.length - 2] || '') && DIGIT.test(after)) continue;
+        }
+        return true;
+    }
+    return false;
+}
 // A feed's excerpt may end (or start) with an ellipsis that is not on the page; it states nothing.
 const excerptOf = (s) => String(s || '').trim().replace(/^(?:\[?(?:\u2026|\.{3})\]?\s*)+|(?:\s*\[?(?:\u2026|\.{3})\]?)+$/gu, '').trim();
 // Fewer than twenty letters or digits (a mark, a dash, a stray word) is no excerpt to confirm.
@@ -59,7 +91,7 @@ async function readSources(input, { fetchImpl = guardedFetch, signal, now = Date
         if (text.length < 80) throw new AiError(422, 'publication.source_unreadable', 'A named source has too little readable text.');
         // News' licence permits only the ingested excerpt. Read to verify that excerpt, then discard the body.
         const excerpt = excerptOf(source.snippet);
-        if (source.source_type === 'news.article' && (!usableExcerpt(excerpt) || !comparable(text).includes(comparable(excerpt)))) {
+        if (source.source_type === 'news.article' && (!usableExcerpt(excerpt) || !confirmed(text, excerpt))) {
             throw new AiError(422, 'publication.source_changed', 'The licensed news excerpt could not be confirmed on its source.');
         }
         const content = source.source_type === 'news.article' ? excerpt : text.slice(0, 20000);
