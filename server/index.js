@@ -165,6 +165,10 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     const receipts = require('./exchange/receipts').createReceipts({ db, clock, log });
     const measuredMetrics = require('./exchange/metrics-rollup').createMetricsRollup({ db, registry, clock, log,
         retentionDays: config.runs.retentionDays, enabled: config.nodeEnv !== 'test' && !/^(1|true)$/i.test(env.AI_DRILL || '') });
+    const observedHourly = require('./exchange/observed-hourly').createHourlyRollup({
+        db, raw: require('./exchange/observed').createObserved({ db, clock }).raw, clock, log,
+        enabled: config.nodeEnv !== 'test' && !/^(1|true|yes|on)$/i.test(env.AI_DRILL || ''),
+    });
     const observations = require('./exchange/metrics-observations').createObservations({ db, registry, clock, log,
         catalog: require('./exchange/catalog').createCatalog({ db, registry, pool, config, env, clock }),
         enabled: config.nodeEnv !== 'test' && !/^(1|true)$/i.test(env.AI_DRILL || '') });
@@ -362,6 +366,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     if (listen && config.nodeEnv !== 'test' && !/^(1|true|yes|on)$/i.test(String(env.AI_DRILL || ''))) modelSync.start();
     if (listen && config.nodeEnv !== 'test' && !/^(1|true|yes|on)$/i.test(String(env.AI_DRILL || ''))) modelDiscovery.start();
     if (listen) measuredMetrics.start();
+    if (listen) observedHourly.start();
     if (listen) observations.start();
     // The public GPU price reader: public pages only, due-based, off in tests and under a drill.
     if (listen && config.gpuMarket && config.gpuMarket.enabled) gpuMarket.start();
@@ -427,6 +432,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         await attempt(() => modelSync.stop());
         await attempt(() => modelDiscovery.stop());
         await attempt(() => measuredMetrics.stop());
+        await attempt(() => observedHourly.stop());
         await attempt(() => observations.stop());
         await attempt(() => gpuMarket.stop());
         await attempt(() => refusal.stop());
