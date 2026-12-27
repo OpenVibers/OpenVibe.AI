@@ -2,7 +2,7 @@
 
 const { createHash } = require('crypto');
 const { guardedFetch } = require('../providers/guarded-fetch');
-const { articleText } = require('../research/text');
+const { articleText, decodeEntities } = require('../research/text');
 const { AiError } = require('../util');
 
 const POLICY = 'publication-check-1';
@@ -33,35 +33,86 @@ const comparable = (s) => String(s).normalize('NFC').toLowerCase()
     .replace(/\s+/g, ' ').trim();
 const WORD = /[\p{L}\p{N}\p{M}]/u;
 const DIGIT = /\p{N}/u;
-// Where an excerpt starts with a digit or currency sign, or ends with a digit, the source may continue only with a
+// A sign or currency mark that belongs to the number after it: -20, +20, ±20, $20, -$20.
+const SIGN = /[-+\u00b1\p{Sc}]/u;
+// Where an excerpt starts with a digit, sign or currency mark, or ends with a digit, the source may continue only with a
 // space or plain punctuation that does not carry the number on: $20 must not stand for $200, $20.50, $20-30, 20% or -20; nor $20 for A$20 or -$20.
 const NUMBER_BEFORE = /[\s([{"']/u;
 const NUMBER_AFTER = /[\s)\]}"'.,;:!?]/u;
+// What may group the digits of one number: 20 000 (any space), 20,000, 20.000, 20'000, 20·000.
+const GROUP = /[\s.,'\u00b7]/u;
+// A Unicode stand-in for markup whose meaning cannot be written as plain text: no excerpt can contain or abut it.
+const UNSUPPORTED = '\ufffc';
 /** The excerpt stands on the source as a whole: never the middle of a word or number, so its meaning is the source's. */
 function confirmed(text, excerpt) {
     const page = comparable(text);
     const part = comparable(excerpt);
-    if (!part) return false;
+    if (!part || part.includes(UNSUPPORTED)) return false;
     const first = part[0];
     const last = part[part.length - 1];
+    // A leading sign or currency mark starts a number when a digit (or another such mark, as in -$20) follows it.
+    const numberFirst = DIGIT.test(first) || (SIGN.test(first) && /[\p{N}\p{Sc}]/u.test(part[1] || ''));
     for (let at = page.indexOf(part); at !== -1; at = page.indexOf(part, at + 1)) {
         const before = page[at - 1];
+        const before2 = page[at - 2];
         const after = page[at + part.length];
         const after2 = page[at + part.length + 1];
+        if (before === UNSUPPORTED || after === UNSUPPORTED) continue;
         if (before !== undefined) {
             if (WORD.test(first) && WORD.test(before)) continue;
-            if (/[\p{N}\p{Sc}]/u.test(first) && !NUMBER_BEFORE.test(before)) continue;
+            // -20 is not the second half of 10-20; 000 is not the end of 20 000 or 20'000.
+            if (numberFirst && (!NUMBER_BEFORE.test(before) || (GROUP.test(before) && DIGIT.test(before2 || '')))) continue;
+            if (/\p{Sc}/u.test(first) && !NUMBER_BEFORE.test(before)) continue;
             if (/[.,]/.test(first) && DIGIT.test(part[1] || '') && DIGIT.test(before)) continue;
         }
         if (after !== undefined) {
             if (WORD.test(last) && WORD.test(after)) continue;
-            if (DIGIT.test(last) && (!NUMBER_AFTER.test(after) || (/[.,]/.test(after) && DIGIT.test(after2 || '')))) continue;
+            // $20 is not the start of $20 000 or $20'000.
+            if (DIGIT.test(last) && (!NUMBER_AFTER.test(after) || (GROUP.test(after) && DIGIT.test(after2 || '')))) continue;
             if (/[.,]/.test(last) && DIGIT.test(part[part.length - 2] || '') && DIGIT.test(after)) continue;
+            // An excerpt never ends on the sign or currency mark of a number it leaves out.
+            if (SIGN.test(last) && /[\p{N}\p{Sc}]/u.test(after)) continue;
         }
         return true;
     }
     return false;
 }
+const SUPERSCRIPT = { 0: '\u2070', 1: '\u00b9', 2: '\u00b2', 3: '\u00b3', 4: '\u2074', 5: '\u2075', 6: '\u2076', 7: '\u2077', 8: '\u2078', 9: '\u2079',
+    '+': '\u207a', '-': '\u207b', '\u2212': '\u207b', '=': '\u207c', '(': '\u207d', ')': '\u207e', n: '\u207f', i: '\u2071' };
+const SUBSCRIPT = { 0: '\u2080', 1: '\u2081', 2: '\u2082', 3: '\u2083', 4: '\u2084', 5: '\u2085', 6: '\u2086', 7: '\u2087', 8: '\u2088', 9: '\u2089',
+    '+': '\u208a', '-': '\u208b', '\u2212': '\u208b', '=': '\u208c', '(': '\u208d', ')': '\u208e' };
+// Ordinal suffixes only; a single letter (10<sup>a</sup>, 10<sup>e</sup>) may be a footnote or an exponent.
+const ORDINAL = /^(?:st|nd|rd|th|er|re|\u00e8me)$/i;
+/**
+ * Markup that carries meaning a plain-text read would lose, made explicit before articleText flattens it: 10<sup>2</sup>
+ * is 10², never 102; H<sub>2</sub>O is H₂O; 1<sup>st</sup> is 1st. A superscript or subscript with no Unicode form, struck
+ * text (<del>, <s>, <strike>) and a formula (<math>) become `unsupported`: for a licensed excerpt that is a mark no excerpt
+ * can match, so an excerpt across it is refused; a fetched source the reader sees keeps a readable form instead.
+ * Footnote references are left for articleText to drop.
+ */
+function semanticMarkup(html, unsupported) {
+    const plain = (inner) => decodeEntities(inner.replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
+    return String(html || '')
+        .replace(/<math\b[^>]*>[\s\S]*?<\/math>/gi, (m) => unsupported('math', m))
+        .replace(/<(sup|sub)\b([^>]*)>([\s\S]*?)<\/\1>/gi, (m, tag, attrs, inner) => {
+            if (tag.toLowerCase() === 'sup' && /class="[^"]*reference/i.test(attrs)) return m;
+            const value = plain(inner);
+            if (!value) return '';
+            if (tag.toLowerCase() === 'sup' && ORDINAL.test(value)) return value;
+            const map = tag.toLowerCase() === 'sup' ? SUPERSCRIPT : SUBSCRIPT;
+            const chars = [...value.replace(/\s+/g, '')];
+            return chars.every((c) => map[c]) ? chars.map((c) => map[c]).join('') : unsupported(tag.toLowerCase(), inner);
+        })
+        .replace(/<(del|s|strike)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_m, _tag, inner) => unsupported('struck', inner));
+}
+// For a licensed excerpt: refuse. For a source the reader sees: say what the markup was, never flatten it into the text.
+const refuseMarkup = () => UNSUPPORTED;
+const readableMarkup = (kind, inner) => {
+    const value = inner.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+    if (kind === 'math') return ' [formula] ';
+    if (kind === 'struck') return ` [struck: ${value}] `;
+    return `${kind === 'sup' ? '^' : '_'}(${value})`;
+};
 // A feed's excerpt may end (or start) with an ellipsis that is not on the page; it states nothing.
 const excerptOf = (s) => String(s || '').trim().replace(/^(?:\[?(?:\u2026|\.{3})\]?\s*)+|(?:\s*\[?(?:\u2026|\.{3})\]?)+$/gu, '').trim();
 // Fewer than twenty letters or digits (a mark, a dash, a stray word) is no excerpt to confirm.
@@ -87,7 +138,8 @@ async function readSources(input, { fetchImpl = guardedFetch, signal, now = Date
         const type = res.headers.get('content-type') || '';
         if (!/text\/(html|plain)|application\/json/i.test(type)) throw new AiError(422, 'publication.source_unreadable', 'A named source has no readable text.');
         const body = await res.text();
-        const text = (/html/i.test(type) ? articleText(body) : body).trim();
+        const news = source.source_type === 'news.article';
+        const text = (/html/i.test(type) ? articleText(semanticMarkup(body, news ? refuseMarkup : readableMarkup)) : body).trim();
         if (text.length < 80) throw new AiError(422, 'publication.source_unreadable', 'A named source has too little readable text.');
         // News' licence permits only the ingested excerpt. Read to verify that excerpt, then discard the body.
         const excerpt = excerptOf(source.snippet);

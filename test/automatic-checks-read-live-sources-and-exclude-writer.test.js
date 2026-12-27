@@ -12,6 +12,7 @@ const { boot, request, token, suite, ALL } = require('./helpers');
 
 const t = suite('automatic publication checks');
 const text = (s) => async () => new Response(s, { headers: { 'content-type': 'text/plain' } });
+const html = (s) => async () => new Response(s, { headers: { 'content-type': 'text/html; charset=utf-8' } });
 const source = { source_type: 'wiki', url: 'https://example.org/article', content: 'A stale invented claim.' };
 const body = 'The current source supports a carefully limited description. '.repeat(4);
 const approve = { decision: 'approved', problems: [], gaps: [], note: 'ok', citations: [0], checks: Object.fromEntries(CHECKS.map((k) => [k, true])) };
@@ -59,10 +60,39 @@ t.test('licensed-excerpt-preserves-meaning: a changed currency or number, or a p
     await assert.rejects(quantity('A synthetic source quantity of 1/2 tonne were delivered', 'A synthetic source quantity of ½ tonne'), /could not be confirmed/, '½ is not 1/2');
     assert.equal((await quantity('A synthetic source quantity of 10² units were delivered', 'A synthetic source quantity of 10² units')).sources[0].content,
         'A synthetic source quantity of 10² units were delivered', 'the same superscript is confirmed');
+    // An HTML source's semantic markup keeps its meaning: 10<sup>2</sup> is 10², never the literal 102.
+    const marked = (snippet, on) => readSources({ writer_model: 'writer', sources: [{ source_type: 'news.article', url: 'https://example.org/news', snippet }] },
+        { fetchImpl: html(`<html><body><p>Background paragraph about the delivery and its route.</p><p>${on} were delivered to the depot on Friday. More text follows.</p></body></html>`) });
+    const exponent = 'A synthetic source quantity of 10<sup>2</sup> units';
+    await assert.rejects(marked('A synthetic source quantity of 102 units were delivered', exponent), /could not be confirmed/, '10<sup>2</sup> is not 102');
+    await assert.rejects(marked('Background paragraph about the delivery and its route. A synthetic source quantity of 10', exponent), /could not be confirmed/, '10 is not 10²');
+    assert.equal((await marked('A synthetic source quantity of 10² units were delivered', exponent)).sources[0].content,
+        'A synthetic source quantity of 10² units were delivered', '10<sup>2</sup> is confirmed as 10²');
+    for (const minus of ['&minus;', '&#8722;', '-']) {
+        assert.equal((await marked('A synthetic source quantity of 10⁻³ units were delivered', `A synthetic source quantity of 10<sup>${minus}3</sup> units`)).sources[0].content,
+            'A synthetic source quantity of 10⁻³ units were delivered', `a signed exponent keeps its sign (${minus})`);
+        await assert.rejects(marked('A synthetic source quantity of 10-3 units were delivered', `A synthetic source quantity of 10<sup>${minus}3</sup> units`), /could not be confirmed/, '10⁻³ is not 10-3');
+    }
+    assert.equal((await marked('A synthetic source quantity of H₂O units were delivered', 'A synthetic source quantity of H<sub>2</sub>O units')).sources[0].content,
+        'A synthetic source quantity of H₂O units were delivered', 'a subscript is kept');
+    // Markup with no plain-text form is refused across and beside it, never flattened; the rest of the page still reads.
+    for (const wrong of ['A synthetic source quantity of 10x+1 units were delivered', 'A synthetic source quantity of 10 x+1 units were delivered', 'A synthetic source quantity of 10']) {
+        await assert.rejects(marked(wrong, 'A synthetic source quantity of 10<sup>x+1</sup> units'), /could not be confirmed/, `${wrong} is not 10 to the x+1`);
+    }
+    assert.ok(await marked('were delivered to the depot on Friday. More text follows', 'A synthetic source quantity of 10<sup>x+1</sup>'), 'text beyond the markup is confirmed');
+    await assert.rejects(marked('A synthetic source quantity of $200 $20 units were delivered', 'A synthetic source quantity of <del>$200</del> $20 units'), /could not be confirmed/, 'a struck price is not the price');
+    await assert.rejects(marked('A synthetic source quantity of 1E6 units were delivered', 'A synthetic source quantity of <math><mn>1</mn><mi>E</mi><mn>6</mn></math> units'), /could not be confirmed/, 'a formula is not flattened');
+    assert.ok(await marked('A synthetic source quantity of 20 units were delivered', 'A synthetic source quantity of 20<sup class="reference"><a href="#n1">[1]</a></sup> units'), 'a footnote reference is still dropped');
+    assert.ok(await marked('A synthetic source quantity of 1st units were delivered', 'A synthetic source quantity of 1<sup>st</sup> units'), 'an ordinal suffix is plain text');
+    // A source the reader sees keeps that meaning in a readable form.
+    const seen = await readSources({ writer_model: 'writer', sources: [{ source_type: 'wiki', url: 'https://example.org/wiki' }] },
+        { fetchImpl: html('<p>Background paragraph about the delivery and its route, long enough to be read as a source.</p><p>It holds 10<sup>2</sup> units, 10<sup>x+1</sup> crates and costs <del>$200</del> $20.</p>') });
+    assert.match(seen.sources[0].content, /10² units, 10\^\(x\+1\) crates and costs \[struck: \$200\] \$20\./);
     // The excerpt must not end or start in the middle of a number or word on the source.
     const priced = (on) => readSources({ writer_model: 'writer', sources: [{ source_type: 'news.article', url: 'https://example.org/news', snippet: 'The organiser said on Friday the ticket costs $20' }] },
         { fetchImpl: text(`Background paragraph about the event and its venue. The organiser said on Friday the ticket costs ${on} More text follows here.`) });
-    for (const on of ['$200 at the door.', '$20.50 at the door.', '$20,000 at the door.', '$20-30 at the door.', '$20% of the door.', '$20m at the door.']) {
+    for (const on of ['$200 at the door.', '$20.50 at the door.', '$20,000 at the door.', '$20-30 at the door.', '$20% of the door.', '$20m at the door.',
+        '$20 000 at the door.', '$20\u00a0000 at the door.', '$20\u202f000 at the door.', '$20\u2009000 at the door.', "$20'000 at the door.", '$20\u2019000 at the door.', '$20\u00b7000 at the door.']) {
         await assert.rejects(priced(on), /could not be confirmed/, `$20 is not ${on}`);
     }
     for (const on of ['$20 at the door.', '$20.', '$20, at the door.', '$20) at the door.']) {
@@ -77,6 +107,22 @@ t.test('licensed-excerpt-preserves-meaning: a changed currency or number, or a p
     await assert.rejects(dollars('A$20'), /could not be confirmed/, '$20 is not A$20');
     await assert.rejects(dollars('-$20'), /could not be confirmed/, '$20 is not -$20');
     assert.equal((await dollars('$20')).sources[0].content, '$20 at the door, said the organiser on Friday');
+    // A grouped or signed number is confirmed only whole: not its last group, not the end of a range read as a negative.
+    await assert.rejects(check('Background paragraph about the event and its venue. The ticket costs $'), /could not be confirmed/, '$ alone is not $20');
+    const grouped = (snippet, on) => readSources({ writer_model: 'writer', sources: [{ source_type: 'news.article', url: 'https://example.org/news', snippet }] },
+        { fetchImpl: text(`Background paragraph about the forecast and its region. Temperatures ${on} degrees at the depot, said the forecaster on Friday. More text.`) });
+    for (const on of ['ranged 10–20', 'ranged 10-20', 'ranged 10—20', 'ranged 10\u221220']) {
+        for (const snippet of ['-20 degrees at the depot, said the forecaster', '\u221220 degrees at the depot, said the forecaster', '–20 degrees at the depot, said the forecaster']) {
+            await assert.rejects(grouped(snippet, on), /could not be confirmed/, `${snippet} is not the end of ${on}`);
+        }
+    }
+    for (const on of ['reached 20 000', 'reached 20\u202f000', "reached 20'000", 'reached 20,000']) {
+        await assert.rejects(grouped('000 degrees at the depot, said the forecaster', on), /could not be confirmed/, `000 is not ${on}`);
+        await assert.rejects(grouped('Background paragraph about the forecast and its region. Temperatures reached 20', on), /could not be confirmed/, `20 is not ${on}`);
+    }
+    await assert.rejects(grouped('Background paragraph about the forecast and its region. Temperatures fell to -', 'fell to -20'), /could not be confirmed/, 'a sign without its number');
+    assert.equal((await grouped('-20 degrees at the depot, said the forecaster', 'fell to \u221220')).sources[0].content, '-20 degrees at the depot, said the forecaster', 'a typographic minus is a minus');
+    assert.ok(await grouped('Temperatures reached 20 000 degrees at the depot', 'reached 20 000'), 'the whole grouped number is confirmed');
 });
 
 let h;
