@@ -1,6 +1,8 @@
 'use strict';
 /** Public aggregates of the sites' work. Fixed UTC workflow/hour cells with fewer than five
- * runs never contribute to any total, comparison or statistic. No run-level data leaves here. */
+ * runs never contribute to any total, comparison or statistic, and inside a cell a fact (timed, own, lent) of one to four
+ * runs is dropped before any sum. Own and lent need evidence of the hardware: the host's own model, a community machine or
+ * pool; who paid alone is not. No run-level data leaves here. */
 const HOUR = 3_600_000;
 const MIN_SHOWN = 5;
 const WORK = Object.freeze([
@@ -28,9 +30,8 @@ async function count(db, now) {
         SUM(CASE WHEN started_at IS NOT NULL AND finished_at::timestamptz >= started_at::timestamptz
             THEN EXTRACT(EPOCH FROM (finished_at::timestamptz - started_at::timestamptz)) * 1000 ELSE 0 END) AS elapsed,
         COUNT(*) FILTER (WHERE cached_from IS NULL AND explain::jsonb->>'provider_local' = 'true' AND COALESCE(explain::jsonb->>'paid_by', '') <> 'community') AS own,
-        COUNT(*) FILTER (WHERE cached_from IS NULL AND explain::jsonb->>'paid_by' = 'community') AS lent,
-        COUNT(*) FILTER (WHERE cached_from IS NULL AND (explain::jsonb->>'provider_local' = 'true'
-            OR explain::jsonb->>'paid_by' IN ('community', 'openvibe'))) AS located
+        COUNT(*) FILTER (WHERE cached_from IS NULL AND explain::jsonb->>'paid_by' = 'community'
+            AND explain::jsonb #>> '{openvibe,community,kind}' IN ('machine', 'pool')) AS lent
         FROM runs WHERE workflow_key IN (${WORK.map(() => '?').join(', ')})
         AND status = 'succeeded' AND requester_type = 'service' AND on_behalf_of IS NULL AND synthetic = 0
         AND created_at >= ? AND created_at < ? GROUP BY 1, 2, 3`).all(...WORK, stamp(to - 1440 * HOUR), stamp(to));
@@ -38,11 +39,18 @@ async function count(db, now) {
     for (const r of rows) {
         if (SHARED[r.workflow_key] && !SHARED[r.workflow_key].includes(r.source_service)) continue;
         const key = `${r.hour}/${r.workflow_key}`;
-        const cell = cells.get(key) || { workflow: r.workflow_key, hour: r.hour, n: 0, timed: 0, elapsed: 0, own: 0, lent: 0, located: 0 };
-        for (const k of ['n', 'timed', 'elapsed', 'own', 'lent', 'located']) cell[k] += Number(r[k] || 0);
+        const cell = cells.get(key) || { workflow: r.workflow_key, hour: r.hour, n: 0, timed: 0, elapsed: 0, own: 0, lent: 0 };
+        for (const k of ['n', 'timed', 'elapsed', 'own', 'lent']) cell[k] += Number(r[k] || 0);
         cells.set(key, cell);
     }
-    const selected = [...cells.values()];
+    // Every released window is a union of these fixed cells, so a fact of one to four in a cell is dropped here, before
+    // any sum: no two windows (a day and its week, or two answers an hour apart) differ by it. The located runs are the
+    // own and lent ones as released, so located minus own minus lent never names a dropped count either.
+    const selected = [...cells.values()].map((c) => {
+        const kept = (n) => (n >= MIN_SHOWN ? n : 0);
+        const timed = kept(c.timed), own = kept(c.own), lent = kept(c.lent);
+        return { ...c, timed, elapsed: timed ? c.elapsed : 0, own, lent, located: own + lent };
+    });
     function period(hours, end = to) {
         const from = end - hours * HOUR, counts = new Map();
         let timed = 0, elapsed = 0, own = 0, lent = 0, located = 0;
@@ -55,10 +63,9 @@ async function count(db, now) {
             timed += c.timed; elapsed += c.elapsed; own += c.own; lent += c.lent; located += c.located;
         }
         const work = listOf(counts);
-        const safe = (n) => n === 0 || n >= MIN_SHOWN ? n : null;
         return { total: work.reduce((n, x) => n + (x.n || 0), 0), work,
             facts: { average_ms: timed >= MIN_SHOWN ? Math.round(elapsed / timed) : null,
-                timed_runs: safe(timed), own_runs: safe(own), lent_runs: safe(lent), located_runs: safe(located) } };
+                timed_runs: timed, own_runs: own, lent_runs: lent, located_runs: located } };
     }
     const history = Array.from({ length: 720 }, (_, i) => {
         const at = to - (720 - i) * HOUR, hour = stamp(at);

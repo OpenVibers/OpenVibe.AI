@@ -184,7 +184,8 @@ const workCount = { type: 'object', additionalProperties: false, required: ['wor
     workflow: str(), n: { type: ['integer', 'null'], minimum: 5 },
 } };
 const workFacts = { type: 'object', additionalProperties: false, required: ['average_ms', 'timed_runs', 'own_runs', 'lent_runs', 'located_runs'],
-    properties: Object.fromEntries(['average_ms', 'timed_runs', 'own_runs', 'lent_runs', 'located_runs'].map((k) => [k, { type: ['integer', 'null'], minimum: 0 }])) };
+    properties: { average_ms: { type: ['integer', 'null'], minimum: 0 },
+        ...Object.fromEntries(['timed_runs', 'own_runs', 'lent_runs', 'located_runs'].map((k) => [k, integer({ minimum: 0 })])) } };
 const workPeriod = { type: 'object', additionalProperties: false, required: ['total', 'work', 'facts'], properties: {
     total: integer({ minimum: 0 }), work: arrayOf(workCount), facts: workFacts,
 } };
@@ -193,7 +194,7 @@ const workHour = { type: 'object', additionalProperties: false, required: ['hour
 } };
 route('get', '/work-day', {
     operationId: 'getWorkDay', summary: 'Finished work across OpenVibe, with thirty days of hourly aggregates', tags: ['creations'], security: [],
-    description: 'Public, cached for five minutes. Only successful, non-synthetic service work without a person on whose behalf it ran. Fixed UTC workflow/hour cells below five are excluded from every total and comparison. Duration and execution-location statistics use recorded observations only; null means insufficient observations. No person, prompt, answer, model or cost.',
+    description: 'Public, cached for five minutes. Only successful, non-synthetic service work without a person on whose behalf it ran. Fixed UTC workflow/hour cells below five are excluded from every total and comparison. Inside each cell a timed, own or lent count of one to four is dropped before any sum, so no two windows differ by it. Own and lent runs need evidence of the hardware (the host\'s own model, a community machine or pool), not only who paid; located is their sum. average_ms is null without five timed runs. No person, prompt, answer, model or cost.',
     responses: {
         200: json('The counts', { type: 'object', additionalProperties: false,
             required: ['as_of', 'from', 'hours', 'total', 'work', 'facts', 'by_hour', 'history', 'comparisons', 'periods'], properties: {
