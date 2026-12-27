@@ -44,6 +44,12 @@ function fixture({ answeredAs = (m) => m, failing = [] } = {}) {
         const out = await f.run({ excludeModels: ['vendor/FIRST-MODEL'] });
         assert.equal(out.provider, 'second', 'the writer model is excluded irrespective of provider prefix or case');
         assert.equal(f.calls.get('first') || 0, 0);
+        // The writer's name as another service spells it: padded, a vendor path, a routing suffix or a dated release.
+        for (const spelt of ['  first-model  ', ' Vendor/First-Model ', 'first-model:free', 'first_model', 'first-model-2026-01-02']) {
+            const padded = fixture();
+            assert.equal((await padded.run({ excludeModels: [spelt] })).provider, 'second', `${JSON.stringify(spelt)} names the writer`);
+            assert.equal(padded.calls.get('first') || 0, 0, `${JSON.stringify(spelt)} is never asked`);
+        }
         const blocked = fixture();
         const err = await blocked.run({ excludeModels: ['first-model', 'second-model'] }).then(() => null, (e) => e);
         assert.equal(err && err.code, 'provider.no_other_offer');

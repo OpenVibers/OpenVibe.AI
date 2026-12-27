@@ -872,6 +872,13 @@ const CACHE_INPUT = {
  * { input(input) → may this run use the cache at all, output(output) → may this answer be stored or served }.
  * network.guest_answer's rule lives with it (server/workflows/network-guest.js).
  */
-const CACHE_KEEP = { 'network.guest_answer': require('./network-guest').CACHE };
+const publicationCheck = require('./automatic-publication');
+const CACHE_KEEP = {
+    'network.guest_answer': require('./network-guest').CACHE,
+    // An automatic publication check and a repair read their sources now: a stored approval would outlive a source
+    // that has since gone or changed (server/workflows/automatic-publication.js).
+    ...Object.fromEntries(publicationCheck.REVIEWS.map((key) => [key, publicationCheck.REVIEW_CACHE])),
+    ...Object.fromEntries(publicationCheck.REPAIRS.map((key) => [key, publicationCheck.REPAIR_CACHE])),
+};
 
 module.exports = { PREPARE, POSTPROCESS, CACHE_INPUT, CACHE_KEEP, CATEGORIES, normalizeCategory, translatable, sourcesBlock, LANG_NAMES };

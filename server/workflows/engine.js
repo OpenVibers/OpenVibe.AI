@@ -253,10 +253,12 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
                 try { schemas.assertSchema(jsonSchema, 'schema'); } catch (e) { throw new AiError(422, 'input.invalid', e.message); }
             }
         }
-        if (publicationCheck.isAutomatic(wf, input) && jsonSchema) {
+        // automatic_check is the server's receipt: no reviewer is ever asked for one, automatic or not.
+        if (publicationCheck.REVIEWS.includes(wf.key) && jsonSchema && jsonSchema.properties) {
             jsonSchema = structuredClone(jsonSchema);
             delete jsonSchema.properties.automatic_check;
-            jsonSchema.required = [...new Set([...(jsonSchema.required || []), 'checks'])].filter((k) => k !== 'automatic_check');
+            const automatic = publicationCheck.isAutomatic(wf, input);
+            jsonSchema.required = [...new Set([...(jsonSchema.required || []), ...(automatic ? ['checks'] : [])])].filter((k) => k !== 'automatic_check');
         }
         const image = step.image && input[step.image] ? await fetcher.loadImage({ ...input[step.image], max_width: input[step.image].max_width || step.image_max_width || 1024 }, { signal: ctx.signal }) : null;
         const p = { ...(route.options || {}), ...(step.params || {}), ...(prep.params || {}) };
@@ -278,7 +280,8 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
 
     async function llmStep(step, input, wf, run, ctx) {
         const automatic = publicationCheck.isAutomatic(wf, input);
-        if (automatic || ['publishing.repair_cited', 'news.repair_brief'].includes(wf.key)) input = await publicationCheck.readSources(input, { signal: ctx.signal, now: () => clock.now(), requireWriter: automatic });
+        const live = publicationCheck.readsLiveSources(wf, input);
+        if (live) input = await publicationCheck.readSources(input, { signal: ctx.signal, now: () => clock.now(), requireWriter: automatic });
         const p = await prepareLlm(step, input, wf, run, ctx);
         if (p.output !== undefined) return { output: p.output, noProvider: true, template: p.template };
         const { template, prep, system, user, route, jsonSchema, image, req } = p;
@@ -317,7 +320,10 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         }
         if (output == null) throw new AiError(502, 'output.empty', 'the provider answered, but not with anything usable');
         if (automatic) output = publicationCheck.finish(output, input, exec, () => clock.now());
-        return { output, exec, template, route, jsonSchema };
+        // A manual review's model may still write a receipt-shaped field; only finish() above issues one.
+        else if (publicationCheck.REVIEWS.includes(wf.key) && output && typeof output === 'object') { output = { ...output }; delete output.automatic_check; }
+        // The sources this step read now: the run's citations describe them, not what the caller supplied.
+        return { output, exec, template, route, jsonSchema, ...(live ? { sourcesRead: input.sources } : {}) };
     }
 
     async function passthroughStep(step, input, wf, run, ctx) {
@@ -406,6 +412,9 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
      */
     async function prepareBatch(wf, run, input, ctx = {}) {
         if (!wf || !Array.isArray(wf.steps) || wf.steps.length !== 1) return null;
+        // An automatic check or a repair reads its sources when it runs; a batch prompt built now would carry the
+        // caller's unverified text, and a batch answer is not a live independent read.
+        if (publicationCheck.readsLiveSources(wf, input)) return null;
         // Attachments are read from Media at execution time; a provider batch request cannot carry them.
         if (Array.isArray(input && input.files) && input.files.length) return null;
         const step = wf.steps[0];
@@ -819,6 +828,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             const fn = STEP[step.kind];
             if (!fn) throw new AiError(500, 'workflow.broken', `unknown step kind ${step.kind}`);
             last = await fn(step, input, wf, run, ctx);
+            if (last && Array.isArray(last.sourcesRead)) input = { ...input, sources: last.sourcesRead };
             // A research step feeds the steps after it: what it read joins input.sources, with the caller's own
             // sources first and no URL twice, so the writer cites the numbered list it was shown.
             if (step.kind === 'research' && last && last.output) {

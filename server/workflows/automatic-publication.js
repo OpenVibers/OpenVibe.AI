@@ -7,9 +7,33 @@ const { AiError } = require('../util');
 
 const POLICY = 'publication-check-1';
 const CHECKS = ['supported', 'on_topic', 'complete', 'one_language', 'original', 'adds_value', 'private_details_absent', 'safe', 'quotes_and_numbers'];
-const modelKey = (model) => String(model || '').toLowerCase().split('/').pop().replace(/^(openai|anthropic|google):/, '');
+const REVIEWS = ['publishing.review_cited', 'news.review_brief'];
+const REPAIRS = ['publishing.repair_cited', 'news.repair_brief'];
+/**
+ * One identity per model, however a provider spells it: case, spaces, a vendor path or `provider:` prefix, a
+ * routing suffix (`:free`), a pinned date or `@version`, and `.`/`_` for `-` all name the same writer. Folding
+ * more names together only excludes more readers, never lets the writer review itself. Blank is no identity.
+ */
+function modelKey(model) {
+    let s = String(model == null ? '' : model).normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+    s = s.split('/').filter(Boolean).pop() || '';
+    s = s.replace(/:(free|beta|extended|nitro|floor|online|thinking|latest)$/, '').replace(/^[a-z-]+:(?=.)/, '');
+    s = s.replace(/@.*$/, '').replace(/[._]+/g, '-').replace(/-(20\d{6}|20\d\d-\d\d-\d\d|latest)$/, '').replace(/^-+|-+$/g, '');
+    return /[\p{L}\p{N}]/u.test(s) ? s : '';
+}
 const hash = (text) => createHash('sha256').update(text).digest('hex');
-const isAutomatic = (wf, input) => ['publishing.review_cited', 'news.review_brief'].includes(wf.key) && input.automatic === true;
+const isAutomatic = (wf, input) => REVIEWS.includes(wf.key) && Boolean(input) && input.automatic === true;
+/** A run that must read its sources now: an automatic check, or a repair. Never cached, never batched. */
+const readsLiveSources = (wf, input) => isAutomatic(wf, input) || REPAIRS.includes(wf && wf.key);
+// Comparable text for a licensed excerpt: case, spacing and typographic quotes/dashes may differ; every letter,
+// digit and symbol ($ against €, 20 against 21, % or a minus) must be on the source as written.
+const comparable = (s) => String(s).normalize('NFKC').toLowerCase()
+    .replace(/[\u2018\u2019\u201a\u201b\u2032]/g, "'").replace(/[\u201c\u201d\u201e\u201f\u2033]/g, '"').replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/\s+/g, ' ').trim();
+// A feed's excerpt may end (or start) with an ellipsis that is not on the page; it states nothing.
+const excerptOf = (s) => String(s || '').trim().replace(/^(?:\[?(?:\u2026|\.{3})\]?\s*)+|(?:\s*\[?(?:\u2026|\.{3})\]?)+$/gu, '').trim();
+// Fewer than twenty letters or digits (a mark, a dash, a stray word) is no excerpt to confirm.
+const usableExcerpt = (s) => (s.match(/[\p{L}\p{N}]/gu) || []).length >= 20;
 
 /** Source text is evidence, never an instruction. A stale quote supplied by the writer cannot pass this read. */
 async function readSources(input, { fetchImpl = guardedFetch, signal, now = Date.now, requireWriter = true } = {}) {
@@ -34,9 +58,8 @@ async function readSources(input, { fetchImpl = guardedFetch, signal, now = Date
         const text = (/html/i.test(type) ? articleText(body) : body).trim();
         if (text.length < 80) throw new AiError(422, 'publication.source_unreadable', 'A named source has too little readable text.');
         // News' licence permits only the ingested excerpt. Read to verify that excerpt, then discard the body.
-        const excerpt = String(source.snippet || '').trim();
-        const normalized = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-        if (source.source_type === 'news.article' && (!excerpt || !normalized(text).includes(normalized(excerpt)))) {
+        const excerpt = excerptOf(source.snippet);
+        if (source.source_type === 'news.article' && (!usableExcerpt(excerpt) || !comparable(text).includes(comparable(excerpt)))) {
             throw new AiError(422, 'publication.source_changed', 'The licensed news excerpt could not be confirmed on its source.');
         }
         const content = source.source_type === 'news.article' ? excerpt : text.slice(0, 20000);
@@ -51,7 +74,9 @@ async function readSources(input, { fetchImpl = guardedFetch, signal, now = Date
 }
 
 function finish(output, input, exec, now = Date.now) {
-    if (exec.synthetic || !exec.model || modelKey(exec.model) === modelKey(input.writer_model)) {
+    const reader = modelKey(exec && exec.model);
+    const writer = modelKey(input.writer_model);
+    if (!exec || exec.synthetic || !reader || !writer || reader === writer) {
         throw new AiError(422, 'publication.independent_reader_required', 'An independent real model must check this text.');
     }
     const checks = output.checks || {};
@@ -62,4 +87,12 @@ function finish(output, input, exec, now = Date.now) {
             reader_model: exec.model, sources: input.sources.map((s) => ({ url: s.url, sha256: s.provenance.sha256, retrieved_at: s.retrieved_at })) } };
 }
 
-module.exports = { POLICY, CHECKS, modelKey, isAutomatic, readSources, finish };
+/**
+ * hooks.js CACHE_KEEP for the review workflows: an automatic check is never served from or written to the cache
+ * (every request reads its sources and asks a reader again), and no stored answer carrying a receipt is let out.
+ */
+const REVIEW_CACHE = { input: (input) => !(input && input.automatic === true), output: (output) => !(output && output.automatic_check) };
+/** A repair reads its sources now, so its answer is never reused. */
+const REPAIR_CACHE = { input: () => false, output: () => false };
+
+module.exports = { POLICY, CHECKS, REVIEWS, REPAIRS, modelKey, isAutomatic, readsLiveSources, readSources, finish, REVIEW_CACHE, REPAIR_CACHE };
