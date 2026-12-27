@@ -387,14 +387,17 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
         const stopError = () => Object.assign(new Error('the search stopped'), { code: 'stopped' });
         /** p, or a stopped error as soon as the search stops (the listener is removed either way). */
         function untilStop(p) {
-            if (halted()) return Promise.reject(stopError());
             return new Promise((resolve, reject) => {
                 const off = () => halt.signal.removeEventListener('abort', abort);
                 const abort = () => { off(); reject(stopError()); };
                 halt.signal.addEventListener('abort', abort, { once: true });
                 p.then((x) => { off(); resolve(x); }, (e) => { off(); reject(e); });
+                // Observe p even when preparation finished after the stop, so its rejection is handled.
+                if (halted()) abort();
             });
         }
+        /** The stop for a prepared page read: a free read stops with the search; one that may cost anything finishes. */
+        const readSignal = (sub) => (sub && Array.isArray(sub.candidates) && sub.candidates.every((c) => c.skipReason || c.ceilingNano === 0n) ? halt.signal : null);
         try {
             return await run();
         } finally {
@@ -445,7 +448,12 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             try {
                 const sub = await prepare('web', { ...v.single, q: query, engine: c.a.id, limit: Math.min(20, Math.max(5, v.limit)), ...(v.cache === false ? { cache: false } : {}) }, ctx);
                 // Free work stops with the search (and the own index has its own short limit); a paid call finishes.
-                let running = execute(sub, usdOf(ceiling));
+                // Cancellation lifecycle reference: maximhq/bifrost (Apache-2.0),
+                // d53e3f8fb720b9b76f874bcc62a0af2173301482, core/providers/utils/stream.go.
+                const signal = c.ceilingNano === 0n
+                    ? (timeoutMs ? AbortSignal.any([halt.signal, AbortSignal.timeout(timeoutMs)]) : halt.signal)
+                    : null;
+                let running = execute(sub, usdOf(ceiling), { signal });
                 if (timeoutMs) running = within(running, timeoutMs);
                 const out = await (ceiling === 0n ? untilStop(running) : running);
                 const cost = chargeOf(out, CHARGE);
@@ -599,7 +607,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 held += ceiling;
                 try {
                     const sub = await prepare('fetch', { url: v.similar, ...asksOf(v) }, ctx);
-                    const page = await within(execute(sub, usdOf(ceiling)), READ_TIMEOUT_MS * 2);
+                    const page = await within(execute(sub, usdOf(ceiling), { signal: readSignal(sub) }), READ_TIMEOUT_MS * 2);
                     charged += chargeOf(page, CHARGE); open += openOf(page);
                     reads.push(mark({ url: v.similar, status: 'ok', engine: page.receipt && page.receipt.engine, cost_usd: 0, time_ms: now() - t0, for: 'similar_to' }, usd, chargeOf(page, CHARGE), openOf(page)));
                     // The reader answers text, not always a title: the page's first line stands in.
@@ -743,7 +751,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 try {
                     // An http:// result is read over https (the reader's own rule); the fetch request takes https only.
                     const sub = await prepare('fetch', { url: String(r.url).replace(/^http:\/\//i, 'https://'), ...asksOf(v) }, ctx);
-                    const reading = within(execute(sub, usdOf(ceiling)), READ_TIMEOUT_MS);
+                    const reading = within(execute(sub, usdOf(ceiling), { signal: readSignal(sub) }), READ_TIMEOUT_MS);
                     const page = await (ceiling === 0n ? untilStop(reading) : reading);
                     charged += chargeOf(page, CHARGE); open += openOf(page);
                     // Where the link led, as /v1/contents says it: the text read is that page's, not the address searched.

@@ -180,19 +180,31 @@ const aiCompany = {
         policy_url: nullable('string', { format: 'uri' }), checked_on: nullable('string', { format: 'date' }),
     },
 };
+const workCount = { type: 'object', additionalProperties: false, required: ['workflow', 'n'], properties: {
+    workflow: str(), n: { type: ['integer', 'null'], minimum: 5 },
+} };
+const workFacts = { type: 'object', additionalProperties: false, required: ['average_ms', 'timed_runs', 'own_runs', 'lent_runs', 'located_runs'],
+    properties: { average_ms: { type: ['integer', 'null'], minimum: 0 },
+        ...Object.fromEntries(['timed_runs', 'own_runs', 'lent_runs', 'located_runs'].map((k) => [k, integer({ minimum: 0 })])) } };
+const workPeriod = { type: 'object', additionalProperties: false, required: ['total', 'work', 'facts'], properties: {
+    total: integer({ minimum: 0 }), work: arrayOf(workCount), facts: workFacts,
+} };
+const workHour = { type: 'object', additionalProperties: false, required: ['hour', 'n', 'work'], properties: {
+    hour: str({ format: 'date-time' }), n: integer({ minimum: 0 }), work: arrayOf(workCount),
+} };
 route('get', '/work-day', {
-    operationId: 'getWorkDay', summary: 'What AI did for OpenVibe in the last 24 completed hours, as counts', tags: ['creations'], security: [],
-    description: 'Public, cached for five minutes and open to every origin. Finished runs of the sites\' own work, by workflow and by hour (UTC): no person, prompt, answer, model or cost. What a person asks for themselves is in no number here. A workflow with one to four runs has n: null and is not in the total.',
+    operationId: 'getWorkDay', summary: 'Finished work across OpenVibe, with thirty days of hourly aggregates', tags: ['creations'], security: [],
+    description: 'Public, cached for five minutes. Only successful, non-synthetic service work without a person on whose behalf it ran. Fixed UTC workflow/hour cells below five are excluded from every total and comparison. Inside each cell a timed, own or lent count of one to four is dropped before any sum, so no two windows differ by it. Own and lent runs need evidence of the hardware (the host\'s own model, a community machine or pool), not only who paid; located is their sum. average_ms is null without five timed runs. No person, prompt, answer, model or cost.',
     responses: {
-        200: json('The counts', {
-            type: 'object', additionalProperties: false, required: ['as_of', 'from', 'hours', 'total', 'work', 'by_hour'],
-            properties: {
-                as_of: str({ format: 'date-time' }), from: str({ format: 'date-time' }), hours: integer({ minimum: 24, maximum: 24 }), total: integer({ minimum: 0 }),
-                work: arrayOf({ type: 'object', additionalProperties: false, required: ['workflow', 'n'], properties: { workflow: str(), n: { type: ['integer', 'null'], minimum: 5 } } }),
-                by_hour: arrayOf({ type: 'object', additionalProperties: false, required: ['hour', 'n'], properties: { hour: str({ format: 'date-time' }), n: integer({ minimum: 0 }) } }),
-            },
-        }),
-        ...errors([429, 503]),
+        200: json('The counts', { type: 'object', additionalProperties: false,
+            required: ['as_of', 'from', 'hours', 'total', 'work', 'facts', 'by_hour', 'history', 'comparisons', 'periods'], properties: {
+                ...workPeriod.properties, as_of: str({ format: 'date-time' }), from: str({ format: 'date-time' }), hours: integer({ minimum: 24, maximum: 24 }),
+                by_hour: { ...arrayOf(workHour), minItems: 24, maxItems: 24 }, history: { ...arrayOf(workHour), minItems: 720, maxItems: 720 },
+                comparisons: { type: 'object', additionalProperties: false, required: ['previous_day', 'previous_week'], properties: { previous_day: workPeriod, previous_week: workPeriod } },
+                periods: { type: 'object', additionalProperties: false, required: ['week', 'month'], properties: Object.fromEntries(['week', 'month'].map((k) => [k, {
+                    ...workPeriod, required: [...workPeriod.required, 'previous'], properties: { ...workPeriod.properties, previous: workPeriod },
+                }])) },
+            } }), ...errors([429, 503]),
     },
 });
 route('get', '/ai-companies', {
