@@ -71,8 +71,8 @@ async function* sseFrames(body) {
         if (line.startsWith('event:')) event = line.slice(6).trim();
         else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
     }
-    const last = flush();
-    if (last && (last.event || last.data !== null)) yield last;
+    // A frame is dispatched only by its blank line: one still open when the stream ends was never committed, even when
+    // its data lines are complete JSON, so it is dropped (as the SSE spec and eventsource-parser do).
 }
 
 function createAccumulator() {

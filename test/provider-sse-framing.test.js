@@ -35,6 +35,28 @@ async function collect(iterator) { const rows = []; for await (const row of iter
     }
     const tail = await collect(sseFrames(chunks('data: {"ok":true}\n\ndata: {"partial":', 1)));
     assert.deepEqual(tail, [{ event: null, data: { ok: true } }], 'an incomplete last line never invents an event');
+    // unterminated-event: a complete JSON data line and its line ending, then EOF without the blank line. The frame was
+    // never dispatched, so neither reader may hand it on as a delta.
+    let unterminated = 0;
+    for (const ending of ['\n', '\r\n', '\r']) {
+        for (const width of [1, 4096]) {
+            const wires = [
+                `data: {"choices":[{"index":0,"delta":{"content":"uncommitted"}}]}${ending}`,
+                `event: content_block_delta${ending}data: {"type":"content_block_delta","delta":{"text":"uncommitted"}}${ending}`,
+                `data: {"choices":[{"index":0,"delta":{"content":"kept"}}]}${ending}${ending}data: {"choices":[{"index":0,"delta":{"content":"uncommitted"}}]}${ending}`,
+            ];
+            for (const [n, wire] of wires.entries()) {
+                const label = `unterminated-event ending=${JSON.stringify(ending)} width=${width} wire=${n}`;
+                const events = await collect(sseEvents(chunks(wire, width)));
+                const frames = await collect(sseFrames(chunks(wire, width)));
+                const committed = n === 2 ? 1 : 0;
+                assert.equal(events.length, committed, `${label}: sseEvents emits only blank-terminated events`);
+                assert.equal(frames.length, committed, `${label}: sseFrames emits only blank-terminated frames`);
+                assert.ok(!JSON.stringify([events, frames]).includes('uncommitted'), `${label}: the open frame is dropped`);
+                unterminated++;
+            }
+        }
+    }
     assert.equal(failures.length, 0, `${failures.length} framing cases failed`);
-    console.log(`provider-sse-framing: ${checks + 1} checks passed`);
+    console.log(`provider-sse-framing: ${checks + 1 + unterminated} checks passed`);
 })().catch((error) => { console.error(error); process.exitCode = 1; });

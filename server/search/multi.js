@@ -396,6 +396,8 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 if (halted()) abort();
             });
         }
+        /** The stop for a prepared page read: a free read stops with the search; one that may cost anything finishes. */
+        const readSignal = (sub) => (sub && Array.isArray(sub.candidates) && sub.candidates.every((c) => c.skipReason || c.ceilingNano === 0n) ? halt.signal : null);
         try {
             return await run();
         } finally {
@@ -605,7 +607,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 held += ceiling;
                 try {
                     const sub = await prepare('fetch', { url: v.similar, ...asksOf(v) }, ctx);
-                    const page = await within(execute(sub, usdOf(ceiling)), READ_TIMEOUT_MS * 2);
+                    const page = await within(execute(sub, usdOf(ceiling), { signal: readSignal(sub) }), READ_TIMEOUT_MS * 2);
                     charged += chargeOf(page, CHARGE); open += openOf(page);
                     reads.push(mark({ url: v.similar, status: 'ok', engine: page.receipt && page.receipt.engine, cost_usd: 0, time_ms: now() - t0, for: 'similar_to' }, usd, chargeOf(page, CHARGE), openOf(page)));
                     // The reader answers text, not always a title: the page's first line stands in.
@@ -749,7 +751,7 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
                 try {
                     // An http:// result is read over https (the reader's own rule); the fetch request takes https only.
                     const sub = await prepare('fetch', { url: String(r.url).replace(/^http:\/\//i, 'https://'), ...asksOf(v) }, ctx);
-                    const reading = within(execute(sub, usdOf(ceiling)), READ_TIMEOUT_MS);
+                    const reading = within(execute(sub, usdOf(ceiling), { signal: readSignal(sub) }), READ_TIMEOUT_MS);
                     const page = await (ceiling === 0n ? untilStop(reading) : reading);
                     charged += chargeOf(page, CHARGE); open += openOf(page);
                     // Where the link led, as /v1/contents says it: the text read is that page's, not the address searched.

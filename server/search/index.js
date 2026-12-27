@@ -47,6 +47,8 @@ const credentialId = a => a.credential_id || a.id;
  * (401 or 403), kept off the answer (the receipt's reasons are the contract's) for Setup's key test to read.
  */
 const KEY_REFUSED = Symbol('search.keyRefused');
+// A search stopped by its caller (execute's signal): not an engine's failure, and charged only what ran.
+const STOPPED = Symbol('search.stopped');
 // An amount as plain decimal text, never in exponent form: the billing routes parse money the same way.
 const plainDecimal = (value) => {
     const text = String(value);
@@ -480,18 +482,19 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     }
     async function execute(plan, budget = Infinity, { signal = null } = {}) {
         const start = now();
-        // Only free search work supplies this signal. Stopping the consumer is not an engine failure.
-        const checkStopped = () => {
-            if (signal && signal.aborted) throw Object.assign(new Error('Search stopped'), {
-                code: signal.reason && signal.reason.name === 'TimeoutError' ? 'timeout' : 'stopped',
-            });
-        };
-        checkStopped();
         // The money is integer nano-USD from here on: what the call reserved, what it settled, what it charges.
         let incurredNano = 0n, chargeNano = 0n, openNano = 0n;   // openNano: ceilings booked for calls that failed without a count
         // Whoever books this charge is told which part of it nobody confirmed (12-23, the review of #989: a reader's timeout
         // stood on the receipt of a read as a settled $0.003).
         const priced = (x, nano) => { Object.defineProperty(x, CHARGE, { value: rateCards.usdOf(nano) }); if (openNano) Object.defineProperty(x, OPEN, { value: rateCards.usdOf(openNano) }); return x; };
+        // Only free search work supplies this signal. Stopping the consumer is not an engine failure. The stop carries
+        // what ran (nothing, for free work), so a hold is settled at that and never at the whole hold.
+        const checkStopped = () => {
+            if (signal && signal.aborted) throw priced(Object.assign(new Error('Search stopped'), {
+                code: signal.reason && signal.reason.name === 'TimeoutError' ? 'timeout' : 'stopped', [STOPPED]: true,
+            }), chargeNano);
+        };
+        checkStopped();
         const budgetNano = budget === Infinity ? null : BigInt(Math.max(0, Math.round(Number(budget) * 1e9)));
         const capNano = plan.b.max_cost_usd == null ? null : parseCostUsd(plainDecimal(plan.b.max_cost_usd));
         const attempts = [];
@@ -604,7 +607,15 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     }
     async function search(kind, b, context = {}) {
         const plan = context.plan || await prepare(kind, b, context);
-        if (!plan.multi) return execute(plan, context.budget);
+        if (!plan.multi) {
+            // A free single search stops with its caller (POST /v1/search when the client hangs up): no engine call starts
+            // after the stop and one in flight is aborted. A plan that may cost anything runs as before.
+            const free = plan.candidates.every((c) => c.skipReason || c.ceilingNano === 0n);
+            return execute(plan, context.budget, { signal: free ? context.signal || null : null }).catch((error) => {
+                if (!error || !error[STOPPED]) throw error;
+                throw Object.defineProperty(new AiError(499, 'search.cancelled', 'The caller left'), CHARGE, { value: error[CHARGE] });
+            });
+        }
         const out = await multi.executeMulti(plan, context.budget, { onEvent: context.onEvent || null, signal: context.signal || null });
         // Measured, not awaited: a slow store never holds the answer back. A cached or stopped search says nothing about
         // what its depth costs.
