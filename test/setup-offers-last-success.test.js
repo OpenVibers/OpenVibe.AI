@@ -169,7 +169,9 @@ async function rotationRig() {
     return rig;
 }
 
-t.test('rotation-after-stamp-check: A\'s answer passed its key check, B answers before A\'s write lands; B keeps its date', async () => {
+// B answers at `tick` ms: 101 is after A's key check (100), 100 is the same clock tick, where no time can tell the
+// replaced key's late outcome from the new key's own row.
+async function rotationAfterStampCheck(tick) {
     const rig = await rotationRig();
     const { h } = rig;
     try {
@@ -178,25 +180,26 @@ t.test('rotation-after-stamp-check: A\'s answer passed its key check, B answers 
         const g = rig.hold((sql, args) => sql.startsWith('INSERT INTO provider_circuits') && args[0] && args[0].key_stamp === rig.stampA);
         const pendingA = rig.run(rig.lagging, 'deepseek-flash');
         await g.began;
-        // B is saved and answers on its own: B/101.
+        // B is saved and answers on its own.
         h.env.OV_LS_CHECK_KEY = rig.KEY_B;
-        rig.at(101);
+        rig.at(tick);
         assert.equal((await rig.run(h.pool, 'deepseek-flash')).provider, 'deepseek');
-        const iso = new Date(rig.T0 + 101).toISOString();
+        const iso = new Date(rig.T0 + tick).toISOString();
         let rec = await rig.recommended();
         assert.equal(rec.last_success_at, iso, 'before A\'s write: B\'s own answer');
-        // A's held write lands now.
-        rig.at(102);
+        // A's held write lands now, in the same tick as B's answer.
         g.go();
         assert.equal((await pendingA).provider, 'deepseek', 'A\'s caller still gets its answer');
         rec = await rig.recommended();
         assert.equal(rec.last_success_at, iso, 'after A\'s write: B\'s answer is still B\'s last success');
         const after = await rig.rows();
-        assert.deepEqual(after.map(r => [r.model_key, r.key_stamp, Number(r.last_success_at)]), [['deepseek-flash', rig.stampB, rig.T0 + 101]], 'one row, B\'s');
+        assert.deepEqual(after.map(r => [r.model_key, r.key_stamp, Number(r.last_success_at)]), [['deepseek-flash', rig.stampB, rig.T0 + tick]], 'one row, B\'s');
     } finally { await h.stop(); }
-});
+}
+t.test('rotation-after-stamp-check: A\'s answer passed its key check, B answers before A\'s write lands; B keeps its date', () => rotationAfterStampCheck(101));
+t.test('rotation-after-stamp-check, same tick: B answers in the millisecond of A\'s check; A\'s late write removes nothing of B', () => rotationAfterStampCheck(100));
 
-t.test('late-refusal-preserves-new-key-rows: A\'s refusal passed its key check, B answers on two models meanwhile; both stay, nothing opens', async () => {
+async function lateRefusalPreservesNewKeyRows(tick) {
     const rig = await rotationRig();
     const { h } = rig;
     try {
@@ -210,21 +213,65 @@ t.test('late-refusal-preserves-new-key-rows: A\'s refusal passed its key check, 
         const g = await armed;
         await g.began;
         h.env.OV_LS_CHECK_KEY = rig.KEY_B;
-        rig.at(101);
+        rig.at(tick);
         await rig.run(h.pool, 'deepseek-flash');
         await rig.run(h.pool, 'ls-check-second');
-        const iso = new Date(rig.T0 + 101).toISOString();
+        const iso = new Date(rig.T0 + tick).toISOString();
         assert.equal((await rig.rows()).filter(r => r.key_stamp === rig.stampB).length, 2, 'B answered on two models: ' + JSON.stringify(await rig.rows()));
-        rig.at(102);
         g.go();
         assert.ok(await pendingA, 'A\'s caller still hears the refusal');
         const after = await rig.rows();
-        const currentRows = after.filter(r => r.key_stamp === rig.stampB && Number(r.last_success_at) === rig.T0 + 101).length;
+        const currentRows = after.filter(r => r.key_stamp === rig.stampB && Number(r.last_success_at) === rig.T0 + tick).length;
         const staleOpened = after.some(r => r.state === 'open' || r.key_stamp !== rig.stampB);
         assert.deepEqual({ currentRows, staleOpened }, { currentRows: 2, staleOpened: false }, JSON.stringify(after));
         const rec = await rig.recommended();
         assert.deepEqual([rec.failing, rec.working, rec.last_success_at], [false, true, iso], 'B is working and keeps its date');
         assert.equal(rig.told.length, 0, 'the owner is not told B\'s key was refused');
+    } finally { await h.stop(); }
+}
+t.test('late-refusal-preserves-new-key-rows: A\'s refusal passed its key check, B answers on two models meanwhile; both stay, nothing opens', () => lateRefusalPreservesNewKeyRows(101));
+t.test('late-refusal-preserves-new-key-rows, same tick: B answers on two models in the millisecond of A\'s check; both stay, nothing opens, no alert', () => lateRefusalPreservesNewKeyRows(100));
+
+t.test('late-claim-taken-back: A\'s outcome names A as current after B answered; it re-reads the key, writes nothing and gives the claim back', async () => {
+    const rig = await rotationRig();
+    const { h } = rig;
+    try {
+        rig.at(100);
+        // A's answer read A as the key; its claim of A is held until B has been saved and has answered.
+        const g = rig.hold((sql, args) => sql.startsWith('INSERT INTO provider_key_current') && args[0] && args[0].stamp === rig.stampA);
+        const pendingA = rig.run(rig.lagging, 'deepseek-flash');
+        await g.began;
+        h.env.OV_LS_CHECK_KEY = rig.KEY_B;
+        await rig.run(h.pool, 'deepseek-flash');
+        await rig.run(h.pool, 'ls-check-second');
+        g.go();
+        assert.equal((await pendingA).provider, 'deepseek');
+        const after = await rig.rows();
+        assert.deepEqual(after.map(r => [r.model_key, r.key_stamp, Number(r.last_success_at)]),
+            [['deepseek-flash', rig.stampB, rig.T0 + 100], ['ls-check-second', rig.stampB, rig.T0 + 100]], 'B\'s two rows, untouched');
+        const cur = await h.db.prepare("SELECT key_stamp FROM provider_key_current WHERE provider_key = 'deepseek'").get();
+        assert.equal(cur.key_stamp, rig.stampB, 'the current key is B again, so B\'s next writes land');
+    } finally { await h.stop(); }
+});
+
+t.test('stale-health-read-keeps-new-key-rows: a routing check that read key A runs its reset after B answered; B\'s rows stay', async () => {
+    // The twin of the outcome path: health() resets the circuits of a changed key with the key its caller read.
+    const rig = await rotationRig();
+    const { h } = rig;
+    try {
+        rig.at(100);
+        await rig.run(h.pool, 'deepseek-flash');            // A's own row
+        h.env.OV_LS_CHECK_KEY = rig.KEY_B;
+        rig.at(101);
+        await rig.run(h.pool, 'deepseek-flash');            // B replaces it
+        await rig.run(h.pool, 'ls-check-second');
+        rig.at(102);
+        // A check that read A before the rotation reaches its reset only now.
+        await rig.lagging.health('deepseek', 'deepseek-flash', { stamp: rig.stampA });
+        const after = await rig.rows();
+        assert.deepEqual(after.map(r => [r.model_key, r.key_stamp, Number(r.last_success_at)]),
+            [['deepseek-flash', rig.stampB, rig.T0 + 101], ['ls-check-second', rig.stampB, rig.T0 + 101]], JSON.stringify(after));
+        assert.equal((await rig.recommended()).last_success_at, new Date(rig.T0 + 101).toISOString());
     } finally { await h.stop(); }
 });
 
