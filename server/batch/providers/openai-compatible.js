@@ -31,10 +31,12 @@ const COMPLETION_WINDOW = '24h';
 const { sanitize } = require('../../providers/common');
 
 class BatchProviderError extends Error {
-    constructor(message, { code = 'batch.provider_error', status = 502 } = {}) {
+    constructor(message, { code = 'batch.provider_error', status = 502, upstreamStatus = null, retryAfter = null } = {}) {
         super(message);
         this.code = code;
         this.status = status;
+        this.upstreamStatus = upstreamStatus;
+        this.retryAfter = retryAfter;
     }
 }
 
@@ -97,7 +99,7 @@ function createOpenAiCompatibleAdapter({ baseUrl, apiKey, fetchImpl = globalThis
             let said = null;
             try { const j = JSON.parse(text); said = (j && (j.error && (j.error.message || j.error.code) || j.message)) || null; } catch { /* keep the text */ }
             const detail = (said != null ? sanitize(typeof said === 'string' ? said : JSON.stringify(said), apiKey) : sanitize(text, apiKey, 300)) ?? '[redacted]';
-            throw new BatchProviderError(`the provider's batch API refused the request (${res.status}): ${detail}`, { code: 'batch.provider_refused', status: 502 });
+            throw new BatchProviderError(`the provider's batch API refused the request (${res.status}): ${detail}`, { code: 'batch.provider_refused', status: 502, upstreamStatus: res.status, retryAfter: res.headers?.get('Retry-After') });
         }
         if (raw) return text;
         try { return JSON.parse(text || '{}'); } catch { return {}; }
