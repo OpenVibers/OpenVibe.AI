@@ -234,22 +234,34 @@ function unreachable(err, what = 'connection failed', secrets = []) {
     return e;
 }
 
-async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, secrets = [] } = {}) {
+async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, secrets = [], physical = null } = {}) {
     const hidden = [...secretsOf(headers), ...secretList(secrets)];
-    let res;
+    const bytes = JSON.stringify(body);
+    // The guarded caller owns a ticket for this exact body, never for a logical adapter invocation.
+    // No redirects: one admission cannot authorize a second request to another endpoint.
+    const ticket = physical ? await physical.before(body, { signal }) : null;
+    let res, j, err, text;
     try {
-        res = await fetchImpl(url, { method: 'POST', headers: { 'User-Agent': AGENT, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body), signal: deadline(signal, timeoutMs) });
-    } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || unreachable(err, undefined, hidden);
+        try {
+            res = await fetchImpl(url, { method: 'POST', headers: { 'User-Agent': AGENT, 'Content-Type': 'application/json', ...headers }, body: bytes,
+                signal: deadline(signal, timeoutMs), ...(physical ? { redirect: 'error' } : {}) });
+        } catch (e) {
+            throw describeAbort(e, signal, timeoutMs) || unreachable(e, undefined, hidden);
+        }
+        try { text = await res.text(); } catch (e) {
+            throw describeAbort(e, signal, timeoutMs) || unreachable(e, 'read failed', hidden);
+        }
+        // The raw answer is parsed even on a refusal: the physical ledger reads its usage counters (numbers only).
+        // What leaves this function is main's sanitized, typed upstreamError, never the raw body.
+        try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
+        if (!res.ok) throw upstreamError(res.status, text, hidden);
+        return j;
+    } catch (e) {
+        err = e;
+        throw e;
+    } finally {
+        if (physical) await physical.after(ticket, { response: res, payload: j, error: err });
     }
-    let text;
-    try { text = await res.text(); } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || unreachable(err, 'read failed', hidden);
-    }
-    if (!res.ok) throw upstreamError(res.status, text, hidden);
-    let j = {};
-    try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
-    return j;
 }
 
 /**

@@ -109,7 +109,7 @@ function buildReceipt({ run, explain = null, usage = {}, price = null, privacy =
             source: (price && price.source) || null,
         },
         usage: tokens,
-        cost_usd: round(run.cost_usd),
+        cost_usd: x.physical_cost ? run.cost_usd : round(run.cost_usd),
         fee_usd: round(payer && payer.fee_usd),
         fee_rate: payer && payer.fee_rate != null ? Number(payer.fee_rate) : 0,
         paid_by: paidBy,
@@ -120,7 +120,7 @@ function buildReceipt({ run, explain = null, usage = {}, price = null, privacy =
         why,
         fallbacks,
         privacy: privacy || null,
-        attempts: attempts.length,
+        attempts: x.physical_cost?.attempts ?? attempts.length,
     };
 }
 
