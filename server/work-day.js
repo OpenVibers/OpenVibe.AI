@@ -1,23 +1,15 @@
 'use strict';
-/**
- * GET /api/v1/work-day: what AI did for OpenVibe in the last 24 completed hours, as counts (openvibe.network/ai draws it).
- *
- *   { as_of, from, hours: 24, total, work: [{ workflow, n }], by_hour: [{ hour, n }] }
- *
- * Counts of finished runs and nothing else: no person, prompt, answer, model, target or cost. Only the workflows named in
- * WORK are counted, the sites' own work (streams, the Rundown, search, prices, news); what a person asks
- * for themselves (a chat, a completion, their own picture or profile) is not in the list, and a listed workflow run on
- * somebody's behalf (their own recipe idea, their own draft) is left out: neither is in any number here.
- * A workflow with one to four runs is `n: null`, there but not counted out, and it is not in the total or its hour, so no
- * difference between two numbers says how many it was. Read at most once in `ttlMs`; an answer that fails keeps the last one.
- */
+/** Public aggregates of the sites' work. Fixed UTC workflow/hour cells with fewer than five
+ * runs never contribute to any total, comparison or statistic, and inside a cell a fact (timed, own, lent) of one to four
+ * runs is dropped before any sum. Own and lent need evidence of the hardware: the host's own model, a community machine or
+ * pool; who paid alone is not. No run-level data leaves here. */
 const HOUR = 3_600_000;
 const MIN_SHOWN = 5;
 const WORK = Object.freeze([
     'live.stream.describe_frame', 'live.stream.summarize', 'live.stream.titles', 'live.stream.recap', 'live.complete',
     'live.moments.pick', 'live.moments.rank', 'live.hero.slogans', 'live.home.star', 'live.media.overview', 'live.translate',
     'live.rundown.segment', 'live.rundown.topic', 'live.rundown.episode', 'live.rundown.today',
-    'ai.embed', 'ai.summarize', 'chat.global',
+    'ai.embed', 'ai.summarize',
     'trade.summarize_market_context', 'food.suggest_recipes',
     'blog.changelog.tag', 'blog.draft_post', 'blog.write_digest', 'blog.write_satire', 'publishing.review_cited',
     'news.review_brief', 'news.summarize_story',
@@ -27,34 +19,65 @@ const SHARED = Object.freeze({ 'ai.embed': ['search'], 'ai.summarize': ['tours']
 
 // runs.created_at is the ISO text util.iso() writes: compared as text, and its first 13 letters are the UTC hour.
 const stamp = (ms) => new Date(ms).toISOString();
-const shown = (n) => (n >= MIN_SHOWN ? n : null);
+const listOf = (counts) => [...counts].map(([workflow, n]) => ({ workflow, n }))
+    .sort((a, b) => (b.n || 0) - (a.n || 0) || a.workflow.localeCompare(b.workflow));
 
 async function count(db, now) {
-    const to = Math.floor(now / HOUR) * HOUR, from = to - 24 * HOUR;
-    const rows = await db.prepare(`SELECT workflow_key, source_service, substr(created_at, 1, 13) AS hour, COUNT(*) AS n FROM runs
-        WHERE workflow_key IN (${WORK.map(() => '?').join(', ')}) AND status = 'succeeded' AND on_behalf_of IS NULL AND created_at >= ? AND created_at < ?
-        GROUP BY 1, 2, 3`).all(...WORK, stamp(from), stamp(to));
-    const work = new Map(), hours = new Map();
+    const to = Math.floor(now / HOUR) * HOUR;
+    // Sixty days supplies the previous period for a thirty-day comparison. Only thirty leave this service.
+    const rows = await db.prepare(`SELECT workflow_key, source_service, substr(created_at, 1, 13) AS hour, COUNT(*) AS n,
+        COUNT(*) FILTER (WHERE started_at IS NOT NULL AND finished_at::timestamptz >= started_at::timestamptz) AS timed,
+        SUM(CASE WHEN started_at IS NOT NULL AND finished_at::timestamptz >= started_at::timestamptz
+            THEN EXTRACT(EPOCH FROM (finished_at::timestamptz - started_at::timestamptz)) * 1000 ELSE 0 END) AS elapsed,
+        COUNT(*) FILTER (WHERE cached_from IS NULL AND explain::jsonb->>'provider_local' = 'true' AND COALESCE(explain::jsonb->>'paid_by', '') <> 'community') AS own,
+        COUNT(*) FILTER (WHERE cached_from IS NULL AND explain::jsonb->>'paid_by' = 'community'
+            AND explain::jsonb #>> '{openvibe,community,kind}' IN ('machine', 'pool')) AS lent
+        FROM runs WHERE workflow_key IN (${WORK.map(() => '?').join(', ')})
+        AND status = 'succeeded' AND requester_type = 'service' AND on_behalf_of IS NULL AND synthetic = 0
+        AND created_at >= ? AND created_at < ? GROUP BY 1, 2, 3`).all(...WORK, stamp(to - 1440 * HOUR), stamp(to));
+    const cells = new Map();
     for (const r of rows) {
-        const only = SHARED[r.workflow_key];
-        if (only && !only.includes(r.source_service)) continue;
-        work.set(r.workflow_key, (work.get(r.workflow_key) || 0) + Number(r.n));
+        if (SHARED[r.workflow_key] && !SHARED[r.workflow_key].includes(r.source_service)) continue;
+        const key = `${r.hour}/${r.workflow_key}`;
+        const cell = cells.get(key) || { workflow: r.workflow_key, hour: r.hour, n: 0, timed: 0, elapsed: 0, own: 0, lent: 0 };
+        for (const k of ['n', 'timed', 'elapsed', 'own', 'lent']) cell[k] += Number(r[k] || 0);
+        cells.set(key, cell);
     }
-    for (const r of rows) {
-        const only = SHARED[r.workflow_key];
-        if ((only && !only.includes(r.source_service)) || shown(work.get(r.workflow_key)) == null) continue;
-        hours.set(r.hour, (hours.get(r.hour) || 0) + Number(r.n));
+    // Every released window is a union of these fixed cells, so a fact of one to four in a cell is dropped here, before
+    // any sum: no two windows (a day and its week, or two answers an hour apart) differ by it. The located runs are the
+    // own and lent ones as released, so located minus own minus lent never names a dropped count either.
+    const selected = [...cells.values()].map((c) => {
+        const kept = (n) => (n >= MIN_SHOWN ? n : 0);
+        const timed = kept(c.timed), own = kept(c.own), lent = kept(c.lent);
+        return { ...c, timed, elapsed: timed ? c.elapsed : 0, own, lent, located: own + lent };
+    });
+    function period(hours, end = to) {
+        const from = end - hours * HOUR, counts = new Map();
+        let timed = 0, elapsed = 0, own = 0, lent = 0, located = 0;
+        for (const c of selected) {
+            const at = Date.parse(c.hour + ':00:00.000Z');
+            if (at < from || at >= end) continue;
+            if (!counts.has(c.workflow)) counts.set(c.workflow, null);
+            if (c.n < MIN_SHOWN) continue;
+            counts.set(c.workflow, (counts.get(c.workflow) || 0) + c.n);
+            timed += c.timed; elapsed += c.elapsed; own += c.own; lent += c.lent; located += c.located;
+        }
+        const work = listOf(counts);
+        return { total: work.reduce((n, x) => n + (x.n || 0), 0), work,
+            facts: { average_ms: timed >= MIN_SHOWN ? Math.round(elapsed / timed) : null,
+                timed_runs: timed, own_runs: own, lent_runs: lent, located_runs: located } };
     }
-    const list = WORK.filter((w) => work.has(w)).map((workflow) => ({ workflow, n: shown(work.get(workflow)) }));
-    return {
-        as_of: new Date(to).toISOString(), from: new Date(from).toISOString(), hours: 24,
-        total: list.reduce((a, x) => a + (x.n || 0), 0),
-        work: list.sort((a, b) => (b.n || 0) - (a.n || 0) || a.workflow.localeCompare(b.workflow)),
-        by_hour: Array.from({ length: 24 }, (_, i) => {
-            const at = from + i * HOUR;
-            return { hour: new Date(at).toISOString(), n: hours.get(stamp(at).slice(0, 13)) || 0 };
-        }),
-    };
+    const history = Array.from({ length: 720 }, (_, i) => {
+        const at = to - (720 - i) * HOUR, hour = stamp(at);
+        const work = listOf(new Map(selected.filter((c) => c.hour === hour.slice(0, 13) && c.n >= MIN_SHOWN).map((c) => [c.workflow, c.n])));
+        return { hour, n: work.reduce((n, x) => n + x.n, 0), work };
+    });
+    const day = period(24);
+    return { as_of: stamp(to), from: stamp(to - 24 * HOUR), hours: 24, ...day,
+        by_hour: history.slice(-24), history,
+        comparisons: { previous_day: period(24, to - 24 * HOUR), previous_week: period(24, to - 168 * HOUR) },
+        periods: { week: { ...period(168), previous: period(168, to - 168 * HOUR) },
+            month: { ...period(720), previous: period(720, to - 720 * HOUR) } } };
 }
 
 function workDayRoute({ db, clock = { now: () => Date.now() }, log = console, ttlMs = 5 * 60_000 }) {
