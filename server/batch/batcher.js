@@ -25,6 +25,7 @@
  * Billing.
  */
 const crypto = require('crypto');
+const { createBackgroundBackoff, retryAfterMs } = require('../background-backoff');
 const { AiError, providerSecret } = require('../util');
 const { retailRate, accessOf } = require('../providers/model-catalog');
 const { retailChargeNano, parseCostUsd } = require('../credits');
@@ -80,7 +81,7 @@ function toCard(rate) {
     };
 }
 
-function createBatcher({ db, runs, registry, credits = null, config = {}, clock = { now: () => Date.now() }, log = console, env = process.env, fetchImpl = globalThis.fetch, batches = null } = {}) {
+function createBatcher({ db, runs, registry, credits = null, config = {}, clock = { now: () => Date.now() }, log = console, env = process.env, fetchImpl = globalThis.fetch, batches = null, random = Math.random } = {}) {
     // The batch service is attached after the batcher is built (the service needs the batcher too).
     const native = (config.batches && config.batches.native) || {};
     const settings = {
@@ -104,6 +105,27 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     const iso = () => new Date(clock.now()).toISOString();
     const who = `batcher:${crypto.randomBytes(4).toString('hex')}`;
     const adapters = new Map();
+    const submissions = createBackgroundBackoff({ clock, random, log, label: '[batch] submission' });
+    const polls = createBackgroundBackoff({ clock, random, log, label: '[batch] poll' });
+    // An explicit Retry-After is honored across this provider's batch endpoints, not just
+    // the operation that received it. Other providers and the local settlement work stay independent.
+    const providerRetry = new Map();
+    function noteRetryAfter(provider, err) {
+        const now = clock.now();
+        const wait = retryAfterMs(err && err.retryAfter, now);
+        if (wait > 0) providerRetry.set(provider, Math.max(providerRetry.get(provider) || 0, now + wait));
+    }
+    function providerResting(provider) {
+        const until = providerRetry.get(provider);
+        if (until != null && until > clock.now()) return true;
+        providerRetry.delete(provider);
+        return false;
+    }
+    const submissionRefused = (err) => [400, 404].includes(Number(err && err.upstreamStatus));
+    const refusal = (err) => ({ code: 'batch.provider_rejected', detail: `the provider refused the batch (HTTP ${Number(err.upstreamStatus)}); it will not be submitted again` });
+    // Never log or store an upstream response body as the reason for these retry pauses.
+    const safeReason = (err) => Number.isInteger(err && err.upstreamStatus)
+        ? `the provider's batch API returned HTTP ${err.upstreamStatus}` : 'the provider could not accept the batch request';
     let service = null;
     let running = false;
     let timer = null;
@@ -349,7 +371,11 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             for (const group of groups || []) {
                 const age = clock.now() - new Date(group.oldest).getTime();
                 if (Number(group.n) < Number(settings.maxItemsPerGroup) && age < Number(settings.maxAgeMs)) continue;
-                const job = await submitGroup(group.provider, group.model);
+                if (providerResting(group.provider)) { submissions.due(group.provider); continue; }
+                if (!submissions.begin(group.provider)) continue;
+                let job;
+                try { job = await submitGroup(group.provider, group.model); }
+                finally { submissions.end(group.provider); }
                 if (job) sent.push(job);
             }
             return { sent: sent.length, jobs: sent, ...(rerouted ? { rerouted } : {}) };
@@ -377,7 +403,9 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         const candidates = await db.prepare(`SELECT * FROM batch_queue WHERE provider = ? AND model = ? AND status = 'queued' AND job_id IS NULL
             AND deadline_at > ?::timestamptz ORDER BY created_at, id LIMIT ?`).all(providerKey, modelKey, iso(), Number(settings.maxItemsPerGroup));
         if (!candidates || !candidates.length) return null;
-        const adapter = await adapterFor(providerKey);
+        let adapter;
+        try { adapter = await adapterFor(providerKey); }
+        catch (err) { submissions.failed(providerKey, err); return null; }
         const cfg = batchProviderFor(providerKey, await registry.getProvider(providerKey), env);
         const jobId = `pb_${crypto.randomBytes(10).toString('hex')}`;
         await db.prepare(`INSERT INTO provider_batches (id, provider, model, adapter, status, item_count, discount, claimed_until, claimed_by, created_at, updated_at)
@@ -400,18 +428,23 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         try {
             submitted = await adapter.submit({ items: payload, metadata: { display_name: jobId } });
         } catch (err) {
-            // The provider refused or could not be reached: the items go back to the queue and are tried
-            // again later. Nothing is charged and nothing is lost. A dispatch already released (its claim
-            // expired) has had its items released by that worker.
-            const failed = await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL
-                WHERE id = ? AND status = 'submitting' AND claimed_by = ?`)
-                .run(String((err && err.code) || 'batch.provider_error').slice(0, 80), String((err && err.message) || '').slice(0, 300), iso(), iso(), jobId, who);
-            if (failed.changes) await releaseDispatch(jobId);
-            log.warn(`[batch] the provider refused a batch: ${String((err && err.message) || err)}`);
+            noteRetryAfter(providerKey, err);
+            submissions.failed(providerKey, err);
+            if (submissionRefused(err)) {
+                // A definite rejection is a failed answer, not a reason to send the same work
+                // again (or to route a refusal through a different provider).
+                await rejectSubmission(jobId, refusal(err));
+            } else {
+                const failed = await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL
+                    WHERE id = ? AND status = 'submitting' AND claimed_by = ?`)
+                    .run(String((err && err.code) || 'batch.provider_error').slice(0, 80), safeReason(err), iso(), iso(), jobId, who);
+                if (failed.changes) await releaseDispatch(jobId);
+            }
             return null;
         } finally {
             renew.stop();
         }
+        submissions.succeeded(providerKey);
         // The acknowledgement and its items commit together, and only under this worker's current claim: a
         // crash between them can no longer leave a provider batch whose items nobody settles.
         const acked = await db.tx(async () => {
@@ -465,6 +498,25 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         await db.prepare(`UPDATE batch_queue SET job_id = NULL, updated_at = ? WHERE job_id = ? AND status = 'queued'`).run(iso(), jobId);
     }
 
+    /** Only a definite rejection while submitting is an uncharged, replayable failure.
+     * A batch the provider already named is not eligible, even if a later read is refused.
+     * The batch and item states commit together, so a restart cannot requeue rejected items. */
+    async function rejectSubmission(jobId, error) {
+        const receipt = JSON.stringify({ ok: false, error });
+        const rows = await db.tx(async () => {
+            const marked = await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL
+                WHERE id = ? AND status = 'submitting' AND claimed_by = ?`)
+                .run(error.code, error.detail, iso(), iso(), jobId, who);
+            if (!marked.changes) return [];
+            await db.prepare(`DELETE FROM batch_queue WHERE job_id = ? AND status = 'queued'
+                AND run_id IN (SELECT id FROM runs WHERE status = 'cancelled')`).run(jobId);
+            return db.prepare(`UPDATE batch_queue SET status = 'settling', receipt = COALESCE(receipt, ?),
+                claimed_by = NULL, claimed_until = ?, updated_at = ? WHERE job_id = ? AND status = 'queued' RETURNING *`)
+                .all(receipt, iso(), iso(), jobId);
+        });
+        for (const item of rows || []) await settleItem(item, null);
+    }
+
     /**
      * A worker that stopped while the provider took a batch never learnt the provider's batch id, so no
      * answer can be read for it: once its claim has expired (a live worker keeps renewing it), its items go
@@ -494,12 +546,14 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
     async function claimJob() {
         const until = new Date(clock.now() + Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString();
         const at = iso();
+        const paused = [...new Set([...polls.paused(), ...[...providerRetry.keys()].filter(providerResting)])];
+        const excluding = paused.length ? ` AND provider NOT IN (${paused.map(() => '?').join(',')})` : '';
         const row = await db.prepare(`UPDATE provider_batches SET claimed_until = ?, claimed_by = ?, updated_at = ?
             WHERE id = (
                 SELECT id FROM provider_batches
-                WHERE status = 'submitted' AND (claimed_until IS NULL OR claimed_until <= ?::timestamptz)
+                WHERE status = 'submitted' AND (claimed_until IS NULL OR claimed_until <= ?::timestamptz)${excluding}
                 ORDER BY submitted_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-            RETURNING *`).get(until, who, at, at).catch(() => null);
+            RETURNING *`).get(until, who, at, at, ...paused).catch(() => null);
         return row || null;
     }
 
@@ -522,27 +576,43 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             await replayExpiredSettles();
             const job = await claimJob();
             if (!job) return { skipped: 'no batch' };
+            if (!polls.begin(job.provider)) { await releaseJob(job); return { skipped: 'provider paused' }; }
             const renew = keepClaim('provider_batches', job.id, "status = 'submitted'");
             try {
                 const adapter = await adapterFor(job.provider);
                 const state = await adapter.poll({ batchId: job.provider_batch_id });
                 if (state.status === 'completed') {
                     await finishJob(job, adapter, state);
+                    polls.succeeded(job.provider);
                     return { job: job.id, status: 'completed' };
                 }
                 if (state.status === 'failed' || state.status === 'expired' || state.status === 'cancelled') {
                     await failJob(job, state, adapter);
+                    polls.succeeded(job.provider);
                     return { job: job.id, status: state.status };
                 }
                 // The provider is still working. When the deadline of the items has passed, the provider cannot
                 // meet it: the items go back to the ordinary path, and say so.
                 if (await overdue(job)) {
                     await rerouteJob(job, 'the provider could not meet the deadline');
+                    polls.succeeded(job.provider);
                     return { job: job.id, status: 'rerouted' };
                 }
                 await releaseJob(job);
+                polls.succeeded(job.provider);
                 return { job: job.id, status: state.status };
+            } catch (err) {
+                // Do not hide database/settlement failures behind the provider's retry policy.
+                if (!err || !String(err.code || '').startsWith('batch.provider_')) throw err;
+                noteRetryAfter(job.provider, err);
+                polls.failed(job.provider, err);
+                // Status and answer-file reads can fail even after the provider accepted the
+                // batch. A 400/404 here tells us nothing definitive about its items or charges.
+                // Keep the accepted job and retry the read with backoff, never resubmit it.
+                await releaseJob(job);
+                return { error: String(err.code) };
             } finally {
+                polls.end(job.provider);
                 renew.stop();
             }
         } catch (err) {

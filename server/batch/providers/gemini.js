@@ -128,7 +128,7 @@ function createGeminiAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch, li
         if (!res.ok) {
             let detail = text.slice(0, 300);
             try { const j = JSON.parse(text); detail = (j && j.error && j.error.message) || detail; } catch { /* keep the text */ }
-            throw new BatchProviderError(`the provider's batch API refused the request (${res.status}): ${detail}`, { code: 'batch.provider_refused', status: 502 });
+            throw new BatchProviderError(`the provider's batch API refused the request (${res.status}): ${detail}`, { code: 'batch.provider_refused', status: 502, upstreamStatus: res.status, retryAfter: res.headers?.get('Retry-After') });
         }
         if (raw) return text;
         try { return JSON.parse(text || '{}'); } catch { return {}; }
