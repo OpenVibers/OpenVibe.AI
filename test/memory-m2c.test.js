@@ -19,25 +19,60 @@ const { createMemoryJobs } = require('../server/memory/jobs');
 
 const t = suite('memory-m2c');
 let H = null, seam = null, seamState = null, netStub = null;
+// What the boot itself decided, read before any case mutates h.config: the job's settings and each provider's metadata.
+let bootJobs = null, bootProviders = null;
 let clockNow = Date.now();
 const clock = { now: () => clockNow };
 const sharedLines = [];
 const sharedLog = { log: (...a) => sharedLines.push(a.join(' ')), warn: (...a) => sharedLines.push(a.join(' ')), error: (...a) => sharedLines.push(a.join(' ')) };
+const inDrill = (p) => Boolean(p && p.metadata && (p.metadata.fail || p.metadata.drill));
+/** Puts every provider that a case left in a drill back to its boot-time metadata (a failed case's restore never ran). */
+async function restoreProviders(h) {
+    for (const p of await h.registry.listProviders()) {
+        if (!inDrill(p)) continue;
+        const was = bootProviders && Object.prototype.hasOwnProperty.call(bootProviders, p.key) ? bootProviders[p.key] : {};
+        await h.registry.upsertProvider({ key: p.key, metadata: was });
+    }
+}
 async function resetMemory(h) {
     const mem = (await h.db.prepare("SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'memory_%'").all()).map((r) => r.tablename);
     await resetTables(h, [...new Set(['runs', 'requests', 'citations', 'cache_entries', 'usage_daily', 'usage_counters', 'event_outbox', 'usage_sample_outbox', ...mem])]);
     const left = await h.db.prepare('SELECT count(*)::int AS n FROM memory_items').get();
     assert.strictEqual(Number(left.n), 0, 'the shared boot starts each case with no memory items');
+    await restoreProviders(h);
+    assert.deepStrictEqual((await h.registry.listProviders()).filter(inDrill).map((p) => p.key), [], 'the shared boot starts each case with no provider in a drill');
     if (seamState) { seamState.chats = 0; seamState.embeds = 0; seamState.chatBodies.length = 0; }
     sharedLines.length = 0;
     clockNow = Date.now();
 }
-async function sharedBoot() {
+/** Closes what the shared boot holds; each handle is let go even when its close fails, so a second call closes nothing twice. */
+async function teardownShared() {
+    const errors = [];
+    const h = H, s = seam, n = netStub;
+    H = null; seam = null; seamState = null; netStub = null; bootJobs = null; bootProviders = null;
+    if (h) { try { await h.stop(); } catch (e) { errors.push(e); } }
+    if (s) { try { await s.close(); } catch (e) { errors.push(e); } }
+    if (n) { try { await n.close(); } catch (e) { errors.push(e); } }
+    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'memory-m2c teardown failed');
+}
+async function sharedBoot({ bootImpl = bootWithSeam } = {}) {
     if (!H) {
-        const made = await startSeam();
-        seam = made.seam; seamState = made.state;
-        netStub = await startNetworkStub();
-        H = await bootWithSeam({ AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: netStub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' }, seam, { clock, log: sharedLog });
+        let made = null, stub = null;
+        try {
+            made = await startSeam();
+            stub = await startNetworkStub();
+            seam = made.seam; seamState = made.state; netStub = stub;
+            const h = await bootImpl({ AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: stub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' }, made.seam, { clock, log: sharedLog });
+            bootJobs = { ...h.config.memoryJobs };
+            bootProviders = Object.fromEntries((await h.registry.listProviders()).map((p) => [p.key, p.metadata || {}]));
+            H = h;
+        } catch (err) {
+            // A boot that failed leaves nothing listening: the seam and the stub it started are closed here.
+            seam = null; seamState = null; netStub = null; bootJobs = null; bootProviders = null;
+            if (made) await made.seam.close().catch(() => {});
+            if (stub) await stub.close().catch(() => {});
+            throw err;
+        }
     }
     return H;
 }
@@ -136,6 +171,17 @@ async function bootWithSeam(env = {}, seam, options = {}) {
     await trimProviders(h, ['shared', 'local', 'stub']);
     return h;
 }
+
+t.test('a failed shared boot closes the seam and the stub it started', async () => {
+    assert.equal(H, null, 'this case runs before the shared boot');
+    let started = null;
+    const broken = async (env, s) => { started = { seam: s, stubUrl: env.OV_NETWORK_INTERNAL_URL }; throw new Error('boot failed'); };
+    await assert.rejects(sharedBoot({ bootImpl: broken }), /boot failed/);
+    assert.ok(started, 'the broken boot was reached');
+    assert.equal(started.seam.server.listening, false, 'the seam of the failed boot is closed');
+    await assert.rejects(fetch(`${started.stubUrl}/oauth/token`), 'the network stub of the failed boot is closed');
+    assert.deepStrictEqual([H, seam, seamState, netStub, bootJobs, bootProviders], [null, null, null, null, null, null], 'nothing of the failed boot is kept');
+});
 
 t.test('two paraphrases become one item with two sources, and the split puts them apart again', async () => {
     const h = await sharedBoot();
@@ -334,18 +380,33 @@ t.test('the job walks owner by owner, within its caps', async () => {
 t.test('the job stays off in test mode and in a drill', async () => {
     const h = await sharedBoot();
     await resetMemory(h);
+    // The boot's own value, read in sharedBoot before any case set it: a default that turned on in test mode goes red here.
+    assert.equal(bootJobs.enabled, false, 'the loop is off in test mode');
     h.config.memoryJobs.enabled = false;
-    {
-        assert.equal(h.config.memoryJobs.enabled, false, 'the loop is off in test mode');
-        const run = await h.memoryJobs.runOnce();
-        assert.equal(run.skipped, 'disabled');
-        // A provider in a drill (the stub's fail mode) stops the run as well.
-        await h.registry.upsertProvider({ key: 'shared', metadata: { fail: 'error' } });
-        const drilled = createMemoryJobs({ memory: h.memory, config: { memoryJobs: { enabled: true } }, log: console, registry: h.registry });
+    const run = await h.memoryJobs.runOnce();
+    assert.equal(run.skipped, 'disabled');
+    // A provider in a drill (the stub's fail mode) stops the run as well.
+    assert.ok(bootProviders.shared, 'the shared provider is there at boot');
+    await h.registry.upsertProvider({ key: 'shared', metadata: { ...bootProviders.shared, fail: 'error' } });
+    try {
+        const drilled = createMemoryJobs({ memory: h.memory, config: { memoryJobs: { enabled: true } }, log: sharedLog, registry: h.registry });
         const stopped = await drilled.runOnce();
         assert.equal(stopped.skipped, 'drill');
-        await h.registry.upsertProvider({ key: 'shared', metadata: {} });
+    } finally {
+        await h.registry.upsertProvider({ key: 'shared', metadata: bootProviders.shared });
     }
+    assert.deepStrictEqual((await h.registry.listProviders()).find((p) => p.key === 'shared').metadata, bootProviders.shared, 'the drill is undone to the boot-time metadata');
+});
+
+t.test('a drill a failed case left behind does not reach the next case', async () => {
+    const h = await sharedBoot();
+    await resetMemory(h);
+    // A case that failed between its drill and its restore: the provider is still in fail mode.
+    await h.registry.upsertProvider({ key: 'shared', metadata: { ...bootProviders.shared, fail: 'error' } });
+    await resetMemory(h);
+    const run = await createMemoryJobs({ memory: h.memory, config: { memoryJobs: { enabled: true } }, log: sharedLog, registry: h.registry }).runOnce();
+    assert.notEqual(run.skipped, 'drill', 'the next case runs the job, not a silent drill skip');
+    assert.equal(run.error, null);
 });
 
 t.test('account data: the export shows the sources and the links, and the erase removes everything', async () => {
@@ -406,11 +467,13 @@ t.test('no note text reaches the logger, the routes or the job', async () => {
 });
 
 t.test('(z) shared boot teardown', async () => {
-    const errors = [];
-    if (H) { try { await H.stop(); H = null; } catch (e) { errors.push(e); } }
-    if (seam) { try { await seam.close(); } catch (e) { errors.push(e); } }
-    if (netStub) { try { await netStub.close(); } catch (e) { errors.push(e); } }
-    if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'memory-m2c teardown failed');
+    const s = seam, n = netStub;
+    await teardownShared();
+    assert.deepStrictEqual([H, seam, seamState, netStub], [null, null, null, null], 'the teardown lets every handle go');
+    assert.equal(s.server.listening, false, 'the seam is closed');
+    await assert.rejects(fetch(`${n.url}/oauth/token`), 'the network stub is closed');
+    // A second teardown (a repeated (z), or one after a failed close) closes nothing twice and does not reject.
+    await teardownShared();
 });
 
 async function startNetworkStub() {
