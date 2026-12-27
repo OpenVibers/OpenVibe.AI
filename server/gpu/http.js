@@ -21,7 +21,10 @@ async function apiJson(fetchImpl, url, { method = 'GET', body = null, key = null
     if (res.status === 404 && allowMissing) return { missing: true };
     if (!res.ok) {
         const detail = (json && (json.detail || json.message || json.error)) || String(res.status);
-        throw new AiError(502, 'gpu.marketplace_error', label + ' refused (' + res.status + ')' );
+        const err = new AiError(502, 'gpu.marketplace_error', label + ' refused (' + res.status + ')' );
+        err.upstreamStatus = res.status;
+        err.retryAfter = res.headers?.get('Retry-After');
+        throw err;
     }
     return json;
 }

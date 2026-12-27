@@ -21,6 +21,7 @@
 const { randomUUID } = require('node:crypto');
 const { STRATEGIES } = require('openvibe-sdk/compute');
 const { AiError } = require('../util');
+const { createBackgroundBackoff } = require('../background-backoff');
 const { classOf, checkpointOf, pickOffer } = require('./classes');
 const { createGpuPolicy } = require('./policy');
 const { createAdapter, KEYED } = require('./adapters');
@@ -102,8 +103,10 @@ function createGpuProvisioner({
     log = console,
     models = catalog.list(),
     ownEndpoints = null,
+    random = Math.random,
 } = {}) {
     const now = () => clock.now();
+    const listings = createBackgroundBackoff({ clock, random, log, label: '[gpu] instance listing' });
     const iso = (ms) => new Date(ms).toISOString();
     const monthOf = (ms) => new Date(ms).toISOString().slice(0, 7);
     // The owner's per-provider policy, saved through the Exchange owner console (server/gpu/policy.js).
@@ -776,12 +779,16 @@ function createGpuProvisioner({
         for (const marketplace of ALL_PROVIDERS.filter((name) => typeof (adapterFor(name, cfg) || {}).listInstances === 'function')) {
             const adapter = adapterFor(marketplace, cfg);
             if (!adapter) continue;
+            if (!listings.begin(marketplace)) continue;
             let instances = [];
             try {
                 instances = await adapter.listInstances();
+                listings.succeeded(marketplace);
             } catch (err) {
-                log.warn && log.warn('[gpu] could not list the ' + marketplace + ' instances: ' + String(err && err.message).slice(0, 200));
+                listings.failed(marketplace, err);
                 continue;
+            } finally {
+                listings.end(marketplace);
             }
             for (const inst of instances) {
                 const label = String(inst.label || '');

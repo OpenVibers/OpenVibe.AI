@@ -406,21 +406,40 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
         s.heldNano = BigInt(String(created.held_nano_usd == null ? amount : created.held_nano_usd));
     }
 
+    async function routeRate(facts, meta) {
+        if (s.lockedMargin === undefined) s.lockedMargin = typeof lockedMargin === 'function' ? await lockedMargin(s.subject).catch(() => null) : null;
+        if (s.plan === undefined) s.plan = typeof memberPlan === 'function' ? await memberPlan(s.subject).catch(() => null) : null;
+        const margin = s.plan === 'pro' && facts && facts.provider_access === 'OWN_DEPLOYMENT' ? 0 : s.lockedMargin;
+        return margin != null && typeof meta.retailFor === 'function' ? meta.retailFor(margin) : meta.retail;
+    }
+
+    /** One stable hold for one actual provider request. This never increases the caller's cap. */
+    async function holdPhysical({ amount, version, provider, model }) {
+        if (s.holdId || s.released || s.settled || amount <= 0n || s.maxCostNano != null && amount > s.maxCostNano) {
+            throw new AiError(402, 'billing.physical_cap', 'the physical attempt hold does not fit this request');
+        }
+        const created = await manager.hold({
+            idempotency_key: holdKey, subject: s.subject, ...(s.projectId ? { project_id: s.projectId } : {}),
+            ...(s.credentialId ? { credential_id: s.credentialId } : {}),
+            max_nano_usd: String(amount), rate_version: version,
+            request_fingerprint: sha256({ provider, model, version, amount: String(amount), subject: s.subject, project_id: s.projectId }),
+            service: 'ai', ...(s.forService ? { for_service: s.forService } : {}),
+        }, s.requestId);
+        s.holdId = created.hold_id;
+        s.heldNano = BigInt(String(created.held_nano_usd ?? amount));
+        if (!s.holdId || s.heldNano < amount) {
+            if (s.holdId) await release().catch(() => {});
+            throw new AiError(402, 'billing.physical_cap', 'Balance did not hold the entire attempt');
+        }
+    }
+
     /**
      * The first managed paid attempt holds its worst case. A later managed fallback with a bigger worst case
      * extends the hold by the difference (never above max_cost_usd); a refused extension skips that offer.
      */
     async function route(facts, meta) {
-        if (s.settled || s.released) return null;
-        if (!meta) return null;                                                   // a person's own key or machine
-        // A person's locked margin (Billing's price book, 12-08: the prices in force when you joined are the most you pay),
-        // read once per request; the card is then the lower one. Unknown (Billing unreachable, an app): today's card.
-        if (s.lockedMargin === undefined) s.lockedMargin = typeof lockedMargin === 'function' ? await lockedMargin(s.subject).catch(() => null) : null;
-        // Pro: an open model on OpenVibe's own machines (the offer's provider_access OWN_DEPLOYMENT) at cost, margin 0
-        // (the owner's membership decision of 12-07, plan §2.6). Unknown membership: the card as before.
-        if (s.plan === undefined) s.plan = typeof memberPlan === 'function' ? await memberPlan(s.subject).catch(() => null) : null;
-        const margin = s.plan === 'pro' && facts && facts.provider_access === 'OWN_DEPLOYMENT' ? 0 : s.lockedMargin;
-        const rate = margin != null && typeof meta.retailFor === 'function' ? meta.retailFor(margin) : meta.retail;
+        if (s.settled || s.released || !meta) return null;
+        const rate = await routeRate(facts, meta);
         // The card this request is charged on: the retail card, halved when the request is a batch.
         const base = retailOf(rate);
         const card = applyDiscount(base, discount);
@@ -680,6 +699,23 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
         return deliverSettlement(p);
     }
 
+    /**
+     * Preserve the settle with the same database commit as the physical usage record. Return the
+     * immediate delivery step; after a crash or a lost reply the existing outbox uses the same key.
+     */
+    async function queuePhysical({ usage, supplyCostNano, retail, attempts }) {
+        if (!s.holdId || !manager.enqueueSettle || !manager.settleSent)
+            throw new AiError(503, 'billing.physical_unavailable', 'the physical settlement outbox is not available');
+        const body = { idempotency_key: settleKey, usage: usageOf(usage), retail,
+            supply_cost_nano_usd: String(supplyCostNano), byok: false, attempts };
+        await manager.enqueueSettle({ holdId: s.holdId, requestId: s.requestId, body });
+        const holdId = s.holdId;
+        return async () => {
+            await manager.settle(holdId, body, s.requestId);
+            await manager.settleSent(settleKey);
+        };
+    }
+
     /** Release a hold whose request never produced a token; harmless when no hold was ever made. */
     async function release() {
         if (!s.holdId || s.settled || s.released) return null;
@@ -693,7 +729,7 @@ function createSession({ manager, requestId, runId = null, purpose = 'run', paye
     }
 
     return {
-        onRoute, holdRoute, observe, settle, prepareSettlement, prepareSettle: prepareSettlement, stageSettlement, owe, deliverSettlement, release, projectedNano, usageOf, requestId: s.requestId,
+        onRoute, holdRoute, holdPhysical, routeRate, queuePhysical, observe, settle, prepareSettlement, prepareSettle: prepareSettlement, stageSettlement, owe, deliverSettlement, release, projectedNano, usageOf, requestId: s.requestId,
         get holdId() { return s.holdId; }, get heldNano() { return s.heldNano; }, get retail() { return s.retail; },
         get plannedNano() { return tracked ? spentNano() : null; },
         // What the finished steps charge when only accepted answers are paid for (a live viewer reply).
@@ -841,7 +877,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
          * Begin a request's Balance session, or null when there is no payer (the pool then refuses paid offers
          * that carry a versioned card), when an app names no project, or for a BYOK run (no managed route).
          */
-        begin({ requestId, runId = null, purpose = 'run', ctx = {}, input = {}, attribution = null, onBehalfOf = null, credentialId = null, personPayer = true } = {}) {
+        begin({ requestId, runId = undefined, purpose = 'run', ctx = {}, input = {}, attribution = null, onBehalfOf = null, credentialId = null, personPayer = true } = {}) {
             // personPayer false: a service named the person, and only their own session token (or a subject
             // assertion they authorised) may spend their Balance. The run gets no hold of theirs.
             const payer = payerOf({ onBehalfOf: personPayer ? (onBehalfOf || ctx.onBehalfOf || null) : null, appId: ctx.appId });
@@ -852,13 +888,15 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
             if (payer.type === 'app' && !projectId) return null;
             if (ctx.byok) return null;                           // a credential/project provider: no managed route in this run
             const requestKey = String(requestId || ctx.runId || '');
+            // runId: the immutable run a client request id is scoped to (its hold and settle keys then hash the run,
+            // request and payer). Unset: the context's run. null: none, for a request id the server made from its run.
             if (!requestKey) return null;                        // no stable key: never invent one from the clock
             const inputTokens = approxTokens(JSON.stringify(input || {})) + 16;
             let maxCostNano = null;
             if (ctx.maxCostNano != null) {
                 try { maxCostNano = BigInt(String(ctx.maxCostNano)); } catch { throw new AiError(422, 'input.invalid', 'max_cost_usd is invalid'); }
             } else if (ctx.maxCostUsd != null) maxCostNano = parseCostUsd(ctx.maxCostUsd);
-            return createSession({ manager, requestId: requestKey, runId: runId || ctx.runId || null, purpose, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), forService: ctx.paidBy === 'consent' ? ctx.spendService : null, discount: ctx.discount || null, costCheck: ctx.costCheck || null, lockedMargin, memberPlan });
+            return createSession({ manager, requestId: requestKey, runId: runId === undefined ? ctx.runId || null : runId || null, purpose, payer, projectId, credentialId, inputTokens, maxCostNano, startedAt: iso(clock.now()), forService: ctx.paidBy === 'consent' ? ctx.spendService : null, discount: ctx.discount || null, costCheck: ctx.costCheck || null, lockedMargin, memberPlan });
         },
     };
     return manager;

@@ -29,7 +29,7 @@ t.test('it counts the finished work of the last 24 completed hours, by workflow 
     assert.deepStrictEqual(d.work, [{ workflow: 'live.stream.describe_frame', n: 12 }, { workflow: 'live.moments.pick', n: 6 }]);
     assert.strictEqual(d.total, 18);
     assert.strictEqual(d.by_hour.length, 24);
-    assert.deepStrictEqual(d.by_hour.filter((x) => x.n), [
+    assert.deepStrictEqual(d.by_hour.filter((x) => x.n).map(({ hour, n }) => ({ hour, n })), [
         { hour: '2026-12-25T21:00:00.000Z', n: 5 }, { hour: '2026-12-26T03:00:00.000Z', n: 6 }, { hour: '2026-12-26T20:00:00.000Z', n: 7 },
     ]);
 });
@@ -58,10 +58,92 @@ t.test('one to four runs are named without their count, and no sum gives it back
     assert.strictEqual(d.by_hour.reduce((a, x) => a + x.n, 0), d.total);
 });
 
+t.test('thirty days and comparisons use identical suppressed cells and recorded durations', async () => {
+    await add('live.moments.pick', '2026-12-19T12:00:00Z', 10);
+    await add('blog.draft_post', '2026-12-26T12:00:00Z', 4);
+    await h.db.prepare(`UPDATE runs SET started_at = created_at, finished_at = (created_at::timestamptz + interval '2 seconds')::text,
+        explain = '{"provider_local":true,"paid_by":"openvibe"}' WHERE workflow_key = 'ai.embed' AND source_service = 'search'`).run();
+    const d = await count(h.db, NOW);
+    assert.strictEqual(d.history.length, 720);
+    assert.strictEqual(d.comparisons.previous_week.total, 10);
+    assert.strictEqual(d.comparisons.previous_day.total, 9);
+    assert.strictEqual(d.total, 48, 'two subthreshold hours must not become a visible daily count');
+    assert.strictEqual(d.facts.average_ms, 2000);
+    assert.strictEqual(d.facts.own_runs, 30);
+    assert.strictEqual(d.facts.located_runs, 30);
+    assert.strictEqual(d.periods.month.total, d.history.reduce((sum, x) => sum + x.n, 0));
+    assert.ok(d.history.every((x) => x.n === x.work.reduce((sum, w) => sum + w.n, 0)));
+});
+
+t.test('location counts exclude cache hits, never double count lent computers and exclude synthetic or user requests', async () => {
+    await add('trade.summarize_market_context', '2026-12-26T14:00:00Z', 6);
+    await h.db.prepare(`UPDATE runs SET explain = '{"provider_local":true,"paid_by":"community","openvibe":{"community":{"kind":"machine"}}}'
+        WHERE workflow_key = 'trade.summarize_market_context'`).run();
+    await add('trade.summarize_market_context', '2026-12-26T15:00:00Z', 5);
+    await h.db.prepare(`UPDATE runs SET explain = '{"provider_local":true,"paid_by":"openvibe"}', cached_from = 'run_workday_1'
+        WHERE workflow_key = 'trade.summarize_market_context' AND created_at LIKE '%T15:%'`).run();
+    await add('trade.summarize_market_context', '2026-12-26T16:00:00Z', 5);
+    await h.db.prepare(`UPDATE runs SET explain = '{"paid_by":"openvibe"}' WHERE workflow_key = 'trade.summarize_market_context' AND created_at LIKE '%T16:%'`).run();
+    // Who paid is not where it ran: a registered community endpoint is somebody's address, not a lent machine; a pool is.
+    await add('trade.summarize_market_context', '2026-12-26T17:00:00Z', 5);
+    await h.db.prepare(`UPDATE runs SET explain = '{"paid_by":"community","openvibe":{"community":{"kind":"endpoint"}}}'
+        WHERE workflow_key = 'trade.summarize_market_context' AND created_at LIKE '%T17:%'`).run();
+    await add('trade.summarize_market_context', '2026-12-26T18:00:00Z', 5);
+    await h.db.prepare(`UPDATE runs SET explain = '{"paid_by":"community","openvibe":{"community":{"kind":"pool"}}}'
+        WHERE workflow_key = 'trade.summarize_market_context' AND created_at LIKE '%T18:%'`).run();
+    await add('news.summarize_story', '2026-12-26T14:00:00Z', 9);
+    await h.db.prepare(`UPDATE runs SET synthetic = 1 WHERE workflow_key = 'news.summarize_story'`).run();
+    await add('news.review_brief', '2026-12-26T14:00:00Z', 7);
+    await h.db.prepare(`UPDATE runs SET requester_type = 'user' WHERE workflow_key = 'news.review_brief'`).run();
+    const d = await count(h.db, NOW);
+    assert.strictEqual(d.facts.own_runs, 30);
+    assert.strictEqual(d.facts.lent_runs, 11, 'the machine and the pool, not the endpoint');
+    assert.strictEqual(d.facts.located_runs, 41, 'own and lent only: the five network runs paid by OpenVibe and the endpoint are not located');
+    assert.ok(!d.work.some((x) => x.workflow.startsWith('news.')));
+});
+
+// Every window the answer releases, with its facts, so two answers can be compared field by field.
+const released = (d) => ({ day: d.facts, previous_day: d.comparisons.previous_day.facts, previous_week: d.comparisons.previous_week.facts,
+    week: d.periods.week.facts, week_previous: d.periods.week.previous.facts, month: d.periods.month.facts, month_previous: d.periods.month.previous.facts });
+const TIMED = `started_at = created_at, finished_at = (created_at::timestamptz + interval '2 seconds')::text`;
+const OWN = `explain = '{"provider_local":true,"paid_by":"openvibe"}'`;
+const LENT = `explain = '{"paid_by":"community","openvibe":{"community":{"kind":"machine"}}}'`;
+// Gives k runs of one workflow/hour cell an observation.
+const observe = (workflow, hour, k, sets) => h.db.prepare(`UPDATE runs SET ${sets} WHERE id IN
+    (SELECT id FROM runs WHERE workflow_key = ? AND created_at LIKE ? ORDER BY id LIMIT ?)`).run(workflow, `${hour}%`, k);
+
+t.test('a small fact is in no window: no overlap of released windows, and no answer an hour or a day later, gives it back', async () => {
+    await h.db.prepare('DELETE FROM runs').run();
+    // Five prior observations each of timed, own and lent runs, in eligible cells of the previous day.
+    await add('blog.write_digest', '2026-12-25T10:00:00Z', 5);
+    await observe('blog.write_digest', '2026-12-25T10', 5, `${TIMED}, ${OWN}`);
+    await add('blog.write_satire', '2026-12-25T11:00:00Z', 5);
+    await observe('blog.write_satire', '2026-12-25T11', 5, `${TIMED}, ${LENT}`);
+    // One current observation of each, in eligible cells of the current day.
+    await add('blog.write_digest', '2026-12-26T09:00:00Z', 5);
+    await add('blog.write_satire', '2026-12-26T09:00:00Z', 5);
+    const at = [NOW, NOW + 3_600_000, NOW + 86_400_000];   // the answer now, an hour later, a day later
+    const before = [];
+    for (const now of at) before.push(released(await count(h.db, now)));
+    await observe('blog.write_digest', '2026-12-26T09', 1, `${TIMED}, ${OWN}`);
+    await observe('blog.write_satire', '2026-12-26T09', 1, `${TIMED}, ${LENT}`);
+    const prior = released(await count(h.db, NOW)).previous_day;
+    assert.deepStrictEqual(prior, { average_ms: 2000, timed_runs: 10, own_runs: 5, lent_runs: 5, located_runs: 10 }, 'the five prior observations are released');
+    for (const [i, now] of at.entries()) {
+        const after = released(await count(h.db, now));
+        assert.deepStrictEqual(after, before[i], `at ${new Date(now).toISOString()} the one current observation changed a released window`);
+    }
+    // The opposite: five observations in one cell are released, in every window that holds the cell.
+    await observe('blog.write_digest', '2026-12-26T09', 5, `${TIMED}, ${OWN}`);
+    const five = released(await count(h.db, NOW));
+    assert.deepStrictEqual([five.day.own_runs, five.day.timed_runs, five.day.lent_runs, five.week.own_runs, five.month.own_runs, five.previous_day.own_runs],
+        [5, 5, 0, 10, 10, 5]);
+});
+
 t.test('the address is public, open to every origin and says nothing of a run but its workflow', async () => {
     const r = await request(h.base, 'GET', '/api/v1/work-day', { headers: { Origin: 'https://openvibe.network' } });
     assert.strictEqual(r.status, 200, JSON.stringify(r.body).slice(0, 200));
-    assert.deepStrictEqual(Object.keys(r.body).sort(), ['as_of', 'by_hour', 'from', 'hours', 'total', 'work']);
+    assert.deepStrictEqual(Object.keys(r.body).sort(), ['as_of', 'by_hour', 'comparisons', 'facts', 'from', 'history', 'hours', 'periods', 'total', 'work']);
     assert.ok(!/private|secret-requester|run_workday/.test(JSON.stringify(r.body)));
     await h.stop();
 });

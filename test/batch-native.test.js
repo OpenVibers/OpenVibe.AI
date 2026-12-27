@@ -490,7 +490,8 @@ t.test('another worker\'s pass while a cancelled run\'s group is being sent leav
 
 t.test('a run cancelled while the provider refused its group is never sent later, and its item closes uncharged', async () => {
     const stub = await stubProvider();
-    const h = await bootWith(stub);
+    // This test intentionally opens the worker's pause; keep that worker separate from the other cases.
+    const h = await bootWith(stub, { AI_BATCH_NATIVE_MAX_ITEMS: '2' });
     try {
         const { tok, id, items } = await personNativeBatch(h, ['a prompt the provider refuses']);
         await h.db.prepare('UPDATE batch_queue SET created_at = ?').run(new Date(Date.now() - 120000).toISOString());

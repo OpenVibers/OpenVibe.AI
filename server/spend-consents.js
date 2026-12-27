@@ -134,7 +134,11 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
     async function addTaskSpend(jti, subject, service, costUsd) {
         const cost = Number(costUsd);
         if (!jti || !SUBJECT_RE.test(String(subject || '')) || !(cost > 0)) return;
-        const nano = BigInt(Math.ceil(cost * MARGIN * 1e9));
+        await addTaskSpendNano(jti, subject, service, BigInt(Math.ceil(cost * MARGIN * 1e9)));
+    }
+
+    async function addTaskSpendNano(jti, subject, service, nano) {
+        if (nano <= 0n) return;
         const now = new Date(clock.now()).toISOString();
         const ref = await taskRefOf(jti);
         await db.prepare(`INSERT INTO spend_task_spend (jti, subject, service, spent_nano, updated_at, task_ref) VALUES (?, ?, ?, ?, ?, ?)
@@ -214,7 +218,18 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
         return gone.length > 0;
     }
 
-    return { get, list, put, remove, taskSpent, addTaskSpend, daySpent, admit, settle, settleHeld, taskCapError, dayCapError };
+    /**
+     * One settled attempt of a capped physical run (server/budget/physical-attempts.js) the yes pays: its exact charge
+     * moves from the run's hold onto the task and day totals, in the attempt's own commit. What is counted stays the
+     * same while the run goes on, and the run's end then gives back only what is left of the hold (settle with 0).
+     */
+    async function spendFromHold(runId, jti, subject, service, nano) {
+        if (nano <= 0n) return;
+        await db.prepare('UPDATE spend_task_holds SET hold_nano = GREATEST(hold_nano - ?, 0) WHERE run_id = ?').run(String(nano), String(runId));
+        await addTaskSpendNano(jti, subject, service, nano);
+    }
+
+    return { get, list, put, remove, taskSpent, addTaskSpend, addTaskSpendNano, spendFromHold, daySpent, admit, settle, settleHeld, taskCapError, dayCapError };
 }
 
 module.exports = { createSpendConsents, SERVICES, NANO_PER_VIBE, DEFAULT_CAP_VIBES, MAX_CAP_VIBES, MAX_DAY_CAP_VIBES };
