@@ -17,6 +17,7 @@
  * Every create, cancel and retry writes an audit row. Output is attributable to workflow + version
  * + template version + route version + provider/model + run id — never to a person.
  */
+const { whileResting } = require('./resting-retry');
 const { shadowWorkflowMatches } = require('./budget/shadow-lineage');
 const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
@@ -1705,7 +1706,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 const answered = batchAnswer.output || { text: '' };
                 r = { output: batchAnswer.incomplete ? { ...answered, incomplete: true, stop_reason: String(batchAnswer.stopReason || 'the provider stopped before the answer was complete') } : answered, usage: batchAnswer.usage || { input: 0, output: 0, cached: 0, cache_write: 0 }, cost: Number(batchAnswer.cost) || 0, provider: batchAnswer.provider || null, model: batchAnswer.model || null, citations: [], explain: batchAnswer.explain || null, grounding: null, synthetic: false, fallbackUsed: false };
             }
-            if (!r) r = await engine.execute(wf, row, input, { effortPolicy: opts.effort_policy, signal: controller.signal, logRequest, debugRaw, inputHash: row.input_hash, preferences,
+            if (!r) r = await whileResting(() => engine.execute(wf, row, input, { effortPolicy: opts.effort_policy, signal: controller.signal, logRequest, debugRaw, inputHash: row.input_hash, preferences,
                 // A developer app's run (ADR-014): the provider pool excludes a person's byok key, and the run is
                 // limited to free and local capacity when it is a sandbox run or when no tier budget governs its
                 // project (AI_GOVERN_TIERS off): metered capacity is only ever spent under a project budget.
@@ -1752,7 +1753,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 ...(batchAnswer ? { batchAnswer } : {}),
                 // BA1: the class this run may wait in: the router picks the tier from it.
                 latencyClass: ctx.latencyClass || latency.DEFAULT,
-                ...(ctx.flexBudgetMs ? { flexBudgetMs: ctx.flexBudgetMs } : {}) });
+                ...(ctx.flexBudgetMs ? { flexBudgetMs: ctx.flexBudgetMs } : {}) }), { workflow: wf.key, signal: controller.signal, wait: clock.sleep });
             // The Exchange remake: an uncensored answer is labelled in the run's own output, whatever its shape, so
             // every surface that reads it (the API routes, the console, a product) shows what produced it.
             if (r.output && r.label) {
@@ -2234,6 +2235,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
         const task = row.task_key || opts.task_choice?.task?.name;
         return await create({
+            idempotency_key: `retry:${id}`, version: row.workflow_version,
             workflow: row.workflow_key, input: parseJson(row.input, {}), target: parseJson(row.target, null) || undefined,
             attribution: parseJson(row.attribution, null) || undefined, on_behalf_of: parseJson(row.on_behalf_of, null) || undefined,
             route: opts.pinned_offer || undefined,
@@ -2404,19 +2406,20 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return await Promise.all(rows.map(async (r) => await gateRun(decode(r), viewer !== undefined ? viewer : rowMediaViewer(r))));
     }
 
-    // The columns a person's Action Center item and run receipt need. Input, its hash, the trace and the
-    // request/idempotency identifiers are deliberately absent: another person's input is never even read.
+    // The person's Action Center and receipt never receive raw input, trace or idempotency identifiers.
+    // The retained input hash is used internally to derive an opaque work identity.
     const PERSON_COLUMNS = `id, workflow_key, workflow_version, status, on_behalf_of, output, error_code, error_detail,
         provider_key, model_key, cost_usd, tokens_in, tokens_out, attempts, created_at, started_at, finished_at,
-        synthetic, cached_from, retry_of, citations_count`;
+        synthetic, cached_from, retry_of, citations_count, requester_type, requester_id, input_hash, target_key`;
 
     /**
      * A person's runs for the Action Center: on_behalf_of is that user. Everything still queued/running, then the
-     * terminal ones updated since `since`; newest updated first, at most limit (50 by the route).
+     * terminal ones updated since `since`; newest updated first, before the hub groups and counts them.
      */
     async function listOnBehalfOf(subject, { since = null, limit = 50, exceptWorkflows = [] } = {}) {
         const where = ["on_behalf_of IS NOT NULL", "on_behalf_of::jsonb->>'type' = 'user'", "on_behalf_of::jsonb->>'id' = ?"];
         const args = [subject];
+        where.push("NOT (requester_type = 'service' AND ((workflow_key = 'ai.speak' AND requester_id IN ('chat', 'network', 'svc:chat', 'svc:network')) OR (workflow_key = 'blog.draft_post' AND requester_id IN ('blog', 'svc:blog') AND COALESCE(COALESCE(input, '{}')::jsonb->>'tone', '') = 'Plain and specific. Say what changed and stop. First person plural.' AND COALESCE(COALESCE(input, '{}')::jsonb->>'audience', '') = 'OpenVibe members and contributors, many on a phone')))");
         const except = (Array.isArray(exceptWorkflows) ? exceptWorkflows : []).filter((k) => /^[a-z][a-z0-9_.-]{0,80}$/.test(k)).slice(0, 20);
         if (except.length) { where.push(`workflow_key NOT IN (${except.map(() => '?').join(', ')})`); args.push(...except); }
         if (since != null) {
@@ -2424,8 +2427,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             args.push(iso(since));
         }
         const rows = await db.prepare(`SELECT ${PERSON_COLUMNS} FROM runs WHERE ${where.join(' AND ')}
-            ORDER BY COALESCE(finished_at, started_at, created_at) DESC LIMIT ?`).all(...args, Math.min(50, Number(limit) || 50));
-        return rows.map((r) => stripProtectedOutput(decode(r)));
+            ORDER BY COALESCE(finished_at, started_at, created_at) DESC LIMIT ?`).all(...args, Math.min(1000, Number(limit) || 50));
+        return rows.map((r) => ({ ...stripProtectedOutput(decode(r)),
+            work_key: sha256(stableStringify([subject, r.workflow_key, r.target_key, r.input_hash || r.retry_of || r.id])),
+        }));
     }
 
     /** One run for its person's receipt page, without its input. The caller checks on_behalf_of. */

@@ -5,7 +5,7 @@
  *
  * A Network service token for audience openvibe.ai holding ai.actions.read names one person and gets the runs whose
  * on_behalf_of is that user, as common.action-list-result@1: everything queued/running, then done and failed runs from
- * the last 30 days, newest updated first, at most 50. Never a run made for anyone else; a person's token, a token
+ * the last seven days, newest updated first, at most 1000 before grouping. Never a run made for anyone else; a person's token, a token
  * without the capability and a subject that is not a usr_… id are refused.
  */
 const express = require('express');
@@ -28,7 +28,7 @@ function actionsRouter({ runs, registry, auth, log = console }) {
         try {
             const subject = String(req.query.subject || '').trim();
             if (!USER.test(subject)) throw new AiError(400, 'input.invalid', 'subject must be a usr_… subject id');
-            const list = await runs.listOnBehalfOf(subject, { since: Date.now() - 30 * DAY, limit: 50, exceptWorkflows: STEP_WORKFLOWS });
+            const list = await runs.listOnBehalfOf(subject, { since: Date.now() - 7 * DAY, limit: 1000, exceptWorkflows: STEP_WORKFLOWS });
             const workflows = new Map();
             const out = [];
             for (const run of list) {

@@ -25,7 +25,10 @@ const { nameRefusalReceipt } = require('../util');
 const gatewaySafe = (status) => (status === 502 || status === 504 ? 503 : status === 422 ? 400 : status);
 
 function openaiError(res, status, message, code, type) {
-    res.status(status).json({ error: { message: String(message || 'error').slice(0, 1000), type: type || (status === 401 || status === 403 ? 'authentication_error' : status === 429 ? 'rate_limit_error' : status === 402 ? 'insufficient_quota' : status >= 500 ? 'api_error' : 'invalid_request_error'), code: code || null, param: null } });
+    // The personal allowance is a UTC day (abuse/index.js); callers can stop asking until it resets.
+    const retryAt = code === 'ai.allowance_spent' ? new Date(new Date().setUTCHours(24, 0, 0, 0)).toISOString() : null;
+    if (retryAt) res.setHeader('Retry-After', String(Math.max(1, Math.ceil((Date.parse(retryAt) - Date.now()) / 1000))));
+    res.status(status).json({ ...(retryAt ? { retry_at: retryAt } : {}), error: { message: String(message || 'error').slice(0, 1000), type: type || (status === 401 || status === 403 ? 'authentication_error' : status === 429 ? 'rate_limit_error' : status === 402 ? 'insufficient_quota' : status >= 500 ? 'api_error' : 'invalid_request_error'), code: code || null, param: null } });
 }
 
 const MACHINE_VOICE = 'machine:';
