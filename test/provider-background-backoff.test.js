@@ -7,6 +7,11 @@ const t = suite('provider-background-backoff');
 const MINUTE = 60_000;
 const T0 = Date.now();
 const fakeJson = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
+const fakeAnswers = ids => new Response(ids.map(id => JSON.stringify({ custom_id: id, response: { status_code: 200, body: {
+    choices: [{ message: { role: 'assistant', content: 'answer for ' + id }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
+} }, error: null })).join('\n'), { status: 200, headers: { 'content-type': 'application/x-ndjson' } });
+
 
 t.test('backoff uses the requested pauses, reports once an hour, respects retry-after and resets', () => {
     let now = T0;
@@ -36,11 +41,18 @@ t.test('backoff uses the requested pauses, reports once an hour, respects retry-
     assert.ok(p.begin('closed')); assert.equal(p.failed('closed', {}), now + MINUTE); p.end('closed');
     assert.equal(retryAfterMs(new Date(now + 120_000).toUTCString(), Math.floor(now / 1000) * 1000), 120_000);
     assert.equal(retryAfterMs('invalid', now), 0);
+    assert.equal(retryAfterMs('999999999', now), 60 * MINUTE, 'absurd seconds cannot pause a worker for years');
+    assert.equal(retryAfterMs(new Date(now + 3 * 60 * MINUTE).toUTCString(), now), 60 * MINUTE, 'dates obey the same cap');
+    const capped = createBackgroundBackoff({ clock: { now: () => now }, random: () => 0, label: 'fixture', log: {} });
+    const end = capped.failed('closed', { retryAfter: '999999999' });
+    assert.equal(end, now + 60 * MINUTE);
+    now = end - 1; assert.equal(capped.due('closed'), false);
+    now++; assert.equal(capped.due('closed'), true, 'exactly one hour, not a permanent pause');
     const spread = createBackgroundBackoff({ clock: { now: () => now }, random: () => 1, label: 'fixture', log: {} });
     assert.equal(spread.failed('x', {}), now + 63_000);
 });
 
-t.test('synthetic batch refusal is paced, 429 respects Retry-After, and 400/404 are terminal', async () => {
+t.test('synthetic batch refusal is paced, 429 pauses both endpoints, and 400/404 are terminal only when sending', async () => {
     let now = T0;
     let status = 500;
     let retry = null;
@@ -48,6 +60,7 @@ t.test('synthetic batch refusal is paced, 429 respects Retry-After, and 400/404 
     let pollCalls = 0;
     let pollStatus = 200;
     let pollRetry = null;
+    let answerIds = [];
     const logLines = [];
     const fetchImpl = async (url, opts = {}) => {
         const u = new URL(url);
@@ -60,9 +73,10 @@ t.test('synthetic batch refusal is paced, 429 respects Retry-After, and 400/404 
         }
         if (u.pathname.endsWith('/batches/batch_fixture') && opts.method === 'GET') {
             pollCalls++;
-            return pollStatus === 200 ? fakeJson({ id: 'batch_fixture', status: 'in_progress' })
+            return pollStatus === 200 ? fakeJson({ id: 'batch_fixture', status: answerIds.length ? 'completed' : 'in_progress', output_file_id: answerIds.length ? 'answers_fixture' : null })
                 : fakeJson({}, pollStatus, pollRetry == null ? {} : { 'Retry-After': pollRetry });
         }
+        if (u.pathname.endsWith('/files/answers_fixture/content') && opts.method === 'GET') return fakeAnswers(answerIds);
         return fakeJson({}, 404);
     };
     const h = await boot({ clock: { now: () => now }, fetchImpl, env: { AI_BATCH_NATIVE_MAX_ITEMS: '1', AI_BATCH_NATIVE_MAX_AGE_MS: '60000' },
@@ -92,11 +106,17 @@ t.test('synthetic batch refusal is paced, 429 respects Retry-After, and 400/404 
         await h.batcher.submitOnce(); assert.equal(calls, 5);
         now += 179_000; await h.batcher.pollOnce(); assert.equal(pollCalls, 1);
         now += 1_001; pollStatus = 404; pollRetry = null; await h.batcher.pollOnce(); assert.equal(pollCalls, 2);
-        assert.equal((await h.db.prepare('SELECT status FROM batch_queue WHERE id = ?').get(first.id)).status, 'failed');
+        assert.deepEqual(await h.db.prepare('SELECT status, receipt FROM batch_queue WHERE id = ?').get(first.id),
+            { status: 'submitted', receipt: null }, 'a failed read cannot say a sent item failed');
+        now += 119_000; await h.batcher.pollOnce(); assert.equal(pollCalls, 2);
+        now += 7_001; pollStatus = 200; answerIds = [first.id];
+        assert.equal((await h.batcher.pollOnce()).status, 'completed'); assert.equal(pollCalls, 3);
+        assert.equal((await h.db.prepare('SELECT status FROM batch_queue WHERE id = ?').get(first.id)).status, 'succeeded');
         status = 200; retry = null; await h.batcher.submitOnce(); assert.equal(calls, 6);
-        now += 3600_000; await h.batcher.pollOnce(); assert.equal(pollCalls, 3);
-        assert.equal((await h.db.prepare('SELECT status FROM batch_queue WHERE id = ?').get(other.id)).status, 'failed');
-        await h.batcher.pollOnce(); assert.equal(pollCalls, 3);
+        answerIds = [other.id];
+        assert.equal((await h.batcher.pollOnce()).status, 'completed'); assert.equal(pollCalls, 4);
+        assert.equal((await h.db.prepare('SELECT status FROM batch_queue WHERE id = ?').get(other.id)).status, 'succeeded');
+        await h.batcher.pollOnce(); assert.equal(pollCalls, 4);
         for (const code of [404, 400]) {
             status = code;
             const item = await enqueue();
@@ -141,6 +161,75 @@ t.test('synthetic batch refusal is paced, 429 respects Retry-After, and 400/404 
         const finished = await h.db.prepare('SELECT status FROM batch_queue WHERE id = ?').get(interrupted.id);
         assert.equal(finished.status, 'failed', 'the saved rejection settles without a provider call');
         assert.equal(calls, before + 1);
+    } finally { await h.stop(); }
+});
+
+t.test('an accepted two-item batch survives a missing batch and then a missing answer file', async () => {
+    let now = T0;
+    let sends = 0, polls = 0, downloads = 0;
+    let pollStatus = 404, fileStatus = 404;
+    let ids = [];
+    const fetchImpl = async (url, opts = {}) => {
+        const u = new URL(url);
+        if (u.hostname !== 'batch.fixture.invalid') return fakeJson({}, 503);
+        if (u.pathname.endsWith('/files') && opts.method === 'POST') return fakeJson({ id: 'file_fixture' });
+        if (u.pathname.endsWith('/batches') && opts.method === 'POST') { sends++; return fakeJson({ id: 'batch_fixture' }); }
+        if (u.pathname.endsWith('/batches/batch_fixture') && opts.method === 'GET') {
+            polls++;
+            return pollStatus === 200 ? fakeJson({ status: 'completed', output_file_id: 'answers_fixture' }) : fakeJson({}, pollStatus);
+        }
+        if (u.pathname.endsWith('/files/answers_fixture/content') && opts.method === 'GET') {
+            downloads++;
+            return fileStatus === 200 ? fakeAnswers(ids) : fakeJson({}, fileStatus);
+        }
+        return fakeJson({}, 404);
+    };
+    const h = await boot({ clock: { now: () => now }, fetchImpl, env: { AI_BATCH_NATIVE_MAX_ITEMS: '2', AI_BATCH_NATIVE_MAX_AGE_MS: '60000' } });
+    try {
+        await trimProviders(h, ['shared', 'local', 'stub']);
+        await h.registry.upsertProvider({ key: 'shared', base_url: 'https://batch.fixture.invalid/v1', provider_access: 'OWN_DEPLOYMENT' }, { actor: 'test' });
+        await h.registry.upsertModel({ provider_key: 'shared', model_key: 'gpt-5-nano', type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2, source: 'urn:openvibe:ai:test', verified_at: '2026-01-01' } }, { actor: 'test' });
+        const enqueue = () => h.batcher.enqueue({ principal: { kind: 'service', sub: 'svc:test', subject: { type: 'service', id: 'test' }, onBehalfOf: null }, provider: 'shared', model: 'gpt-5-nano', prompt: 'synthetic' });
+        const items = [await enqueue(), await enqueue()]; ids = items.map(i => i.id);
+        await h.batcher.submitOnce(); assert.equal(sends, 1);
+        const retained = async () => {
+            const rows = await h.db.prepare('SELECT status, receipt FROM batch_queue WHERE job_id IS NOT NULL').all();
+            assert.equal(rows.length, 2); assert.ok(rows.every(r => r.status === 'submitted' && r.receipt == null), 'accepted items remain open, with no fabricated failure receipt');
+            const job = await h.db.prepare('SELECT status, provider_batch_id, claimed_by FROM provider_batches WHERE provider_batch_id IS NOT NULL').get();
+            assert.deepEqual(job, { status: 'submitted', provider_batch_id: 'batch_fixture', claimed_by: null });
+            for (const i of items) {
+                const r = await h.db.prepare('SELECT status, cost_usd FROM runs WHERE id = ?').get(i.runId);
+                assert.ok(!['succeeded', 'failed', 'cancelled'].includes(r.status), 'no terminal run result while answer unavailable');
+                assert.equal(Number(r.cost_usd || 0), 0);
+            }
+        };
+        await h.batcher.pollOnce(); assert.equal(polls, 1); assert.equal(downloads, 0); await retained();
+        now += 59_000; await h.batcher.pollOnce(); assert.equal(polls, 1);
+        now += 4_001; pollStatus = 200;
+        await h.batcher.pollOnce(); assert.equal(polls, 2); assert.equal(downloads, 1); await retained();
+        now += 119_000; await h.batcher.pollOnce(); assert.equal(polls, 2); assert.equal(downloads, 1);
+        now += 7_001; fileStatus = 200;
+        assert.equal((await h.batcher.pollOnce()).status, 'completed');
+        assert.deepEqual([sends, polls, downloads], [1, 3, 2]);
+        const snapshot = async () => {
+            const result = [];
+            for (const i of items) {
+                const row = await h.db.prepare('SELECT status, answer, receipt, cost_nano_usd FROM batch_queue WHERE id = ?').get(i.id);
+                const run = await h.db.prepare('SELECT status, output, cost_usd FROM runs WHERE id = ?').get(i.runId);
+                const receipts = await h.db.prepare('SELECT COUNT(*) AS n FROM ai_receipts WHERE run_id = ?').get(i.runId);
+                assert.equal(row.status, 'succeeded'); assert.equal(row.answer, 'answer for ' + i.id);
+                assert.equal(JSON.parse(row.receipt).ok, true);
+                assert.equal(run.status, 'succeeded'); assert.equal(JSON.parse(run.output).text, row.answer);
+                assert.ok(Number(row.cost_nano_usd) > 0); assert.equal(Number(run.cost_usd), Number(row.cost_nano_usd) / 1e9);
+                assert.equal(Number(receipts.n), 1, 'each accepted item has one actual completion receipt');
+                result.push({ row, run, receipts });
+            }
+            return result;
+        };
+        const finished = await snapshot();
+        now += 60 * MINUTE; await h.batcher.submitOnce(); await h.batcher.pollOnce();
+        assert.deepEqual([sends, polls, downloads], [1, 3, 2], 'neither item is sent, read or settled again');
+        assert.deepEqual(await snapshot(), finished);
     } finally { await h.stop(); }
 });
 

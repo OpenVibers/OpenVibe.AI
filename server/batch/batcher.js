@@ -121,7 +121,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         providerRetry.delete(provider);
         return false;
     }
-    const permanentlyRefused = (err) => [400, 404].includes(Number(err && err.upstreamStatus));
+    const submissionRefused = (err) => [400, 404].includes(Number(err && err.upstreamStatus));
     const refusal = (err) => ({ code: 'batch.provider_rejected', detail: `the provider refused the batch (HTTP ${Number(err.upstreamStatus)}); it will not be submitted again` });
     // Never log or store an upstream response body as the reason for these retry pauses.
     const safeReason = (err) => Number.isInteger(err && err.upstreamStatus)
@@ -430,10 +430,10 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         } catch (err) {
             noteRetryAfter(providerKey, err);
             submissions.failed(providerKey, err);
-            if (permanentlyRefused(err)) {
+            if (submissionRefused(err)) {
                 // A definite rejection is a failed answer, not a reason to send the same work
                 // again (or to route a refusal through a different provider).
-                await rejectBatch(jobId, 'submitting', 'queued', refusal(err));
+                await rejectSubmission(jobId, refusal(err));
             } else {
                 const failed = await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL
                     WHERE id = ? AND status = 'submitting' AND claimed_by = ?`)
@@ -498,22 +498,21 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         await db.prepare(`UPDATE batch_queue SET job_id = NULL, updated_at = ? WHERE job_id = ? AND status = 'queued'`).run(iso(), jobId);
     }
 
-    /** Record a definite provider rejection with an uncharged, replayable receipt. The
-     * batch and item states commit together, so a restart cannot requeue rejected items. */
-    async function rejectBatch(jobId, batchState, itemState, error) {
+    /** Only a definite rejection while submitting is an uncharged, replayable failure.
+     * A batch the provider already named is not eligible, even if a later read is refused.
+     * The batch and item states commit together, so a restart cannot requeue rejected items. */
+    async function rejectSubmission(jobId, error) {
         const receipt = JSON.stringify({ ok: false, error });
         const rows = await db.tx(async () => {
             const marked = await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL
-                WHERE id = ? AND status = ? AND claimed_by = ?`)
-                .run(error.code, error.detail, iso(), iso(), jobId, batchState, who);
+                WHERE id = ? AND status = 'submitting' AND claimed_by = ?`)
+                .run(error.code, error.detail, iso(), iso(), jobId, who);
             if (!marked.changes) return [];
-            if (itemState === 'queued') {
-                await db.prepare(`DELETE FROM batch_queue WHERE job_id = ? AND status = 'queued'
-                    AND run_id IN (SELECT id FROM runs WHERE status = 'cancelled')`).run(jobId);
-            }
+            await db.prepare(`DELETE FROM batch_queue WHERE job_id = ? AND status = 'queued'
+                AND run_id IN (SELECT id FROM runs WHERE status = 'cancelled')`).run(jobId);
             return db.prepare(`UPDATE batch_queue SET status = 'settling', receipt = COALESCE(receipt, ?),
-                claimed_by = NULL, claimed_until = ?, updated_at = ? WHERE job_id = ? AND status = ? RETURNING *`)
-                .all(receipt, iso(), iso(), jobId, itemState);
+                claimed_by = NULL, claimed_until = ?, updated_at = ? WHERE job_id = ? AND status = 'queued' RETURNING *`)
+                .all(receipt, iso(), iso(), jobId);
         });
         for (const item of rows || []) await settleItem(item, null);
     }
@@ -607,8 +606,10 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                 if (!err || !String(err.code || '').startsWith('batch.provider_')) throw err;
                 noteRetryAfter(job.provider, err);
                 polls.failed(job.provider, err);
-                if (permanentlyRefused(err)) await rejectBatch(job.id, 'submitted', 'submitted', refusal(err));
-                else await releaseJob(job);
+                // Status and answer-file reads can fail even after the provider accepted the
+                // batch. A 400/404 here tells us nothing definitive about its items or charges.
+                // Keep the accepted job and retry the read with backoff, never resubmit it.
+                await releaseJob(job);
                 return { error: String(err.code) };
             } finally {
                 polls.end(job.provider);

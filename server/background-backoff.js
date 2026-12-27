@@ -9,8 +9,11 @@ const PAUSES = [1, 2, 5, 15, 30, 60].map((n) => n * MINUTE);
 function retryAfterMs(header, now) {
     if (header == null || String(header).trim() === '') return 0;
     const raw = String(header).trim();
-    const ms = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - now;
-    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+    // The sender cannot turn a temporary refusal into an indefinite pause. Honor either
+    // representation, but never beyond a one-hour provider-requested wait.
+    if (/^\d+$/.test(raw)) return Math.min(HOUR, Number(raw) * 1000);
+    const ms = Date.parse(raw) - now;
+    return Number.isFinite(ms) && ms > 0 ? Math.min(HOUR, ms) : 0;
 }
 
 function createBackgroundBackoff({ clock = { now: () => Date.now() }, random = Math.random, log = console, label }) {
