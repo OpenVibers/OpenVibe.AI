@@ -57,18 +57,20 @@ async function teardownShared() {
 }
 async function sharedBoot({ bootImpl = bootWithSeam } = {}) {
     if (!H) {
-        let made = null, stub = null;
+        let made = null, stub = null, h = null;
         try {
             made = await startSeam();
             stub = await startNetworkStub();
             seam = made.seam; seamState = made.state; netStub = stub;
-            const h = await bootImpl({ AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: stub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' }, made.seam, { clock, log: sharedLog });
+            h = await bootImpl({ AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: stub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' }, made.seam, { clock, log: sharedLog });
             bootJobs = { ...h.config.memoryJobs };
             bootProviders = Object.fromEntries((await h.registry.listProviders()).map((p) => [p.key, p.metadata || {}]));
             H = h;
         } catch (err) {
-            // A boot that failed leaves nothing listening: the seam and the stub it started are closed here.
+            // A boot that failed, or one that started but whose snapshot failed, leaves nothing running: the boot is
+            // stopped and the seam and the stub it started are closed here; the first error is the one thrown.
             seam = null; seamState = null; netStub = null; bootJobs = null; bootProviders = null;
+            if (h) await Promise.resolve().then(() => h.stop()).catch(() => {});
             if (made) await made.seam.close().catch(() => {});
             if (stub) await stub.close().catch(() => {});
             throw err;
@@ -181,6 +183,33 @@ t.test('a failed shared boot closes the seam and the stub it started', async () 
     assert.equal(started.seam.server.listening, false, 'the seam of the failed boot is closed');
     await assert.rejects(fetch(`${started.stubUrl}/oauth/token`), 'the network stub of the failed boot is closed');
     assert.deepStrictEqual([H, seam, seamState, netStub, bootJobs, bootProviders], [null, null, null, null, null, null], 'nothing of the failed boot is kept');
+});
+
+t.test('a boot whose provider snapshot fails is stopped, and its seam and stub closed', async () => {
+    assert.equal(H, null, 'this case runs before the shared boot');
+    let started = null, stops = 0;
+    // A boot that came up (inert handles, nothing external) and then could not list its providers.
+    const fake = {
+        config: { memoryJobs: { enabled: false } },
+        registry: { listProviders: async () => { throw new Error('snapshot failed'); } },
+        stop: async () => { stops++; },
+    };
+    const upThenSnapshotFails = async (env, s) => { started = { seam: s, stubUrl: env.OV_NETWORK_INTERNAL_URL }; return fake; };
+    await assert.rejects(sharedBoot({ bootImpl: upThenSnapshotFails }), /snapshot failed/);
+    assert.ok(started, 'the boot was reached');
+    assert.equal(stops, 1, 'the boot that came up is stopped once');
+    assert.equal(started.seam.server.listening, false, 'the seam is closed');
+    await assert.rejects(fetch(`${started.stubUrl}/oauth/token`), 'the network stub is closed');
+    assert.deepStrictEqual([H, seam, seamState, netStub, bootJobs, bootProviders], [null, null, null, null, null, null], 'nothing of the failed boot is kept');
+
+    // A stop that fails as well still closes the seam and the stub, and the snapshot's error is the one thrown.
+    started = null;
+    const stopFails = { ...fake, stop: async () => { stops++; throw new Error('stop failed'); } };
+    await assert.rejects(sharedBoot({ bootImpl: async (env, s) => { started = { seam: s, stubUrl: env.OV_NETWORK_INTERNAL_URL }; return stopFails; } }), /snapshot failed/);
+    assert.equal(stops, 2, 'the second boot is stopped once too');
+    assert.equal(started.seam.server.listening, false, 'the seam is closed after a failed stop');
+    await assert.rejects(fetch(`${started.stubUrl}/oauth/token`), 'the network stub is closed after a failed stop');
+    assert.equal(H, null);
 });
 
 t.test('two paraphrases become one item with two sources, and the split puts them apart again', async () => {
@@ -315,7 +344,7 @@ t.test('the profile is built from at most 60 notes, cached by items_hash, once a
         const prompt = seamState.chatBodies[0].messages.map((m) => m.content).join('\n');
         const notes = prompt.split('\n').filter((l) => l.startsWith('- ('));
         assert.equal(notes.length, PROFILE_ITEMS, `at most 60 notes go to the cheap tier: ${notes.length}`);
-        assert.ok(prompt.includes('profile note 0') === false || true);
+        assert.ok(!notes.some((l) => l.endsWith(') profile note 0')), 'the oldest note, the sixty-first, stays out of the prompt');
         assert.ok(notes[0].includes('profile note 60'), 'the newest notes come first');
 
         // The cache key is the hash of the item MACs of those notes.
