@@ -290,7 +290,9 @@ t.test('large-selected-provider-first-later-search-ties (database): a 50-row pag
         // the most rows of any kind (the provider list and the per-provider counts are small).
         let modelRows = 0;
         let anyRows = 0;
+        let pageStatement = null;
         db.query = async function spied(...args) {
+            if (!pageStatement && /pending_n/.test(String(args[0]))) pageStatement = args;
             const r = await query.apply(this, args);
             const rows = (r && r.rows) || [];
             anyRows = Math.max(anyRows, rows.length);
@@ -341,6 +343,15 @@ t.test('large-selected-provider-first-later-search-ties (database): a 50-row pag
         assert.deepStrictEqual(search.slice(0, 3).flatMap(keys), matching.map((r) => r.key));
         assert.strictEqual(keys(search[0])[0], 'm-11995', 'the waiting one leads the search too');
         assert.deepStrictEqual(keys(search[3]), keys(search[2]), 'a page past the end is the last page');
+
+        // Each step of the rank (the metadata, the owner's prices, their number text, the trimmed text) is worked out
+        // once per row: the planner must not copy one step's whole expression into every place the next reads it. Copied,
+        // the price's array chain (one recursive CTE per price) was planned 50 times, the page's plan cost passed two
+        // million on these 12,000 rows, and PostgreSQL's JIT compile of it took the page past its 15 s limit (500).
+        assert.ok(pageStatement, 'the page statement was seen');
+        const plan = await query.call(db, `EXPLAIN ${pageStatement[0]}`, pageStatement[1]);
+        const chains = ((plan && plan.rows) || []).filter((r) => /WorkTable Scan/.test(Object.values(r)[0])).length;
+        assert.strictEqual(chains, 2, `the array chain is planned once per price, not once per place that reads it (${chains})`);
     } finally {
         db.query = query;
         await h.stop();
