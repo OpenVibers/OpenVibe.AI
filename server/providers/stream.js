@@ -12,21 +12,31 @@
  */
 
 async function* sseEvents(body) {
+    for await (const frame of sseFrames(body)) if (frame.data !== null) yield frame.data;
+}
+
+// Framing reference: rexxars/eventsource-parser (MIT), f46b5575f72682527ed936763983bdda0e1283f5.
+// SSE allows LF, CR and CRLF; a CR ends the line now, even when its LF arrives in the next byte chunk.
+async function* sseLines(body) {
     const dec = new TextDecoder();
     let buf = '';
+    let skipLF = false;
     for await (const part of body) {
         buf += dec.decode(part, { stream: true });
+        if (skipLF && buf.length) {
+            if (buf[0] === '\n') buf = buf.slice(1);
+            skipLF = false;
+        }
         let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-            const line = buf.slice(0, i).replace(/\r$/, '');
+        while ((i = buf.search(/[\r\n]/)) >= 0) {
+            const line = buf.slice(0, i);
+            const cr = buf[i] === '\r';
             buf = buf.slice(i + 1);
-            if (!line.startsWith('data:')) continue;
-            const data = line.slice(5).trim();
-            if (data === '[DONE]') return;
-            if (!data) continue;
-            let obj;
-            try { obj = JSON.parse(data); } catch { continue; }
-            yield obj;
+            if (cr) {
+                if (buf[0] === '\n') buf = buf.slice(1);
+                else if (!buf.length) skipLF = true;
+            }
+            yield line;
         }
     }
 }
@@ -41,8 +51,6 @@ async function* sseEvents(body) {
  * sends only `data:` (some Anthropic-compatible endpoints) is named by the data object's own `type`.
  */
 async function* sseFrames(body) {
-    const dec = new TextDecoder();
-    let buf = '';
     let event = null;
     let data = [];
     const flush = () => {
@@ -53,24 +61,18 @@ async function* sseFrames(body) {
         data = [];
         return raw === '[DONE]' ? null : out;
     };
-    for await (const part of body) {
-        buf += dec.decode(part, { stream: true });
-        let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-            const line = buf.slice(0, i).replace(/\r$/, '');
-            buf = buf.slice(i + 1);
-            if (line === '') {
-                const frame = flush();
-                if (frame === null) return;
-                if (frame.event || frame.data) yield frame;
-                continue;
-            }
-            if (line.startsWith('event:')) event = line.slice(6).trim();
-            else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+    for await (const line of sseLines(body)) {
+        if (line === '') {
+            const frame = flush();
+            if (frame === null) return;
+            if (frame.event || frame.data !== null) yield frame;
+            continue;
         }
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
     }
-    const last = flush();
-    if (last && (last.event || last.data)) yield last;
+    // A frame is dispatched only by its blank line: one still open when the stream ends was never committed, even when
+    // its data lines are complete JSON, so it is dropped (as the SSE spec and eventsource-parser do).
 }
 
 function createAccumulator() {
