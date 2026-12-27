@@ -2302,8 +2302,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             return created;
         }
         const task = row.task_key || opts.task_choice?.task?.name;
+        // Two taps are one retry: the key counts the retries that ended, so a tap while one is on its way gets that one, and a
+        // tap after it failed starts another. It runs on the workflow as it is now, like any new run.
+        const ended = await db.prepare("SELECT COUNT(*) AS n FROM runs WHERE retry_of = ? AND status IN ('succeeded', 'failed', 'cancelled', 'cached')").get(id);
         return await create({
-            idempotency_key: `retry:${id}`, version: row.workflow_version,
+            idempotency_key: `retry:${id}:${Number(ended.n)}`,
             workflow: row.workflow_key, input: parseJson(row.input, {}), target: parseJson(row.target, null) || undefined,
             attribution: parseJson(row.attribution, null) || undefined, on_behalf_of: parseJson(row.on_behalf_of, null) || undefined,
             route: opts.pinned_offer || undefined,

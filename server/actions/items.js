@@ -57,7 +57,7 @@ function runPage(id) {
     return `${PUBLIC_ORIGIN}/runs/${encodeURIComponent(id)}`;
 }
 
-const ERROR_WORDS = require('openvibe-contracts/manifests/ai-run-error-codes.v1.json').codes;
+const { ERROR_WORDS } = require('./error-words');
 function safeError(error) {
     const code = String(error && error.code || 'unknown').slice(0, 80);
     const { words, next, action } = ERROR_WORDS[code] || ERROR_WORDS.unknown;
