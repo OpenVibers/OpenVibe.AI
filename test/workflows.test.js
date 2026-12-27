@@ -5,6 +5,12 @@
 
 const assert = require('assert');
 const nodeHttp = require('http');
+// Repair workflows read current sources; keep their source read in this process's controlled web.
+const guarded = require('../server/providers/guarded-fetch');
+const originalFetch = guarded.guardedFetch;
+guarded.guardedFetch = (url, options) => url === 'https://publication.fixture.invalid/source'
+    ? Promise.resolve(new Response('A controlled source explains the example and its background in enough detail for a complete cited paragraph. ', { headers: { 'content-type': 'text/plain' } }))
+    : originalFetch(url, options);
 const { boot, request, token, suite, ALL } = require('./helpers');
 const schemas = require('../server/schemas');
 const { KIND_TO_WORKFLOW } = require('../server/workflows/live');
@@ -85,6 +91,10 @@ const EXAMPLES = {
     'chat.persona.image': { prompt: 'A small square avatar for a chat called Keyboard Scout about mechanical keyboards: one bold keyboard, flat vector, no text.', size: '256x256', n: 1 },
     'tools.describe': { tool: 'img.convert', sources: [{ source_type: 'tools.tool', title: 'img.convert descriptor', content: '{"id":"img.convert","inputs":["file","format"]}' }] },
 };
+for (const key of ['publishing.repair_cited', 'news.repair_brief']) EXAMPLES[key] = {
+    title: 'Example', paragraphs: [{ text: 'An incomplete example.', citations: [0] }], reason: 'Complete the explanation.',
+    sources: [{ source_type: 'wiki', title: 'Example source', url: 'https://publication.fixture.invalid/source', content: 'A stale excerpt.' }],
+};
 for (const k of new Set(Object.values(KIND_TO_WORKFLOW).concat('live.complete'))) EXAMPLES[k] = PASS;
 // Moved from passthrough to a versioned template (WS-O task 2): structured input.
 EXAMPLES['live.viewers.plan'] = { stable: 'Stream: Rust night by ann. Roster: goosebot (a goose who loves croutons), bytebot (a pedantic compiler).', volatile: 'Transcript [1:34] it compiles!\nChat: bob: LETS GO', max_lines: 2, temperature: 0.9 };
@@ -151,7 +161,7 @@ t.test('boot seeds every required workflow key', async () => {
     // AI_IMAGE_MODEL seeds default.image, so ai.image runs end to end on the stub's PNG like every other workflow.
     h = await boot({ env: { OV_MEDIA_INTERNAL_URL: mediaBase, AI_IMAGE_MODEL: 'gpt-image-1', AI_VIDEO_ANALYSIS_DIR: require('path').join(require('os').tmpdir(), 'ov-ai-video-workflows'), AI_VIDEO_ANALYSIS_DISK_RESERVE_BYTES: '0' } });
     const keys = (await h.registry.listWorkflows()).map(w => w.key);
-    for (const k of ['content.wiki', 'wiki.generate_space', 'wiki.generate_page', 'blog.draft_post', 'blog.write_digest', 'blog.write_satire', 'news.summarize_story', 'news.compare_perspectives', 'news.review_brief', 'publishing.review_cited', 'reviews.summarize_entity', 'deals.enrich_deal',
+    for (const k of ['content.wiki', 'wiki.generate_space', 'wiki.generate_page', 'blog.draft_post', 'blog.write_digest', 'blog.write_satire', 'news.summarize_story', 'news.compare_perspectives', 'news.review_brief', 'publishing.review_cited', 'publishing.repair_cited', 'news.repair_brief', 'reviews.summarize_entity', 'deals.enrich_deal',
         'coupons.extract_coupon', 'trade.summarize_market_context', 'trade.summarize_person', 'codes.generate_docs', 'games.generate_lore', 'moderation.classify', 'tools.describe', 'food.suggest_recipes', 'food.read_pantry_photo', 'pics.describe_image', 'rent.screen_listing', 'chat.member.reply', 'chat.member.turn', 'chat.vibe.listen', 'chat.persona.image',
         'live.translate', 'live.stream.describe_frame', 'live.stream.summarize', 'live.viewers.reply', 'live.chat.insight', 'live.hero.slogans', 'live.stream.recap', 'network.site_copy', 'network.guest_answer', 'network.term_discovery']) {
         assert.ok(keys.includes(k), `missing ${k}`);

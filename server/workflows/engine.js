@@ -38,6 +38,7 @@ const { SCENE_HOOK } = require('./scene-tags');
 const modelCatalog = require('../providers/model-catalog');
 const { buildBody, buildCompleteBody } = require('../providers/openai');
 const { PROVIDERS: ENGINES } = require('../research');
+const publicationCheck = require('./automatic-publication');
 const fileInputs = require('../file-inputs');
 const filesOut = require('../artifacts');
 const { isBlogDraft } = require('../choices/draft-policy');
@@ -252,6 +253,11 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
                 try { schemas.assertSchema(jsonSchema, 'schema'); } catch (e) { throw new AiError(422, 'input.invalid', e.message); }
             }
         }
+        if (publicationCheck.isAutomatic(wf, input) && jsonSchema) {
+            jsonSchema = structuredClone(jsonSchema);
+            delete jsonSchema.properties.automatic_check;
+            jsonSchema.required = [...new Set([...(jsonSchema.required || []), 'checks'])].filter((k) => k !== 'automatic_check');
+        }
         const image = step.image && input[step.image] ? await fetcher.loadImage({ ...input[step.image], max_width: input[step.image].max_width || step.image_max_width || 1024 }, { signal: ctx.signal }) : null;
         const p = { ...(route.options || {}), ...(step.params || {}), ...(prep.params || {}) };
         const req = {
@@ -271,15 +277,18 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
     }
 
     async function llmStep(step, input, wf, run, ctx) {
+        const automatic = publicationCheck.isAutomatic(wf, input);
+        if (automatic || ['publishing.repair_cited', 'news.repair_brief'].includes(wf.key)) input = await publicationCheck.readSources(input, { signal: ctx.signal, now: () => clock.now(), requireWriter: automatic });
         const p = await prepareLlm(step, input, wf, run, ctx);
         if (p.output !== undefined) return { output: p.output, noProvider: true, template: p.template };
         const { template, prep, system, user, route, jsonSchema, image, req } = p;
         // BA3: the answer came from the provider's own batch API. The step shapes it as it shapes a live
         // answer (JSON parse, postprocess, citations); no provider is called again.
         const batch = batchAnswerFor(ctx, 'llm');
+        if (automatic && batch) throw new AiError(422, 'publication.live_reader_required', 'Automatic checks require a current source read and a live independent reader.');
         const exec = batch
             ? batchExec(batch, { text: batch.output?.text, incomplete: batch.incomplete })
-            : await pool.execute(route, step.operation || 'chat', req, { ...ctx, routeKey: route.key, routeVersion: route.version, promptHash: sha256({ s: system, u: user, i: image ? image.base64.length : 0 }) });
+            : await pool.execute(route, step.operation || 'chat', req, { ...ctx, ...(automatic ? { excludeModels: [input.writer_model] } : {}), routeKey: route.key, routeVersion: route.version, promptHash: sha256({ s: system, u: user, i: image ? image.base64.length : 0 }) });
         // A resumed step has no live pool call to log. Its provider has already charged the batch rate,
         // even if the workflow now rejects the answer.
         if (batch && ctx.logRequest) {
@@ -307,6 +316,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             output = step.output === 'json' ? r.json : (r.text ? { text: r.text } : null);
         }
         if (output == null) throw new AiError(502, 'output.empty', 'the provider answered, but not with anything usable');
+        if (automatic) output = publicationCheck.finish(output, input, exec, () => clock.now());
         return { output, exec, template, route, jsonSchema };
     }
 

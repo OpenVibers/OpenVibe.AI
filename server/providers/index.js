@@ -2423,9 +2423,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // again: the request goes to another eligible offer or fails with provider.no_other_offer before anything is
         // spent. A named key or a task choice is a single writer, so it has no other one.
         const excluded = new Set(Array.isArray(ctx.excludeOffers) ? ctx.excludeOffers.map(String).filter((x) => x.includes(':')) : []);
-        const isExcluded = (provider, ...models) => excluded.size > 0 && (excluded.has(`${provider}:`) || models.some((m) => m && excluded.has(`${provider}:${m}`)));
+        const modelKey = require('../workflows/automatic-publication').modelKey;
+        const excludedModels = new Set((ctx.excludeModels || []).map(modelKey).filter(Boolean));
+        const isExcluded = (provider, ...models) => models.some((m) => excludedModels.has(modelKey(m)))
+            || (excluded.size > 0 && (excluded.has(`${provider}:`) || models.some((m) => m && excluded.has(`${provider}:${m}`))));
         const noOtherOffer = (extra) => new AiError(503, 'provider.no_other_offer', 'no other eligible offer can answer this request', extra);
-        if (excluded.size && !ctx.planOnly && (ctx.credential || (ctx.taskChoice && !ctx.routePin))) throw noOtherOffer();
+        if ((excluded.size || excludedModels.size) && !ctx.planOnly && (ctx.credential || (ctx.taskChoice && !ctx.routePin))) throw noOtherOffer();
         let excludedSkipped = 0;
         // A caller that owns its own retry (Standard Search's answer) may ask for one provider call (ctx.singleAttempt: no
         // provider retry, no fallback offer, no second key). An offer its spend cap skips (ctx.onRoute,
@@ -2577,7 +2580,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // rules must use the catalog path so those rules are checked before any offer is called.
         const communityPresetSafe = !ctx.presetPolicy || Object.keys(ctx.presetPolicy).every((key) => key === 'community');
         if (!ctx.compatRouting && community && ctx.communityOptIn && communityPresetSafe && !ctx.credential && !ctx.byok && !ctx.exact && !ctx.routePin
-            && !excluded.size && !singleAttempt) {
+            && !excluded.size && !excludedModels.size && !singleAttempt) {
             // Community capacity is a free-tier source only when the allowlist names it: without that, the
             // ordinary network answers and the skip is named in the explain, never silently used.
             if (freeSources && !allowsCommunity(freeSources)) {

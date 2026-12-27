@@ -41,6 +41,17 @@ function fixture({ answeredAs = (m) => m, failing = [] } = {}) {
 (async () => {
     {
         const f = fixture();
+        const out = await f.run({ excludeModels: ['vendor/FIRST-MODEL'] });
+        assert.equal(out.provider, 'second', 'the writer model is excluded irrespective of provider prefix or case');
+        assert.equal(f.calls.get('first') || 0, 0);
+        const blocked = fixture();
+        const err = await blocked.run({ excludeModels: ['first-model', 'second-model'] }).then(() => null, (e) => e);
+        assert.equal(err && err.code, 'provider.no_other_offer');
+        assert.equal(blocked.calls.size, 0, 'no alternate model means no self-review or provider spend');
+        console.log('  ✓ automatic publication selects a different model or fails closed');
+    }
+    {
+        const f = fixture();
         assert.equal((await f.run()).provider, 'first', 'without exclusion the first offer answers');
     }
     {
