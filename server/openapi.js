@@ -180,6 +180,21 @@ const aiCompany = {
         policy_url: nullable('string', { format: 'uri' }), checked_on: nullable('string', { format: 'date' }),
     },
 };
+route('get', '/work-day', {
+    operationId: 'getWorkDay', summary: 'What AI did for OpenVibe in the last 24 completed hours, as counts', tags: ['creations'], security: [],
+    description: 'Public, cached for five minutes and open to every origin. Finished runs of the sites\' own work, by workflow and by hour (UTC): no person, prompt, answer, model or cost. What a person asks for themselves is in no number here. A workflow with one to four runs has n: null and is not in the total.',
+    responses: {
+        200: json('The counts', {
+            type: 'object', additionalProperties: false, required: ['as_of', 'from', 'hours', 'total', 'work', 'by_hour'],
+            properties: {
+                as_of: str({ format: 'date-time' }), from: str({ format: 'date-time' }), hours: integer({ minimum: 24, maximum: 24 }), total: integer({ minimum: 0 }),
+                work: arrayOf({ type: 'object', additionalProperties: false, required: ['workflow', 'n'], properties: { workflow: str(), n: { type: ['integer', 'null'], minimum: 5 } } }),
+                by_hour: arrayOf({ type: 'object', additionalProperties: false, required: ['hour', 'n'], properties: { hour: str({ format: 'date-time' }), n: integer({ minimum: 0 }) } }),
+            },
+        }),
+        ...errors([429, 503]),
+    },
+});
 route('get', '/ai-companies', {
     operationId: 'listAiCompanies', summary: 'The AI companies OpenVibe sends work to now, and what each does with it', tags: ['privacy'], security: [],
     description: 'Public, cached for five minutes and open to every origin. One entry per company the router may send work to right now (switched on, with its key present), and Google whenever POST /api/v1/decisions can call its Decisions API: its name, what it is used for and which models, whether it keeps what it is sent and for how long, whether it trains on it, each fact with the page it was read from, its policy link and the day it was checked. A fact nobody recorded is "unknown". No key, price, spend or internal name is in it. A failed read answers 503, never an empty list.',
@@ -248,8 +263,8 @@ route('post', '/tasks', {
     responses: { 200: json('The registered task', { type: 'object', required: ['task'], properties: { task: ref('Task') } }), 422: problem, ...errors([400, 401, 403]) },
 });
 route('get', '/choices', {
-    operationId: 'getChoice', summary: 'The resolved model for a task, and the options to choose from', tags: ['choices'], security: [],
-    description: 'The person\'s own token is optional: with none, the signed-out default resolves. Returns the choice, why that step picked it (run, saved, kind, owner, category, builtin), the owner\'s recommendation and the options grouped by source (openvibe, keys, machines). Price is an estimate for one run; a missing measurement stays null, never zero.',
+    operationId: 'getChoice', summary: 'The resolved selection for a task and the options to choose from', tags: ['choices'], security: [],
+    description: 'The person\'s own token is optional: with none, the signed-out default resolves. Use picked for the selection, why for its source (run, saved, kind, owner, category, builtin), and recommended_pick for the recommendation. choice and recommended carry the same selections (Auto stays openvibe/auto); a catalogue example for Auto or Cheapest is only in catalog_estimate. Only run.answered tells you what answered. Options are grouped by source (openvibe, keys, machines); an unknown price stays null.',
     parameters: [query('task', str({ pattern: '^[a-z][a-z0-9_-]*\\.[a-z0-9_.-]{1,100}$' }), 'The task (design.icon). Omitted, the route answers 404.')],
     responses: { 200: json('The resolved choice and the options', ref('ChoiceView')), 401: problem, 404: problem, 422: problem, ...errors([429]) },
 });
@@ -507,9 +522,9 @@ route('get', '/runs/{id}', {
 });
 route('post', '/runs/{id}/cancel', {
     operationId: 'cancelRun', summary: 'Cancel a queued or running run (owner)', tags: ['runs'], security: SERVICE,
-    description: 'ai.run.create.',
+    description: 'ai.run.create. A batch-class run is cancelled, and error.detail says plainly whether its work was already sent: one not yet sent to the provider is never sent and not charged; one being sent or already sent to the provider\'s batch stays cancelled, and an answer the provider returns for it is charged. When the service cannot tell which it is, the answer is 503 run.cancel_unavailable and nothing is cancelled.',
     parameters: [path('id', str())],
-    responses: { 200: json('The run', { type: 'object', required: ['run'], properties: { run: ref('Run') } }), ...errors([401, 403, 404, 409, 429]) },
+    responses: { 200: json('The run', { type: 'object', required: ['run'], properties: { run: ref('Run') } }), ...errors([401, 403, 404, 409, 429, 503]) },
 });
 route('post', '/runs/{id}/retry', {
     operationId: 'retryRun', summary: 'Retry a failed run as a new run (owner)', tags: ['runs'], security: SERVICE,
@@ -965,6 +980,8 @@ route('get', '/exchange/endpoints', {
         monthly_cap_nano: nullable('string', { description: 'The owner\'s monthly GPU cap in nano-USD, or null when none is set (then nothing is rented)' }),
         marketplace: nullable('string'),
         idle_minutes: integer(), max_idle_minutes: integer(), max_runtime_minutes: integer(),
+        markup_percent: integer({ description: 'OpenVibe\'s margin on the GPU\'s cost: the owner\'s setting, never above the ai.gpu margin in Billing\'s price book' }),
+        markup_checked: { type: 'boolean', description: 'false when no Billing is set up or its price book could not be read, so markup_percent is the setting unchecked' },
         public_base: str(),
         models: arrayOf({ type: 'object', properties: { key: str(), display_name: str(), context_window: integer(), vram_mb: integer(), gpu_names: arrayOf(str()) } }),
     } }) },
@@ -1432,7 +1449,13 @@ function openapi() {
                     tasks: arrayOf(str()),
                 } },
                 ChoiceView: { type: 'object', required: ['task', 'choice', 'why', 'options'], properties: {
-                    task: ref('Task'), choice: ref('Choice'), recommended: ref('Choice'),
+                    task: ref('Task'), picked: ref('Choice'), recommended_pick: ref('Choice'),
+                    choice: ref('Choice'), recommended: ref('Choice'),
+                    catalog_estimate: nullable('object', {
+                        description: 'Lowest priced standard managed catalogue example for Auto or Cheapest: one picture for images, 1,000 input and 1,000 output tokens for text, code and vision. Not a quote, cap or routing prediction. Null for search, fixed selections or no known price.',
+                        required: ['basis', 'model', 'price_estimate_usd'],
+                        properties: { basis: str({ enum: ['lowest_priced_standard_offer'] }), model: str(), price_estimate_usd: { type: 'number' } },
+                    }),
                     why: str({ enum: ['run', 'saved', 'kind', 'owner', 'category', 'builtin'], description: 'which resolution step picked the choice' }),
                     quality: taskQuality, category_source: nullable('string', { enum: ['measurement', 'owner', null] }),
                     options: { type: 'object', properties: { openvibe: arrayOf(ref('ChoiceOption')), keys: arrayOf(ref('ChoiceOption')), machines: arrayOf(ref('ChoiceOption')) } },
@@ -1440,7 +1463,7 @@ function openapi() {
                 } },
                 ChoiceOption: { type: 'object', required: ['model', 'source', 'name'], properties: {
                     model: str(), source: str({ enum: ['openvibe', 'keys', 'machines'] }), name: str(), maker: nullable('string'),
-                    price_estimate_usd: nullable('number', { description: 'an estimate for one run (1,000 input and 1,000 output tokens); null when no price was measured' }),
+                    price_estimate_usd: nullable('number', { description: 'an estimate for one picture (image tasks) or 1,000 input and 1,000 output tokens (text, code and vision); null without a known price' }),
                     speed_ms: nullable('number'), quality: nullable('number'), adult: { type: 'boolean' }, machine: str(), machine_name: str(),
                 } },
                 WorkflowRef: { type: 'object', required: ['key', 'version'], properties: { key: str(), version: integer() } },

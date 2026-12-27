@@ -53,7 +53,7 @@ t.test('quote only is the switch in force: saving it on a fresh install stops re
         assert.strictEqual(saved.quote_only, true);
         assert.strictEqual(h.settings.gpus.values().dry_run, true, 'the owner asked for quotes only: the provisioner switch is on');
         assert.strictEqual(h.gpus.config().dry_run, true);
-        assert.strictEqual(h.ownEndpoints.status().quote_only, true, 'the public status agrees');
+        assert.strictEqual((await h.ownEndpoints.status()).quote_only, true, 'the public status agrees');
         // The switch changed elsewhere (the config route): the policy shows the switch, not its own old copy.
         await store.apply({ dry_run: false }, { merge: true, actor: { type: 'user', id: owner }, reason: 'the test' });
         assert.strictEqual((await policy.read()).global.quote_only, false);

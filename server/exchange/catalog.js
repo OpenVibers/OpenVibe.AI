@@ -21,6 +21,7 @@ const { accountTraining } = require('../providers/account-training');
 const companyRules = require('../company-rules');
 const { allowsOffer } = require('../free-tier');
 const { offerStatus, pausedUntil, datedLimit } = require('../providers/failure');
+const { offerAccessOf } = require('../providers/model-catalog');
 
 const FAMILY_BY_PREFIX = [
     ['deepseek', 'DeepSeek'], ['qwen', 'Qwen'], ['qwq', 'Qwen'], ['kimi', 'Kimi'], ['moonshot', 'Kimi'],
@@ -70,6 +71,16 @@ function canonicalOf(row, provider) {
     if (key.includes('/')) return key;
     const family = familyFrom(key);
     return `${ORG_BY_FAMILY[family] || provider.key}/${key}`;
+}
+
+/**
+ * The id the catalogue lists a registry row under, and so the id a picker saves as a pin: the row's canonical
+ * under its real upstream (`openai/dall-e-3` for the pooled `shared` record behind OpenAI), never the router's
+ * internal key. A record whose upstream is unknown keeps its own key; the catalogue lists none of those.
+ */
+function publicIdOf(row, provider) {
+    const up = upstream.upstreamOf(provider);
+    return canonicalOf(row, up ? { key: up.key, display_name: up.name } : provider);
 }
 
 const slugOf = (canonical) => String(canonical)
@@ -181,8 +192,11 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
      * window: its name (24h, 7d, 30d, all), said in the answer. The week's own fields (requests_7d, cached_7d,
      *   cache_hit_share_7d) are there on the week only; every window has requests and cached.
      * kind: only models of this kind (chat, embedding, stt, image); null for every kind.
+     * imagePrices: internal model-sheet view, with the registry's per-picture card (never a token-rate proxy).
+     * offerVision: internal model-sheet view, with whether this exact deployment sees images. The group's
+     *   capabilities say only that some deployment does, so access and vision must be read on the same offer.
      */
-    async function models({ days = 7, kind = null, window = null } = {}) {
+    async function models({ days = 7, kind = null, window = null, imagePrices = false, offerVision = false } = {}) {
         const week = Number(days) === 7;
         const now = clock.now();
         const providers = await registry.listProviders();
@@ -271,7 +285,7 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
 
             // The catalog shows the real upstream, never the router's internal key ("shared").
             const shown = { key: up.key, display_name: up.name };
-            const canonical = canonicalOf(row, shown);
+            const canonical = publicIdOf(row, provider);
             const slug = slugOf(canonical);
             if (!slug) continue;
             const cards = await pool.rateCardsFor(provider.key, row.model_key);
@@ -294,7 +308,8 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
                 // The exact artifact id a caller may pin (`org/model[:quant]@revision`); null when nobody recorded one.
                 id: (row.metadata && typeof row.metadata.id === 'string') ? row.metadata.id : null,
                 trust: isCommunity(provider) ? 'community' : 'first-party',
-                access: provider.provider_access || 'UNVERIFIED',
+                // A gateway's model without its own access evidence is UNVERIFIED, whatever the gateway's agreement.
+                access: offerAccessOf(provider, row, now),
                 free: cards == null,
                 // What the free allowance and the anonymous Try it may use, distinct from `free` above (prepaid
                 // capacity with no per-token card): both its provider is a named AI_FREE_PROVIDERS source and its
@@ -345,6 +360,12 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
                 // model the provider had called gone answered again. null when none of that happened.
                 lifecycle: lifecycleOf(row),
             };
+            if (imagePrices && row.type === 'image') {
+                const raw = row.metadata?.price_per_image_usd;
+                const picturePrice = typeof raw === 'number' || (typeof raw === 'string' && raw.trim()) ? Number(raw) : NaN;
+                offer.price_per_image_usd = provider.kind === 'local' ? 0 : Number.isFinite(picturePrice) && picturePrice >= 0 ? picturePrice : null;
+            }
+            if (offerVision) offer.vision = capabilitiesOf(row).vision;
             if (!groups.has(slug)) {
                 groups.set(slug, {
                     slug, canonical,
@@ -394,10 +415,7 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
         }
 
         const daysByModel = await db.prepare("SELECT model_key,substr(created_at,1,10) AS activity_day,COUNT(*)::int requests FROM runs WHERE created_at >= ? AND synthetic=0 AND status='succeeded' GROUP BY model_key,substr(created_at,1,10)").all(new Date(now-7*86400000).toISOString());
-        const firstTokens = measured.latencies.map(r=>r.ttft_ms == null ? NaN : Number(r.ttft_ms)).filter(Number.isFinite).sort((a,b)=>a-b);
-        // Most calls are not streamed, so a first token is rarely recorded (2 of 49,525 receipts in a week on 11-14):
-        // the median reply, the whole answer's time on the same answered attempts, is the figure that is measured.
-        const replies = measured.latencies.map((r) => Number(r.latency_ms)).filter(Number.isFinite).sort((a, b) => a - b);
+        const times = require('./observed-hourly').catalogTimes(measured);
         // The evidence that each offer answers now: its successful, non-empty provider answers of the week, the last
         // 24 hours and the last hour (server/exchange/observed.js). Always the week's, whatever ?window= this read shows: "free right
         // now" is not a measured figure of the window, and an answer from last month is no evidence for now.
@@ -469,8 +487,7 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
         }
         return {
             generated_at: new Date(now).toISOString(),
-            median_ttft_ms: firstTokens.length >= 20 ? firstTokens[Math.floor(firstTokens.length/2)] : null,
-            median_reply_ms: replies.length >= 20 ? replies[Math.floor(replies.length / 2)] : null,
+            ...times,
             window_days: days,
             window: window || (week ? '7d' : `${days}d`),
             ...(kind ? { kind } : {}),
@@ -489,11 +506,11 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
         return all.models.find((m) => m.slug === String(slug || '').toLowerCase()) || null;
     }
 
-    return { models, model, policyOf, canonicalOf, slugOf };
+    return { models, model, policyOf, canonicalOf, publicIdOf, slugOf };
 }
 
 createCatalog.dayOf = dayOf;
 createCatalog.slugOf = slugOf;
 createCatalog.familyOf = familyOf;
 createCatalog.kindOf = kindOf;
-module.exports = { createCatalog, slugOf, canonicalOf, dayOf, kindOf, policyOf, shownPolicyOf, KINDS };
+module.exports = { createCatalog, slugOf, canonicalOf, publicIdOf, dayOf, kindOf, policyOf, shownPolicyOf, KINDS };

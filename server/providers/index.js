@@ -1441,8 +1441,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * AI Exchange D3: may the network route paid, managed work to this offer? With the catalog flag on, only an
      * owned deployment or an authorized wholesale agreement may be resold; UNVERIFIED (the default), RESTRICTED and
      * CUSTOMER_BYOK offers stay out of the pool. A person's own key and their own machine never pass through here.
+     * With `row` (the offer's model row, or null when the model has none) a gateway's model needs its own evidence
+     * (modelCatalog.offerAccessOf); without it the question is the provider's alone.
      */
-    function accessOffered(p, ctx) {
+    function accessOffered(p, ctx, row) {
         if (!(config.modelCatalog && config.modelCatalog.enabled)) return true;
         // OpenVibe's own services (Live's summaries, Chat, Media…) use a provider inside our products: integrated use,
         // not resale. The gate is for outside callers (a person, an app, an Exchange key). It applied to every route
@@ -1451,6 +1453,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // A person on Exchange's own search page, through their forwarded site session, is the same integrated use
         // (12-08): the gate means API access only (an Exchange key, an app, a person's own AI token).
         if (ctx && ctx.siteSession === true) return Boolean(p);
+        if (row !== undefined) return Boolean(p) && modelCatalog.managedOfferAllowed(p, row, clock.now());
         return Boolean(p) && modelCatalog.managedAccessAllowed(p);
     }
     /** Operations served only by registered models of one type (never a provider's default chat model). */
@@ -1545,6 +1548,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const row = model ? await registry.getModel(p.key, model) : null;
             if (!answersOperation(row, operation)) {
                 traitExcluded.push({ provider: p.key, model, eligible: false, excluded_reason: `a ${row.type} model does not answer ${operation}`, cost: null, latency: null });
+                return;
+            }
+            // A gateway's agreement is not every model's (plan 37): its model is resold only with its own evidence.
+            if (!accessOffered(p, ctx, row)) {
+                accessExcluded.push({ provider: p.key, model, eligible: false, excluded_reason: modelCatalog.accessReason(p, row, clock.now()), cost: null, latency: null });
                 return;
             }
             // A trait keeps the offer out of the call, not out of placement: it stays in the pool with its
@@ -1745,16 +1753,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const modelId = c.model || (p && p.default_model) || null;
             const why = await skipReason(p, entry && entry.adapter, features, modelId, { readOnly: Boolean(ctx.planOnly) });
             const offered = appOffered(ctx, p);
-            const access = accessOffered(p, ctx);
             const policyOk = p ? await policyAllows(registry, p, modelId, ctx.contentPolicy || 'standard') : false;
             const row = p && modelId ? await registry.getModel(p.key, modelId) : null;
+            const access = accessOffered(p, ctx, row);
             const excludedModel = isRoutingExcludedModel(modelId, row);
             const latencyOk = p ? traits.latencyAllows(p, row, (ctx.latencyClass && ['interactive', 'background', 'batch'].includes(ctx.latencyClass)) ? ctx.latencyClass : ((route.constraints && route.constraints.latency_class) || 'interactive'), 'standard', { allowLimitedInteractive, allowFlexInteractive }) : false;
             const privateOk = p ? !(!allowPrivateTraining && traits.isPrivateRequest(ctx) && traits.trainsOrRetains(p)) : false;
             const excluded = excludedModel ? 'model is explicitly excluded from routing'
                 : !policyOk ? 'content_policy'
                 : !offered ? (p && billingProfile(p) === 'byok' ? 'byok' : 'free_only')
-                : !access ? `provider_access ${modelCatalog.accessOf(p)}` : !latencyOk ? 'latency_class'
+                : !access ? modelCatalog.accessReason(p, row, clock.now()) : !latencyOk ? 'latency_class'
                 : !privateOk ? 'private_data_training' : why;
             explain.candidates.push({
                 provider: c.provider, model: modelId, eligible: !excludedModel && offered && access && policyOk && latencyOk && privateOk && !why,
@@ -2036,7 +2044,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (!p) return 'unknown_provider';
         if (!appOffered(ctx, p)) return 'app_provider_not_allowed';
         if (!offerPolicyAllows(p, row, ctx.contentPolicy || 'standard')) return 'content_policy';
-        if (!accessOffered(p, ctx)) return 'provider_access';
+        // The offer's own access: a gateway's model needs its own evidence (plan 37), as eligibleOffers says.
+        if (!accessOffered(p, ctx, row)) return 'provider_access';
         return recordSkipReason(p, row);
     }
 
@@ -2424,7 +2433,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const singleAttempt = ctx.singleAttempt === true;
         /** The stable id of an offer, 'provider:model' as the router lists it (never the name a provider answers with). */
         const offerOf = (provider, model) => `${provider}:${model || ''}`;
-        if (ctx.taskChoice && !ctx.routePin) return require('../choices/execute').executeChoice({ execute, registry, poolRates: rateCardsFor, maxAttempts: config.providerRetries + 1, route, operation, req, ctx });
+        if (ctx.taskChoice && !ctx.routePin) return require('../choices/execute').executeChoice({ execute, registry, poolRates: rateCardsFor, recordSkip: compatRecordSkip, maxAttempts: config.providerRetries + 1, route, operation, req, ctx });
         const contentPolicy = ctx.contentPolicy || 'standard';
         const refuseFloor = (r) => new AiError(403, 'policy.floor_refused', r.detail, { rule: r.rule, policy: contentPolicy });
         if (ctx.credential) {
@@ -2623,7 +2632,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const price = freeCeiling != null && !isFreeProvider(p) ? await priceFor(offer.provider, offer.model) : null;
                     if (price && Number(price.out) > freeCeiling) { why.push('over_price_ceiling'); freeCeilingSkipped = true; }
                     else {
-                        if (!accessOffered(p, ctx)) why.push(`provider_access ${modelCatalog.accessOf(p)}`);
+                        if (!accessOffered(p, ctx, row)) why.push(modelCatalog.accessReason(p, row, clock.now()));
                         const skip = await skipReason(p, entry && entry.adapter, features, offer.model, { readOnly: Boolean(ctx.planOnly) });
                         if (skip) why.push(skip);
                     }
@@ -3249,11 +3258,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     delete result.measuredUsage;
                     if (ctx.logRequest) ctx.logRequest({ ...base, ...earlier, status: 'error', latency_ms: 0, error: 'cut off before any answer; asked again with more room' });
                 };
+                // Each request to the local model is decided here, with no await before it is sent: the first is the
+                // claim's, a retry only while the caller's budget lasts (it may have run out during the wait before it).
+                // The adapter asks the same before it sends again on its own (a Link machine, then the host's server).
+                if (localTicket) {
+                    if (!localShare.send(localTicket)) break;
+                    callReq = { ...callReq, sendAgain: () => localShare.send(localTicket) };
+                }
                 try {
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
                     statFor(c.provider).calls += p.kind === 'stub' ? 0 : 1;   // stub counts its own calls
-                    localShare.dispatched(localTicket);   // a call is a request sent to the model, each retry its own
                     // BA1: a Flex attempt for a caller that waits gets only the part of the wait it may use, so a
                     // too-slow tier gives way to the standard one in time (ctx.flexBudgetMs, server/runs.js).
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
@@ -3414,7 +3429,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     }
                     // A person who waits is not kept on a model that just timed out: the next one answers instead of a retry.
                     if (err && err.code === 'provider.timeout' && (err.firstAnswerCut || await anotherCanAnswer(i))) break;
-                    // A retry on the local model is more of the caller's budget: not once it is spent.
+                    // A retry on the local model is more of the caller's budget: not once it is spent (and again before it is sent).
                     if (attempt < retries && !insufficientBalance(err) && retryable(err) && !(operation === 'image' && err.code === 'provider.timeout') && localShare.within(localTicket)) { attempt += 1; await sleep(config.retryDelayMs + Math.floor(Math.random() * Math.min(700, config.retryDelayMs)), ctx.signal).catch(() => {}); continue; }
                     break;
                 }
@@ -3483,7 +3498,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return a && typeof a.refuses === 'function' ? a.refuses(operation, req) || null : null;
     }
 
-    return { adapter, refuses, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot };
+    return { adapter, refuses, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot, localShareReport: localShare.report, flushLocalShare: localShare.flush };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };

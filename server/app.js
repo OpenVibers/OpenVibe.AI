@@ -26,6 +26,7 @@ const pkg = require('../package.json');
 
 const { adminRoutes } = require('openvibe-shared/config');
 const ownerInputs = require('./owner-inputs');
+const { readAccountCap } = require('./setup/account-caps');
 
 function createApp({ machines = null, choices = null, spendConsents = null, searchFetch = null, config, db, registry, pool, quotas, cache, runs, auth, keys, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, credentials = null, preferences = null, grants = null, vault = null, settings = null, benchEvents = null, runBudgets = null, memory = null, memoryImport = null, memoryServices = null, memorySharing = null, community = null, endpoints = null, webhooks = null, presets = null, receipts = null, balance = null, creditGrants = null, sessionCookies = null, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, modelDiscovery = null, ownEndpoints = null, refusal = null, willingness = null, abliterationTax = null, batches = null, share = null, deepDive = null, videoAnalysis = null, mediaStore = null, search = null, valkey = null, decisionModels = null }) {
     const app = express();
@@ -55,7 +56,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     const publicCorsPaths = new Set(['/stats', '/release.json']);
     // The creation catalogue is public data for every origin: an app or a page may read it without a
     // token, so it answers `*` rather than the exact-origin list above.
-    const openCorsPaths = new Set(['/api/v1/creations', '/api/v1/creations.md', '/api/v1/decisions/models', '/api/v1/ai-companies']);
+    const openCorsPaths = new Set(['/api/v1/creations', '/api/v1/creations.md', '/api/v1/decisions/models', '/api/v1/ai-companies', '/api/v1/work-day']);
     const corsOrigins = new Set((config.cors && config.cors.origins) || []);
     app.use((req, res, next) => {
         if (openCorsPaths.has(req.path)) {
@@ -142,6 +143,8 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // The AI companies OpenVibe sends work to now (server/companies.js): public, cached for five minutes, read by
     // Network's /privacy and the shared How it works page. No key, price, spend or internal name leaves it.
     app.get('/api/v1/ai-companies', require('./companies').companiesRoute({ registry, env, clock, log }));
+    // What AI did for OpenVibe in the last 24 completed hours, as counts (server/work-day.js; openvibe.network/ai draws it).
+    app.get('/api/v1/work-day', require('./work-day').workDayRoute({ db, clock, log }));
     // The public price table (plan §AB.10, §AB.17): what a GPU hour and an agent desktop cost, read from the
     // providers themselves. Cached for an hour; no token, and nothing here spends anything.
     app.use('/api/v1/prices', require('./api/prices').pricesRouter({ settings, gpuMarket, fetchImpl, clock, log, maxBytes: config.publicReads ? config.publicReads.maxAnswerBytes : undefined }));
@@ -278,6 +281,11 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
         // The Setup tab's Test button (owner-setup design): one cheap authenticated read with the stored key, an answer
         // in one line, never the key (server/owner-inputs.js). Before the config routes, so a Shared
         // release with its own test hook never shadows this one.
+        // The owner's saved endpoints (provider_controls, the rows the pool's adapter() reads one by one), for cap_control.
+        const capControls = (() => {
+            let owner = null;
+            return async () => (owner || (owner = require('./owner-config').createOwnerConfig({ db, registry, clock }))).controls();
+        })();
         app.use(ownerInputs.testRoute({
             guard: auth.requireCap(CAPS.configManage),
             log,
@@ -327,9 +335,18 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
                 }
                 return null;
             },
-            run: (namespace, key, value, found) => {
+            run: async (namespace, key, value, found) => {
                 if (found.provider) return ownerInputs.testProviderKey(found.provider, value, { fetchImpl });
-                if (found.account) return ownerInputs.testAccountKey(found.account, value, { fetchImpl, parts: found.parts });
+                if (found.account) {
+                    // Plan item 36: a working account is not cap coverage. The answer says whether any AI provider
+                    // sends calls to it, so a spend cap in AI could hold it at all (server/setup/account-caps.js).
+                    const out = await ownerInputs.testAccountKey(found.account, value, { fetchImpl, parts: found.parts });
+                    // The pool calls a provider at the owner's saved endpoint when there is one (provider_controls), so
+                    // both are read; either read failing is unknown, never "none". A healthy test's line always ends
+                    // with the cap note, unknown's too, so a failed read never leaves a bare green test.
+                    const cap = await readAccountCap(found.account, { listProviders: () => registry.listProviders(), listControls: capControls });
+                    return { ...out, message: out.ok ? `${out.message} ${cap.note}` : out.message, cap_control: { state: cap.state, providers: cap.providers, message: cap.message } };
+                }
                 if (found.host) {
                     // Vast.ai and RunPod were the two the provisioner rented from; their own readers say more.
                     if (found.host.id === 'vast' || found.host.id === 'runpod') {
@@ -370,7 +387,7 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // The Anthropic-compatible endpoint (POST /v1/messages, GET /v1/models): runs of ai.messages (Codes C3).
     app.use(require('./api/messages').messagesRouter({ runs, auth, config, registry, presets, receipts, db, log }));
     // The Exchange speech endpoint (POST /v1/audio/speech): runs of ai.speak, metered per character.
-    app.use(require('./api/speech').speechRouter({ runs, auth, config, presets, receipts, db, log }));
+    app.use(require('./api/speech').speechRouter({ runs, auth, config, machines, presets, receipts, db, log }));
     app.use(require('./api/audio-lines').audioLinesRouter({ runs, auth, config, presets, receipts, db, mediaStore, log }));
     app.use(require('./api/attribution-quotas').attributionQuotasRouter({ db, quotas, auth, clock, sendError: (res, err, ctx) => sendError(res, err, ctx, log) }));
     if (memory) app.use(require('./memory').memoryRouter({ memory, memoryImport, services: memoryServices, sharing: memorySharing, auth, config, clock, log, sendError: (res, err, ctx) => sendError(res, err, ctx, log) }));
