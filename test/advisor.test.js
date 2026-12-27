@@ -107,6 +107,51 @@ t.test('at most max_uses per run; a fourth call is refused and the owner check h
     } finally { await h.stop(); }
 });
 
+// Two advice calls at once with one use left: the use is reserved before any advice run is made, so exactly one call
+// pays for an advice run and gets its advice; the other is refused before anything is charged.
+t.test('two advice calls at once on the last use: one advice run is made and answered, the other is refused first', async () => {
+    const h = await getH();
+    const tok = token('live', ALL);
+    try {
+        const run = await startRun(h, tok, { advisor: { max_uses: 1 } });
+        // The advice runs answer slowly, so the three calls are all in flight together.
+        const stub = await h.registry.getProvider('stub');
+        await h.registry.upsertProvider({ ...stub, metadata: { ...(stub.metadata || {}), delay_ms: 300 } }, { actor: 'test' });
+        let all;
+        try { all = await Promise.all([1, 2, 3].map(() => request(h.base, 'POST', `/api/v1/runs/${run.id}/advice`, { tok, body: { transcript: messages } }))); }
+        finally { await h.registry.upsertProvider(stub, { actor: 'test' }); }
+        assert.deepStrictEqual(all.map((r) => r.status).sort(), [201, 409, 409], all.map((r) => r.text).join(' | '));
+        assert.ok(all.filter((r) => r.status === 409).every((r) => r.body.code === 'advisor.exhausted'));
+        const answered = all.find((r) => r.status === 201).body;
+        assert.strictEqual(answered.use, 1);
+        const adviceRuns = await h.db.prepare("SELECT id FROM runs WHERE workflow_key = 'ai.chat'").all();
+        assert.deepStrictEqual(adviceRuns.map((r) => r.id), [answered.advice_run_id], 'only the answered call made (and paid for) an advice run');
+        const uses = await h.db.prepare('SELECT advice_run_id, words FROM run_advisor_uses WHERE run_id = ?').all(run.id);
+        assert.deepStrictEqual(uses.map((u) => [u.advice_run_id, Number(u.words) > 0]), [[answered.advice_run_id, true]], 'its use is recorded');
+        const read = await request(h.base, 'GET', `/api/v1/runs/${run.id}`, { tok });
+        assert.strictEqual(read.body.run.explain.advisor.count, 1);
+    } finally { await h.stop(); }
+});
+
+// A use whose advice never came back is given back: the run can still ask, and the use numbers have no gap.
+t.test('a use whose advice run failed is given back, and the run can ask again', async () => {
+    const h = await getH();
+    const tok = token('live', ALL);
+    const stub = await h.registry.getProvider('stub');
+    try {
+        const run = await startRun(h, tok, { advisor: { max_uses: 1 } });
+        await h.registry.upsertProvider({ ...stub, metadata: { ...(stub.metadata || {}), fail: 'error' } }, { actor: 'test' });
+        const first = await request(h.base, 'POST', `/api/v1/runs/${run.id}/advice`, { tok, body: { transcript: messages } });
+        assert.strictEqual(first.status, 502, first.text);
+        assert.strictEqual(first.body.code, 'advisor.failed');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*)::int n FROM run_advisor_uses WHERE run_id = ?').get(run.id)).n), 0, 'the use was given back');
+        await h.registry.upsertProvider(stub, { actor: 'test' });
+        const again = await request(h.base, 'POST', `/api/v1/runs/${run.id}/advice`, { tok, body: { transcript: messages } });
+        assert.strictEqual(again.status, 201, again.text);
+        assert.strictEqual(again.body.use, 1);
+    } finally { await h.registry.upsertProvider(stub, { actor: 'test' }); await h.stop(); }
+});
+
 t.test('a named model the route does not serve and a transcript that is not messages are 422', async () => {
     const h = await getH();
     const tok = token('live', ALL);

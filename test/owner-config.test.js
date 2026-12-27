@@ -103,4 +103,29 @@ t.test('the ordered uncensored route runs the floor and the 18+ gate', async () 
     // A non-uncensored model cannot be written into the uncensored order.
     await assert.rejects(() => oc.setRouting({ capability: 'uncensored', strategy: 'fixed', enabled: true, choices: [{ provider: 'own-a', model: 'm' }] }, { actor: 'test' }), /not an uncensored model/);
 });
+// A picture a person pays for with their own Vibes is theirs, never OpenVibe's: also when their history is off, where the
+// run's options are rewritten by Postgres (server/runs.js) and come back as `"person_pays": true`, with a space.
+t.test('pictures a person paid for stay out of OpenVibe\'s image budget, with their history on or off', async () => {
+    const { createImagesAdmin } = require('../server/images/admin');
+    const oc = createOwnerConfig({ db: h.db, registry: h.registry });
+    const before = await oc.imageSpend();
+    const now = new Date().toISOString();
+    const pictures = [['run_01JZ00000000000000000IMG01', { person_pays: true }, 0.04, true], ['run_01JZ00000000000000000IMG02', { person_pays: true }, 0.02, false], ['run_01JZ00000000000000000IMG03', {}, 0.01, false]];
+    for (const [id, options, cost, historyOff] of pictures) {
+        await h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, status, requester_type, requester_id, options, input, input_hash, created_at, finished_at)
+            VALUES (?, 'ai.image', 1, 'succeeded', 'service', 'live', ?, '{}', ?, ?, ?)`).run(id, JSON.stringify(options), id, now, now);
+        // The same rewrite runs.js makes when the person's history is off.
+        if (historyOff) await h.db.prepare("UPDATE runs SET input = 'null', cache_key = NULL, options = (COALESCE(options, '{}')::jsonb || jsonb_build_object('input_retained', false, 'history', false))::text WHERE id = ?").run(id);
+        await h.db.prepare("INSERT INTO requests (run_id, operation, provider_key, model_key, status, cost_usd, created_at) VALUES (?, 'image', 'shared', 'pic', 'ok', ?, ?)").run(id, cost, now);
+    }
+    assert.match((await h.db.prepare('SELECT options FROM runs WHERE id = ?').get(pictures[0][0])).options, /"person_pays": true/, 'the history-off run carries the spaced form');
+    const after = await oc.imageSpend();
+    assert.equal(Math.round((after.today_usd - before.today_usd) * 1e6) / 1e6, 0.01, 'only OpenVibe\'s own picture counts today');
+    assert.equal(after.pictures_today - before.pictures_today, 1);
+    assert.equal(Math.round((after.month_usd - before.month_usd) * 1e6) / 1e6, 0.01, 'and this month');
+    const recent = await createImagesAdmin({ db: h.db, registry: h.registry, ownerConfig: oc }).recent(10);
+    const paidBy = Object.fromEntries(recent.filter((r) => [0.04, 0.02, 0.01].includes(r.cost_usd)).map((r) => [r.cost_usd, r.paid_by]));
+    assert.deepEqual(paidBy, { 0.04: 'person', 0.02: 'person', 0.01: 'openvibe' }, 'the Images page says who paid');
+});
+
 t.run(() => h && h.stop());

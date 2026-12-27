@@ -18,6 +18,7 @@
  * Telemetry samples that name a person are covered by the SDK itself (telemetry.json, then subject NULL).
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
+const { removeOrphanFrames } = require('./video-analysis/store');
 
 const ledger = 'money records: the ledger must still balance and reconcile, and the books are kept as the billing policy requires';
 
@@ -125,8 +126,9 @@ async function extraExport(db, subject) {
     return [...(runs.length ? [{ name: 'runs.json', content: runs }] : []), { name:'exchange-key-usage.json', content:usage }];
 }
 
-/** The person's runs go, with the rows that hang under them (the requests, the citations, the cached answers). */
-async function extraErase(t, subjects, counts) {
+/** The person's runs go, with the rows that hang under them (the requests, the citations, the cached answers, the
+ * advisor uses and video analyses), and the keyframes on disk of their video analyses. */
+async function extraErase(t, subjects, counts, { videoDir = null, log = console } = {}) {
     for (const table of ['exchange_key_usage','exchange_key_months']) counts.add(counts.erased, table, await t.exec(`DELETE FROM ${table} WHERE key_id IN (SELECT id FROM exchange_api_keys WHERE owner = ANY($1::text[]))`, [subjects]));
     counts.add(counts.erased, 'exchange_api_keys', await t.exec('DELETE FROM exchange_api_keys WHERE owner = ANY($1::text[])', [subjects]));
     // A private GPU rent is stopped and anonymized now; its Billing hold and money stay until the reconciler
@@ -158,14 +160,25 @@ async function extraErase(t, subjects, counts) {
     if (Number(members) || Number(requests) || Number(owned) || Number(transfers)) {
         counts.add(counts.erased, 'share_rows', Number(members) + Number(requests) + Number(owned) + Number(transfers));
     }
-    if (!ids.length) return;
-    counts.add(counts.erased, 'requests', await t.exec('DELETE FROM requests WHERE run_id = ANY($1::text[])', [ids]));
-    counts.add(counts.erased, 'citations', await t.exec('DELETE FROM citations WHERE run_id = ANY($1::text[])', [ids]));
-    counts.add(counts.erased, 'cache_entries', await t.exec('DELETE FROM cache_entries WHERE run_id = ANY($1::text[])', [ids]));
-    counts.add(counts.erased, 'runs', await t.exec('DELETE FROM runs WHERE id = ANY($1::text[])', [ids]));
+    if (ids.length) {
+        counts.add(counts.erased, 'requests', await t.exec('DELETE FROM requests WHERE run_id = ANY($1::text[])', [ids]));
+        counts.add(counts.erased, 'citations', await t.exec('DELETE FROM citations WHERE run_id = ANY($1::text[])', [ids]));
+        counts.add(counts.erased, 'cache_entries', await t.exec('DELETE FROM cache_entries WHERE run_id = ANY($1::text[])', [ids]));
+        // The advisor uses on their runs, and a video analysis of one of their runs that a service started for them
+        // (owner_id may then name no one; the table map above already erased those owned by owner_id).
+        counts.add(counts.erased, 'run_advisor_uses', await t.exec('DELETE FROM run_advisor_uses WHERE run_id = ANY($1::text[]) OR advice_run_id = ANY($1::text[])', [ids]));
+        counts.add(counts.erased, 'video_analyses', await t.exec('DELETE FROM video_analyses WHERE run_id = ANY($1::text[])', [ids]));
+        counts.add(counts.erased, 'runs', await t.exec('DELETE FROM runs WHERE id = ANY($1::text[])', [ids]));
+    }
+    // The keyframe JPEGs of every analysis erased above go from the work directory now (any other analysis whose row
+    // is gone loses its folder too, so the folders are not counted as hers). The transaction sees its own deletes;
+    // should it roll back, the erase is delivered again and the rows go then. A frame written by an analysis still
+    // running for her lands in a folder with no row, which the next prune (runs.prune) removes.
+    if (videoDir) await removeOrphanFrames(t, videoDir, log);
 }
 
-function create({ db, log = console, memory = null } = {}) {
+function create({ db, log = console, memory = null, config = null } = {}) {
+    const videoDir = config && config.videoAnalysis ? config.videoAnalysis.workDir : null;
     // Memory text is sealed; the person's own export gets it decrypted from the module that holds the key. Without the
     // key the rest of the account data still exports, and the memory file says it is unavailable (never any text).
     const exportAll = async (handle, subject) => {
@@ -175,7 +188,8 @@ function create({ db, log = console, memory = null } = {}) {
         catch (err) { log.warn(`[account-data] memory export unavailable: ${err.code || err.message}`); files.push({ name: 'memory-items.json', content: { unavailable: 'AI_MEMORY_KEY is not configured on this service' } }); }
         return files;
     };
-    return createAccountData({ db, service: 'ai', tables: TABLES, extraExport: exportAll, extraErase, log });
+    const eraseAll = (t, subjects, counts) => extraErase(t, subjects, counts, { videoDir, log });
+    return createAccountData({ db, service: 'ai', tables: TABLES, extraExport: exportAll, extraErase: eraseAll, log });
 }
 
 // The sharing system's own tables carry a person as a jsonb subject (a member, an access request), which the table
