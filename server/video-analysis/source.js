@@ -53,22 +53,42 @@ function createSource({ config = {}, mediaStore = null, fetchImpl = globalThis.f
         return Math.min(cfg.maxBytes || 1024 ** 3, room);
     }
 
-    /** The bytes of a URL, into a file in the work directory. */
+    /**
+     * The bytes of a URL, into a file in the work directory.
+     *
+     * The body is read with a reader that the signal cancels. Node's `for await` over a fetch body can stay pending
+     * forever when the signal aborts while the loop is busy writing a chunk (Node 22). A run stopped or shut down
+     * in the middle of its download would then never end, and the shutdown would wait for it.
+     */
     async function download(url, { dir, signal = null, maxBytes }) {
-        const res = await fetchImpl(url, { signal: signal || AbortSignal.timeout(cfg.fetchTimeoutMs || 20 * 60000) });
+        const sig = signal || AbortSignal.timeout(cfg.fetchTimeoutMs || 20 * 60000);
+        const res = await fetchImpl(url, { signal: sig });
         if (res.status === 404) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that video, or the requester may not read it');
         if (res.status === 401 || res.status === 403) throw new AiError(403, 'media.forbidden', 'the requester may not read this video');
         if (!res.ok) throw new AiError(503, 'media.unavailable', 'OpenVibe.Media answered ' + res.status);
+        const aborted = () => (sig.reason instanceof Error ? sig.reason : Object.assign(new Error('aborted'), { name: 'AbortError' }));
         const file = path.join(dir, 'video-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.bin');
         const out = fs.createWriteStream(file);
+        const reader = res.body.getReader();
+        const onAbort = () => { reader.cancel().catch(() => { /* already closed */ }); };
+        sig.addEventListener('abort', onAbort, { once: true });
         let size = 0;
         try {
-            for await (const chunk of res.body) {
-                size += chunk.length;
+            if (sig.aborted) throw aborted();
+            for (;;) {
+                const { done, value } = await reader.read();
+                // A cancel on abort ends the read as if the body were done: that is not the whole video.
+                if (sig.aborted) throw aborted();
+                if (done) break;
+                size += value.length;
                 if (size > maxBytes) throw new AiError(413, 'media.too_large', 'the video is larger than the read cap');
-                if (!out.write(chunk)) await new Promise((r) => out.once('drain', r));
+                if (!out.write(value)) await new Promise((r) => out.once('drain', r));
             }
+        } catch (err) {
+            reader.cancel().catch(() => { /* already closed */ });
+            throw err;
         } finally {
+            sig.removeEventListener('abort', onAbort);
             await new Promise((r) => out.end(r));
         }
         return { file, size };

@@ -9,6 +9,7 @@
 //     ai.video-analysis@1, and the receipt
 //   - a video without sound: no transcript, and the run says so
 //   - a URL that Media does not host is refused before a run is made
+//   - a download stopped while it writes ends at once, so a stopped run or a shutdown is not held by it
 //   - a video Media may not read: Media decides, and the run fails with that reason
 //   - Media is asked as the token's verified person, never the body's on_behalf_of: on the download, the frame
 //     uploads, the frames route, an idempotent retry and a run made before the viewer was stored
@@ -29,6 +30,7 @@ const { boot, request, token, suite, seamServer, ALL } = require('./helpers');
 const schemas = require('../server/schemas');
 const va = require('../server/video-analysis');
 const { classifyText } = require('../server/video-analysis/explicit');
+const { createSource } = require('../server/video-analysis/source');
 const { REPORT, FRAME_CAPS, DEPTHS } = require('../server/video-analysis/schema');
 
 const HAS_FFMPEG = spawnSync('ffprobe', ['-version']).status === 0 && spawnSync('ffmpeg', ['-version']).status === 0;
@@ -265,6 +267,45 @@ t.test('a URL that Media does not host is refused before a run is made', async (
         assert.strictEqual(r.body.code, 'input.invalid');
         assert.ok(!tools.calls.length, 'nothing was fetched and no tool ran');
     } finally { await h.stop(); await media.close(); await seam.close(); }
+});
+
+t.test('a download stopped while it writes ends at once: a stopped run or a shutdown is not held by it', async () => {
+    // Media sends 64 KiB of the video and then the rest, so the download is still writing when more of it is
+    // waiting to be read. The first write to the disk is slow (300 ms) and the stop comes 100 ms into it. Node's
+    // `for await` over a fetch body never settles after that stop; the download must end with it.
+    const server = nodeHttp.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'video/mp4' });
+        res.flushHeaders();
+        setTimeout(() => { res.write(FIXTURE.subarray(0, 65536)); setTimeout(() => res.end(FIXTURE.subarray(65536)), 20); }, 20);
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const url = 'http://127.0.0.1:' + server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ai-video-dl-'));
+    const source = createSource({ config: { media: { internalUrl: url }, videoAnalysis: { reserveBytes: 0 } } });
+    const ac = new AbortController();
+    const write = fs.WriteStream.prototype._write;
+    let slowed = false;
+    fs.WriteStream.prototype._write = function (chunk, encoding, cb) {
+        if (slowed) return write.call(this, chunk, encoding, cb);
+        slowed = true;
+        setTimeout(() => ac.abort(), 100);
+        return write.call(this, chunk, encoding, (err) => setTimeout(() => cb(err), 300));
+    };
+    let timer;
+    try {
+        const outcome = await Promise.race([
+            source.download(url + '/video.mp4', { dir, signal: ac.signal, maxBytes: 1e9 }).then(() => 'finished', (err) => 'stopped: ' + (err && err.name)),
+            new Promise((r) => { timer = setTimeout(() => r('still waiting after 5 s'), 5000); }),
+        ]);
+        assert.strictEqual(outcome, 'stopped: AbortError');
+        assert.ok(slowed && ac.signal.aborted, 'the stop came while the download was writing');
+    } finally {
+        clearTimeout(timer);
+        fs.WriteStream.prototype._write = write;
+        server.closeAllConnections();
+        await new Promise((r) => server.close(() => r()));
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 t.test('a run: the seven steps, the schema, and the receipt', async () => {
