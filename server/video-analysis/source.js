@@ -70,27 +70,52 @@ function createSource({ config = {}, mediaStore = null, fetchImpl = globalThis.f
         const file = path.join(dir, 'video-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.bin');
         const out = fs.createWriteStream(file);
         const reader = res.body.getReader();
+        // A write that fails (the disk filled up after roomFor, or an I/O error) is the run's failure, never an
+        // uncaught error that stops the service, and never a short file taken for the whole video.
+        let writeErr = null;
+        const writeFailed = (err) => (err && (err.code === 'ENOSPC' || err.code === 'EDQUOT')
+            ? new AiError(503, 'media.no_space', 'not enough free disk to analyse a video right now')
+            : new AiError(503, 'media.write_failed', 'the video could not be written to the work directory'));
+        const onWriteError = (err) => { if (!writeErr) writeErr = writeFailed(err); reader.cancel().catch(() => { /* already closed */ }); };
+        out.on('error', onWriteError);
         const onAbort = () => { reader.cancel().catch(() => { /* already closed */ }); };
         sig.addEventListener('abort', onAbort, { once: true });
+        const drained = () => new Promise((resolve, reject) => {
+            const settle = () => { out.off('drain', settle); out.off('error', settle); out.off('close', settle); if (writeErr) reject(writeErr); else resolve(); };
+            out.once('drain', settle);
+            out.once('error', settle);
+            out.once('close', settle);
+        });
         let size = 0;
+        let whole = false;
         try {
             if (sig.aborted) throw aborted();
             for (;;) {
                 const { done, value } = await reader.read();
                 // A cancel on abort ends the read as if the body were done: that is not the whole video.
                 if (sig.aborted) throw aborted();
+                if (writeErr) throw writeErr;
                 if (done) break;
                 size += value.length;
                 if (size > maxBytes) throw new AiError(413, 'media.too_large', 'the video is larger than the read cap');
-                if (!out.write(value)) await new Promise((r) => out.once('drain', r));
+                if (!out.write(value)) await drained();
+                if (writeErr) throw writeErr;
             }
+            whole = true;
         } catch (err) {
             reader.cancel().catch(() => { /* already closed */ });
             throw err;
         } finally {
             sig.removeEventListener('abort', onAbort);
-            await new Promise((r) => out.end(r));
+            // The file is closed before the download ends either way, so the run's cleanup can remove it.
+            await new Promise((r) => {
+                if (out.closed) return r();
+                out.once('close', r);
+                if (whole && !writeErr) out.end(); else out.destroy();
+            });
         }
+        // The last bytes are written by the end: a failure there is a short file, not the video.
+        if (writeErr) throw writeErr;
         return { file, size };
     }
 
