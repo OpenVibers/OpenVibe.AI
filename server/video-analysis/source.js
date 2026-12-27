@@ -66,10 +66,13 @@ function createSource({ config = {}, mediaStore = null, fetchImpl = globalThis.f
         if (res.status === 404) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that video, or the requester may not read it');
         if (res.status === 401 || res.status === 403) throw new AiError(403, 'media.forbidden', 'the requester may not read this video');
         if (!res.ok) throw new AiError(503, 'media.unavailable', 'OpenVibe.Media answered ' + res.status);
+        // An ok answer without a body (a 204, say) holds no video. It is refused before the file is opened: a throw
+        // after the open would leave the file's descriptor open after the run's cleanup removed its name.
+        if (!res.body || typeof res.body.getReader !== 'function') throw new AiError(503, 'media.unavailable', 'OpenVibe.Media answered ' + res.status + ' without the video');
         const aborted = () => (sig.reason instanceof Error ? sig.reason : Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        const reader = res.body.getReader();
         const file = path.join(dir, 'video-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.bin');
         const out = fs.createWriteStream(file);
-        const reader = res.body.getReader();
         // A write that fails (the disk filled up after roomFor, or an I/O error) is the run's failure, never an
         // uncaught error that stops the service, and never a short file taken for the whole video.
         let writeErr = null;

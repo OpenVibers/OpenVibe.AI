@@ -358,6 +358,34 @@ t.test('a write to the disk that fails is the download\'s failure: the service k
     }
 });
 
+t.test('an answer without a body is refused, and no file is left open for it', async () => {
+    // A 204, or any ok answer whose body is null, has no video in it. The download opened its file before it
+    // looked at the body, so the body's TypeError left that file open: the run's cleanup removed the name, the
+    // descriptor stayed, and each such run brought the service closer to EMFILE.
+    const server = nodeHttp.createServer((req, res) => { res.writeHead(204); res.end(); });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const url = 'http://127.0.0.1:' + server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ai-video-dl-'));
+    const openIn = () => fs.readdirSync('/proc/self/fd').filter((fd) => {
+        try { return fs.readlinkSync('/proc/self/fd/' + fd).startsWith(dir + path.sep); } catch { return false; }
+    });
+    const outcome = (p) => p.then((got) => 'finished: ' + got.size + ' bytes', (err) => 'failed: ' + (err && err.status) + ' ' + (err && err.code));
+    try {
+        const real = createSource({ config: { media: { internalUrl: url }, videoAnalysis: { reserveBytes: 0 } } });
+        const stub = createSource({ config: { media: { internalUrl: url }, videoAnalysis: { reserveBytes: 0 } }, fetchImpl: async () => new Response(null, { status: 200 }) });
+        const got = [];
+        for (const source of [real, stub]) got.push(await outcome(source.download(url + '/video.mp4', { dir, signal: new AbortController().signal, maxBytes: 1e9 })));
+        await new Promise((r) => setImmediate(r));
+        assert.deepStrictEqual(openIn(), [], 'no file in the work directory is still open');
+        assert.deepStrictEqual(got, ['failed: 503 media.unavailable', 'failed: 503 media.unavailable'], 'a 204 and an ok answer with a null body are both refused');
+        assert.deepStrictEqual(fs.readdirSync(dir), [], 'and no file was made for them');
+    } finally {
+        server.closeAllConnections();
+        await new Promise((r) => server.close(() => r()));
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 t.test('a run: the seven steps, the schema, and the receipt', async () => {
     const media = await mediaServer();
     const seam = await modelSeam();
