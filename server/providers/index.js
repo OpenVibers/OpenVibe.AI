@@ -618,6 +618,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         }
     }
 
+    // The fingerprint of the key each adapter was built with (the same SHA-256 as stampFor), kept beside the adapter
+    // rather than on it: a call's outcome is evidence for the key that sent it, not for one saved while it waited.
+    const sentStamps = new WeakMap();
     async function adapter(key) {
         const p = await registry.getProvider(key);
         if (!p) return null;
@@ -633,6 +636,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const hit = cache.get(key);
         if (hit && hit.stamp === stamp && hit.usesCredential(apiKey)) return { record, adapter: hit.adapter };
         const a = build(record, apiKey);
+        sentStamps.set(a, p.auth_mode !== 'none' && apiKey ? sha256(apiKey) : null);
         cache.set(key, { stamp, adapter: a, usesCredential: (value) => value === apiKey });
         return { record, adapter: a };
     }
@@ -811,8 +815,25 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return legacy ? legacyView(legacy) : { ...CLOSED, provider_key: key, status: 'up', status_reason: null, status_since: null, circuits: [] };
     }
 
-    async function recordSuccess(key, model = '', { stamp, sentAt = null } = {}) {
+    /**
+     * Whether a call sent with the key `sent` (its adapter's stamp) finished after another key replaced it. Such an
+     * outcome says nothing about the key in use now, so it must not be written as that key's circuit or evidence.
+     * → { stale, current }; `sent` undefined (no adapter stamp) keeps the old reading of the key at completion.
+     */
+    async function sentWithReplacedKey(key, sent, stamp) {
+        const current = stamp !== undefined ? stamp : await keyStamp(key);
+        return { stale: sent !== undefined && (sent || null) !== (current || null), current };
+    }
+
+    async function recordSuccess(key, model = '', { stamp, sentAt = null, sentStamp } = {}) {
         const modelKey = String(model || '');
+        // An answer to a call sent with a key that has since been replaced is not the current key's answer: no circuit
+        // is closed and no last_success_at is written for it (Setup reports it per key, server/api/setup.js).
+        if (sentStamp !== undefined) {
+            const late = await sentWithReplacedKey(key, sentStamp, stamp);
+            if (late.stale) { countAnswer(key, modelKey, false); slowOffers.answered(key, modelKey); return; }
+            stamp = late.current;
+        }
         const row = await getCircuit.get(key, modelKey);
         const sent = sentAt == null ? null : Number(sentAt);
         // A call sent before the provider said the account cannot pay (or its usage limit) answered late: it says nothing
@@ -892,7 +913,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * and a run of transient failures touch the circuit. rate_limit and request failures move this
      * request on without taking the offer away from anyone else.
      */
-    async function recordFailure(key, model = '', err, { stamp } = {}) {
+    async function recordFailure(key, model = '', err, { stamp, sentStamp } = {}) {
         const failure = classifyFailure(err);
         if (!failure) return null;
         const now = clock.now();
@@ -902,6 +923,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // Our own policy refusing an answer is not the provider failing: it produced one.
         const counts = err && err.code !== 'policy.floor_refused';
         if (counts) await putFailureCount.run({ provider_key: key, failure_class: failure.class, updated_at: now });
+        // The twin of recordSuccess: a failure of a key that was replaced while the call waited opens, closes or retires
+        // nothing on the key in use now (it would mark the new key failing in Setup and pause it for every caller).
+        if (sentStamp !== undefined) {
+            const late = await sentWithReplacedKey(key, sentStamp, stamp);
+            if (late.stale) return { ...failure, opened: false, stale_key: true };
+            stamp = late.current;
+        }
         // An empty answer is a 'request' failure (it moves this request on); it also counts toward the empty-answer
         // breaker, which may take the offer off the routes for an hour.
         if (err && err.code === 'provider.empty') {
@@ -3325,7 +3353,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         : await costOnTier({ providerKey: c.provider, model: pricedModel(result), usage: result.usage || usage, tier: ranOn, p });
                     const cost = priced.cost;
                     statFor(c.provider).ok++;
-                    await recordSuccess(c.provider, model, { sentAt: started });
+                    await recordSuccess(c.provider, model, { sentAt: started, sentStamp: sentStamps.get(a) });
                     // The adapter's earlier call on another model (its retry answered): its own row, at its own price.
                     await logEarlier(result);
                     if (ctx.logRequest) {
@@ -3397,7 +3425,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (ctx.logRequest) ctx.logRequest({ ...base, ...rejectedUsage, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : err && err.code === 'provider.timeout' ? 'timeout' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: failure ? failure.class : null });
                     if (rejectedUsage && stopOnEmpty && !err.measuredRetained) {
                         if (err instanceof AiError) throw err;
-                        await recordFailure(c.provider, model, err);
+                        await recordFailure(c.provider, model, err, { sentStamp: sentStamps.get(a) });
                         throw new AiError(502, 'output.empty', 'the provider answered, but not with anything usable');
                     }
                     // A stream that broke off still delivers what the upstream had already said (the guard's held tail
@@ -3442,7 +3470,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // classifyFailure decides what a failure means: balance/auth open at once, a run of transient
             // failures opens for a doubling backoff, a 429 or a malformed request never opens a circuit.
             // Our own cut says the offer is slow for a person, not that it is down: no circuit, background runs keep it.
-            const failedAs = lastErr && lastErr.firstAnswerCut ? { ...classifyFailure(lastErr), opened: false } : await recordFailure(c.provider, model, lastErr);
+            const failedAs = lastErr && lastErr.firstAnswerCut ? { ...classifyFailure(lastErr), opened: false } : await recordFailure(c.provider, model, lastErr, { sentStamp: a ? sentStamps.get(a) : undefined });
             tried.push({ provider: c.provider, error: String(lastErr && lastErr.message || lastErr).slice(0, 200), error_class: failedAs && failedAs.class });
             attempts.push({ key: 'openvibe', provider: c.provider, model: lastErr && lastErr.model || model, offer: offerOf(c.provider, model), why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: lastErr && lastErr.code === 'provider.timeout' ? 'timeout' : 'failed', error: String(lastErr && lastErr.message || lastErr).slice(0, 300), error_class: failedAs && failedAs.class });
             log.warn(`[ai] ${operation} via ${c.provider}/${model || '-'} failed: ${lastErr && lastErr.message}`);

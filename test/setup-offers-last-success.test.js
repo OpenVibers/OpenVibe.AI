@@ -33,4 +33,75 @@ t.test('only the exact real offer that answered has a last successful answer', a
         assert.equal((await read()).steps.find(s => s.id === 'chat').recommended.last_success_at, null, 'a future stamp is not evidence');
     } finally { await h.stop(); }
 });
+t.test('key-rotates-during-answer: an answer sent with key A that lands after key B is saved is not B\'s evidence', async () => {
+    // A fake DeepSeek that holds each answer until the test lets it go, and names the key each call carried.
+    const completion = require('./fixtures/deepseek-flash.json').completion;
+    const sent = [];
+    let gate = null;
+    const fetchImpl = async (url, opts) => {
+        if (!String(url).startsWith('https://ds-rotate.example/')) return globalThis.fetch(url, opts);
+        const call = { auth: opts.headers && (opts.headers.Authorization || opts.headers.authorization) };
+        sent.push(call);
+        const g = gate;
+        if (g) { g.started(); await g.release; }
+        const status = g && g.status || 200;
+        return new Response(status === 200 ? JSON.stringify(completion) : JSON.stringify({ error: { message: 'Authentication Fails, Your api key is invalid' } }),
+            { status, headers: { 'content-type': 'application/json' } });
+    };
+    const hold = (status = 200) => {
+        let started, release;
+        const g = { status, began: new Promise((r) => { started = r; }), release: new Promise((r) => { release = r; }) };
+        g.started = started; g.go = release;
+        gate = g;
+        return g;
+    };
+    const h = await boot({ fetchImpl, env: { AI_USER_MODULES: 'off', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', OV_LS_DS_KEY: 'ls-rotate-key-A' } });
+    try {
+        await h.registry.upsertProvider({ key: 'deepseek', kind: 'openai', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_LS_DS_KEY',
+            base_url: 'https://ds-rotate.example/v1', default_model: 'deepseek-flash', capabilities: ['chat'], timeout_ms: 3000 }, { actor: 'test', origin: 'admin' });
+        const route = await h.registry.createRouteVersion('test.ls-rotate', { capability: 'chat', primary: { provider: 'deepseek', model: 'deepseek-flash' }, fallbacks: [], timeout_ms: 3000 }, { actor: 'test' });
+        const run = () => h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 400, timeoutMs: 3000 }, { routeKey: route.key, routeVersion: route.version });
+        const recommended = async () => {
+            const r = await request(h.base, 'GET', '/api/v1/setup', { tok: owner });
+            assert.equal(r.status, 200, r.text);
+            return r.body.steps.find(s => s.id === 'chat').recommended;
+        };
+
+        // Sent with A; B is saved while the answer is pending; A's answer then arrives.
+        let g = hold();
+        const pending = run();
+        await g.began;
+        assert.equal(sent.at(-1).auth, 'Bearer ls-rotate-key-A', 'the call was dispatched with key A');
+        h.env.OV_LS_DS_KEY = 'ls-rotate-key-B';
+        g.go();
+        const out = await pending;
+        assert.equal(out.provider, 'deepseek', 'the caller still gets the answer it paid for');
+        let rec = await recommended();
+        assert.deepEqual([rec.provider, rec.model], ['deepseek', 'deepseek-flash']);
+        assert.equal(rec.last_success_at, null, 'B has never answered: A\'s late answer is not B\'s last success');
+        const rows = await h.db.prepare("SELECT key_stamp, last_success_at FROM provider_circuits WHERE provider_key = 'deepseek'").all();
+        assert.ok(rows.every(r => r.key_stamp !== sha256('ls-rotate-key-B')), 'no circuit row is stamped with B for A\'s answer');
+
+        // B answers for itself: now B has evidence.
+        gate = null;
+        const before = Date.now();
+        await run();
+        assert.equal(sent.at(-1).auth, 'Bearer ls-rotate-key-B');
+        rec = await recommended();
+        assert.ok(typeof rec.last_success_at === 'string' && Date.parse(rec.last_success_at) >= before - 1000, String(rec.last_success_at));
+
+        // The twin: a refusal of B that lands after C is saved neither marks C failing nor rewrites B's evidence as C's.
+        g = hold(401);
+        const refused = run().then(() => null, (err) => err);
+        await g.began;
+        assert.equal(sent.at(-1).auth, 'Bearer ls-rotate-key-B');
+        h.env.OV_LS_DS_KEY = 'ls-rotate-key-C';
+        g.go();
+        assert.ok(await refused, 'the refused run fails for its caller');
+        rec = await recommended();
+        assert.deepEqual([rec.failing, rec.working, rec.last_success_at], [false, true, null], 'C is neither refused nor proven by B\'s outcome');
+        const open = await h.db.prepare("SELECT COUNT(*) AS n FROM provider_circuits WHERE provider_key = 'deepseek' AND state = 'open'").get();
+        assert.equal(Number(open.n), 0, 'no circuit was opened for a key that has been replaced');
+    } finally { await h.stop(); }
+});
 t.run();
