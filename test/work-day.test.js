@@ -29,7 +29,7 @@ t.test('it counts the finished work of the last 24 completed hours, by workflow 
     assert.deepStrictEqual(d.work, [{ workflow: 'live.stream.describe_frame', n: 12 }, { workflow: 'live.moments.pick', n: 6 }]);
     assert.strictEqual(d.total, 18);
     assert.strictEqual(d.by_hour.length, 24);
-    assert.deepStrictEqual(d.by_hour.filter((x) => x.n), [
+    assert.deepStrictEqual(d.by_hour.filter((x) => x.n).map(({ hour, n }) => ({ hour, n })), [
         { hour: '2026-12-25T21:00:00.000Z', n: 5 }, { hour: '2026-12-26T03:00:00.000Z', n: 6 }, { hour: '2026-12-26T20:00:00.000Z', n: 7 },
     ]);
 });
@@ -58,10 +58,46 @@ t.test('one to four runs are named without their count, and no sum gives it back
     assert.strictEqual(d.by_hour.reduce((a, x) => a + x.n, 0), d.total);
 });
 
+t.test('thirty days and comparisons use identical suppressed cells and recorded durations', async () => {
+    await add('live.moments.pick', '2026-12-19T12:00:00Z', 10);
+    await add('blog.draft_post', '2026-12-26T12:00:00Z', 4);
+    await h.db.prepare(`UPDATE runs SET started_at = created_at, finished_at = (created_at::timestamptz + interval '2 seconds')::text,
+        explain = '{"provider_local":true,"paid_by":"openvibe"}' WHERE workflow_key = 'ai.embed' AND source_service = 'search'`).run();
+    const d = await count(h.db, NOW);
+    assert.strictEqual(d.history.length, 720);
+    assert.strictEqual(d.comparisons.previous_week.total, 10);
+    assert.strictEqual(d.comparisons.previous_day.total, 9);
+    assert.strictEqual(d.total, 48, 'two subthreshold hours must not become a visible daily count');
+    assert.strictEqual(d.facts.average_ms, 2000);
+    assert.strictEqual(d.facts.own_runs, 30);
+    assert.strictEqual(d.facts.located_runs, 30);
+    assert.strictEqual(d.periods.month.total, d.history.reduce((sum, x) => sum + x.n, 0));
+    assert.ok(d.history.every((x) => x.n === x.work.reduce((sum, w) => sum + w.n, 0)));
+});
+
+t.test('location counts exclude cache hits, never double count lent computers and exclude synthetic or user requests', async () => {
+    await add('trade.summarize_market_context', '2026-12-26T14:00:00Z', 6);
+    await h.db.prepare(`UPDATE runs SET explain = '{"provider_local":true,"paid_by":"community"}' WHERE workflow_key = 'trade.summarize_market_context'`).run();
+    await add('trade.summarize_market_context', '2026-12-26T15:00:00Z', 5);
+    await h.db.prepare(`UPDATE runs SET explain = '{"provider_local":true,"paid_by":"openvibe"}', cached_from = 'run_workday_1'
+        WHERE workflow_key = 'trade.summarize_market_context' AND created_at LIKE '%T15:%'`).run();
+    await add('trade.summarize_market_context', '2026-12-26T16:00:00Z', 5);
+    await h.db.prepare(`UPDATE runs SET explain = '{"paid_by":"openvibe"}' WHERE workflow_key = 'trade.summarize_market_context' AND created_at LIKE '%T16:%'`).run();
+    await add('news.summarize_story', '2026-12-26T14:00:00Z', 9);
+    await h.db.prepare(`UPDATE runs SET synthetic = 1 WHERE workflow_key = 'news.summarize_story'`).run();
+    await add('news.review_brief', '2026-12-26T14:00:00Z', 7);
+    await h.db.prepare(`UPDATE runs SET requester_type = 'user' WHERE workflow_key = 'news.review_brief'`).run();
+    const d = await count(h.db, NOW);
+    assert.strictEqual(d.facts.own_runs, 30);
+    assert.strictEqual(d.facts.lent_runs, 6);
+    assert.strictEqual(d.facts.located_runs, 41);
+    assert.ok(!d.work.some((x) => x.workflow.startsWith('news.')));
+});
+
 t.test('the address is public, open to every origin and says nothing of a run but its workflow', async () => {
     const r = await request(h.base, 'GET', '/api/v1/work-day', { headers: { Origin: 'https://openvibe.network' } });
     assert.strictEqual(r.status, 200, JSON.stringify(r.body).slice(0, 200));
-    assert.deepStrictEqual(Object.keys(r.body).sort(), ['as_of', 'by_hour', 'from', 'hours', 'total', 'work']);
+    assert.deepStrictEqual(Object.keys(r.body).sort(), ['as_of', 'by_hour', 'comparisons', 'facts', 'from', 'history', 'hours', 'periods', 'total', 'work']);
     assert.ok(!/private|secret-requester|run_workday/.test(JSON.stringify(r.body)));
     await h.stop();
 });
