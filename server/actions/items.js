@@ -25,8 +25,7 @@ function bucketFor(status) {
 
 /**
  * What the person may do from the list (common.action-item@1.actions). The item opens the run receipt.
- * Cancel and retry are not offered: Network has no AI decide route, and AI would need a delegated
- * person principal to authorize them.
+ * Retry goes through Network's authenticated delegate route and resumes this person's retained input.
  */
 function actionsFor(bucket) {
     // A failed run can be run again; the authority that owns it does the work.
@@ -58,20 +57,10 @@ function runPage(id) {
     return `${PUBLIC_ORIGIN}/runs/${encodeURIComponent(id)}`;
 }
 
-// The shared code map (Contracts' ai.run-error@1, manifests/ai-run-error-codes.v1.json) is the source of truth; this
-// copy is what AI answers with until the Contracts release that carries the manifest is pinned here.
-const ERROR_WORDS = {
-    'route.unavailable': ['No model could take this task.', 'Pick a model or add an AI key, then retry.', 'pick_model'],
-    'provider.unavailable': ['The model provider is unavailable.', 'Retry when the provider is back.', 'retry'],
-    'provider.rate_limited': ['The model provider reached its limit.', 'Retry after the limit resets.', 'retry_later'],
-    'credentials.unavailable': ['Your AI key is unavailable.', 'Add or check your AI key.', 'add_key'],
-    'quota.refused': ['Your AI allowance is used up.', 'Pick another model or retry when it resets.', 'pick_model'],
-    'queue.full': ['AI is busy right now.', 'Retry in a moment.', 'retry_later'],
-    'run.interrupted': ['This run stopped during a service restart.', 'Retry the task.', 'retry'],
-};
+const { ERROR_WORDS } = require('./error-words');
 function safeError(error) {
     const code = String(error && error.code || 'unknown').slice(0, 80);
-    const [words, next, action] = ERROR_WORDS[code] || ['This run could not finish.', 'Open its details or retry.', 'open'];
+    const { words, next, action } = ERROR_WORDS[code] || ERROR_WORDS.unknown;
     return { code, words, next, action };
 }
 
@@ -82,6 +71,9 @@ function toItem(run, workflow = null) {
     const duration = run.started_at && run.finished_at ? Math.max(0, Date.parse(run.finished_at) - Date.parse(run.started_at)) : null;
     return {
         service: 'ai',
+        work_key: run.work_key || null,
+        origin: 'person',
+        actionable: run.status !== 'cancelled',
         id: run.id,
         kind: 'ai_run',
         title: plain((workflow && workflow.name) || (run.workflow && run.workflow.key) || run.id, 160) || run.id,
@@ -106,4 +98,4 @@ function toItem(run, workflow = null) {
     };
 }
 
-module.exports = { PUBLIC_ORIGIN, bucketFor, actionsFor, plain, summaryOf, runPage, toItem };
+module.exports = { PUBLIC_ORIGIN, bucketFor, actionsFor, plain, summaryOf, runPage, toItem, safeError };
