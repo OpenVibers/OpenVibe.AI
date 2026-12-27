@@ -12,6 +12,7 @@ const nodeHttp = require('http');
 const { serviceAuth } = require('openvibe-contracts');
 const { load } = require('../server/config');
 const { start } = require('../server/index');
+const { closeFixtureServer, resetForLease } = require('./helpers/waits');
 
 const ISSUER = 'https://openvibe.network';
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
@@ -143,7 +144,7 @@ async function sharedBaseline() {
         sharedInit = (async () => {
             const testdb = await require('./db').seededTestDb();
             const backup = await prepareBaseline(testdb.db);
-            return { testdb, backup, busy: false };
+            return { testdb, backup, busy: false, pristine: true };
         })();
         sharedInit.catch(() => { if (!sharedState) sharedInit = null; });
     }
@@ -248,7 +249,7 @@ async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFe
             releaseSharedAtExit();
             testdb = state.testdb;
             try {
-                await restoreBaseline(testdb.db, state.backup);
+                await resetForLease(state, restoreBaseline);
             } catch (restoreErr) {
                 // Schema changes (DDL), a closed handle or a failed restore leave no half-reset state to reuse.
                 const failed = state;
@@ -267,7 +268,7 @@ async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFe
                     state.lease = sharedLease;
                     state.busy = true;
                     testdb = state.testdb;
-                    try { await restoreBaseline(testdb.db, state.backup); }
+                    try { await resetForLease(state, restoreBaseline); }
                     catch (err2) {
                         state.busy = false;
                         state.lease = null;
@@ -359,10 +360,7 @@ async function seamServer(handler) {
     s.server.keepAliveTimeout = 65000;
     await new Promise((r) => s.server.listen(0, '127.0.0.1', r));
     s.url = `http://127.0.0.1:${s.server.address().port}`;
-    s.close = () => new Promise((resolve, reject) => {
-        s.server.closeAllConnections?.();
-        s.server.close((err) => (err ? reject(err) : resolve()));
-    });
+    s.close = () => closeFixtureServer(s.server);
     return s;
 }
 

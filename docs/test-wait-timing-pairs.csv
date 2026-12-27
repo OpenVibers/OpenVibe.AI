@@ -1,0 +1,12 @@
+file,wall_s,user_s,sys_s,wait_gap_s,exit,skip,note,version
+test/audio-stream.test.js,12.324,3.177,1.023,8.124,0,0,,baseline
+test/audio-stream.test.js,4.553,2.422,1.371,0.760,0,0,,candidate
+test/abuse-review.test.js,14.275,8.137,4.350,1.788,0,0,,baseline
+test/abuse-review.test.js,12.216,6.632,2.427,3.157,0,0,,candidate
+test/console-models-page.test.js,17.160,17.946,7.089,-7.875,0,0,,baseline
+test/console-models-page.test.js,13.685,15.085,4.706,-6.105,0,0,,candidate
+test/public-conditional-reads.test.js,6.853,7.524,4.149,-4.820,0,0,,baseline
+test/public-conditional-reads.test.js,6.486,7.536,4.367,-5.417,0,0,,candidate
+test/helpers-baseline.test.js,6.956,7.749,3.917,-4.710,0,0,,baseline
+test/helpers-baseline.test.js,5.713,8.016,3.409,-5.711,0,0,,candidate
+test/fixture-waits.test.js,0.127,0.113,0.022,-0.009,0,0,,candidate

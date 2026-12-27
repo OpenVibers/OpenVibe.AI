@@ -1,4 +1,5 @@
 'use strict';
+const { closeFixtureServer } = require('./helpers/waits');
 
 // The owner console's Models read pages on AI (config-agent 12-05: the whole catalogue timed out before Exchange
 // could page it). ?per_page= returns one provider's page, waiting prices first; without it the full list, as before.
@@ -71,7 +72,7 @@ async function serve({ providers, models, priceBook }) {
     const base = `http://127.0.0.1:${server.address().port}`;
     const raw = (query) => fetch(`${base}/api/v1/admin/console/models${query}`);
     const get = async (query) => { const res = await raw(query); assert.strictEqual(res.status, 200, query); return res.json(); };
-    return { reads, raw, get, close: () => new Promise((resolve) => server.close(resolve)) };
+    return { reads, raw, get, close: () => closeFixtureServer(server) };
 }
 
 // 250 models across three providers; one price waits for the owner, on beta's b-020; beta's b-030 is switched off.

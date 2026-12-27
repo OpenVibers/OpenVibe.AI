@@ -2,6 +2,7 @@
 // The one live-speech interface (M30 step 1): /v1/audio/stream over WebSocket — hello/ready,
 // PCM16 segments buffered to segmentMs, WAV segments as sent, flush, serialized cues, auth.
 const assert = require('assert');
+const { deadline } = require('./helpers/waits');
 const http = require('http');
 const WebSocket = require('ws');
 const express = require('express');
@@ -36,10 +37,14 @@ function collect(ws) {
         waitFor: (pred, ms = 4000) => {
             const hit = frames.find(pred);
             if (hit) return Promise.resolve(hit);
-            return new Promise((resolve, reject) => {
-                const w = { pred, resolve };
-                waiters.push(w);
-                setTimeout(() => reject(new Error(`timed out waiting for frame; got ${JSON.stringify(frames)}`)), ms);
+            let waiter;
+            const next = new Promise(resolve => {
+                waiter = { pred, resolve };
+                waiters.push(waiter);
+            });
+            return deadline(next, ms, () => { throw new Error(`timed out waiting for frame; got ${JSON.stringify(frames)}`); }).finally(() => {
+                const i = waiters.indexOf(waiter);
+                if (i !== -1) waiters.splice(i, 1);
             });
         },
     };
@@ -58,12 +63,11 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
     const { server, url } = await startServer(stub);
     try {
         // Unauthenticated upgrade is refused before any socket opens.
-        await new Promise((resolve, reject) => {
+        await deadline(new Promise((resolve, reject) => {
             const ws = new WebSocket(url);
             ws.on('error', (e) => resolve());
             ws.on('open', () => reject(new Error('unauthenticated stream opened')));
-            setTimeout(() => reject(new Error('unauthenticated upgrade hung')), 3000);
-        });
+        }), 3000, () => { throw new Error('unauthenticated upgrade hung'); });
 
         // PCM16: chunks buffer to 1 s segments; cues land serialized, in stream order.
         const ws = new WebSocket(url, { headers: { Authorization: 'Bearer good' } });
@@ -273,7 +277,13 @@ const cuesOf = (frames) => frames.filter((f) => f.type === 'cue');
             for (let i = 0; i < 10; i++) wsz.send(JSON.stringify({ type: 'flush' }));
             for (let i = 0; i < 5; i++) wsz.send(JSON.stringify({ type: 'bye' }));
             await boxz.waitFor((f) => f.type === 'flushed', 8000);
-            await new Promise((r) => { if (wsz.readyState === 3) r(); else { wsz.on('close', r); setTimeout(r, 4000); } });
+            let onClose;
+            try {
+                await deadline(new Promise(r => {
+                    if (wsz.readyState === 3) r();
+                    else { onClose = r; wsz.once('close', r); }
+                }), 4000, () => undefined);
+            } finally { if (onClose) wsz.off('close', onClose); }
             assert.strictEqual(boxz.frames.filter((f) => f.type === 'flushed').length, 1, 'a flush flood coalesces to one pending flushed send');
             assert.ok(!boxz.frames.some((f) => f.type === 'error'), 'coalescing bounds control work without refusing the socket');
             try { wsz.close(); } catch { /* */ }

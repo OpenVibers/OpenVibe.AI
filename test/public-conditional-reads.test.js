@@ -1,14 +1,16 @@
 'use strict';
+const { closeFixtureServer } = require('./helpers/waits');
 // Plan 238: the public cached JSON reads (prices, the Exchange catalogue, the measured metrics) carry an ETag,
 // and a reader who sends it back gets a 304 with no body, even through fetch(), which adds Cache-Control:
 // no-cache to every conditional request. A field that only says when the answer was made never changes the tag.
 const assert = require('assert');
 const express = require('express');
-const { boot, request, suite } = require('./helpers');
+const { boot, request, suite, fixedClock } = require('./helpers');
 const { tagOf, matches } = require('../server/conditional');
 
 const t = suite('public-conditional-reads');
 let h;
+const clock = fixedClock(new Date().toISOString());
 
 /** A read, then the same read with its ETag back: the second moves no body. */
 async function revalidates(base, path, { method = 'GET' } = {}) {
@@ -44,7 +46,7 @@ t.test('If-None-Match: weak comparison, a list, and *', () => {
 });
 
 t.test('boot', async () => {
-    h = await boot();
+    h = await boot({ clock });
 });
 
 t.test('the Exchange catalogue answers 304 to GET and HEAD, and a stale tag gets the body', async () => {
@@ -58,7 +60,7 @@ t.test('the Exchange catalogue answers 304 to GET and HEAD, and a stale tag gets
 
 t.test('the price changes match across reads although generated_at moves', async () => {
     const a = await request(h.base, 'GET', '/api/v1/exchange/price-changes');
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    clock.advance(5);
     const b = await request(h.base, 'GET', '/api/v1/exchange/price-changes');
     assert.notEqual(a.body.generated_at, b.body.generated_at);
     assert.equal(a.headers.get('etag'), b.headers.get('etag'));
@@ -88,7 +90,7 @@ t.test('the GPU and server prices answer 304', async () => {
         const base = `http://127.0.0.1:${server.address().port}`;
         await revalidates(base, '/api/v1/prices/gpus');
         await revalidates(base, '/api/v1/prices/servers');
-    } finally { await new Promise((resolve) => server.close(resolve)); }
+    } finally { await closeFixtureServer(server); }
 });
 
 t.test('stop', async () => { if (h) await h.stop(); });

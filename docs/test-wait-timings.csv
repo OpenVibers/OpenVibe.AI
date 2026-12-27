@@ -1,0 +1,380 @@
+file,wall_s,user_s,sys_s,wait_gap_s,exit,skip,note,lane
+test/abuse-pow.test.js,10.216,10.295,7.911,-7.990,0,0,,initial two-child
+test/abuse-review.test.js,25.056,9.354,3.556,12.146,0,0,,initial two-child
+test/abuse-runs.test.js,26.172,29.485,6.983,-10.296,0,0,,initial two-child
+test/abuse-trust.test.js,2.871,2.613,0.536,-0.278,0,0,,initial two-child
+test/abuse.test.js,6.824,5.213,4.567,-2.955,0,0,,initial two-child
+test/account-data.test.js,15.222,17.881,5.567,-8.227,0,0,,initial two-child
+test/actions.test.js,11.867,12.281,5.154,-5.568,0,0,,initial two-child
+test/admin-provider-config.test.js,2.685,2.676,0.421,-0.412,0,0,,initial two-child
+test/advisor-privacy.test.js,8.734,13.601,4.332,-9.199,0,0,,initial two-child
+test/advisor.test.js,15.676,17.254,5.091,-6.668,0,0,,initial two-child
+test/agent-effort.test.js,15.375,16.265,7.327,-8.217,-9,0,,initial two-child
+test/agent-files.test.js,7.553,6.983,4.826,-4.256,-9,0,,initial two-child
+test/agent-json.test.js,0.283,0.204,0.061,0.017,0,0,,initial two-child
+test/agent-twins.test.js,10.941,11.677,3.444,-4.180,0,0,,initial two-child
+test/ai-account-training.test.js,6.120,7.287,3.823,-4.990,0,0,,initial two-child
+test/ai-activity.test.js,9.538,13.555,3.417,-7.434,0,0,,initial two-child
+test/ai-companies.test.js,10.026,10.589,3.293,-3.856,0,0,,initial two-child
+test/ai-provider-adapters.test.js,8.837,9.621,6.673,-7.456,0,0,,serial
+test/ai-uncensored-policy.test.js,8.298,10.920,3.055,-5.678,0,0,,serial
+test/ai-usage.test.js,1.987,1.961,0.483,-0.457,0,0,,serial
+test/anthropic-catalog.test.js,6.215,8.482,4.216,-6.482,0,0,,serial
+test/app-access.test.js,14.424,17.757,7.400,-10.733,-9,0,,serial
+test/asr-cooling-honest.test.js,0.204,0.093,0.082,0.029,0,0,,serial
+test/asr-on-node.test.js,12.892,10.751,2.556,-0.415,0,0,,serial
+test/asr-run-fresh-retry.test.js,0.136,0.083,0.026,0.027,0,0,,serial
+test/attribution-quotas.test.js,12.626,13.097,4.242,-4.714,0,0,,serial
+test/audio-lines.test.js,1.823,1.985,0.290,-0.452,0,0,,serial
+test/audio-stream.test.js,11.585,2.828,0.827,7.930,0,0,,serial
+test/auth-refusal-log.test.js,5.997,8.278,5.860,-8.141,0,0,,serial
+test/auth.test.js,18.910,22.193,5.234,-8.517,0,0,,serial
+test/auto-decision.test.js,5.720,5.924,3.321,-3.526,0,0,,serial
+test/avatar-tune.test.js,0.323,0.276,0.074,-0.027,0,0,,serial
+test/background-effort.test.js,0.081,0.050,0.027,0.004,0,0,,serial
+test/basic-auth.test.js,0.082,0.031,0.018,0.032,0,0,,serial
+test/batch-cancel.test.js,7.433,8.881,3.467,-4.915,0,0,,serial
+test/batch-gemini.test.js,12.088,13.774,4.907,-6.593,0,0,,serial
+test/batch-native.test.js,55.215,63.930,18.165,-26.880,0,0,,serial
+test/batch-openai-key-scrub.test.js,1.970,2.056,0.404,-0.490,0,0,,serial
+test/batch-route.test.js,0.124,0.092,0.040,-0.008,0,0,,serial
+test/batch-run.test.js,29.595,36.242,12.828,-19.476,-9,0,,serial
+test/batch-waits.test.js,4.817,2.877,0.973,0.968,0,0,,serial
+test/bench-learning.test.js,10.751,8.441,6.736,-4.427,-9,0,,serial
+test/billing-config.test.js,2.751,2.071,0.799,-0.119,0,0,,serial
+test/breaker.test.js,10.226,12.595,3.957,-6.325,0,0,,serial
+test/cache.test.js,6.991,10.380,3.886,-7.275,0,0,,serial
+test/cap-coverage.test.js,8.747,11.899,4.081,-7.233,0,0,,serial
+test/capped-provider-reads.test.js,0.651,0.452,0.318,-0.119,0,0,,serial
+test/capped-reads.test.js,0.162,0.115,0.058,-0.012,0,0,,serial
+test/capture.test.js,0.121,0.054,0.050,0.018,0,1,,serial
+test/catalog-availability.test.js,0.121,0.060,0.029,0.032,0,0,,serial
+test/catalog-provider-names.test.js,0.121,0.055,0.031,0.035,0,0,,serial
+test/catalog-retention.test.js,0.129,0.081,0.019,0.028,0,0,,serial
+test/chat-credential.test.js,5.249,7.848,3.617,-6.215,0,0,,serial
+test/cheap-providers.test.js,5.626,8.003,3.029,-5.406,0,0,,serial
+test/claude-thinking-room.test.js,0.082,0.051,0.033,-0.002,0,0,,serial
+test/clip-embed.test.js,8.960,11.459,4.427,-6.926,0,0,,serial
+test/cloudflare-images.test.js,1.088,1.177,0.203,-0.292,0,0,,serial
+test/community-api.test.js,7.493,8.026,4.994,-5.526,0,0,,serial
+test/community-endpoint-api.test.js,8.085,9.949,3.799,-5.663,0,0,,serial
+test/community-endpoints.test.js,17.310,18.013,11.626,-12.328,1,0,,main + light
+test/community-latency.test.js,6.110,8.027,3.799,-5.717,0,0,,main + light
+test/community-pools.test.js,5.219,8.857,3.240,-6.878,0,0,,main + light
+test/community-run.test.js,8.493,11.615,3.850,-6.972,0,0,,main + light
+test/community.test.js,10.970,10.698,5.767,-5.496,0,0,,main + light
+test/company-rules.test.js,8.108,9.046,4.805,-5.744,0,0,,main + light
+test/compat-image-first-party.test.js,9.843,10.303,4.412,-4.872,0,0,,main + light
+test/compat-routing.test.js,0.367,0.147,0.189,0.031,0,0,,parallel light
+test/config-migration.test.js,5.591,6.484,3.482,-4.375,0,0,,main + light
+test/config-reseal.test.js,9.661,9.844,4.406,-4.589,0,0,,main + light
+test/config-waits.test.js,4.231,3.591,1.091,-0.450,0,0,,parallel light
+test/config.test.js,11.386,12.565,4.730,-5.909,0,0,,main + light
+test/console-data.test.js,3.159,2.664,0.593,-0.098,0,0,,parallel light
+test/console-inline-size.test.js,7.997,9.396,5.116,-6.515,0,0,,main + light
+test/console-local-model.test.js,2.521,2.632,0.390,-0.501,0,0,,parallel light
+test/console-models-page.test.js,17.011,17.639,7.526,-8.154,0,0,,serial
+test/cors.test.js,10.019,13.302,5.984,-9.266,0,0,,main + light
+test/covers.test.js,7.236,6.847,0.828,-0.439,0,0,,parallel light
+test/creations.test.js,7.967,9.821,3.223,-5.077,0,0,,main + light
+test/credentials.test.js,8.613,11.056,5.877,-8.319,0,0,,main + light
+test/credit-images.test.js,7.888,9.822,3.124,-5.058,0,0,,main + light
+test/credit-plans.test.js,6.565,5.727,3.684,-2.847,0,0,,main + light
+test/credits-run.test.js,58.711,60.305,16.849,-18.444,0,1,,main + light
+test/credits.test.js,2.679,2.759,0.526,-0.606,0,0,,parallel light
+test/d28-credit-reader.test.js,0.686,0.498,0.234,-0.046,0,0,,parallel light
+test/d28-dispatch-budget.test.js,0.202,0.090,0.037,0.075,0,0,,parallel light
+test/d28-ledger.test.js,13.326,13.767,7.829,-8.269,0,0,,main + light
+test/d28-shadow-lineage.test.js,11.501,13.950,3.687,-6.136,0,0,,main + light
+test/db-close-errors.test.js,14.870,17.002,7.947,-10.079,0,0,,main + light
+test/dead-pin-ceiling.test.js,11.165,13.473,3.521,-5.830,0,0,,main + light
+test/decisions-model.test.js,12.797,12.352,9.997,-9.552,0,0,,guarded main
+test/decisions.test.js,8.311,10.882,6.554,-9.126,0,0,,guarded medium
+test/deep-dive-research.test.js,20.924,24.884,4.962,-8.921,0,0,,guarded medium
+test/deep-dive-retry-other-model.test.js,0.816,0.741,0.164,-0.089,0,0,,parallel light
+test/deep-dive-sheets.test.js,2.397,1.863,0.830,-0.297,0,0,,parallel light
+test/deep-dive.test.js,20.094,20.747,4.573,-5.226,0,0,,guarded main
+test/deepseek-flash.test.js,15.033,17.277,6.477,-8.721,0,0,,guarded main
+test/deepseek-thinking-room.test.js,0.248,0.177,0.064,0.008,0,0,,parallel light
+test/devblog.test.js,4.300,7.659,1.869,-5.229,0,0,,guarded medium
+test/e3e5-matrix.test.js,21.842,24.680,5.492,-8.330,0,0,,guarded main
+test/economy-switches.test.js,15.852,20.223,5.777,-10.148,0,0,,guarded main
+test/empty-breaker.test.js,8.915,12.529,2.546,-6.160,0,0,,guarded main
+test/events.test.js,7.929,11.648,2.868,-6.586,0,0,,guarded medium
+test/exchange-c2-execution.test.js,10.122,12.360,4.234,-6.472,0,0,,guarded main
+test/exchange-c2-http.test.js,9.573,13.196,2.609,-6.232,0,0,,guarded main
+test/exchange-catalog-kinds.test.js,5.009,8.075,3.755,-6.821,0,0,,guarded medium
+test/exchange-dashboard-session.test.js,4.789,8.437,2.856,-6.504,0,0,,guarded medium
+test/exchange-directory.test.js,5.374,8.745,2.684,-6.055,0,0,,guarded medium
+test/exchange-fidelity.test.js,0.404,0.328,0.108,-0.032,0,0,,parallel light
+test/exchange-free-now.test.js,7.175,10.792,3.655,-7.272,0,0,,guarded medium
+test/exchange-icons-cap.test.js,8.225,10.658,2.680,-5.112,0,0,,guarded medium
+test/exchange-key-expiry.test.js,11.254,11.679,3.322,-3.746,0,0,,guarded medium
+test/exchange-key-settle.test.js,10.638,11.622,3.797,-4.782,0,0,,guarded medium
+test/exchange-market-scale.test.js,0.806,0.663,0.199,-0.056,0,0,,parallel light
+test/exchange-market.test.js,10.691,10.540,5.606,-5.455,0,0,,guarded medium
+test/exchange-mcp-research.test.js,6.561,0.404,0.132,6.025,0,0,,guarded medium
+test/exchange-mcp.test.js,3.375,3.463,0.563,-0.651,0,0,,parallel light
+test/exchange-memo.test.js,2.168,2.296,0.489,-0.617,0,0,,parallel light
+test/exchange-observed-hourly.test.js,14.795,18.753,5.899,-9.857,0,0,,guarded main
+test/exchange-observed-shared-read.test.js,0.089,0.052,0.034,0.003,0,0,,parallel light
+test/exchange-observed.test.js,8.713,12.442,4.981,-8.709,0,0,,guarded medium
+test/exchange-platform.test.js,5.555,8.366,3.720,-6.531,0,0,,guarded medium
+test/exchange-presets-receipts.test.js,25.649,29.968,5.406,-9.724,0,0,,guarded main
+test/exchange-private.test.js,25.447,29.263,5.671,-9.486,0,0,,guarded main
+test/exchange-read.test.js,9.679,14.943,6.239,-11.502,0,0,,guarded main
+test/exchange-search-depth.test.js,13.598,13.161,6.070,-5.634,0,0,,guarded medium
+test/exchange-search-idempotency.test.js,16.269,17.672,6.595,-7.998,0,0,,guarded medium
+test/exchange-search-session.test.js,13.609,14.538,7.188,-8.116,0,0,,guarded medium
+test/exchange-speech.test.js,10.990,18.406,5.722,-13.138,0,0,,guarded medium
+test/exchange-traffic-share.test.js,8.254,9.758,4.785,-6.289,0,0,,guarded medium
+test/exchange-usage-apps.test.js,0.138,0.052,0.061,0.025,0,0,,parallel light
+test/exchange-webhooks.test.js,25.144,25.625,10.940,-11.421,0,0,,guarded main
+test/explain-route.test.js,28.782,32.096,9.729,-13.044,0,0,,guarded main
+test/fallback.test.js,25.264,26.107,7.729,-8.573,0,0,,guarded main
+test/fetch-allow-hosts.test.js,0.177,0.140,0.046,-0.009,0,0,,parallel light
+test/file-artifacts.test.js,2.563,2.439,0.554,-0.429,0,0,,parallel light
+test/file-inputs.test.js,1.379,1.509,0.448,-0.579,0,0,,parallel light
+test/file-turn.test.js,10.865,14.756,4.985,-8.877,0,0,,guarded medium
+test/find-agree.test.js,1.189,1.008,0.275,-0.094,0,0,,parallel light
+test/find-feed-webhooks.test.js,9.725,10.229,5.070,-5.573,0,0,,guarded main
+test/find-feeds.test.js,29.993,29.545,10.311,-9.863,0,0,,guarded main
+test/find-profiles.test.js,3.485,3.440,0.526,-0.482,0,0,,guarded main
+test/floor-guard-stream.test.js,2.999,2.994,0.595,-0.589,0,0,,parallel light
+test/floor-minors-near.test.js,0.123,0.042,0.046,0.035,0,0,,parallel light
+test/floor-refusal-class.test.js,0.082,0.035,0.043,0.004,0,0,,parallel light
+test/free-allowance.test.js,12.868,16.489,5.919,-9.540,0,0,,guarded main
+test/free-ceiling.test.js,10.894,16.834,4.435,-10.375,0,0,,guarded medium
+test/free-providers.test.js,12.542,19.233,5.637,-12.328,0,0,,guarded main
+test/free-tier-tools.test.js,0.161,0.119,0.039,0.003,0,0,,parallel light
+test/gateway-model-access.test.js,22.101,21.457,7.213,-6.569,0,0,,guarded main
+test/gemini-openai-compat-thinking.test.js,0.081,0.049,0.023,0.009,0,0,,parallel light
+test/gemini-thinking-room.test.js,0.081,0.067,0.013,0.001,0,0,,parallel light
+test/gemini-tts.test.js,0.563,0.695,0.141,-0.274,0,0,,parallel light
+test/generation-lookup-clients.test.js,29.553,35.136,7.322,-12.905,0,0,,guarded medium
+test/govern-tiers.test.js,9.377,12.641,4.407,-7.672,0,0,,guarded main
+test/gpu-adapters.test.js,0.081,0.043,0.026,0.013,0,0,,parallel light
+test/gpu-classes.test.js,7.294,11.788,3.274,-7.769,0,0,,guarded main
+test/gpu-margin-price-book.test.js,11.226,14.449,6.604,-9.827,0,0,,guarded main
+test/gpu-market.test.js,7.169,9.919,3.282,-6.033,0,0,,guarded main
+test/gpu-offer-extra.test.js,0.202,0.106,0.085,0.010,0,0,,parallel light
+test/gpu-policy.test.js,11.006,13.981,3.708,-6.683,0,0,,guarded main
+test/gpu-providers.test.js,0.208,0.163,0.047,-0.002,0,0,,parallel light
+test/gpu.test.js,11.383,14.227,3.402,-6.246,0,0,,guarded main
+test/guarded-fetch-status.test.js,0.282,0.176,0.071,0.035,0,0,,parallel light
+test/guest-answer-cache.test.js,11.022,13.128,4.945,-7.051,0,0,,guarded medium
+test/helpers-baseline.test.js,5.085,7.579,3.547,-6.041,0,0,,serial
+test/home.test.js,4.978,7.948,3.666,-6.635,0,0,,guarded main
+test/image-picture.test.js,17.869,19.246,5.018,-6.395,0,0,,guarded main
+test/image-rank.test.js,0.081,0.026,0.027,0.028,0,0,,parallel light
+test/image-rights.test.js,1.412,1.443,0.263,-0.294,0,0,,parallel light
+test/images-adjustable.test.js,12.149,13.334,5.292,-6.477,0,0,,guarded medium
+test/jwks.test.js,11.273,16.380,4.012,-9.119,0,0,,guarded main
+test/key-check-test.test.js,0.450,0.350,0.099,0.000,0,0,,parallel light
+test/key-day-limit.test.js,16.417,20.977,5.611,-10.171,0,0,,guarded main
+test/key-grants.test.js,7.264,9.146,3.622,-5.504,0,0,,guarded medium
+test/latency-classes.test.js,15.536,20.753,7.416,-12.633,0,0,,guarded main
+test/link-brand.test.js,0.162,0.295,0.139,-0.273,0,0,,parallel light
+test/live-scene-tags.test.js,12.100,16.662,3.804,-8.366,0,0,,guarded medium
+test/live-templates.test.js,2.831,2.849,0.524,-0.542,0,0,,parallel light
+test/live-viewers-reply.test.js,26.415,29.929,7.046,-10.560,0,0,,guarded main
+test/local-clip.test.js,13.829,15.102,8.396,-9.669,0,0,,guarded main
+test/local-models.test.js,36.755,41.743,4.991,-9.980,0,0,,guarded medium
+test/local-on-machine.test.js,11.466,12.897,4.592,-6.023,0,0,,guarded main
+test/local-share.test.js,15.401,21.013,6.978,-12.590,0,0,,guarded main
+test/local-trial.test.js,2.381,1.877,0.707,-0.203,0,0,,parallel light
+test/machine-credential.test.js,7.889,11.586,3.987,-7.685,0,0,,guarded main
+test/machine-model-kinds.test.js,0.081,0.041,0.033,0.007,0,0,,parallel light
+test/markup-price-book.test.js,1.097,1.286,0.245,-0.435,0,0,,parallel light
+test/me-allowance.test.js,8.594,10.831,4.882,-7.119,0,0,,guarded medium
+test/me-credentials.test.js,9.898,12.426,3.258,-5.785,0,0,,guarded main
+test/measured-metrics.test.js,7.302,6.925,3.847,-3.470,0,0,,guarded medium
+test/media-analysis-space.test.js,0.121,0.098,0.039,-0.016,0,0,,parallel light
+test/media-analysis.test.js,22.431,23.708,6.791,-8.068,0,0,,guarded main
+test/media-proxy.test.js,2.451,2.757,0.411,-0.717,0,0,,guarded medium
+test/media-store-access.test.js,0.081,0.049,0.028,0.004,0,0,,parallel light
+test/memory-discover.test.js,8.847,12.051,4.822,-8.025,0,0,,guarded main
+test/memory-import.test.js,10.506,12.238,4.541,-6.273,0,0,,guarded main
+test/memory-m2c.test.js,17.311,19.745,3.756,-6.190,0,0,,guarded main
+test/memory-m5.test.js,7.865,12.149,3.948,-8.232,1,0,,guarded main
+test/memory-portable-review.test.js,15.957,20.699,2.834,-7.576,0,0,,guarded main
+test/memory.test.js,15.479,20.466,4.256,-9.243,0,0,,guarded main
+test/messages-api.test.js,9.809,18.823,7.067,-16.081,0,0,,guarded main
+test/messages-client-model-names.test.js,16.729,16.568,4.621,-4.459,0,0,,guarded medium
+test/metrics-reads.test.js,8.819,10.260,2.329,-3.769,0,0,,guarded medium
+test/model-catalog.test.js,7.530,7.047,3.066,-2.583,0,0,,guarded medium
+test/model-discovery.test.js,8.497,9.408,3.033,-3.943,0,0,,guarded medium
+test/model-gone.test.js,0.081,0.020,0.033,0.028,0,0,,parallel light
+test/model-successors.test.js,0.084,0.048,0.040,-0.004,0,0,,parallel light
+test/models-client-names.test.js,12.945,15.395,3.198,-5.648,0,0,,guarded medium
+test/network-guest-workflow.test.js,0.081,0.046,0.025,0.010,0,0,,parallel light
+test/no-looks-guard.test.js,0.121,0.054,0.073,-0.005,0,0,,parallel light
+test/observability.test.js,15.438,19.730,5.826,-10.118,0,0,,guarded main
+test/offer-routes.test.js,14.391,13.586,4.911,-4.106,0,0,,guarded medium
+test/openai-compat.test.js,25.152,30.020,7.400,-12.268,0,0,,guarded main
+test/openai-responses-gemini.test.js,19.429,24.018,4.752,-9.342,0,0,,guarded medium
+test/openapi.test.js,9.033,11.384,5.208,-7.558,0,0,,guarded medium
+test/orientation.test.js,13.100,14.443,6.540,-7.882,0,0,,guarded medium
+test/own-endpoints-margin.test.js,5.584,8.871,2.593,-5.880,0,0,,guarded main
+test/own-endpoints.test.js,39.003,51.045,18.719,-30.761,0,0,,guarded main
+test/own-key-price.test.js,14.857,18.673,3.547,-7.362,0,0,,guarded main
+test/owner-config.test.js,9.401,10.558,3.888,-5.045,0,0,,guarded medium
+test/owner-inputs.test.js,10.172,12.388,6.030,-8.246,0,0,,guarded main
+test/parakeet.test.js,7.981,7.084,1.220,-0.323,0,0,,parallel light
+test/pin-authority-provider.test.js,10.447,12.796,4.454,-6.803,0,0,,guarded main
+test/pin-route.test.js,30.522,36.904,4.357,-10.739,0,0,,guarded medium
+test/placement.test.js,2.106,2.339,0.419,-0.652,0,0,,parallel light
+test/plan-credits.test.js,5.913,9.392,3.492,-6.971,0,0,,guarded main
+test/polly-sigv4.test.js,0.122,0.062,0.054,0.006,0,0,,parallel light
+test/prefer-route.test.js,8.442,12.460,3.036,-7.053,0,0,,guarded medium
+test/price-book.test.js,14.765,14.571,5.144,-4.950,1,0,,guarded main
+test/product-unknowns.test.js,14.823,20.683,3.807,-9.667,0,0,,guarded medium
+test/project-provider.test.js,11.247,13.565,3.837,-6.155,0,0,,guarded main
+test/proposals.test.js,2.745,2.478,0.974,-0.707,0,0,,parallel light
+test/protocol-compat.test.js,47.121,50.441,7.015,-10.335,0,0,,guarded main
+test/provider-access-truth.test.js,0.162,0.076,0.080,0.006,0,0,,parallel light
+test/provider-background-backoff.test.js,15.580,15.626,5.661,-5.707,0,0,,guarded main
+test/provider-balance.test.js,1.129,1.316,0.222,-0.410,0,0,,parallel light
+test/provider-balances.test.js,7.390,9.795,4.762,-7.168,0,0,,guarded main
+test/provider-billing.test.js,8.050,10.905,4.501,-7.357,0,0,,guarded main
+test/provider-check.test.js,5.993,9.760,2.838,-6.604,0,0,,guarded main
+test/provider-circuits.test.js,18.603,21.462,5.591,-8.450,0,0,,guarded main
+test/provider-controls.test.js,10.854,11.060,4.364,-4.570,0,0,,guarded main
+test/provider-exclude-offers.test.js,0.771,0.904,0.175,-0.308,0,0,,parallel light
+test/provider-exhausted.test.js,14.133,12.908,4.240,-3.014,0,0,,guarded main
+test/provider-fabric.test.js,14.605,16.127,5.725,-7.247,0,0,,guarded main
+test/provider-image.test.js,7.150,8.507,1.829,-3.186,0,0,,guarded main
+test/provider-model-sync.test.js,8.714,10.811,2.806,-4.904,0,0,,guarded main
+test/provider-muse.test.js,5.941,9.069,3.022,-6.151,0,0,,guarded main
+test/provider-openai-key-scrub.test.js,1.127,1.385,0.218,-0.476,0,0,,parallel light
+test/provider-order.test.js,14.004,15.390,4.218,-5.604,0,0,,guarded main
+test/provider-probe-lifecycle.test.js,0.893,1.060,0.194,-0.361,0,0,,parallel light
+test/provider-responses.test.js,1.153,1.500,0.188,-0.535,0,0,,parallel light
+test/provider-router.test.js,30.209,33.914,7.074,-10.779,0,0,,guarded main
+test/provider-routing-zdr.test.js,0.121,0.068,0.045,0.009,0,0,,parallel light
+test/provider-state-usage.test.js,13.693,10.613,6.001,-2.920,0,0,,guarded main
+test/provider-usage-limit.test.js,10.427,18.134,5.403,-13.110,0,0,,guarded main
+test/provider-wave2.test.js,12.754,16.043,3.829,-7.119,0,0,,guarded main
+test/providers.test.js,1.869,1.836,0.510,-0.476,0,0,,parallel light
+test/public-conditional-reads.test.js,6.546,7.403,4.220,-5.078,0,0,,serial
+test/public-transfer-limit.test.js,14.797,17.081,7.191,-9.475,0,0,,guarded main
+test/queue.test.js,7.656,11.940,3.264,-7.548,0,0,,guarded medium
+test/quota-files.test.js,5.238,5.762,3.695,-4.220,0,0,,guarded medium
+test/quota-reserve.test.js,6.584,7.187,3.375,-3.978,0,0,,guarded medium
+test/quota.test.js,14.070,16.527,4.929,-7.386,0,0,,guarded medium
+test/rate-card.test.js,9.181,15.714,4.427,-10.959,0,0,,guarded main
+test/rate-gate.test.js,1.370,1.477,0.383,-0.489,0,0,,parallel light
+test/receipt-answered-model.test.js,8.263,10.235,4.657,-6.629,0,0,,guarded medium
+test/receipt-why.test.js,0.081,0.039,0.033,0.009,0,0,,parallel light
+test/refusal-batch.test.js,19.592,24.132,8.669,-13.209,0,0,,guarded main
+test/rental-check.test.js,10.363,14.360,2.911,-6.908,0,0,,guarded medium
+test/replicate-images.test.js,0.683,0.796,0.208,-0.320,0,0,,parallel light
+test/resale-gate-callers.test.js,10.673,16.461,4.884,-10.673,0,0,,guarded medium
+test/research-fabric.test.js,8.308,10.967,5.513,-8.172,0,0,,guarded main
+test/research.test.js,6.134,9.984,3.218,-7.068,0,0,,guarded medium
+test/resource-index.test.js,6.927,9.235,4.832,-7.139,0,0,,guarded main
+test/route-timeout.test.js,18.291,20.676,7.360,-9.745,0,0,,guarded medium
+test/router-stats.test.js,6.469,8.950,2.315,-4.796,0,0,,guarded medium
+test/routes-offers-parallel.test.js,1.440,1.144,0.258,0.038,0,0,,parallel light
+test/routing-evidence.test.js,16.005,21.853,4.176,-10.024,0,0,,guarded main
+test/routing-frontier.test.js,9.265,14.868,4.580,-10.183,0,0,,guarded main
+test/routing-penalties.test.js,8.924,12.157,3.723,-6.956,0,0,,guarded main
+test/routing-usage-cache.test.js,6.735,5.604,3.750,-2.619,0,0,,guarded medium
+test/routing-usage-repeats.test.js,5.842,6.890,3.173,-4.221,0,0,,guarded medium
+test/run-budgets.test.js,12.076,16.610,5.792,-10.327,0,0,,guarded medium
+test/run-page.test.js,7.501,9.573,3.050,-5.122,0,0,,guarded main
+test/rundown-timeouts.test.js,0.081,0.066,0.008,0.008,0,0,,parallel light
+test/runs-gauges-memo.test.js,0.084,0.024,0.038,0.022,0,0,,parallel light
+test/runs-refusal-receipt-routes.test.js,6.970,9.738,3.882,-6.651,0,0,,guarded medium
+test/runs-refusal-receipt.test.js,9.563,11.979,3.621,-6.037,0,0,,guarded main
+test/runs-stream.test.js,9.249,12.871,4.617,-8.239,0,0,,guarded medium
+test/runs.test.js,22.959,23.809,6.416,-7.266,0,0,,guarded main
+test/schemas.test.js,32.068,38.299,4.832,-11.063,0,0,,guarded medium
+test/search-adapters-w2.test.js,2.078,2.199,0.315,-0.436,0,0,,parallel light
+test/search-adapters.test.js,0.928,1.207,0.179,-0.459,0,0,,parallel light
+test/search-answer-floor-sources.test.js,0.815,1.122,0.150,-0.457,0,0,,parallel light
+test/search-answer-write-retry.test.js,0.966,1.212,0.281,-0.527,1,0,,parallel light
+test/search-attempts.test.js,0.846,1.005,0.159,-0.319,0,0,,parallel light
+test/search-batches.test.js,5.144,8.716,3.106,-6.678,0,0,,guarded main
+test/search-cache.test.js,5.115,7.536,2.222,-4.643,0,0,,guarded main
+test/search-classes.test.js,0.896,1.164,0.238,-0.507,0,0,,parallel light
+test/search-contents.test.js,0.816,1.030,0.261,-0.476,1,0,,parallel light
+test/search-depth-stats.test.js,9.242,12.056,3.600,-6.415,0,0,,guarded main
+test/search-download-event.test.js,7.268,10.670,4.391,-7.793,0,0,,guarded medium
+test/search-exa-compat.test.js,7.221,10.861,3.335,-6.974,0,0,,guarded main
+test/search-exa-features.test.js,1.506,1.514,0.284,-0.292,0,0,,parallel light
+test/search-find.test.js,7.725,11.838,3.019,-7.132,0,0,,guarded main
+test/search-followup-weight.test.js,0.121,0.063,0.041,0.017,0,0,,parallel light
+test/search-image-adapters.test.js,0.895,1.111,0.223,-0.439,0,0,,parallel light
+test/search-lists-cancel-race.test.js,3.148,4.853,1.732,-3.437,0,0,,guarded main
+test/search-lists-restart.test.js,5.840,7.095,2.864,-4.119,0,0,,guarded main
+test/search-lists.test.js,5.038,6.228,2.865,-4.055,0,0,,guarded main
+test/search-llm-embed.test.js,0.242,0.179,0.115,-0.051,0,0,,parallel light
+test/search-long-question.test.js,0.764,0.968,0.204,-0.408,0,0,,parallel light
+test/search-monitors.test.js,12.639,13.882,4.862,-6.105,0,0,,guarded medium
+test/search-multi.test.js,0.808,1.050,0.114,-0.356,0,0,,parallel light
+test/search-pin-fallback.test.js,10.779,13.383,3.252,-5.857,0,0,,guarded main
+test/search-rate-cards.test.js,8.622,12.327,5.938,-9.643,0,0,,guarded main
+test/search-reader.test.js,0.852,1.085,0.137,-0.369,0,0,,parallel light
+test/search-region-language.test.js,13.412,13.809,6.029,-6.425,0,0,,guarded medium
+test/search-research-restart.test.js,4.927,6.144,2.799,-4.016,0,0,,guarded main
+test/search-research.test.js,8.008,8.257,4.634,-4.883,0,0,,guarded medium
+test/search-routing.test.js,6.051,8.522,4.031,-6.502,0,0,,guarded medium
+test/search-says-who-asked.test.js,0.726,0.909,0.125,-0.308,0,0,,parallel light
+test/search-searxng-refused.test.js,0.121,0.097,0.024,0.001,0,0,,parallel light
+test/search-site-session-answer.test.js,6.683,9.687,1.780,-4.784,0,0,,guarded medium
+test/search-stop.test.js,4.742,1.029,0.115,3.598,0,0,,parallel light
+test/search-terms.test.js,0.765,0.910,0.163,-0.308,0,0,,parallel light
+test/search-wikipedia.test.js,0.809,0.948,0.129,-0.267,0,0,,parallel light
+test/service-kit.test.js,1.584,1.732,0.257,-0.404,0,0,,parallel light
+test/session-cookies.test.js,0.244,0.176,0.061,0.008,0,0,,parallel light
+test/setup-api.test.js,33.938,38.647,5.177,-9.886,0,0,,guarded main
+test/setup-hosts.test.js,9.313,11.865,7.279,-9.831,0,0,,guarded main
+test/setup-providers.test.js,10.276,13.666,5.158,-8.548,0,0,,guarded main
+test/setup-recommended-working.test.js,30.748,35.864,5.523,-10.638,0,0,,guarded main
+test/setup-seed-offers.test.js,6.416,10.145,3.692,-7.422,0,0,,guarded medium
+test/setup-unavailable-reasons.test.js,16.340,20.082,2.652,-6.395,0,0,,guarded medium
+test/slow-offer-first-answer.test.js,35.978,15.645,5.009,15.325,0,0,,guarded main
+test/space-workflows.test.js,2.584,2.544,0.392,-0.351,0,0,,parallel light
+test/speech-key-test.test.js,0.701,0.580,0.102,0.020,0,0,,parallel light
+test/speech-on-behalf-of.test.js,5.322,9.636,3.278,-7.592,0,0,,guarded medium
+test/speech-own-machine.test.js,9.591,10.968,6.832,-8.209,0,0,,guarded main
+test/speech-stand-in.test.js,28.395,33.193,5.910,-10.708,0,0,,guarded medium
+test/speech-voice-delivery.test.js,12.696,18.077,4.438,-9.819,0,0,,guarded main
+test/spend-cap.test.js,16.156,20.571,2.987,-7.402,0,0,,guarded main
+test/ssrf.test.js,7.366,11.131,3.846,-7.612,0,0,,guarded medium
+test/stability-images.test.js,0.420,0.264,0.141,0.015,0,0,,parallel light
+test/stages-matrix.test.js,2.285,1.826,0.966,-0.507,0,0,,parallel light
+test/streamer-overview-cut-json.test.js,0.081,0.074,0.013,-0.006,0,0,,parallel light
+test/strict-schema.test.js,1.501,1.845,0.236,-0.581,0,0,,parallel light
+test/suites-run.test.js,3.166,3.036,0.520,-0.390,0,0,,parallel light
+test/task-category-replay.test.js,16.300,20.583,5.395,-9.678,0,0,,guarded medium
+test/task-choices.test.js,9.681,11.753,4.189,-6.261,0,0,,guarded main
+test/task-openai-prompt.test.js,2.370,2.389,0.489,-0.509,0,0,,parallel light
+test/task-router.test.js,25.443,28.070,4.677,-7.305,0,0,,guarded main
+test/telemetry.test.js,7.296,9.851,5.934,-8.489,0,0,,guarded medium
+test/term-discovery-run.test.js,35.327,36.203,5.244,-6.120,0,0,,guarded main
+test/term-discovery-workflow.test.js,0.083,0.041,0.042,-0.001,0,0,,parallel light
+test/text-policy-shared.test.js,1.757,1.825,0.399,-0.467,0,0,,parallel light
+test/transcribe-inline.test.js,5.196,9.111,2.351,-6.266,0,0,,guarded medium
+test/transcribe-media-ref.test.js,6.242,9.892,3.262,-6.912,0,0,,guarded medium
+test/transcribe-range-cache.test.js,0.123,0.090,0.025,0.008,0,0,,parallel light
+test/transcribe-window.test.js,9.007,10.760,4.007,-5.760,0,0,,guarded medium
+test/transcript-floor.test.js,1.344,1.448,0.250,-0.354,0,0,,parallel light
+test/ui-layout.test.js,26.280,27.475,6.360,-7.555,0,0,,guarded medium
+test/usage-calls.test.js,11.589,12.324,3.526,-4.261,0,0,,guarded medium
+test/usage-sample.test.js,9.413,10.760,5.181,-6.528,0,0,,guarded main
+test/usage-series.test.js,6.762,9.467,3.761,-6.465,0,0,,guarded main
+test/user-modules.test.js,7.431,11.061,3.378,-7.008,0,0,,guarded medium
+test/v1-models.test.js,18.270,22.180,6.174,-10.084,0,0,,guarded main
+test/versioning.test.js,52.911,55.228,6.161,-8.478,0,0,,guarded medium
+test/vhost-catchall.test.js,0.081,0.042,0.036,0.003,0,0,,parallel light
+test/video-analysis-frames.test.js,0.890,1.013,0.220,-0.343,0,0,,parallel light
+test/video-analysis.test.js,44.605,46.937,6.454,-8.785,0,0,,guarded main
+test/whisper-read-timeout.test.js,0.243,0.085,0.037,0.121,0,0,,parallel light
+test/whisper-unreadable.test.js,8.908,12.546,5.087,-8.725,0,0,,guarded main
+test/willing-job.test.js,9.824,10.596,4.086,-4.858,0,0,,guarded medium
+test/willing.test.js,9.657,10.833,2.857,-4.033,0,0,,guarded medium
+test/word-timing.test.js,0.123,0.074,0.017,0.032,0,0,,parallel light
+test/work-day.test.js,11.639,11.497,5.326,-5.184,0,0,,guarded medium
+test/workflows.test.js,116.592,122.747,7.450,-13.605,0,0,,guarded main
