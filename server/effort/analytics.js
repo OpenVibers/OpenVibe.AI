@@ -2,9 +2,11 @@
 const { AiError } = require('../util');
 const { checkEffort } = require('./providers');
 const round = v => v == null ? null : Math.round(Number(v) * 1e8) / 1e8;
-function createAnalytics({ db, catalog, registry = null, pool = null, clock = { now: () => Date.now() } }) {
+function createAnalytics({ db, catalog, registry = null, pool = null, clock = { now: () => Date.now() }, fidelity = null }) {
     const cache = new Map();
-    async function estimate(query) {
+    /** `exact` (internal, curves only): {provider, model} lowercased; prices only that one catalog offer, never
+     *  the slug's other providers, so a score and a cost are one endpoint's measurements. */
+    async function estimate(query, catalogData = null, exact = null) {
         const model = query.model;
         if (typeof model !== 'string' || !model || model.length > 256) throw new AiError(422, 'input.invalid', 'model is required');
         const effort = checkEffort(query.effort || 'medium');
@@ -13,13 +15,16 @@ function createAnalytics({ db, catalog, registry = null, pool = null, clock = { 
         if (kind !== null && (typeof kind !== 'string' || !/^[a-z][a-z0-9_.-]{0,99}$/.test(kind))) throw new AiError(422, 'input.invalid', 'invalid kind');
         const input = query.input_tokens === undefined ? null : Number(query.input_tokens);
         if (input !== null && (!Number.isSafeInteger(input) || input < 1 || input > 10000000)) throw new AiError(422, 'input.invalid', 'input_tokens must be an integer from 1 to 10000000');
-        const key = JSON.stringify([model, effort, kind, input]);
+        const key = JSON.stringify([model, effort, kind, input, exact ? [exact.provider, exact.model] : null]);
         const hit = cache.get(key);
         if (hit && hit.until > clock.now()) return hit.value;
-        const data = await catalog.models({ days: 7 });
+        const data = catalogData || await catalog.models({ days: 7 });
         const prices = [];
         for (const m of data.models || []) for (const o of m.offers || []) {
-            if (![m.slug, m.canonical, o.model, `${o.provider}/${o.model}`].includes(model) || !o.price) continue;
+            const matches = exact
+                ? String(o.provider || '').toLowerCase() === exact.provider && String(o.model || '').toLowerCase() === exact.model
+                : [m.slug, m.canonical, o.model, `${o.provider}/${o.model}`].includes(model);
+            if (!matches || !o.price) continue;
             prices.push({ provider: o.provider, model: o.model, pin: o.price.in, pout: o.price.out, pcached: o.price.cached == null ? o.price.in : o.price.cached });
         }
         // Catalog provider names are public upstream names (the internal shared route
@@ -77,7 +82,47 @@ function createAnalytics({ db, catalog, registry = null, pool = null, clock = { 
         const rungs = rows.map(r => ({ rung: Number(r.rung), n: Number(r.n), cost_usd: round(r.cost_usd) }));
         return { ladder_id: id, cost_usd: round(rungs.reduce((n, r) => n + r.cost_usd, 0)), rungs };
     }
-    return { estimate, ladder };
+    /** Matched quality-effort curves (item 124): Bench fidelity scores joined to 30-day receipt-backed
+     *  effort cost bands, per model and effort level. A point exists only where BOTH sides measured it —
+     *  unmatched models/levels are counted, never filled in. */
+    async function curves() {
+        let fidelityMap = new Map();
+        if (fidelity && typeof fidelity.read === 'function') {
+            try { fidelityMap = await fidelity.read() || new Map(); } catch { fidelityMap = new Map(); }
+        }
+        const byOffer = new Map();
+        for (const [key, v] of fidelityMap) {
+            const raw = String(key);
+            const sep = raw.indexOf('\0');
+            const provider = sep >= 0 ? raw.slice(0, sep).trim().toLowerCase() : '';
+            const model = sep >= 0 ? raw.slice(sep + 1).trim().toLowerCase() : raw.trim().toLowerCase();
+            if (!provider || !model || !v || v.score == null) continue;
+            const pairKey = `${provider}\0${model}`;
+            const cur = byOffer.get(pairKey);
+            if (!cur || (v.n || 0) > cur.n) byOffer.set(pairKey, { provider, model, score: v.score, n: v.n || 0 });
+        }
+        const offers = [...byOffer.values()].sort((a, b) => a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model)).slice(0, 25);
+        const catalogData = await catalog.models({ days: 7 });
+        const points = [];
+        let unmatched = 0;
+        for (const pair of offers) {
+            for (const effort of ['low', 'medium', 'high', 'max']) {
+                // Constrain both the provider and endpoint through the cost join: a score and a cost from
+                // different providers for the same bare model are not one measurement. The pair is matched to
+                // the catalog offer itself (case-insensitively, as the fidelity keys are lowercased), never
+                // through the slug matcher, where "provider/model" can be another offer's catalog slug.
+                const est = await estimate({ model: `${pair.provider}/${pair.model}`, effort }, catalogData, { provider: pair.provider, model: pair.model }).catch(() => null);
+                if (!est || est.low_usd == null) { unmatched++; continue; }
+                points.push({ provider: pair.provider, model: pair.model, effort,
+                    quality_score: pair.score, fidelity_n: pair.n,
+                    cost_low_usd: est.low_usd, cost_high_usd: est.high_usd, receipts_n: est.n });
+            }
+        }
+        return { points, basis: { window_days: 30, fidelity_models: byOffer.size, models_considered: offers.length,
+            unmatched_points: unmatched, note: 'a point needs both a Bench fidelity score and >=20 receipts for the same provider and model in 30 days' } };
+    }
+
+    return { estimate, ladder, curves };
 }
 async function cacheShares(db, clock) {
     const rows = await db.prepare(`SELECT q.provider_key, q.model_key, SUM(q.tokens_in)::numeric input,

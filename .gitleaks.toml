@@ -51,3 +51,9 @@ description = "Model id in the 2026-11-10 price-book proposal data, flagged as a
 condition = "AND"
 paths = ['''^scripts/pricebook-proposals-2026-11-10\.json$''']
 regexes = ['''^llama-3\.3-70b-instruct$''']
+
+[[allowlists]]
+description = "Made-up provider key in test/own-key-price.test.js (a person's own key whose answers are priced; a placeholder, not a secret)"
+condition = "AND"
+paths = ['''^test/own-key-price\.test\.js$''']
+regexes = ['''sk-test-price-0123456789WXYZ''']

@@ -20,6 +20,7 @@
  * and, for output structured, `grounding`: the sources behind each field of the object.
  */
 const { AiError } = require('../util');
+const { plainNumber } = require('./find-amounts');
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 
@@ -53,7 +54,7 @@ const CATEGORIES = Object.freeze({
 });
 const CATEGORY_NAMES = Object.keys(CATEGORIES);
 
-const hostOf = (url) => { try { return new URL(String(url)).hostname.toLowerCase().replace(/^www\./, ''); } catch { return ''; } };
+const hostOf = (url) => { try { return new URL(String(url)).hostname.toLowerCase().replace(/\.$/, '').replace(/^www\./, ''); } catch { return ''; } };
 
 /** Is this result of the category? Its site, its address, or a vertical engine found it. */
 function inCategory(cat, r) {
@@ -190,8 +191,7 @@ function decisionsAnswers(dec, json, pool) {
         const options = q.type === 'yes_no' ? ['yes', 'no', 'unknown'] : q.type === 'choice' ? [...Object.keys(q.criteria), 'unknown'] : null;
         if (options && !options.includes(value)) value = 'unknown';
         if (q.type === 'score' && !(Number.isInteger(value) && value >= 0 && value < q.criteria.length)) value = null;
-        if (q.type === 'number' && !Number.isFinite(Number(value))) value = null;
-        if (q.type === 'number' && value != null) value = Number(value);
+        if (q.type === 'number') value = plainNumber(value);   // " ", "", true or [] is unknown (null), never 0 or 1
         if (q.type === 'text' && value != null) value = String(value).slice(0, 1000);
         let probabilities = null;
         if (a.probabilities && typeof a.probabilities === 'object' && (options || q.type === 'score')) {

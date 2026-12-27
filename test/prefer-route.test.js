@@ -48,6 +48,9 @@ t.test("a person with their own anthropic key, asking for anthropic/claude-opus-
     await model('anthropic', 'claude-opus-5-5', { cost: { in_per_mtok: 5, out_per_mtok: 25 }, supports: { json: true }, metadata: { tier: 'strong', ...DESCRIBED } });
     let r = await request(h.base, 'PUT', '/api/v1/me/credentials/anthropic', { tok: person, body: { provider: 'anthropic', key: ANTHROPIC_KEY, models: { chat: 'm-one' } } });
     assert.strictEqual(r.status, 200, r.text);
+    // Dana allows Live, the service that runs for her here, to use her keys (L55 C3).
+    r = await request(h.base, 'PUT', '/api/v1/me/key-apps/live', { tok: person, body: { provider: '*' } });
+    assert.strictEqual(r.status, 200, r.text);
     const before = net.calls;
     r = await request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: service, body: {
         workflow: 'live.viewers.line', input: { role: 'chat', user: 'say hi' }, on_behalf_of: { type: 'user', id: DANA },

@@ -122,6 +122,21 @@ function registerAiGauges(registry, { runs, registry: ai, pool, balance = null, 
     });
     registry.gauge({ name: 'ai_runs_max_concurrent', help: 'Runs allowed to execute at once (AI_MAX_CONCURRENT_RUNS)', collect: () => runs.stats().max_concurrent });
     registry.gauge({ name: 'ai_runs_max_queued', help: 'Runs allowed to wait for a slot (AI_MAX_QUEUED_RUNS)', collect: () => runs.stats().max_queued });
+    // The shared local model per caller (plan new 243, server/budget/local-share.js): who held it, and who was turned
+    // away by AI_LOCAL_LLM_CALLER_BUDGETS. Callers are service ids, `app`, `person` or `other`, never a person's id.
+    const localShare = () => (pool && typeof pool.localShare === 'function' ? pool.localShare() : []);
+    registry.gauge({
+        name: 'ai_local_model_seconds', help: 'Seconds each caller held the shared local model since start', labelNames: ['caller'],
+        collect: () => localShare().map((r) => ({ labels: { caller: r.caller }, value: r.seconds })),
+    });
+    registry.gauge({
+        name: 'ai_local_model_calls', help: 'Calls each caller made to the shared local model since start', labelNames: ['caller'],
+        collect: () => localShare().map((r) => ({ labels: { caller: r.caller }, value: r.calls })),
+    });
+    registry.gauge({
+        name: 'ai_local_model_budget_refused', help: 'Local model offers skipped because the caller had used its budget (AI_LOCAL_LLM_CALLER_BUDGETS)', labelNames: ['caller'],
+        collect: () => localShare().map((r) => ({ labels: { caller: r.caller }, value: r.refused })),
+    });
     registry.gauge({
         name: 'ai_provider_circuit', help: 'Circuit-breaker state of each active provider (1 = the current state)', labelNames: ['provider', 'state'],
         collect: async () => (await providerView(ai, pool)).flatMap(p => CIRCUIT_STATES.map(state => ({ labels: { provider: p.key, state }, value: p.circuit === state ? 1 : 0 }))),
@@ -152,6 +167,17 @@ function registerAiGauges(registry, { runs, registry: ai, pool, balance = null, 
             const rows = await db.prepare('SELECT provider_key, failure_class, count FROM provider_failure_counts').all().catch(() => []);
             return (rows || []).map((r) => ({ labels: { provider: r.provider_key, class: r.failure_class }, value: Number(r.count) || 0 }));
         },
+    });
+    // Plan 241 (next): the router's usage reads since this process started, and how many a usage cache of each length
+    // would have skipped (AI_ROUTING_USAGE_CACHE_MS): rereads{within="5s"} over reads{result="read"} is what 5000 saves.
+    const usageStats = () => (pool && typeof pool.usageReadStats === 'function' ? pool.usageReadStats() : []);
+    registry.gauge({
+        name: 'ai_routing_usage_reads_total', help: 'Usage reads made by routing (state: provider states, allowance: free allowances), by result; cached counts provider totals answered from memory', labelNames: ['kind', 'result'],
+        collect: () => usageStats().flatMap((u) => ['read', 'failed', 'cached'].map((result) => ({ labels: { kind: u.kind, result }, value: u[result === 'read' ? 'reads' : result] }))),
+    });
+    registry.gauge({
+        name: 'ai_routing_usage_rereads_total', help: 'Routing usage reads a usage cache of this length would have skipped: every total in them still held by such a cache (filled within this length, no run recorded since)', labelNames: ['kind', 'within'],
+        collect: () => usageStats().flatMap((u) => Object.entries(u.rereads).map(([within, value]) => ({ labels: { kind: u.kind, within }, value }))),
     });
     registry.gauge({
         name: 'ai_provider_credentials_missing', help: 'Active providers whose secret reference does not resolve (1 = missing)', labelNames: ['provider'],

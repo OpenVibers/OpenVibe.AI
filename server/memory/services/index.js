@@ -6,6 +6,7 @@
  *   PUT    /api/v1/memory/services/:provider       store or replace the key, then test it
  *   DELETE /api/v1/memory/services/:provider       forget the key
  *   POST   /api/v1/memory/services/:provider/sync  read the service and put what it has into the store
+ *   GET    /api/v1/memory/discover?sources=a,b     read only the named services and show what is new; writes nothing
  *
  * The key is sealed (server/memory/services/keys.js) and opened only for the duration of one probe or sync. It is
  * never in a URL, a log line, an error or an answer. A sync hands the adapter's items to the store's own batch, so
@@ -20,6 +21,7 @@ const { createServiceTransport, assertPublicBaseUrl } = require('./transport');
 
 const MAX_SYNC = 1000;
 const BATCH = 200;
+const DISCOVER_ITEMS = 200;   // the notes a discovery shows per source; the counts cover every one
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 function createMemoryServices({ db, config, clock = { now: () => Date.now() }, log = console, memory, transport = null, lookup = null }) {
@@ -31,7 +33,8 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
         return u.toString().replace(/\/+$/, '');
     }
     const adapterOf = (provider) => {
-        const adapter = ADAPTERS[provider];
+        // Own names only: `constructor`, `toString` or `__proto__` are an object's, not a memory service's.
+        const adapter = Object.prototype.hasOwnProperty.call(ADAPTERS, provider) ? ADAPTERS[provider] : null;
         if (!adapter) throw new AiError(404, 'memory.service_not_found', 'no such memory service');
         return adapter;
     };
@@ -94,23 +97,25 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
     }
 
     /**
-     * Read one connected service and put its notes in the person's store. The adapter sees the decrypted key for this
-     * call only; the store's batch does the redaction, the dedupe and the suggestion rule again.
+     * Read one connected service with its key, for this call only. `record` is false for a discovery, which writes
+     * nothing at all, not even the connection's health.
      */
-    async function sync(subject, provider) {
+    async function readService(subject, provider, { record = true } = {}) {
         const adapter = adapterOf(provider);
-        const owner = `user:${subject}`;
         const view = (await keys.list(subject)).find((r) => r.provider === provider);
         if (!view) throw new AiError(404, 'memory.service_not_found', 'that memory service is not connected');
         // Judge and resolve the base before the key is opened: a refused host never sees the person's key.
-        const base = await baseFor(view, adapter);
-        const { key } = await keys.openFor(subject, provider);
-        let found;
+        let base = await baseFor(view, adapter);
+        const opened = await keys.openFor(subject, provider);
+        const { key } = opened;
+        // The key goes only to the host stored with it: when the person replaced both while this host was judged, the
+        // opened row's own host is judged instead (nothing is sent before that), never the one read a moment earlier.
+        if ((opened.row.base_url || null) !== (view.base_url || null)) base = await baseFor(opened.row, adapter);
         try {
-            found = await adapter.list({ key, baseUrl: base, request: guarded.get, limit: MAX_SYNC });
+            return await adapter.list({ key, baseUrl: base, request: guarded.get, limit: MAX_SYNC });
         } catch (err) {
-            await keys.markProbe(subject, provider, { ok: false, error: err && err.message });
-            log.warn(`[memory] ${provider} sync failed: ${err && err.code ? err.code : 'error'}`);
+            if (record) await keys.markProbe(subject, provider, { ok: false, error: err && err.message });
+            log.warn(`[memory] ${provider} ${record ? 'sync' : 'discovery'} failed: ${err && err.code ? err.code : 'error'}`);
             if (String(err && err.code) === 'memory.service_blocked') {
                 throw new AiError(422, 'memory.service_url', 'the service resolves to a non-public address');
             }
@@ -120,7 +125,10 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
             throw new AiError(err && err.status === 401 ? 401 : 502, err && err.code ? err.code : 'memory.service_failed',
                 err && err.status === 401 ? 'the service refused the key' : 'the memory service did not answer');
         }
-        // Redact here as well as in the store, so an item that is only a secret is dropped (not a whole batch refused).
+    }
+
+    /** The adapter's records as store items. An item that is only a secret is dropped (not a whole batch refused). */
+    function toItems(found, provider) {
         const items = [];
         let skipped = 0;
         for (const raw of found) {
@@ -131,6 +139,17 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
                 source_ref: raw.source_ref || null, confidence: 0.8, ...(raw.seen_at ? { seen_at: raw.seen_at } : {}),
             });
         }
+        return { items, skipped };
+    }
+
+    /**
+     * Read one connected service and put its notes in the person's store. The adapter sees the decrypted key for this
+     * call only; the store's batch does the redaction, the dedupe and the suggestion rule again.
+     */
+    async function sync(subject, provider) {
+        const owner = `user:${subject}`;
+        const found = await readService(subject, provider);
+        const { items, skipped } = toItems(found, provider);
         let created = 0;
         let deduped = 0;
         for (let i = 0; i < items.length; i += BATCH) {
@@ -146,7 +165,45 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
         return { provider, found: found.length, imported: created, deduped, skipped };
     }
 
-    return { list, put, remove, sync, adapterOf, PROVIDERS, SUBJECT_RE };
+    /**
+     * Discovery: what the named services hold, and which of it the store already has. Read-only and opt-in per
+     * source: only the sources the person names are read, and nothing is written (no item, no sync time, no health).
+     * The person sees the redacted text of each new note, so they can decide before a sync.
+     */
+    async function discover(subject, sourcesParam) {
+        const named = [...new Set(String(sourcesParam == null ? '' : sourcesParam).split(',').map((s) => s.trim()).filter(Boolean))];
+        if (!named.length) throw new AiError(422, 'memory.sources_required', 'name the sources to read (sources=mem0,letta,zep): nothing is read unless you name it');
+        for (const id of named) adapterOf(id);
+        memory.assertConfigured();
+        const owner = `user:${subject}`;
+        const out = [];
+        for (const provider of named) {
+            let found;
+            try { found = await readService(subject, provider, { record: false }); } catch (err) {
+                if (!(err instanceof AiError)) throw err;
+                out.push({ source: provider, status: err.code === 'memory.service_not_found' ? 'not_connected' : 'failed', code: err.code, detail: err.detail || err.message });
+                continue;
+            }
+            const { items, skipped } = toItems(found, provider);
+            const clean = items.map((it) => ({ ...it, text: redact(it.text).text }));
+            const macs = clean.map((it) => memory.macOf(it.text));
+            const known = await memory.knownMacs(owner, 'user', macs);
+            const seen = new Set();
+            const notes = clean.map((it, i) => {
+                const change = known.has(macs[i]) || seen.has(macs[i]) ? 'same' : 'new';
+                seen.add(macs[i]);
+                return { text: it.text, kind: it.kind, change, ...(it.source_ref ? { source_ref: it.source_ref } : {}), ...(it.seen_at ? { seen_at: it.seen_at } : {}) };
+            });
+            const fresh = notes.filter((n) => n.change === 'new').length;
+            out.push({
+                source: provider, status: 'read', found: found.length, new: fresh, same: notes.length - fresh, skipped,
+                items: notes.slice(0, DISCOVER_ITEMS), truncated: notes.length > DISCOVER_ITEMS,
+            });
+        }
+        return { read_only: true, sources: out };
+    }
+
+    return { list, put, remove, sync, discover, adapterOf, PROVIDERS, SUBJECT_RE };
 }
 
 module.exports = { createMemoryServices, SUBJECT_RE };

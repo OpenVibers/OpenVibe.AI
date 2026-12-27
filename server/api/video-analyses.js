@@ -127,10 +127,12 @@ function videoAnalysesRouter({ config, runs, auth, videoAnalysis, store, mediaSt
             const index = Number(req.params.frame);
             const frame = (va.frames || [])[index];
             if (!frame) throw new AiError(404, 'video_analysis.frame_not_found', 'no such frame');
-            // The frame is a private Media object when Media holds one; else the copy on this host.
+            // The frame is a private Media object when Media holds one; else the copy on this host. Media is asked as the
+            // run's verified viewer, never as the person the body named.
             if (frame.media_id && mediaStore && typeof mediaStore.bytes === 'function') {
+                const viewer = typeof runs.mediaViewerOf === 'function' ? await runs.mediaViewerOf(va.id) : null;
                 let got;
-                try { got = await mediaStore.bytes(frame.media_id, { owner: va.owner && va.owner.id }); }
+                try { got = await mediaStore.bytes(frame.media_id, { owner: viewer }); }
                 catch (err) { throw new AiError(err.status === 404 ? 404 : err.status === 413 ? 413 : 503, err.code || 'media.unavailable', err.message || 'Media could not read the frame'); }
                 res.set({ 'Content-Type': got.mime || 'image/jpeg', 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex' });
                 res.send(got.buffer);

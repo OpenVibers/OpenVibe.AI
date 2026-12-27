@@ -7,9 +7,41 @@
  * way a workflow's is: the vision route for a keyframe (with the picture), the JSON route for the whole
  * video. An answer that is not valid JSON is asked once more; a second bad answer fails that step with
  * a named gap, because nothing is ever filled in.
+ *
+ * Both tries are paid provider calls, so the answer (and the error a failed retry throws) carries the
+ * tokens and the cost of every try, never only the last one's.
  */
 const { AiError, parseJsonLoose, sha256 } = require('../util');
 const schemas = require('../schemas');
+
+/** What one provider call spent, in the shape call() answers with. */
+function spendOf(exec) {
+    return {
+        provider: (exec && exec.provider) || null, model: (exec && exec.model) || null,
+        tokens_in: (exec && exec.usage && exec.usage.input) || 0, tokens_out: (exec && exec.usage && exec.usage.output) || 0,
+        cost_usd: Number(exec && exec.cost) || 0, synthetic: Boolean(exec && exec.synthetic),
+    };
+}
+
+/** The tokens and the cost of an earlier try, added to what a later one spent. */
+function addSpend(later, earlier) {
+    return {
+        tokens_in: (Number(later && later.tokens_in) || 0) + earlier.tokens_in,
+        tokens_out: (Number(later && later.tokens_out) || 0) + earlier.tokens_out,
+        cost_usd: (Number(later && later.cost_usd) || 0) + earlier.cost_usd,
+    };
+}
+
+/** An error that still says what its tries spent, so the run counts them. */
+function withSpend(err, spent) {
+    if (!err || typeof err !== 'object') return err;
+    const total = addSpend(err, spent);
+    err.tokens_in = total.tokens_in; err.tokens_out = total.tokens_out; err.cost_usd = total.cost_usd;
+    if (err.provider === undefined) err.provider = spent.provider;
+    if (err.model === undefined) err.model = spent.model;
+    if (spent.synthetic) err.synthetic = true;
+    return err;
+}
 
 function createLlm({ registry, pool, config = {}, log = console, clock = { now: () => Date.now() } }) {
     async function routeFor(key) {
@@ -43,26 +75,27 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
         const text = exec.result.text || '';
         let json = exec.result.json || null;
         if (!json) json = parseJsonLoose(text);
+        const spent = spendOf(exec);
         let valid = Boolean(json) && (!schema || schemas.validate(schema, json).valid);
         if (!valid && retry) {
             const problem = json ? schemas.validate(schema, json).errors.map((e) => e.path + ' ' + e.message).join('; ') : 'the answer was not JSON';
-            return await call({
-                routeKey, system, user: user + '\n\nYour previous answer was not valid (' + problem.slice(0, 400) + '). Answer again with only the JSON object the instructions name, nothing before or after it.',
-                image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx, retry: false,
-            });
+            let again;
+            try {
+                again = await call({
+                    routeKey, system, user: user + '\n\nYour previous answer was not valid (' + problem.slice(0, 400) + '). Answer again with only the JSON object the instructions name, nothing before or after it.',
+                    image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx, retry: false,
+                });
+            } catch (err) { throw withSpend(err, spent); }
+            return { ...again, ...addSpend(again, spent), ms: clock.now() - t0, synthetic: again.synthetic || spent.synthetic };
         }
         if (!valid) {
             const errors = json ? schemas.validate(schema, json).errors : [{ path: '/', message: 'not JSON' }];
-            throw new AiError(502, 'output.invalid', 'the model answered a shape a video analysis cannot use: ' + errors.map((e) => e.path + ' ' + e.message).slice(0, 4).join('; '));
+            throw withSpend(new AiError(502, 'output.invalid', 'the model answered a shape a video analysis cannot use: ' + errors.map((e) => e.path + ' ' + e.message).slice(0, 4).join('; ')), spent);
         }
-        return {
-            json, provider: exec.provider || null, model: exec.model || null,
-            tokens_in: (exec.usage && exec.usage.input) || 0, tokens_out: (exec.usage && exec.usage.output) || 0,
-            cost_usd: Number(exec.cost) || 0, ms: clock.now() - t0, route, synthetic: Boolean(exec.synthetic),
-        };
+        return { json, ...spent, ms: clock.now() - t0, route };
     }
 
     return { call, routeFor };
 }
 
-module.exports = { createLlm };
+module.exports = { createLlm, spendOf, withSpend };

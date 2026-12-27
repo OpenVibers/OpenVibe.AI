@@ -20,6 +20,7 @@ const { CAPS } = require('../auth');
 const { appAttribution } = require('../apps');
 const { VOICES, FORMATS } = require('../providers/speech');
 const { compact, receiptId } = require('../exchange/receipts');
+const { nameRefusalReceipt } = require('../util');
 
 const gatewaySafe = (status) => (status === 502 || status === 504 ? 503 : status === 422 ? 400 : status);
 
@@ -27,8 +28,62 @@ function openaiError(res, status, message, code, type) {
     res.status(status).json({ error: { message: String(message || 'error').slice(0, 1000), type: type || (status === 401 || status === 403 ? 'authentication_error' : status === 429 ? 'rate_limit_error' : status === 402 ? 'insufficient_quota' : status >= 500 ? 'api_error' : 'invalid_request_error'), code: code || null, param: null } });
 }
 
-function speechRouter({ runs, auth, config, presets = null, receipts = null, db = null, log = console }) {
+const MACHINE_VOICE = 'machine:';
+const PERSON_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+
+/**
+ * Who a reading on the person's own computer is for (plan 141): the person with their own token, or the Frame's
+ * /speech (svc:network) naming them. An app's project, any other service and a mismatch are refused: no one else
+ * makes a person's computer read. → the person's usr_ id, or { status, message }
+ */
+function machineReader(principal, b) {
+    const named = [b.on_behalf_of, b.x_openvibe && typeof b.x_openvibe === 'object' ? b.x_openvibe.on_behalf_of : undefined, principal.onBehalfOf != null ? { type: 'user', id: principal.onBehalfOf } : undefined]
+        .filter((x) => x !== undefined && x !== null);
+    if (principal.kind === 'app') return { status: 403, message: 'an app cannot read aloud on a person\'s own computer' };
+    if (principal.kind === 'user') named.push({ type: 'user', id: principal.subject && principal.subject.id });
+    else if (principal.sub !== 'svc:network') return { status: 403, message: 'only the person, or OpenVibe.Network for them, reads aloud on their own computer' };
+    const ids = [...new Set(named.map((o) => (o && typeof o === 'object' && o.type === 'user' ? String(o.id) : '')))];
+    if (ids.length !== 1 || !PERSON_RE.test(ids[0])) return { status: ids.length > 1 ? 403 : 400, message: 'a reading on your own computer names one person, the one asking' };
+    return ids[0];
+}
+
+function speechRouter({ runs, auth, config, machines = null, presets = null, receipts = null, db = null, log = console }) {
     const r = express.Router();
+    const machineVoices = Boolean(config.speech && config.speech.machineVoices && machines && machines.enabled && typeof machines.speak === 'function');
+
+    /**
+     * A voice on the person's own computer (`machine:<voice>`, model = its speech model; AI_MACHINE_VOICES=1, off by
+     * default): no run, no price and no receipt. The words go once, through OpenVibe.Bot as the person, to their own
+     * machine; they are not kept or logged here. Never another voice: a miss is an error, not an OpenVibe voice.
+     */
+    async function machineSpeech(req, res, b, voice) {
+        const who = machineReader(req.principal, b);
+        if (typeof who !== 'string') return openaiError(res, who.status, who.message, who.status === 403 ? 'capability.denied' : 'input.invalid');
+        // machines.speak holds the reading to bot.command@1's limits (1 to 1000 characters, a speed of 0.5 to 2): 400.
+        const speed = b.speed == null ? 1 : Number(b.speed);
+        res.setHeader('Cache-Control', 'no-store');
+        const left = new AbortController();
+        const gone = () => { if (!res.writableEnded) left.abort(); };
+        res.on('close', gone);
+        let got;
+        try {
+            got = await machines.speak({ subject: who, model: b.model, voice, input: b.input, speed,
+                signal: AbortSignal.any([left.signal, AbortSignal.timeout(65000)]), timeoutMs: 60000 });
+        } catch (err) {
+            if (left.signal.aborted) return undefined;   // the page left: nothing more is sent
+            const status = gatewaySafe((err && err.status) || 503);
+            return openaiError(res, status >= 500 ? 503 : status, err && err.message, (err && err.code) || 'machine.failed');
+        } finally {
+            res.off('close', gone);
+        }
+        if (left.signal.aborted || res.destroyed) return undefined;
+        res.locals.inferenceCharge = 0;
+        res.status(200);
+        res.setHeader('Content-Type', got.mimeType);
+        res.setHeader('Content-Length', got.audio.length);
+        res.setHeader('x-openvibe-voice-source', 'machine');
+        return res.send(got.audio);
+    }
     // Developer apps call with ai.app.run, the public capability they already hold (ADR-014; AI Exchange D8').
     const allow = auth.appOrCap(CAPS.appRun, CAPS.runCreate);
 
@@ -41,6 +96,11 @@ function speechRouter({ runs, auth, config, presets = null, receipts = null, db 
         if (text.length > 4096) return openaiError(res, 400, 'input is longer than 4096 characters', 'input.invalid');
         const voice = b.voice;
         if (typeof voice !== 'string' || !voice) return openaiError(res, 400, 'voice must be a voice id', 'input.invalid');
+        if (voice.startsWith(MACHINE_VOICE) && machineVoices) {
+            const format = b.response_format == null ? 'mp3' : b.response_format;
+            if (!FORMATS[format]) return openaiError(res, 400, 'response_format must be mp3, ogg_opus or wav', 'input.invalid');
+            return machineSpeech(req, res, b, voice.slice(MACHINE_VOICE.length));
+        }
         const entry = VOICES[voice];
         // A voice nobody knows is refused, never silently spoken in another voice.
         if (!entry) return openaiError(res, 404, `unknown voice ${voice.slice(0, 80)}`, 'ai.model_not_found');
@@ -54,8 +114,11 @@ function speechRouter({ runs, auth, config, presets = null, receipts = null, db 
         if (b.max_cost_usd != null) input.max_cost_usd = b.max_cost_usd;
         let body = { workflow: 'ai.speak', input, idempotency_key: req.get('idempotency-key') || undefined };
         // A first-party service naming the person it acts for (the runs API's on_behalf_of). An app run is its
-        // project's and never names a person, as on the runs API.
-        if (b.on_behalf_of != null) body = { ...body, on_behalf_of: b.on_behalf_of };
+        // project's and never names a person, as on the runs API: in the body's top level or in x_openvibe.
+        if (b.on_behalf_of != null) {
+            if (req.principal.kind === 'app') return openaiError(res, 403, 'an app run is attributed to its project, never to a person', 'capability.denied');
+            body = { ...body, on_behalf_of: b.on_behalf_of };
+        }
         const obo = b.x_openvibe && typeof b.x_openvibe === 'object' ? b.x_openvibe.on_behalf_of : undefined;
         if (obo !== undefined) {
             if (req.principal.kind === 'app') return openaiError(res, 403, 'an app run is attributed to its project, never to a person', 'capability.denied');
@@ -75,6 +138,7 @@ function speechRouter({ runs, auth, config, presets = null, receipts = null, db 
             const status = gatewaySafe((err && err.status) || 500);
             if (status === 429 && err.retryAfter) res.setHeader('Retry-After', String(err.retryAfter));
             if (status >= 500) log.warn(`[ai] /v1/audio/speech: ${err && err.message}`);
+            nameRefusalReceipt(res, err);
             return openaiError(res, status, err && (err.detail || err.message), err && err.code);
         }
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);

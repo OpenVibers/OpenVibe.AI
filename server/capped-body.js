@@ -50,4 +50,19 @@ async function readCapped(res, maxBytes, { signal = null } = {}) {
     }
 }
 
-module.exports = { readCapped };
+const MiB = 1024 * 1024;
+
+/**
+ * The set limits of the other full-body reads: a provider's audio or picture and a search source's picture. Each is
+ * well past the largest normal answer, so a normal read is whole; past it, the read stops instead of filling memory.
+ */
+const LIMITS = Object.freeze({
+    // 4,096 characters (the speech route's limit) of 44.1 kHz 16-bit WAV at ElevenLabs' slowest pace is about 35 MiB.
+    providerAudio: 64 * MiB,
+    // A 2K PNG from an image model is under 16 MiB.
+    providerImage: 32 * MiB,
+    // Pixabay's largest picture (largeImageURL) is 1,280 px wide, about 1 MiB.
+    searchImage: 16 * MiB,
+});
+
+module.exports = { readCapped, LIMITS };

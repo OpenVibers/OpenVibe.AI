@@ -87,7 +87,50 @@ function createVault({ settings, clock = { now: () => Date.now() }, log = consol
         return out;
     }
 
-    return { load, put, remove, hints };
+    /**
+     * Name → when the key stored now was linked: the oldest activation, in an unbroken run back from the active revision,
+     * that holds the same key (by fingerprint, never a value). Every key and origin lives in one store, so a marker's
+     * set_at is the store's last change: saving another provider's key moves it. This is the key's own link time. A
+     * history longer than it reads gives its oldest matching activation, so the time is never earlier than the link.
+     */
+    async function linkedSince({ pages = 5, limit = 200 } = {}) {
+        const store = settings.providerKeys.store;
+        const summary = await store.summary();
+        const current = new Map();   // 'name.key' → { fp, at }: the marker of the active revision
+        for (const [k, m] of Object.entries(summary.secrets || {})) {
+            if (k.endsWith('.key') && m && m.fingerprint && m.set_at) current.set(k, { fp: m.fingerprint, at: m.set_at });
+        }
+        const newest = Math.max(...[...current.values()].map((c) => Date.parse(c.at)));
+        /** Walk the activations newest first; a key's run ends at the first one that does not hold it. */
+        const walk = (rows) => {
+            const since = new Map([...current].map(([k, c]) => [k, c.at]));
+            const open = new Set(current.keys());
+            const activated = rows.filter((r) => r && r.activated_at && Date.parse(r.activated_at) <= newest)
+                .sort((a, b) => Date.parse(b.activated_at) - Date.parse(a.activated_at) || b.revision - a.revision);
+            for (const r of activated) {
+                for (const k of [...open]) {
+                    const v = r.values && r.values[k];
+                    if (v && v.fingerprint === current.get(k).fp) since.set(k, r.activated_at);
+                    else open.delete(k);
+                }
+                if (!open.size) break;
+            }
+            return { since, open };
+        };
+        const rows = [];
+        let before = null;
+        let out = walk(rows);
+        for (let i = 0; i < pages && current.size; i++) {
+            const page = await store.history({ limit, before });
+            rows.push(...page);
+            out = walk(rows);
+            if (!out.open.size || page.length < limit) break;
+            before = page[page.length - 1].revision;
+        }
+        return new Map([...out.since].map(([k, at]) => [k.slice(0, -4), at]));
+    }
+
+    return { load, put, remove, hints, linkedSince };
 }
 
 /**

@@ -22,6 +22,7 @@ const workflow = {
             returns: 'Three to five original caption ideas for that format.',
             access: { guest: false, signed_in: true, floor_18: false }, costs_coins: true,
             start_url: 'https://openvibe.meme/',
+            artifact_type: 'caption', destination: { product: 'meme', lands_as: 'shown' },
         },
     },
 };

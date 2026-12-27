@@ -248,6 +248,25 @@ async function waitForRun(h, id, tok, tries = 200) {
         assert.strictEqual(slow.calls.length, calls, 'cancelling stopped every later capture');
         process.stdout.write('deep dive: cancel stops the next capture and model call\n');
         }
+
+        // ── An operator with ai.workflow.manage may cancel someone else's deep dive; a reader without it may not ──
+        {
+        const exchange = token('exchange', ['ai.run.create'], { sub: 'svc:exchange', ns: ['ai.complete'] });
+        const r = await request(h2.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'a checkout for a bike shop', depth: 'quick', on_behalf_of: { type: 'user', id: USER }, options: { sites: 2, viewports: [390], themes: ['light'], writeups: 0, images: { enabled: false } } } });
+        assert.strictEqual(r.status, 202);
+        const id = r.body.deep_dive.id;
+        assert.ok(await waitFor(h2, id, exchange, ['running'], 40));
+        const reader = token('reader', ['ai.run.create', 'ai.usage.read'], { sub: 'svc:reader' });
+        const refused = await request(h2.base, 'POST', `/api/v1/deep-dives/${id}/cancel`, { tok: reader, body: {} });
+        assert.strictEqual(refused.status, 404, `no ai.workflow.manage, no cancel (${refused.text})`);
+        const ops = token('ops', ['ai.run.create', 'ai.usage.read', 'ai.workflow.manage'], { sub: 'svc:ops' });
+        const c = await request(h2.base, 'POST', `/api/v1/deep-dives/${id}/cancel`, { tok: ops, body: {} });
+        assert.strictEqual(c.status, 200, `the operator override reaches the run (${c.text})`);
+        assert.strictEqual(c.body.deep_dive.status, 'cancelled');
+        const ended = await waitFor(h2, id, exchange, ['cancelled', 'failed', 'succeeded']);
+        assert.strictEqual(ended.status, 'cancelled', JSON.stringify(ended.error));
+        process.stdout.write('deep dive: an operator cancels another caller\'s dive; a reader cannot\n');
+        }
         captureDelayMs = 0;
 
         // ── A synthesis model that does not answer still leaves a report, assembled from the analyses ──

@@ -26,6 +26,7 @@ const LID = 'slst_01JAB2C3D4E5F6G7H8J9K0MNPQ';
             return json(reads < 2 ? { id: RID, status: 'searching', events: [{ type: 'queued' }, { type: 'plan' }] }
                 : { id: RID, status: 'done', output: { content: 'Five workshops [1].', citations: [{ n: 1, url: 'https://example.org/' }] }, events: [{ type: 'queued' }, { type: 'plan' }, { type: 'finding' }, { type: 'writing' }, { type: 'output' }, { type: 'done' }] });
         }
+        if (u.pathname === '/v1/find') return json({ things: [], sources: [], gaps: [], receipt: { engine: 'find', cost_usd: 0.02 } });
         if (u.pathname === '/v1/search/lists' && init.method === 'POST') return json({ id: LID, status: 'queued' }, 201);
         if (u.pathname === `/v1/search/lists/${LID}`) return json({ id: LID, status: 'verifying', matched: 1, items: [{ name: 'Alfama Lanterns', status: 'match' }] });
         return json({ detail: 'no' }, 404);
@@ -67,5 +68,19 @@ const LID = 'slst_01JAB2C3D4E5F6G7H8J9K0MNPQ';
     const bad = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'exchange_list', arguments: { criteria: ['x'] } } });
     assert.ok(bad.result.isError && /query says what the list is of/.test(bad.result.content[0].text));
     ok('exchange_list: answers its id while building, reads it later with { id }; a list needs a query');
+    // exchange_find waits longer than a find may run (12-23): a find answers within FIND_TIME_MS with what it has, and a tool
+    // that gave up before that left its caller with nothing and the key charged.
+    {
+        const { FIND_TIME_MS } = require('../server/search/find-profiles');
+        const waits = [], timeout = AbortSignal.timeout;
+        AbortSignal.timeout = (ms) => { waits.push(ms); return timeout.call(AbortSignal, ms); };
+        let found;
+        try { calls.length = 0; found = await callTool('exchange_find', { q: 'Sonic Timberland boot', profile: 'shoe_release' }); }
+        finally { AbortSignal.timeout = timeout; }
+        assert.deepEqual([calls.map((c) => `${c.method} ${c.path}`), found.receipt.engine], [['POST /v1/find'], 'find']);
+        assert.equal(waits.length, 1);
+        assert.ok(waits[0] > FIND_TIME_MS && waits[0] < 180000, `the tool waits ${waits[0]} ms: more than a find's ${FIND_TIME_MS}, less than nginx's 180 s`);
+    }
+    ok('exchange_find waits longer than a find may run');
     console.log(`exchange-mcp-research: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

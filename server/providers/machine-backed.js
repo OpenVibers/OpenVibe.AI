@@ -16,6 +16,10 @@
  * structured answer asked of `local` failed ("connection failed") and went to a paid provider. The schema travels in the
  * instructions (as for a gateway with no json_schema) and the answer must parse as JSON, or the host is asked.
  *
+ * Every request after the first one for the same call (asking the machine again, then the host's own server) is first
+ * put to req.sendAgain() when the pool passes it (the shared local model's caller budget, server/budget/local-share.js):
+ * false means the caller's time is spent, and the last failure is the answer, with nothing more sent.
+ *
  *   machineBacked(adapter, { machines, machine, subject, model, embedModel, log }) → the adapter, through the machine
  */
 const { schemaInstruction } = require('./common');
@@ -44,6 +48,14 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
     const embedHere = !!embedModel && typeof adapter.embed === 'function' && typeof machines.embed === 'function';
     if (!model && !embedHere) return adapter;
     const lastWarn = new Map();   // per message, at most once a minute
+    const spent = new WeakSet();   // failures that stopped because the caller's budget was spent: no host fallback
+    /** Whether another request may be sent for this call; when not, `err` is thrown as the call's answer. */
+    const mayAgain = (req, err) => {
+        if (typeof req.sendAgain !== 'function' || req.sendAgain()) return;
+        const out = err && typeof err === 'object' ? err : new Error(String(err));
+        spent.add(out);
+        throw out;
+    };
     async function chat(req = {}) {
         // A picture or a tool call goes to the host's own server as before: the machine answers text (JSON included).
         if (req.image || (req.openai && req.openai.tools)) return adapter.chat(req);
@@ -61,7 +73,7 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
                 if (body == null) throw Object.assign(new Error('the machine\'s model did not answer with JSON'), { code: 'machine.not_json' });
                 text = body;
             }
-            return { text, json: null, model: r.model || model, usage: r.usage || { input: 0, output: 0, cached: 0 }, machine: r.machine || machine };
+            return { incomplete: r.incomplete, text, json: null, model: r.model || model, usage: r.usage || { input: 0, output: 0, cached: 0 }, machine: r.machine || machine };
         };
         try {
             return out(await ask());
@@ -72,6 +84,7 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
             // analyser's measurements because both missed). The miss is logged either way.
             warn(first, 'asking again');
             await new Promise((ok) => setTimeout(ok, RETRY_MS));
+            mayAgain(req, first);
             return out(await ask());
         }
     }
@@ -90,7 +103,7 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
             messages: (Array.isArray(o.messages) ? o.messages : []).map((m) => ({ role: m && m.role, content: m && m.content })),
             json, maxTokens: req.maxTokens || o.max_tokens || o.max_completion_tokens || null,
             temperature: req.temperature != null ? req.temperature : (o.temperature != null ? o.temperature : null),
-            signal: req.signal, timeoutMs: req.timeoutMs,
+            signal: req.signal, timeoutMs: req.timeoutMs, sendAgain: req.sendAgain,
         });
         const message = { role: 'assistant', content: r.text };
         if (typeof req.onDelta === 'function') {
@@ -105,7 +118,8 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
         try {
             return await completeOn(req);
         } catch (err) {
-            if (req.signal && req.signal.aborted) throw err;
+            if ((req.signal && req.signal.aborted) || spent.has(err)) throw err;
+            mayAgain(req, err);
             warn(err, 'the host\'s own server answers');
             return adapter.complete(req);
         }
@@ -115,7 +129,8 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
         try {
             return await chat(req);
         } catch (err) {
-            if (req.signal && req.signal.aborted) throw err;
+            if ((req.signal && req.signal.aborted) || spent.has(err)) throw err;
+            mayAgain(req, err);
             warn(err, 'the host\'s own server answers');
             return adapter.chat(req);
         }
@@ -133,6 +148,7 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
                 if (req.signal && req.signal.aborted) throw first;
                 warn(first, 'asking again');
                 await new Promise((ok) => setTimeout(ok, RETRY_MS));
+                mayAgain(req, first);
                 r = await ask();
             }
             out.vectors.push(...r.vectors);
@@ -144,7 +160,8 @@ function machineBacked(adapter, { machines, machine, subject, model, embedModel 
         try {
             return await embedOn(req);
         } catch (err) {
-            if (req.signal && req.signal.aborted) throw err;
+            if ((req.signal && req.signal.aborted) || spent.has(err)) throw err;
+            mayAgain(req, err);
             warn(err, 'the host\'s own embedding server answers');
             return adapter.embed(req);
         }

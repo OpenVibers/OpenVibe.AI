@@ -38,6 +38,7 @@ const { CAPS } = require('../auth');
 const { appAttribution } = require('../apps');
 const { soundCues, sceneCues, plainText } = require('../providers/descriptions');
 const { openaiError, gatewaySafe } = require('./speech');
+const { nameRefusalReceipt } = require('../util');
 
 const OBJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$/;
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -179,7 +180,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
         } catch (err) {
             const status = gatewaySafe((err && err.status) || 500);
             if (status >= 500) log.warn(`[ai] ${workflow}: ${err && err.message}`);
-            throw { status, code: (err && err.code) || null, message: (err && (err.detail || err.message)) || 'run failed' };
+            throw { status, code: (err && err.code) || null, message: (err && (err.detail || err.message)) || 'run failed', ...(err && err.extra && err.extra.receipt_id ? { extra: { receipt_id: err.extra.receipt_id } } : {}) };
         }
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);
         if (run.status === 'failed' || run.status === 'cancelled') {
@@ -195,6 +196,7 @@ function audioLinesRouter({ runs, auth, config, presets = null, receipts = null,
     }
     const fail = (res, e) => {
         if (e && e.runId) res.setHeader('X-OpenVibe-Run-Id', e.runId);
+        nameRefusalReceipt(res, e);
         return openaiError(res, (e && e.status) || 500, e && e.message, e && e.code);
     };
 

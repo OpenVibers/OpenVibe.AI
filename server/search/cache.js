@@ -22,7 +22,7 @@ const MAX_VALUE_BYTES = 256 * 1024;
 
 /** The request fields that change the answer. A different filter is a different answer. */
 const FILTER_KEYS = ['license', 'commercial', 'format', 'orientation', 'size', 'color', 'after', 'type', 'style',
-    'set', 'safe_search', 'upstream', 'limit', 'freshness', 'require_known_rights', 'allow_provider_license'];
+    'set', 'safe_search', 'upstream', 'limit', 'freshness', 'require_known_rights', 'allow_provider_license', 'region', 'language'];
 
 /** The query as a cache sees it: trimmed, single-spaced, case-folded. */
 function normalizeQuery(text) {

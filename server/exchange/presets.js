@@ -221,8 +221,8 @@ const DEFAULT_PRESET = 'default';
  *   max_price: 0.42           the hard cap on its own (USD per million tokens), whatever the preset says
  *
  * A request from a developer key that names none uses that key owner's "default" preset, when they saved one:
- * that is the strict-privacy switch on a key. A request that names none and has no default has no preset: null
- * comes back and nothing changes.
+ * that is the strict-privacy switch on a key, and a request's own max_price is put on top of it. A request that
+ * names none, has no default and no max_price has no preset: null comes back and nothing changes.
  */
 async function resolveRequest({ presets, principal, body = {} } = {}) {
     const raw = body.model == null ? '' : String(body.model).trim();
@@ -237,18 +237,22 @@ async function resolveRequest({ presets, principal, body = {} } = {}) {
     }
     if (!name && body.preset && typeof body.preset === 'object' && typeof body.preset.name === 'string') name = body.preset.name.trim();
     const hasCap = body.max_price != null && body.max_price !== '';
-    if (!name && !inline && !hasCap) {
-        // A developer key's default preset, when its owner saved one: the strict-privacy switch on a key.
-        if (presets && principal && principal.kind === 'app') {
-            const saved = await presets.find({ principal, name: DEFAULT_PRESET });
-            if (saved) return { name: saved.name, scope: saved.scope || 'owner', policy: { ...(saved.policy || {}) } };
-        }
-        return null;
-    }
     let policy = {};
     let scope = 'request';
     let resolved = null;
-    if (inline) {
+    if (!name && !inline) {
+        // A developer key's default preset, when its owner saved one: the strict-privacy switch on a key. It holds
+        // with a max_price too: the cap goes on top of the saved policy, it never replaces it.
+        if (presets && principal && principal.kind === 'app') {
+            const saved = await presets.find({ principal, name: DEFAULT_PRESET });
+            if (saved) {
+                resolved = saved;
+                policy = { ...(saved.policy || {}) };
+                scope = saved.scope || 'owner';
+            }
+        }
+        if (!resolved && !hasCap) return null;
+    } else if (inline) {
         policy = normalizePolicy(inline.policy);
         scope = 'request';
     } else if (name) {
@@ -265,4 +269,22 @@ async function resolveRequest({ presets, principal, body = {} } = {}) {
     return { name: resolved ? resolved.name : (name || 'request'), scope, policy };
 }
 
-module.exports = { createPresets, normalizePolicy, checkName, ownersOf, resolveRequest, BUILTINS, builtinNames, isBuiltin, NAME_RE, OBJECTIVES, FLOORS, DATA_POLICIES, REGIONS, PRESET_MODEL_PREFIX, DEFAULT_PRESET };
+/** Caller data policies, strictest first. */
+const CALLER_DATA_POLICIES = ['private', 'anonymized', 'community'];
+/**
+ * The caller's own data policy (2026-11-10) laid over a preset's rules: private means a person's private data, so no
+ * offer that trains on or retains a prompt may answer it; anonymized (or community) marks work that is not sensitive.
+ * The run (runs.js) and the routing preview both keep it this way. An absent one leaves the policy as it is.
+ * `keyDefault` says the policy is a developer key's saved default preset (#1145): that one is the floor its owner set,
+ * so the request may ask for stricter, never for less, and a weaker ask leaves the policy as it is.
+ */
+function withCallerDataPolicy(policy, asked, { keyDefault = false } = {}) {
+    if (asked == null) return policy;
+    const wanted = String(asked).trim().toLowerCase();
+    if (!CALLER_DATA_POLICIES.includes(wanted)) throw new AiError(422, 'input.invalid', 'data_policy must be private, anonymized or community');
+    const held = keyDefault && policy ? policy.data_policy : null;
+    if (held && CALLER_DATA_POLICIES.indexOf(wanted) > CALLER_DATA_POLICIES.indexOf(held)) return policy;
+    return { ...(policy || {}), data_policy: wanted };
+}
+
+module.exports = { createPresets, normalizePolicy, checkName, ownersOf, resolveRequest, withCallerDataPolicy, BUILTINS, builtinNames, isBuiltin, NAME_RE, OBJECTIVES, FLOORS, DATA_POLICIES, REGIONS, PRESET_MODEL_PREFIX, DEFAULT_PRESET };

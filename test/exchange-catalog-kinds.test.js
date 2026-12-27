@@ -98,6 +98,14 @@ t.test('an out-of-balance provider is down, with a plain reason, and its free of
     const { createCatalog } = require('../server/exchange/catalog');
     const catalog = createCatalog({ db: h.db, registry: h.registry, pool: h.pool, env: h.env, config: h.config });
     const flashOf = (out) => out.models.find((m) => m.slug === 'deepseek/deepseek-flash');
+    // Free now needs a real answer (test/exchange-free-now.test.js): one successful attempt of Flash.
+    const answeredAt = new Date(Date.now() - 3600000).toISOString();
+    await h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, status, requester_type, requester_id, input, input_hash,
+            provider_key, model_key, created_at, started_at, finished_at)
+        VALUES ('run_kinds_free_now', 'ai.complete', 1, 'succeeded', 'service', 'test', '{}', 'input-hash', 'deepseek', 'deepseek-flash', ?, ?, ?)`)
+        .run(answeredAt, answeredAt, answeredAt);
+    await h.db.prepare(`INSERT INTO requests (run_id, seq, operation, provider_key, model_key, status, tokens_in, tokens_out, latency_ms, created_at)
+        VALUES ('run_kinds_free_now', 0, 'chat', 'deepseek', 'deepseek-flash', 'ok', 10, 7, 100, ?)`).run(answeredAt);
 
     const before = await catalog.models({ days: 7 });
     const flash0 = flashOf(before).offers.find((o) => o.provider === 'deepseek');

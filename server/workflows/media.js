@@ -101,6 +101,8 @@ const workflows = [
                 returns: 'Its scenes, speech, highlights and a short overview, measured on our own machines first.',
                 access: { guest: false, signed_in: true, floor_18: false }, costs_coins: true,
                 start_url: 'https://openvibe.media/',
+                artifact_type: 'analysis', destination: { product: 'media', lands_as: 'saved' },
+                evidence: { status: 'verified', check: 'OpenVibe.AI test/media-analysis.test.js' },
             },
         },
     },
