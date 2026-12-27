@@ -412,9 +412,15 @@ function estimateUsage(req, text) {
 }
 
 function sleep(ms, signal) {
+    // Lifecycle reference: vercel/ai (Apache-2.0), 8956ca55ed9c31b4b7680621a10ad0269f9629b1,
+    // provider-utils/delay.ts: cancellation before the wait and cleanup on both ways out.
     return new Promise((resolve, reject) => {
-        const t = setTimeout(resolve, ms);
-        if (signal) signal.addEventListener('abort', () => { clearTimeout(t); reject(new ProviderError('cancelled', { code: 'provider.cancelled' })); }, { once: true });
+        const cancelled = () => new ProviderError('cancelled', { code: 'provider.cancelled' });
+        if (signal && signal.aborted) { reject(cancelled()); return; }
+        const cleanup = () => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); };
+        const onAbort = () => { cleanup(); reject(cancelled()); };
+        const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
     });
 }
 

@@ -387,12 +387,13 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
         const stopError = () => Object.assign(new Error('the search stopped'), { code: 'stopped' });
         /** p, or a stopped error as soon as the search stops (the listener is removed either way). */
         function untilStop(p) {
-            if (halted()) return Promise.reject(stopError());
             return new Promise((resolve, reject) => {
                 const off = () => halt.signal.removeEventListener('abort', abort);
                 const abort = () => { off(); reject(stopError()); };
                 halt.signal.addEventListener('abort', abort, { once: true });
                 p.then((x) => { off(); resolve(x); }, (e) => { off(); reject(e); });
+                // Observe p even when preparation finished after the stop, so its rejection is handled.
+                if (halted()) abort();
             });
         }
         try {
@@ -445,7 +446,12 @@ function createMulti({ prepare, execute, llm: baseLlm = null, now = () => Date.n
             try {
                 const sub = await prepare('web', { ...v.single, q: query, engine: c.a.id, limit: Math.min(20, Math.max(5, v.limit)), ...(v.cache === false ? { cache: false } : {}) }, ctx);
                 // Free work stops with the search (and the own index has its own short limit); a paid call finishes.
-                let running = execute(sub, usdOf(ceiling));
+                // Cancellation lifecycle reference: maximhq/bifrost (Apache-2.0),
+                // d53e3f8fb720b9b76f874bcc62a0af2173301482, core/providers/utils/stream.go.
+                const signal = c.ceilingNano === 0n
+                    ? (timeoutMs ? AbortSignal.any([halt.signal, AbortSignal.timeout(timeoutMs)]) : halt.signal)
+                    : null;
+                let running = execute(sub, usdOf(ceiling), { signal });
                 if (timeoutMs) running = within(running, timeoutMs);
                 const out = await (ceiling === 0n ? untilStop(running) : running);
                 const cost = chargeOf(out, CHARGE);

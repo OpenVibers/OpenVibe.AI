@@ -478,8 +478,15 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
             purpose: searchTerms.purposeOf(plan.b), subject: plan.subject });
         return { key, scope: policy.scope, ttl_s: policy.ttl_s };
     }
-    async function execute(plan, budget = Infinity) {
+    async function execute(plan, budget = Infinity, { signal = null } = {}) {
         const start = now();
+        // Only free search work supplies this signal. Stopping the consumer is not an engine failure.
+        const checkStopped = () => {
+            if (signal && signal.aborted) throw Object.assign(new Error('Search stopped'), {
+                code: signal.reason && signal.reason.name === 'TimeoutError' ? 'timeout' : 'stopped',
+            });
+        };
+        checkStopped();
         // The money is integer nano-USD from here on: what the call reserved, what it settled, what it charges.
         let incurredNano = 0n, chargeNano = 0n, openNano = 0n;   // openNano: ceilings booked for calls that failed without a count
         // Whoever books this charge is told which part of it nobody confirmed (12-23, the review of #989: a reader's timeout
@@ -492,6 +499,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         const attempt = (c, status, started, cost, reason) => ({ provider: c.provider || credentialId(c.a), engine: c.a.id, class: c.a.class, status,
             ...(reason ? { reason } : {}), time_ms: Math.max(0, now() - started), cost_usd: cost });
         for (const c of plan.candidates) {
+            checkStopped();
             const attemptStart = now();
             // A kept answer costs nothing: it is served even when the engine itself would not be called
             // (its circuit is open, or the caller's budget would not cover a call). An engine the terms
@@ -500,6 +508,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
             const kept = cachePlanFor(c, plan);
             if (kept) {
                 const hit = await searchCache.get(kept.key);
+                checkStopped();
                 if (hit) {
                     const out = { results: hit.results, receipt: receipt(plan, c.a.id, incurredNano, start, null, c.a.class, c.card, c.ceilingNano, { hit: true, age_s: hit.age_s }) };
                     if (!searchContract.check(plan.kind === 'web' ? 'web' : 'images', out).valid) throw new Error('Invalid search response');
@@ -531,11 +540,20 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                     c.key = providerSecret(current, env) || (c.a.key_env && env[c.a.key_env]);
                     if (c.a.key_env && !c.key) { attempts.push(attempt(c, 'skipped', attemptStart, 0, 'no_credentials')); continue; }
                 }
+                if (signal) {
+                    const request = boundFetch;
+                    boundFetch = (url, init = {}) => {
+                        checkStopped();
+                        return request(url, { ...init, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal });
+                    };
+                }
+                checkStopped();
                 const options = { fetchImpl: boundFetch, key: c.key, env: c.env, now, publicBase, kind: plan.kind };
                 attempted = true;
                 const raw = plan.kind === 'fetch' ? await c.a.read(plan.b, options)
                     : plan.kind === 'reverse_image' ? await c.a.reverse(plan.b, options)
                     : await c.a.search(c.q ? { ...plan.b, q: c.q } : plan.b, options);
+                checkStopped();
                 // The settle is the card's price × the units the call used. An engine that reports what the
                 // provider charged (a token-priced reader, an answer engine) settles at that amount instead.
                 const rows = Array.isArray(raw) ? raw : raw.rows;
@@ -560,6 +578,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                 priced(out, chargeNano + (c.own ? 0n : costNano));
                 return out;
             } catch (error) {
+                checkStopped();
                 // An upstream error can carry the request URL, and a request URL can carry the key.
                 redactError(error);
                 // A transport timeout or malformed successful response may already be billed.
