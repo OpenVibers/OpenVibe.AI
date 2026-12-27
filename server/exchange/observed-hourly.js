@@ -10,11 +10,17 @@ const iso = (ms) => new Date(ms).toISOString();
 const hourOf = (ms) => Math.floor(ms / HOUR) * HOUR;
 
 // Fixed logarithmic histogram: 4% multiplicative buckets, representative geometric midpoint,
-// exact zero and small integer ms. Sparse representation, bounded by JS finite exponent range.
-// Both rank endpoints are approximated to <2%, hence interpolation stays within 5% for nonnegative medians.
+// exact zero and integer ms up to EXACT_MS. Sparse representation, bounded by JS finite exponent range.
+// A bucketed endpoint is within 2%, but the reading is rounded to whole ms: with lo exact and hi
+// bucketed, the result is r = lo + f(hi - lo) and the two roundings can differ by 1 ms, which is
+// more than 5% of a small r. 19 zeros and one 110 ms gave p95 5 ms rolled vs 6 ms raw (16.7%).
+// r >= f * hi, and the integer difference stays within 5% once r >= 35 ms; the offer's p50/p95
+// fractions are 0.5 or a multiple of 0.05, so hi > 1000 ms gives r >= 50 ms. Below that every
+// endpoint is exact and so is the reading.
+const EXACT_MS = 1000;
 const STEP = Math.log(1.04);
 function bucket(v) {
-    if (v === 0 || (Number.isInteger(v) && Math.abs(v) <= 100)) return v;
+    if (v === 0 || (Number.isInteger(v) && Math.abs(v) <= EXACT_MS)) return v;
     const k = Math.floor(Math.log(Math.abs(v)) / STEP);
     const middle = Math.exp((k + 0.5) * STEP);
     return Math.sign(v) * (Number.isFinite(middle) && middle > 0 ? middle : Math.abs(v));
@@ -148,4 +154,4 @@ function createHourlyRollup({ db, raw, clock = { now: () => Date.now() }, log = 
     return { tick, start, stop };
 }
 
-module.exports = { HOUR, HORIZON, iso, hourOf, partition, bucket, timing, add, merge, count, rank, percentile, upperMedian, histograms, catalogTimes, createHourlyRollup };
+module.exports = { HOUR, EXACT_MS, HORIZON, iso, hourOf, partition, bucket, timing, add, merge, count, rank, percentile, upperMedian, histograms, catalogTimes, createHourlyRollup };

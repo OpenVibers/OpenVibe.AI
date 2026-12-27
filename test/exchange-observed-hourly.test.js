@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { performance } = require('node:perf_hooks');
 const { createDb } = require('openvibe-sdk/db');
 const { MIGRATIONS } = require('../server/db');
-const { createObserved, fold, answered } = require('../server/exchange/observed');
+const { createObserved, fold, answered, percentile } = require('../server/exchange/observed');
 const H = require('../server/exchange/observed-hourly');
 const { HOUR, iso, hourOf } = H;
 const silent = { log() {}, warn() {}, error() {} };
@@ -147,8 +147,39 @@ async function main() {
     console.log('hourly read plan:\n' + plan.map(r => r['QUERY PLAN']).join('\n'));
     const measure = async reader => { const t = performance.now(); await reader.read({ days: 1 }); return (performance.now()-t).toFixed(2); };
     console.log('24h complete reader (ms), raw=' + await measure(raw()) + ', hourly=' + await measure(observed()));
+    // zero-heavy-p95-tolerance: 19 zero-ms answers and one 110 ms answer in one finished hour.
+    // p95 interpolates 5% of the way to the outlier (5.5 -> 6 ms raw); a bucketed 110 ms read 5 ms.
+    const zeroHour = hourOf(now) - 5 * HOUR;
+    for (let i = 0; i < 20; i++) {
+        const at = iso(zeroHour + 60000 + i * 1000), id = 'zero-' + i;
+        await db.prepare(`INSERT INTO runs(id,workflow_key,workflow_version,status,requester_type,requester_id,input,input_hash,created_at)
+            VALUES (?,'fixture',1,'succeeded','service','fixture','{}','fixture',?)`).run(id, at);
+        await db.prepare(`INSERT INTO requests(run_id,seq,operation,provider_key,model_key,status,tokens_out,latency_ms,created_at)
+            VALUES (?,0,'chat','zero','heavy','ok',1,?,?)`).run(id, i === 19 ? 110 : 0, at);
+    }
+    await worker(1).tick();
+    assert.equal((await db.prepare('SELECT ready FROM exchange_observed_hourly WHERE hour = ?').get(iso(zeroHour))).ready, true);
+    const zeroDraft = () => ({ providerKey: 'zero', modelKey: 'heavy', offer: {} });
+    const [zeroRaw, zeroRoll] = [zeroDraft(), zeroDraft()];
+    fold(await raw().read({ days: 1 }), [zeroRaw]);
+    const zeroRead = await observed().read({ days: 1 });
+    assert.ok(zeroRead.latencyHistograms.some(p => p.provider_key === 'zero'), 'zero-heavy hour read from its sums');
+    assert.ok(!zeroRead.latencies.some(r => r.provider_key === 'zero'), 'no raw timing rows for the zero-heavy hour');
+    fold(zeroRead, [zeroRoll]);
+    assert.deepEqual(zeroRaw.offer.speed, { p50_ms: 0, p95_ms: 6 });
+    assert.deepEqual(zeroRoll.offer.speed, zeroRaw.offer.speed, 'zero-heavy p95 within 5% of raw');
+    // The same arithmetic over outliers on both sides of the exact range, for the offer's p50/p95.
+    for (let n = 20; n <= 60; n++) for (const lo of [0, 1, 5]) for (let hi = 101; hi < 60000; hi = Math.ceil(hi * 1.07)) {
+        const values = [...Array(n - 1).fill(lo), hi], hist = new Map();
+        for (const v of values) H.add(hist, H.bucket(v));
+        for (const p of [0.5, 0.95]) {
+            const x = percentile(values, p), y = H.percentile(hist, p);
+            assert.ok(Math.abs(y - x) <= Math.max(0.01, x * 0.05), `n=${n} lo=${lo} hi=${hi} p=${p}: ${x} vs ${y}`);
+        }
+    }
     assert.equal(H.bucket(0), 0);
     assert.equal(H.bucket(1), 1);
+    assert.equal(H.bucket(H.EXACT_MS), H.EXACT_MS);
     for (let v = 1; v <= 3600000; v *= 1.17) assert.ok(Math.abs(H.bucket(v) - v) / v < 0.02);
     console.log('hourly observed: generated counts/percentiles, repeat/late/deletion/restart/midnight pass');
 }
