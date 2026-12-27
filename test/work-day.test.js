@@ -145,7 +145,6 @@ t.test('the address is public, open to every origin and says nothing of a run bu
     assert.strictEqual(r.status, 200, JSON.stringify(r.body).slice(0, 200));
     assert.deepStrictEqual(Object.keys(r.body).sort(), ['as_of', 'by_hour', 'comparisons', 'facts', 'from', 'history', 'hours', 'periods', 'total', 'work']);
     assert.ok(!/private|secret-requester|run_workday/.test(JSON.stringify(r.body)));
-    await h.stop();
 });
 
 t.test('a day that is over is read once and kept; what is not known is not called empty', async () => {
@@ -169,6 +168,7 @@ t.test('a day that is over is read once and kept; what is not known is not calle
     assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM work_day_days').get()).n * 1, 16, 'only the day that ended was added');
     const cell = await h.db.prepare('SELECT * FROM work_day_cells LIMIT 1').get();
     assert.deepStrictEqual(Object.keys(cell).sort(), ['elapsed', 'hour', 'lent', 'n', 'own', 'source_service', 'timed', 'workflow_key'], 'counts only');
+    await h.stop();   // last: on PostgreSQL stop ends the pool, and every test above reads h.db
 });
 
 t.run();
