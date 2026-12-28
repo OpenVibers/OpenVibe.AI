@@ -13,7 +13,8 @@ let h, n = 0;
 const add = (workflow, at, times = 1, { status = 'succeeded', service = 'live', person = null } = {}) => Promise.all(Array.from({ length: times }, () => h.db.prepare(`INSERT INTO runs
     (id, workflow_key, workflow_version, status, requester_type, requester_id, on_behalf_of, source_service, input, input_hash, output, created_at)
     VALUES (?, ?, 1, ?, 'service', 'svc:secret-requester', ?, ?, '{"text":"a private prompt"}', 'x', '{"text":"a private answer"}', ?)`)
-    .run(`run_workday_${++n}`, workflow, status, person, service, iso(Date.parse(at)))));   // the text runs.js writes
+    // on_behalf_of as runs.js writes it, a SubjectRef's JSON (the person runs index, migrations/0133, reads its id).
+    .run(`run_workday_${++n}`, workflow, status, person && JSON.stringify(person), service, iso(Date.parse(at)))));   // the text runs.js writes
 
 t.test('it counts the finished work of the last 24 completed hours, by workflow and by hour', async () => {
     h = await boot();
@@ -41,8 +42,8 @@ t.test('what a person asked for themselves is in no number, and a shared workflo
     await add('ai.embed', '2026-12-26T10:00:00Z', 11, { service: 'codes' });
     await add('ai.summarize', '2026-12-26T10:00:00Z', 13, { service: 'connect' });
     // A listed workflow somebody asked for themselves: no count, and not even its name.
-    await add('food.suggest_recipes', '2026-12-26T10:00:00Z', 7, { service: 'food', person: 'user:usr_01KKT9AC60KM7CRTB3WN1Z8P56' });
-    await add('live.moments.pick', '2026-12-26T10:00:00Z', 5, { person: 'user:usr_01KKT9AC60KM7CRTB3WN1Z8P56' });
+    await add('food.suggest_recipes', '2026-12-26T10:00:00Z', 7, { service: 'food', person: { type: 'user', id: 'usr_01KKT9AC60KM7CRTB3WN1Z8P56' } });
+    await add('live.moments.pick', '2026-12-26T10:00:00Z', 5, { person: { type: 'user', id: 'usr_01KKT9AC60KM7CRTB3WN1Z8P56' } });
     const d = await count(h.db, NOW);
     assert.deepStrictEqual(d.work.map((x) => [x.workflow, x.n]), [['ai.embed', 30], ['live.stream.describe_frame', 12], ['live.moments.pick', 6]]);
     assert.strictEqual(d.by_hour.find((x) => x.hour.includes('T10')).n, 30);
