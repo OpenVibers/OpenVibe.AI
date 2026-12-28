@@ -22,6 +22,7 @@ const { shadowWorkflowMatches } = require('./budget/shadow-lineage');
 const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
 const { parseCostUsd, retailChargeNano } = require('./credits');
+const { withFreeModel, BALANCE_CANNOT_PAY } = require('./providers/free-chat');
 const { CACHE_INPUT, CACHE_KEEP } = require('./workflows/hooks');
 const viewerPlan = require('./workflows/viewer-plan-v3');
 const { uncheckedHook } = require('./workflows/product-unknowns');
@@ -1973,10 +1974,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (ctx.spendConsentOn && ctx.personPays === false && (code === 'ai.allowance_spent' || code === 'ai.free_unavailable')) {
                 detail = `${detail} They let this service spend their Vibes: ask again with pay: 'person'.`;
             }
+            // 12-28: Balance could not pay (too low, no whole price, or not usable on this server): the one sentence names a
+            // model our own nodes serve free for everyone, so the next call works (server/providers/free-chat.js).
+            if (!cancelled && !interrupted) detail = await withFreeModel(registry, code, detail);
             if (!(err instanceof AiError) && !cancelled) log.error(`[runs] ${id} crashed: ${err && err.stack || err}`);
             // ai.resting's detail is the one sentence products show; its tries and Retry-After live in the problem body
-            // and the explain, never appended to that sentence.
-            const extra = err instanceof AiError && err.extra && err.code !== 'ai.resting' ? JSON.stringify(err.extra).slice(0, 2000) : null;
+            // and the explain, never appended to that sentence. So is a Balance refusal's (12-28).
+            const extra = err instanceof AiError && err.extra && err.code !== 'ai.resting' && !BALANCE_CANNOT_PAY.has(err.code) ? JSON.stringify(err.extra).slice(0, 2000) : null;
             // A capped physical run's spend, attempts and disclosure are its attempt ledger's.
             const physical = physicalBudget ? await physicalBudget.summary() : null;
             const failureExplain = err instanceof AiError && err.extra?.explain ? err.extra.explain : null;
