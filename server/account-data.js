@@ -61,6 +61,8 @@ const TABLES = [
     { table: 'memory_reads', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
     // The receipts of a reviewed import or a settled conflict: counts and ids for a retried request, never a text.
     { table: 'memory_receipts', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
+    // The near pairs of notes the store's job found not to conflict: two ids and their times, never a text.
+    { table: 'memory_pair_checks', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
     // Memory M3: import previews are drafts, never part of the person's export; they go with the account like the
     // notes they would become. The payload is sealed, and the row is never read by the account export.
     { table: 'memory_imports', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },

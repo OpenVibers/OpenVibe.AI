@@ -323,7 +323,29 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
             maxTokens: 200, temperature: 0, timeoutMs: 20000,
         }, { routeKey: route.key, routeVersion: route.version });
         const parsed = parseJsonAnswer(exec.result && (exec.result.json || exec.result.text));
-        return { conflict: Boolean(parsed && parsed.conflict === true), why: String((parsed && parsed.why) || '').slice(0, 300) };
+        // `judged`: the model gave a yes or a no. An answer without one is never read as "no conflict".
+        return { conflict: Boolean(parsed && parsed.conflict === true), judged: Boolean(parsed && typeof parsed.conflict === 'boolean'), why: String((parsed && parsed.why) || '').slice(0, 300) };
+    }
+
+    /** A pair's key: the smaller id first, with each note's updated_at. */
+    function pairKey(a, b) {
+        return String(a.id) < String(b.id) ? [a.id, b.id, a.updated_at, b.updated_at] : [b.id, a.id, b.updated_at, a.updated_at];
+    }
+
+    /** True when this pair was judged not to conflict and neither note changed since. */
+    async function pairJudged(owner, a, b) {
+        const [x, y, xt, yt] = pairKey(a, b);
+        const row = await q('SELECT 1 AS hit FROM memory_pair_checks WHERE owner = $1 AND a_id = $2 AND b_id = $3 AND a_updated_at = $4 AND b_updated_at = $5')
+            .get(owner, x, y, String(xt || ''), String(yt || ''));
+        return Boolean(row);
+    }
+
+    /** A "no conflict" is kept with both notes' updated_at, so the pair is asked again only after one of them changed. */
+    async function recordPair(owner, a, b) {
+        const [x, y, xt, yt] = pairKey(a, b);
+        await q(`INSERT INTO memory_pair_checks (owner, a_id, b_id, a_updated_at, b_updated_at, checked_at) VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (owner, a_id, b_id) DO UPDATE SET a_updated_at = excluded.a_updated_at, b_updated_at = excluded.b_updated_at, checked_at = excluded.checked_at`)
+            .run(owner, x, y, String(xt || ''), String(yt || ''), iso(clock.now()));
     }
 
     /**
@@ -371,6 +393,12 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
     async function reconcileScope(owner, scope, { maxModelCalls = 0 } = {}) {
         const items = await scopeItems(owner, scope);
         const out = { merged: 0, conflicts: 0, calls: 0 };
+        // A judged pair whose note is gone is not kept: ids of notes that were deleted go too.
+        if (maxModelCalls > 0) {
+            await q(`DELETE FROM memory_pair_checks p WHERE p.owner = $1
+                     AND NOT (EXISTS (SELECT 1 FROM memory_items m WHERE m.owner = p.owner AND m.id = p.a_id)
+                          AND EXISTS (SELECT 1 FROM memory_items m WHERE m.owner = p.owner AND m.id = p.b_id))`).run(owner);
+        }
         if (items.length < 2) return out;
         const gone = new Set();
         for (let i = 0; i < items.length; i++) {
@@ -387,8 +415,10 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
                     continue;
                 }
                 if (cos >= CONFLICT_MIN && out.calls < maxModelCalls) {
+                    if (await pairJudged(owner, items[i].row, items[j].row)) continue;
                     out.calls++;
                     const verdict = await judgePair(owner, items[i].row, items[j].row);
+                    if (!verdict.conflict && verdict.judged) await recordPair(owner, items[i].row, items[j].row);
                     if (verdict.conflict) {
                         await markConflict(owner, items[i].row.id, items[j].row.id);
                         gone.add(items[i].row.id);

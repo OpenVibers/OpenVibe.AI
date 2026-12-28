@@ -41,7 +41,7 @@ async function resetMemory(h) {
     assert.strictEqual(Number(left.n), 0, 'the shared boot starts each case with no memory items');
     await restoreProviders(h);
     assert.deepStrictEqual((await h.registry.listProviders()).filter(inDrill).map((p) => p.key), [], 'the shared boot starts each case with no provider in a drill');
-    if (seamState) { seamState.chats = 0; seamState.embeds = 0; seamState.chatBodies.length = 0; }
+    if (seamState) { seamState.chats = 0; seamState.embeds = 0; seamState.chatBodies.length = 0; delete seamState.verdict; }
     sharedLines.length = 0;
     clockNow = Date.now();
 }
@@ -145,7 +145,7 @@ async function startSeam({ conflict = true } = {}) {
         state.chatBodies.push(body);
         if (body.response_format) {
             return {
-                choices: [{ message: { role: 'assistant', content: JSON.stringify({ conflict, why: 'the two notes cannot both be true' }) } }],
+                choices: [{ message: { role: 'assistant', content: JSON.stringify({ conflict: state.verdict === undefined ? conflict : state.verdict, why: 'the two notes cannot both be true' }) } }],
                 model: 'scripted-chat',
                 usage: { prompt_tokens: 1, completion_tokens: 1 },
             };
@@ -403,6 +403,52 @@ t.test('the job walks owner by owner, within its caps', async () => {
         const embedded = async (owner) => Number(await h.db.value('SELECT count(*)::int FROM memory_items WHERE owner = $1 AND embedding_enc IS NOT NULL', [owner]));
         assert.ok((await embedded(`user:${A}`)) <= 2, 'the cap holds for the owner that was walked');
         assert.equal(await embedded(`user:${B}`), 1, 'the other owner was not touched');
+    }
+});
+
+t.test('a near pair judged not to conflict is asked again only after one of its notes changed', async () => {
+    const h = await sharedBoot();
+    await resetMemory(h);
+    const wasOn = h.config.memoryJobs.enabled;
+    h.config.memoryJobs.enabled = true;
+    try {
+        const who = userToken(A);
+        const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [
+            { text: DARK, source: 'cursor' }, { text: LIGHT, source: 'claude-code' },
+        ] } });
+        assert.equal(made.status, 200);
+        const light = made.body.items.find((i) => i.text === LIGHT).id;
+        const judgements = () => seamState.chatBodies.filter((b) => b.response_format).length;
+
+        // An answer with no yes or no is not a verdict: the pair is asked again on the next run.
+        seamState.verdict = 'unsure';
+        assert.equal((await h.memoryJobs.runOnce()).calls, 1);
+        assert.equal((await h.memoryJobs.runOnce()).calls, 1, 'an answer that is not a verdict is asked again');
+
+        seamState.verdict = false;
+        const first = await h.memoryJobs.runOnce();
+        assert.deepStrictEqual([first.calls, first.conflicts], [1, 0], `the pair is judged once: ${JSON.stringify(first)}`);
+        const before = judgements();
+        const again = await h.memoryJobs.runOnce();
+        assert.equal(again.calls, 0, 'a pair already judged is not asked again');
+        assert.equal(judgements(), before, 'no model call for it');
+        assert.equal(Number(await h.db.value('SELECT count(*)::int FROM memory_pair_checks WHERE owner = $1', [`user:${A}`])), 1);
+
+        // One note changes: the pair is judged again.
+        clockNow += 1000;
+        const edited = await request(h.base, 'PATCH', `/api/v1/memory/items/${light}`, { tok: who, body: { text: `${LIGHT} At night too.` } });
+        assert.equal(edited.status, 200, JSON.stringify(edited.body));
+        const changed = await h.memoryJobs.runOnce();
+        assert.equal(changed.calls, 1, `a changed note is judged again: ${JSON.stringify(changed)}`);
+        assert.equal((await h.memoryJobs.runOnce()).calls, 0);
+
+        // A note that is deleted takes its judged pairs with it.
+        const del = await request(h.base, 'DELETE', `/api/v1/memory/items/${light}`, { tok: who });
+        assert.ok([200, 204].includes(del.status), `delete: ${del.status}`);
+        await h.memoryJobs.runOnce();
+        assert.equal(Number(await h.db.value('SELECT count(*)::int FROM memory_pair_checks WHERE owner = $1', [`user:${A}`])), 0);
+    } finally {
+        h.config.memoryJobs.enabled = wasOn;
     }
 });
 
