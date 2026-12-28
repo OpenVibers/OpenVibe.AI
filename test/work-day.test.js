@@ -4,7 +4,7 @@
 // without its count and is in no total; nothing of a run but its workflow and hour leaves.
 const assert = require('assert');
 const { boot, request, suite } = require('./helpers');
-const { count, WORK } = require('../server/work-day');
+const { count, keptCells, WORK } = require('../server/work-day');
 
 const t = suite('work-day');
 const NOW = Date.parse('2026-12-26T21:15:00Z');
@@ -145,7 +145,30 @@ t.test('the address is public, open to every origin and says nothing of a run bu
     assert.strictEqual(r.status, 200, JSON.stringify(r.body).slice(0, 200));
     assert.deepStrictEqual(Object.keys(r.body).sort(), ['as_of', 'by_hour', 'comparisons', 'facts', 'from', 'history', 'hours', 'periods', 'total', 'work']);
     assert.ok(!/private|secret-requester|run_workday/.test(JSON.stringify(r.body)));
-    await h.stop();
+});
+
+t.test('a day that is over is read once and kept; what is not known is not called empty', async () => {
+    await h.db.prepare('DELETE FROM work_day_days').run();         // the route's own read above kept days by the real clock
+    await h.db.prepare('DELETE FROM work_day_cells').run();
+    await h.db.prepare('DELETE FROM runs').run();
+    await add('live.moments.pick', '2026-12-10T05:00:00Z', 6);     // the oldest day may have lost runs already: not kept
+    await add('live.moments.pick', '2026-12-19T12:00:00Z', 10);
+    await add('live.moments.pick', '2026-12-26T09:00:00Z', 5);
+    const plain = await count(h.db, NOW), first = await count(h.db, NOW, keptCells);
+    assert.deepStrictEqual([first.total, first.by_hour, first.comparisons.previous_week, first.periods.week], [plain.total, plain.by_hour, plain.comparisons.previous_week, plain.periods.week]);
+    assert.strictEqual(first.comparisons.previous_week.total, 10);
+    assert.strictEqual(first.periods.month.previous, null, 'the month before began before the runs that are left: unknown, not smaller');
+    const days = (await h.db.prepare('SELECT day FROM work_day_days ORDER BY day').all()).map((r) => r.day);
+    assert.deepStrictEqual([days[0], days.at(-1), days.length], ['2026-12-11', '2026-12-25', 15]);
+    // The runs of a kept day go (they do after thirty days), new ones come: the kept day stands and the open hours are read.
+    await h.db.prepare("DELETE FROM runs WHERE created_at < '2026-12-20'").run();
+    await add('live.moments.pick', '2026-12-26T10:00:00Z', 7);
+    const later = await count(h.db, NOW + 86_400_000, keptCells);
+    assert.strictEqual(later.periods.month.total, 22, 'ten kept, five and seven read');
+    assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM work_day_days').get()).n * 1, 16, 'only the day that ended was added');
+    const cell = await h.db.prepare('SELECT * FROM work_day_cells LIMIT 1').get();
+    assert.deepStrictEqual(Object.keys(cell).sort(), ['elapsed', 'hour', 'lent', 'n', 'own', 'source_service', 'timed', 'workflow_key'], 'counts only');
+    await h.stop();   // last: on PostgreSQL stop ends the pool, and every test above reads h.db
 });
 
 t.run();

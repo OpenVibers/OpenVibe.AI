@@ -690,7 +690,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
     async function keyStamp(key) { return stampFor(await registry.getProvider(key)); }
 
-    // The key an outcome may write for (migrations/0129). claimCurrentKey names `stamp` there, then reads the key again:
+    // The key an outcome may write for (migrations/0130). claimCurrentKey names `stamp` there, then reads the key again:
     // when it moved meanwhile the claim is taken back (only if no one has written since) and the outcome is the
     // replaced key's. Every circuit write, reset and alert checks this row in its own statement, so a check that
     // passed before a rotation cannot carry an old key's outcome onto the new key's rows afterwards.
