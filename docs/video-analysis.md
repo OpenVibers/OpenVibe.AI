@@ -120,6 +120,13 @@ The token needs `ai.run.create` to start one and `ai.run.read` to read it; only 
 acts for) may read the report, so a page for a video the person may read asks AI with that person as `on_behalf_of`.
 The frames are served from `GET /api/v1/video-analyses/:id/frames/:frame` to the same requester.
 
+Media is asked again on every read of a `media_id` analysis, as the run's verified viewer: a person can delete the
+video or stop sharing it after the analysis. When Media says no, the analysis, the list, `/state` and
+`GET /api/v1/runs/:id` keep the status and the steps but carry no report, transcript or frames (`withheld: true`,
+`output: null`), and the frames route answers `404 media.not_readable` for the Media copy and the copy on this host.
+When Media cannot answer, the read is an error (`503`), never the stored analysis. The person's receipt page and
+Action Center never carry the analysis.
+
 Event: `ai.video_analysis.updated@1` (Contracts 0.427.0), one per step transition and one at the end. Subject
 `run:<id>`, internal, low priority (`important` on failure). Payload: ids, status, step, progress, the seven step
 statuses, depth, requester, on_behalf_of, the URL, an error and the time. Never the transcript, a frame or a prompt.

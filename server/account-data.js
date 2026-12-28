@@ -12,6 +12,10 @@
  * - the free-allowance usage the allowance ledger counts (server/free-allowance.js) and the usage counters: kept,
  *   because the allowance and the spend must still reconcile across their period;
  * - their quota (their own limit) and the marker of what was last pushed to their modules: settings, they go;
+ * - what runs as them in the background (search monitors and Find feeds, search batches, lists and research runs) and
+ *   the Exchange webhooks those report to: their own work, exported and erased, so nothing is searched or sent as them;
+ * - a private GPU rent (own_endpoints): exported; on deletion it is stopped and its subject erased (0130 lets it be
+ *   NULL), and the row stays for Billing to settle the seconds it ran;
  * - the route, template and workflow catalogues: the service's own, with created_by as the staff member's audit trail,
  *   and the audit log itself, which says what was done and by whom.
  *
@@ -79,6 +83,21 @@ const TABLES = [
     // removed when the account goes, so it stops receiving traffic too.
     { table: 'community_endpoint_offers', subject: 'owner_subject', file: 'community-endpoint-offers.json', order: 'created_at',
         columns: ['id', 'name', 'base_url', 'models', 'hours', 'concurrency', 'price_in', 'price_out', 'audience', 'group_id', 'created_at', 'updated_at'] },
+    // What runs as the person in the background (owner_subject, their usr_ id; a project's prj_ rows are never theirs):
+    // their search monitors and Find feeds, search batches, lists and research runs, and the Exchange webhooks those
+    // and their usage report to. They are the person's own work, so they are exported and go with the account; the
+    // runs, seen rows, things, items and deliveries under them go too (ON DELETE CASCADE), so nothing is searched or
+    // sent as them afterwards. A webhook's signing secret and the key hold of a list or a research run never export.
+    { table: 'search_monitors', subject: 'owner_subject', file: 'search-monitors.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'name', 'search', 'feed', 'interval_s', 'max_cost_usd', 'status', 'next_run_at', 'last_run_at', 'last_error', 'runs', 'created_at', 'updated_at'] },
+    { table: 'exchange_webhook_endpoints', subject: 'owner_subject', file: 'exchange-webhooks.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'url', 'events', 'description', 'created_at', 'updated_at'] },
+    { table: 'search_batches', subject: 'owner_subject', file: 'search-batches.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'status', 'total', 'done_count', 'failed_count', 'cost_usd', 'max_cost_usd', 'created_at', 'updated_at', 'finished_at'] },
+    { table: 'search_lists', subject: 'owner_subject', file: 'search-lists.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'status', 'spec', 'candidates', 'verified', 'matched', 'cost_usd', 'max_cost_usd', 'error', 'created_at', 'updated_at', 'finished_at'] },
+    { table: 'search_research', subject: 'owner_subject', file: 'search-research.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'status', 'spec', 'output', 'rounds', 'cost_usd', 'max_cost_usd', 'error', 'created_at', 'updated_at', 'finished_at'] },
     // Your own endpoint (the Exchange remake, build order 7): a private GPU rent. It is the person's own
     // data while the account lives, so it goes in the export. On deletion the row is anonymized at once and
     // marked stopping, and the next reconciler pass gives the GPU back and lets Billing settle the seconds;
@@ -132,7 +151,8 @@ async function extraErase(t, subjects, counts, { videoDir = null, log = console 
     for (const table of ['exchange_key_usage','exchange_key_months']) counts.add(counts.erased, table, await t.exec(`DELETE FROM ${table} WHERE key_id IN (SELECT id FROM exchange_api_keys WHERE owner = ANY($1::text[]))`, [subjects]));
     counts.add(counts.erased, 'exchange_api_keys', await t.exec('DELETE FROM exchange_api_keys WHERE owner = ANY($1::text[])', [subjects]));
     // A private GPU rent is stopped and anonymized now; its Billing hold and money stay until the reconciler
-    // gives the instance back and settles the seconds (the table's erase is a keep for that reason).
+    // gives the instance back and settles the seconds (the table's erase is a keep for that reason). The subject
+    // may be NULL since migration 0130; the reconciler stops such a rent as the service (server/gpu/endpoints.js).
     counts.add(counts.erased, 'own_endpoints', await t.exec(`UPDATE own_endpoints
         SET status = CASE WHEN status IN ('requested','starting','running','stopping') THEN 'stopping' ELSE status END,
             subject = NULL, display_name = 'deleted endpoint', weights_repo = NULL, weights_file = NULL,
