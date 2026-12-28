@@ -634,6 +634,68 @@ t.test('a batch over the cap is refused, and nothing is stored', async () => {
     } finally { }
 });
 
+t.test('a refused run at the deadline counts against the loss budget: once it is spent, the next item expires unsent', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream();
+    const h = await bootShared(billing);
+    try {
+        // A budget above zero lets the first item run on ordinary capacity; the refused run's cost uses it up.
+        await seed(h, up, { primary: 'paid', providers: ['paid'] });
+        h.batches.settings.lossBudgetUsdPerDay = 0.000000001;
+        const id = await submit(h, { hours: 1, items: [{ prompt: 'one' }, { prompt: 'two' }, { prompt: 'three' }] });
+        nowMs += 2 * 3600 * 1000;
+        for (let i = 0; i < 4; i++) await h.batches.runOnce();
+        const batch = (await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch;
+        assert.strictEqual(up.calls, 1, 'only one prompt went to the paid provider: ' + JSON.stringify(batch.items));
+        const [first, ...rest] = batch.items;
+        assert.strictEqual(first.status, 'succeeded', JSON.stringify(first));
+        assert.strictEqual(first.answer, 'an answer from upstream');
+        assert.ok(BigInt(first.absorbed_nano_usd) > 0n, 'what the network paid for it is written on the item');
+        assert.strictEqual(String(BigInt(batch.absorbed_nano_usd)), String(BigInt(first.absorbed_nano_usd)), 'and on the batch');
+        assert.strictEqual(batch.ran_on_regular_capacity, true, 'the batch says it ran on regular capacity');
+        for (const it of rest) {
+            assert.strictEqual(it.status, 'expired', JSON.stringify(it));
+            assert.strictEqual(it.run_id, null, 'it was never sent');
+            assert.strictEqual(String(it.charged_nano_usd), '0');
+        }
+        assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'nothing was charged');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('an item the release before left waiting with its answered, refused run is written from that run, never run again', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream({ failFirst: true });
+    const h = await bootShared(billing);
+    const get = h.runs.get;
+    try {
+        await seed(h, up, { primary: 'own', fallbacks: [{ provider: 'paid', model: 'gpt-up' }] });
+        const id = await submit(h);
+        await h.batches.runOnce();
+        const runId = (await itemOf(h, id)).run_id;
+        assert.ok(runId);
+        // What the release that runs now leaves: the item waits again, with its run and the refusal mark.
+        await h.db.prepare("UPDATE batch_items SET status = 'waiting', answer = NULL, run_check = false WHERE batch_id = ?").run(id);
+        await h.db.prepare("UPDATE batches SET status = 'running', finished_at = NULL WHERE id = ?").run(id);
+        const calls = up.calls;
+        // A run that cannot be read now: the item keeps waiting, and nothing is sent.
+        h.runs.get = async () => { throw new Error('the database is away'); };
+        await h.batches.runOnce();
+        h.runs.get = get;
+        assert.strictEqual(up.calls, calls, 'a failed lookup sends nothing');
+        assert.strictEqual((await itemOf(h, id)).status, 'waiting');
+        await h.batches.runOnce();
+        await h.batches.runOnce();
+        const item = await itemOf(h, id);
+        assert.strictEqual(up.calls, calls, 'the prompt went to a provider only once');
+        assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
+        assert.strictEqual(item.run_id, runId, 'with the run it already had');
+        assert.strictEqual(item.answer, 'an answer from upstream');
+        assert.strictEqual(String(item.charged_nano_usd), '0', 'and charged nothing');
+        assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'nothing was charged');
+        assert.strictEqual((await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch.status, 'succeeded');
+    } finally { h.runs.get = get; await h.stop(); await up.close(); await billing.close(); }
+});
+
 // Strict cleanup: the shared boot and stub are stopped as a test, so a teardown failure fails
 // the file (the suite runner's own exit path then closes the shared database, also strictly).
 t.test('shutdown', async () => {

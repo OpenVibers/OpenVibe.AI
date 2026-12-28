@@ -429,9 +429,16 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 return { ok: true, charged: String(charged), absorbed: String(absorbed), real: String(real) };
             }
             // The route cost more than the customer paid: the settle is refused, the item is marked, and
-            // the item keeps the answer the run gave (settleItem). Nothing is charged.
-            await db.prepare("UPDATE batch_items SET error_code = 'batch.cost_exceeded', error_detail = ?, absorbed_nano_usd = 0, updated_at = ? WHERE batch_id = ? AND idx = ?")
-                .run('the route cost more than the customer was charged', iso(), item.batch_id, item.idx);
+            // the item keeps the answer the run gave (settleItem). Nothing is charged, so the network paid the
+            // whole route: that is what it absorbed, and it counts against the day's loss budget. Otherwise the
+            // budget never falls, and every later item at its deadline runs on ordinary capacity for nothing.
+            const marked = await db.prepare(`UPDATE batch_items SET error_code = 'batch.cost_exceeded', error_detail = ?, absorbed_nano_usd = ?, updated_at = ?
+                WHERE batch_id = ? AND idx = ? AND error_code IS DISTINCT FROM 'batch.cost_exceeded' RETURNING idx`)
+                .get('the route cost more than the customer was charged', String(real), iso(), item.batch_id, item.idx);
+            if (marked) {
+                await db.prepare('UPDATE batches SET ran_on_regular_capacity = ran_on_regular_capacity OR ?, absorbed_nano_usd = absorbed_nano_usd + ?, updated_at = ? WHERE id = ?')
+                    .run(!route, String(real), iso(), batch.id);
+            }
             return { ok: false, reason: 'the route cost more than the customer was charged', charged: String(charged), real: String(real) };
         };
     }
@@ -620,6 +627,33 @@ function createBatchService({ db, runs, registry = null, community = null, price
         return { batch: item.batch_id, item: item.idx, checked: res.ok ? 'succeeded' : (res.waiting || res.code === 'batch.cost_exceeded' ? 'waiting' : 'failed') };
     }
 
+    /**
+     * A waiting item that already has a run the settle check refused (an earlier release let it wait again): when
+     * that run succeeded, the item is taken back to that run and written from it as settleItem writes it
+     * (succeeded, that answer, charged nothing). A run that did not succeed answered nothing, so the item goes on
+     * as before (null). A run that cannot be read now leaves the item waiting under no claim, and it is never
+     * sent again on a failed lookup. → the pass's result, or null to go on.
+     */
+    async function answeredBefore(batch, item) {
+        let run;
+        try {
+            run = await runs.get(item.run_id);
+        } catch (err) {
+            log.warn('[batch] the run of a refused item could not be read; it is checked again on the next pass: ' + String((err && err.message) || err));
+            await db.prepare('UPDATE batch_items SET claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ? AND claimed_by = ?')
+                .run(iso(), batch.id, item.idx, who);
+            return { batch: batch.id, item: item.idx, checked: 'error' };
+        }
+        if (!run || run.status !== 'succeeded') return null;
+        const taken = await db.prepare(`UPDATE batch_items SET status = 'running', updated_at = ?
+            WHERE batch_id = ? AND idx = ? AND run_id = ? AND status = 'waiting' AND error_code = 'batch.cost_exceeded' AND claimed_by = ? RETURNING idx`)
+            .get(iso(), batch.id, item.idx, String(item.run_id), who);
+        if (!taken) return { batch: batch.id, item: item.idx, gone: true };
+        const res = await settleItem(batch, item, run, String(item.run_id));
+        await finishBatch(batch);
+        return { batch: batch.id, item: item.idx, answered: res.ok };
+    }
+
     /** The item ran on a route that cost more than the charge: it is refused, and the item waits again. */
     async function refuseRoute(item, reason) {
         await db.prepare(`UPDATE batch_items SET status = 'waiting', error_code = 'batch.cost_exceeded', error_detail = ?,
@@ -664,6 +698,12 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 await batcher.writeRunOnto({ batchId: item.batch_id, idx: item.idx, runId: item.run_id, detail: item.error_detail });
                 await finishBatch(batch);
                 return { batch: batch.id, item: item.idx, rerouted: true };
+            }
+            // An item an earlier release put back to waiting after its run answered on a route that cost more than
+            // the customer paid: that run is its answer. It is written from that run now, never run a second time.
+            if (item.run_id && item.status === 'waiting' && item.error_code === 'batch.cost_exceeded') {
+                const answered = await answeredBefore(batch, item);
+                if (answered) return answered;
             }
             const model = await resolveModel(batch, item);
             const charge = model ? chargeOf(model) : null;
