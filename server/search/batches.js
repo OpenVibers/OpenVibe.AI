@@ -181,26 +181,55 @@ function createBatches({ db, search, keys = null, now = () => Date.now(), log = 
             .get(amount, batchId, amount, batchId, idx, amount, idx));
     }
 
+    /**
+     * Whether another item of the batch, running in this process now (beside it, in the same round), holds a share of
+     * its cap: one it gives back when it ends. A share kept by an item a stopped process left running comes back only
+     * when that item is closed, so nothing waits for it.
+     */
+    async function othersHold(batchId, idx) {
+        const rows = await db.prepare("SELECT idx FROM search_batch_items WHERE batch_id = ? AND idx <> ? AND status = 'running' AND reserved_usd > 0").all(batchId, idx);
+        return rows.some((r) => live.has(`${batchId}:${r.idx}`));
+    }
+
+    /**
+     * An item that holds nothing yet goes back to the queue, to run once the shares beside it are given back: queued
+     * again while its batch is open, skipped as cancelled when the batch was cancelled meanwhile. Counted nowhere.
+     */
+    async function wait(batchId, idx) {
+        await db.prepare(`UPDATE search_batch_items SET
+                status = CASE WHEN EXISTS (SELECT 1 FROM search_batches WHERE id = ? AND status IN ('queued', 'running')) THEN 'queued' ELSE 'skipped' END,
+                error = CASE WHEN EXISTS (SELECT 1 FROM search_batches WHERE id = ? AND status IN ('queued', 'running')) THEN NULL ELSE 'cancelled' END,
+                started_at = NULL, hold = NULL, reserved_usd = 0
+            WHERE batch_id = ? AND idx = ? AND status = 'running'`).run(batchId, batchId, batchId, idx);
+    }
+
     /** One item: as its own request would run, billed to the batch's key (or free engines only), within the batch cap. */
     async function runItem(batch, item) {
         const body = typeof item.body === 'string' ? JSON.parse(item.body) : { ...item.body };
         const kind = item.path === '/v1/contents' ? 'contents' : 'web';
         let hold = null, cost = 0, out = null, error = null, share = 0;
         try {
-            // The item's plan within what is left of the cap, and that much of the cap taken for it before it runs. When
-            // another item took the room first, it plans again within what is left then; with nothing left, it runs free.
+            // The item's plan within what is left of the cap, and that much of the cap taken for it before it runs. While
+            // other items running now hold shares, it plans with what the cap leaves once they settle (as it would run
+            // alone) and, when their shares leave no room for that, waits for them queued: never planned smaller (a
+            // named engine then serves nothing, 503), never sent to free engines, for room that comes back. With nothing
+            // left once everything has settled, it runs free.
             let plan = null, key = null;
             for (let tries = 0; batch.key_id && keys && !plan && tries < 3; tries++) {
                 const cur = await db.prepare('SELECT cost_usd, reserved_usd, max_cost_usd FROM search_batches WHERE id = ?').get(batch.id);
                 if (!cur) break;
-                const room = Number(cur.max_cost_usd) - (Number(cur.cost_usd) || 0) - (Number(cur.reserved_usd) || 0);
-                if (!(room > 1e-9)) break;
+                const left = Number(cur.max_cost_usd) - (Number(cur.cost_usd) || 0);
+                const room = left - (Number(cur.reserved_usd) || 0);
+                const beside = await othersHold(batch.id, item.idx);
+                const budget = beside ? left : room;
+                if (!(budget > 1e-9)) break;
                 if (!key) key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(batch.key_id);
                 if (!key) throw new AiError(401, 'token.invalid', 'The Exchange key that pays for this batch is gone');
-                const p = await search.prepare(kind, { ...body, max_cost_usd: Math.min(room, Number.isFinite(body.max_cost_usd) ? body.max_cost_usd : room) }, { subject: batch.owner_subject });
+                const p = await search.prepare(kind, { ...body, max_cost_usd: Math.min(budget, Number.isFinite(body.max_cost_usd) ? body.max_cost_usd : budget) }, { subject: batch.owner_subject });
                 const ceiling = Number(p.ceiling) || 0;
                 if (ceiling <= 0) plan = p;
                 else if (await claim(batch.id, item.idx, ceiling)) { plan = p; share = ceiling; }
+                else if (beside || await othersHold(batch.id, item.idx)) { await wait(batch.id, item.idx); return; }
             }
             if (plan) {
                 if (plan.ceiling > 0) {
