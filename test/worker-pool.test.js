@@ -314,7 +314,24 @@ assertMatchesNode('exit status as in Node', {
 // runs in the same PID as the first and sees none of the first file's rows. The one-process-per-file
 // runner on main gives every file a fresh PID, so this fails there.
 {
-    const probe = (name, body) => `'use strict';\nconst fs = require('node:fs');\nconst path = require('node:path');\nconst { boot, suite } = require('./helpers');\nconst t = suite('${name}');\nt.test('${name}', async () => {\n    const h = await boot();\n    try {\n        const count = async (where = '') => Number((await h.db.prepare(\`SELECT count(*)::int AS n FROM audit_log \${where}\`).get()).n);\n        ${body}\n    } finally { await h.stop(); }\n});\nt.run();\n`;
+    // Written line by line (not one string of \n escapes) so suites-run.test.js sees `const t = suite(` and
+    // `t.run(` here as in any real file: the escaped form hid both and failed it ("builds a suite and never runs it").
+    const probe = (name, body) => [
+        "'use strict';",
+        "const fs = require('node:fs');",
+        "const path = require('node:path');",
+        "const { boot, suite } = require('./helpers');",
+        `const t = suite('${name}');`,
+        `t.test('${name}', async () => {`,
+        '    const h = await boot();',
+        '    try {',
+        "        const count = async (where = '') => Number((await h.db.prepare(`SELECT count(*)::int AS n FROM audit_log ${where}`).get()).n);",
+        `        ${body}`,
+        '    } finally { await h.stop(); }',
+        '});',
+        't.run();',
+        '',
+    ].join('\n');
     const r = runFixtures('pooled workers reuse their process and reset the baseline', {
         'r1-boot-writes.test.js': probe('r1', "const before = await count();\n        await h.db.prepare(\"INSERT INTO audit_log (at, actor, action) VALUES ('2026-12-27', 'system', 'pool.probe')\").run();\n        const after = await count();\n        fs.writeFileSync(path.join(process.env.OV_POOL_PROBE_DIR, 'r1.json'), JSON.stringify({ pid: process.pid, before, after }));"),
         'r2-boot-reads.test.js': probe('r2', "const total = await count();\n        const probes = await count(\"WHERE action = 'pool.probe'\");\n        fs.writeFileSync(path.join(process.env.OV_POOL_PROBE_DIR, 'r2.json'), JSON.stringify({ pid: process.pid, total, probes }));"),
@@ -330,4 +347,31 @@ assertMatchesNode('exit status as in Node', {
     assert.match(r.output, /pool worker 1: 2 files/);
 }
 
-console.log('worker-pool: beforeExit drains, exit-listener work ownership, late listeners, caught exits, worker reuse and baseline reset match stock Node');
+// (11) A pooled file shares its worker with the files after it, and nothing it does at top level is undone:
+// a global or a built-in export it replaces there (`globalThis.fetch = offline`), or an environment variable
+// it sets or deletes, stays for the rest of the worker's files. stages-matrix.test.js replaced fetch and failed
+// strict-schema.test.js after it ("stages-matrix test must not use the network (fetch)"). Such a file owns its
+// process (`// ov-test: own-process` as its first line). Globals are not put back by the worker: libraries
+// wrap them once per process on purpose (openvibe-sdk/testing unrefs PGlite's alarms through setTimeout).
+{
+    const { isBuiltin } = require('node:module');
+    const OWN = /^\s*\/\/\s*ov-test:\s*own-process\b/;
+    const leaks = [];
+    for (const name of fs.readdirSync(__dirname).filter((n) => n.endsWith('.test.js')).sort()) {
+        const source = fs.readFileSync(path.join(__dirname, name), 'utf8');
+        if (OWN.test(source)) continue;
+        const shared = new Set(['globalThis', 'global']);
+        for (const m of source.matchAll(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*['"]([^'"]+)['"]\s*\)/gm)) {
+            if (isBuiltin(m[2])) shared.add(m[1]);
+        }
+        const found = [];
+        for (const m of source.matchAll(/^([A-Za-z_$][\w$]*)((?:\.[A-Za-z_$][\w$]*)+)\s*=(?!=)/gm)) {
+            if (shared.has(m[1]) || (m[1] === 'process' && m[2].startsWith('.env.'))) found.push(`${m[1]}${m[2]}`);
+        }
+        for (const m of source.matchAll(/^delete\s+(process\.env\.[A-Za-z_$][\w$]*|(?:globalThis|global)\.[A-Za-z_$][\w$]*)/gm)) found.push(`delete ${m[1]}`);
+        if (found.length) leaks.push(`${name}: ${found.join(', ')}`);
+    }
+    assert.deepEqual(leaks, [], `pooled files change process-wide state at top level; mark them // ov-test: own-process:\n${leaks.join('\n')}`);
+}
+
+console.log('worker-pool: beforeExit drains, exit-listener work ownership, late listeners, caught exits, worker reuse and baseline reset match stock Node; no pooled file leaves globals or env behind');
