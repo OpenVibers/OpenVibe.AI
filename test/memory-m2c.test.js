@@ -41,7 +41,7 @@ async function resetMemory(h) {
     assert.strictEqual(Number(left.n), 0, 'the shared boot starts each case with no memory items');
     await restoreProviders(h);
     assert.deepStrictEqual((await h.registry.listProviders()).filter(inDrill).map((p) => p.key), [], 'the shared boot starts each case with no provider in a drill');
-    if (seamState) { seamState.chats = 0; seamState.embeds = 0; seamState.chatBodies.length = 0; delete seamState.verdict; }
+    if (seamState) { seamState.chats = 0; seamState.embeds = 0; seamState.chatBodies.length = 0; delete seamState.verdict; delete seamState.onJudge; }
     sharedLines.length = 0;
     clockNow = Date.now();
 }
@@ -131,7 +131,7 @@ function vectorFor(text) {
 /** The test provider: scripted embeddings, a scripted profile answer and a scripted judgement. */
 async function startSeam({ conflict = true } = {}) {
     const state = { chats: 0, embeds: 0, chatBodies: [] };
-    const seam = await seamServer((body, req) => {
+    const seam = await seamServer(async (body, req) => {
         if (req.url.endsWith('/embeddings')) {
             state.embeds++;
             const inputs = Array.isArray(body.input) ? body.input : [body.input];
@@ -144,6 +144,7 @@ async function startSeam({ conflict = true } = {}) {
         seamState.chats++;
         state.chatBodies.push(body);
         if (body.response_format) {
+            if (state.onJudge) await state.onJudge();
             return {
                 choices: [{ message: { role: 'assistant', content: JSON.stringify({ conflict: state.verdict === undefined ? conflict : state.verdict, why: 'the two notes cannot both be true' }) } }],
                 model: 'scripted-chat',
@@ -447,6 +448,67 @@ t.test('a near pair judged not to conflict is asked again only after one of its 
         assert.ok([200, 204].includes(del.status), `delete: ${del.status}`);
         await h.memoryJobs.runOnce();
         assert.equal(Number(await h.db.value('SELECT count(*)::int FROM memory_pair_checks WHERE owner = $1', [`user:${A}`])), 0);
+    } finally {
+        h.config.memoryJobs.enabled = wasOn;
+    }
+});
+
+t.test('a "no conflict" that comes back after its notes were deleted or erased leaves no row, and a delete takes the pairs', async () => {
+    const h = await sharedBoot();
+    await resetMemory(h);
+    const wasOn = h.config.memoryJobs.enabled;
+    h.config.memoryJobs.enabled = true;
+    const pairs = async () => Number(await h.db.value('SELECT count(*)::int FROM memory_pair_checks WHERE owner = $1', [`user:${A}`]));
+    try {
+        const who = userToken(A);
+        const make = async () => {
+            const made = await request(h.base, 'POST', '/api/v1/memory/items:batch', { tok: who, body: { items: [
+                { text: DARK, source: 'cursor' }, { text: LIGHT, source: 'claude-code' },
+            ] } });
+            assert.equal(made.status, 200);
+            return made.body.items.map((i) => i.id);
+        };
+        seamState.verdict = false;
+
+        // 1. The person deletes both notes while the model judges them: the verdict that comes back keeps nothing.
+        let ids = await make();
+        seamState.onJudge = async () => {
+            seamState.onJudge = null;
+            for (const id of ids) assert.equal((await request(h.base, 'DELETE', `/api/v1/memory/items/${id}`, { tok: who })).status < 300, true);
+        };
+        assert.equal((await h.memoryJobs.runOnce()).calls, 1);
+        assert.equal(await pairs(), 0, 'no judged pair is kept for notes deleted while they were judged');
+
+        // 2. A judged pair goes with its notes when they are deleted, also when they were the person's last notes
+        //    (the job never comes back to an owner with no notes), and also by source.
+        ids = await make();
+        assert.equal((await h.memoryJobs.runOnce()).calls, 1);
+        assert.equal(await pairs(), 1);
+        for (const id of ids) await request(h.base, 'DELETE', `/api/v1/memory/items/${id}`, { tok: who });
+        assert.equal(await pairs(), 0, 'deleting the notes deletes their judged pair');
+        ids = await make();
+        assert.equal((await h.memoryJobs.runOnce()).calls, 1);
+        assert.equal(await pairs(), 1);
+        for (const src of ['cursor', 'claude-code']) {
+            const r = await request(h.base, 'DELETE', `/api/v1/memory/items?source=${src}`, { tok: who });
+            assert.ok(r.status < 300, `${r.status} ${JSON.stringify(r.body)}`);
+        }
+        assert.equal(Number(await h.db.value('SELECT count(*)::int FROM memory_items WHERE owner = $1', [`user:${A}`])), 0);
+        assert.equal(await pairs(), 0, 'deleting by source deletes the judged pair too');
+        // 3. The account is erased while the model judges: nothing of the person is written after the erase.
+        ids = await make();
+        seamState.onJudge = async () => {
+            seamState.onJudge = null;
+            const event = { event_id: 'evt_01JZ0000000000000000000D03', event_type: 'network.account.deleted', source: 'network', version: 1, timestamp: new Date().toISOString(),
+                payload: { deletion_id: 'del_01JZ0000000000000000000DPC', subject: A, aliases: [] } };
+            const body = JSON.stringify({ event, seq: 1 });
+            const res = await fetch(`${h.base}/internal/events`, { method: 'POST', body, headers: { 'Content-Type': 'application/json', ...signDeliveryHeaders(body, SECRET) } });
+            assert.equal((await res.json()).outcome, 'erased');
+        };
+        assert.equal((await h.memoryJobs.runOnce()).calls, 1);
+        assert.equal(Number(await h.db.value('SELECT count(*)::int FROM memory_items WHERE owner = $1', [`user:${A}`])), 0);
+        assert.equal(await pairs(), 0, 'an erased account leaves no judged pair behind');
+
     } finally {
         h.config.memoryJobs.enabled = wasOn;
     }

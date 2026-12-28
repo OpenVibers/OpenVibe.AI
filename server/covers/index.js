@@ -105,11 +105,24 @@ function createCovers({ runs, fetcher, log = console, waitMs = 120000 }) {
      * One run, waited for. A run still going when the wait ends (runs.wait caps it at the service's longest wait) is
      * cancelled: the cover never uses its answer, and a cancelled run settles what it already cost, so that cost is in
      * the cover's cost_usd. A run whose cancel did not take is marked pending: its cost is not known yet.
+     * A wait that failed (or found nothing) after the run was made says nothing about the run: it is treated like a
+     * run still going (stopped, else pending), never as one that cost nothing.
      */
     async function run(workflow, input, principal, trace) {
         const created = await runs.create({ workflow, input }, principal, { trace });
-        const r = await runs.wait(created, waitMs);
-        if (!r || TERMINAL.has(r.status)) return r;
+        const id = (created && created.run && created.run.id) || (created && created.id) || null;
+        let r = null;
+        try {
+            r = await runs.wait(created, waitMs);
+        } catch (err) {
+            if (!id) throw err;
+            if (log && log.warn) log.warn(`[covers] ${id}: the wait failed: ${err.message}`);
+        }
+        if (r && TERMINAL.has(r.status)) return r;
+        if (!r) {
+            if (!id) return r;
+            r = { id, status: 'unknown', usage: null };
+        }
         let ended = null;
         try {
             ended = await runs.cancel(r.id, principal, { trace });

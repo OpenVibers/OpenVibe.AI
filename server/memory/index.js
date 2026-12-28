@@ -340,12 +340,28 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         return Boolean(row);
     }
 
-    /** A "no conflict" is kept with both notes' updated_at, so the pair is asked again only after one of them changed. */
+    /**
+     * A "no conflict" is kept with both notes' updated_at, so the pair is asked again only after one of them changed.
+     * The verdict comes back seconds after the notes were read: it is kept only while both notes are still there as
+     * they were judged (a note deleted, edited or erased with its account meanwhile leaves no row behind). The two
+     * notes are held (FOR KEY SHARE) until the row is written, so a delete waits for it and its own cleanup sees it.
+     */
     async function recordPair(owner, a, b) {
         const [x, y, xt, yt] = pairKey(a, b);
-        await q(`INSERT INTO memory_pair_checks (owner, a_id, b_id, a_updated_at, b_updated_at, checked_at) VALUES ($1, $2, $3, $4, $5, $6)
+        await q(`WITH live AS (
+                     SELECT m.id FROM memory_items m
+                      WHERE m.owner = $1 AND ((m.id = $2 AND m.updated_at = $4) OR (m.id = $3 AND m.updated_at = $5))
+                      FOR KEY SHARE)
+                 INSERT INTO memory_pair_checks (owner, a_id, b_id, a_updated_at, b_updated_at, checked_at)
+                 SELECT $1, $2, $3, $4, $5, $6 WHERE (SELECT count(*) FROM live) = 2
                  ON CONFLICT (owner, a_id, b_id) DO UPDATE SET a_updated_at = excluded.a_updated_at, b_updated_at = excluded.b_updated_at, checked_at = excluded.checked_at`)
             .run(owner, x, y, String(xt || ''), String(yt || ''), iso(clock.now()));
+    }
+
+    /** The judged pairs of notes that are deleted go with them (in the delete's own transaction). */
+    async function dropPairs(owner, ids) {
+        if (!ids.length) return;
+        await q('DELETE FROM memory_pair_checks WHERE owner = $1 AND (a_id = ANY($2::text[]) OR b_id = ANY($2::text[]))').run(owner, ids);
     }
 
     /**
@@ -847,6 +863,7 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
             const gone = [row.id, ...copies];
             const touched = await releaseConflicts(owner, [row], new Set(gone));
             await q('DELETE FROM memory_items WHERE owner = $1 AND id = ANY($2::text[])').run(owner, gone);
+            await dropPairs(owner, gone);
             await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = ANY($2::text[])').run(owner, [...new Set([row.scope, ...touched])]);
             return gone.length;
         }, { isolation: 'serializable' });
@@ -903,6 +920,7 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
                 }
                 for (const s of await releaseConflicts(owner, goneRows, new Set(gone))) touched.add(s);
                 await q('DELETE FROM memory_items WHERE owner = $1 AND id = ANY($2::text[])').run(owner, gone);
+                await dropPairs(owner, gone);
             }
             if (touched.size) await q('DELETE FROM memory_profiles WHERE owner = $1 AND scope = ANY($2::text[])').run(owner, [...touched]);
             return { deleted: gone.length, unlinked, restored };

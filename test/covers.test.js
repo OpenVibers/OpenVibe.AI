@@ -102,6 +102,25 @@ const png = (color, w = 1280, h = 800) => sharp({ create: { width: w, height: h,
         assert.ok(/still running/.test(stuck.art_note), stuck.art_note);
         assert.strictEqual(stuck.cost_usd, 0.001, 'only the known cost');
 
+        // A wait that fails after the image run was made (its lookup errored) says nothing about the run: it is stopped,
+        // and when that does not take either its cost is pending, never read as nothing.
+        {
+            const stopped = [];
+            const broken = { ...slow,
+                create: async (body) => ({ run: { id: body.workflow === 'ai.image' ? 'run_img2' : 'run_brief2' }, workflow: body.workflow }),
+                wait: async (created) => { if (created.workflow === 'ai.image') throw new Error('the database did not answer'); return { id: created.run.id, status: 'succeeded', output: {}, usage: { cost_usd: 0.001 } }; },
+                cancel: async (id) => { stopped.push(id); return { id, status: 'cancelled', usage: { cost_usd: 0.04, attempts: 1 }, error: { code: 'run.cancelled' } }; },
+            };
+            const made = await createCovers({ runs: broken, fetcher, log: null }).make({ title: 'Lost wait', images: [{ data_url: data[0] }], art: 'ai' }, { sub: 'usr_x', subject: { type: 'user', id: 'usr_x' } });
+            assert.deepStrictEqual(stopped, ['run_img2'], 'the run whose wait failed is stopped');
+            assert.deepStrictEqual(made.runs, ['run_brief2', 'run_img2'], 'and listed');
+            assert.strictEqual(made.cost_usd, 0.041, 'its settled cost is counted');
+            const stuckKit = createCovers({ runs: { ...broken, cancel: async () => { throw new Error('the database did not answer'); }, get: async () => { throw new Error('the database did not answer'); } }, fetcher, log: null });
+            const lost = await stuckKit.make({ title: 'Lost wait', images: [{ data_url: data[0] }], art: 'ai' }, { sub: 'usr_x', subject: { type: 'user', id: 'usr_x' } });
+            assert.deepStrictEqual(lost.cost_pending, ['run_img2'], 'a run nobody could read or stop is pending, its cost unknown');
+            assert.strictEqual(lost.art, 'drawn');
+        }
+
         const app = express();
         app.use(express.json({ limit: '20mb' }));
         app.use(coverRoutes({ runs: slow, auth: { appOrCap: () => (req, _res, next) => { req.principal = { sub: 'usr_x', subject: { type: 'user', id: 'usr_x' } }; next(); } }, config: {}, log: { error() {}, warn() {} }, fetcher }));
