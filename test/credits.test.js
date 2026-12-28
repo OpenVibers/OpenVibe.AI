@@ -228,6 +228,19 @@ t.test('an error before the first token releases the hold with nothing charged',
     assert.strictEqual(await session.settle({ usage: { input: 10, output: 0 } }), null);
 });
 
+t.test('a prepaid answer after a failed paid attempt costs nothing, whatever list price its row states', async () => {
+    const billing = fakeBilling();
+    const session = begin(managerFor(billing));
+    await session.onRoute(FACTS, { retail: R1, maxTokens: 100 });
+    const listed = { ...R1, version: undefined, fingerprint: 'card-0123456789abcdef' };
+    assert.strictEqual(await session.onRoute({ ...FACTS, deployment: 'free', rate_version: null }, { paid: false, retail: listed, maxTokens: 100 }), null);
+    await session.settle({ usage: { input: 100000, output: 20000 }, attempts: [
+        { deployment_id: 'free:one', provider_access: 'OWN_DEPLOYMENT', started_at: new Date().toISOString(), ended_at: new Date().toISOString(), error_code: null },
+    ] });
+    const saved = [...billing.state.settlements.values()][0].result.settlement.retail;
+    assert.ok(Object.values(saved.nano_usd_per_m).every((n) => String(n) === '0'), JSON.stringify(saved));
+});
+
 t.test('a pricier managed fallback extends the hold by the difference, and a refused extension skips it', async () => {
     const billing = fakeBilling();
     const manager = managerFor(billing);
