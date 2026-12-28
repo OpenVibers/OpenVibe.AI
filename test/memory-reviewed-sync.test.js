@@ -217,4 +217,32 @@ t.test('a service disconnected and connected again with another key while the sy
     } finally { await h.stop(); }
 });
 
+t.test('a disconnect after the source check but before the batch commits writes nothing', async () => {
+    const stub = mem0Stub();
+    const h = await start(stub);
+    const batch = h.memory.batch;
+    try {
+        const seen = await discover(h);
+        for (const body of [{ keep: [0, 1], discovery_hash: seen.discovery_hash }, undefined]) {
+            const put = await request(h.base, 'PUT', '/api/v1/memory/services/mem0', { tok: userToken(A), body: { key: MEM0, base_url: 'https://mem0.example' } });
+            assert.strictEqual(put.status, 200, put.text);
+            // The read is over and the sync goes to write: the person disconnects mem0 just as the batch starts.
+            let once = true;
+            h.memory.batch = async (...args) => {
+                if (once) {
+                    once = false;
+                    const del = await request(h.base, 'DELETE', '/api/v1/memory/services/mem0', { tok: userToken(A) });
+                    assert.strictEqual(del.status, 200, del.text);
+                }
+                return await batch(...args);
+            };
+            const r = await sync(h, body);
+            h.memory.batch = batch;
+            assert.strictEqual(r.status, 409, `${JSON.stringify(body)}: ${r.text}`);
+            assert.strictEqual(r.body.code, 'memory.service_disconnected');
+            assert.deepStrictEqual(await texts(h), [], `${JSON.stringify(body)}: a note was written after the disconnect`);
+        }
+    } finally { h.memory.batch = batch; await h.stop(); }
+});
+
 t.run();

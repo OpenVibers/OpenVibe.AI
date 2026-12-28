@@ -8,5 +8,8 @@ const HERE = {
     'billing.physical_disabled': LATER,
     'billing.physical_rate_unavailable': LATER,
     'billing.physical_unavailable': LATER,
+    'input.unsupported_media_type': { words: 'The request was sent in a format this does not read.', next: 'Send it again as JSON.', action: 'open' },
+    'memory.discovery_changed': { words: 'The memory service holds different notes than when you looked.', next: 'Look again, then choose.', action: 'open' },
+    'memory.service_disconnected': { words: 'The memory service was disconnected during the sync.', next: 'Connect it again to sync.', action: 'open' },
 };
 module.exports = { ERROR_WORDS: { ...HERE, ...codes } };

@@ -106,9 +106,9 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
      * Whether the connection still holds the key and host a sync read with. Disconnected, or disconnected and
      * connected again with another key or host, is not the source the notes came from. A lookup that fails throws.
      */
-    async function sameSource(subject, provider, source) {
+    async function sameSource(subject, provider, source, { hold = false } = {}) {
         let now;
-        try { now = await keys.openFor(subject, provider); } catch (err) {
+        try { now = await keys.openFor(subject, provider, { hold }); } catch (err) {
             if (err instanceof AiError && err.code === 'memory.service_not_found') return false;
             throw err;
         }
@@ -224,14 +224,16 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
         for (let i = 0; i < items.length; i += BATCH) {
             const chunk = items.slice(i, i + BATCH);
             // Disconnected (or connected again with another key or host) while this sync read or wrote: the person took
-            // the source back, so nothing more is written.
-            if (!(await sameSource(subject, provider, source))) {
-                throw new AiError(409, 'memory.service_disconnected', 'the service was disconnected during the sync; nothing more was written');
-            }
+            // the source back, so nothing more is written. The check runs inside the batch's own transaction and holds
+            // the connection row until it commits, so a disconnect either comes before it (nothing is written) or waits.
             const out = await memory.batch({
                 principal: { kind: 'user', subject: { type: 'user', id: subject }, claims: {} },
                 body: { items: chunk },
-            }, owner);
+            }, owner, { before: async () => {
+                if (!(await sameSource(subject, provider, source, { hold: true }))) {
+                    throw new AiError(409, 'memory.service_disconnected', 'the service was disconnected during the sync; nothing more was written');
+                }
+            } });
             created += Number(out.created) || 0;
             deduped += Number(out.deduped) || 0;
         }
