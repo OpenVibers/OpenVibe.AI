@@ -452,6 +452,58 @@ t.test('a deleted account\'s batches keep no prompt or answer, and a late answer
     } finally { await h.stop(); await stub.close(); }
 });
 
+t.test('an account deleted while its prompt is being queued for the provider: nothing of it is queued, sent or kept', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const create = h.runs.create;
+    try {
+        const tok = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+        const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: ['a private question'], model: MODEL } });
+        assert.strictEqual(made.status, 201, made.text);
+        // The worker has taken the item and is making its run (a slow Balance probe, say) when the account goes.
+        let erased = 0;
+        h.runs.create = async (...args) => {
+            if (!erased++) await require('../server/account-data').create({ db: h.db, log: { warn() {}, log() {}, info() {}, error() {} } }).erase([PERSON]);
+            return create.apply(h.runs, args);
+        };
+        const res = await h.batches.runOnce();
+        h.runs.create = create;
+        assert.strictEqual(erased, 1, 'the run was made after the erase');
+        assert.notStrictEqual(res.queued, true, JSON.stringify(res));
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM batch_queue').get()).n, 0, 'nothing of hers waits for the provider');
+        assert.strictEqual((await h.db.prepare(`SELECT COUNT(*)::int AS n FROM runs WHERE on_behalf_of LIKE ?`).get(`%${PERSON}%`)).n, 0, 'and no run is kept for her');
+        const item = await h.db.prepare('SELECT status, prompt, run_id FROM batch_items WHERE batch_id = ?').get(made.body.batch.id);
+        assert.deepStrictEqual(item, { status: 'cancelled', prompt: '', run_id: null });
+        await h.db.prepare('UPDATE batch_queue SET created_at = ?').run(new Date(Date.now() - 120000).toISOString());
+        await h.batcher.submitOnce();
+        assert.ok(!stub.state.calls.some((c) => JSON.stringify(c.body).includes('private')), 'the provider is never given her prompt');
+    } finally { h.runs.create = create; await h.stop(); await stub.close(); }
+});
+
+t.test('an account deleted while its queued prompt re-routes: the provider-queue row stays ended', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const completeBatch = h.runs.completeBatch;
+    try {
+        const tok = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+        const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: ['a private question'], model: MODEL } });
+        assert.strictEqual(made.status, 201, made.text);
+        assert.strictEqual((await h.batches.runOnce()).queued, true);
+        // Its deadline passed before the provider took it: it re-routes, and the account goes meanwhile.
+        await h.db.prepare('UPDATE batch_queue SET deadline_at = ?').run(new Date(Date.now() - 1000).toISOString());
+        h.runs.completeBatch = async (...args) => {
+            await require('../server/account-data').create({ db: h.db, log: { warn() {}, log() {}, info() {}, error() {} } }).erase([PERSON]);
+            return completeBatch.apply(h.runs, args);
+        };
+        await h.batcher.submitOnce();
+        h.runs.completeBatch = completeBatch;
+        const row = await h.db.prepare('SELECT status, error_code, prompt FROM batch_queue WHERE batch_id = ?').get(made.body.batch.id);
+        assert.deepStrictEqual(row, { status: 'failed', error_code: 'account.erased', prompt: '' });
+        const item = await h.db.prepare('SELECT status, answer FROM batch_items WHERE batch_id = ?').get(made.body.batch.id);
+        assert.deepStrictEqual(item, { status: 'cancelled', answer: null });
+    } finally { h.runs.completeBatch = completeBatch; await h.stop(); await stub.close(); }
+});
+
 t.test('cancelled-item-parent-finish-retry: a batch whose finish failed after its last unsent item was cancelled closes on the next tick', async () => {
     const stub = await stubProvider();
     const h = await bootWith(stub);

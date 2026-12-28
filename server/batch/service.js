@@ -37,7 +37,7 @@ const { retailRate } = require('../providers/model-catalog');
 const { toCard } = require('./batcher');
 const { batchCapacity, chargeOf, meetsDeadline, totalCost, routeReason } = require('./capacity');
 const { retailChargeNano } = require('../credits');
-const { NOT_ERASED } = require('./erased');
+const { NOT_ERASED, erasedItem, forgetRun } = require('./erased');
 
 const DEFAULT_MAX_ITEMS = 1000;
 const EXPIRED_REASON = 'No low-cost capacity came free before your deadline. You were not charged.';
@@ -470,9 +470,14 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 charge,
                 servicePaid: principal.kind === 'service',
             });
-            await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, route_provider = ?, route_model = ?, route_reason = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ?
-                WHERE batch_id = ? AND idx = ? AND status = 'running'`)
+            const kept = await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, route_provider = ?, route_model = ?, route_reason = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ?
+                WHERE batch_id = ? AND idx = ? AND status = 'running' AND ${NOT_ERASED}`)
                 .run(queued.runId || null, route.provider, route.model, reason, iso(), batch.id, item.idx);
+            // The account was deleted while the run was made: the provider is given nothing, and nothing is kept.
+            if (!kept.changes && await erasedItem(db, batch.id, item.idx)) {
+                await forgetRun({ db, runs, log }, queued.runId);
+                return { ok: false, code: 'batch.cancelled', gone: true };
+            }
             return { ok: true };
         } catch (err) {
             log.warn('[batch] an item could not be queued for the provider\'s batch API: ' + String((err && err.message) || err));
@@ -528,11 +533,16 @@ function createBatchService({ db, runs, registry = null, community = null, price
         // its route, so a cancel tells the truth and no later pass starts the same prompt again. The claim
         // stays while this worker waits; if this worker dies, the claim expires and the next pass checks the run.
         const runId = created && created.run && created.run.id;
-        await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, run_check = true, capacity = ?, route_provider = ?, route_model = ?, route_reason = ?, updated_at = ?
-            WHERE batch_id = ? AND idx = ? AND status = 'running'`)
+        const kept = await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, run_check = true, capacity = ?, route_provider = ?, route_model = ?, route_reason = ?, updated_at = ?
+            WHERE batch_id = ? AND idx = ? AND status = 'running' AND ${NOT_ERASED}`)
             .run(runId || null, regular ? 'regular' : (route ? route.source : 'low-cost'),
                 route ? route.provider : null, route ? route.model : null,
                 regular ? 'the deadline passed and the owner\'s loss budget covered ordinary capacity' : reason, iso(), batch.id, item.idx);
+        // The account was deleted while the run was made: the run is stopped and forgotten, and nothing is kept for them.
+        if (!kept.changes && await erasedItem(db, batch.id, item.idx)) {
+            await forgetRun({ db, runs, log }, runId);
+            return { ok: false, gone: true };
+        }
         const run = await runs.wait(created, waitMs);
         return settleItem(batch, item, run, runId);
     }

@@ -833,7 +833,9 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                     .run(JSON.stringify(opts), item.run_id).catch(() => null);
             }
             await runs.completeBatch(item.run_id, { reroute: true }, { plan });
-            await db.prepare(`UPDATE batch_queue SET status = 'rerouted', error_code = 'batch.rerouted', error_detail = ?, claimed_by = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?`)
+            // A row a deleted account's erase ended while it re-routed stays ended (server/batch/erased.js).
+            await db.prepare(`UPDATE batch_queue SET status = 'rerouted', error_code = 'batch.rerouted', error_detail = ?, claimed_by = NULL, claimed_until = NULL, updated_at = ?
+                WHERE id = ? AND error_code IS DISTINCT FROM 'account.erased'`)
                 .run(String(reason || '').slice(0, 300), iso(), item.id);
         } finally {
             renew.stop();
