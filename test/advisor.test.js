@@ -152,6 +152,60 @@ t.test('a use whose advice run failed is given back, and the run can ask again',
     } finally { await h.registry.upsertProvider(stub, { actor: 'test' }); await h.stop(); }
 });
 
+// The advice run outlasts the wait (config.runs.maxWaitMs): it is still working and is paid for when it answers. The use
+// stays taken, so the same call sent again is refused rather than paying for a second advice run, and the late
+// answer is recorded on the run once it is back.
+t.test('an advice call that stopped waiting keeps its use: a retry is refused and the late advice is recorded', async () => {
+    const h = await getH();
+    const tok = token('live', ALL);
+    const stub = await h.registry.getProvider('stub');
+    const cap = h.config.runs.maxWaitMs;
+    try {
+        const run = await startRun(h, tok, { advisor: { max_uses: 1 } });
+        await h.registry.upsertProvider({ ...stub, metadata: { ...(stub.metadata || {}), delay_ms: 400 } }, { actor: 'test' });
+        h.config.runs.maxWaitMs = 50;
+        const first = await request(h.base, 'POST', `/api/v1/runs/${run.id}/advice`, { tok, body: { transcript: messages } });
+        assert.strictEqual(first.status, 504, first.text);
+        assert.strictEqual(first.body.code, 'advisor.timeout');
+        const again = await request(h.base, 'POST', `/api/v1/runs/${run.id}/advice`, { tok, body: { transcript: messages } });
+        assert.strictEqual(again.status, 409, again.text);
+        assert.strictEqual(again.body.code, 'advisor.exhausted');
+        const adviceRuns = await h.db.prepare("SELECT id FROM runs WHERE workflow_key = 'ai.chat'").all();
+        assert.strictEqual(adviceRuns.length, 1, 'the retry made no second (paid) advice run');
+        h.config.runs.maxWaitMs = cap;
+        await h.runs.adviceSettled();
+        const uses = await h.db.prepare('SELECT advice_run_id, words FROM run_advisor_uses WHERE run_id = ?').all(run.id);
+        assert.deepStrictEqual(uses.map((u) => [u.advice_run_id, Number(u.words) > 0]), [[adviceRuns[0].id, true]], 'the late advice is recorded as the use');
+        const read = await request(h.base, 'GET', `/api/v1/runs/${run.id}`, { tok });
+        assert.strictEqual(read.body.run.explain.advisor.count, 1);
+    } finally { h.config.runs.maxWaitMs = cap; await h.registry.upsertProvider(stub, { actor: 'test' }); await h.stop(); }
+});
+
+// The late advice run is stopped instead: nothing came back, so the use is given back and the run can ask again.
+t.test('an advice run stopped after its call stopped waiting gives the use back', async () => {
+    const h = await getH();
+    const tok = token('live', ALL);
+    const stub = await h.registry.getProvider('stub');
+    const cap = h.config.runs.maxWaitMs;
+    try {
+        const run = await startRun(h, tok, { advisor: { max_uses: 1 } });
+        await h.registry.upsertProvider({ ...stub, metadata: { ...(stub.metadata || {}), delay_ms: 5000 } }, { actor: 'test' });
+        h.config.runs.maxWaitMs = 50;
+        const first = await request(h.base, 'POST', `/api/v1/runs/${run.id}/advice`, { tok, body: { transcript: messages } });
+        assert.strictEqual(first.status, 504, first.text);
+        h.config.runs.maxWaitMs = cap;
+        const advice = await h.db.prepare("SELECT id FROM runs WHERE workflow_key = 'ai.chat'").get();
+        const stop = await request(h.base, 'POST', `/api/v1/runs/${advice.id}/cancel`, { tok });
+        assert.ok([200, 202].includes(stop.status), stop.text);
+        await h.runs.adviceSettled();
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*)::int n FROM run_advisor_uses WHERE run_id = ?').get(run.id)).n), 0, 'the use was given back');
+        await h.registry.upsertProvider(stub, { actor: 'test' });
+        const later = await request(h.base, 'POST', `/api/v1/runs/${run.id}/advice`, { tok, body: { transcript: messages } });
+        assert.strictEqual(later.status, 201, later.text);
+        assert.strictEqual(later.body.use, 1);
+    } finally { h.config.runs.maxWaitMs = cap; await h.registry.upsertProvider(stub, { actor: 'test' }); await h.stop(); }
+});
+
 t.test('a named model the route does not serve and a transcript that is not messages are 422', async () => {
     const h = await getH();
     const tok = token('live', ALL);

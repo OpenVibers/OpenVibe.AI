@@ -42,4 +42,26 @@ t.test('a pruned run takes its video analysis and its keyframes with it; a newer
     assert.strictEqual(fs.existsSync(path.join(dir, 'operator-notes')), true, 'a folder that is not a run\'s is left alone');
 });
 
+// Born before this change: the release before it pruned runs and never their analyses, so an analysis whose run is
+// already gone (owner_id NULL when a service started it) keeps the video's transcript and report for ever. The next
+// prune removes it and its frames; an analysis whose run is still there is left alone.
+t.test('an analysis whose run an older release already pruned goes at the next prune, with its frames', async () => {
+    const GONE = 'run_01JZ0000000000000000000PRN';
+    const KEPT = 'run_01JZ0000000000000000000KPT';
+    const at = '2000-01-01T00:00:00.000Z';
+    const now = new Date().toISOString();
+    await h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, status, requester_type, requester_id, input, input_hash, created_at)
+        VALUES (?, 'video.analyze', 1, 'running', 'service', 'live', '{}', ?, ?)`).run(KEPT, KEPT, now);
+    for (const [id, when] of [[GONE, at], [KEPT, now]]) {
+        await h.db.prepare(`INSERT INTO video_analyses (id, run_id, status, input, report, created_at, updated_at)
+            VALUES (?, ?, 'succeeded', ?, ?, ?, ?)`).run(id, id, JSON.stringify({ media_id: 'med_y' }), JSON.stringify({ summary: 'who said what' }), when, when);
+        frame(id);
+    }
+    await h.runs.prune(30);
+    const left = (await h.db.prepare('SELECT id FROM video_analyses WHERE id IN (?, ?) ORDER BY id').all(GONE, KEPT)).map((r) => r.id);
+    assert.deepStrictEqual(left, [KEPT], 'the analysis with no run left goes');
+    assert.strictEqual(fs.existsSync(path.join(dir, GONE)), false, 'and its keyframes');
+    assert.strictEqual(fs.existsSync(path.join(dir, KEPT, 'frame-000.jpg')), true, 'a working run keeps its analysis and frames');
+});
+
 t.run(() => h && h.stop());
