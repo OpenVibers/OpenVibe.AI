@@ -103,6 +103,22 @@ createHook({
     },
 }).enable();
 
+// A process listener registered by an exit listener, or by any callback of an ended file (a promise job
+// or I/O callback its exit listener queued), never runs in that file's own process: Node emits 'exit' once,
+// to the listeners it had then, and the process is gone. Here it would stay registered and run for the
+// next file (an 'exit' listener setting process.exitCode would fail a healthy file), so it is not added.
+function inertListenerRegistration() {
+    const store = fileContext.getStore();
+    return !!store && (store.finalizer === true || ended(store));
+}
+for (const method of ['on', 'addListener', 'prependListener', 'once', 'prependOnceListener']) {
+    const native = process[method];
+    process[method] = function registerListener(...args) {
+        if (inertListenerRegistration()) return this;
+        return native.apply(this, args);
+    };
+}
+
 // A queueMicrotask callback that throws reaches uncaughtException after its async context was left, so
 // remember whose callback it was: its error must be attributed like any other callback's.
 let lastMicrotaskThrow = null;
@@ -179,9 +195,15 @@ function patchExit() {
             if (current.exitRequested) throw new ExitSignal(current);
             // As Node's process.exit: an argument becomes process.exitCode (validated by its setter).
             if (arguments.length !== 0) process.exitCode = code;
-            current.exitRequested = true;
-            current.exitStatus = process.exitCode;
-            throw new ExitSignal(current);
+            const run = current;
+            run.exitRequested = true;
+            run.exitStatus = process.exitCode;
+            // Node's process.exit ends the process here, whatever the caller does next. The unwind below
+            // normally reaches the message handler or uncaughtException/unhandledRejection, but a file can
+            // catch it (`try { process.exit(0); } catch {}`) and, with a referenced timer still running, never
+            // drain to beforeExit either: end the file once the current callback and its microtasks are done.
+            fileContext.exit(() => process.nextTick(() => { if (current === run) finish('explicit'); }));
+            throw new ExitSignal(run);
         };
     }
     process.exit = patchedExit;

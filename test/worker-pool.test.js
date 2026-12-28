@@ -3,22 +3,34 @@
 // Regression coverage for the pooled test worker's per-file process event/finalizer semantics:
 // beforeExit listeners registered by a finished file never run for another file, sync/promise/timer/I/O
 // beforeExit failures stay with their owning file, and exit finalizers preserve natural, explicit and
-// nested exit status (including a failing finalizer). Blocks (4) to (6) run every fixture in stock Node
-// too and require the pool to report the same status for each file.
+// nested exit status (including a failing finalizer). Blocks (4) to (9) run every fixture in stock Node
+// too and require the pool to report the same status for each file; (10) proves two eligible files share
+// one worker process and that the second boot starts from a clean baseline.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-function runFixtures(name, files, args = [], { stock = false } = {}) {
+// `boot` also gives the fixtures the real test helpers (boot() on the shared PGlite baseline). They are
+// copied, not linked: the worker recognises test/helpers.js by its resolved path beside run-worker.js.
+// A fixture can leave JSON in process.env.OV_POOL_PROBE_DIR; it comes back as `probes`.
+function runFixtures(name, files, args = [], { stock = false, boot = false } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ai-worker-pool-'));
     try {
         const testDir = path.join(root, 'test');
+        const probeDir = path.join(root, 'probe');
         fs.mkdirSync(testDir);
+        fs.mkdirSync(probeDir);
         fs.copyFileSync(path.join(__dirname, 'run.js'), path.join(testDir, 'run.js'));
         fs.copyFileSync(path.join(__dirname, 'run-worker.js'), path.join(testDir, 'run-worker.js'));
         fs.symlinkSync(path.join(__dirname, '..', 'node_modules'), path.join(root, 'node_modules'), 'dir');
+        if (boot) {
+            for (const file of ['helpers.js', 'db.js']) fs.copyFileSync(path.join(__dirname, file), path.join(testDir, file));
+            fs.symlinkSync(path.join(__dirname, 'fixtures'), path.join(testDir, 'fixtures'), 'dir');
+            for (const dir of ['server', 'migrations']) fs.symlinkSync(path.join(__dirname, '..', dir), path.join(root, dir), 'dir');
+            fs.symlinkSync(path.join(__dirname, '..', 'package.json'), path.join(root, 'package.json'));
+        }
         for (const [file, content] of Object.entries(files)) fs.writeFileSync(path.join(testDir, file), content);
         // Each fixture in its own stock Node process: the status the pool must report for it.
         const expected = {};
@@ -31,12 +43,14 @@ function runFixtures(name, files, args = [], { stock = false } = {}) {
         }
         const r = spawnSync(process.execPath, [path.join(testDir, 'run.js'), ...args], {
             cwd: root,
-            env: { ...process.env, NODE_ENV: 'test', OV_TEST_PARALLEL: '1', AI_TEST_WORKERS: '', AI_TEST_REVERSE: '', OV_TEST_ALLOW_EMPTY: '' },
+            env: { ...process.env, NODE_ENV: 'test', OV_TEST_PARALLEL: '1', AI_TEST_WORKERS: '', AI_TEST_REVERSE: '', OV_TEST_ALLOW_EMPTY: '', OV_POOL_PROBE_DIR: probeDir },
             encoding: 'utf8',
             timeout: 60_000,
         });
         assert.equal(r.error, undefined, `${name}: runner failed to start: ${r.error}`);
-        return { status: r.status, output: `${r.stdout || ''}${r.stderr || ''}`, expected };
+        const probes = {};
+        for (const file of fs.readdirSync(probeDir)) probes[file.replace(/\.json$/, '')] = JSON.parse(fs.readFileSync(path.join(probeDir, file), 'utf8'));
+        return { status: r.status, output: `${r.stdout || ''}${r.stderr || ''}`, expected, probes };
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
@@ -254,4 +268,66 @@ assertMatchesNode('exit status as in Node', {
     for (const after of ['ExitSignal', 'P05_AFTER_EXIT', 'P07_AFTER_EXIT']) assert.ok(!r.output.includes(after), `${after} is output from after process.exit\n${r.output}`);
 }
 
-console.log('worker-pool: beforeExit drains, exit-listener work ownership and exit status match stock Node');
+// (8) A listener that an exit listener's queued work (a promise job, an I/O callback) or an ended file's own
+// late callback registers on process never runs in that file's own process: Node has already emitted
+// 'exit'. On 93e28e21 it stayed registered after A's listener cleanup and B's finalizer ran it (exit 9).
+{
+    const late = "process.on('exit', () => { process.exitCode = 9; }); process.prependListener('exit', () => { process.exitCode = 9; }); process.once('beforeExit', () => { throw new Error('LATE_BEFORE_EXIT'); });";
+    const files = {
+        'l1-explicit-listener-promise-registers.test.js': `'use strict';\nprocess.on('exit', () => { Promise.resolve().then(() => { ${late} }); });\nprocess.exit(0);\n`,
+        'l2-healthy.test.js': `'use strict';\nconsole.log('L2_HEALTHY');\n`,
+        'l3-natural-listener-promise-registers.test.js': `'use strict';\nprocess.on('exit', () => { Promise.resolve().then(() => { ${late} }); });\n`,
+        'l4-healthy.test.js': `'use strict';\nconsole.log('L4_HEALTHY');\n`,
+        'l5-explicit-listener-io-registers.test.js': `'use strict';\nprocess.on('exit', () => { require('node:fs').stat(__filename, () => { ${late} }); });\nprocess.exit(0);\n`,
+        'l6-waits.test.js': `'use strict';\nsetTimeout(() => console.log('L6_DONE'), 40);\n`,
+        'l7-ended-file-io-registers.test.js': `'use strict';\nrequire('node:fs').promises.stat(__filename).then(() => { ${late} });\nprocess.exit(0);\n`,
+        'l8-waits.test.js': `'use strict';\nsetTimeout(() => console.log('L8_DONE'), 40);\n`,
+    };
+    const r = assertMatchesNode('late listener registration stays with its file', files, Object.fromEntries(Object.keys(files).map((file) => [file, 0])));
+    assert.match(r.output, /8\/8 test files passed/);
+    assert.ok(!r.output.includes('LATE_BEFORE_EXIT'), r.output);
+}
+
+// (9) A caught process.exit still ends the file at once, as in Node, even when a referenced timer, server
+// or async continuation would keep the loop alive (so beforeExit never comes). On 93e28e21 the catch
+// swallowed the worker's exit signal and the file ran into the parent's timeout.
+{
+    const started = Date.now();
+    const r = assertMatchesNode('a caught process.exit still ends the file', {
+        'q1-caught-exit0-interval.test.js': `'use strict';\nsetInterval(() => {}, 1000);\ntry { process.exit(0); } catch {}\n`,
+        'q2-async-caught-exit3-interval.test.js': `'use strict';\nsetInterval(() => {}, 1000);\n(async () => { await null; try { process.exit(3); } catch {} })();\n`,
+        'q3-caught-exit0-server.test.js': `'use strict';\nrequire('node:net').createServer().listen(0, () => { try { process.exit(0); } catch {} console.log('Q3_AFTER_EXIT'); });\n`,
+        'q4-healthy.test.js': `'use strict';\nconsole.log('Q4_HEALTHY');\n`,
+    }, {
+        'q1-caught-exit0-interval.test.js': 0,
+        'q2-async-caught-exit3-interval.test.js': 3,
+        'q3-caught-exit0-server.test.js': 0,
+        'q4-healthy.test.js': 0,
+    });
+    assert.match(r.output, /3\/4 test files passed/);
+    assert.ok(!r.output.includes('timed out'), r.output);
+    assert.ok(!r.output.includes('Q3_AFTER_EXIT'), r.output);
+    assert.ok(Date.now() - started < 50_000, `caught exits took ${Date.now() - started}ms`);
+}
+
+// (10) Two eligible files really share one worker process and the shared PGlite baseline: the second boot
+// runs in the same PID as the first and sees none of the first file's rows. The one-process-per-file
+// runner on main gives every file a fresh PID, so this fails there.
+{
+    const probe = (name, body) => `'use strict';\nconst fs = require('node:fs');\nconst path = require('node:path');\nconst { boot, suite } = require('./helpers');\nconst t = suite('${name}');\nt.test('${name}', async () => {\n    const h = await boot();\n    try {\n        const count = async (where = '') => Number((await h.db.prepare(\`SELECT count(*)::int AS n FROM audit_log \${where}\`).get()).n);\n        ${body}\n    } finally { await h.stop(); }\n});\nt.run();\n`;
+    const r = runFixtures('pooled workers reuse their process and reset the baseline', {
+        'r1-boot-writes.test.js': probe('r1', "const before = await count();\n        await h.db.prepare(\"INSERT INTO audit_log (at, actor, action) VALUES ('2026-12-27', 'system', 'pool.probe')\").run();\n        const after = await count();\n        fs.writeFileSync(path.join(process.env.OV_POOL_PROBE_DIR, 'r1.json'), JSON.stringify({ pid: process.pid, before, after }));"),
+        'r2-boot-reads.test.js': probe('r2', "const total = await count();\n        const probes = await count(\"WHERE action = 'pool.probe'\");\n        fs.writeFileSync(path.join(process.env.OV_POOL_PROBE_DIR, 'r2.json'), JSON.stringify({ pid: process.pid, total, probes }));"),
+    }, [], { boot: true });
+    assert.equal(r.status, 0, r.output);
+    assert.match(r.output, /2\/2 test files passed/);
+    const { r1, r2 } = r.probes;
+    assert.ok(r1 && r2, `both fixtures report\n${r.output}`);
+    assert.equal(r1.after, r1.before + 1, 'the first file wrote its row');
+    assert.equal(r2.pid, r1.pid, 'the second file ran in the first file\'s worker process');
+    assert.equal(r2.probes, 0, 'the first file\'s row is gone on the second boot');
+    assert.equal(r2.total, r1.before, 'the second boot starts from the same baseline');
+    assert.match(r.output, /pool worker 1: 2 files/);
+}
+
+console.log('worker-pool: beforeExit drains, exit-listener work ownership, late listeners, caught exits, worker reuse and baseline reset match stock Node');
