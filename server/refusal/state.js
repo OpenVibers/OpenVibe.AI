@@ -50,6 +50,18 @@ function createRefusalState({ db, clock = { now: () => Date.now() } }) {
         return Boolean(row && row.claimed_by);
     }
 
+    /**
+     * Keep the claim while the run goes on: a run longer than its claim would otherwise be started again by the
+     * next worker. → false when this worker no longer holds the claim (or the database did not answer), and the
+     * run must stop.
+     */
+    async function extend({ ttlMs, who }) {
+        const until = new Date(clock.now() + Math.max(1000, Number(ttlMs) || 0)).toISOString();
+        const row = await db.prepare('UPDATE refusal_state SET claimed_until = ?, updated_at = ? WHERE id = ? AND claimed_by = ? RETURNING claimed_by')
+            .get(until, iso(), STATE_ID, who).catch(() => null);
+        return Boolean(row && row.claimed_by);
+    }
+
     /** Give the claim back, so the next worker may run. */
     async function release({ who }) {
         await db.prepare('UPDATE refusal_state SET claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE id = ? AND claimed_by = ?')
@@ -65,7 +77,7 @@ function createRefusalState({ db, clock = { now: () => Date.now() } }) {
             .run(STATE_ID, at, at).catch(() => null);
     }
 
-    return { lastRunAt, read, claim, release, markRun, STATE_ID };
+    return { lastRunAt, read, claim, extend, release, markRun, STATE_ID };
 }
 
 module.exports = { createRefusalState, STATE_ID };

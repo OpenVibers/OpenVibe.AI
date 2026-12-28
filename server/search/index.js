@@ -437,6 +437,10 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                 if (!chosen || !chosen.kinds.includes(kind))
                     throw new AiError(422, 'search.unsupported', 'This engine does not serve this search');
             }
+            // No engine for this has a key here, and none was left out by its class: it is not set up, not busy.
+            if (!selected.length && !notConsidered.length)
+                throw new AiError(503, 'search.unavailable', explicit ? `The engine ${b.engine} is not set up here: it has no key.`
+                    : `${kind === 'images' ? 'Picture search' : 'This search'} is not set up here: no engine for it has a key.`);
             throw new AiError(503, 'search.unavailable', 'No configured engine serves this request within its price and freshness limits');
         }
         // The classes this request was allowed to use, and the engines whose class kept them out of it.

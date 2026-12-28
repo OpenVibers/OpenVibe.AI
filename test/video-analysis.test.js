@@ -679,7 +679,9 @@ t.test('a video its person deletes or makes private later: the stored analysis, 
         const kept = (await h.db.prepare('SELECT frames FROM video_analyses WHERE id = ?').get(id)).frames;
         const frames = (typeof kept === 'string' ? JSON.parse(kept) : kept).map((f) => ({ ...f, media_id: null }));
         await h.db.prepare('UPDATE video_analyses SET frames = ? WHERE id = ?').run(JSON.stringify(frames), id);
-        assert.ok(fs.existsSync(path.join(h.dir, id, 'frame-000.jpg')), 'the copy is on this host');
+        // (A frame Media keeps leaves no copy here: this one is put back, as a frame Media could not keep would be.)
+        fs.mkdirSync(path.join(h.dir, id), { recursive: true });
+        fs.writeFileSync(path.join(h.dir, id, 'frame-000.jpg'), PNG);
         const local = await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/frames/0', { tok });
         assert.strictEqual(local.status, 404, local.text.slice(0, 200));
         video = 'shared';
@@ -729,6 +731,158 @@ t.test('a host without ffprobe, and a video it cannot read: the run says why', a
         assert.strictEqual(state.status, 'failed');
         assert.strictEqual(state.error.code, 'media.unreadable');
     } finally { await h2.stop(); await media2.close(); await seam2.close(); }
+});
+
+t.test('a frame Media keeps leaves no copy on this host; a frame Media could not keep stays and is served', async () => {
+    const media = await mediaServer();
+    const seam = await modelSeam();
+    const tools = fakeTools({ duration: 30, cuts: [10] });
+    // OpenVibe.Media keeps the first frame and refuses the second; the frames route reads the kept one back from it.
+    let posts = 0;
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    const mediaFetch = async (url, init = {}) => {
+        const u = String(url);
+        if (u === 'http://media.test/api/v1/objects/access') {
+            const id = JSON.parse(init.body).objects[0].object_id;
+            return json({ results: [{ allowed: true, object_id: id, app_id: 'ai' }] });
+        }
+        const dl = /\/api\/v2\/ai\/objects\/(med_[0-9A-Z]{26})\/download/.exec(u);
+        if (dl) return json({ url: 'https://signed.test/f/' + dl[1] });
+        if (u.startsWith('https://signed.test/f/')) return new Response(PNG, { headers: { 'content-type': 'image/jpeg' } });
+        if (u === 'http://media.test/api/v2/ai/objects' && init.method === 'POST') {
+            if (++posts > 1) return json({ error: 'full' }, 503);
+            return json({ id: 'med_FRAME' + String(posts).padStart(21, '0'), upload: { url: '/up/x' } });
+        }
+        if (u.startsWith('http://media.test/up/')) return json({});
+        if (/\/objects\/med_[0-9A-Z]{26}\/complete$/.test(u)) return json({ object: { mime_type: 'image/jpeg' } });
+        return json({}, 404);
+    };
+    const mediaStore = require('../server/media-store').createMediaStore({
+        config: { media: { internalUrl: 'http://media.test', app: 'ai' }, networkInternalUrl: 'http://network.test' },
+        env: { OV_OAUTH_CLIENT_SECRET: 'not-a-secret' }, fetchImpl: mediaFetch,
+        tokens: { authHeaders: async () => ({ Authorization: 'Bearer ai-service-token' }) },
+    });
+    const h = await service({ tools, media, seam, mediaStore });
+    try {
+        const created = await request(h.base, 'POST', '/api/v1/video-analyses', { tok, body: { url: media.url + '/video.mp4', depth: 'quick' } });
+        assert.strictEqual(created.status, 202, created.text.slice(0, 300));
+        const id = created.body.video_analysis.id;
+        const state = await waitFor(h.base, id);
+        assert.strictEqual(state.status, 'succeeded', JSON.stringify(state.error));
+        assert.ok(state.frames.length >= 2, JSON.stringify(state.frames));
+        assert.ok(state.frames[0].media_id && !state.frames[1].media_id, 'Media kept the first frame only: ' + JSON.stringify(state.frames));
+        // On this host: only the frames Media holds no copy of; the video and the frame Media keeps are gone.
+        const left = fs.readdirSync(path.join(h.dir, id)).sort();
+        const expected = state.frames.map((f, i) => (f.media_id ? null : 'frame-' + String(i).padStart(3, '0') + '.jpg')).filter(Boolean);
+        assert.deepStrictEqual(left, expected);
+        for (const n of [0, 1]) {
+            const frame = await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/frames/' + n, { tok });
+            assert.strictEqual(frame.status, 200, 'frame ' + n + ': ' + frame.text.slice(0, 200));
+        }
+    } finally { await h.stop(); await media.close(); await seam.close(); }
+});
+
+t.test('a run whose frames Media keeps leaves no folder on this host', async () => {
+    const media = await mediaServer();
+    const seam = await modelSeam();
+    const tools = fakeTools({ duration: 30, cuts: [10] });
+    let seq = 0;
+    const mediaStore = {
+        configured: () => true,
+        put: async () => ({ media_id: 'med_FRAME' + String(++seq).padStart(21, '0') }),
+        bytes: async () => ({ buffer: PNG, mime: 'image/jpeg' }),
+    };
+    const h = await service({ tools, media, seam, mediaStore });
+    try {
+        const created = await request(h.base, 'POST', '/api/v1/video-analyses', { tok, body: { url: media.url + '/video.mp4', depth: 'quick' } });
+        assert.strictEqual(created.status, 202, created.text.slice(0, 300));
+        const id = created.body.video_analysis.id;
+        const state = await waitFor(h.base, id);
+        assert.strictEqual(state.status, 'succeeded', JSON.stringify(state.error));
+        assert.ok(state.frames.length > 0 && state.frames.every((f) => f.media_id), JSON.stringify(state.frames));
+        assert.strictEqual(fs.existsSync(path.join(h.dir, id)), false, 'the run folder is gone');
+    } finally { await h.stop(); await media.close(); await seam.close(); }
+});
+
+t.test('the first use of the work folder removes what older and stopped runs left', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ai-video-sweep-'));
+    const DAY = 86400000;
+    const ago = (p, days) => { const at = new Date(Date.now() - days * DAY); fs.utimesSync(p, at, at); };
+    const runDir = (id) => { const d = path.join(dir, id); fs.mkdirSync(d); return d; };
+    // A run whose video analysis is gone (an erased account, a pruned analysis): its frames and its folder go.
+    const old = runDir('run_01JAB2C3D4E5F6G7H8J9K0MNP1');
+    fs.writeFileSync(path.join(old, 'frame-000.jpg'), PNG); ago(path.join(old, 'frame-000.jpg'), 40); ago(old, 40);
+    // A run a crash stopped two days ago: its video and its audio window go, its frame stays.
+    const crashed = runDir('run_01JAB2C3D4E5F6G7H8J9K0MNP2');
+    for (const f of ['frame-000.jpg', 'video-1.bin', 'audio-0.wav']) { fs.writeFileSync(path.join(crashed, f), PNG); ago(path.join(crashed, f), 2); }
+    // A run still at work: its fresh download stays.
+    const busy = runDir('run_01JAB2C3D4E5F6G7H8J9K0MNP3');
+    fs.writeFileSync(path.join(busy, 'video-2.bin'), PNG);
+    // Something else in the folder that is not a run's: never touched.
+    const other = runDir('not-a-run');
+    fs.writeFileSync(path.join(other, 'video.bin'), PNG); ago(path.join(other, 'video.bin'), 40); ago(other, 40);
+    try {
+        const quiet = { log() {}, warn() {}, error() {} };
+        // No video analysis row is left for any of these runs.
+        const db = { prepare: () => ({ get: async () => undefined, all: async () => [], run: async () => ({}) }) };
+        const v = va.createVideoAnalysis({ config: { videoAnalysis: { workDir: dir }, runs: { retentionDays: 30 } }, db, log: quiet });
+        v.framePath('run_01JAB2C3D4E5F6G7H8J9K0MNP3', 0);
+        await v.sweep();
+        assert.strictEqual(fs.existsSync(old), false, 'the run whose analysis is gone is gone');
+        assert.deepStrictEqual(fs.readdirSync(crashed), ['frame-000.jpg'], 'the stopped run keeps its frame only');
+        assert.deepStrictEqual(fs.readdirSync(busy), ['video-2.bin'], 'a fresh download stays');
+        assert.deepStrictEqual(fs.readdirSync(other), ['video.bin'], 'a folder that is not a run\'s stays');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+t.test('a run folder more than a day old keeps the frames its analysis still lists; only a folder whose analysis is gone goes', async () => {
+    const media = await mediaServer();
+    const seam = await modelSeam();
+    const tools = fakeTools({ duration: 30, cuts: [10] });
+    // Media keeps no frame: every frame is served from this host.
+    const mediaStore = {
+        configured: () => true,
+        put: async () => { throw Object.assign(new Error('Media is full'), { status: 503 }); },
+        bytes: async () => ({ buffer: PNG, mime: 'image/jpeg' }),
+    };
+    const h = await service({ tools, media, seam, mediaStore });
+    const quiet = { log() {}, warn() {}, error() {} };
+    const DAY = 86400000;
+    const ago = (p, days) => { const at = new Date(Date.now() - days * DAY); fs.utimesSync(p, at, at); };
+    try {
+        const created = await request(h.base, 'POST', '/api/v1/video-analyses', { tok, body: { url: media.url + '/video.mp4', depth: 'quick' } });
+        assert.strictEqual(created.status, 202, created.text.slice(0, 300));
+        const id = created.body.video_analysis.id;
+        const state = await waitFor(h.base, id);
+        assert.strictEqual(state.status, 'succeeded', JSON.stringify(state.error));
+        assert.ok(state.frames.length >= 1 && state.frames.every((f) => !f.media_id), JSON.stringify(state.frames));
+        // 40 days later, under a run retention of 60 days: the run and its analysis stay, so the frames it lists stay
+        // too, however old their folder is. (A run past its retention takes its analysis and its frames with it:
+        // test/video-analysis-retention.test.js.)
+        const runDir = path.join(h.dir, id);
+        for (const f of fs.readdirSync(runDir)) ago(path.join(runDir, f), 40);
+        ago(runDir, 40);
+        await h.db.prepare('UPDATE runs SET finished_at = ? WHERE id = ?').run(new Date(Date.now() - 40 * DAY).toISOString(), id);
+        assert.strictEqual(await h.runs.prune(60), 0, 'the run is within its retention');
+        // A folder whose analysis is gone (an erased account, a pruned analysis): nothing serves it, so it goes.
+        const orphan = path.join(h.dir, 'run_01JAB2C3D4E5F6G7H8J9K0MNP9');
+        fs.mkdirSync(orphan); fs.writeFileSync(path.join(orphan, 'frame-000.jpg'), PNG); ago(path.join(orphan, 'frame-000.jpg'), 40); ago(orphan, 40);
+        // The next start's first run of the work folder.
+        const next = va.createVideoAnalysis({ config: h.config, db: h.db, log: quiet });
+        next.framePath(id, 0);
+        if (next.sweep) await next.sweep();
+        assert.strictEqual(fs.existsSync(orphan), false, 'the folder whose analysis is gone was removed');
+        for (const n of state.frames.keys()) {
+            const frame = await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/frames/' + n, { tok });
+            assert.strictEqual(frame.status, 200, 'frame ' + n + ' of an analysis that still lists it: ' + frame.text.slice(0, 200));
+        }
+        // A lookup that fails is never "the analysis is gone": the folder stays.
+        const failing = { prepare: () => ({ get: async () => { throw new Error('the database did not answer'); }, all: async () => [], run: async () => ({}) }) };
+        const broken = va.createVideoAnalysis({ config: h.config, db: failing, log: quiet });
+        broken.framePath(id, 0);
+        if (broken.sweep) await broken.sweep();
+        assert.ok(fs.existsSync(runDir), 'a failed lookup keeps the folder');
+    } finally { await h.stop(); await media.close(); await seam.close(); }
 });
 
 t.test('a real run on the real ffprobe and ffmpeg', async () => {

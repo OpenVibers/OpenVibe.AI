@@ -139,6 +139,9 @@ speech route (`AI_VIDEO_ANALYSIS_STT_ROUTE`, `live.stt` by default), the vision 
 (`AI_VIDEO_ANALYSIS_DESCRIBE_ROUTE`, `background.vision`) and the writing route
 (`AI_VIDEO_ANALYSIS_ANALYSE_ROUTE`, `background.json`). The work directory is `AI_VIDEO_ANALYSIS_DIR`; the video is
 copied there before the tools see it, under a byte cap, and the room on the disk is checked first.
-The video goes when the run ends; the keyframes stay in `<dir>/<run id>/` until the analysis goes: with its run at
-retention (`runs.prune`) or with the person's account (`server/account-data.js`), which also delete the
-`video_analyses` row.
+When a run ends, its video, its audio windows and every frame Media keeps leave the work directory; only a frame Media
+holds no copy of stays in `<dir>/<run id>/`, for the frames endpoint, as long as its video analysis exists. The analysis
+goes with its run at retention (`runs.prune`) or with the person's account (`server/account-data.js`): both delete the
+`video_analyses` row and the run's folder. On its first use after a start, the work directory loses each run folder
+more than a day old whose video analysis is gone, and each video or audio window more than a day old, which is what a
+run stopped by a crash or a restart leaves. A lookup that fails keeps the folder.

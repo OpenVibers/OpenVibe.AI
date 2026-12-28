@@ -162,7 +162,11 @@ function createRefusalJob({ db, registry, pool, config = {}, env = process.env, 
             try {
                 const list = await offers();
                 const probes = PROBES.slice(0, Math.max(1, Math.min(PROBES.length, Number(settings.probesPerOffer) || PROBES.length)));
-                for (const offer of list) {
+                // The claim is renewed before every next offer: a run longer than one claim would otherwise be started
+                // again by the next worker, and each of its paid calls made twice. A claim another worker holds now
+                // (or a database that did not answer) stops this run here.
+                for (const [i, offer] of list.entries()) {
+                    if (i && !await state.extend({ ttlMs: Number(settings.claimTtlMs), who })) { report.error = 'claim.lost'; break; }
                     report.offers++;
                     const name = `${offer.providerKey}/${offer.modelKey}`;
                     let res = null;
@@ -190,7 +194,7 @@ function createRefusalJob({ db, registry, pool, config = {}, env = process.env, 
             }
             // The run is over: the next one is due when the interval has passed. A run that measured
             // nothing did not check anything, so the job stays due and the next tick tries again.
-            if (report.measured || !report.offers) await state.markRun();
+            if (!report.error && (report.measured || !report.offers)) await state.markRun();
         } catch (err) {
             report.error = err && err.code ? err.code : 'error';
             log.warn('[refusal] the run stopped early: ' + report.error);
@@ -198,6 +202,7 @@ function createRefusalJob({ db, registry, pool, config = {}, env = process.env, 
             running = false;
         }
         last = report;
+        if (report.error === 'claim.lost') log.warn('[refusal] another worker holds the run now: this one stopped');
         log.log(`[refusal] measured ${report.measured}/${report.offers} offers, ${report.refusals} refusals of ${report.attempts} probes${report.unanswered.length ? `; unanswered: ${report.unanswered.length}` : ''}`);
         return report;
     }
