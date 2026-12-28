@@ -11,7 +11,8 @@ const { usdOf } = require('../search/rate-cards');
 const { createAssetEvents } = require('../search/events');
 const { freeChatOffer, FREE_BUSY, FREE_RETRY_AFTER_S } = require('../providers/free-chat');
 // /v1/messages answers only from providers that speak Anthropic's format (api/messages.js), so not from these yet.
-const FREE_PATHS = new Set(['/v1/chat/completions']);
+// /v1/responses and /v1/completions are rewritten into chat completions after the key was read: the same limits hold there.
+const FREE_PATHS = new Set(['/v1/chat/completions', '/v1/responses', '/v1/completions']);
 function platform({ db, auth, clock, log, searchFetch, credentials, registry, env = process.env, publicBase, valkey = null, llm = null, webhooks = null }) {
     const keys = createKeys({ db, clock });
     const presets = require('../exchange/compat-presets').createCompatPresets(db);

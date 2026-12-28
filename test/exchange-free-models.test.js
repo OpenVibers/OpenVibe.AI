@@ -163,6 +163,40 @@ t.test('Balance cannot be used here at all: the free model still answers; one ca
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+t.test('the same limits on /v1/responses and /v1/completions, which become chat completions: free, one at a time per key, behind our own sites', async () => {
+    // Balance is closed here: a hold would refuse the call, so each 200 is one without a hold.
+    const billing = await closedBilling();
+    const up = await node();
+    const h = await bootWith(billing, { AI_LOCAL_LLM_WAIT_MS: '20000' });
+    try {
+        await ownNode(h, up);
+        const { secret } = await exchangeKey(h);
+        const other = { '/v1/responses': { model: FREE, max_output_tokens: 50, input: 'hello' }, '/v1/completions': { model: FREE, max_tokens: 50, prompt: 'hello' } };
+        for (const [path, body] of Object.entries(other)) {
+            const alone = await request(h.base, 'POST', path, { tok: secret, body });
+            assert.strictEqual(alone.status, 200, `${path}: ${alone.text}`);
+            up.delayMs = 1500;
+            const first = chat(h, secret);
+            first.catch(() => {});
+            await new Promise((r) => setTimeout(r, 300));
+            const second = await request(h.base, 'POST', path, { tok: secret, body });
+            assert.strictEqual(second.status, 429, `${path}: ${second.text}`);
+            assert.strictEqual(codeOf(second), 'exchange.free_busy', path);
+            assert.strictEqual((await first).status, 200);
+            up.delayMs = 6000;
+            const site = request(h.base, 'POST', '/v1/chat/completions', { tok: service, body: { model: FREE, max_tokens: 50, messages: [{ role: 'user', content: 'a site asks' }] } });
+            site.catch(() => {});
+            await new Promise((r) => setTimeout(r, 300));
+            const calls = up.calls;
+            const waits = await request(h.base, 'POST', path, { tok: secret, body });
+            assert.strictEqual(waits.status, 429, `${path} behind a site: ${waits.text}`);
+            assert.strictEqual(up.calls, calls, `${path}: never sent while the node was busy with a site`);
+            assert.strictEqual((await site).status, 200);
+            up.delayMs = 0;
+        }
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('a key waits behind our own site\'s call and gets 429 with Retry-After when the node stays busy with it', async () => {
     const billing = await closedBilling();
     const up = await node();
