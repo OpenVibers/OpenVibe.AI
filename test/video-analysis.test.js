@@ -15,6 +15,8 @@
 //   - a video Media may not read: Media decides, and the run fails with that reason
 //   - Media is asked as the token's verified person, never the body's on_behalf_of: on the download, the frame
 //     uploads, the frames route, an idempotent retry and a run made before the viewer was stored
+//   - a video deleted or made private later: the analysis, its list, its state, its frames (in Media or on this
+//     host) and its run hold back the report, the transcript and the frames; Media that cannot answer is an error
 //   - the price: per minute of video and per depth
 //   - the cost: every speech-to-text window and every try of a frame asked again is in the run's cost
 //   - a real run on the real ffprobe and ffmpeg (skipped without them)
@@ -568,7 +570,7 @@ t.test('a private video: Media is asked as the token\'s verified person, never t
         const id = ok.body.video_analysis.id;
         const done = await waitFor(h.base, id);
         assert.strictEqual(done.status, 'succeeded', JSON.stringify(done.error));
-        assert.deepStrictEqual(access.slice(before).map((a) => a.viewer), [PERSON], 'the download was asked as the verified person');
+        assert.ok(access.slice(before).length >= 1 && access.slice(before).every((a) => a.viewer === PERSON), 'the download (and each read since) was asked as the verified person: ' + JSON.stringify(access.slice(before)));
         assert.ok(uploads.length > 0 && uploads.every((u) => u.subject === PERSON), 'the frames are kept as the verified person: ' + JSON.stringify(uploads));
         const okRow = await h.db.prepare('SELECT options FROM runs WHERE id = ?').get(id);
         assert.strictEqual(JSON.parse(okRow.options).media_viewer, PERSON);
@@ -588,6 +590,111 @@ t.test('a private video: Media is asked as the token\'s verified person, never t
         assert.strictEqual(old.status, 404, old.text.slice(0, 200));
         assert.strictEqual(old.body.code, 'media.not_readable');
         assert.strictEqual(access[access.length - 1].viewer, null, 'an older run is asked as nobody');
+    } finally { await h.stop(); await media.close(); await seam.close(); }
+});
+
+t.test('a video its person deletes or makes private later: the stored analysis, its frames and its run hold back what the video showed and said', async () => {
+    const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+    const VIDEO = 'med_0123456789ABCDEFGHJKMNPQRV';
+    const media = await mediaServer();
+    const seam = await modelSeam();
+    const tools = fakeTools({ duration: 30, cuts: [5] });
+    // OpenVibe.Media: the video is PERSON's; `video` is what Media says about it now. The frames stay PERSON's.
+    let video = 'shared'; const access = []; let frameSeq = 0;
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    const mediaFetch = async (url, init = {}) => {
+        const u = String(url); const hd = init.headers || {};
+        if (u === 'http://media.test/api/v1/objects/access') {
+            const id = JSON.parse(init.body).objects[0].object_id;
+            const viewer = hd['X-OV-Viewer-Subject'] || null;
+            access.push({ id, viewer });
+            if (id === VIDEO && video === 'down') return json({ error: 'down' }, 500);
+            const allowed = viewer === PERSON && (id !== VIDEO || video === 'shared');
+            return json({ results: [{ allowed, object_id: id, app_id: 'ai' }] });
+        }
+        const dl = /\/api\/v2\/ai\/objects\/(med_[0-9A-Z]{26})\/download/.exec(u);
+        if (dl) return json({ url: dl[1] === VIDEO ? media.url + '/video.mp4' : 'https://signed.test/f/' + dl[1] });
+        if (u.startsWith('https://signed.test/f/')) return new Response(PNG, { headers: { 'content-type': 'image/jpeg' } });
+        if (u === 'http://media.test/api/v2/ai/objects' && init.method === 'POST') {
+            const id = 'med_FRAME' + String(++frameSeq).padStart(21, '0');
+            return json({ id, upload: { url: '/up/' + id } });
+        }
+        if (u.startsWith('http://media.test/up/')) return json({});
+        if (/\/objects\/med_[0-9A-Z]{26}\/complete$/.test(u)) return json({ object: { mime_type: 'image/jpeg' } });
+        return json({}, 404);
+    };
+    const mediaStore = require('../server/media-store').createMediaStore({
+        config: { media: { internalUrl: 'http://media.test', app: 'ai' }, networkInternalUrl: 'http://network.test' },
+        env: { OV_OAUTH_CLIENT_SECRET: 'not-a-secret' }, fetchImpl: mediaFetch,
+        tokens: { authHeaders: async () => ({ Authorization: 'Bearer ai-service-token' }) },
+    });
+    const h = await service({ tools, media, seam, mediaStore });
+    const asPerson = token('live', ALL, { extra: { on_behalf_of: PERSON } });
+    const read = async (id) => ({
+        whole: await request(h.base, 'GET', '/api/v1/video-analyses/' + id, { tok }),
+        state: await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/state', { tok }),
+        list: await request(h.base, 'GET', '/api/v1/video-analyses', { tok: asPerson }),
+        frame: await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/frames/0', { tok }),
+        run: await request(h.base, 'GET', '/api/v1/runs/' + id, { tok: asPerson }),
+    });
+    try {
+        const created = await request(h.base, 'POST', '/api/v1/video-analyses', { tok: asPerson, body: { media_id: VIDEO, depth: 'quick' } });
+        assert.strictEqual(created.status, 202, created.text.slice(0, 300));
+        const id = created.body.video_analysis.id;
+        assert.strictEqual((await waitFor(h.base, id)).status, 'succeeded');
+
+        // While the person shares the video, the analysis, its frames and its run read as before.
+        let r = await read(id);
+        assert.ok(r.whole.body.video_analysis.report && r.whole.body.video_analysis.report.summary, 'the report is there: ' + r.whole.text.slice(0, 300));
+        assert.ok(r.whole.body.video_analysis.report.transcript && r.whole.body.video_analysis.report.keyframes.length > 0, 'the transcript and the frames are there');
+        assert.strictEqual(r.whole.body.video_analysis.withheld, false);
+        assert.ok(r.state.body.video_analysis.frames.length > 0);
+        assert.ok(r.list.body.video_analyses.find((x) => x.id === id).report, 'the list has the report');
+        assert.strictEqual(r.frame.status, 200, r.frame.text.slice(0, 200));
+        assert.ok(r.run.body.run.output && r.run.body.run.output.summary, 'the run has its output');
+        assert.ok(access.some((a) => a.id === VIDEO && a.viewer === PERSON), 'Media is asked about the video as the run\'s verified person');
+
+        // The person deletes the video (or stops sharing it): the steps and the status stay, nothing of the video does.
+        video = 'gone';
+        r = await read(id);
+        const whole = r.whole.body.video_analysis;
+        assert.strictEqual(r.whole.status, 200, r.whole.text.slice(0, 200));
+        assert.strictEqual(whole.status, 'succeeded');
+        assert.strictEqual(whole.withheld, true);
+        assert.strictEqual(whole.report, null, 'no report, no transcript, no summary');
+        assert.deepStrictEqual(whole.frames, [], 'no frames and no captions');
+        assert.ok(whole.steps.length > 0, 'the steps are still shown');
+        assert.deepStrictEqual(r.state.body.video_analysis.frames, []);
+        assert.strictEqual(r.state.body.video_analysis.withheld, true);
+        const listed = r.list.body.video_analyses.find((x) => x.id === id);
+        assert.strictEqual(listed.report, null, 'the list holds it back too');
+        assert.deepStrictEqual(listed.frames, []);
+        assert.strictEqual(r.frame.status, 404, 'the frame kept in Media is not served');
+        assert.strictEqual(r.frame.body.code, 'media.not_readable');
+        assert.strictEqual(r.run.status, 200, r.run.text.slice(0, 200));
+        assert.strictEqual(r.run.body.run.output, null, 'the run holds back its output');
+        assert.strictEqual((await h.runs.getReceipt(id)).output, null, 'the person\'s receipt page never carries the analysis');
+
+        // A frame kept only on this host is not served either.
+        const kept = (await h.db.prepare('SELECT frames FROM video_analyses WHERE id = ?').get(id)).frames;
+        const frames = (typeof kept === 'string' ? JSON.parse(kept) : kept).map((f) => ({ ...f, media_id: null }));
+        await h.db.prepare('UPDATE video_analyses SET frames = ? WHERE id = ?').run(JSON.stringify(frames), id);
+        assert.ok(fs.existsSync(path.join(h.dir, id, 'frame-000.jpg')), 'the copy is on this host');
+        const local = await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/frames/0', { tok });
+        assert.strictEqual(local.status, 404, local.text.slice(0, 200));
+        video = 'shared';
+        const back = await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/frames/0', { tok });
+        assert.strictEqual(back.status, 200, 'shared again, the copy here is served: ' + back.text.slice(0, 200));
+
+        // Media cannot answer: an error, never the stored analysis.
+        video = 'down';
+        r = await read(id);
+        assert.strictEqual(r.whole.status, 503, r.whole.text.slice(0, 200));
+        assert.ok(!r.whole.text.includes('README'), 'nothing of the analysis is in the error');
+        assert.strictEqual(r.state.status, 503);
+        assert.strictEqual(r.list.status, 503);
+        assert.strictEqual(r.frame.status, 503);
+        assert.strictEqual(r.run.status, 503);
     } finally { await h.stop(); await media.close(); await seam.close(); }
 });
 

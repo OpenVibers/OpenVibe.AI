@@ -339,9 +339,11 @@ function createBatchService({ db, runs, registry = null, community = null, price
     }
 
     /**
-     * Claim the oldest item that is waiting: one item at a time, oldest first. The claim is taken by the
-     * database, so two workers that tick at the same moment cannot work on the same item, and a worker that
-     * dies does not block the item for ever (the claim expires).
+     * Claim the item that waited longest since it was last looked at: one item at a time. Every claim and release
+     * sets updated_at, so an item put back to wait for capacity goes behind the others, and items waiting for a
+     * route take turns instead of one holding the queue. The claim is taken by the database, so two workers that
+     * tick at the same moment cannot work on the same item, and a worker that dies does not block the item for ever
+     * (the claim expires).
      */
     async function claimNext() {
         const until = new Date(clock.now() + Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString();
@@ -351,7 +353,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 SELECT batch_id, idx FROM batch_items
                 WHERE status IN ('queued', 'waiting')
                     AND (claimed_until IS NULL OR claimed_until <= ?::timestamptz)
-                ORDER BY created_at, idx LIMIT 1 FOR UPDATE SKIP LOCKED)
+                ORDER BY updated_at, created_at, idx LIMIT 1 FOR UPDATE SKIP LOCKED)
             RETURNING *`).get(until, who, at, at).catch(() => null);
         return row || null;
     }

@@ -86,7 +86,7 @@ function priceOfModel(model, step) {
 
 /** Whether an offer's provider has an open circuit (its own model, or the provider as a whole). */
 function failingOffer(offer, health) {
-    return Boolean(health && (health.has(`${offer.provider}/${offer.model || ''}`) || health.has(`${offer.provider}/`)));
+    return Boolean(health && (health.failing.has(`${offer.provider}/${offer.model || ''}`) || health.failing.has(`${offer.provider}/`)));
 }
 
 /**
@@ -113,6 +113,11 @@ function readinessOf(offer, { providers, configured, health }) {
     }
     const failing = !ready ? false : health ? failingOffer(offer, health) : null;
     return { provider, keyless, ready, unavailable, failing, working: ready && failing === false };
+}
+
+// No inherited provider timestamp, sibling model's answer, or synthetic stub.
+function lastSuccessOf(offer, health) {
+    return health?.success.get(offer.provider)?.get(offer.model) ?? null;
 }
 
 /** Plain words for why the recommended set left a step's route as it was. */
@@ -144,6 +149,7 @@ function viewOffer(step, offer, { providers, models, configured, health = null, 
         recommended,
         keyless,
         configured: ready,
+        last_success_at: lastSuccessOf(offer, health),
         unavailable_reason: unavailable,
         // Ready and its circuit closed: only a working offer is a recommendation the owner can rely on.
         failing,
@@ -237,10 +243,12 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
      */
     async function healthOf(providers) {
         const out = new Set();
+        const success = new Map();
+        const now = clock.now();
         const withRows = new Set();
         try {
             const byProvider = new Map();
-            for (const row of await db.prepare('SELECT provider_key, model_key, state, key_stamp, failure_class, last_error FROM provider_circuits').all()) {
+            for (const row of await db.prepare('SELECT provider_key, model_key, state, key_stamp, failure_class, last_error, last_success_at FROM provider_circuits').all()) {
                 if (!byProvider.has(row.provider_key)) byProvider.set(row.provider_key, []);
                 byProvider.get(row.provider_key).push(row);
             }
@@ -250,6 +258,17 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
                 const secret = p && p.auth_mode !== 'none' ? providerSecret(p, env) : null;
                 const stamp = secret ? sha256(secret) : null;
                 if (!rows.every((row) => (row.key_stamp || null) === stamp)) continue;
+                // The pool records the successful candidate, including a fallback, against its exact model.
+                // Keep the historical date when it later fails; failing/working still describe current readiness.
+                if (p && p.kind !== 'stub' && key !== 'stub') {
+                    const dates = new Map();
+                    for (const row of rows) {
+                        const ms = Number(row.last_success_at);
+                        if (row.model_key && Number.isSafeInteger(ms) && ms > 0 && ms <= now)
+                            dates.set(row.model_key, new Date(ms).toISOString());
+                    }
+                    success.set(key, dates);
+                }
                 for (const row of rows) if (row.state === 'open') out.add(`${key}/${row.model_key || ''}`);
                 // A usage limit with a date stops the key, not one model: the router skips every model of the provider
                 // while one of its circuits holds such a limit (provider_paused), so the whole provider is failing.
@@ -262,7 +281,7 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
             log.warn && log.warn('[setup] provider health unreadable:', scrub(err && err.message));
             return null;
         }
-        return out;
+        return { failing: out, success };
     }
 
     async function spendOf(routeKey) {
@@ -421,7 +440,7 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
             failing_offers: failing ? [] : failingOffers.map((o) => ({ provider: o.provider, model: o.model || null })),
             recommended, alternatives, options,
             current, route_version: route ? route.version : null,
-            offers: routedOffers,
+            offers: routedOffers.map(o => ({ ...o, last_success_at: lastSuccessOf(o, health) })),
             configured_offer: readyOffer ? { provider: readyOffer.provider, model: readyOffer.model } : null,
             key_hint: hint,
             key_page: recommended.key_page,
