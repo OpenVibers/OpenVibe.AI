@@ -84,15 +84,18 @@ function chargeNano(tokens, nanoPerM) {
     return num % PER_MILLION === 0n ? div : div + 1n;
 }
 
-/** A model row's `retail_rate` (catalog) in the Billing settle shape, named by its version or its price's own fingerprint; null without a price. */
+/** A model row's `retail_rate` (catalog) in the Billing settle shape, named by its version or its price's own fingerprint; null without a price.
+ * A card named by its fingerprint was never written down as a whole: what its row leaves out about cached words costs what the meter counts for it
+ * (rate-cards.js: a read a tenth of the input price, a write the input price), not nothing. */
 function retailOf(rate) {
     if (!rate || typeof rate !== 'object') return null;
     const version = String(rate.version || rate.fingerprint || '').trim();
     if (!version) return null;
+    const own = !rate.version, input = BigInt(String(rate.input_nano_usd_per_m == null ? '0' : rate.input_nano_usd_per_m));
     const perM = {
         input: String(rate.input_nano_usd_per_m == null ? '0' : rate.input_nano_usd_per_m),
-        cached_read: String(rate.cached_read_nano_usd_per_m == null ? '0' : rate.cached_read_nano_usd_per_m),
-        cache_write: String(rate.cache_write_nano_usd_per_m == null ? '0' : rate.cache_write_nano_usd_per_m),
+        cached_read: String(rate.cached_read_nano_usd_per_m == null ? (own ? (input + 9n) / 10n : '0') : rate.cached_read_nano_usd_per_m),
+        cache_write: String(rate.cache_write_nano_usd_per_m == null ? (own ? input : '0') : rate.cache_write_nano_usd_per_m),
         output: String(rate.output_nano_usd_per_m == null ? '0' : rate.output_nano_usd_per_m),
     };
     return { version, nano_usd_per_m: perM, per_request_nano_usd: String(rate.per_request_nano_usd == null ? '0' : rate.per_request_nano_usd) };

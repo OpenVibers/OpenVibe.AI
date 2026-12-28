@@ -658,6 +658,10 @@ t.test('a person pays for a model whose row names no version, as every row in pr
         assert.strictEqual(card({ in_per_mtok: 1, out_per_mtok: 2 }).version, undefined, 'and is never made up');
         assert.ok(!card({ out_per_mtok: 1 }).fingerprint && !card({ in_per_mtok: 1 }).fingerprint, 'a half-known price names no card');
         assert.ok(retailRate({ type: 'embed', cost: { in_per_mtok: 1 }, metadata: {} }).fingerprint, 'an embedding has only an input');
+        const { retailOf } = require('../server/credits');
+        const rates = retailOf(retailRate({ cost: { in_per_mtok: 1, out_per_mtok: 2 }, metadata: {} })).nano_usd_per_m;
+        assert.deepStrictEqual(rates, { input: '1000000000', cached_read: '100000000', cache_write: '1000000000', output: '2000000000' }, 'cached words cost what the meter counts');
+        assert.strictEqual(retailOf(retailRate({ cost: { in_per_mtok: 1, out_per_mtok: 2 }, metadata: { rate_version: 'r1' } })).nano_usd_per_m.cached_read, '0', 'a card written down stays as written');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 

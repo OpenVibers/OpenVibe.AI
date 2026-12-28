@@ -52,11 +52,19 @@ const { createKeys } = require('../server/platform/keys');
         await (await keys.reserve(small, 'model')).settle({ cost_usd: 0.1 });
         for (const x of many.slice(1)) await x.settle({ cost_usd: 0.1 });
         await assert.rejects(keys.reserve(small, 'model'), (e) => e.code === 'exchange.key_cap', 'spent is spent, whatever ten times 0.1 is');
-        for (const cap of [0.05, 0.000001]) {
+        const { parseCostUsd } = require('../server/credits');
+        for (const [cap, calls] of [[0.05, 10], [0.000001, 1]]) {
             const tiny = await keys.resolve((await keys.create('alice', { name: `cap ${cap}`, monthly_cap_usd: cap, allowed_models: [] })).secret);
-            const held = await Promise.all(Array.from({ length: 10 }, () => keys.reserve(tiny, 'model')));
-            assert.ok(held.every((x) => Math.abs(x.amount - cap / 10) < cap * 1e-6), `a tenth of $${cap} each`);
+            const held = await Promise.all(Array.from({ length: calls }, () => keys.reserve(tiny, 'model')));
+            assert.ok(held.every((x) => Math.abs(x.amount - cap / calls) < 1e-9), `$${cap}: ${held.map((x) => x.amount)}`);
+            for (const x of held) assert.ok(parseCostUsd(x.amount) > 0n, 'the run takes the hold as its max_cost_usd');
         }
+        // Half a cent left of ten thousand dollars is money.
+        const big = await keys.resolve((await keys.create('alice', { name: 'big', monthly_cap_usd: 10000, allowed_models: [] })).secret);
+        await (await keys.reserve(big, 'model')).settle({ cost_usd: 9999.995 });
+        const rest = await keys.reserve(big, 'model');
+        assert.ok(Math.abs(rest.amount - 0.005) < 1e-6, String(rest.amount));
+        await rest.settle({ cost_usd: 0 });
 
         // A free call takes no hold: its usage row settles and the month is not touched.
         const made = await keys.create('alice', { name: 'free', monthly_cap_usd: 2, allowed_models: [] });
