@@ -301,10 +301,17 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         const deadline = new Date(clock.now() + hours * 3600 * 1000).toISOString();
         const id = `bni_${crypto.randomBytes(10).toString('hex')}`;
         const data = { ...(plan.data || {}), deadlineHours: hours };
-        await db.prepare(`INSERT INTO batch_queue (id, run_id, kind, batch_id, idx, provider, model, prompt, request_body, hold_card, plan, status, deadline_at, created_at, updated_at)
-            VALUES (?, ?, 'service', NULL, NULL, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`)
-            .run(id, runId, plan.provider, plan.model, plan.prompt || '', JSON.stringify(plan.body),
-                plan.holdCard ? JSON.stringify(plan.holdCard) : null, JSON.stringify(data), deadline, iso(), iso());
+        // Only while the run is still there: an account erase that took it (server/account-data.js locks the person's
+        // runs before it looks at the queue) leaves nothing to queue, and the prompt is never stored or sent. The lock
+        // holds the run until the row is in, so an erase that comes after it finds the row and ends it.
+        await db.tx(async () => {
+            const run = await db.prepare('SELECT id FROM runs WHERE id = ? FOR SHARE').get(String(runId));
+            if (!run) throw Object.assign(new AiError(404, 'run.not_found', 'the run is gone: the account it belonged to was deleted'), { runGone: true });
+            await db.prepare(`INSERT INTO batch_queue (id, run_id, kind, batch_id, idx, provider, model, prompt, request_body, hold_card, plan, status, deadline_at, created_at, updated_at)
+                VALUES (?, ?, 'service', NULL, NULL, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`)
+                .run(id, runId, plan.provider, plan.model, plan.prompt || '', JSON.stringify(plan.body),
+                    plan.holdCard ? JSON.stringify(plan.holdCard) : null, JSON.stringify(data), deadline, iso(), iso());
+        });
         return { id, runId };
     }
 
@@ -800,19 +807,23 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
      * A deleted account's row the provider answered: the provider's measured usage and the batch price of it are kept
      * on the row, and the cost on its customer item, as the money record of what the network paid. The answer is never
      * written, no run is finished with it, the item's charge is not touched and its updated_at (the loss budget's day)
-     * never moves. Only a row the erase ended, once. → whether it was kept.
+     * never moves. Only a row the erase ended, once. The row's usage and the item's cost are one write: the row's
+     * usage is what says "kept", so a stop between the two would leave the item's cost at zero for good, and a retry
+     * finds both still to do. → whether it was kept.
      */
     async function keepErasedCost(item, receipt) {
         if (!receipt || !receipt.ok) return false;
-        const kept = await db.prepare(`UPDATE batch_queue SET usage = ?, cost_nano_usd = ?, updated_at = ?
-            WHERE id = ? AND status = 'failed' AND error_code = ? AND usage IS NULL`)
-            .run(JSON.stringify(receipt.rawUsage || {}), String(receipt.nano), iso(), item.id, ERASED_CODE);
-        if (!kept.changes) return false;
-        if (item.batch_id != null && item.idx != null) {
-            await db.prepare('UPDATE batch_items SET cost_nano_usd = ? WHERE batch_id = ? AND idx = ? AND reason = ?')
-                .run(String(receipt.nano), item.batch_id, item.idx, ERASED_REASON);
-        }
-        return true;
+        return db.tx(async () => {
+            const kept = await db.prepare(`UPDATE batch_queue SET usage = ?, cost_nano_usd = ?, updated_at = ?
+                WHERE id = ? AND status = 'failed' AND error_code = ? AND usage IS NULL`)
+                .run(JSON.stringify(receipt.rawUsage || {}), String(receipt.nano), iso(), item.id, ERASED_CODE);
+            if (!kept.changes) return false;
+            if (item.batch_id != null && item.idx != null) {
+                await db.prepare('UPDATE batch_items SET cost_nano_usd = ? WHERE batch_id = ? AND idx = ? AND reason = ?')
+                    .run(String(receipt.nano), item.batch_id, item.idx, ERASED_REASON);
+            }
+            return true;
+        });
     }
 
     /**

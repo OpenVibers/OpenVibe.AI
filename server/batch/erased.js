@@ -13,7 +13,8 @@
  *     removes it; one the provider already has ends as failed, so its late answer is never settled or kept; every
  *     row loses its prompt, request, plan, answer and receipt. What the provider charged for a row it already has is
  *     still measured when it answers, and kept on the row and the item (usage and cost, never the answer: the
- *     batcher's keepErasedCost), so the network's own cost is never lost;
+ *     batcher's keepErasedCost); a receipt a stopped settle saved is kept the same way before it goes, so the
+ *     network's own cost is never lost;
  *   - a batch-class run of theirs that waits in this process for a provider answer is let go (runs.dropDeferred):
  *     its prompt leaves memory, and nothing waits on it any longer;
  *   - a batch still open is cancelled.
@@ -45,6 +46,14 @@ function planNames(text, subjects) {
     return named.some((n) => n != null && subjects.includes(String(n)));
 }
 
+/** What a saved receipt says the provider charged (its measured usage and the batch price), or null: none was charged. */
+function costOfReceipt(text) {
+    let receipt;
+    try { receipt = JSON.parse(String(text || '')); } catch { return null; }
+    if (!receipt || receipt.ok !== true || receipt.nano == null || !/^\d+$/.test(String(receipt.nano))) return null;
+    return { usage: JSON.stringify(receipt.rawUsage || {}), nano: String(receipt.nano) };
+}
+
 /**
  * Inside the account erase transaction: subjects are the person's usr_ ids, runIds their runs (erased after this).
  * runs (optional): the run service of this process, so the person's batch-class runs it holds are let go.
@@ -64,6 +73,17 @@ async function eraseBatches(t, subjects, runIds, counts, { runs = null } = {}) {
     for (const r of await t.many(`SELECT run_id FROM batch_queue WHERE ${queue} AND run_id IS NOT NULL`, args)) held.add(String(r.run_id));
     if (batchIds.length) {
         for (const r of await t.many('SELECT run_id FROM batch_items WHERE batch_id = ANY($1::text[]) AND run_id IS NOT NULL', [batchIds])) held.add(String(r.run_id));
+    }
+    // A settle that stopped after it wrote its receipt left the only record of what the provider charged in that
+    // receipt (a replay settles from it once the provider's file is gone). Before the receipt goes, its measured usage
+    // and cost are kept, as keepErasedCost keeps a late answer's, so the network's cost is never lost.
+    for (const r of await t.many(`SELECT id, batch_id, idx, receipt FROM batch_queue WHERE ${queue} AND receipt IS NOT NULL AND usage IS NULL`, args)) {
+        const cost = costOfReceipt(r.receipt);
+        if (!cost) continue;
+        await t.exec('UPDATE batch_queue SET usage = $1, cost_nano_usd = $2 WHERE id = $3', [cost.usage, cost.nano, r.id]);
+        if (r.batch_id != null && r.idx != null) {
+            await t.exec('UPDATE batch_items SET cost_nano_usd = $1 WHERE batch_id = $2 AND idx = $3', [cost.nano, r.batch_id, r.idx]);
+        }
     }
     counts.add(counts.erased, 'batch_queue', await t.exec(`DELETE FROM batch_queue WHERE ${queue} AND status = 'queued' AND job_id IS NULL`, args));
     counts.add(counts.erased, 'batch_queue', await t.exec(`UPDATE batch_queue SET prompt = '', request_body = '{}', plan = NULL, answer = NULL, receipt = NULL, error_detail = NULL,

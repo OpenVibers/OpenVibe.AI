@@ -176,7 +176,10 @@ async function extraErase(t, subjects, counts, { runs = null } = {}) {
         counts.add(counts.erased, 'abuse_daily_usage', await t.exec('DELETE FROM abuse_daily_usage WHERE subject = $1', [`device:${hash}`]));
         counts.add(counts.erased, 'abuse_velocity', await t.exec("DELETE FROM abuse_velocity WHERE kind = 'device' AND key_hash = $1", [hash]));
     }
-    const ids = (await t.many(`SELECT id FROM runs WHERE on_behalf_of IS NOT NULL AND on_behalf_of::jsonb ->> 'type' = 'user' AND on_behalf_of::jsonb ->> 'id' = ANY($1::text[])`, [subjects])).map((r) => r.id);
+    // Their runs are locked for the rest of the erase: a batch-class run's prompt is queued for the provider only while
+    // its run is there (server/batch/batcher.js enqueueRun), so it is either queued before this looks at the queue, or
+    // never.
+    const ids = (await t.many(`SELECT id FROM runs WHERE on_behalf_of IS NOT NULL AND on_behalf_of::jsonb ->> 'type' = 'user' AND on_behalf_of::jsonb ->> 'id' = ANY($1::text[]) FOR UPDATE`, [subjects])).map((r) => r.id);
     // Memory M5: the store's share rows. The person's own store goes, their memberships and requests go, and a
     // transfer with them on either side goes. The append-only log stays as a tombstone, like every other audit row.
     const forms = subjects.map((s) => JSON.stringify({ type: 'user', id: s }));

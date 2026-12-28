@@ -1110,10 +1110,22 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 await batch.enqueueRun({ runId: id, plan: autoBatch, deadlineHours: batchDeadline });
                 return { run: await get(id), created: true, promise: null };
             } catch (err) {
-                // The queue could not take it (the provider's batch table is unreachable, say): run it in
-                // the background class now rather than leave it queued for ever.
+                const mine = deferred.get(id);
                 deferred.delete(id);
                 inflight.delete(id);
+                // The account the run belonged to was deleted before its prompt was queued (batcher.enqueueRun): the
+                // run is gone and nothing of it may run, here or in the background class. What it held goes back,
+                // unless the erase already let it go (dropDeferred), and nothing waits on it.
+                if (err && err.runGone) {
+                    if (mine) {
+                        if (hold) await tiers.release(hold).catch(() => {});
+                        mine.resolveDone();
+                    }
+                    if (spendConsents && ctx.paidBy === 'consent') await settleHeldHold(id).catch(() => {});
+                    throw err;
+                }
+                // The queue could not take it (the provider's batch table is unreachable, say): run it in
+                // the background class now rather than leave it queued for ever.
                 log.warn(`[runs] ${id}: the provider's batch queue did not take the run (${(err && err.message) || err}); it runs in the background class`);
                 latencyClass = 'background';
                 ctx.latencyClass = 'background';

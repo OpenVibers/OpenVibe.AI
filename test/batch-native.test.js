@@ -667,6 +667,85 @@ t.test('an account deleted while its queued prompt re-routes: the provider-queue
     } finally { h.runs.completeBatch = completeBatch; await h.stop(); await stub.close(); }
 });
 
+/** One prompt of Ada's on the native route, sent to the provider, which has answered it. */
+async function hersAnswered(h, stub) {
+    const tok = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+    const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: ['a private question'], model: MODEL } });
+    assert.strictEqual(made.status, 201, made.text);
+    assert.strictEqual((await h.batches.runOnce()).queued, true);
+    await h.db.prepare("UPDATE batch_queue SET created_at = ? WHERE status = 'queued'").run(new Date(Date.now() - 120000).toISOString());
+    assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+    const providerBatch = [...stub.state.batches.keys()].at(-1);
+    stub.answer(providerBatch);
+    return { batchId: made.body.batch.id, providerBatch };
+}
+
+t.test('an account deleted after a settle stopped with its receipt saved: the receipt\'s measured cost is kept, also once the provider\'s file is gone', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const prepare = h.db.prepare;
+    try {
+        const { batchId, providerBatch } = await hersAnswered(h, stub);
+        // The worker stops after it wrote the receipt, at the run's terminal write.
+        let refused = 0;
+        h.db.prepare = function (sql, ...rest) {
+            const stmt = prepare.call(this, sql, ...rest);
+            if (/UPDATE runs SET status = 'succeeded'/.test(sql)) return { ...stmt, run: async () => { refused++; throw new Error('fixture: the worker stopped'); } };
+            return stmt;
+        };
+        try { await h.batcher.pollOnce(); } finally { h.db.prepare = prepare; }
+        assert.ok(refused >= 1, 'the settle reached the run\'s terminal write');
+        const held = await h.db.prepare('SELECT status, receipt, usage FROM batch_queue WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([held.status, held.usage], ['settling', null]);
+        const measured = String(JSON.parse(held.receipt).nano);
+        assert.ok(BigInt(measured) > 0n, 'the receipt holds what the provider charged');
+
+        await eraseAccount(h, PERSON);
+        // The provider's file is gone by the time anyone looks again, and every claim has expired.
+        stub.state.files.set(stub.state.batches.get(providerBatch).output_file_id, '');
+        const old = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+        await h.db.prepare('UPDATE batch_queue SET claimed_until = ?, updated_at = ?').run(old, old);
+        await h.db.prepare('UPDATE provider_batches SET claimed_until = NULL').run();
+        await h.batcher.pollOnce();
+        await h.batcher.pollOnce();
+
+        const row = await h.db.prepare('SELECT status, error_code, prompt, answer, receipt, usage, cost_nano_usd FROM batch_queue WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([row.status, row.error_code, row.prompt, row.answer, row.receipt], ['failed', 'account.erased', '', null, null], 'her row ended, with nothing of hers on it');
+        assert.strictEqual(String(row.cost_nano_usd), measured, 'what the provider charged stays on the row');
+        assert.strictEqual(JSON.parse(row.usage).output, 50, 'with its measured usage');
+        const item = await h.db.prepare('SELECT status, answer, cost_nano_usd FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([item.status, item.answer, String(item.cost_nano_usd)], ['cancelled', null, measured], 'and on her item, without the answer');
+    } finally { h.db.prepare = prepare; await h.stop(); await stub.close(); }
+});
+
+t.test('a deleted account\'s late answer whose item-cost write was interrupted: the retry keeps the cost on the row and the item together', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const prepare = h.db.prepare;
+    try {
+        const { batchId } = await hersAnswered(h, stub);
+        await eraseAccount(h, PERSON);
+        // The worker stops at the item's cost, after the row's usage.
+        let refused = 0;
+        h.db.prepare = function (sql, ...rest) {
+            const stmt = prepare.call(this, sql, ...rest);
+            if (/^UPDATE batch_items SET cost_nano_usd = \?/.test(sql) && !refused) return { ...stmt, run: async () => { refused++; throw new Error('fixture: the worker stopped'); } };
+            return stmt;
+        };
+        try { await h.batcher.pollOnce(); } finally { h.db.prepare = prepare; }
+        assert.strictEqual(refused, 1, 'the item-cost write was interrupted');
+        // The poll is tried again once its claim is gone.
+        await h.db.prepare('UPDATE provider_batches SET claimed_until = NULL').run();
+        await h.batcher.pollOnce();
+        const row = await h.db.prepare('SELECT status, error_code, usage, cost_nano_usd FROM batch_queue WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([row.status, row.error_code], ['failed', 'account.erased']);
+        assert.ok(BigInt(row.cost_nano_usd) > 0n, 'the row keeps what the provider charged');
+        assert.strictEqual(JSON.parse(row.usage).output, 50);
+        const item = await h.db.prepare('SELECT cost_nano_usd, answer FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([String(item.cost_nano_usd), item.answer], [String(row.cost_nano_usd), null], 'and so does her item');
+    } finally { h.db.prepare = prepare; await h.stop(); await stub.close(); }
+});
+
 t.test('cancelled-item-parent-finish-retry: a batch whose finish failed after its last unsent item was cancelled closes on the next tick', async () => {
     const stub = await stubProvider();
     const h = await bootWith(stub);
