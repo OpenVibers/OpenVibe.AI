@@ -257,6 +257,41 @@ t.test('a batch the provider cannot finish in time is re-routed to the ordinary 
     } finally { await h.stop(); await stub.close(); }
 });
 
+t.test('with several provider batches in flight, each is polled in turn: a newer one the provider answered settles', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        // Two provider batches of two prompts each: the first is older and the provider is still working on it.
+        const older = await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'shared', model: MODEL, prompt: 'older one' });
+        await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'shared', model: MODEL, prompt: 'older two' });
+        await h.batcher.submitOnce();
+        const newer = await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'shared', model: MODEL, prompt: 'newer one' });
+        await h.batcher.enqueue({ principal: PRINCIPAL, provider: 'shared', model: MODEL, prompt: 'newer two' });
+        await h.batcher.submitOnce();
+        const jobs = await h.db.prepare("SELECT id FROM provider_batches WHERE status = 'submitted' ORDER BY submitted_at").all();
+        assert.strictEqual(jobs.length, 2, 'two batches are at the provider');
+        // Both were submitted a while ago, the older first; neither has been polled yet.
+        const ago = (s) => new Date(Date.now() - s * 1000).toISOString();
+        await h.db.prepare('UPDATE provider_batches SET submitted_at = ?, updated_at = ? WHERE id = ?').run(ago(20), ago(20), jobs[0].id);
+        await h.db.prepare('UPDATE provider_batches SET submitted_at = ?, updated_at = ? WHERE id = ?').run(ago(10), ago(10), jobs[1].id);
+        const [, newerBatch] = [...stub.state.batches.keys()];
+        stub.answer(newerBatch);
+
+        const first = await h.batcher.pollOnce();
+        assert.strictEqual(first.job, jobs[0].id, 'the batch looked at longest ago is polled first');
+        assert.strictEqual(first.status, 'in_progress');
+        const second = await h.batcher.pollOnce();
+        assert.strictEqual(second.job, jobs[1].id, 'the next poll takes the other batch, not the same one again');
+        assert.strictEqual(second.status, 'completed');
+        const row = await h.db.prepare('SELECT status FROM batch_queue WHERE id = ?').get(newer.id);
+        assert.strictEqual(row.status, 'succeeded', 'the newer batch\'s answer is settled');
+        assert.strictEqual((await h.db.prepare('SELECT status FROM runs WHERE id = ?').get(newer.runId)).status, 'succeeded');
+        assert.strictEqual((await h.db.prepare('SELECT status FROM batch_queue WHERE id = ?').get(older.id)).status, 'submitted', 'the older one still waits for its provider');
+        const third = await h.batcher.pollOnce();
+        assert.strictEqual(third.job, jobs[0].id, 'the older batch has its turn again');
+    } finally { await h.stop(); await stub.close(); }
+});
+
 t.test('two pollers never settle the same item twice', async () => {
     const stub = await stubProvider();
     const h = await bootWith(stub);

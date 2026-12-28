@@ -29,21 +29,37 @@ function videoAnalysesRouter({ config, runs, auth, videoAnalysis, store, mediaSt
     const read = auth.requireCap(CAPS.runRead, CAPS.runCreate);
     const has = (req, id) => auth.principalHas(req, id);
 
-    function stateOf(va, run = null) {
+    // A video its person has since deleted or made private to the run's viewer: the analysis keeps its steps and its
+    // receipt of what was done, never what the video showed or said (the report, the frames and their captions).
+    function stateOf(va, run = null, readable = true) {
         if (!va) return null;
+        if (!readable) va = { ...va, report: null, frames: [] };
         return {
             id: va.id, run_id: va.run_id,
             status: run && ['failed', 'cancelled', 'succeeded'].includes(run.status) && va.status === 'running' ? run.status : va.status,
             step: va.step, progress: va.progress, steps: va.steps, depth: va.depth, media_id: va.media_id,
             input: va.input, frames: va.frames, report: va.report, gaps: va.gaps, error: va.error || (run && run.error) || null,
             owner: va.owner, created_at: va.created_at, updated_at: va.updated_at, finished_at: va.finished_at,
+            withheld: !readable,
         };
+    }
+
+    /**
+     * Does Media still let the run's verified viewer read the video? Asked now, on every read: a person may delete
+     * the video or narrow its sharing after the analysis. Only a Media "no" is false; a failure is an error.
+     */
+    async function readable(va) {
+        if (!va.input || va.input.media_id == null) return true;
+        if (typeof runs.videoAnalysisReadable !== 'function') throw new AiError(503, 'media.unavailable', 'Media access cannot be checked on this service');
+        return await runs.videoAnalysisReadable(va.id, va.input);
     }
 
     async function owned(req, id) {
         const va = await store.get(id);
         if (!va) throw new AiError(404, 'video_analysis.not_found', 'no such video analysis');
-        const run = await runs.get(id).catch(() => null);
+        // The run itself is read without its output (only its owner, status and error are used here); the video is
+        // checked once, below, by the caller.
+        const run = await runs.get(id, { gate: false }).catch(() => null);
         const s = req.principal.subject;
         const requester = run && run.requester;
         const mine = [va.owner, requester].some((x) => x && x.type === s.type && x.id === s.id);
@@ -98,32 +114,36 @@ function videoAnalysesRouter({ config, runs, auth, videoAnalysis, store, mediaSt
     r.get('/api/v1/video-analyses', read, async (req, res) => {
         const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 30));
         const all = [];
-        for (const run of await runs.list(req.principal, { workflow: 'video.analyze', limit })) {
-            const va = await store.get(run.id);
-            if (va) all.push(stateOf(va, run));
-        }
-        res.json({ video_analyses: all.slice(0, limit) });
+        try {
+            for (const run of await runs.list(req.principal, { workflow: 'video.analyze', limit, gate: false })) {
+                const va = await store.get(run.id);
+                if (va) all.push(stateOf(va, run, await readable(va)));
+            }
+            res.json({ video_analyses: all.slice(0, limit) });
+        } catch (err) { sendError(res, err, req.ov, log); }
     });
 
     r.get('/api/v1/video-analyses/:id', read, async (req, res) => {
         try {
             const { va, run } = await owned(req, req.params.id);
-            res.json({ video_analysis: stateOf(va, run) });
+            res.json({ video_analysis: stateOf(va, run, await readable(va)) });
         } catch (err) { sendError(res, err, req.ov, log); }
     });
 
     r.get('/api/v1/video-analyses/:id/state', read, async (req, res) => {
         try {
             const { va, run } = await owned(req, req.params.id);
-            const s = stateOf(va, run);
+            const s = stateOf(va, run, await readable(va));
             res.set('Cache-Control', 'no-store');
-            res.json({ video_analysis: { id: s.id, run_id: s.run_id, status: s.status, step: s.step, progress: s.progress, steps: s.steps, frames: s.frames, gaps: s.gaps, error: s.error, updated_at: s.updated_at, finished_at: s.finished_at } });
+            res.json({ video_analysis: { id: s.id, run_id: s.run_id, status: s.status, step: s.step, progress: s.progress, steps: s.steps, frames: s.frames, gaps: s.gaps, error: s.error, updated_at: s.updated_at, finished_at: s.finished_at, withheld: s.withheld } });
         } catch (err) { sendError(res, err, req.ov, log); }
     });
 
     r.get('/api/v1/video-analyses/:id/frames/:frame', read, async (req, res) => {
         try {
             const { va } = await owned(req, req.params.id);
+            // A video Media no longer lets the viewer read has no frames to show: not the Media copy, not the one here.
+            if (!await readable(va)) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that video any more, or it is not shared with this viewer');
             const index = Number(req.params.frame);
             const frame = (va.frames || [])[index];
             if (!frame) throw new AiError(404, 'video_analysis.frame_not_found', 'no such frame');

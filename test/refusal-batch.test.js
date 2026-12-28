@@ -16,6 +16,7 @@
  *   - an item on OpenVibe's own route runs, and the customer is charged half;
  *   - a community offer above half the retail price is not eligible;
  *   - at the deadline with no budget the item expires, uncharged;
+ *   - items waiting for capacity take turns, so one that waits does not hold back the others;
  *   - with a loss budget it runs on regular capacity, and the absorbed amount is recorded and capped
  *     per day;
  *   - the settle check refuses a route whose cost exceeds the charge.
@@ -230,6 +231,48 @@ t.test('the refusal job is due-based: a restart does not measure the offers agai
     } finally { await h2.stop(); }
 });
 
+t.test('a refusal run longer than its claim keeps it, and stops when another worker holds it', async () => {
+    const MIN = 60 * 1000;
+    let now = Date.parse('2027-01-04T00:00:00Z');
+    const clock = { now: () => now };
+    const h = await boot({ dir: tmpDir(), clock });
+    await trimProviders(h, ['shared', 'local', 'stub']);
+    try {
+        await request(h.base, 'POST', '/api/v1/providers', { tok: service, body: {
+            key: 'claim-up', kind: 'openai', base_url: 'http://127.0.0.1:9/v1', auth_mode: 'none', default_model: 'claim-1',
+            capabilities: ['chat'], provider_access: 'OWN_DEPLOYMENT', billing_profile: 'metered' } });
+        for (const model of ['claim-1', 'claim-2']) {
+            await request(h.base, 'POST', '/api/v1/models', { tok: service, body: { provider_key: 'claim-up', model_key: model, type: 'chat', cost: { in_per_mtok: 1, out_per_mtok: 2 } } });
+        }
+        const seen = [];
+        let onOffer = async () => {};
+        const job = createRefusalJob({ db: h.db, registry: h.registry, pool: h.pool, clock, config: { refusal: { enabled: true, claimTtlMs: 15 * MIN } },
+            measure: async (offer) => { seen.push(offer.modelKey); await onOffer(seen.length); return { refusals: 1, attempts: 4 }; } });
+        // Another worker on the same database: its own name on the same claim row.
+        const other = require('../server/refusal/state').createRefusalState({ db: h.db, clock });
+        const offers = (await job.offers()).length;
+        assert.ok(offers >= 2, `two offers at least: ${offers}`);
+
+        // Each offer takes 10 minutes: the run outlasts its 15-minute claim, and the other worker still finds it held.
+        const tries = [];
+        onOffer = async (n) => { now += 10 * MIN; if (n === 2) tries.push(await other.claim({ ttlMs: 15 * MIN, who: 'other-worker' })); };
+        const kept = await job.runOnce({ force: true });
+        assert.deepStrictEqual(tries, [false], 'the claim was renewed after the first offer');
+        assert.strictEqual(kept.offers, offers, JSON.stringify(kept));
+        const marked = await job.state.lastRunAt();
+        assert.ok(marked, 'the finished run is marked');
+
+        // The first offer takes longer than the claim and the other worker takes the run: this one asks nothing more.
+        seen.length = 0;
+        onOffer = async (n) => { if (n === 1) { now += 16 * MIN; assert.strictEqual(await other.claim({ ttlMs: 15 * MIN, who: 'other-worker' }), true); } };
+        const lost = await job.runOnce({ force: true });
+        assert.strictEqual(seen.length, 1, 'no offer is asked after the claim moved: ' + JSON.stringify(seen));
+        assert.strictEqual(lost.error, 'claim.lost');
+        assert.strictEqual(await job.state.lastRunAt(), marked, 'the run that stopped is not the finished run');
+        assert.strictEqual((await job.state.read()).claimed_by, 'other-worker', 'the other worker keeps its claim');
+    } finally { await h.stop(); }
+});
+
 t.test('the rate is the refusals over the attempts, with the day, and unknown stays unknown', async () => {
     assert.strictEqual(rateOf(0, 0), null, 'nothing asked is unknown, never zero');
     assert.strictEqual(rateOf(3, 4), 0.75, 'three of four probes refused');
@@ -292,6 +335,30 @@ t.test('a batch item on an ordinary paid route never runs: it expires uncharged'
         assert.strictEqual(item.reason, EXPIRED_REASON, 'and says why, in plain words');
         assert.strictEqual(String(item.charged_nano_usd), '0', 'and it was never charged');
         assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'no settle at all');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('prompts waiting for low-cost capacity take turns: one that waits does not hold back the next batch', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream();
+    const h = await bootShared(billing);
+    try {
+        await seed(h, up, { primary: 'paid', providers: ['paid'] });
+        const first = await submit(h, { hours: 24 });
+        nowMs += 1000;
+        const second = await submit(h, { hours: 24 });
+        nowMs += 1000;
+        const a = await h.batches.runOnce();
+        assert.strictEqual(a.batch, first, 'the oldest prompt is looked at first');
+        assert.strictEqual(a.waiting, true, 'no low-cost capacity: it waits');
+        nowMs += 1000;
+        const b = await h.batches.runOnce();
+        assert.strictEqual(b.batch, second, 'the next tick takes the other batch, not the waiting one again');
+        assert.strictEqual((await itemOf(h, second)).status, 'waiting', 'the second batch was looked at');
+        nowMs += 1000;
+        const c = await h.batches.runOnce();
+        assert.strictEqual(c.batch, first, 'then the first one has its turn again');
+        assert.strictEqual(billing.calls.filter((x) => x.path.endsWith('/settle')).length, 0, 'nothing was charged');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 

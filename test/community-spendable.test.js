@@ -71,6 +71,17 @@ async function paidRun(c, runId, onBehalfOf) {
     return out;
 }
 
+t.test('the settle-queue run-binding migration has a number of its own (the SDK refuses two migrations with one number)', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const files = fs.readdirSync(path.join(__dirname, '..', 'migrations')).filter((f) => f.endsWith('.sql'));
+    const mine = files.filter((f) => /^\d{4,}_credit_settle_queue_run_id\.sql$/.test(f));
+    assert.strictEqual(mine.length, 1, 'exactly one credit_settle_queue_run_id migration');
+    const id = mine[0].split('_')[0];
+    const same = files.filter((f) => f.split('_')[0] === id);
+    assert.deepStrictEqual(same, mine, `migration number ${id} is also taken by ${same.filter((f) => f !== mine[0]).join(', ')}`);
+});
+
 t.test('self-served earnings never become spendable', async () => {
     const h = await getH();
     try {

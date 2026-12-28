@@ -764,6 +764,33 @@ t.test('an exact id whose only offer has a versioned card fails 402 billing.paye
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+t.test('a person pays for a model whose row names no version, as every row in production: held and settled on the price\'s fingerprint', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('ok');
+    const h = await bootWith(billing);
+    try {
+        await seed(h, up, { rateVersion: null });
+        const r = await chat(h, {});
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(up.calls, 1);
+        const holds = billing.calls.filter((c) => c.path === '/internal/credits/holds');
+        assert.strictEqual(holds.length, 1, 'Balance held once');
+        assert.match(holds[0].body.rate_version, /^card-[0-9a-f]{16}$/);
+        const { retailRate } = require('../server/providers/model-catalog');
+        const card = (cost, extra = {}) => retailRate({ cost, metadata: extra }, { metadata: { markup_percent: 3 } });
+        assert.strictEqual(card({ in_per_mtok: 1, out_per_mtok: 2 }).fingerprint, card({ out_per_mtok: 2, in_per_mtok: 1 }).fingerprint, 'the same prices are the same card');
+        assert.notStrictEqual(card({ in_per_mtok: 1, out_per_mtok: 2 }).fingerprint, card({ in_per_mtok: 1, out_per_mtok: 3 }).fingerprint, 'another price is another card');
+        assert.strictEqual(card({ in_per_mtok: 1 }, { rate_version: 'r1' }).version, 'r1+m3', 'a named version stays');
+        assert.strictEqual(card({ in_per_mtok: 1, out_per_mtok: 2 }).version, undefined, 'and is never made up');
+        assert.ok(!card({ out_per_mtok: 1 }).fingerprint && !card({ in_per_mtok: 1 }).fingerprint, 'a half-known price names no card');
+        assert.ok(retailRate({ type: 'embed', cost: { in_per_mtok: 1 }, metadata: {} }).fingerprint, 'an embedding has only an input');
+        const { retailOf } = require('../server/credits');
+        const rates = retailOf(retailRate({ cost: { in_per_mtok: 1, out_per_mtok: 2 }, metadata: {} })).nano_usd_per_m;
+        assert.deepStrictEqual(rates, { input: '1000000000', cached_read: '100000000', cache_write: '1000000000', output: '2000000000' }, 'cached words cost what the meter counts');
+        assert.strictEqual(retailOf(retailRate({ cost: { in_per_mtok: 1, out_per_mtok: 2 }, metadata: { rate_version: 'r1' } })).nano_usd_per_m.cached_read, '0', 'a card written down stays as written');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('a paid offer without a versioned card behaves as before for a no-payer run', async () => {
     const billing = await fakeBilling();
     const up = await upstream('ok');

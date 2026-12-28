@@ -6,6 +6,14 @@ const assert = require('node:assert/strict');
 const { createSearch, CHARGE } = require('../server/search');
 const { inputOf, createContents } = require('../server/search/contents');
 const { LATE, OPEN, settledCharge } = require('../server/search/late-read');
+const { createPublicTarget } = require('../server/search/transport');
+
+// The paid reader's address check runs as in production, over this file's own name lookup: the test machines' sandbox
+// has no network and no DNS, and a real lookup of example.org failed there before the fake reader was ever asked.
+// An answer inside the network is still refused (below).
+const looked = [];
+const lookup = (host, opts, cb) => { looked.push(host); cb(null, [{ address: host === 'inside.example.org' ? '10.0.0.7' : '93.184.215.14', family: 4 }]); };
+const targetGuard = createPublicTarget({ lookup });
 
 const html = (title, body, extra = '') => `<html><head><title>${title}</title>${extra}</head><body>${body}</body></html>`;
 const PAGES = {
@@ -144,13 +152,21 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
     // A paid reader that fails without a count is booked at its ceiling, and every receipt above says that nobody confirmed
     // it: on a read nobody answered, and on one another reader then did (the review of 3148d0ff).
     {
-        const paid = createSearch({ env: { SEARCH_JINA_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, fetchImpl: async (url, init) => {
+        const paid = createSearch({ targetGuard, env: { SEARCH_JINA_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, fetchImpl: async (url, init) => {
             if (new URL(url).hostname === 'r.jina.ai') throw Object.assign(new Error('took too long'), { name: 'TimeoutError' });
             return fetchImpl(url, init);
         } });
         const { receipt } = await paid.contents({ urls: ['https://example.org/lisbon', 'https://example.org/gone'] });
         assert.deepEqual([receipt.cost_usd, receipt.unresolved_usd], [0.005, 0.005], 'the most it may have cost, and that nobody confirmed it');
         assert.deepEqual(receipt.reads.map((r) => [r.status, r.cost_usd || 0, r.unresolved_usd || 0]).sort(), [['error', 0.005, 0.005], ['ok', 0, 0]]);
+        assert.ok(looked.includes('example.org'), 'the address check asked this file\'s lookup, not the machine\'s');
+        let asked = 0;
+        const inside = createSearch({ targetGuard, env: { SEARCH_JINA_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, fetchImpl: async (url, init) => {
+            if (new URL(url).hostname === 'r.jina.ai') asked++;
+            return fetchImpl(url, init);
+        } });
+        await assert.rejects(inside.contents({ urls: ['https://inside.example.org/x'] }), /None of the pages could be read/);
+        assert.equal(asked, 0, 'a host that answers a private address is never sent to the paid reader');
 
         const CH = Symbol('charge');
         const execute = async () => Object.defineProperties({ text: 'Read by the second reader.', title: 'Second' }, { [CH]: { value: 0.0051 }, [OPEN]: { value: 0.005 } });
@@ -163,7 +179,7 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
     // free_only: the paid reader is there and would answer; it is never asked, also when the free one cannot read the page.
     {
         let paidAsks = 0;
-        const both = createSearch({ env: { SEARCH_JINA_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, fetchImpl: async (url, init) => {
+        const both = createSearch({ targetGuard, env: { SEARCH_JINA_KEY: 'k' }, log: { warn() {}, log() {}, error() {} }, fetchImpl: async (url, init) => {
             if (new URL(url).hostname === 'r.jina.ai') { paidAsks++; throw Object.assign(new Error('took too long'), { name: 'TimeoutError' }); }
             return fetchImpl(url, init);
         } });

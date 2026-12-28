@@ -181,6 +181,9 @@ function llmOutputLimit(workflow, input, prepared, params, route, ctx) {
     return Math.max(1, Math.round(limit));
 }
 
+// The workflows whose stored output is read back only while Media still lets the run's verified viewer read the object.
+const MEDIA_RECHECKED = new Set(['live.media.transcribe', 'video.analyze']);
+
 function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spawnImpl, log = console, research = null, db = null, clock = { now: () => Date.now() }, mediaStore = null, deepDive = null, videoAnalysis = null }) {
     pool = require('../effort/pool').wrapPool(pool);
     // Turn attachments use only the host's local speech recognizer. Reading an audio file must never
@@ -354,8 +357,8 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
                 throw new AiError(400, 'input.invalid', 'One to eight routing models are required');
             const entries = source.entries.map(e => routing.modelName(e.model + (e.variant ? ':' + e.variant : '')));
             const policy = routing.normalize(source.policy);
-            const providers = new Map((await registry.listProviders()).map(p => [p.key, p]));
-            const rows = await registry.listModels();
+            // The catalog's rows: an own node's chat model with no row of its own runs too (12-28, model-catalog catalogRows).
+            const { providers, rows } = await modelCatalog.catalogRows(registry);
             const offers = [];
             const firstParty = Boolean(ctx && ctx.requesterType === 'service');
             const wantedType = base.capability === 'embed' ? 'embedding' : base.capability === 'image' ? 'image' : 'chat';
@@ -875,11 +878,12 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
     }
 
     /**
-     * A cache/idempotency hit for a workflow whose input names a Media object must recheck the requester's current
-     * access before returning stored output (a source can be withdrawn after a previous run was cached).
+     * A cache/idempotency hit, or a read of a stored transcript or video analysis, for a workflow whose input names a
+     * Media object rechecks the verified viewer's current access first (the person can delete the video or narrow
+     * its sharing after the run).
      */
     async function authorizeCachedInput(wf, input, ctx) {
-        if (!wf || wf.key !== 'live.media.transcribe' || !input || input.media_id == null) return;
+        if (!wf || !MEDIA_RECHECKED.has(wf.key) || !input || input.media_id == null) return;
         const mediaId = String(input.media_id);
         if (!/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(mediaId)) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that object, or the requester may not read it');
         if (!mediaStore || typeof mediaStore.access !== 'function') throw new AiError(503, 'media.unavailable', 'OpenVibe.Media is not configured on this service');
