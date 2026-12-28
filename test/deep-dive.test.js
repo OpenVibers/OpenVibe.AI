@@ -260,6 +260,45 @@ async function waitForRun(h, id, tok, tries = 200) {
             clearInterval(keepAlive);
         }
 
+        // ── A choice that comes once the choose wait has ended is refused, never answered 200 and left uncaptured ──
+        // The person's POST lands after the worker has taken the list and before Capture starts (the wait is 0 here).
+        {
+            const waitSec = h.config.deepDive.chooseWaitSec;
+            const prepare = h.db.prepare;
+            const question = 'a parking app for a small town';
+            const lateUrl = 'https://example.org/parking-late';
+            let late = null;
+            h.config.deepDive.chooseWaitSec = 0;
+            h.db.prepare = function (sql) {
+                const st = prepare.call(this, sql);
+                if (sql !== 'UPDATE deep_dives SET status = ?, updated_at = ? WHERE id = ?') return st;
+                const run = st.run.bind(st);
+                st.run = async (...args) => {
+                    const row = await prepare.call(h.db, 'SELECT question, candidates FROM deep_dives WHERE id = ?').get(args[2]);
+                    if (args[0] === 'running' && !late && row && row.question === question) {
+                        const was = (typeof row.candidates === 'string' ? JSON.parse(row.candidates) : row.candidates) || [];
+                        late = await request(h.base, 'POST', `/api/v1/deep-dives/${args[2]}/sites`, { tok: exchange, body: { drop: was.map((c) => c.url), add: [lateUrl] } });
+                    }
+                    return run(...args);
+                };
+                return st;
+            };
+            const before = capture.calls.length;
+            let id;
+            try {
+                r = await request(h.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question, depth: 'thorough', on_behalf_of: { type: 'user', id: USER }, options: { sites: 1, writeups: 0, images: { enabled: false } } } });
+                assert.strictEqual(r.status, 202, r.text);
+                id = r.body.deep_dive.id;
+                const done = await waitFor(h, id, exchange, ['succeeded', 'failed', 'cancelled']);
+                assert.strictEqual(done.status, 'succeeded', JSON.stringify(done.error));
+            } finally { h.db.prepare = prepare; h.config.deepDive.chooseWaitSec = waitSec; }
+            assert.ok(late, 'the late choice was sent while the worker went on to Capture');
+            assert.strictEqual(late.status, 409, `a choice after the wait ended is refused (${late.text})`);
+            assert.strictEqual(late.body.code, 'deep_dive.not_choosing');
+            assert.ok(!capture.calls.slice(before).some((c) => c.url === lateUrl), 'and nothing it named was captured');
+            process.stdout.write('deep dive: a choice after the choose wait ended is refused, not dropped behind a 200\n');
+        }
+
         // ── Fully configurable (11-15): one site, phone only, light only, Expert extras on Quick, no write-ups, no image
         // search; each option reaches the capture and the report.
         const before = capture.calls.length;

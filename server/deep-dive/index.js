@@ -287,7 +287,9 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
                     if (fresh.decision_at) { row = fresh; break; }
                     await new Promise((r) => { const t = setTimeout(r, 1000); t.unref?.(); });
                 }
-                row = await store.get(row.id);
+                // The list is read only once the choice is closed: a person's choice either landed before this (and is
+                // the one captured) or is refused after it, never answered 200 and dropped.
+                row = await store.closeChoice(row.id);
                 if (Array.isArray(row.candidates) && row.candidates.length) chosen = row.candidates.slice(0, siteLimit);
             }
             row = await finishStep(row, 'choose', 0.4, `${chosen.length} sites`);

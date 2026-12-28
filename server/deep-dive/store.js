@@ -66,6 +66,16 @@ function createDeepDiveStore({ db, clock = { now: () => Date.now() }, log = cons
         return r && r.changes ? get(id) : null;
     }
 
+    /**
+     * The choose wait has ended without a choice: the worker takes the list as it stands, in one statement, so a
+     * choice that comes after this is refused by decide() (409) instead of answered 200 and never captured.
+     */
+    async function closeChoice(id) {
+        const now = iso(clock.now());
+        await db.prepare("UPDATE deep_dives SET decision_at = ?, updated_at = ? WHERE id = ? AND decision_at IS NULL").run(now, now, String(id));
+        return get(id);
+    }
+
     /** Set one step's status and the overall progress; returns the updated row. */
     async function setStep(id, key, status, { progress = null, detail = null, startedAt = null, finishedAt = null } = {}) {
         const row = await get(id);
@@ -106,7 +116,7 @@ function createDeepDiveStore({ db, clock = { now: () => Date.now() }, log = cons
         await db.prepare('DELETE FROM capture_cache WHERE expires_at <= ?').run(iso(clock.now())).catch(() => {});
     }
 
-    return { ensure, get, patch, decide, setStep, cacheGet, cachePut, pruneCache, key };
+    return { ensure, get, patch, decide, closeChoice, setStep, cacheGet, cachePut, pruneCache, key };
 }
 
 module.exports = { createDeepDiveStore };
