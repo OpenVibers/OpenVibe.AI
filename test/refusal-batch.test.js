@@ -16,6 +16,7 @@
  *   - an item on OpenVibe's own route runs, and the customer is charged half;
  *   - a community offer above half the retail price is not eligible;
  *   - at the deadline with no budget the item expires, uncharged;
+ *   - items waiting for capacity take turns, so one that waits does not hold back the others;
  *   - with a loss budget it runs on regular capacity, and the absorbed amount is recorded and capped
  *     per day;
  *   - the settle check refuses a route whose cost exceeds the charge.
@@ -292,6 +293,30 @@ t.test('a batch item on an ordinary paid route never runs: it expires uncharged'
         assert.strictEqual(item.reason, EXPIRED_REASON, 'and says why, in plain words');
         assert.strictEqual(String(item.charged_nano_usd), '0', 'and it was never charged');
         assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'no settle at all');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('prompts waiting for low-cost capacity take turns: one that waits does not hold back the next batch', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream();
+    const h = await bootShared(billing);
+    try {
+        await seed(h, up, { primary: 'paid', providers: ['paid'] });
+        const first = await submit(h, { hours: 24 });
+        nowMs += 1000;
+        const second = await submit(h, { hours: 24 });
+        nowMs += 1000;
+        const a = await h.batches.runOnce();
+        assert.strictEqual(a.batch, first, 'the oldest prompt is looked at first');
+        assert.strictEqual(a.waiting, true, 'no low-cost capacity: it waits');
+        nowMs += 1000;
+        const b = await h.batches.runOnce();
+        assert.strictEqual(b.batch, second, 'the next tick takes the other batch, not the waiting one again');
+        assert.strictEqual((await itemOf(h, second)).status, 'waiting', 'the second batch was looked at');
+        nowMs += 1000;
+        const c = await h.batches.runOnce();
+        assert.strictEqual(c.batch, first, 'then the first one has its turn again');
+        assert.strictEqual(billing.calls.filter((x) => x.path.endsWith('/settle')).length, 0, 'nothing was charged');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 

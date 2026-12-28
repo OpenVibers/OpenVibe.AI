@@ -1,6 +1,6 @@
 'use strict';
 /**
- * A person's Exchange-key calls are read through an index on the key (migrations/0132_key_usage_index_batch_reserve.sql),
+ * A person's Exchange-key calls are read through an index on the key (migrations/0133_key_usage_index_batch_reserve.sql),
  * never by reading every call anyone made:
  *   - the key-usage page (keys.usage, GET /api/v1/exchange/key-usage);
  *   - the account export (account-data extraExport);
