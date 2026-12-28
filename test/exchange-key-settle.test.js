@@ -83,6 +83,12 @@ const { createKeys } = require('../server/platform/keys');
         assert.deepEqual(two.map((x) => parseCostUsd(x.amount)).sort(), [1n, 2n]);
         await assert.rejects(keys.reserve(three, 'model', false, 0.000000001), (e) => e.code === 'exchange.key_cap_held');
         for (const x of two) await x.settle({ cost_usd: 0 });
+        const crumb = await keys.resolve((await keys.create('alice', { name: 'crumb', monthly_cap_usd: 0.0000000009995, allowed_models: [] })).secret);
+        await assert.rejects(keys.reserve(crumb, 'model', false, 0.000000001), (e) => e.code === 'exchange.key_cap', 'less than a nano-dollar is nothing');
+        const one = await keys.resolve((await keys.create('alice', { name: 'one', monthly_cap_usd: 1, allowed_models: [] })).secret);
+        const huge = await keys.reserve(one, 'model', false, Number.MAX_SAFE_INTEGER);
+        assert.equal(huge.amount, 1, 'a ceiling of everything is the whole cap');
+        await huge.settle({ cost_usd: 0 });
         // Half a cent left of ten thousand dollars is money.
         const big = await keys.resolve((await keys.create('alice', { name: 'big', monthly_cap_usd: 10000, allowed_models: [] })).secret);
         await (await keys.reserve(big, 'model')).settle({ cost_usd: 9999.995 });

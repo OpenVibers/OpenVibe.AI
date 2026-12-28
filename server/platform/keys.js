@@ -107,17 +107,18 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
             .run(key.id, month);
         let amount = 0;
         if (!free) {
-            const want = Number.isFinite(limit) && limit > 0 ? Math.min(Number(parseCostUsd(limit)) / 1e9, DEFAULT_HOLD_USD * 100) : defaultHold(key.monthly_cap_usd);
+            const want = Number.isFinite(limit) && limit > 0 ? Number(parseCostUsd(Math.min(limit, DEFAULT_HOLD_USD * 100))) / 1e9 : defaultHold(key.monthly_cap_usd);
             // A hold is a whole number of nano-dollars, the caller's ceiling rounded as the run rounds it and what is left of the cap rounded
-            // down: what a call may charge is what was held for it, never a nano-dollar more.
+            // down: what a call may charge is what was held for it, never a nano-dollar more. (numeric: PostgreSQL reads a double as the decimal
+            // it stands for, so ten times 0.1 is 1 and 0.9995 of a nano-dollar is not one.)
             // One statement, so two calls never both take the last of the cap: the row is locked, and the second
             // reads what the first left.
             const row = await db
                 .prepare(
                     `WITH m AS (
-                        SELECT key_id, month, LEAST(?::double precision, FLOOR((monthly.cap - spent - reserved) * 1e9 + 0.001) / 1e9) AS take
+                        SELECT key_id, month, LEAST(?::double precision, FLOOR((monthly.cap::numeric - spent::numeric - reserved::numeric) * 1000000000)::double precision / 1e9) AS take
                         FROM exchange_key_months, (SELECT ?::double precision AS cap) monthly
-                        WHERE key_id = ? AND month = ? AND FLOOR((monthly.cap - spent - reserved) * 1e9 + 0.001) >= 1
+                        WHERE key_id = ? AND month = ? AND (monthly.cap::numeric - spent::numeric - reserved::numeric) * 1000000000 >= 1
                         FOR UPDATE OF exchange_key_months
                     )
                     UPDATE exchange_key_months x SET reserved = x.reserved + m.take FROM m
