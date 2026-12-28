@@ -145,36 +145,42 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
     const mediaServesFrames = () => Boolean(mediaStore && typeof mediaStore.bytes === 'function');
 
     /**
-     * The work directory. On its first use the leftovers go: a run folder older than the run retention (its run is
-     * gone, so nothing serves its frames), and a video or an audio window more than a day old (what a run stopped by a
-     * crash or a restart left; a running run's download is never that old).
+     * The work directory. On its first use after a start the leftovers go (in the background; a run is not held by
+     * it): a run folder whose video analysis is gone (an erased account, a pruned analysis: nothing serves its frames
+     * any more), and a video or an audio window more than a day old (what a run stopped by a crash or a restart left;
+     * a running run's download is never that old). A folder whose analysis still exists keeps its frames, for the
+     * frames endpoint serves them as long as the analysis lists them, whatever became of the run; a lookup that fails
+     * keeps the folder too.
      */
-    let swept = false;
-    function workDir() {
+    let swept = null;
+    function sweep() {
+        if (!swept) swept = sweepNow().catch((err) => { log.warn('[video-analysis] the work directory could not be cleaned: ' + String((err && err.message) || err).slice(0, 160)); });
+        return swept;
+    }
+    async function sweepNow() {
         const dir = source.workDir();
-        if (swept) return dir;
-        swept = true;
         const now = Date.now(); // the files' own times are the wall clock's
-        const keepMs = Math.max(1, Number(config.runs && config.runs.retentionDays) || 30) * 86400000;
         let removed = 0;
-        try {
-            for (const name of fs.readdirSync(dir)) {
-                if (!RUN_DIR.test(name)) continue;
-                const runDir = path.join(dir, name);
-                try {
-                    const st = fs.statSync(runDir);
-                    if (!st.isDirectory()) continue;
-                    if (now - st.mtimeMs > keepMs) { fs.rmSync(runDir, { recursive: true, force: true }); removed++; continue; }
-                    for (const f of fs.readdirSync(runDir)) {
-                        if (/\.jpg$/.test(f)) continue;
-                        const p = path.join(runDir, f);
-                        if (now - fs.statSync(p).mtimeMs > 86400000) { fs.unlinkSync(p); removed++; }
-                    }
-                } catch { /* the next folder */ }
-            }
-        } catch (err) { log.warn('[video-analysis] the work directory could not be cleaned: ' + String((err && err.message) || err).slice(0, 160)); }
+        for (const name of fs.readdirSync(dir)) {
+            if (!RUN_DIR.test(name)) continue;
+            const runDir = path.join(dir, name);
+            try {
+                const st = fs.statSync(runDir);
+                if (!st.isDirectory()) continue;
+                // The row is written before its folder is made, so a folder a day old with no row is no run's.
+                if (now - st.mtimeMs > 86400000 && !await store.get(name)) { fs.rmSync(runDir, { recursive: true, force: true }); removed++; continue; }
+                for (const f of fs.readdirSync(runDir)) {
+                    if (/\.jpg$/.test(f)) continue;
+                    const p = path.join(runDir, f);
+                    if (now - fs.statSync(p).mtimeMs > 86400000) { fs.unlinkSync(p); removed++; }
+                }
+            } catch { /* the next folder; a failed lookup keeps this one */ }
+        }
         if (removed) log.log('[video-analysis] removed ' + removed + ' leftover file(s) and folder(s) from the work directory');
-        return dir;
+    }
+    function workDir() {
+        sweep();
+        return source.workDir();
     }
 
     /** What a depth costs: the price per minute of video, with a floor per depth. */
@@ -499,7 +505,7 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
         return path.join(workDir(), String(runId), 'frame-' + String(index).padStart(3, '0') + '.jpg');
     }
 
-    return { run, depths, priceOf, store, source, ffmpeg, framePath };
+    return { run, depths, priceOf, store, source, ffmpeg, framePath, sweep };
 }
 
 module.exports = { createVideoAnalysis, pickTimes, wordsOf, verifyEntities, verifyChapters, ownerOf, viewerOf };
