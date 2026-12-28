@@ -5,9 +5,7 @@ const hash = (s) => createHash('sha256').update(s).digest('hex');
 // A call with no max_cost_usd holds this much of its key's cap until it settles: a tenth of the cap, a dollar at most. It was a dollar for every
 // key until 12-28, so a key with a $1 cap could make one call at a time and one with $5 five, and the next was told its cap was spent.
 const DEFAULT_HOLD_USD = 1;
-// The smallest hold is a millionth of a dollar: a smaller number is written with an exponent, which max_cost_usd refuses.
-const LEAST_USD = 0.000001;
-const defaultHold = (cap) => Math.min(DEFAULT_HOLD_USD, Math.max(LEAST_USD, (Number(cap) || 0) / 10));
+const defaultHold = (cap) => Math.min(DEFAULT_HOLD_USD, (Number(cap) || 0) / 10);
 // Sums of dollars and cents leave crumbs (ten times 0.1 is 0.9999999999999999): less than this is neither left nor held.
 const CRUMB_USD = 1e-9;
 function createKeys({ db, clock = { now: () => Date.now() } }) {
@@ -115,7 +113,7 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
                     `WITH m AS (
                         SELECT key_id, month, LEAST(?::double precision, monthly.cap - spent - reserved) AS take
                         FROM exchange_key_months, (SELECT ?::double precision AS cap) monthly
-                        WHERE key_id = ? AND month = ? AND monthly.cap - spent - reserved > ${LEAST_USD - CRUMB_USD}
+                        WHERE key_id = ? AND month = ? AND monthly.cap - spent - reserved > ${CRUMB_USD}
                         FOR UPDATE OF exchange_key_months
                     )
                     UPDATE exchange_key_months x SET reserved = x.reserved + m.take FROM m
@@ -132,7 +130,7 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
                     throw new AiError(429, 'exchange.key_cap_held', "Calls that are still running hold the rest of this key's monthly cap. Try again when one has finished, or send a smaller max_cost_usd");
                 throw new AiError(429, 'exchange.key_cap', "This key's monthly cap is spent");
             }
-            amount = Math.max(LEAST_USD, Number(Number(row.take).toFixed(9)));
+            amount = Number(row.take);
         }
         await db
             .prepare('INSERT INTO exchange_key_usage(id,key_id,day,model,cost_usd,status) VALUES(?,?,?,?,?,?)')
