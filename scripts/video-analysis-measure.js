@@ -498,11 +498,22 @@ function renderSection({ result, generatedAt, host = os.hostname(), ffmpegVersio
     return lines.join('\n');
 }
 
-/** Put the section in a document: in place of the one already there, or at the end. */
+/** The heading renderSection writes above the start marker, and the blank lines between them. */
+const HEADING_BEFORE_START = /(?:^|\n)## Measured: [^\n]* on synthetic clips[ \t]*\n\s*$/;
+
+/**
+ * Put the section in a document: in place of the one already there, or at the end. The section carries its
+ * own heading above the start marker, so the heading already there goes with the old section (whatever depths
+ * it named) instead of staying above the new one.
+ */
 function replaceSection(text, section) {
-    const from = text.indexOf(START);
+    let from = text.indexOf(START);
     const to = text.indexOf(END);
-    if (from >= 0 && to > from) return text.slice(0, from) + section + text.slice(to + END.length);
+    if (from >= 0 && to > from) {
+        const heading = HEADING_BEFORE_START.exec(text.slice(0, from));
+        if (heading) from = heading.index + (heading[0].startsWith('\n') ? 1 : 0);
+        return text.slice(0, from) + section + text.slice(to + END.length);
+    }
     return text.replace(/\s*$/, '') + '\n\n' + section + '\n';
 }
 

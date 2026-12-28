@@ -187,6 +187,26 @@ t.test('the measured section: a row for every depth on every clip, a depth that 
     assert.strictEqual(twice.split(script.START).length - 1, 1, 'the old section is replaced, not added to');
     assert.ok(twice.includes('2026-12-29') && !twice.includes('2026-12-28'));
     assert.ok(twice.startsWith('# Video analysis\n\nThe run.\n'));
+    // The heading goes with the section: one heading, the new one, and the old one (naming other depths) gone.
+    const headings = (text) => text.split('\n').filter((l) => l.startsWith('## Measured:'));
+    assert.deepStrictEqual(headings(once), ['## Measured: Basic and Standard on synthetic clips']);
+    assert.deepStrictEqual(headings(twice), ['## Measured: Standard on synthetic clips'], twice);
+    assert.ok(!twice.includes('## Measured: Basic and Standard'), twice);
+    assert.strictEqual(script.replaceSection(twice, other), twice, 'regenerating the same section changes nothing');
+
+    // An ordinary document: the section under other headings, with text after it. Only its own heading is replaced.
+    const page = '# Video analysis\n\n## The tools\n\nffmpeg.\n\n' + section + '\n\n## After\n\nMore.\n';
+    const again = script.replaceSection(page, other);
+    assert.deepStrictEqual(headings(again), ['## Measured: Standard on synthetic clips'], again);
+    assert.strictEqual(again, '# Video analysis\n\n## The tools\n\nffmpeg.\n\n' + other + '\n\n## After\n\nMore.\n');
+    assert.strictEqual(again.split(script.START).length - 1, 1);
+
+    // The published document itself, as --write regenerates it on another date.
+    const published = fs.readFileSync(path.join(__dirname, '..', 'docs', 'video-analysis.md'), 'utf8');
+    const rewritten = script.replaceSection(published, other);
+    assert.deepStrictEqual(headings(rewritten), ['## Measured: Standard on synthetic clips']);
+    assert.strictEqual(rewritten.split(script.START).length - 1, 1);
+    assert.ok(rewritten.includes('2026-12-29'));
 });
 
 /**
