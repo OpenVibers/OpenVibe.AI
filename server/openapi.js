@@ -383,13 +383,13 @@ route('delete', '/memory/services/{provider}', {
 });
 route('post', '/memory/services/{provider}/sync', {
     operationId: 'syncMemoryService', summary: 'Read a connected service and put its notes in the store', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. The key is opened for this call only. Up to 1,000 records are read; the store redacts each item again and dedupes by its text MAC. The answer is counts, never text. A reviewed sync sends keep (the index of each note ticked in a discovery) and that source’s discovery_hash: only those notes are written, and nothing (409 memory.discovery_changed) when the service now holds other notes than the discovery showed. Without either field every note is synced, as before. A service disconnected during the sync gets nothing more written (409 memory.service_disconnected).',
+    description: 'ai.memory.write. The key is opened for this call only. Up to 1,000 records are read; the store redacts each item again and dedupes by its text MAC. The answer is counts, never text. A reviewed sync sends keep (the index of each note ticked in a discovery) and that source’s discovery_hash: only those notes are written, and nothing (409 memory.discovery_changed) when the service now holds other notes than the discovery showed. Without either field (no body, or {}) every note is synced, as before. A body that is not a JSON object, or has any other field, is refused (422), and so is one that is not application/json (415), before the service is read. A service disconnected during the sync gets nothing more written (409 memory.service_disconnected).',
     parameters: [path('provider', str({ enum: ['mem0', 'letta', 'zep'] }))],
-    requestBody: body({ type: 'object', properties: {
+    requestBody: body({ type: 'object', additionalProperties: false, properties: {
         keep: { ...arrayOf(integer({ minimum: 0, maximum: 199 })), maxItems: 200, description: 'The notes to write, by their index in the discovery' },
         discovery_hash: str({ description: 'The discovery_hash that discovery answered for this source' }),
     } }, false),
-    responses: { 200: json('What the sync found and imported', { type: 'object', additionalProperties: true }), 409: problem, 422: problem, 502: problem, 503: problem, ...errors([401, 403]) },
+    responses: { 200: json('What the sync found and imported', { type: 'object', additionalProperties: true }), 409: problem, 415: problem, 422: problem, 502: problem, 503: problem, ...errors([401, 403]) },
 });
 route('get', '/memory/discover', {
     operationId: 'discoverMemory', summary: 'See what the named memory services hold, without writing anything', tags: ['memory'], security: memorySecurity,

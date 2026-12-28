@@ -1567,6 +1567,12 @@ function memoryRouter({ memory, memoryImport = null, services = null, sharing = 
     }));
     r.post('/api/v1/memory/services/:provider/sync', guard(WRITE_CAP), personOnly, run(async (req) => {
         if (!services) unavailable('the memory-service connections');
+        // Bytes the JSON parser did not read (text/plain, a form) would leave the body empty, which means "sync
+        // everything": they are refused before the service is read.
+        const bytes = req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length']) > 0;
+        if (bytes && !req.is(['application/json', 'application/*+json'])) {
+            throw new AiError(415, 'input.unsupported_media_type', 'send the sync body as application/json, or send no body');
+        }
         return await services.sync(subjectOf(req), String(req.params.provider), req.body);
     }));
 

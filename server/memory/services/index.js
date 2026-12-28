@@ -176,10 +176,15 @@ function createMemoryServices({ db, config, clock = { now: () => Date.now() }, l
 
     /**
      * A reviewed sync's choice, judged before anything is read. Naming `keep` or `discovery_hash` makes it reviewed:
-     * a malformed one is refused, never read as "sync everything".
+     * a malformed one is refused, never read as "sync everything". Only no body or an object is a body: a list, or an
+     * object with any other field, is refused too, so a choice sent in the wrong shape never syncs every note.
      */
     function reviewOf(body) {
-        const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+        if (body == null) return null;
+        if (typeof body !== 'object' || Array.isArray(body)) throw new AiError(422, 'input.invalid', 'the sync body must be a JSON object');
+        const b = body;
+        const extra = Object.keys(b).find((k) => k !== 'keep' && k !== 'discovery_hash');
+        if (extra !== undefined) throw new AiError(422, 'input.invalid', 'a sync takes only keep and discovery_hash');
         const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
         if (!has('keep') && !has('discovery_hash')) return null;
         if (!Array.isArray(b.keep) || b.keep.length > DISCOVER_ITEMS || !b.keep.every((i) => Number.isInteger(i) && i >= 0 && i < DISCOVER_ITEMS)) {

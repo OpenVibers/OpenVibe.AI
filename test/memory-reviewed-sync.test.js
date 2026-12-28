@@ -134,6 +134,36 @@ t.test('a reviewed sync writes only the ticked notes, once, and nothing after th
     } finally { await h.stop(); }
 });
 
+t.test('a choice in the wrong shape is refused before the service is read, never synced as everything', async () => {
+    const stub = mem0Stub();
+    const h = await start(stub);
+    try {
+        const seen = await discover(h);
+        const choice = { keep: [], discovery_hash: seen.discovery_hash };
+        const raw = (type, payload) => fetch(`${h.base}/api/v1/memory/services/mem0/sync`, {
+            method: 'POST', headers: { Authorization: `Bearer ${userToken(A)}`, 'Content-Type': type }, body: payload,
+        }).then(async (r) => ({ status: r.status, text: await r.text() }));
+        const refused = [
+            ['a JSON list', () => sync(h, [choice]), 422],
+            ['an unknown field', () => sync(h, { ...choice, keep_ids: [0] }), 422],
+            ['a misspelt choice', () => sync(h, { Keep: [], discovery_hash: seen.discovery_hash }), 422],
+            ['text/plain', () => raw('text/plain', JSON.stringify(choice)), 415],
+            ['a form', () => raw('application/x-www-form-urlencoded', 'keep=&discovery_hash=' + seen.discovery_hash), 415],
+        ];
+        for (const [what, send, status] of refused) {
+            const before = stub.calls.length;
+            const r = await send();
+            assert.strictEqual(r.status, status, `${what}: ${r.text}`);
+            assert.strictEqual(stub.calls.length, before, `${what}: the service was read`);
+            assert.deepStrictEqual(await texts(h), [], `${what}: notes were written`);
+        }
+        // OpenVibe.Codes' Sync now sends {} as JSON: that is still a sync of every note.
+        const all = await sync(h, {});
+        assert.strictEqual(all.status, 200, all.text);
+        assert.strictEqual((await texts(h)).length, 3);
+    } finally { await h.stop(); }
+});
+
 t.test('a service disconnected while the sync reads it gets nothing written, reviewed or not', async () => {
     const stub = mem0Stub();
     const h = await start(stub);

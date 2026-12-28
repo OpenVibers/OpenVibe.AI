@@ -57,8 +57,11 @@ A **reviewed sync** writes only what the person ticked in a discovery: `POST …
 - `keep` without the hash, the hash without `keep`, or an index that is not a whole number from 0 to 199 is refused with
   422 before the service is read. A malformed choice never falls back to syncing everything. An index past the notes
   shown is refused with 422 and writes nothing.
+- The body must be one JSON object with no field but `keep` and `discovery_hash`. A list, or any other field, is
+  refused with 422; a body that is not `application/json` (plain text, a form) with 415. Both come before the service is
+  read, so a choice in the wrong shape never syncs every note.
 - Sent twice, the second answer dedupes: the note is stored once. `keep: []` writes nothing.
-- Without `keep` or `discovery_hash` a sync writes every note, as before (OpenVibe.Codes' *Sync now* sends neither).
+- With no body, or `{}`, a sync writes every note, as before (OpenVibe.Codes' *Sync now* sends `{}`).
 - A service disconnected while a sync reads it gets nothing more written, reviewed or not: 409
   `memory.service_disconnected`. Connected again with another key or host during the sync counts as disconnected:
   the notes came with the key the person took back, and the new connection is not marked as synced.
