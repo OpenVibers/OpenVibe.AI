@@ -36,6 +36,7 @@ const { createOwnerNotifier } = require('./owner-notify');
 const { sourcesOf, ceilingOf, allowsProvider, allowsCommunity } = require('../free-tier');
 const { isRoutingExcludedModel } = require('./pool-providers');
 const { createStubProvider } = require('./stub');
+const { FREE_BUSY, FREE_WAIT_MS, FREE_RETRY_AFTER_S } = require('./free-chat');
 const { createOpenAiProvider } = require('./openai');
 const { createResponsesProvider } = require('./responses');
 const { createAnthropicProvider } = require('./anthropic');
@@ -357,15 +358,27 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     const localWaitMs = config.localLlm && Number.isFinite(config.localLlm.waitMs) ? config.localLlm.waitMs : 20000;
     const localQueue = [];
     const releaseLocal = () => { const next = localQueue.shift(); if (next) next(true); else localActive--; };
-    /** → true: the slot is this caller's now (never given back in between); false: not in time, a full queue, or the caller left. */
-    function localTurn(signal) {
-        if (localWaitMs <= 0 || localQueue.length >= LOCAL_QUEUE_MAX || (signal && signal.aborted)) return Promise.resolve(false);
+    const freeBusy = (why) => new AiError(429, FREE_BUSY, `${why}; try again in ${FREE_RETRY_AFTER_S} seconds`, { retry_after_seconds: FREE_RETRY_AFTER_S });
+    /**
+     * → true: the slot is this caller's now (never given back in between); false: not in time, a full queue, or the caller left.
+     * `behind` (an Exchange key's free call, 12-28) waits at most waitMs behind every call of our own: a site's call goes
+     * ahead of it in the queue, and takes its place when the queue is full, so a key's call never slows one.
+     */
+    function localTurn(signal, { behind = false, waitMs = localWaitMs } = {}) {
+        if (localWaitMs <= 0 || (signal && signal.aborted)) return Promise.resolve(false);
+        if (localQueue.length >= LOCAL_QUEUE_MAX) {
+            const last = localQueue.findLastIndex((s) => s.behind);
+            if (behind || last < 0) return Promise.resolve(false);
+            localQueue.splice(last, 1)[0](false);
+        }
         return new Promise((resolve) => {
             const settle = (mine) => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', leave); resolve(mine); };
             const leave = () => { const at = localQueue.indexOf(settle); if (at >= 0) localQueue.splice(at, 1); settle(false); };
-            const timer = setTimeout(leave, localWaitMs);
+            const timer = setTimeout(leave, Math.min(waitMs, localWaitMs));
             if (signal) signal.addEventListener('abort', leave, { once: true });
-            localQueue.push(settle);
+            settle.behind = behind;
+            const first = behind ? -1 : localQueue.findIndex((s) => s.behind);
+            if (first < 0) localQueue.push(settle); else localQueue.splice(first, 0, settle);
         });
     }
     const exhaustedCooldownMs = () => Math.max(60000, Number(config.breaker.exhaustedCooldownMs) || 60 * 60000);
@@ -1227,7 +1240,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             rank.set(c, p ? traits.trainingRank(p) : 1);
             if (!freeFirst) { rest.push(c); continue; }
             // A provider that is off or has no key is never moved ahead: its free tokens cannot be spent yet.
-            const usable = p && p.status === 'active' && (p.auth_mode === 'none' || credentialNotRequired(p) || Boolean(providerSecret(p, env)));
+            const usable = p && p.status === 'active' && modelCatalog.hasCredential(p, env);
             if (!usable) { rest.push(c); continue; }
             if (privateRequest && traits.trainsOrRetains(p)) { rest.push(c); continue; }
             const row = c.model ? await registry.getModel(c.provider, c.model) : null;
@@ -1501,16 +1514,6 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     const PREPAID_PROFILES = ['subscription', 'free', 'byok'];
     function billingProfile(p) { return (p && p.billing_profile) || 'metered'; }
     function isPrepaidProvider(p) { return PREPAID_PROFILES.includes(billingProfile(p)); }
-    /**
-     * Prepaid capacity that runs with no authority credential in secret_ref: a free server, or a pooled
-     * subscription whose credential is held outside the provider record. A byok key is the caller's own
-     * (executeWithCredential), so a pool record for it still needs a resolvable secret_ref or is skipped.
-     */
-    function credentialNotRequired(p) {
-        const profile = billingProfile(p);
-        if (profile === 'free') return true;
-        return profile === 'subscription' && (p.secret_ref == null || p.secret_ref === '');
-    }
     /** A provider that is never metered: the deterministic stub, free or local servers, and every prepaid profile. */
     function isFreeProvider(p) {
         return p.kind === 'stub' || isLocalProvider(p) || Boolean(p.metadata && p.metadata.paid === false) || isPrepaidProvider(p);
@@ -1662,7 +1665,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             }
             if (traitReason) traitExcluded.push({ provider: p.key, model, eligible: false, excluded_reason: traitReason, cost: null, latency: null });
             seen.add(id);
-            const creds = p.auth_mode === 'none' || credentialNotRequired(p) || Boolean(providerSecret(p, env));
+            const creds = modelCatalog.hasCredential(p, env);
             const h = await health(p.key, undefined, { readOnly: Boolean(ctx.planOnly) });
             const st = stats.get(p.key) || { p95: null, requests: 0, errors: 0 };
             const errorRate = st.requests ? st.errors / st.requests : 0;
@@ -2117,13 +2120,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * starts with it, and the routing preview drops the offers it names (12-22: the preview listed a model sync had
      * marked gone, which every run skips).
      */
-    function recordSkipReason(p, row) {
-        if (p.status !== 'active') return 'disabled';
-        if (row?.metadata?.missing_since) return 'model_gone';
-        if (row && row.status !== 'active') return 'model_disabled';
-        if (p.auth_mode !== 'none' && !credentialNotRequired(p) && !providerSecret(p, env)) return 'no_credentials';
-        return null;
-    }
+    // The same reading as the model list's availability (model-catalog offerSkip): what one calls available, the other runs.
+    function recordSkipReason(p, row) { return modelCatalog.offerSkip(p, row, env); }
 
     /**
      * Why a compatible run would skip an offer before any live state is read, for the caller ctx describes: the gates
@@ -3220,6 +3218,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // itself is taken again when the slot is claimed (below).
             if (local && localShare.enabled) await localShare.ready();
             const share = local ? localShare.admit(ctx) : null;
+            if (share && !share.ok && ctx.exchangeFree) throw freeBusy(`People have used their share of our own model for now (${share.why})`);
             if (share && !share.ok) {
                 statFor(c.provider).skipped++;
                 tried.push({ provider: c.provider, skipped: 'local_budget' });
@@ -3237,8 +3236,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (!r || isLocalModel(r) || traits.trainsOrRetains(r)) continue;
                     if (!await skipReason(r, next.adapter, features, other.model || r.default_model || null)) { elsewhere = true; break; }   // one that is on and able
                 }
-                if (operation === 'embed' || !elsewhere) holdsLocal = localActive < localLimit ? false : await localTurn(ctx.signal);
+                if (ctx.exchangeFree) holdsLocal = localActive < localLimit ? false : await localTurn(ctx.signal, { behind: true, waitMs: FREE_WAIT_MS });
+                else if (operation === 'embed' || !elsewhere) holdsLocal = localActive < localLimit ? false : await localTurn(ctx.signal);
             }
+            // A key's free call that found the node busy with our own sites' calls for FREE_WAIT_MS: a 429, nothing sent.
+            if (local && ctx.exchangeFree && !holdsLocal && localActive >= localLimit) throw freeBusy('Our own model is busy with OpenVibe\'s own sites right now');
             if (local && !holdsLocal && localActive >= localLimit) {
                 resting = true;
                 statFor(c.provider).skipped++;
@@ -3254,6 +3256,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const localClaim = local ? localShare.claim(ctx) : null;
             if (localClaim && !localClaim.ok) {
                 if (holdsLocal) releaseLocal();
+                if (ctx.exchangeFree) throw freeBusy(`People have used their share of our own model for now (${localClaim.why})`);
                 statFor(c.provider).skipped++;
                 tried.push({ provider: c.provider, skipped: 'local_budget' });
                 attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: localClaim.why });
@@ -3662,6 +3665,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (attemptsMade === 0 && excludedSkipped) {
             explain.reasons = [...(explain.reasons || []), 'every eligible offer already wrote for this request'];
             throw noOtherOffer({ tried, explain });
+        }
+        // Every offer was passed over because its price is not known whole (credits.js onRoute): nothing was asked or
+        // charged, and it is Balance that cannot pay here, not an outage (402; runs.js names a free model).
+        if (attempts.every((a) => a.status === 'skipped') && tried.some((t) => t && t.skipped === 'rate_unavailable')) {
+            explain.reasons = [...(explain.reasons || []), 'no offer on this route has a whole price'];
+            throw new AiError(402, 'billing.rate_unavailable', 'No model here has a whole price yet, so your Balance cannot pay for this', { tried, explain });
         }
         explain.reasons = [...(explain.reasons || []), 'no provider on this route could answer'];
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });

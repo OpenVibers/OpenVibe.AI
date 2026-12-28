@@ -198,6 +198,9 @@ function projectOf({ projectId = null, attribution = null } = {}) {
     return PROJECT_RE.test(id) ? id : null;
 }
 
+/** Billing could not be reached or used: the one sentence a person reads, never a path or an internal word. */
+const UNUSABLE = 'Balance cannot be used on this server right now';
+
 /** A Billing error -> the API's own error: 402 keeps its code, everything else fails closed as unavailable. */
 function billingError(status, body, what) {
     const detail = (body && (body.detail || body.title || body.message)) || `Billing ${what} failed`;
@@ -205,13 +208,16 @@ function billingError(status, body, what) {
     if (status === 402) return new AiError(402, 'billing.insufficient_funds', 'Not enough Vibes for this');
     if (status === 409) return new AiError(409, 'billing.conflict', String(detail).slice(0, 500));
     if (status === 422) return new AiError(422, 'billing.invalid_request', String(detail).slice(0, 500));
-    return new AiError(503, 'billing.unavailable', `Billing ${what} is unavailable (${status})`);
+    return new AiError(503, 'billing.unavailable', UNUSABLE);
 }
 
 function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalThis.fetch, timeoutMs = 5000 }) {
     const base = String(billingUrl || '').replace(/\/+$/, '');
     async function call(method, path, body, requestId) {
-        const token = await tokens.getToken({ audience });
+        let token;
+        // The token service may refuse AI the Billing scopes (12-28: 400 invalid_scope): that is Balance not usable here,
+        // said plainly (and a settle stays queued, 503), never a crash read as run.internal.
+        try { token = await tokens.getToken({ audience }); } catch { throw new AiError(503, 'billing.unavailable', UNUSABLE); }
         const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
         if (body !== undefined) headers['Content-Type'] = 'application/json';
         if (requestId) headers['X-OpenVibe-Request-Id'] = requestId;
@@ -219,7 +225,7 @@ function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalT
         try {
             res = await fetchImpl(`${base}${path}`, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(timeoutMs) });
         } catch (err) {
-            throw new AiError(503, 'billing.unavailable', `Billing is unreachable: ${(err && err.name === 'TimeoutError') ? 'timeout' : 'network error'}`);
+            throw new AiError(503, 'billing.unavailable', `${UNUSABLE} (${(err && err.name === 'TimeoutError') ? 'Billing did not answer in time' : 'Billing could not be reached'})`);
         }
         const json = await res.json().catch(() => null);
         if (!res.ok) throw billingError(res.status, json, path);
@@ -239,7 +245,7 @@ function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalT
  * One request's Balance session. Created by `begin()`; the run drives it:
  *
  *   onRoute(facts, meta)   before each provider attempt; returns { maxTokens } to clamp the attempt,
- *                          { skip: 'hold_not_extended' } to pass on that offer, or null (not a Balance offer)
+ *                          { skip: 'hold_not_extended' | 'rate_unavailable' } to pass on that offer, or null (not a Balance offer)
  *   observe(delta)         each streamed delta; extends the hold when the output nears it
  *   settle({...})          once, after the answer (or after the partial usage of an abort/failure)
  *   release()              once, when no token was produced at all
@@ -317,7 +323,9 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
         if (meta.paid === false) { if (s.holdId) s.retail = card || ZERO_RETAIL; return null; }
         if (!MANAGED_ACCESS.has(facts && facts.provider_access)) return null;     // BYOK/unverified: no managed offer
         const retail = card;
-        if (!retail) throw new AiError(503, 'billing.rate_unavailable', 'this route has no versioned retail rate card, so its credit cannot be held');
+        // A price nobody wrote down whole (no card): nobody can be charged for it, so the offer is passed over and the next one
+        // answers (12-28: an input-only price ended openvibe/economy, balanced and fast as 503 for every Exchange key).
+        if (!retail) return { skip: 'rate_unavailable' };
         const requested = Math.max(1, Math.trunc(Number(meta.maxTokens) || 1024));
         let plan;
         try {

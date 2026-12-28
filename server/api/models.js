@@ -72,27 +72,33 @@ const anthropicAlias = (alias) => ({
     features: emptyFeatures(),
 });
 
-/** The catalog list in one protocol. Flag off: today's single virtual model. */
-async function list({ registry, config, protocol }) {
+/**
+ * The catalog list in one protocol. Flag off: today's single virtual model. What can answer comes first (the aliases, then
+ * every model whose availability is `available`, as model-catalog offerSkip and the run read it), then the rest; with
+ * `onlyAvailable` (GET /v1/models?available=1) the rest is left out.
+ */
+async function list({ registry, config, protocol, env = process.env, onlyAvailable = false }) {
     const enabled = Boolean(config.modelCatalog && config.modelCatalog.enabled);
     if (!enabled) {
         if (protocol === 'anthropic') return { data: [{ type: 'model', id: LEGACY_MODEL, display_name: 'OpenVibe AI', created_at: LEGACY_CREATED_AT, features: emptyFeatures() }], has_more: false, first_id: LEGACY_MODEL, last_id: LEGACY_MODEL };
         return { object: 'list', data: [{ id: LEGACY_MODEL, object: 'model', created: LEGACY_CREATED, owned_by: 'openvibe', features: emptyFeatures() }] };
     }
     const aliases = modelCatalog.ALIASES.map((a) => (protocol === 'anthropic' ? anthropicAlias(a) : aliasEntry(a)));
-    const models = (await modelCatalog.entries({ registry })).map((x) => (protocol === 'anthropic' ? catalogAnthropic(x) : catalogOpenAi(x)));
-    const data = [...aliases, ...models];
+    const models = (await modelCatalog.entries({ registry, env })).map((x) => (protocol === 'anthropic' ? catalogAnthropic(x) : catalogOpenAi(x)));
+    const all = [...aliases, ...models];
+    const answers = all.filter((m) => m.availability === 'available');
+    const data = onlyAvailable ? answers : [...answers, ...all.filter((m) => m.availability !== 'available')];
     if (protocol === 'anthropic') return { data, has_more: false, first_id: data.length ? data[0].id : null, last_id: data.length ? data[data.length - 1].id : null };
     return { object: 'list', data };
 }
 
 /** One model (or dynamic alias) in one protocol; null when it does not exist. */
-async function find({ registry, config, protocol, id }) {
+async function find({ registry, config, protocol, id, env = process.env }) {
     const enabled = Boolean(config.modelCatalog && config.modelCatalog.enabled);
     if (!enabled) return null;
     const alias = modelCatalog.ALIASES.find((a) => a.id === id);
     if (alias) return protocol === 'anthropic' ? anthropicAlias(alias) : aliasEntry(alias);
-    const found = await modelCatalog.entries({ registry });
+    const found = await modelCatalog.entries({ registry, env });
     const x = found.find((m) => m.entry.id === id) || found.find((m) => `${m.entry.provider_key}/${m.entry.model_key}` === id);
     if (x) return protocol === 'anthropic' ? catalogAnthropic(x) : catalogOpenAi(x);
     // A model by its provider's own name ("deepseek-chat", "claude-sonnet-5-5"): the name the requests themselves accept
@@ -110,17 +116,18 @@ async function find({ registry, config, protocol, id }) {
 }
 
 /** Write a list response in the handler's protocol. */
-async function sendList(req, res, { registry, config, protocol }) {
-    const body = await list({ registry, config, protocol: protocol || (wantsAnthropic(req) ? 'anthropic' : 'openai') });
+async function sendList(req, res, { registry, config, protocol, env }) {
+    const onlyAvailable = /^(1|true)$/i.test(String((req.query && req.query.available) || ''));
+    const body = await list({ registry, config, env, onlyAvailable, protocol: protocol || (wantsAnthropic(req) ? 'anthropic' : 'openai') });
     res.json(body);
 }
 
 /** Write a single-model response, or the protocol's 404. */
-async function sendOne(req, res, { registry, config, protocol }) {
+async function sendOne(req, res, { registry, config, protocol, env }) {
     const proto = protocol || (wantsAnthropic(req) ? 'anthropic' : 'openai');
     let id = req.params && req.params[0] != null ? String(req.params[0]) : '';
     try { id = decodeURIComponent(id); } catch { /* keep the raw id */ }
-    const body = await find({ registry, config, protocol: proto, id });
+    const body = await find({ registry, config, protocol: proto, id, env });
     if (!body) {
         if (proto === 'anthropic') return res.status(404).json({ type: 'error', error: { type: 'not_found_error', message: `no model ${id}`, code: 'ai.model_not_found' } });
         return res.status(404).json({ error: { message: `no model ${id}`, type: 'invalid_request_error', code: 'ai.model_not_found', param: null } });
@@ -134,6 +141,82 @@ function sendError(res, protocol, status, message, code) {
     return res.status(status).json({ error: { message: String(message || 'error').slice(0, 1000), type: status >= 500 ? 'api_error' : 'invalid_request_error', code: code || null, param: null } });
 }
 
+/** The codes a pin or a run answers when the model asked for cannot answer here. */
+const isModelRefusal = (code) => code === 'ai.model_not_found' || code === 'ai.model_unavailable';
+
+/**
+ * Before a run: can the model asked for answer here? null when it can (or an alias: the router decides), else
+ * { code, explain }. The same reading as the list and the run: model-catalog select, then offerSkip on every offer, so
+ * a stream is refused with its 404 before it opens. The resale gate and live health stay with the run.
+ */
+async function refusalOf({ registry, model, env = process.env }) {
+    const asked = String(model || '').trim();
+    if (!asked || modelCatalog.ALIASES.some((a) => a.id === asked)) return null;
+    let selection;
+    try { selection = await modelCatalog.select({ registry, model: asked, route: null }); } catch (err) {
+        if (err && isModelRefusal(err.code)) return { code: err.code, explain: null };
+        throw err;
+    }
+    if (!selection || selection.kind !== 'exact') return null;
+    const candidates = selection.offers.map((o) => ({ provider: o.provider, model: o.model, excluded_reason: modelCatalog.offerSkip(o.providerRecord, o.row, env) }));
+    return candidates.every((c) => c.excluded_reason) ? { code: 'ai.model_unavailable', explain: { objective: 'exact', candidates } } : null;
+}
+
+/**
+ * Does the run try a person's own saved keys first (L36 Y1)? Then the run decides, as before, and no 404 is given
+ * ahead of it. The person is the run's (server/runs.js runPerson): a person's own token, a run token's on_behalf_of claim
+ * (Codes C3: the run puts it in the body), or the body's on_behalf_of; an app's run is its project's and never uses one.
+ * An unreadable answer counts as yes: the run's own refusal is still the 404 below.
+ */
+async function ownKeysMayAnswer({ credentials, req, body }) {
+    const p = (req && req.principal) || {};
+    if (p.kind === 'app') return false;
+    const named = body && body.on_behalf_of && body.on_behalf_of.type === 'user' ? body.on_behalf_of.id : null;
+    const people = [p.kind === 'user' && p.subject ? p.subject.id : null, named, typeof p.onBehalfOf === 'string' ? p.onBehalfOf : null].filter(Boolean);
+    if (!people.length || !credentials || typeof credentials.hasSelf !== 'function') return false;
+    for (const id of new Set(people)) {
+        try { if (await credentials.hasSelf(id)) return true; } catch { return true; }
+    }
+    return false;
+}
+
+/**
+ * Is this the same request again (its idempotency key already names a run of this requester, server/runs.js)? Then the
+ * run's stored answer is the answer, whatever changed since: a retry after a timeout gets the answer it paid for, never
+ * a 404 because a key was withdrawn in between. An unreadable answer counts as yes: the run decides.
+ */
+async function replaysRun({ db, req, body }) {
+    const idem = body && body.idempotency_key != null ? String(body.idempotency_key) : null;
+    const requester = req && req.principal && req.principal.subject;
+    if (!idem || !db || !requester) return false;
+    try {
+        return Boolean(await db.prepare('SELECT 1 AS x FROM runs WHERE requester_type = ? AND requester_id = ? AND idempotency_key = ?').get(String(requester.type), String(requester.id), idem));
+    } catch { return true; }
+}
+
+/** Does the run decide for itself, so no 404 is given ahead of it? A person's own keys, or a replay. */
+async function runDecides({ credentials, db, req, body }) {
+    return (await replaysRun({ db, req, body })) || (await ownKeysMayAnswer({ credentials, req, body }));
+}
+
+/**
+ * 404 model_not_found in the protocol's own shape, for a model nobody has (ai.model_not_found) or one that cannot answer
+ * here (ai.model_unavailable): one plain sentence, the OpenVibe code in `reason` and the router's explain in `explain`,
+ * never inside the sentence. Until 12-28 chat and messages answered 400 with the explain's JSON in the message, and
+ * embeddings 503.
+ */
+function modelRefusalSentence(model, code) {
+    const name = String(model || '').trim().slice(0, 200);
+    const what = name ? `The model ${name}` : 'That model';
+    return `${code === 'ai.model_not_found' ? `${what} does not exist here` : `${what} cannot answer here right now`}; GET /v1/models?available=1 lists the models that answer.`;
+}
+function sendModelNotFound(res, protocol, { model, code, explain = null }) {
+    const message = modelRefusalSentence(model, code);
+    const fields = { reason: code || 'ai.model_not_found', ...(explain && typeof explain === 'object' ? { explain } : {}) };
+    if (protocol === 'anthropic') return res.status(404).json({ type: 'error', error: { type: 'not_found_error', message, code: 'model_not_found', ...fields } });
+    return res.status(404).json({ error: { message, type: 'invalid_request_error', code: 'model_not_found', param: 'model', ...fields } });
+}
+
 /**
  * The `openvibe` disclosure of a finished run (D3), only while the catalog flag is on. Null with the flag off: no
  * field or SSE comment is added, exactly as before.
@@ -143,4 +226,4 @@ async function disclosureOf({ registry, config, run }) {
     return modelCatalog.disclosureOf({ registry, run });
 }
 
-module.exports = { wantsAnthropic, list, find, sendList, sendOne, sendError, disclosureOf, LEGACY_MODEL };
+module.exports = { wantsAnthropic, list, find, sendList, sendOne, sendError, isModelRefusal, refusalOf, ownKeysMayAnswer, replaysRun, runDecides, modelRefusalSentence, sendModelNotFound, disclosureOf, LEGACY_MODEL };

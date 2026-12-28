@@ -25,7 +25,7 @@
  * route disclosure joins x_openvibe (D3').
  */
 const { createHash } = require('node:crypto');
-const { AiError } = require('../util');
+const { AiError, providerSecret } = require('../util');
 
 const ACCESS = ['OWN_DEPLOYMENT', 'AUTHORIZED_WHOLESALE', 'CUSTOMER_BYOK', 'RESTRICTED', 'UNVERIFIED'];
 const MANAGED_ACCESS = ['OWN_DEPLOYMENT', 'AUTHORIZED_WHOLESALE'];
@@ -211,9 +211,32 @@ function modalitiesOf(row) {
     return [...seen];
 }
 
-function availabilityOf(row, provider) {
+/**
+ * Prepaid capacity that runs with no authority credential in secret_ref: a free server, or a pooled subscription whose
+ * credential is held outside the provider record. A byok key is the caller's own, so a pool record for it still needs one.
+ */
+function credentialNotRequired(p) {
+    const profile = (p && p.billing_profile) || 'metered';
+    return profile === 'free' || (profile === 'subscription' && (p.secret_ref == null || p.secret_ref === ''));
+}
+/** Does the network hold a key this provider answers with (or need none)? */
+const hasCredential = (p, env = process.env) => Boolean(p) && (p.auth_mode === 'none' || credentialNotRequired(p) || Boolean(providerSecret(p, env)));
+/**
+ * Why an offer cannot answer, read off its records alone; null when it can. The one place both the model list
+ * (availabilityOf) and the run (the pool's recordSkipReason) decide it: until 12-28 the list called every active
+ * anthropic/* model available while the run skipped each one for want of a key and answered ai.model_unavailable.
+ */
+function offerSkip(provider, row, env = process.env) {
+    if (!provider || provider.status !== 'active') return 'disabled';
+    if (row && row.metadata && row.metadata.missing_since) return 'model_gone';
+    if (row && row.status !== 'active') return 'model_disabled';
+    if (!hasCredential(provider, env)) return 'no_credentials';
+    return null;
+}
+
+function availabilityOf(row, provider, env = process.env) {
     if (row && row.metadata && row.metadata.missing_since) return 'deprecated';
-    if (!row || row.status !== 'active' || !provider || provider.status !== 'active') return 'unavailable';
+    if (!row || offerSkip(provider, row, env)) return 'unavailable';
     // Managed routing (every API caller: an Exchange key, an app, a person paying from their allowance) runs only on
     // offers the network may resell (OWN_DEPLOYMENT, AUTHORIZED_WHOLESALE). A model listed as available from an
     // UNVERIFIED provider answered 404 ai.model_not_found when asked for (12-07: 867 listed, 2 answered).
@@ -265,7 +288,7 @@ function effectiveCost(row, provider) {
 }
 
 /** One registry model as an ai.model@1 catalog entry. Legacy fields stay for readers of the old shape. */
-function entryOf(row, provider) {
+function entryOf(row, provider, env = process.env) {
     const meta = (row && row.metadata) || {};
     const artifact = artifactOf(row, provider);
     const cost = effectiveCost(row, provider);
@@ -289,7 +312,7 @@ function entryOf(row, provider) {
         features: featuresOf(row, provider),
         created_at: row.created_at || null,
         updated_at: row.updated_at || null,
-        availability: availabilityOf(row, provider),
+        availability: availabilityOf(row, provider, env),
         capabilities: { tools: Boolean(row.supports.tools), json: Boolean(row.supports.json), vision: Boolean(row.supports.vision), stream: Boolean(row.supports.streaming) },
         modalities: modalitiesOf(row),
     };
@@ -309,14 +332,38 @@ function entryOf(row, provider) {
     return out;
 }
 
-/** Every non-synthetic registry model as a catalog entry, with its provider record. */
-async function entries({ registry }) {
+/**
+ * The chat model our own node serves for everyone at price 0 (free-chat.js ownFree: `local`, `local2`) when the registry
+ * has no row for it: the seed writes none, so until 12-28 the list had only `local`'s embedding model and an Exchange key
+ * asking for the chat model by its id got a 404. Its price is 0, written down whole; nothing else is claimed for it.
+ */
+const ownFreeRow = (p) => ({ provider_key: p.key, model_key: p.default_model, display_name: p.default_model, type: 'chat', status: 'active',
+    context_window: null, max_output: null, cost: { in_per_mtok: 0, out_per_mtok: 0 }, supports: {}, metadata: { own_free: true },
+    created_at: p.created_at || null, updated_at: p.updated_at || null });
+
+/**
+ * The registry's model rows as the catalog and the run read them, with its providers: plus each own node's chat model that has
+ * no row (ownFreeRow), and an own node's chat price as 0 where its row left it out.
+ */
+async function catalogRows(registry) {
+    const { ownFree } = require('./free-chat');
     const providers = new Map((await registry.listProviders()).map((p) => [p.key, p]));
+    const listed = await registry.listModels();
+    const rows = listed.map((row) => (ownFree(providers.get(row.provider_key)) && kindOf(row) === 'chat'
+        ? { ...row, cost: { ...row.cost, in_per_mtok: row.cost?.in_per_mtok ?? 0, out_per_mtok: row.cost?.out_per_mtok ?? 0 } } : row));
+    for (const p of providers.values())
+        if (ownFree(p) && p.default_model && !listed.some((r) => r.provider_key === p.key && r.model_key === p.default_model)) rows.push(ownFreeRow(p));
+    return { providers, rows };
+}
+
+/** Every non-synthetic registry model as a catalog entry, with its provider record. env is where its keys resolve. */
+async function entries({ registry, env = process.env }) {
+    const { providers, rows } = await catalogRows(registry);
     const out = [];
-    for (const row of await registry.listModels()) {
+    for (const row of rows) {
         const provider = providers.get(row.provider_key);
         if (!provider || provider.kind === 'stub' || (provider.metadata && provider.metadata.synthetic)) continue;
-        out.push({ row, provider, entry: entryOf(row, provider) });
+        out.push({ row, provider, entry: entryOf(row, provider, env) });
     }
     return out;
 }
@@ -417,5 +464,6 @@ const isPrivateAlias = (model) => typeof model === 'string' && model.trim().toLo
 
 module.exports = { markupOf,
     ACCESS, MANAGED_ACCESS, ALIASES, EXACT_ID, FEATURE_KEYS, isPrivateAlias,
+    credentialNotRequired, hasCredential, offerSkip, availabilityOf, catalogRows,
     accessOf, managedAccessAllowed, managedCatalogOfferAllowed, perModelAccess, accessEvidenceOf, offerAccessOf, managedOfferAllowed, accessReason, artifactOf, entryOf, entries, exactOffers, select, facts, disclosureOf, retailRate, kindOf, featuresOf,
 };

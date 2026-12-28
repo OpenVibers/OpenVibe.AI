@@ -99,10 +99,7 @@ function routingPreview({ auth, registry, pool, config = {}, presets = null, db 
                                     'Grounding is not part of a routing preview',
                             },
                         });
-                const providers = new Map(
-                    (await registry.listProviders()).map((p) => [p.key, p]),
-                );
-                const rows = await registry.listModels();
+                const { providers, rows } = await modelCatalog.catalogRows(registry);
                 // Each requested model is a fallback group, as the engine builds it (selectedRoute): the same offers an
                 // outside caller's chat run may dispatch to (eligibleOffers), never the stub.
                 // A first-party service's run is OpenVibe's own use, not resale: dispatch admits it to offers an outside
