@@ -703,7 +703,7 @@ route('get', '/deep-dives/{id}/state', {
 });
 route('post', '/deep-dives/{id}/sites', {
     operationId: 'setDeepDiveSites', summary: 'Add or drop sites before Capture, or start it', tags: ['deep-dives'], security: SERVICE,
-    description: 'ai.run.create. Allowed while the deep dive is choosing sites (Quick goes on by itself). Any call records the person\'s decision, so Capture starts.',
+    description: 'ai.run.create. Allowed while the deep dive is choosing sites (Quick goes on by itself). Any call records the person\'s decision, so Capture starts. 409 once the run has ended or the sites were already chosen; 422 when the list would hold more sites than the run captures (site_limit): drop one for each site you add.',
     parameters: [path('id', str({ pattern: '^run_' }))],
     requestBody: body({ type: 'object', properties: { add: arrayOf(str({ format: 'uri' })), drop: arrayOf(str()), start: { type: 'boolean' } } }),
     responses: { 200: json('Updated', { type: 'object', required: ['deep_dive'], properties: { deep_dive: deepDive } }), ...errors() },
@@ -1359,7 +1359,7 @@ const uiLayoutSuggestion = {
 };
 route('post', '/ui/layout/suggest', {
     operationId: 'suggestUiLayout', summary: 'Turn words into a checked arrangement of one surface', tags: ['ui'], security: SERVICE,
-    description: 'ai.layout.suggest: a first-party service sends a ui.surface@1 catalog, the ui.layout@1 shown now (or null), the person\'s words (1-500 characters) and the device class. Answers ui.layout-suggestion@1: a layout openvibe-sdk/ui-layout accepted, with a one-sentence summary and reasons, or ok false with the validator\'s plain reasons. If the first answer is refused, the task makes ONE more run with those reasons, then says honestly that it could not. The layout is never applied; the caller previews it. X-OV-Subject names the person the run belongs to, so their own AI limits, preferences and cache scope apply.',
+    description: 'ai.layout.suggest: a first-party service sends a ui.surface@1 catalog, the ui.layout@1 shown now (or null), the person\'s words (1-500 characters) and the device class. Answers ui.layout-suggestion@1: a layout openvibe-sdk/ui-layout accepted, with a one-sentence summary and reasons, or ok false with the validator\'s plain reasons. If the first answer is refused, the task makes ONE more run with those reasons, then says honestly that it could not. A model that has not answered when the wait ends is stopped and the answer is 503 layout.suggest_slow with Retry-After: no second run. The layout is never applied; the caller previews it. X-OV-Subject names the person the run belongs to, so their own AI limits, preferences and cache scope apply.',
     parameters: [{ name: 'X-OV-Subject', in: 'header', required: false, schema: str({ pattern: '^usr_[0-9A-HJKMNP-TV-Z]{26}$' }), description: 'The person the arrangement is for' }],
     requestBody: body({
         type: 'object', additionalProperties: false, required: ['catalog', 'layout', 'words', 'device'],
