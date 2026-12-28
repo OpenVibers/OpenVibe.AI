@@ -197,6 +197,59 @@ t.test('every call the OpenAI-format adapter makes for a held gateway carries it
     assert.strictEqual(sent.at(-1).body.provider, undefined);
 });
 
+t.test('an audio upload is refused only for routing it would have to enforce, not for a preference', async () => {
+    const uploads = [];
+    const fetchImpl = async (url) => {
+        uploads.push(String(url));
+        return new Response(JSON.stringify({ text: 'heard', segments: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    const audio = require('path').join(require('os').tmpdir(), `gw-privacy-pref-${process.pid}.wav`);
+    require('fs').writeFileSync(audio, Buffer.alloc(64));
+    const adapter = (routing) => createOpenAiProvider({ key: 'd', kind: 'openai', base_url: 'https://api.example.com/v1',
+        capabilities: ['transcribe'], metadata: { routing } }, { apiKey: 'k', fetchImpl });
+    try {
+        // A direct provider whose routing only prefers (sort, latency, throughput, quantization, order with fallbacks).
+        for (const routing of [{ sort: 'price' }, { preferred_max_latency: 2 }, { quantizations: ['fp8'] }, { order: ['a'], allow_fallbacks: true }, { zdr: false }]) {
+            const before = uploads.length;
+            const out = await adapter(routing).transcribe({ model: 'whisper', filePath: audio, timeoutMs: 5000 });
+            assert.strictEqual(out.text, 'heard', JSON.stringify(routing));
+            assert.strictEqual(uploads.length - before, 1, `${JSON.stringify(routing)}: the recording was sent once`);
+        }
+        // Routing that binds who sees the recording or what it costs: never sent without it.
+        for (const routing of [{ zdr: true }, { data_collection: 'deny' }, { sort: 'price', ...HELD }, { only: ['a'] }, { ignore: ['b'] }, { allow_fallbacks: false }, { max_price: { prompt: 1 } }]) {
+            const before = uploads.length;
+            await assert.rejects(adapter(routing).transcribe({ model: 'whisper', filePath: audio, timeoutMs: 5000 }), (e) => e.code === 'provider.unsupported', JSON.stringify(routing));
+            assert.strictEqual(uploads.length - before, 0, `${JSON.stringify(routing)}: nothing uploaded`);
+        }
+    } finally { require('fs').rmSync(audio, { force: true }); }
+});
+
+t.test('options.private on a native run keeps the prompt from a retaining offer, whatever data_policy says beside it', async () => {
+    const run = async (options, tag) => {
+        const r = await request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: service, body: {
+            workflow: 'ai.complete', prefer: { provider: 'opengw' }, options: { cache: false, ...options },
+            input: { messages: [{ role: 'user', content: `a secret ${tag}` }] } } });
+        return r;
+    };
+    // Without the flag, the run goes where it is asked: the unheld gateway (so the check below can fail).
+    let before = calls('opengw');
+    const plain = await run({}, 'plain');
+    assert.strictEqual(plain.status, 201, plain.text);
+    assert.strictEqual(plain.body.run.status, 'succeeded', JSON.stringify(plain.body.run).slice(0, 600));
+    assert.strictEqual(calls('opengw') - before, 1, 'the control run reached the unheld gateway');
+    for (const [options, tag] of [[{ private: true }, 'flag'], [{ private: true, data_policy: 'anonymized' }, 'loosened']]) {
+        before = calls('opengw');
+        const r = await run(options, tag);
+        assert.strictEqual(r.status, 201, r.text);
+        const got = r.body.run;
+        assert.strictEqual(calls('opengw') - before, 0, `${tag}: the unheld gateway never saw the private prompt`);
+        if (got.status === 'succeeded') assert.strictEqual(got.explain.privacy.label, 'private', `${tag}: ${JSON.stringify(got.explain).slice(0, 600)}`);
+        assert.ok(!String(got.explain && got.explain.selected || '').startsWith('opengw/'), `${tag}: ${JSON.stringify(got.explain).slice(0, 600)}`);
+    }
+    const bad = await run({ private: 'yes' }, 'bad');
+    assert.strictEqual(bad.status, 422, bad.text);
+});
+
 t.test('a person\'s own key stored with a gateway\'s endpoint is never private by the house record of its name', async () => {
     // The house record of the name the key was stored under declares private (zero retention, no training).
     const house = await request(h.base, 'GET', '/api/v1/providers/openai', { tok: service });

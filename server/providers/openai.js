@@ -88,6 +88,19 @@ function providerRouting(routing) {
     return Object.keys(out).length ? out : null;
 }
 
+/**
+ * The routing settings a call must carry or not be made: what keeps a prompt from an upstream (zdr, data_collection
+ * deny, only, ignore, no fallbacks past the order) and what caps its price (max_price). The rest (sort, order with
+ * fallbacks, quantizations, latency and throughput, require_parameters, distillable text) is a preference.
+ */
+function bindingRouting(routing) {
+    if (!routing) return false;
+    const listed = (v) => Array.isArray(v) ? v.length > 0 : v != null && v !== '';
+    return routing.zdr === true || String(routing.data_collection || '').toLowerCase() === 'deny'
+        || listed(routing.only) || listed(routing.ignore) || routing.allow_fallbacks === false
+        || (routing.max_price != null && !(typeof routing.max_price === 'object' && !Array.isArray(routing.max_price) && !Object.keys(routing.max_price).length));
+}
+
 /** The most a capped attempt may write, thinking included (req.hardMaxTokens, set by the pool from a spend cap), or null. */
 function hardLimit(req) { const n = Number(req && req.hardMaxTokens); return Number.isSafeInteger(n) && n >= 1 ? n : null; }
 
@@ -239,9 +252,11 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     async function transcribe(req) {
         if (!req.filePath || !fs.existsSync(req.filePath)) throw new ProviderError('transcription audio file missing', { code: 'provider.input' });
         if (!req.model) throw new ProviderError('transcription model is not configured', { code: 'provider.model' });
-        // An audio upload has no place for the provider's routing: a gateway that promised it (zdr, deny) is not sent
-        // the recording without it. The router moves on to the next offer.
-        if (recordRouting) throw new ProviderError('the provider\'s routing cannot go with an audio upload', { code: 'provider.unsupported' });
+        // An audio upload has no place for the provider's routing. A record whose routing binds who may see the
+        // recording or what it may cost (bindingRouting: zdr, deny, only, ignore, no fallbacks, a price ceiling) is not
+        // sent it without that; the router moves on to the next offer. A preference alone (sort, latency, throughput,
+        // quantization) is not a promise, so a provider with only that still transcribes, as before.
+        if (bindingRouting(recordRouting)) throw new ProviderError('the provider\'s routing cannot go with an audio upload', { code: 'provider.unsupported' });
         const form = new FormData();
         form.append('file', new Blob([fs.readFileSync(req.filePath)], { type: 'audio/wav' }), path.basename(req.filePath));
         form.append('model', req.model);

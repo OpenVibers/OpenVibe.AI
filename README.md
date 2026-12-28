@@ -416,8 +416,11 @@ and to the next one when the first fails, so its own declared policy is not thei
 record's `metadata.routing` holds `{ zdr: true, data_collection: 'deny' }`, which goes with every call and no offer
 can turn off; otherwise its label is anonymized with retention and training unknown. Only the OpenAI-format adapter
 (kind `openai`) sends that routing, on chat, completions, embeddings and pictures alike, and refuses an audio upload,
-which has no place for it; a gateway of another kind holds nothing. The same rule decides the private preset, private
-data (`options.private`), a compat `provider.zdr` / `data_collection` request and the "prefer no-train" order. An
+which has no place for it, when the routing binds who sees the recording or its price (`zdr`, `data_collection: 'deny'`,
+`only`, `ignore`, `allow_fallbacks: false`, `max_price`); a preference alone (`sort`, latency, throughput, quantization)
+still transcribes. A gateway of another kind holds nothing. The same rule decides the private preset, private
+data (`options.private: true` on a run, the same as `data_policy: 'private'` and never loosened by a `data_policy`
+beside it), a compat `provider.zdr` / `data_collection` request and the "prefer no-train" order. An
 answer on a person's own gateway key, by its provider's name or by the endpoint they stored, is never private by the
 house record: that call carries none of its routing, whether they named the key or it was one of their own keys tried
 first, and the receipt reads the key that answered, not one that failed before it. A request for private data (a

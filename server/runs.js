@@ -643,6 +643,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             presetPolicy = require('./exchange/presets').withCallerDataPolicy(presetPolicy, askedDataPolicy, { keyDefault });
             presetName = presetName || `caller data policy: ${presetPolicy.data_policy}`;
         }
+        // `options.private: true` is the same ask as data_policy 'private' (README, Privacy labels), the strictest one, so
+        // no data_policy beside it loosens it. It was read nowhere on a native run before routing, and a retaining offer
+        // answered it. Anything but a boolean is refused rather than read as "not private".
+        if (options.private != null && typeof options.private !== 'boolean') throw new AiError(422, 'input.invalid', 'options.private must be true or false');
+        if (options.private === true && !(presetPolicy && presetPolicy.data_policy === 'private')) {
+            presetPolicy = require('./exchange/presets').withCallerDataPolicy(presetPolicy, 'private');
+            presetName = presetName || 'caller data policy: private';
+        }
         if (presetPolicy && typeof presetPolicy.community === 'boolean') communityOptIn = presetPolicy.community;
         if (projectProvider) {
             if (!app) throw new AiError(403, 'capability.denied', 'only a developer app names its project\'s own provider');
