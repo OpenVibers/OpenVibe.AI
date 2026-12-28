@@ -846,6 +846,9 @@ function compatExtra({ runs, auth, config, log }) {
         if (!created.created) res.set('x-openvibe-replayed', '1');
         const run = await runs.wait(created, Math.max(config.runs.maxWaitMs, 120000));
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);
+        // A model nobody has, or that cannot answer here, is the chat route's 404 model_not_found (it was a 503 until 12-28).
+        const models = require('./models');
+        if (models.isModelRefusal(run.error?.code)) return models.sendModelNotFound(res, 'openai', { model: b.model, code: run.error.code, explain: run.explain });
         if (!['succeeded', 'cached'].includes(run.status)) throw new AiError(503, run.error?.code || 'run.failed', run.error?.detail || 'Embedding unavailable');
         res.json({ id: run.id, object: 'list', model: run.provenance.model,
             data: run.output.vectors.map((embedding, index) => ({ object: 'embedding', index, embedding })),

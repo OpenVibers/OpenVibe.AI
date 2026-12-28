@@ -650,7 +650,9 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
     // namespace keeps the model credential contracts and model routing unchanged.
     function searchProvider(engine) {
         const { adapters, credentialId } = require('./search');
-        const a = adapters.find(a => a.id === engine && a.byok);
+        // A run asks by the shared key's name (searchapi-images asks for `searchapi`): until 12-28 that name matched no
+        // engine, and every person's picture search answered 404 "Unknown search engine" before any engine ran.
+        const a = adapters.find(a => a.byok && (a.id === engine || credentialId(a) === engine));
         if (!a) throw new AiError(404, 'credential.not_found', 'Unknown search engine');
         return 'search-' + credentialId(a);
     }
