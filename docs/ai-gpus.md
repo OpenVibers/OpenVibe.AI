@@ -137,6 +137,10 @@ The Exchange's product line 6, "your own endpoint", is the same provisioner with
 - the reconciler starts it on the cheapest offer that fits, exactly like the shared models, and **never
   registers it as an offer**: the router and the catalogue never see it, and the GPU is reached only
   through AI's proxy at `/api/v1/own-endpoints/:id/v1` with the owner's own Network user token;
+- the rented GPU asks for a key too: its llama-server starts with `--api-key`, a key of its own per rent made
+  from the rent's id and `AI_CREDENTIALS_KEY` (never stored, the same after a restart), and AI sends it on the
+  health check and on every request it forwards. The person's token never reaches the GPU, and the key is never
+  shown to anyone;
 - the person's Balance pays for it. Before the marketplace is called, a Billing hold is taken for the
   worst case the rent may cost (the reservation); when it stops, the exact seconds are settled:
   `usage.input_tokens` carries the milliseconds, `retail.version` is `gpu-second@1`, and the per-request
@@ -149,12 +153,13 @@ The Exchange's product line 6, "your own endpoint", is the same provisioner with
 - the owner's monthly cap is checked before the hold: a new start that would pass it is refused with a
   plain reason and nothing is rented.
 
-The feature is off while **any** of the three is missing, and the public
+The feature is off while **any** of the four is missing, and the public
 `GET /api/v1/exchange/endpoints` answers the plain reason the Exchange page shows:
 
 1. `ai.gpus` `vast.key` or `runpod.key` (the owner's GPU provider key),
 2. `ai.gpus` `monthly_cap` (the monthly reservation cap), plus `costs_bounded=true` and an explicit `extra_hourly_nano`,
-3. Balance billing (`AI_CREDITS` and Billing), because an endpoint is paid for per second.
+3. Balance billing (`AI_CREDITS` and Billing), because an endpoint is paid for per second,
+4. `AI_CREDENTIALS_KEY`, because each rent's own key is made from it.
 
 The status also carries `markup_percent`, OpenVibe's margin on the GPU's cost (`ai.gpus` `markup_percent`), never
 shown above the `ai.gpu` margin in Billing's price book (the book in force, or the last one read when Billing fails;

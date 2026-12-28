@@ -104,16 +104,18 @@ async function fakeBilling({ balance = 10_000_000_000n } = {}) {
 function marketplace(billing) {
     const api = createGpuFetch();
     const chat = [];
+    const health = [];
     const fetchImpl = async (url, opts = {}) => {
         const u = String(url);
         if (billing && u.startsWith(billing.url)) return globalThis.fetch(u, opts);
+        if (u.includes('/v1/models')) health.push({ url: u, headers: { ...(opts.headers || {}) } });
         if (u.includes('/v1/chat/completions')) {
-            chat.push({ url: u, body: JSON.parse(opts.body || '{}') });
+            chat.push({ url: u, body: JSON.parse(opts.body || '{}'), headers: { ...(opts.headers || {}) } });
             return new Response(JSON.stringify({ id: 'chatcmpl-own', object: 'chat.completion', model: 'own-model', choices: [{ index: 0, message: { role: 'assistant', content: 'from your GPU' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
         }
         return api.fetchImpl(u, opts);
     };
-    return { api, chat, fetchImpl };
+    return { api, chat, health, fetchImpl };
 }
 
 async function setGpus(h, { key = 'vast-test-key', cap = '50000000000', idle = null } = {}) {
@@ -124,7 +126,9 @@ async function setGpus(h, { key = 'vast-test-key', cap = '50000000000', idle = n
     if (key) await store.setSecret('vast.key', key, { actor: OWNER, reason: 'the test' });
 }
 
-const billingEnv = (billing) => ({ AI_CREDITS: '1', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url, OV_OAUTH_CLIENT_SECRET: 'test-secret' });
+// The server key each private rent's own key is made from (server/gpu/provisioner.js rentKey).
+const CREDENTIALS_KEY = 'ab'.repeat(32);
+const billingEnv = (billing) => ({ AI_CREDITS: '1', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url, OV_OAUTH_CLIENT_SECRET: 'test-secret', AI_CREDENTIALS_KEY: CREDENTIALS_KEY });
 
 let now = T0;
 let plainH = null;
@@ -476,6 +480,76 @@ t.test('a person starts a private endpoint: the hold is taken first, the rent is
         assert.ok(BigInt(settled.charge_nano_usd) > 0n);
         const spend = await h.gpus.moneySummary();
         assert.ok(spend.committed_nano <= spend.cap_nano, 'inside the owner cap');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('a private rent asks for a key of its own: the GPU starts with it, and only AI sends it', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await setGpus(h);
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        assert.strictEqual(created.status, 201, created.text);
+        const ep = created.body.endpoint;
+        await h.ownEndpoints.tick();
+        assert.strictEqual(m.api.calls.create.length, 1, 'the instance was rented');
+        const inst = await h.db.prepare('SELECT * FROM gpu_instances WHERE own_endpoint_id = ?').get(ep.id);
+        const key = h.gpus.rentKey(inst);
+        assert.match(String(key), /^[A-Za-z0-9_-]{43}$/, 'a key of its own');
+        const args = String(m.api.calls.create[0].body.args);
+        assert.ok(args.endsWith(' --api-key ' + key), 'the GPU\'s llama-server asks for that key: ' + args);
+        assert.notStrictEqual(h.gpus.rentKey({ ...inst, id: inst.id + 'x' }), key, 'another rent has another key');
+        assert.strictEqual(h.gpus.rentKey({ ...inst, own_endpoint_id: null }), null, 'a shared offer is unchanged');
+
+        // the health check sends the key, and it comes up
+        now += 60_000;
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).status, 'running');
+        assert.ok(m.health.length >= 1);
+        assert.ok(m.health.every((c) => c.headers.Authorization === 'Bearer ' + key), 'every health check sends the key');
+
+        // the owner's call reaches the GPU with the rent's key, never with the person's token
+        const tok = userToken();
+        const proxied = await request(h.base, 'POST', `/api/v1/own-endpoints/${ep.id}/v1/chat/completions`, { tok, body: { model: ep.id, messages: [{ role: 'user', content: 'hello' }] } });
+        assert.strictEqual(proxied.status, 200, proxied.text);
+        assert.strictEqual(m.chat.length, 1);
+        assert.strictEqual(m.chat[0].headers.Authorization, 'Bearer ' + key);
+        assert.ok(!JSON.stringify(m.chat[0]).includes(tok), 'the person\'s token stays with AI');
+        // the key is AI's alone: the person's own view of the endpoint never carries it
+        const mine = await request(h.base, 'GET', `/api/v1/own-endpoints/${ep.id}`, { tok });
+        assert.strictEqual(mine.status, 200, mine.text);
+        assert.ok(!mine.text.includes(key), 'the endpoint view does not show the key');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('without the server key a private endpoint is off, with a plain reason; nothing is held or rented', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const env = billingEnv(billing);
+    delete env.AI_CREDENTIALS_KEY;
+    const h = await boot({ clock: { now: () => now }, fetchImpl: m.fetchImpl, env });
+    try {
+        await setGpus(h);
+        const st = await h.ownEndpoints.status();
+        assert.strictEqual(st.enabled, false);
+        assert.match(st.reason, /AI_CREDENTIALS_KEY/);
+        const r = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        assert.strictEqual(r.status, 409, r.text);
+        // A start asked for directly (a row made before the key went away) is refused before the search and the hold.
+        let held = 0;
+        const res = await h.gpus.launchSpec(h.ownEndpoints.specFor({ id: 'oep_' + 'A'.repeat(26), source: 'catalog', catalog_key: 'deepseek-r1-32b' }), {
+            ownEndpointId: 'oep_' + 'A'.repeat(26), beforeCreate: async () => { held += 1; },
+        });
+        assert.strictEqual(res.ok, false);
+        assert.strictEqual(res.code, 'gpu.no_rent_key');
+        assert.strictEqual(held, 0, 'no hold was taken');
+        assert.strictEqual(m.api.calls.search, 0, 'no offer was searched');
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
+        // A shared offer needs no rent key: the owner's catalog launch still rents.
+        const shared = await h.gpus.launch('deepseek-r1-32b');
+        assert.strictEqual(shared.ok, true, shared.reason);
+        assert.ok(!String(m.api.calls.create[0].body.args).includes('--api-key'), 'a shared offer is started as before');
     } finally { await h.stop(); await billing.close(); }
 });
 
