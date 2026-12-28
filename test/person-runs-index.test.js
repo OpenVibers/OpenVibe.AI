@@ -1,6 +1,6 @@
 'use strict';
 /**
- * A person's runs are read by their id through an index (migrations/0130_runs_person_index.sql), never by reading
+ * A person's runs are read by their id through an index (migrations/0132_runs_person_index.sql), never by reading
  * the whole runs table:
  *   - the Action Center list (runs.listOnBehalfOf, GET /api/v1/actions?subject=usr_…);
  *   - both queries of the usage summary (user-modules summarize, run by scan() and refresh());
@@ -56,6 +56,17 @@ function makeModules(puts) {
     };
     return createUserModules({ db: h.db, config: { networkInternalUrl: 'http://network.test' }, env: { OV_OAUTH_CLIENT_SECRET: 'x'.repeat(40) }, fetchImpl, log: {} });
 }
+
+t.test('the person index migration has a number of its own (the SDK refuses two migrations with one number)', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const files = fs.readdirSync(path.join(__dirname, '..', 'migrations')).filter((f) => f.endsWith('.sql'));
+    const mine = files.filter((f) => /^\d{4,}_runs_person_index\.sql$/.test(f));
+    assert.strictEqual(mine.length, 1, 'exactly one runs_person_index migration');
+    const id = mine[0].split('_')[0];
+    const same = files.filter((f) => f.split('_')[0] === id);
+    assert.deepStrictEqual(same, mine, `migration number ${id} is also taken by ${same.filter((f) => f !== mine[0]).join(', ')}`);
+});
 
 t.test('boot with runs for two people and runs for nobody', async () => {
     h = await boot();
