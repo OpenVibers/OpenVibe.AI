@@ -23,6 +23,7 @@ const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
 const { parseCostUsd, retailChargeNano } = require('./credits');
 const { CACHE_INPUT, CACHE_KEEP } = require('./workflows/hooks');
+const viewerPlan = require('./workflows/viewer-plan-v3');
 const { uncheckedHook } = require('./workflows/product-unknowns');
 const { preferenceLines } = require('./user-modules');
 const { preferredTarget } = require('./providers/task');
@@ -228,26 +229,45 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         run.receipt = run.status === 'succeeded' ? require('./receipt-why').receiptOf(run) : null;
         return run;
     }
-    /** A person's receipt projection never carries a protected transcript output. */
+    /**
+     * A person's receipt projection never carries a protected transcript or video analysis output: the analysis is
+     * read through /api/v1/video-analyses, which asks Media first.
+     */
     function stripProtectedOutput(run) {
-        if (!run || run.workflow?.key !== 'live.media.transcribe') return run;
+        if (!run || !MEDIA_VIEWER_WORKFLOWS.has(run.workflow?.key)) return run;
         return { ...run, output: null };
     }
     /**
-     * Recheck current Media access before a stored transcript run output is read back (poll/history). A denied object
-     * omits the stored transcript (output: null); an authority/Media-availability failure stays an error so it is
-     * never mistaken for object denial or silence.
+     * Does Media still let this verified viewer read the object the run's input names? True when the input names
+     * none; false only when Media says the viewer may not read it. A Media or authority failure stays an error, so it
+     * is never mistaken for an allowed read.
+     */
+    async function mediaReadable(workflowKey, input, viewer) {
+        if (!MEDIA_VIEWER_WORKFLOWS.has(workflowKey) || !input || input.media_id == null) return true;
+        if (typeof engine.authorizeCachedInput !== 'function') throw new AiError(503, 'media.unavailable', 'Media access cannot be checked on this service');
+        try {
+            await engine.authorizeCachedInput({ key: workflowKey }, input, { mediaViewer: viewer });
+            return true;
+        } catch (err) {
+            if (err && err.code === 'media.not_readable') return false;
+            throw err;
+        }
+    }
+    /**
+     * Recheck current Media access before a stored transcript or video analysis output is read back (poll/history). A
+     * denied object omits the stored output (output: null); an authority/Media-availability failure stays an error.
      */
     async function gateRun(run, viewer) {
         if (!run) return null;
-        if (run.workflow?.key !== 'live.media.transcribe' || !run.input || run.input.media_id == null || typeof engine.authorizeCachedInput !== 'function') return run;
-        try {
-            await engine.authorizeCachedInput({ key: run.workflow.key }, run.input, { mediaViewer: viewer });
-            return run;
-        } catch (err) {
-            if (err && err.code !== 'media.not_readable') throw err;
-            return { ...run, output: null };
-        }
+        return await mediaReadable(run.workflow?.key, run.input, viewer) ? run : { ...run, output: null };
+    }
+    /**
+     * May the stored video analysis `id` still be read? Asked as the run's verified viewer; a run row that is gone
+     * leaves nobody as the viewer, so only an object anyone may read stays readable.
+     */
+    async function videoAnalysisReadable(id, input) {
+        const row = await getRow(id);
+        return await mediaReadable('video.analyze', row ? parseJson(row.input, {}) : input, rowMediaViewer(row));
     }
     /** Recheck the stored run's verified Media viewer; throws the access/unavailable outcome for a withheld output. */
     async function assertTranscriptOutput(runId) {
@@ -299,8 +319,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     const getRow = async (id) => await db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
     /** The verified Media viewer a run was bound to (never its on_behalf_of), or null for nobody. */
     const mediaViewerOf = async (id) => rowMediaViewer(await getRow(id));
-    const get = async (id, { viewer = undefined } = {}) => {
+    // gate: false is for a caller that does its own Media check and never returns the output (video-analyses.js).
+    const get = async (id, { viewer = undefined, gate = true } = {}) => {
         const row = await getRow(id);
+        if (!gate) return decode(row);
         return await gateRun(decode(row), viewer !== undefined ? viewer : rowMediaViewer(row));
     };
 
@@ -512,6 +534,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             return { run: decode(prev), created: false, promise: inflight.get(prev.id) ? inflight.get(prev.id).promise : null };
         }
 
+        // A local V3 result (or input insufficiency) needs no estimate, but still goes through
+        // the same authorization, request quotas, queue, audit and run lifecycle below.
+        const noInference = viewerPlan.noInference(wf, input);
         const llmStep = wf.steps.find(s => s.kind === 'llm');
         const tpl = llmStep ? await registry.activeTemplate(llmStep.template) : null;
         const routeKey = (wf.steps[0] && wf.steps[0].route) || (tpl && tpl.default_route) || wf.default_route || null;
@@ -530,7 +555,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
         // The Setup page's monthly cap for this task kind: checked before any cache, quota or provider
         // call, so a cap refuses the run before it can spend. 0 is no cap.
-        if (caps && route && route.key) await caps.check({ db, routeKey: route.key, now: clock.now() });
+        if (!noInference && caps && route && route.key) await caps.check({ db, routeKey: route.key, now: clock.now() });
         const options = body.options && typeof body.options === 'object' ? body.options : {};
         // BA1: the latency class of this run. The workflow's own class is the route it uses
         // (constraints.latency_class); a caller may ask for a SLOWER class with options.latency and never a
@@ -779,7 +804,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (abuse && requestAbuse) {
             let admission = null;
             try {
-                admission = await abuse.admit({ principal, ctx, request: requestAbuse, inputHash, free: freeUse, anonymous: freeUse && anonymousTryIt, selfKeys });
+                admission = await abuse.admit({ principal, ctx, request: requestAbuse, inputHash, free: freeUse, anonymous: freeUse && anonymousTryIt, selfKeys, noInference });
             } catch (err) {
                 // Their free allowance is spent and they said yes to this service: from here their Vibes pay (12-11).
                 if (!(err instanceof AiError && err.code === 'ai.allowance_spent' && spendConsent && freeUse)) throw err;
@@ -896,7 +921,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             let prepared = null;
             // A recovery create (pending) runs inside its caller's transaction and must not hand work to the batch
             // queue before that commits: it answers in the background class at once instead.
-            if (batch && typeof batch.planRun === 'function' && engine.prepareBatch && !pending
+            if (!noInference && batch && typeof batch.planRun === 'function' && engine.prepareBatch && !pending
                 && credentialSubject === null && !projectProvider && !selfKeys && !freeUse && !communityOptIn && !appFreeOnly && !effortPolicy.role_default) {
                 try {
                     prepared = await engine.prepareBatch(wf, { template_key: tpl ? tpl.key : null, template_version: tpl ? tpl.version : null }, input, { ...ctx, runId: id });
@@ -981,7 +1006,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const holdAmount = PRICED_RUNS.has(wf.key) && body.options && body.options.hold && typeof body.options.hold === 'object'
             ? { usd: Math.max(0, Math.min(100, Number(body.options.hold.usd) || 0)), tokens: Math.max(0, Math.min(50000000, Number(body.options.hold.tokens) || 0)) }
             : null;
-        const hold = credentialSubject !== null || projectProvider || selfKeys || !tiers ? null : await tiers.admit(ctx, id, holdAmount);
+        const hold = noInference || credentialSubject !== null || projectProvider || selfKeys || !tiers ? null : await tiers.admit(ctx, id, holdAmount);
         // A recovery create (retry with fresh input) runs inside its caller's transaction. Its tier hold lives outside
         // the database, so the caller discards it when that transaction does not commit; the run itself is tracked in
         // memory (inflight, queue, with its input) only by start(), after the commit. Database counters roll back.
@@ -991,7 +1016,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         let reserved;
         try {
             // BA2/BA3: a batch run reserves its quota when the answer is here, not while it waits.
-            reserved = credentialSubject !== null || selfKeys || (principal && principal.deferBatch) || autoBatch ? null : await quotas.reserve(ctx);
+            reserved = noInference ? await quotas.reserve(ctx, { requestsOnly: true })
+                : credentialSubject !== null || selfKeys || (principal && principal.deferBatch) || autoBatch ? null : await quotas.reserve(ctx);
         } catch (err) { if (hold) await tiers.release(hold); throw err; }
         // Files on the turn (ai.file@1): the per-turn caps first, then the per-person quota's file limits
         // (server/quota.js chargeFiles). Both are checked before the run is stored or a provider is called;
@@ -2466,7 +2492,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         };
     }
 
-    async function list(principal, { status, workflow, target, limit = 50, before, all = false, viewer = undefined } = {}) {
+    async function list(principal, { status, workflow, target, limit = 50, before, all = false, viewer = undefined, gate = true } = {}) {
         const where = [];
         const args = [];
         if (!all) { where.push('requester_type = ? AND requester_id = ?'); args.push(principal.subject.type, principal.subject.id); }
@@ -2475,6 +2501,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (target) { where.push('target_key = ?'); args.push(target); }
         if (before) { where.push('id < ?'); args.push(before); }
         const rows = await db.prepare(`SELECT * FROM runs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...args, Math.min(200, Number(limit) || 50));
+        if (!gate) return rows.map(decode);
         return await Promise.all(rows.map(async (r) => await gateRun(decode(r), viewer !== undefined ? viewer : rowMediaViewer(r))));
     }
 
@@ -2714,7 +2741,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     /** Queue depth for /metrics and /api/ready: runs waiting for a slot, and runs holding one. */
     function stats() { return { queued: queue.length, running: active, inflight: inflight.size, max_concurrent: config.runs.maxConcurrent, max_queued: config.runs.maxQueued }; }
 
-    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, deferred, assertTranscriptOutput, mediaViewerOf };
+    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, deferred, assertTranscriptOutput, mediaViewerOf, videoAnalysisReadable };
 }
 
 module.exports = { createRuns, entityKey, subjectKey, verifiedMediaViewer };
