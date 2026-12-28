@@ -20,7 +20,8 @@
  * price-book off-peak window. The scheduler holds an item until such a route exists.
  *
  * The settle check: the run settles only if the route it really used costs at most what the customer was
- * charged. If it does not, the settle is refused and the item keeps waiting; nothing is charged.
+ * charged. If it does not, the settle is refused and nothing is charged; the answer that run gave is the
+ * item's all the same, and the prompt is never run a second time.
  *
  * The owner's loss budget (ai.batches.loss_budget_usd_per_day): when it is above zero, an item that reaches
  * its deadline may run on ordinary capacity, and the network absorbs the difference, up to that budget per
@@ -401,7 +402,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
 
     /**
      * The settle check: the run settles only if the route it really used costs at most what the customer
-     * was charged. A route that costs more is refused, and the item keeps waiting.
+     * was charged. A route that costs more is refused: nothing is charged, and the item keeps the answer (settleItem).
      */
     function settleCheck({ item, route, charge, batch }) {
         return async ({ usage, retailBase, provider, model }) => {
@@ -428,7 +429,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 return { ok: true, charged: String(charged), absorbed: String(absorbed), real: String(real) };
             }
             // The route cost more than the customer paid: the settle is refused, the item is marked, and
-            // it waits for a route it can afford. Nothing is charged.
+            // the item keeps the answer the run gave (settleItem). Nothing is charged.
             await db.prepare("UPDATE batch_items SET error_code = 'batch.cost_exceeded', error_detail = ?, absorbed_nano_usd = 0, updated_at = ? WHERE batch_id = ? AND idx = ?")
                 .run('the route cost more than the customer was charged', iso(), item.batch_id, item.idx);
             return { ok: false, reason: 'the route cost more than the customer was charged', charged: String(charged), real: String(real) };
@@ -573,15 +574,13 @@ function createBatchService({ db, runs, registry = null, community = null, price
                     iso(), batch.id, item.idx, runId);
             return { ok: false, code };
         }
-        // The settle may have been refused (the route cost more than the customer paid): the item waits
-        // again and the customer is charged nothing.
+        // The settle may have been refused (the route cost more than the customer paid): the hold was released
+        // and nothing was charged. The run answered all the same, so the item is finished with that answer and
+        // charged nothing, as a re-routed item is (batcher writeRunOnto). It never waits again: the next pass
+        // would run the same prompt a second time and pay the provider twice.
         const marked = await db.prepare('SELECT error_code FROM batch_items WHERE batch_id = ? AND idx = ?').get(batch.id, item.idx);
-        if (marked && marked.error_code === 'batch.cost_exceeded') {
-            await db.prepare(`UPDATE batch_items SET status = 'waiting', run_check = false, claimed_until = NULL, claimed_by = NULL, updated_at = ? ${where}`)
-                .run(iso(), batch.id, item.idx, runId);
-            return { ok: false, code: 'batch.cost_exceeded' };
-        }
-        await db.prepare(`UPDATE batch_items SET status = 'succeeded', run_check = false, answer = ?,
+        const refused = Boolean(marked && marked.error_code === 'batch.cost_exceeded');
+        await db.prepare(`UPDATE batch_items SET status = 'succeeded', run_check = false, answer = ?,${refused ? ' charged_nano_usd = 0,' : ''}
             waiting_reason = NULL, claimed_until = NULL, claimed_by = NULL, updated_at = ? ${where}`)
             .run(textOf(run), iso(), batch.id, item.idx, runId);
         return { ok: true, run };

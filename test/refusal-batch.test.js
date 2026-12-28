@@ -19,7 +19,8 @@
  *   - items waiting for capacity take turns, so one that waits does not hold back the others;
  *   - with a loss budget it runs on regular capacity, and the absorbed amount is recorded and capped
  *     per day;
- *   - the settle check refuses a route whose cost exceeds the charge.
+ *   - the settle check refuses a route whose cost exceeds the charge: the item keeps the answer, uncharged,
+ *     and the prompt is never run again.
  */
 const assert = require('assert');
 const http = require('http');
@@ -421,6 +422,31 @@ t.test('with a loss budget the item runs on regular capacity, and the absorbed a
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+t.test('at the deadline a run the loss budget cannot cover keeps its answer, uncharged, and is not expired or run again', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream();
+    const h = await bootShared(billing);
+    try {
+        // A budget above zero lets the item run on ordinary capacity, but it is too small for the difference.
+        await seed(h, up, { primary: 'paid', providers: ['paid'] });
+        h.batches.settings.lossBudgetUsdPerDay = 0.000000001;
+        const id = await submit(h, { hours: 1 });
+        nowMs += 2 * 3600 * 1000;
+        await h.batches.runOnce();
+        const item = await itemOf(h, id);
+        assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
+        assert.strictEqual(item.answer, 'an answer from upstream', 'the answer the run gave is the item\'s');
+        assert.strictEqual(String(item.charged_nano_usd), '0', 'and it is charged nothing');
+        assert.strictEqual(item.error_code, 'batch.cost_exceeded', 'it says why it was not charged');
+        assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'nothing was charged');
+        const calls = up.calls;
+        await h.batches.runOnce();
+        assert.strictEqual(up.calls, calls, 'the prompt went to a provider only once');
+        const batch = (await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch;
+        assert.strictEqual(batch.status, 'succeeded', 'the batch is finished');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('the settle check refuses a route whose cost exceeds the charge', async () => {
     const billing = await fakeBilling();
     const up = await upstream({ failFirst: true });
@@ -432,9 +458,19 @@ t.test('the settle check refuses a route whose cost exceeds the charge', async (
         const id = await submit(h);
         await h.batches.runOnce();
         const item = await itemOf(h, id);
-        assert.strictEqual(item.status, 'waiting', 'the item waits for a route it can afford');
-        assert.strictEqual(item.error_code, 'batch.cost_exceeded', 'and says why');
+        // The run answered: the item is finished with that answer, and the network paid for it.
+        assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
+        assert.strictEqual(item.answer, 'an answer from upstream', 'the answer the run gave is the item\'s');
+        assert.strictEqual(String(item.charged_nano_usd), '0', 'and it is charged nothing');
+        assert.strictEqual(item.error_code, 'batch.cost_exceeded', 'it says why it was not charged');
         assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'nothing was charged');
+        // The next passes never run the same prompt again.
+        const calls = up.calls;
+        await h.batches.runOnce();
+        await h.batches.runOnce();
+        assert.strictEqual(up.calls, calls, 'the prompt went to a provider only once');
+        assert.strictEqual((await itemOf(h, id)).status, 'succeeded', 'and the item stays finished');
+        assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'still nothing was charged');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
