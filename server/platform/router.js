@@ -511,6 +511,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                 ns: ['ai.*'],
                 claims: {},
                 exchangeKeyId: key.id,
+                // The key's model list: a refusal names only the free models it may call (providers/free-chat.js).
+                ...(inference ? { exchangeModels: allowed } : {}),
                 // A replay holds nothing, so its runs must already exist: runs.create refuses to make one (server/runs.js).
                 ...(inference && claim?.replay ? { replayOnly: true } : {}),
                 // The run waits behind our own sites' calls on the node and says busy with a 429 (providers/index.js).
