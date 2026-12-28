@@ -10,6 +10,9 @@ const DEFAULT_HOLD_USD = 1;
 const defaultHold = (cap) => Math.min(DEFAULT_HOLD_USD, Math.max(1, Math.floor((Number(cap) || 0) * 1e8 + 1e-3)) / 1e9);
 // Sums of dollars and cents leave crumbs (ten times 0.1 is 0.9999999999999999): less than this is neither left nor held.
 const CRUMB_USD = 5e-10;
+// The whole nano-dollars left of a cap. The columns are doubles, and each way of reading them alone is wrong somewhere: as decimals, 15 digits of a million
+// dollars end above the nano-dollar; as doubles, ten times 0.1 leaves a crumb. The smaller answer is right in every case.
+const LEFT_NANO = `LEAST(FLOOR((monthly.cap::numeric - spent::numeric - reserved::numeric) * 1000000000)::double precision, FLOOR((monthly.cap - spent - reserved) * 1e9 + 0.001))`;
 function createKeys({ db, clock = { now: () => Date.now() } }) {
     const iso = () => new Date(clock.now()).toISOString();
     const publicKey = (r) => ({
@@ -109,16 +112,15 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
         if (!free) {
             const want = Number.isFinite(limit) && limit > 0 ? Number(parseCostUsd(Math.min(limit, DEFAULT_HOLD_USD * 100))) / 1e9 : defaultHold(key.monthly_cap_usd);
             // A hold is a whole number of nano-dollars, the caller's ceiling rounded as the run rounds it and what is left of the cap rounded
-            // down: what a call may charge is what was held for it, never a nano-dollar more. (numeric: PostgreSQL reads a double as the decimal
-            // it stands for, so ten times 0.1 is 1 and 0.9995 of a nano-dollar is not one.)
+            // down: what a call may charge is what was held for it, never a nano-dollar more.
             // One statement, so two calls never both take the last of the cap: the row is locked, and the second
             // reads what the first left.
             const row = await db
                 .prepare(
                     `WITH m AS (
-                        SELECT key_id, month, LEAST(?::double precision, FLOOR((monthly.cap::numeric - spent::numeric - reserved::numeric) * 1000000000)::double precision / 1e9) AS take
+                        SELECT key_id, month, LEAST(?::double precision, ${LEFT_NANO} / 1e9) AS take
                         FROM exchange_key_months, (SELECT ?::double precision AS cap) monthly
-                        WHERE key_id = ? AND month = ? AND (monthly.cap::numeric - spent::numeric - reserved::numeric) * 1000000000 >= 1
+                        WHERE key_id = ? AND month = ? AND ${LEFT_NANO} >= 1
                         FOR UPDATE OF exchange_key_months
                     )
                     UPDATE exchange_key_months x SET reserved = x.reserved + m.take FROM m
