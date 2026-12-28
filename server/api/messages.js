@@ -34,6 +34,7 @@ const { appAttribution } = require('../apps');
 const { credentialFor } = require('./credential');
 const models = require('./models');
 const modelCatalog = require('../providers/model-catalog');
+const { BALANCE_CANNOT_PAY } = require('../providers/free-chat');
 const { EXACT_ID } = modelCatalog;
 const { resolveRequest } = require('../exchange/presets');
 const { compact, receiptId } = require('../exchange/receipts');
@@ -292,7 +293,7 @@ function messagesRouter({ runs, auth, config, registry, presets = null, receipts
                 : code === 'policy.adult_required' || code === 'policy.uncensored_refused' || code === 'policy.floor_refused' ? 403
                 : code === 'policy.uncensored_needs_person' ? 400
                 : code === 'ai.model_unavailable' ? 400 : code === 'ai.model_not_found' ? 404
-                : code === 'ai.max_price_exceeded' ? 400 : 529;
+                : code === 'ai.max_price_exceeded' ? 400 : BALANCE_CANNOT_PAY.has(code) ? 402 : 529;
             return anthropicError(res, status, (run.error && run.error.detail) || code, null, code);
         }
         if (!['succeeded', 'cached'].includes(run.status) || !run.output || !Array.isArray(run.output.content)) {

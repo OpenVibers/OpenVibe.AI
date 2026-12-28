@@ -3663,6 +3663,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             explain.reasons = [...(explain.reasons || []), 'every eligible offer already wrote for this request'];
             throw noOtherOffer({ tried, explain });
         }
+        // Every offer was passed over because its price is not known whole (credits.js onRoute): nothing was asked or
+        // charged, and it is Balance that cannot pay here, not an outage (402; runs.js names a free model).
+        if (attempts.every((a) => a.status === 'skipped') && tried.some((t) => t && t.skipped === 'rate_unavailable')) {
+            explain.reasons = [...(explain.reasons || []), 'no offer on this route has a whole price'];
+            throw new AiError(402, 'billing.rate_unavailable', 'No model here has a whole price yet, so your Balance cannot pay for this', { tried, explain });
+        }
         explain.reasons = [...(explain.reasons || []), 'no provider on this route could answer'];
         throw new AiError(503, 'provider.unavailable', 'no provider on this route could answer', { tried, explain });
     }
