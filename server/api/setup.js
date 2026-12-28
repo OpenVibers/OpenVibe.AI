@@ -303,7 +303,17 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
                 WHERE created_at >= ? AND ${where.sql} AND status IN ('succeeded', 'cached')`).get(since, ...where.args);
             const month = await db.prepare(`SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
                 WHERE created_at >= ? AND ${where.sql} AND status IN ('succeeded', 'cached')`).get(monthStart.toISOString(), ...where.args);
-            return { calls_30d: Number(last30 && last30.calls) || 0, cost_30d: money(last30 && last30.cost), calls_month: Number(month && month.calls) || 0, cost_month: money(month && month.cost) };
+            // Decisions: Google's Decisions API answers with no run, and its cap counts those calls too (setup/caps
+            // NO_RUN_KEYS): its requests rows with no run, the ones migration 0134 totals.
+            let api30 = null, apiMonth = null;
+            if (kind === 'decide') {
+                const calls = `SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM requests
+                    WHERE provider_key = 'gemini' AND created_at >= ? AND model_key = 'gemini-decision-1' AND run_id IS NULL`;
+                api30 = await db.prepare(calls).get(since);
+                apiMonth = await db.prepare(calls).get(monthStart.toISOString());
+            }
+            const sum = (a, b, f) => (Number(a && a[f]) || 0) + (Number(b && b[f]) || 0);
+            return { calls_30d: sum(last30, api30, 'calls'), cost_30d: money(sum(last30, api30, 'cost')), calls_month: sum(month, apiMonth, 'calls'), cost_month: money(sum(month, apiMonth, 'cost')) };
         } catch { return { calls_30d: 0, cost_30d: 0, calls_month: 0, cost_month: 0 }; }
     }
 
