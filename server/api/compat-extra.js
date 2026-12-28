@@ -16,6 +16,8 @@ const { CAPS, namespaceAllowed } = require('../auth');
 const { appAttribution } = require('../apps');
 const { AiError, sendError, nameRefusalReceipt } = require('../util');
 const { isPrivateClipRequest } = require('./local-clip');
+const { parseCostUsd } = require('../credits');
+const { sha256 } = require('../util');
 
 function accounting(run) {
     return { cost: Number(run.usage.cost_usd || 0), latency: Math.max(0, Date.parse(run.finished_at) - Date.parse(run.started_at || run.created_at)) || 0,
@@ -164,6 +166,11 @@ function responsesToChat(b) {
     const format = responsesTextFormat(b.text && b.text.format);
     if (format) out.response_format = format;
     for (const k of passThrough) if (b[k] !== undefined) out[k] = b[k];
+    // An Exchange key's saved preset is expanded into the Responses body (server/platform/router.js), and it keeps the Chat
+    // names max_tokens, seed and response_format: they bind the call as they do on /v1/chat/completions, under the call's own.
+    if (out.max_tokens == null && b.max_tokens != null) out.max_tokens = b.max_tokens;
+    if (b.seed != null) out.seed = b.seed;
+    if (!(b.text && b.text.format) && b.response_format != null) out.response_format = b.response_format;
     return out;
 }
 
@@ -751,10 +758,13 @@ function compatExtra({ runs, auth, config, log }) {
     };
     // The run the compatible route waits for, with the same admission and charge bookkeeping as the
     // chat and speech routes: the run path records the usage and the money.
-    async function createRun(body, req, res) {
+    // One of several runs of a request (moderation's, one per input) passes `each`: it learns whether this run was
+    // admitted and whether it was replayed, and the request says it was replayed only when all of them were.
+    async function createRun(body, req, res, each = null) {
         const created = await runs.create(body, req.principal, { trace: req.ov?.traceId, requestId: req.ov?.requestId, abuse: req.abuse });
         res.locals.inferenceAdmitted = true;
-        if (created.created === false) res.setHeader('x-openvibe-replayed', '1');
+        if (each) { each.admitted = true; each.replayed = created.created === false; }
+        else if (created.created === false) res.setHeader('x-openvibe-replayed', '1');
         const run = await runs.explained(await runs.wait(created, Math.max(config.runs.maxWaitMs, 120000)));
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);
         if (!['succeeded', 'cached'].includes(run.status)) {
@@ -776,7 +786,10 @@ function compatExtra({ runs, auth, config, log }) {
         const t = list.reduce((a, run) => ({ in: a.in + Number(run.usage.tokens_in || 0), out: a.out + Number(run.usage.tokens_out || 0) }), { in: 0, out: 0 });
         return { prompt_tokens: t.in, completion_tokens: t.out, total_tokens: t.in + t.out };
     };
-    const costOf = (list) => Math.round(list.reduce((n, run) => n + Number(run.usage.cost_usd || 0), 0) * 1e6) / 1e6;
+    // Exact to the nano-USD, as the runs were charged: an Exchange key's hold settles at this sum (server/platform/router.js).
+    const nanoOf = (list) => list.reduce((n, run) => n + parseCostUsd(Number(run.usage.cost_usd || 0), 'cost_usd'), 0n);
+    const usdOf = (nano) => `${nano / 1000000000n}.${String(nano % 1000000000n).padStart(9, '0')}`;
+    const costOf = (list) => Number(usdOf(nanoOf(list)));
     r.get('/v1/generation', allow, wrap(async (req, res) => {
         // Every client path's own id finds its run: Chat (chatcmpl-), Messages and a Responses message item (msg_), a
         // Responses object (resp_) and Gemini's responseId (the bare run id).
@@ -902,6 +915,9 @@ function compatExtra({ runs, auth, config, log }) {
         if (prompt) input.prompt = prompt;
         if (temperature != null) input.temperature = temperature;
         if (fields.max_cost_usd != null && fields.max_cost_usd !== '') input.max_cost_usd = fields.max_cost_usd;
+        // An Exchange key's hold (server/platform/router.js) is the ceiling too: a form body is not JSON, so it rides on req.body.
+        const held = req.body && Number.isFinite(req.body.max_cost_usd) ? req.body.max_cost_usd : null;
+        if (held != null && (input.max_cost_usd == null || parseCostUsd(held) < parseCostUsd(input.max_cost_usd))) input.max_cost_usd = held;
         const run = await createRun(runBody(req, 'ai.transcribe', input, { idempotency_key: req.get('idempotency-key') || undefined }), req, res);
 
         const output = run.output || {};
@@ -939,9 +955,31 @@ function compatExtra({ runs, auth, config, log }) {
             if (value.length > 8000) return openaiError(res, 400, 'each input is at most 8000 characters', 'input.invalid');
             texts.push(value);
         }
+        // One run per input: max_cost_usd is what all of them may cost together, so each run gets what the ones before left.
+        const ceiling = b.max_cost_usd == null ? null : parseCostUsd(b.max_cost_usd);
+        // Idempotency-Key names the first run; the others take keys made from it, so a retry replays every one of them.
+        const idem = req.get('idempotency-key') || null;
+        const keyOf = (i) => (!idem ? undefined : i === 0 ? idem : `mod.${sha256(idem).slice(0, 40)}.${i}`);
         const list = [];
-        for (const text of texts) list.push(await createRun(runBody(req, 'ai.moderate', { text }), req, res));
-        // The charge is every run's, not the last one's.
+        let replayed = 0;
+        for (const [i, text] of texts.entries()) {
+            const extra = { idempotency_key: keyOf(i) };
+            if (ceiling != null) { const left = ceiling - nanoOf(list); extra.max_cost_usd = usdOf(left > 0n ? left : 0n); }
+            // The charge is every run's, not the last one's; a run whose cost is unknown leaves it unknown (the hold).
+            res.locals.inferenceCharge = undefined;
+            const each = {};
+            try { list.push(await createRun(runBody(req, 'ai.moderate', { text }, extra), req, res, each)); }
+            catch (err) {
+                if (res.locals.inferenceCharge !== undefined) res.locals.inferenceCharge = Number(usdOf(nanoOf(list) + parseCostUsd(res.locals.inferenceCharge, 'cost_usd')));
+                // Refused before it existed (a 4xx from runs.create): this run cost nothing, the ones before cost what they did.
+                else if (!each.admitted && err && err.status >= 400 && err.status < 500) res.locals.inferenceCharge = costOf(list);
+                throw err;
+            }
+            if (each.replayed) replayed += 1;
+        }
+        // A run another request made (the same Idempotency-Key sent again while this one ran) is still this request's
+        // to settle: only an answer whose every run was replayed is a replay (the key's hold settles a replay at 0).
+        if (replayed === list.length) res.setHeader('x-openvibe-replayed', '1');
         res.locals.inferenceCharge = costOf(list);
         const first = list[0];
         return res.json({
