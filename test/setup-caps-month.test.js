@@ -5,6 +5,7 @@
  * - a cap for a step with no route (Web search) is refused with 422, not saved and shown as if it applied;
  * - a check reads the month's running total per route (run_route_month_spend, migration 0134), never the month's runs,
  *   and that total follows every write to runs exactly as a sum over them would;
+ * - emptying runs with TRUNCATE empties the total;
  * - runs made before migration 0134 are in the total it starts with.
  */
 const assert = require('assert');
@@ -112,10 +113,26 @@ t.test('the running total follows every write to runs exactly as a sum over them
     await both('last month\'s run is not this month\'s');
     await h.db.prepare('DELETE FROM runs WHERE id IN (?, ?)').run(a, failed);
     await both('deleted runs leave the total');
-    await h.db.prepare('TRUNCATE runs CASCADE').run();
-    assert.strictEqual(await caps.kindSpend({ db: h.db, kind: 'chat' }), 0, 'emptied runs leave nothing counted');
-    await both('after emptying');
     await h.close();
+});
+
+// The PostgreSQL test fixture's role may only DML (test/helpers.js resetTables), so TRUNCATE is tried on a PGlite
+// database of its own, migrated as the service migrates, in both test modes.
+t.test('emptying runs with TRUNCATE empties the running total', async () => {
+    const db = createDb({ pglite: true, service: 'setup-caps-month-truncate-test', log: silent });
+    try {
+        await db.migrate({ dir: MIGRATIONS, log: silent });
+        await addRun(db, { route: 'default.chat', cost: 2 });
+        await addRun(db, { route: 'chat.member', status: 'cached', cost: 0.5 });
+        near(await caps.kindSpend({ db, kind: 'chat' }), 2.5, 'counted before emptying');
+        await db.prepare('TRUNCATE runs CASCADE').run();
+        assert.strictEqual(await caps.kindSpend({ db, kind: 'chat' }), 0, 'emptied runs leave nothing counted');
+        near(await caps.kindSpend({ db, kind: 'chat' }), await summedFromRuns(db, 'chat'), 'after emptying');
+        const byKey = await caps.spendByRouteKey({ db });
+        assert.ok(byKey.every((r) => !r.cost_usd), `no route keeps a total: ${JSON.stringify(byKey)}`);
+        await addRun(db, { route: 'default.chat', cost: 0.75 });
+        near(await caps.kindSpend({ db, kind: 'chat' }), 0.75, 'and counts again from nothing');
+    } finally { await db.close(); }
 });
 
 t.test('the running total counts exactly the statuses the coverage read takes as counted (COUNTED_STATUSES)', async () => {
