@@ -173,4 +173,76 @@ t.test('a key\'s paid call while payments are closed: 402 billing.unavailable th
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
+/** A token service that gives AI its token, and a Billing whose holds answer `hold` (or a token service answering `token`). */
+async function brokenBilling({ token = 200, hold = 503 } = {}) {
+    const state = { holds: 0 };
+    const s = await serve((req, res) => {
+        const path = new URL(req.url, 'http://x').pathname;
+        if (path === '/oauth/token') return token === 200 ? send(res, 200, { access_token: 't', token_type: 'Bearer', expires_in: 300 }) : send(res, token, { error: 'temporarily_unavailable' });
+        if (path === '/internal/credits/holds') { state.holds++; return send(res, hold, { detail: 'down for a moment' }); }
+        if (/^\/internal\/credits\/prices\//.test(path)) return send(res, 200, { prices: [] });
+        return send(res, 404, {});
+    });
+    return Object.assign(state, s);
+}
+
+t.test('a Billing that is down or answers 5xx for a moment is not "payments are closed": the key keeps the sentence that says why', async () => {
+    const TRANSIENT = 'Balance cannot be used on this server right now; local/qwen2.5-1.5b is free for everyone, so use that model instead.';
+    for (const [label, opts] of [['Billing answers 503', { hold: 503 }], ['the token service answers 503', { token: 503 }]]) {
+        const billing = await brokenBilling(opts);
+        const up = await upstream();
+        const h = await bootWith(billing);
+        try {
+            await paid(h, up);
+            await ownFree(h, up);
+            const r = await chat(h, 'paid/paid-m', await exchangeKey(h));
+            assert.strictEqual(r.status, 402, `${label}: ${r.text}`);
+            assert.deepStrictEqual([r.body.error.code, r.body.error.type], ['billing.unavailable', 'insufficient_quota'], label);
+            assert.strictEqual(r.body.error.message, TRANSIENT, label);
+            assert.strictEqual(up.calls, 0, `${label}: nothing was sent`);
+        } finally { await h.stop(); await up.close(); await billing.close(); }
+    }
+    // Billing not reachable at all: the reason stays in the sentence.
+    const gone = await serve((req, res) => send(res, 200, { access_token: 't', token_type: 'Bearer', expires_in: 300 }));
+    const up = await upstream();
+    const h = await boot({ env: {
+        AI_CREDITS: '1', AI_MODEL_CATALOG: '1', AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0',
+        OV_BILLING_INTERNAL_URL: 'http://127.0.0.1:9', OV_NETWORK_INTERNAL_URL: gone.url, OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai', USAGE_SAMPLES: 'off',
+    } });
+    try {
+        await trimProviders(h, ['stub']);
+        await paid(h, up);
+        await ownFree(h, up);
+        const r = await chat(h, 'paid/paid-m', await exchangeKey(h));
+        assert.strictEqual(r.status, 402, r.text);
+        assert.strictEqual(r.body.error.message, 'Balance cannot be used on this server right now (Billing could not be reached); local/qwen2.5-1.5b is free for everyone, so use that model instead.');
+    } finally { await h.stop(); await up.close(); await gone.close(); }
+});
+
+t.test('payments closed and the live list cannot be read: no "no free model works", the list instead; a stream says the same', async () => {
+    const billing = await closedBilling();
+    const up = await upstream();
+    const h = await bootWith(billing);
+    const modelCatalog = require('../server/providers/model-catalog');
+    const entries = modelCatalog.entries;
+    try {
+        await paid(h, up);
+        await ownFree(h, up);
+        const secret = await exchangeKey(h);
+        // Streamed, the same sentence (the run's own detail).
+        const streamed = await request(h.base, 'POST', '/v1/chat/completions', { tok: secret, body: { model: 'paid/paid-m', stream: true, max_tokens: 50, messages: [{ role: 'user', content: 'hello' }] } });
+        assert.ok(streamed.text.includes(`Payments are closed for now, so this key can only use the free models right now: local/qwen2.5-1.5b (the list: ${LIST}).`), streamed.text);
+        // Only the refusal's reading of the live list fails (the run's own routing reads it as before).
+        modelCatalog.entries = function (...a) {
+            if (new Error().stack.includes('freeChatModels')) return Promise.reject(new Error('the registry did not answer'));
+            return entries.apply(this, a);
+        };
+        const r = await chat(h, 'paid/paid-m', secret);
+        assert.strictEqual(r.status, 402, r.text);
+        assert.deepStrictEqual([r.body.error.code, r.body.error.type], ['billing.unavailable', 'insufficient_quota']);
+        assert.strictEqual(r.body.error.message, `Payments are closed for now, so this key can only use the free models right now (the list: ${LIST}).`);
+        assert.strictEqual(up.calls, 0);
+    } finally { modelCatalog.entries = entries; await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.run();

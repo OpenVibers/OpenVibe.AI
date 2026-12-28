@@ -75,7 +75,10 @@ async function freeChatModels(registry, env = process.env) {
  * read live, never a fixed name) and where the list is. `allowed` is the key's model list ([] allows every model).
  */
 async function paymentsClosedSentence(registry, allowed = [], env = process.env) {
-    const free = (await freeChatModels(registry, env).catch(() => [])).filter((id) => !allowed.length || allowed.includes(id));
+    const live = await freeChatModels(registry, env).catch(() => null);
+    // The live list could not be read: name none and never say none works, the list has them.
+    if (!live) return `Payments are closed for now, so this key can only use the free models right now (the list: ${MODELS_URL}).`;
+    const free = live.filter((id) => !allowed.length || allowed.includes(id));
     const shown = free.slice(0, NAMED_MAX).join(', ') + (free.length > NAMED_MAX ? ` and ${free.length - NAMED_MAX} more` : '');
     return free.length
         ? `Payments are closed for now, so this key can only use the free models right now: ${shown} (the list: ${MODELS_URL}).`
@@ -84,11 +87,13 @@ async function paymentsClosedSentence(registry, allowed = [], env = process.env)
 
 /**
  * The refusal's one sentence with the free model named, or the sentence as it was when there is none to name. For an
- * Exchange key's run (`key: { models }`) Balance not usable here says payments are closed and lists the free models.
+ * Exchange key's run (`key: { models }`) refused because the token service refuses AI the Billing scopes
+ * (`paymentsClosed`, credits.js tokenRefused) it says payments are closed and lists the free models; a Billing that is
+ * slow, unreachable or answers 5xx is not "closed" and keeps its own sentence.
  */
-async function withFreeModel(registry, code, detail, { key = null, env = process.env } = {}) {
+async function withFreeModel(registry, code, detail, { key = null, paymentsClosed = false, env = process.env } = {}) {
     if (!NAMES_FREE_MODEL.has(code)) return detail;
-    if (key && code === 'billing.unavailable') return paymentsClosedSentence(registry, Array.isArray(key.models) ? key.models : [], env);
+    if (key && paymentsClosed && code === 'billing.unavailable') return paymentsClosedSentence(registry, Array.isArray(key.models) ? key.models : [], env);
     const free = await freeChatModel(registry).catch(() => null);
     if (!free) return detail;
     return `${String(detail || 'Your Balance cannot pay for this').replace(/[\s.;:]+$/, '')}; ${free} is free for everyone, so use that model instead.`;

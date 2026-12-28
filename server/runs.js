@@ -1987,8 +1987,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             }
             // 12-28: Balance could not pay (too low, no whole price, or not usable on this server): the one sentence names a
             // model our own nodes serve free for everyone, so the next call works (server/providers/free-chat.js). An Exchange
-            // key's run while payments are closed is told so, with the free models it may call now and where the list is.
-            if (!cancelled && !interrupted) detail = await withFreeModel(registry, code, detail, { key: ctx.exchangeKey || null });
+            // key's run while payments are closed is told so, with the free models it may call now and where the list is; a
+            // Billing that is only slow or down for a moment keeps its own sentence (credits.js tokenRefused).
+            if (!cancelled && !interrupted) detail = await withFreeModel(registry, code, detail, { key: ctx.exchangeKey || null, paymentsClosed: Boolean(err && err.paymentsClosed) });
             if (!(err instanceof AiError) && !cancelled) log.error(`[runs] ${id} crashed: ${err && err.stack || err}`);
             // ai.resting's detail is the one sentence products show; its tries and Retry-After live in the problem body
             // and the explain, never appended to that sentence. So is a Balance refusal's (12-28).
