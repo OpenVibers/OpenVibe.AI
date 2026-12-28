@@ -276,6 +276,8 @@ function messagesRouter({ runs, auth, config, registry, presets = null, receipts
         } catch (err) {
             if (live && live.opened) return live.fail(err && (err.detail || err.message), err && err.code);
             if ((err && err.status) >= 500) log.warn(`[ai] /v1/messages: ${err && err.message}`);
+            // A request refused before its run still has a receipt (server/runs.js withRefusalReceipt): its id goes in the header.
+            if (err && err.extra && err.extra.receipt_id && !res.headersSent) res.setHeader('x-openvibe-receipt-id', err.extra.receipt_id);
             return anthropicError(res, (err && err.status) || 500, err && (err.detail || err.message), err && err.code === 'credential.unsupported' ? 'invalid_request_error' : null);
         }
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);

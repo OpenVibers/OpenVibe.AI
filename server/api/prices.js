@@ -15,9 +15,10 @@
 const express = require('express');
 const { prices } = require('../setup/prices');
 const { conditional } = require('../conditional');
+const { bounded, MAX_ANSWER_BYTES } = require('../transfer-limit');
 
 /** The two routes, one function. */
-function pricesRouter({ settings = null, gpuMarket = null, fetchImpl = globalThis.fetch, clock = { now: () => Date.now() }, log = console } = {}) {
+function pricesRouter({ settings = null, gpuMarket = null, fetchImpl = globalThis.fetch, clock = { now: () => Date.now() }, log = console, maxBytes = MAX_ANSWER_BYTES } = {}) {
     const r = express.Router();
 
     /** The owner\'s own keys, for the hosts whose price only an account sees. */
@@ -53,8 +54,10 @@ function pricesRouter({ settings = null, gpuMarket = null, fetchImpl = globalThi
         }
     };
 
-    r.get('/gpus', conditional(), (req, res) => send(req, res, 'gpus'));
-    r.get('/servers', conditional(), (req, res) => send(req, res, 'servers'));
+    // Tagged for a 304, and never longer than the transfer limit (plan 238, server/transfer-limit.js).
+    const tagged = () => [conditional(), bounded({ maxBytes, log, hint: 'Ask for the other list (/gpus or /servers) on its own.' })];
+    r.get('/gpus', tagged(), (req, res) => send(req, res, 'gpus'));
+    r.get('/servers', tagged(), (req, res) => send(req, res, 'servers'));
     return r;
 }
 

@@ -58,7 +58,7 @@ function createOwnEndpointsRouter({ endpoints, auth, config, clock = { now: () =
 
     r.use('/api/v1/own-endpoints', guard);
 
-    r.get('/api/v1/own-endpoints', wrap(async (req) => ({ endpoints: await endpoints.list(req.ownPerson.subject), status: endpoints.status() })));
+    r.get('/api/v1/own-endpoints', wrap(async (req) => ({ endpoints: await endpoints.list(req.ownPerson.subject), status: await endpoints.status() })));
 
     r.post('/api/v1/own-endpoints', wrap(async (req, res) => {
         const body = req.body && typeof req.body === 'object' ? req.body : {};

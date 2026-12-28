@@ -17,6 +17,7 @@ const { redactError } = require('../redact');
 const { createMulti, isMulti, withCaller } = require('./multi');
 const { createFind } = require('./find');
 const { createContents } = require('./contents');
+const searchLocale = require('./locale');
 const adapters = ['openverse', 'commons', 'searxng', 'openvibe', 'iconify',
     'deepseek', 'brave', 'exa', 'tavily', 'serper', 'serpapi', 'jina',
     'openvibe-egress', 'perplexity', 'kagi', 'google', 'unsplash', 'pexels', 'pixabay', 'brave-images',
@@ -46,6 +47,8 @@ const credentialId = a => a.credential_id || a.id;
  * (401 or 403), kept off the answer (the receipt's reasons are the contract's) for Setup's key test to read.
  */
 const KEY_REFUSED = Symbol('search.keyRefused');
+// A search stopped by its caller (execute's signal): not an engine's failure, and charged only what ran.
+const STOPPED = Symbol('search.stopped');
 // An amount as plain decimal text, never in exponent form: the billing routes parse money the same way.
 const plainDecimal = (value) => {
     const text = String(value);
@@ -61,6 +64,9 @@ function inputFor(kind, b) {
         const unknown = wanted.filter(c => !searchClasses.isClass(c));
         if (unknown.length) throw invalid(`class must be one of ${searchClasses.CLASS_NAMES.join(', ')}`);
     }
+    // Where and in which language (server/search/locale.js): checked, lower-cased, and only for a web search.
+    const locale = searchLocale.localeOf(b);
+    if (Object.keys(locale).length && kind !== 'web') throw invalid('region and language are for web search');
     if (kind === 'reverse_image') {
         const imageUrl = typeof b.image_url === 'string' && b.image_url.startsWith('https://') && b.image_url.length <= 8192 && safeUrl(b.image_url);
         const upload = typeof b.image === 'string' && /^data:image\/(?:png|jpe?g|gif|bmp|tiff|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(b.image);
@@ -90,7 +96,7 @@ function inputFor(kind, b) {
     if (b.private != null && typeof b.private !== 'boolean') throw invalid('private must be true or false');
     if (b.require_known_rights != null && typeof b.require_known_rights !== 'boolean') throw invalid('require_known_rights must be true or false');
     if (b.allow_provider_license != null && typeof b.allow_provider_license !== 'boolean') throw invalid('allow_provider_license must be true or false');
-    return { ...b, q: kind === 'fetch' ? undefined : b.q.trim(), limit: b.limit || 10 };
+    return { ...b, ...locale, q: kind === 'fetch' ? undefined : b.q.trim(), limit: b.limit || 10 };
 }
 // ── Image rights (plan §W.2 step 1, 11-13) ─────────────────────────────────────────────────────────────────────────────
 // What a result says about reuse, kept apart from what it IS. A web-image discovery engine finds where a picture appears;
@@ -267,6 +273,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         }
         if (b.upstream && !(a.upstreams || []).includes(b.upstream)) out.push('upstream');
         if (kind === 'reverse_image' && b.image && !a.uploads) out.push('image upload');
+        out.push(...searchLocale.unsupported(a, b));
         return [...new Set(out)];
     }
     async function engines() {
@@ -413,11 +420,15 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         selected.sort((a, b) => (a.estimateNano < b.estimateNano ? -1 : a.estimateNano > b.estimateNano ? 1 : 0));
         const runnable = selected.filter(c => !c.skipReason);
         if (!runnable.length) {
-            const requested = FILTER_KEYS.filter(k => b[k] != null && b[k] !== '' && b[k] !== false && !(k === 'type' && b.type === 'icon'));
+            const requested = [...FILTER_KEYS, ...searchLocale.KEYS].filter(k => b[k] != null && b[k] !== '' && b[k] !== false && !(k === 'type' && b.type === 'icon'));
             const TERMS_REASONS = ['terms_unreviewed', 'terms_disallow_purpose', 'privacy_incompatible', 'retention_incompatible'];
             if (selected.length && selected.every(c => TERMS_REASONS.includes(c.skipReason)))
                 throw new AiError(422, 'search.terms', `No engine's terms allow this request (${searchTerms.purposeOf(b)}${b.private ? ', private' : ''})`);
-            if (skippedForFilters.size)
+            // Every engine left honours the filters: one that is resting after a failure or above the caller's price is
+            // a 503 below, not a request no engine can honour (12-23: one Serper 502 turned a minute of region searches
+            // into "cannot honour region", and a monitor's run said its feed could never work).
+            const resting = selected.some(c => FREE_SKIPS.has(c.skipReason));
+            if (skippedForFilters.size && !resting)
                 throw new AiError(422, 'search.unsupported', `No configured engine can honour the requested filters (${[...new Set(requested)].join(', ') || 'engine limitation'})`);
             if (named && named.length)
                 throw new AiError(422, 'search.unsupported', `No ${named.join(' or ')} engine serves this search`);
@@ -469,13 +480,21 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
             purpose: searchTerms.purposeOf(plan.b), subject: plan.subject });
         return { key, scope: policy.scope, ttl_s: policy.ttl_s };
     }
-    async function execute(plan, budget = Infinity) {
+    async function execute(plan, budget = Infinity, { signal = null } = {}) {
         const start = now();
         // The money is integer nano-USD from here on: what the call reserved, what it settled, what it charges.
         let incurredNano = 0n, chargeNano = 0n, openNano = 0n;   // openNano: ceilings booked for calls that failed without a count
         // Whoever books this charge is told which part of it nobody confirmed (12-23, the review of #989: a reader's timeout
         // stood on the receipt of a read as a settled $0.003).
         const priced = (x, nano) => { Object.defineProperty(x, CHARGE, { value: rateCards.usdOf(nano) }); if (openNano) Object.defineProperty(x, OPEN, { value: rateCards.usdOf(openNano) }); return x; };
+        // Only free search work supplies this signal. Stopping the consumer is not an engine failure. The stop carries
+        // what ran (nothing, for free work), so a hold is settled at that and never at the whole hold.
+        const checkStopped = () => {
+            if (signal && signal.aborted) throw priced(Object.assign(new Error('Search stopped'), {
+                code: signal.reason && signal.reason.name === 'TimeoutError' ? 'timeout' : 'stopped', [STOPPED]: true,
+            }), chargeNano);
+        };
+        checkStopped();
         const budgetNano = budget === Infinity ? null : BigInt(Math.max(0, Math.round(Number(budget) * 1e9)));
         const capNano = plan.b.max_cost_usd == null ? null : parseCostUsd(plainDecimal(plan.b.max_cost_usd));
         const attempts = [];
@@ -483,6 +502,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
         const attempt = (c, status, started, cost, reason) => ({ provider: c.provider || credentialId(c.a), engine: c.a.id, class: c.a.class, status,
             ...(reason ? { reason } : {}), time_ms: Math.max(0, now() - started), cost_usd: cost });
         for (const c of plan.candidates) {
+            checkStopped();
             const attemptStart = now();
             // A kept answer costs nothing: it is served even when the engine itself would not be called
             // (its circuit is open, or the caller's budget would not cover a call). An engine the terms
@@ -491,6 +511,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
             const kept = cachePlanFor(c, plan);
             if (kept) {
                 const hit = await searchCache.get(kept.key);
+                checkStopped();
                 if (hit) {
                     const out = { results: hit.results, receipt: receipt(plan, c.a.id, incurredNano, start, null, c.a.class, c.card, c.ceilingNano, { hit: true, age_s: hit.age_s }) };
                     if (!searchContract.check(plan.kind === 'web' ? 'web' : 'images', out).valid) throw new Error('Invalid search response');
@@ -522,11 +543,20 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                     c.key = providerSecret(current, env) || (c.a.key_env && env[c.a.key_env]);
                     if (c.a.key_env && !c.key) { attempts.push(attempt(c, 'skipped', attemptStart, 0, 'no_credentials')); continue; }
                 }
+                if (signal) {
+                    const request = boundFetch;
+                    boundFetch = (url, init = {}) => {
+                        checkStopped();
+                        return request(url, { ...init, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal });
+                    };
+                }
+                checkStopped();
                 const options = { fetchImpl: boundFetch, key: c.key, env: c.env, now, publicBase, kind: plan.kind };
                 attempted = true;
                 const raw = plan.kind === 'fetch' ? await c.a.read(plan.b, options)
                     : plan.kind === 'reverse_image' ? await c.a.reverse(plan.b, options)
                     : await c.a.search(c.q ? { ...plan.b, q: c.q } : plan.b, options);
+                checkStopped();
                 // The settle is the card's price × the units the call used. An engine that reports what the
                 // provider charged (a token-priced reader, an answer engine) settles at that amount instead.
                 const rows = Array.isArray(raw) ? raw : raw.rows;
@@ -551,6 +581,7 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
                 priced(out, chargeNano + (c.own ? 0n : costNano));
                 return out;
             } catch (error) {
+                checkStopped();
                 // An upstream error can carry the request URL, and a request URL can carry the key.
                 redactError(error);
                 // A transport timeout or malformed successful response may already be billed.
@@ -576,7 +607,15 @@ function createSearch({ fetchImpl = guardedFetch, env = process.env, now = () =>
     }
     async function search(kind, b, context = {}) {
         const plan = context.plan || await prepare(kind, b, context);
-        if (!plan.multi) return execute(plan, context.budget);
+        if (!plan.multi) {
+            // A free single search stops with its caller (POST /v1/search when the client hangs up): no engine call starts
+            // after the stop and one in flight is aborted. A plan that may cost anything runs as before.
+            const free = plan.candidates.every((c) => c.skipReason || c.ceilingNano === 0n);
+            return execute(plan, context.budget, { signal: free ? context.signal || null : null }).catch((error) => {
+                if (!error || !error[STOPPED]) throw error;
+                throw Object.defineProperty(new AiError(499, 'search.cancelled', 'The caller left'), CHARGE, { value: error[CHARGE] });
+            });
+        }
         const out = await multi.executeMulti(plan, context.budget, { onEvent: context.onEvent || null, signal: context.signal || null });
         // Measured, not awaited: a slow store never holds the answer back. A cached or stopped search says nothing about
         // what its depth costs.

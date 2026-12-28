@@ -19,9 +19,14 @@
  * - Windows are fixed (epoch-aligned, AI_LOCAL_LLM_BUDGET_WINDOW_S): a hold that crosses a boundary is split, each
  *   part counted in the window it fell in.
  * - Budgeted callers' settled time is kept in ai_local_model_usage, so a restart does not hand every caller a fresh
- *   window; until that ledger has been read, budgeted callers are not admitted.
- * - Calls are counted when one is sent to the model (dispatched), once per send (a retry is another call); the
- *   seconds are how long the slot was held, sent or not.
+ *   window; until that ledger has been read, budgeted callers are not admitted. A write that fails is kept and
+ *   tried again with the next write and at flush(), which rejects while any settled time is still unwritten. Each
+ *   write is the window's whole settled time and never lowers the row, so a write that landed although its reply was
+ *   lost (the database client's query timeout) and is sent again does not count the same time twice.
+ * - Calls are counted when one is sent to the model (send), once per send; the seconds are how long the slot was
+ *   held, sent or not. The first send is the claim's; every later one for the same ticket (the pool's retry, or the
+ *   adapter asking again, e.g. a Link machine and then the host's own server) is decided at that moment, and is not
+ *   sent once the caller's time is spent.
  */
 
 const SERVICE_ID_RE = /^[a-z][a-z0-9_.-]{0,40}$/;
@@ -60,6 +65,9 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
     let loaded = !enabled || !db;   // nothing to read when budgets are off or there is no database
     let loading = null;
     let writes = Promise.resolve();
+    const unwritten = new Map();   // `${window}|${caller}` -> { caller, w, ms }: the window's settled ms, not yet written
+    const stored = new Map();      // `${window}|${caller}` -> the ms the ledger is known to hold (read back or written)
+    const startedAt = now();   // the calls, seconds and refusals in snapshot() count from here
 
     function total(caller) {
         let e = totals.get(caller);
@@ -73,9 +81,13 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
         return null;
     }
 
+    /** The budget in whole milliseconds: the one number every decision and the console's view compare with. */
+    const budgetMs = (budget) => Math.round(budget * 1000);
+
     function forget(t) {
         const current = windowOf(t);
         for (const w of ledger.keys()) if (w < current) ledger.delete(w);
+        for (const key of stored.keys()) if (Number(key.split('|')[0]) < current && !unwritten.has(key)) stored.delete(key);
     }
 
     /** Settled plus still-held milliseconds of this caller in the window that holds t. */
@@ -98,6 +110,7 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
                     const w = Number(r.window_start);
                     if (!ledger.has(w)) ledger.set(w, new Map());
                     ledger.get(w).set(r.caller, Number(r.held_ms) || 0);
+                    stored.set(`${w}|${r.caller}`, Number(r.held_ms) || 0);
                 }
                 loaded = true;
             })().catch((err) => {
@@ -118,7 +131,7 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
         if (budget == null) return { ok: true, caller, budget };
         const no = (why) => (count ? refuse(caller, why) : { ok: false, caller, why });
         if (!loaded) return no(`${caller}'s local model budget cannot be checked: its ledger has not been read`);
-        if (usedMs(caller, now()) >= budget * 1000) return no(`${caller} has used its ${budget} s of the local model for this window`);
+        if (usedMs(caller, now()) >= budgetMs(budget)) return no(`${caller} has used its ${budget} s of the local model for this window`);
         return { ok: true, caller, budget };
     }
 
@@ -148,19 +161,49 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
     /** Whether the ticket's caller still has time left, for sending the same work again (a retry). */
     function within(ticket) {
         if (!ticket || ticket.budget == null) return true;
-        return usedMs(ticket.caller, now()) < ticket.budget * 1000;
+        return usedMs(ticket.caller, now()) < budgetMs(ticket.budget);
     }
 
-    /** One request sent to the model under this ticket. */
-    function dispatched(ticket) {
-        if (ticket) total(ticket.caller).calls++;
+    /**
+     * One request about to be sent to the model under this ticket → true (sent, counted as a call) or false (not
+     * sent: the caller's time is spent, counted as a refusal). The first is the claim's own; each later one is
+     * decided now, with no await between this and the send.
+     */
+    function send(ticket) {
+        if (!ticket) return true;
+        if (ticket.sends > 0 && !within(ticket)) { total(ticket.caller).refused++; return false; }
+        ticket.sends = (ticket.sends || 0) + 1;
+        total(ticket.caller).calls++;
+        return true;
     }
 
-    function persist(caller, w, ms) {
-        writes = writes.then(() => db.prepare(`INSERT INTO ai_local_model_usage (caller, window_ms, window_start, held_ms, updated_at) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (caller, window_ms, window_start) DO UPDATE SET held_ms = ai_local_model_usage.held_ms + excluded.held_ms, updated_at = excluded.updated_at`)
-            .run(caller, windowMs, w, ms, new Date(now()).toISOString()))
-            .catch((err) => { log.warn(`[ai] the local model's budget ledger could not be written: ${err && err.message}`); });
+    /**
+     * Writes every window total not yet in the ledger; one that fails stays for the next try. Never rejects. A total is
+     * this process's whole settled time in that window (the row read back at ready(), plus what it settled since), and
+     * the row keeps the larger of what it holds and what is written: sending the same total again changes nothing.
+     */
+    async function drain() {
+        for (const [key, part] of [...unwritten]) {
+            unwritten.delete(key);
+            try {
+                await db.prepare(`INSERT INTO ai_local_model_usage (caller, window_ms, window_start, held_ms, updated_at) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (caller, window_ms, window_start) DO UPDATE SET held_ms = GREATEST(ai_local_model_usage.held_ms, excluded.held_ms), updated_at = excluded.updated_at`)
+                    .run(part.caller, windowMs, part.w, part.ms, new Date(now()).toISOString());
+                stored.set(key, Math.max(stored.get(key) || 0, part.ms));
+            } catch (err) {
+                // Settled again while this write was failing: the newer total already holds this one.
+                if (!unwritten.has(key)) unwritten.set(key, part);
+                log.warn(`[ai] the local model's budget ledger could not be written (kept, tried again): ${err && err.message}`);
+            }
+        }
+    }
+
+    /** Settled ms the ledger does not hold yet. */
+    const missingMs = () => [...unwritten].reduce((n, [key, p]) => n + Math.max(0, p.ms - (stored.get(key) || 0)), 0);
+
+    function persist(caller, w, totalMs) {
+        unwritten.set(`${w}|${caller}`, { caller, w, ms: totalMs });
+        writes = writes.then(drain);
     }
 
     /** The ticket gave the slot back: its hold is settled, each part in the window it fell in. */
@@ -174,18 +217,24 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
             if (!ledger.has(w)) ledger.set(w, new Map());
             const byCaller = ledger.get(w);
             byCaller.set(ticket.caller, (byCaller.get(ticket.caller) || 0) + (to - from));
-            if (enabled && db && ticket.budget != null) persist(ticket.caller, w, to - from);
+            if (enabled && db && ticket.budget != null) persist(ticket.caller, w, byCaller.get(ticket.caller));
             from = to;
         }
         forget(end);
     }
 
-    /** Resolves when every settled hold so far has been written. */
-    function flush() { return writes; }
+    /** Resolves when every settled hold so far has been written; tries the unwritten ones again, and rejects if any is left. */
+    async function flush() {
+        writes = writes.then(drain);
+        await writes;
+        if (unwritten.size) {
+            const ms = missingMs();
+            throw Object.assign(new Error(`the local model's budget ledger is missing ${ms / 1000} s of settled time`), { code: 'local_model.ledger_unwritten' });
+        }
+    }
 
     /** Per caller: calls, seconds held, refusals, this window's seconds (settled and held) and the budget (null: none). */
-    function snapshot() {
-        const t = now();
+    function snapshot(t = now()) {
         const w = ledger.get(windowOf(t));
         const names = new Set([...totals.keys(), ...(w ? w.keys() : []), ...[...active].map((k) => k.caller)]);
         return [...names].sort().map((caller) => {
@@ -195,7 +244,44 @@ function createLocalShare({ budgets = '', windowSeconds = 3600, now = () => Date
         });
     }
 
-    return { admit, would, claim, within, dispatched, settle, ready, flush, snapshot, enabled };
+    /**
+     * The operator's view (the AI console's local-model section): snapshot() per caller, plus each caller named in the
+     * budget spec that has not used the model yet, what it has left this window and its state: `no_budget`, `within`,
+     * `spent` (skipped on the local offer until the window turns) or `unchecked` (its time could not be read back
+     * from the ledger, so it is refused). The window's time is read back first, so a restart does not show zero.
+     */
+    async function report() {
+        await ready();
+        const round = (s) => Math.round(s * 1000) / 1000;
+        const iso = (ms) => new Date(ms).toISOString();
+        const t = now();   // one reading of the clock: the window and every caller's time in it
+        const seen = snapshot(t);
+        const unused = [...limits.keys()].filter((c) => c !== '*' && !seen.some((r) => r.caller === c))
+            .map((caller) => ({ caller, calls: 0, seconds: 0, refused: 0, window_seconds: 0, budget_seconds: limits.get(caller) }));
+        const callers = [...seen, ...unused].sort((a, b) => (a.caller < b.caller ? -1 : a.caller > b.caller ? 1 : 0)).map((r) => {
+            const budget = r.budget_seconds;
+            // The same comparison verdict() refuses on, so `spent` is exactly what the next claim is refused for.
+            const leftMs = budget == null ? null : budgetMs(budget) - usedMs(r.caller, t);
+            const state = budget == null ? 'no_budget' : !loaded ? 'unchecked' : leftMs <= 0 ? 'spent' : 'within';
+            return { ...r, seconds: round(r.seconds), window_seconds: round(r.window_seconds),
+                left_seconds: budget == null ? null : round(Math.max(0, leftMs) / 1000), state };
+        });
+        const w = windowOf(t);
+        return {
+            budgets: enabled ? 'on' : 'off',
+            ledger: !enabled ? 'off' : !db ? 'memory' : !loaded ? 'unreadable' : unwritten.size ? 'unwritten' : 'read',
+            // Settled time the ledger does not hold yet (a failed write, tried again): a restart now would not see it.
+            unwritten_seconds: round(missingMs() / 1000),
+            window: { seconds: windowMs / 1000, started_at: iso(w), ends_at: iso(w + windowMs) },
+            other_callers_budget_seconds: limits.has('*') ? limits.get('*') : null,
+            counted_since: iso(startedAt),
+            callers,
+            totals: callers.reduce((t, r) => ({ calls: t.calls + r.calls, seconds: round(t.seconds + r.seconds), refused: t.refused + r.refused }),
+                { calls: 0, seconds: 0, refused: 0 }),
+        };
+    }
+
+    return { admit, would, claim, within, send, dispatched: send, settle, ready, flush, snapshot, report, enabled };
 }
 
 module.exports = { createLocalShare, parseBudgets, callerOf };

@@ -51,6 +51,27 @@ function createPriceStore({ db, clock = { now: () => Date.now() } }) {
         return list({ status: 'pending', limit });
     }
 
+    /**
+     * How many changes wait for the owner, per registered model: every one, never a capped list (a list cut at N
+     * would call the models past N "nothing waiting"). One provider's models, or all of them.
+     */
+    async function pendingCounts({ provider = null } = {}) {
+        const rows = await db.prepare(`SELECT pc.provider_key, pc.model_key, COUNT(*) AS n FROM price_changes pc
+            WHERE pc.status = 'pending'${provider ? ' AND pc.provider_key = ?' : ''}
+              AND EXISTS (SELECT 1 FROM models m WHERE m.provider_key = pc.provider_key AND m.model_key = pc.model_key)
+            GROUP BY pc.provider_key, pc.model_key`).all(...(provider ? [provider] : []));
+        return (rows || []).map((r) => ({ provider_key: r.provider_key, model_key: r.model_key, count: Number(r.n) || 0 }));
+    }
+
+    /** How many registered models of each provider have a change waiting for the owner: one row per provider. */
+    async function pendingProviders() {
+        const rows = await db.prepare(`SELECT pc.provider_key, COUNT(DISTINCT pc.model_key) AS n FROM price_changes pc
+            WHERE pc.status = 'pending'
+              AND EXISTS (SELECT 1 FROM models m WHERE m.provider_key = pc.provider_key AND m.model_key = pc.model_key)
+            GROUP BY pc.provider_key`).all();
+        return (rows || []).map((r) => ({ provider_key: r.provider_key, models: Number(r.n) || 0 }));
+    }
+
     /** The changes the catalog and the Exchange changelog show: the ones that are live. */
     async function live({ limit = 100, provider = null } = {}) {
         const where = `status IN ('applied', 'approved')`;
@@ -80,7 +101,7 @@ function createPriceStore({ db, clock = { now: () => Date.now() } }) {
             .run(iso(), provider_key, model_key, field, except || '');
     }
 
-    return { record, list, get, pending, live, decide, supersede, FIELDS, FIELD_NAMES };
+    return { record, list, get, pending, pendingCounts, pendingProviders, live, decide, supersede, FIELDS, FIELD_NAMES };
 }
 
 module.exports = { createPriceStore, FIELDS, FIELD_NAMES };

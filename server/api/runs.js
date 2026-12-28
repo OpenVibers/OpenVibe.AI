@@ -142,7 +142,11 @@ function runsRouter({ choices = null, runs, registry, auth, config, log = consol
             const wait = Math.max(0, Math.min(Number(req.query.wait) || 0, config.runs.maxWaitMs));
             if (req.query.stream === '1') return await createAndStream(req, res, req.body || {}, wait || config.runs.maxWaitMs);
             await createAndRespond(req, res, req.body || {}, wait);
-        } catch (err) { if (!res.headersSent) sendError(res, err, req.ov, log); else if (!res.writableEnded) res.end(); }
+        } catch (err) {
+            // A request refused before its run has a receipt (server/runs.js): receipt_id in the problem, and in the header.
+            if (!res.headersSent && err && err.extra && err.extra.receipt_id) res.setHeader('X-OpenVibe-Receipt-Id', err.extra.receipt_id);
+            if (!res.headersSent) sendError(res, err, req.ov, log); else if (!res.writableEnded) res.end();
+        }
     });
 
     r.get('/api/v1/runs', read, async (req, res) => {
@@ -174,8 +178,11 @@ function runsRouter({ choices = null, runs, registry, auth, config, log = consol
 
     r.post('/api/v1/runs/:id/retry', create, async (req, res) => {
         try {
+            const body = req.body && typeof req.body === 'object' ? req.body : {};
             const created = await runs.retry(req.params.id, req.principal, { trace: req.ov.traceId, requestId: req.ov.requestId,
-                principalHas: has(req), shadowIngress: req.query.stream !== '1' && shadowIngress(req) });
+                principalHas: has(req), shadowIngress: req.query.stream !== '1' && shadowIngress(req),
+                authorizeWorkflow: (workflowKey) => checkNamespace(req, workflowKey),
+                ...(Object.prototype.hasOwnProperty.call(body, 'input') ? { input: body.input } : {}) });
             const wait = Math.max(0, Math.min(Number(req.query.wait) || 0, config.runs.maxWaitMs));
             const run = await runs.explained(await runs.wait(created, wait));
             res.status(runs.TERMINAL.has(run.status) ? 201 : 202).json({ run });

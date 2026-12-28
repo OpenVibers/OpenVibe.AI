@@ -23,6 +23,7 @@ const { http } = require('openvibe-contracts');
 const { createCatalog, KINDS: catalogKinds } = require('../exchange/catalog');
 const { createUsage } = require('../exchange/usage');
 const { conditional } = require('../conditional');
+const { bounded, pageOf, pageList, MAX_ANSWER_BYTES } = require('../transfer-limit');
 
 const CATALOG_MS = 30_000;
 
@@ -84,10 +85,12 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
     const market = require('../exchange/market').createMarket({ db, registry, catalog: all, config, clock, fidelity: fidelitySource });
     const usageByWindow = new Map();
     const r = express.Router();
-    r.use(require('./measured-metrics').measuredMetricsRouter({ db, clock, log }));
+    const maxBytes = config && config.publicReads ? config.publicReads.maxAnswerBytes : MAX_ANSWER_BYTES;
+    r.use(require('./measured-metrics').measuredMetricsRouter({ db, clock, log, maxBytes }));
 
-    // A public read: cached for `seconds`, and tagged so a reader who has this answer gets a 304 (plan 238).
-    const publicCache = (seconds) => [(req, res, next) => { res.set('Cache-Control', `public, max-age=${seconds}`); next(); }, conditional()];
+    // A public read: cached for `seconds`, tagged so a reader who has this answer gets a 304, and never longer than
+    // the transfer limit (plan 238, server/transfer-limit.js).
+    const publicCache = (seconds) => [(req, res, next) => { res.set('Cache-Control', `public, max-age=${seconds}`); next(); }, conditional(), bounded({ maxBytes, log })];
 
     // A caller that may run may read the presets; the same guard writes them (a preset is the caller's own).
     const read = auth.appOrCap(CAPS.appRun, CAPS.runCreate, CAPS.runRead);
@@ -95,8 +98,9 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
     const usageRead = auth.requireCap(CAPS.usageRead);
     const wrap = (fn) => async (req, res) => { try { const out = await fn(req, res); if (out !== undefined) res.json(out); } catch (err) { sendError(res, err, req.ov, log); } };
     const body = (req) => (req.body && typeof req.body === 'object' ? req.body : {});
-    const effortAnalytics = require('../effort/analytics').createAnalytics({ db, catalog, registry, pool, clock });
+    const effortAnalytics = require('../effort/analytics').createAnalytics({ db, catalog, registry, pool, clock, fidelity: fidelitySource });
     r.get('/api/v1/exchange/estimate', publicCache(30), wrap(req => effortAnalytics.estimate(req.query)));
+    r.get('/api/v1/exchange/curves', publicCache(30), wrap(() => effortAnalytics.curves()));
     r.get('/api/v1/me/ladders/:id', read, wrap(req => effortAnalytics.ladder(req.params.id, req.principal)));
 
     /** The owner a preset belongs to: the app's project, else the person the token acts for, else the service. */
@@ -212,8 +216,16 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
             }
             const window = windowOf(req, res);
             if (!window) return undefined;
-            res.json(await allFor(kind, window));
-        } catch (err) { next(err); }
+            // ?limit= and ?cursor= page the models (at most 500 a page, in slug order: the full list's order follows
+            // live traffic, so a position would repeat or skip a model between two pages); without them the whole
+            // catalogue, as before. count, families and kinds stay those of the whole catalogue.
+            let page;
+            try { page = pageOf(req.query); } catch (err) { return http.sendProblem(res, 422, err.code, { detail: err.detail || err.message, ctx: req.ov }); }
+            const out = await allFor(kind, window);
+            if (!page) return res.json(out);
+            const { rows, next_cursor } = pageList(out.models, page);
+            return res.json({ ...out, models: rows, cursor: page.cursor, limit: page.limit, next_cursor });
+        } catch (err) { return next(err); }
     });
 
     r.get('/api/v1/exchange/directory', publicCache(60), wrap(async () =>
@@ -229,7 +241,7 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
             if (!ownEndpoints) return res.status(503).json({ error: 'GPU quotes unavailable' });
             const model = String(req.params.model);
             const strategy = String(req.query.strategy || 'cheapest');
-            if (!ownEndpoints.status().models.some(m => m.key === model) || !['automatic','cheapest','fastest','private','own'].includes(strategy)) return res.status(422).json({ error: 'unknown model or strategy' });
+            if (!ownEndpoints.baseStatus().models.some(m => m.key === model) || !['automatic','cheapest','fastest','private','own'].includes(strategy)) return res.status(422).json({ error: 'unknown model or strategy' });
             const key = model + ':' + strategy;
             let entry = gpuQuotes.get(key);
             if (!entry || entry.until < clock.now()) {
@@ -240,11 +252,13 @@ function exchangeRouter({ db, registry, pool, quotas = null, env = process.env, 
         } catch (err) { next(err); }
     });
 
-    r.get('/api/v1/exchange/endpoints', publicCache(30), (req, res) => {
-        res.json(ownEndpoints ? ownEndpoints.status() : {
-            enabled: false, reason: 'The GPU provider is not set up yet, so no endpoint can start.', reasons: ['The GPU provider is not set up yet, so no endpoint can start.'],
-            billing: false, models: [],
-        });
+    r.get('/api/v1/exchange/endpoints', publicCache(30), async (req, res, next) => {
+        try {
+            res.json(ownEndpoints ? await ownEndpoints.status() : {
+                enabled: false, reason: 'The GPU provider is not set up yet, so no endpoint can start.', reasons: ['The GPU provider is not set up yet, so no endpoint can start.'],
+                billing: false, models: [],
+            });
+        } catch (err) { next(err); }
     });
 
     r.get('/api/v1/exchange/models/:slug', publicCache(30), async (req, res, next) => {

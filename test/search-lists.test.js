@@ -57,7 +57,8 @@ const MAKERS = [
             const yes = (b) => (b === null ? 'unknown' : b ? 'yes' : 'no');
             return { json: {
                 criteria: { c1: { value: yes(m.city === 'Lisbon'), reason: `In ${m.city}.`, cited: [1] }, c2: { value: yes(m.founded == null ? null : m.founded >= 2020), reason: m.founded ? `Founded ${m.founded}.` : 'The sources do not say.', cited: [1, 9] } },
-                enrichments: { staff: m.staff, kind: m.staff > 5 ? 'workshop' : 'studio' },
+                // A count the sources do not give comes back blank (" "), as models do: it is unknown, never 0.
+                enrichments: { staff: m.staff == null ? ' ' : m.staff, kind: m.staff > 5 ? 'workshop' : 'studio' },
             }, cost_usd: 0.001 };
         }
         throw new Error('unexpected ' + req.schemaName);
@@ -78,6 +79,7 @@ const MAKERS = [
         const alfama = done.items[0];
         assert.deepEqual([alfama.criteria['Based in Lisbon'].value, alfama.criteria['Founded in 2020 or later'].citations.map((c) => c.n), alfama.enrichments], ['yes', [1], { staff: 4, kind: 'studio' }], 'a source that does not exist is dropped');
         assert.equal(alfama.url, 'https://alfama-lanterns.example/');
+        assert.deepEqual(done.items[1].enrichments, { staff: null, kind: 'studio' }, 'a blank number column is unknown (null), never 0');
         const all = await lists.get(OWNER, made1.id, { rejected: true });
         assert.deepEqual(all.items.filter((i) => i.status === 'rejected').map((i) => [i.name, i.criteria[i.name === 'Porto Lamps' ? 'Based in Lisbon' : 'Founded in 2020 or later'].reason]), [['Tejo Light Works', 'Founded 2015.'], ['Porto Lamps', 'In Porto.']], 'what was thrown away, and why');
         assert.ok(asked.some((b) => b.category === 'company'), 'a company list searches as a company search');

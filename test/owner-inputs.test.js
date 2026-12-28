@@ -478,6 +478,11 @@ t.test('the tested revision is never one that did not save the key: when the his
     const garbled = memStore(2002, (rev) => (rev >= 7 ? 'fp-b' : 'fp-a'));
     const notAList = await stateOf({ ...garbled, history: async (o = {}) => (o.before === 2003 ? garbled.history(o) : { rows: [] }) });
     assert.deepStrictEqual([notAList.active, notAList.revision], [2002, null]);
+    // A sealed store whose marker cannot be read cannot tell the envelope sent from an older one with the same
+    // fingerprint (a key entered again after a move), so it names no revision either.
+    const blindStore = { ...memStore(9, () => 'fp-a'), sealed: true, secretMarker: async () => { throw new Error('the marker could not be read'); } };
+    const blindState = await stateOf(blindStore);
+    assert.deepStrictEqual([blindState.revision, blindState.saved], [null, 'in_use']);
     // Within the read, the origin is established: where the value changed, or the start of the history.
     assert.strictEqual((await stateOf(memStore(2002, (rev) => (rev >= 1500 ? 'fp-b' : 'fp-a')))).revision, 1500);
     assert.strictEqual((await stateOf(memStore(300, () => 'fp-a'))).revision, 1);
@@ -623,6 +628,11 @@ t.test('when whether a key is saved in Setup cannot be read, the settings file k
     assert.deepStrictEqual([r.body.tested, r.body.setup.current], [{ source: null, revision: null }, { revision: null, value: 'unknown' }]);
     assert.match(r.body.message, /^Whether a key is saved in Setup could not be read, so nothing was tested; test again\./);
     assert.ok(!calls.slice(sent).some((c) => c.url.startsWith('https://keytest.example/')), 'nothing was sent to the provider');
+    // The rule that a key nothing free can check keeps ok true never reaches an unread Setup key: whatever the
+    // settings file key behind it answered, the Setup dot (it reads only ok) must not show it working.
+    const { providerKeyReport } = require('../server/owner-inputs');
+    const blind = providerKeyReport('Key Test', { ok: true, unproven: true, source: 'env', state: { active: 1, revision: null, saved: 'unknown', staged: null, availability: { state: 'available', reason: null } } });
+    assert.deepStrictEqual([blind.ok, blind.state], [false, 'unknown']);
 });
 
 t.test('a search provider\'s availability counts its paused search engine, not only its models', async () => {

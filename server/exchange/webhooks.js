@@ -3,8 +3,9 @@
  * Exchange webhooks (design EXCHANGE-REMAKE-2026-11-06, "For builders", item 7).
  *
  * A developer registers an https receiver with their Network developer key (or a person's own token) on the public
- * Exchange API. AI then sends three events: usage (an answered request), earnings (a community offer earned credits
- * or kudos) and offer.down (an endpoint offer was removed). Every delivery carries
+ * Exchange API. AI then sends these events: usage (an answered request), earnings (a community offer earned credits
+ * or kudos), offer.down (an endpoint offer was removed), search.monitor (a monitor found new pages) and, while
+ * AI_FIND_FEEDS=1, find.feed.new|changed|ending (a Find feed's thing appeared, changed or is about to end). Every delivery carries
  * X-OpenVibe-Signature-V2: t=<unix seconds>, v2=<hex HMAC-SHA256 of "<t>.<raw body>"> -- exactly the header
  * openvibe-sdk/exchange's verifyWebhook checks, in constant time, with a 300-second timestamp window. The event id,
  * the type and the delivery id ride beside it so a receiver can deduplicate and log.
@@ -25,8 +26,12 @@ const { ids } = require('openvibe-contracts');
 const { AiError, parseJson, sha256 } = require('../util');
 
 // search.monitor (12-04): a search monitor's run found results no earlier run had (server/search/monitors.js).
-const EVENTS = Object.freeze(['usage', 'earnings', 'offer.down', 'search.monitor']);
-const EVENT_SET = new Set(EVENTS);
+// find.feed.* (plan new 91, 12-22): one event per Find feed event, each type its own, so a receiver can take only the
+// ones it wants (a shop only `ending`, a catalogue only `new`). Offered and sent only while AI_FIND_FEEDS=1.
+const FIND_FEED_TYPES = Object.freeze(['new', 'changed', 'ending']);
+const FIND_FEED_EVENTS = Object.freeze(FIND_FEED_TYPES.map((t) => `find.feed.${t}`));
+const EVENTS = Object.freeze(['usage', 'earnings', 'offer.down', 'search.monitor', ...FIND_FEED_EVENTS]);
+const FIND_FEED_SET = new Set(FIND_FEED_EVENTS);
 const OWNER_RE = /^(?:usr|prj)_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ENDPOINT_ID = /^whk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const MAX_URL = 2048;
@@ -96,6 +101,10 @@ function createWebhooks({ db, config = null, clock = { now: () => Date.now() }, 
         maxDelayMs: Math.max(1000, Number(cfg.maxDelayMs) || 3600000),
     };
     const tickMs = Math.max(250, Number(cfg.tickMs) || 1000);
+    // The events a receiver may take now: find.feed.* only while Find feeds are switched on (off by default).
+    const findFeeds = cfg.findFeeds === true;
+    const offered = Object.freeze(EVENTS.filter((e) => findFeeds || !FIND_FEED_SET.has(e)));
+    const EVENT_SET = new Set(offered);
     const safeLookup = egress.createSafeLookup({ ...(lookup ? { lookup } : {}) });
 
     let timer = null;
@@ -115,11 +124,11 @@ function createWebhooks({ db, config = null, clock = { now: () => Date.now() }, 
             if (!['url', 'events', 'description'].includes(k)) throw new AiError(422, 'exchange.webhook_invalid', `unknown field ${k}`);
         }
         const url = judgeUrl(b.url).toString();
-        let events = EVENTS.slice();
+        let events = offered.slice();
         if (b.events != null) {
             if (!Array.isArray(b.events) || !b.events.length) throw new AiError(422, 'exchange.webhook_invalid', 'events must be a non-empty array');
             events = [...new Set(b.events.map((e) => String(e)))];
-            if (events.some((e) => !EVENT_SET.has(e))) throw new AiError(422, 'exchange.webhook_invalid', `events must be among ${EVENTS.join(', ')}`);
+            if (events.some((e) => !EVENT_SET.has(e))) throw new AiError(422, 'exchange.webhook_invalid', `events must be among ${offered.join(', ')}`);
         }
         const description = b.description == null ? null : cut(String(b.description).trim(), 200) || null;
         const existing = (await endpointRows().all()).filter((r) => r.owner_subject === owner);
@@ -245,9 +254,11 @@ function createWebhooks({ db, config = null, clock = { now: () => Date.now() }, 
         if (!enabled) return { sent: 0, delivered: 0, failed: 0 };
         const due = iso(clock.now());
         const lease = iso(clock.now() + Math.max(30000, timeoutMs + 30000));
+        // Find feeds switched off: a find.feed.* delivery queued while they were on waits, unsent, until they are on again.
+        const held = findFeeds ? '' : ` AND d.event_type NOT IN (${FIND_FEED_EVENTS.map((e) => `'${e}'`).join(', ')})`;
         const rows = await db.prepare(`SELECT d.*, e.url, e.secret FROM exchange_webhook_deliveries d
             JOIN exchange_webhook_endpoints e ON e.id = d.endpoint_id
-            WHERE d.status = 'pending' AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?)
+            WHERE d.status = 'pending' AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?)${held}
             ORDER BY d.next_attempt_at NULLS FIRST, d.created_at LIMIT ?`).all(due, Math.max(1, Math.min(100, Number(limit) || 25)));
         let sent = 0;
         let delivered = 0;
@@ -370,6 +381,28 @@ function createWebhooks({ db, config = null, clock = { now: () => Date.now() }, 
         return queued;
     }
 
+    /**
+     * One Find feed event (server/search/find-feeds.js) to the feed owner's receivers, as its own type:
+     * find.feed.new, find.feed.changed or find.feed.ending. The feed event's id is the source, so the same feed event always
+     * carries the same evt_ id and a receiver can drop a repeat. The payload carries the thing's facts (only the feed's own typed fields),
+     * what changed (from, to) and the address of the page that said so: never a page's text, a picture or a cost.
+     */
+    async function findFeed({ owner, feed, event, thing = null } = {}) {
+        if (!enabled || !findFeeds || !feed || !event || !FIND_FEED_TYPES.includes(event.type) || !event.id) return 0;
+        const data = {
+            feed: { id: String(feed.id), name: feed.name == null ? null : cut(feed.name, 200) },
+            event: { id: String(event.id), type: event.type, at: event.at || iso(clock.now()), run: event.run || null },
+            thing: thing ? {
+                id: String(thing.id), version: Number(thing.version) || 1,
+                facts: thing.facts && typeof thing.facts === 'object' && !Array.isArray(thing.facts) ? thing.facts : {},
+                ends_at: thing.ends_at || null,
+            } : { id: String(event.thing || '') },
+            ...(event.type === 'changed' && event.changes && typeof event.changes === 'object' ? { changes: event.changes } : {}),
+            ...(event.source ? { source: cut(event.source, 2000) } : {}),
+        };
+        return emit({ owner, type: `find.feed.${event.type}`, source: `find|${event.id}`, data });
+    }
+
     /** Start the retry worker (off in tests, which call deliverDue with their own clock). */
     function start() {
         if (!enabled || timer) return;
@@ -387,7 +420,7 @@ function createWebhooks({ db, config = null, clock = { now: () => Date.now() }, 
         timer = null;
     }
 
-    return { enabled, EVENTS, list, create, remove, deliveries, emit, usage, offerDown, deliverDue, start, stop, _test: { judgeUrl, delayAfter } };
+    return { enabled, EVENTS: offered, list, create, remove, deliveries, emit, usage, offerDown, findFeed, deliverDue, start, stop, _test: { judgeUrl, delayAfter } };
 }
 
-module.exports = { createWebhooks, judgeUrl, EVENTS };
+module.exports = { createWebhooks, judgeUrl, EVENTS, FIND_FEED_EVENTS };

@@ -23,6 +23,7 @@
 const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
 const { CATEGORIES } = require('./extras');
+const { plainNumber } = require('./find-amounts');
 const { settledCharge } = require('./late-read');   // a search's charge once the paid work it gave up on has ended
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
@@ -321,7 +322,7 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
         const enrichments = {};
         for (const e of spec.enrichments) {
             const v = (j.enrichments || {})[e.name];
-            enrichments[e.name] = v == null ? null : e.type === 'number' ? (Number.isFinite(Number(v)) ? Number(v) : null)
+            enrichments[e.name] = v == null ? null : e.type === 'number' ? plainNumber(v)   // " ", "" or [] is unknown (null), never 0
                 : e.type === 'choice' ? (e.options.includes(v) ? v : null) : String(v).slice(0, 500);
         }
         const values = Object.values(criteria).map((x) => x.value);

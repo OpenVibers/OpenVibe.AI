@@ -34,7 +34,7 @@
 const { AiError } = require('../util');
 const floor = require('../policy/floor');
 const { siteOf } = require('./fusion');
-const { PROFILES, profileSet, fieldOf, schemaFields, listProfiles } = require('./find-profiles');
+const { PROFILES, profileSet, fieldOf, schemaFields, listProfiles, FIND_TIME_MS } = require('./find-profiles');
 const { agreeOn, aboutIt, namedBy, read, support, complete } = require('./find-agree');
 const { amountsIn } = require('./find-amounts');
 const { decodeImage } = require('./transport');
@@ -146,7 +146,18 @@ function inputOf(b, profiles = PROFILES) {
     };
 }
 
-/** The photo as the model gets it: at most 1280 px, from a data URL or a public https address checked at every hop. */
+/** p, or an AbortError as soon as signal ends (a guard or a reader that does not listen to it is not waited for). */
+const orStopped = (p, signal) => !signal ? p : new Promise((resolve, reject) => {
+    const stopped = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    if (signal.aborted) { Promise.resolve(p).catch(() => {}); return stopped(); }
+    signal.addEventListener('abort', stopped, { once: true });
+    Promise.resolve(p).then((x) => { signal.removeEventListener('abort', stopped); resolve(x); }, (e) => { signal.removeEventListener('abort', stopped); reject(e); });
+});
+
+/**
+ * The photo as the model gets it: at most 1280 px, from a data URL or a public https address checked at every hop. signal
+ * stops the address's check, its fetch and its body (the caller leaving, or the find's time limit): an AbortError then.
+ */
 async function pictureOf(image, { fetchImpl, targetGuard, signal }) {
     if (image.data_url) {
         let got;
@@ -159,8 +170,8 @@ async function pictureOf(image, { fetchImpl, targetGuard, signal }) {
     for (let hop = 0; hop <= 3; hop++) {
         let r;
         try {
-            await targetGuard(url.href);
-            r = await fetchImpl(url.href, { signal, redirect: 'manual', headers: { accept: 'image/*' } });
+            await orStopped(targetGuard(url.href), signal);
+            r = await orStopped(fetchImpl(url.href, { signal, redirect: 'manual', headers: { accept: 'image/*' } }), signal);
         } catch (err) {
             if (signal && signal.aborted) throw err;
             throw invalid('The photo\'s address could not be opened');
@@ -169,7 +180,7 @@ async function pictureOf(image, { fetchImpl, targetGuard, signal }) {
         if (to) { try { url = new URL(to, url); } catch { break; } continue; }
         const type = String(r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
         if (!r.ok || !/^image\/(png|jpe?g|gif|bmp|tiff|webp|avif)$/.test(type)) throw invalid(r.ok ? 'image.url is not a photo' : `The photo's address answered ${r.status}`);
-        return downscale(Buffer.from(await r.arrayBuffer()), type, 1280);
+        return downscale(Buffer.from(await orStopped(r.arrayBuffer(), signal)), type, 1280);
     }
     throw invalid('The photo\'s address redirected too many times');
 }
@@ -195,12 +206,18 @@ const HOW = {
 };
 
 /**
- *   createFind({ prepare, search, contents, llm, withCaller, fetchImpl, targetGuard, now, CHARGE, usdOf, log, profiles })
+ *   createFind({ prepare, search, contents, llm, withCaller, fetchImpl, targetGuard, now, after, timeLimitMs, CHARGE, usdOf, log, profiles })
  *     → { prepareFind(body, ctx) → plan (ceiling, candidates), executeFind(plan, budget, { signal }) → the answer with [CHARGE],
  *         listFindProfiles() }
  *   profiles  more kinds of thing, as data ({ board_game: { about, kinds, fields } }), beside the built-in ones
+ *
+ * A find answers within timeLimitMs (FIND_TIME_MS): then no step starts, the model step and the search still running are
+ * stopped, and the answer is what was found by then, charged for what ran (12-23, the review of the api.openvibe.exchange
+ * route: the proxy in front gives up after 180 s, and a find with no limit was charged for an answer it never sent).
+ * after(ms, fn) → cancel is the timer, a seam for tests.
  */
-function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller = (llm) => llm, fetchImpl, targetGuard, now = () => Date.now(), CHARGE, usdOf, log = console, profiles: extra = null }) {
+const timer = (ms, fn) => { const t = setTimeout(fn, ms); if (t.unref) t.unref(); return () => clearTimeout(t); };
+function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller = (llm) => llm, fetchImpl, targetGuard, now = () => Date.now(), after = timer, timeLimitMs = FIND_TIME_MS, CHARGE, usdOf, log = console, profiles: extra = null }) {
     const profiles = profileSet(extra);
     const searchBody = (v, queries) => ({
         q: queries[0], ...(queries.length > 1 ? { queries: queries.slice(1, 6) } : {}), depth: v.depth, limit: Math.min(20, v.sources + 4),
@@ -248,6 +265,15 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
         const room = () => limit - charged;
         const spare = () => Math.max(0, room() - STEP_USD.facts);   // everything before the facts leaves the facts paid for
         const stopIfAsked = () => { if (signal && signal.aborted) throw new AiError(499, 'search.cancelled', 'The caller left'); };
+        // The time limit: what still runs at its end is stopped (work: the caller's signal or the limit's), and nothing starts after it.
+        const outOfTime = new AbortController();
+        const ends = started + timeLimitMs;
+        const stopTimer = after(Math.max(0, ends - now()), () => outOfTime.abort('time'));
+        const work = signal ? AbortSignal.any([signal, outOfTime.signal]) : outOfTime.signal;
+        let ranOut = false;
+        const timeUp = () => { if (outOfTime.signal.aborted || now() >= ends) ranOut = true; return ranOut; };
+        const byLimit = () => outOfTime.signal.aborted && !(signal && signal.aborted);   // stopped by the limit, not by the caller
+        const noTime = (name) => { steps.push({ step: name, status: 'skipped', reason: 'time' }); return null; };
         /**
          * One model step; null (and a note on the receipt) when it could not run. What it may cost is a hard limit on the call
          * itself, over every model it tries: all that is left for the facts, three times the usual for the steps before them.
@@ -255,19 +281,21 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
          */
         async function step(name, request) {
             stopIfAsked();
+            if (timeUp()) return noTime(name);
             const most = name === 'facts' ? room() : Math.min(spare(), STEP_USD[name] * 3);
             if (most + 1e-12 < STEP_USD[name]) { steps.push({ step: name, status: 'skipped', reason: 'budget' }); return null; }
             const t0 = now();
             try {
-                const r = await llm.call({ routeKey: 'default.json', schemaName: `find_${name}`, temperature: 0.1, ...(name === 'look' ? {} : { prefer: PREFER }), signal, maxCostUsd: most, ...request, ctx: request.image ? { ...modelCtx, ...PRIVATE_CALL } : modelCtx });
+                const r = await llm.call({ routeKey: 'default.json', schemaName: `find_${name}`, temperature: 0.1, ...(name === 'look' ? {} : { prefer: PREFER }), signal: work, maxCostUsd: most, ...request, ctx: request.image ? { ...modelCtx, ...PRIVATE_CALL } : modelCtx });
                 charged += Number(r.cost_usd) || 0; open += openOf(r);
                 steps.push(mark({ step: name, status: 'ok', model: r.model || null, cost_usd: 0, time_ms: now() - t0 }, usd, r.cost_usd, openOf(r)));
                 return r.json;
             } catch (err) {
                 const told = costOfFailure(err), cost = told == null ? most : told, unsure = told == null ? cost : openOf(err);   // a line that broke with no count stays booked
                 charged += cost; open += unsure;
-                const poor = Boolean(err && err.code === 'ai.over_budget');
-                const entry = { step: name, status: poor ? 'skipped' : 'error', reason: poor ? 'budget' : (err && err.code) || 'model_error', time_ms: now() - t0 };
+                const poor = Boolean(err && err.code === 'ai.over_budget'), slow = byLimit();
+                if (slow) ranOut = true;
+                const entry = { step: name, status: poor ? 'skipped' : 'error', reason: poor ? 'budget' : slow ? 'time' : (err && err.code) || 'model_error', time_ms: now() - t0 };
                 steps.push(cost ? mark(entry, usd, cost, unsure) : entry);
                 return null;
             }
@@ -301,9 +329,21 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
                 pool.push({ url: s.url, title: line(s.title) || siteOf(s.url), published: s.published || null, text, ...(s.given ? { given: true } : {}) });
             };
 
-            // 1. What was given. The photo first: one that can't be read ends the call before anything is spent.
-            const photo = v.image ? await pictureOf(v.image, { fetchImpl, targetGuard, signal }) : null;
-            const page = v.url && !blocked.contents ? await part('read', () => contents({ ...readBody(v), ...(limit < Infinity ? { max_cost_usd: spare() } : {}) }, ctx)) : null;
+            // 1. What was given. The photo first: one that can't be read ends the call before anything is spent. A photo's address
+            // that has not answered by the time limit is stopped like a step (12-25, the review: it was told only the caller's
+            // signal, so a hanging host held the caller to nginx's 504), and the answer says so; nothing starts after it.
+            const photo = !v.image ? null : timeUp() ? noTime('photo') : await (async () => {
+                const t0 = now();
+                try { return await pictureOf(v.image, { fetchImpl, targetGuard, signal: work }); } catch (err) {
+                    if (!byLimit()) throw err;   // the caller left, or the photo is no photo: as before
+                    ranOut = true;
+                    steps.push({ step: 'photo', status: 'error', reason: 'time', time_ms: now() - t0 });
+                    gaps.push('The photo\'s address did not answer in time, so the photo was not looked at.');
+                    return null;
+                }
+            })();
+            const page = !v.url || blocked.contents ? null : timeUp() ? noTime('read')
+                : await part('read', () => contents({ ...readBody(v), ...(limit < Infinity ? { max_cost_usd: spare() } : {}) }, ctx));
             // The page is where the link led: a .ca link that redirects to a US shop is the US shop's page, its "$" no Canadian price.
             const read0 = page && page.results && page.results[0] && { ...page.results[0], url: page.results[0].final_url || page.results[0].url };
             if (read0 && unread(read0)) steps.push({ step: 'source', status: 'left_out', reason: 'unread' });   // read "ok", and holds only a wall
@@ -317,7 +357,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             }) : null;
             const seen = look ? { recognised: look.recognised === true && Boolean(line(look.name)), name: line(look.name) || null, kind: line(look.kind, 60) || null, maker: line(look.maker, 120) || null,
                 words: (look.words_seen || []).map((w) => line(w)).filter(Boolean), confidence: look.confidence || 'low', why: line(look.why, 300) || null } : null;
-            if (v.image && !seen) gaps.push('The photo could not be read just now: no model that keeps nothing of it answered.');
+            if (v.image && photo && !seen) gaps.push('The photo could not be read just now: no model that keeps nothing of it answered.');
             if (seen && !seen.recognised) gaps.push(`Nothing in the photo could be named${seen.why ? `: ${seen.why}` : '.'}`);
             // A link that was not read: nothing is guessed from the site's name. With nothing else given, nothing is searched.
             if (v.url && !blocked.contents && !given) gaps.unshift((seen && seen.recognised) || v.q ? LINK_GAP : POST_GAP);
@@ -338,7 +378,8 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
 
             // 3. Search, and read the best pages.
             stopIfAsked();
-            const found = queries.length ? await part('search', () => search('web', { ...searchBody(v, queries), ...(limit < Infinity ? { max_cost_usd: spare() } : {}) }, { ...ctx, budget: spare(), signal })) : null;
+            const found = !queries.length ? null : timeUp() ? noTime('search')
+                : await part('search', () => search('web', { ...searchBody(v, queries), ...(limit < Infinity ? { max_cost_usd: spare() } : {}) }, { ...ctx, budget: spare(), signal: work }));
             // A read page is where its link led, as the link given is: its own title, date and text then, never the search's title,
             // snippet or date, which are of the address searched ("Trail Boot USD 30" is no word of a page that says "out of stock";
             // a page of November 2024 that says "opens December 23" is no 2026 day, whatever the listing says of its date).
@@ -352,6 +393,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
                 user: `Fields:\n${v.fields.map((f) => `${f.name}: ${f.about} (${HOW[f.type]}${f.many ? '; one row each' : ''})`).join('\n')}\n\n${start ? `Asked about:\n${start.slice(0, 1200)}\n\n` : ''}Today is ${new Date(now()).toISOString().slice(0, 10)}.\n\nPages:\n${pool.map((s, i) => `[${i + 1}] ${s.title}\n${s.url}${s.published ? `\n${String(s.published).slice(0, 10)}` : ''}\n${s.text}`).join('\n\n')}`,
             }) : null;
             if (pool.length && !json) gaps.push('The pages were found, but their facts could not be read just now.');
+            if (timeUp()) gaps.push(`The find ran out of time (${Math.round(timeLimitMs / 1000)} s): this is what it found by then.`);
 
             // 5. What agrees, in code. When a link or a photo was given, every thing is one it names: a thing only other pages
             // name is left out (a name of the link's page, or a price, day, code or address it writes whole). The link's own
@@ -390,7 +432,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             if (!things.length && !gaps.length) gaps.push('No page said enough about it.');
 
             // 6. The same thing on OpenVibe's own sites: free, and never waited for long.
-            await Promise.all(things.map(async (t) => { t.matches = await ours(t.name, asks(v), ctx, signal); }));
+            await Promise.all(things.map(async (t) => { t.matches = timeUp() ? [] : await ours(t.name, asks(v), ctx, work); }));
 
             const out = {
                 things, ...(seen ? { seen } : {}),
@@ -404,7 +446,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
         } catch (err) {
             if (err && typeof err === 'object' && err[CHARGE] == null) seal(err, CHARGE, () => usd(charged), late, () => usd(open));
             throw err;
-        }
+        } finally { stopTimer(); }
     }
 
     /**

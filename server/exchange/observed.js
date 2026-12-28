@@ -30,7 +30,9 @@
  * day's errors, like 1 day instead of 7 days"). gpt-5-nano answered empty on half its calls from 11-10 to 11-13 and none
  * since; its week read 50.6% while its day read 99%. The day says how it is now; the week still says what happened.
  */
+const hourly = require('./observed-hourly');
 const DAY_MS = 86400000;
+const HOUR_MS = 3600000;
 const MIN_SAMPLES = 20;
 // sha256(''): what the router stores as a request's output_hash when the provider produced no content.
 const EMPTY_OUTPUT_HASH = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -82,13 +84,22 @@ function percentile(values, p) {
 // A window's read is shared for READ_TTL_MS by every catalog that asks (per kind, per window, Decisions): a week's
 // uptime and speed do not move in five minutes. One read of a window at a time.
 const READ_TTL_MS = 5 * 60 * 1000;
-function createObserved({ db, clock = { now: () => Date.now() }, ttlMs = READ_TTL_MS }) {
+function createObserved({ db, clock = { now: () => Date.now() }, ttlMs = READ_TTL_MS, useRollups = true }) {
     const reads = new Map();   // days -> { at, value } | { at, pending }
+    const byBounds = sql => {
+        const closed = db.prepare(sql);
+        let halfOpen;
+        return { all(from, to, exclusive = false) {
+            if (!exclusive) return closed.all(from, to);
+            halfOpen ||= db.prepare(sql.replace('r.created_at <= ?', 'r.created_at < ?'));
+            return halfOpen.all(from, to);
+        } };
+    };
     // One sample per real provider attempt: ok with output is a success; error, timeout, an empty run
     // and a text attempt that spent every token are failures. Skipped and cancelled rows are not samples
     // (no provider was tried, or the caller left). The run's own provider and model are not used here: a
     // fallback run can name several offers, and a failed run keeps none.
-    const attemptRows = db.prepare(`SELECT to_char(r.created_at::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+    const attemptRows = byBounds(`SELECT to_char(r.created_at::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
             CASE
                 WHEN q.status <> 'ok' THEN 'failed'
                 WHEN r.error_code = 'output.empty' THEN 'failed'
@@ -109,7 +120,7 @@ function createObserved({ db, clock = { now: () => Date.now() }, ttlMs = READ_TT
           AND r.created_at >= ? AND r.created_at <= ?
         GROUP BY 1, 2, 3, 4`);
     // A cached answer called no provider; it follows the run it reused (`cached_from`).
-    const cachedRows = db.prepare(`SELECT to_char(r.created_at::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+    const cachedRows = byBounds(`SELECT to_char(r.created_at::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
             'cached' AS status,
             COALESCE(r.provider_key, src.provider_key) AS provider_key,
             COALESCE(r.model_key, src.model_key) AS model_key,
@@ -122,7 +133,7 @@ function createObserved({ db, clock = { now: () => Date.now() }, ttlMs = READ_TT
     // The prompt tokens provider attempts reported, and how many of them the provider served from its own prompt
     // cache (server/providers/*.js record usage.cached per attempt). Only attempts that reached the provider count;
     // a cached answer made no call and is not a sample here.
-    const tokenRows = db.prepare(`SELECT q.provider_key AS provider_key, q.model_key AS model_key,
+    const tokenRows = byBounds(`SELECT q.provider_key AS provider_key, q.model_key AS model_key,
             SUM(COALESCE(q.tokens_in, 0))::bigint AS tokens_in,
             SUM(COALESCE(q.tokens_cached, 0))::bigint AS tokens_cached
         FROM requests q
@@ -132,7 +143,7 @@ function createObserved({ db, clock = { now: () => Date.now() }, ttlMs = READ_TT
           AND r.synthetic = 0
           AND r.created_at >= ? AND r.created_at <= ?
         GROUP BY 1, 2`);
-    const latencyRows = db.prepare(`SELECT q.provider_key AS provider_key,
+    const latencyRows = byBounds(`SELECT q.provider_key AS provider_key,
             q.model_key AS model_key,
             q.latency_ms, rc.body->>'ttft_ms' AS ttft_ms
         FROM requests q
@@ -160,28 +171,59 @@ function createObserved({ db, clock = { now: () => Date.now() }, ttlMs = READ_TT
         return entry.pending;
     }
 
-    async function readFresh(span) {
-        const now = clock.now();
-        const from = new Date(now - span * DAY_MS).toISOString();
-        const to = new Date(now).toISOString();
-        const from24 = new Date(now - DAY_MS).toISOString();
-        const [attempts, cached, latencies, tokens, attempts24] = await Promise.all([
-            attemptRows.all(from, to), cachedRows.all(from, to), latencyRows.all(from, to), tokenRows.all(from, to), attemptRows.all(from24, to),
+    async function raw(from, to, attemptsOnly = false, exclusive = false) {
+        if (attemptsOnly) return { runs: await attemptRows.all(from, to, exclusive), latencies: [], tokens: [] };
+        const [attempts, cached, latencies, tokens] = await Promise.all([
+            attemptRows.all(from, to, exclusive), cachedRows.all(from, to, exclusive), latencyRows.all(from, to, exclusive), tokenRows.all(from, to, exclusive),
         ]);
-        return { from, to, today: dayOf(now), runs: [...attempts, ...cached], runs24: attempts24, latencies, tokens };
+        return { runs: [...attempts, ...cached], latencies, tokens };
     }
 
-    return { read };
+    async function readWindow(from, to, rows, attemptsOnly = false) {
+        const { clean, raw: ranges } = hourly.partition(from, to, rows);
+        const sum = { runs: [], latencies: [], tokens: [], latencyHistograms: [] };
+        for (const data of clean) {
+            for (const row of data.runs) if (!attemptsOnly || row.status !== 'cached') sum.runs.push(row);
+            if (!attemptsOnly) {
+                for (const row of data.tokens) sum.tokens.push(row);
+                for (const pair of data.latencyHistograms) sum.latencyHistograms.push(pair);
+            }
+        }
+        for (const [a, b] of ranges) {
+            // Finished ranges end at the next ISO hour, exclusive. Subtracting
+            // a millisecond could omit an old ISO string without fractions at :59.
+            const exclusive = b < to;
+            const value = await raw(hourly.iso(a), hourly.iso(exclusive ? b + 1 : b), attemptsOnly, exclusive);
+            for (const row of value.runs) sum.runs.push(row);
+            for (const row of value.latencies) sum.latencies.push(row);
+            for (const row of value.tokens) sum.tokens.push(row);
+        }
+        return sum;
+    }
+
+    async function readFresh(span) {
+        const now = clock.now(), start = now - span * DAY_MS, from = hourly.iso(start), to = hourly.iso(now);
+        // Source and ready markers share one snapshot: no gap or double count when a late write
+        // invalidates an hour, or a backfill commits while a catalog read is in progress.
+        const read = async () => {
+            const rows = useRollups ? await db.prepare(
+                'SELECT hour, ready, sums FROM exchange_observed_hourly WHERE hour >= ? AND hour <= ? AND ready'
+            ).all(hourly.iso(hourly.hourOf(Math.min(start, now - DAY_MS))), hourly.iso(hourly.hourOf(now))) : [];
+            const [main, day, hour] = await Promise.all([
+                readWindow(start, now, rows), readWindow(now - DAY_MS, now, rows, true), readWindow(now - HOUR_MS, now, rows, true),
+            ]);
+            return { from, to, today: dayOf(now), ...main, runs24: day.runs, runsHour: hour.runs };
+        };
+        return useRollups ? db.tx(read, { isolation: 'repeatable read', readOnly: true }) : read();
+    }
+
+    return { read, raw };
 }
 
 const EMPTY = () => ({ succeeded: 0, failed: 0, cached: 0, succeeded_today: 0, failed_today: 0, cached_today: 0, succeeded_24h: 0, failed_24h: 0, tokens_in: 0, tokens_cached: 0, p50: null, p95: null });
 
-/**
- * Fold the measured rows into the catalog's offers. `drafts` are `{ providerKey, modelKey, offer }`,
- * where providerKey is the router's record (`shared`) and modelKey is the registry's name; the offer's
- * `provider` stays the real upstream. A row goes to the longest matching model key of its provider.
- */
-function fold(observed, drafts) {
+/** The draft a measured row belongs to: the longest matching model key of its provider (null when none). */
+function pickerOf(drafts) {
     const byProvider = new Map();
     for (const d of drafts) {
         if (!byProvider.has(d.providerKey)) byProvider.set(d.providerKey, []);
@@ -190,7 +232,7 @@ function fold(observed, drafts) {
     // Once per (provider, model) pair: a week holds ~21,000 latency rows over a dozen pairs, and matching each row against
     // every registry model of its provider stalled the event loop 250-480 ms every few minutes (11-18, on ov-hil1).
     const picked = new Map();
-    const pick = (providerKey, modelKey) => {
+    return (providerKey, modelKey) => {
         const key = `${providerKey}\u0000${modelKey}`;
         if (picked.has(key)) return picked.get(key);
         let best = null;
@@ -201,6 +243,54 @@ function fold(observed, drafts) {
         picked.set(key, best);
         return best;
     };
+}
+
+/**
+ * The evidence that an offer answers now, from one read (a week's, whatever window the catalog shows): the successful,
+ * non-empty provider answers of the window, and the last 24 hours' and the last hour's successes and failures by the
+ * same rule as uptime. A cached answer made no provider call and is not evidence. Reads nothing into the offers.
+ */
+function answered(observed, drafts) {
+    const pick = pickerOf(drafts);
+    const out = new Map(drafts.map((d) => [d, { succeeded: 0, succeeded_24h: 0, failed_24h: 0, succeeded_hour: 0, failed_hour: 0 }]));
+    for (const row of observed.runs || []) {
+        if (row.status !== 'succeeded') continue;
+        const d = pick(row.provider_key, row.model_key);
+        if (d) out.get(d).succeeded += Number(row.n) || 0;
+    }
+    for (const [rows, suffix] of [[observed.runs24, '24h'], [observed.runsHour, 'hour']]) {
+        for (const row of rows || []) {
+            const d = pick(row.provider_key, row.model_key);
+            if (!d) continue;
+            const n = Number(row.n) || 0;
+            if (row.status === 'succeeded') out.get(d)[`succeeded_${suffix}`] += n;
+            else if (row.status === 'failed') out.get(d)[`failed_${suffix}`] += n;
+        }
+    }
+    return out;
+}
+
+/**
+ * Does this evidence (from answered()) show an offer that answers now? It answered in the week, and the latest window
+ * that had attempts (the last hour, else the last 24 hours) holds at least one success. A quiet hour is no evidence
+ * either way: it does not hide a day whose attempts all failed.
+ */
+function answersNow(e) {
+    if (!e || !(e.succeeded > 0)) return false;
+    for (const [ok, failed] of [[e.succeeded_hour, e.failed_hour], [e.succeeded_24h, e.failed_24h]]) {
+        if (ok > 0) return true;
+        if (failed > 0) return false;
+    }
+    return true;
+}
+
+/**
+ * Fold the measured rows into the catalog's offers. `drafts` are `{ providerKey, modelKey, offer }`,
+ * where providerKey is the router's record (`shared`) and modelKey is the registry's name; the offer's
+ * `provider` stays the real upstream. A row goes to the longest matching model key of its provider.
+ */
+function fold(observed, drafts) {
+    const pick = pickerOf(drafts);
     const stats = new Map(drafts.map((d) => [d, EMPTY()]));
     for (const row of observed.runs) {
         const d = pick(row.provider_key, row.model_key);
@@ -225,14 +315,14 @@ function fold(observed, drafts) {
         if (row.status === 'succeeded') s.succeeded_24h += n;
         else if (row.status === 'failed') s.failed_24h += n;
     }
-    const samples = new Map(drafts.map((d) => [d, []]));
-    for (const row of observed.latencies) {
+    const samples = new Map(drafts.map((d) => [d, new Map()]));
+    for (const pair of observed.latencyHistograms || []) {
+        const d = pick(pair.provider_key, pair.model_key);
+        if (d) hourly.merge(samples.get(d), pair.effective);
+    }
+    for (const row of observed.latencies || []) {
         const d = pick(row.provider_key, row.model_key);
-        if (!d) continue;
-        const total = row.latency_ms == null ? null : Number(row.latency_ms);
-        const ttft = row.ttft_ms == null || row.ttft_ms === '' ? null : Number(row.ttft_ms);
-        const value = Number.isFinite(ttft) && ttft >= 0 ? ttft : (Number.isFinite(total) && total >= 0 ? total : null);
-        if (value != null) samples.get(d).push(value);
+        if (d) hourly.add(samples.get(d), hourly.timing(row).effective);
     }
     for (const row of observed.tokens || []) {
         const d = pick(row.provider_key, row.model_key);
@@ -243,8 +333,8 @@ function fold(observed, drafts) {
     }
     for (const [d, values] of samples) {
         const s = stats.get(d);
-        s.p50 = percentile(values, 0.5);
-        s.p95 = percentile(values, 0.95);
+        s.p50 = hourly.percentile(values, 0.5);
+        s.p95 = hourly.percentile(values, 0.95);
     }
     for (const [d, s] of stats) {
         const real = s.succeeded + s.failed;
@@ -272,4 +362,4 @@ function fold(observed, drafts) {
     return stats;
 }
 
-module.exports = { createObserved, fold, modelMatches, percentile, MIN_SAMPLES };
+module.exports = { createObserved, fold, answered, answersNow, modelMatches, percentile, MIN_SAMPLES };

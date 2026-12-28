@@ -109,6 +109,10 @@ function load(env = process.env) {
         trafficShare: {
             k: Math.max(20, int(env.AI_TRAFFIC_SHARE_K, 20)),
         },
+        // The largest JSON answer a public read sends (plan 238, server/transfer-limit.js): 8 MiB, never under 1 KiB.
+        publicReads: {
+            maxAnswerBytes: Math.max(1024, int(env.AI_PUBLIC_MAX_ANSWER_BYTES, 8 * 1024 * 1024)),
+        },
 
         // PostgreSQL (ADR-035): DATABASE_URL serves (PgBouncer), DATABASE_DIRECT_URL migrates (owner role).
         db: { url: env.DATABASE_URL || '', directUrl: env.DATABASE_DIRECT_URL || '' },
@@ -165,6 +169,9 @@ function load(env = process.env) {
             elevenLabsKeyRef: String(env.AI_ELEVENLABS_KEY_REF || 'env:AI_ELEVENLABS_API_KEY').trim(),
             elevenLabsBaseUrl: trimUrl(env.AI_ELEVENLABS_BASE_URL || 'https://api.elevenlabs.io'),
             timeoutMs: int(env.AI_SPEECH_TIMEOUT_MS, 60000),
+            // Read-aloud in a voice on the person's own computer (voice machine:<id>, plan 141): off unless
+            // AI_MACHINE_VOICES=1, and only once OpenVibe.Bot carries bot.command@1 1.2.0's speech value.
+            machineVoices: env.AI_MACHINE_VOICES === '1',
         },
         // ── Spend safety for runs nobody pays for (the free allowance, the anonymous Try it) ──
         // A run with no person's own token, no app project, no service run-token budget and no own key may
@@ -257,6 +264,8 @@ function load(env = process.env) {
         modelCatalog: {
             enabled: bool(env.AI_MODEL_CATALOG, false),
         },
+        // No capped provider dispatch in a fresh install or after turning the guarded route off.
+        physicalAttemptCap: { enabled: bool(env.AI_PHYSICAL_ATTEMPT_CAP, false) },
         // Configurable local HTTP seam: POST {operation, request} JSON to this URL.
         httpSeamUrl: trimUrl(env.AI_HTTP_SEAM_URL),
         // A local model server speaking the OpenAI API (llama.cpp's llama-server, Ollama's /v1): the provider `local`,
@@ -403,6 +412,10 @@ function load(env = process.env) {
         // Let routes fall back to the deterministic stub when every real provider fails.
         // Off in production: synthetic output must never stand in for a real answer there.
         stubFallback: bool(env.AI_STUB_FALLBACK, !isProduction),
+        // Plan 210: a search's write step (the sourced answer, the structured fill, research's report) whose pinned
+        // route model cannot answer asks the route's other models once, within the pin's price (4x its output price,
+        // at least $2/Mtok). Off by default: with it off a pin that fails fails the step, as before.
+        searchPinFallback: bool(env.AI_SEARCH_PIN_FALLBACK, false),
         // Live speech streaming (Review 5): default off; AI_AUDIO_STREAM=1 enables /v1/audio/stream.
         audioStreamEnabled: bool(env.AI_AUDIO_STREAM, false),
 
@@ -738,6 +751,8 @@ function load(env = process.env) {
             baseDelayMs: Math.max(100, Math.min(3600000, int(env.AI_WEBHOOK_BASE_DELAY_MS, 10000))),
             maxDelayMs: Math.max(1000, Math.min(86400000, int(env.AI_WEBHOOK_MAX_DELAY_MS, 3600000))),
             tickMs: Math.max(250, Math.min(60000, int(env.AI_WEBHOOK_TICK_MS, 1000))),
+            // find.feed.new|changed|ending (plan new 91): offered to receivers and sent only with Find feeds on.
+            findFeeds: bool(env.AI_FIND_FEEDS, false),
         },
 
         // ── Tier budgets (T6 step 8, server/govern.js): openvibe-sdk/govern in Valkey, off unless AI_GOVERN_TIERS=1.

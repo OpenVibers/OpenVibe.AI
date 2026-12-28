@@ -50,7 +50,7 @@ function createSpendCap(maxUsd, { inputTokens = 0, images = 0, writes = true } =
     let spent = 0, open = 0, booked = null, skipped = 0, let_in = 0;
     const allow = (amount, answer) => { booked = Number(amount) / 1e9; let_in++; return answer; };
     const refuse = () => { skipped++; return { skip: 'over_budget' }; };
-    return {
+    const cap = {
         reads: (n) => { inputTokens = n; },
         spent: () => spent,
         /** The part of spent() no provider confirmed: the most those attempts could cost. */
@@ -87,12 +87,15 @@ function createSpendCap(maxUsd, { inputTokens = 0, images = 0, writes = true } =
             return refuse();
         },
     };
+    // Without a limit it refuses nothing (server/providers/index.js reads this before it cuts a slow model).
+    cap.onRoute.mayRefuse = max != null;
+    return cap;
 }
 
 /** Two hooks before an attempt as one: the first skip wins, else the smaller output limit, hard when either is. */
 function bothRoutes(first, second) {
     if (typeof first !== 'function') return second;
-    return async (facts, meta) => {
+    const both = async (facts, meta) => {
         const a = await first(facts, meta);
         if (a && a.skip) return a;
         const b = await second(facts, a && a.maxTokens ? { ...meta, maxTokens: a.maxTokens } : meta);
@@ -100,6 +103,8 @@ function bothRoutes(first, second) {
         const limits = [a.maxTokens, b.maxTokens].filter((n) => Number.isSafeInteger(n) && n >= 1);
         return { ...a, ...b, ...(limits.length ? { maxTokens: Math.min(...limits) } : {}), ...(a.hard || b.hard ? { hard: true } : {}) };
     };
+    both.mayRefuse = first.mayRefuse !== false || (typeof second === 'function' && second.mayRefuse !== false);
+    return both;
 }
 
 module.exports = { createSpendCap, bothRoutes, tokensAtMost, tokensAbout, imageTokensAtMost, worstInput };

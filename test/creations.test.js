@@ -60,7 +60,7 @@ t.test('every entry is typed, and the whole answer is ai.creation-list@1 of the 
 t.test('verified means a test of its own that exists here; every other entry is uncertain', async () => {
     const r = await request(h.base, 'GET', '/api/v1/creations');
     const verified = r.body.creations.filter((c) => c.evidence.status === 'verified');
-    assert.deepStrictEqual(verified.map((c) => c.id).sort(), ['devblog', 'image', 'picture', 'recording-analysis', 'space-app'],
+    assert.deepStrictEqual(verified.map((c) => c.id).sort(), ['devblog', 'image', 'picture', 'recording-analysis', 'rental-check', 'space-app'],
         'a creation becomes verified only with its own test, named here on purpose');
     for (const c of verified) {
         const m = /^OpenVibe\.AI (test\/[a-z0-9-]+\.test\.js)$/.exec(c.evidence.check);
@@ -72,7 +72,7 @@ t.test('verified means a test of its own that exists here; every other entry is 
         assert.strictEqual(c.evidence.status, 'uncertain', c.id);
         assert.ok(!('check' in c.evidence) && c.evidence.note, `${c.id}: no receipt, a plain note`);
     }
-    for (const id of ['blog-post', 'icon', 'meme-caption', 'rental-check']) assert.strictEqual(r.body.creations.find((c) => c.id === id).evidence.status, 'uncertain', id);
+    for (const id of ['blog-post', 'icon', 'meme-caption', 'wiki-article']) assert.strictEqual(r.body.creations.find((c) => c.id === id).evidence.status, 'uncertain', id);
 });
 
 t.test('a typed field the contract refuses fails the check and leaves the list', async () => {

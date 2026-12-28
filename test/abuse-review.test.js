@@ -262,11 +262,11 @@ const pending = () => {
     const promise = new Promise((done) => { resolve = done; });
     return { promise, resolve };
 };
-async function bounded(work, message) {
+async function bounded(work, message, ms = 2_500) {
     let timeout;
     try {
         return await Promise.race([work, new Promise((_, fail) => {
-            timeout = setTimeout(() => fail(new Error(message)), 2_500);
+            timeout = setTimeout(() => fail(new Error(message)), ms);
         })]);
     } finally { clearTimeout(timeout); }
 }
@@ -324,27 +324,40 @@ t.test('a view waiting for fresh counts answers even when nothing else keeps the
 t.test('a held optional write and read cannot delay either throttle or a later overview; refreshes coalesce and cannot publish stale counts', async () => {
     await clear();
     const startedWrite = pending(), releaseWrite = pending(), startedRead = pending(), releaseRead = pending(), readSettled = pending();
-    let writes = 0, counts = 0, concurrently = 0, maxConcurrent = 0;
+    let writes = 0, written = 0, counts = 0, concurrently = 0, maxConcurrent = 0;
+    // Each committed review write, so the test waits for the backlog to land rather than for a guessed number of
+    // loop turns: on PostgreSQL a write is several round trips and outlasted the three turns this test once waited.
+    const committed = [];
+    const allWritten = (n) => new Promise((resolve) => { committed.push({ n, resolve }); });
     const reviewDb = { async tx(fn) {
         maxConcurrent = Math.max(maxConcurrent, ++concurrently);
+        let wrote = false;
         try {
             return await fn({ prepare(sql) {
                 if (sql.includes('set_config')) return { get: async () => null };
                 const stmt = tdb.db.prepare(sql);
                 if (sql.startsWith('INSERT INTO abuse_review_cases')) return { async get(...args) {
+                    wrote = true;
                     if (++writes === 1) { startedWrite.resolve(); await releaseWrite.promise; }
+                    // A network database: the later writes take more loop turns than the embedded one would.
+                    else for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
                     return await stmt.get(...args);
                 } };
                 if (sql.includes('GROUP BY status')) return { async all() {
+                    // Counted as it begins: a view waits only a bounded moment for its read, which may still be running.
+                    counts++;
                     const snapshot = await stmt.all();
-                    counts++; startedRead.resolve();
+                    startedRead.resolve();
                     await releaseRead.promise;
                     readSettled.resolve();
                     return snapshot;
                 } };
                 return stmt;
             } });
-        } finally { concurrently--; }
+        } finally {
+            concurrently--;
+            if (wrote) { written++; for (const w of committed) if (written >= w.n) w.resolve(); }
+        }
     } };
     const abuse = makeAbuse({ AI_ABUSE_RATE_PER_MIN: '2' }, { reviewDb });
     try {
@@ -369,7 +382,12 @@ t.test('a held optional write and read cannot delay either throttle or a later o
         assert.strictEqual(withDecision.counts.acknowledged, 1);
         releaseRead.resolve();
         await bounded(readSettled.promise, 'the old counts query never returned');
-        for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+        // Every throttle and rate limit above queued one review write; wait until all of them committed, then one
+        // turn for the worker to record the new version and go idle.
+        const queued = audits.filter((a) => a[1] === 'abuse.throttled' || a[1] === 'abuse.rate_limited').length;
+        assert.strictEqual(queued, 3, 'the fixture throttle, the rate limit and the velocity throttle');
+        await bounded(allWritten(queued), 'the queued review writes never committed', 10_000);
+        await new Promise((r) => setImmediate(r));
         const later = (await abuse.overview()).review;
         assert.strictEqual(later.acknowledged, 1, 'the old background snapshot did not overwrite the newer disposition counts');
         assert.strictEqual(counts, 2, 'cases were written since the last count, so the later view read once more, and only once');

@@ -97,7 +97,9 @@ function createGpuPolicy({ db, settings, clock = { now: () => Date.now() } }) {
     async function read() {
         const values = settings.gpus.values();
         const summary = await settings.gpus.store.summary();
-        const global = { ...GLOBAL, ...(await row('global') || {}), monthly_cap_nano: values.monthly_cap };
+        // The cap and the quote-only switch are the settings the provisioner obeys (ai.gpus monthly_cap and dry_run),
+        // never a stale copy in the row or the default here.
+        const global = { ...GLOBAL, ...(await row('global') || {}), monthly_cap_nano: values.monthly_cap, quote_only: values.dry_run === true };
         const providers = [];
         for (const key of PROVIDERS) {
             const marker = summary.secrets && summary.secrets[`${key === 'runpod_serverless' ? 'runpod' : key}.key`];
@@ -112,7 +114,8 @@ function createGpuPolicy({ db, settings, clock = { now: () => Date.now() } }) {
         if (!body || typeof body !== 'object' || Array.isArray(body)) invalid('settings must be an object');
         let before;
         if (scope === 'global') {
-            before = { ...GLOBAL, monthly_cap_nano: settings.gpus.values().monthly_cap, ...(await row('global') || {}) };
+            const values = settings.gpus.values();
+            before = { ...GLOBAL, monthly_cap_nano: values.monthly_cap, ...(await row('global') || {}), quote_only: values.dry_run === true };
         } else {
             const summary = await settings.gpus.store.summary();
             const marker = summary.secrets && summary.secrets[`${scope === 'runpod_serverless' ? 'runpod' : scope}.key`];

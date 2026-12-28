@@ -9,6 +9,9 @@
 //     ai.video-analysis@1, and the receipt
 //   - a video without sound: no transcript, and the run says so
 //   - a URL that Media does not host is refused before a run is made
+//   - a download stopped while it writes ends at once, so a stopped run or a shutdown is not held by it
+//   - a write to the disk that fails ends the download with a named reason: the service keeps running, and a
+//     short file is never taken for the whole video
 //   - a video Media may not read: Media decides, and the run fails with that reason
 //   - Media is asked as the token's verified person, never the body's on_behalf_of: on the download, the frame
 //     uploads, the frames route, an idempotent retry and a run made before the viewer was stored
@@ -29,6 +32,7 @@ const { boot, request, token, suite, seamServer, ALL } = require('./helpers');
 const schemas = require('../server/schemas');
 const va = require('../server/video-analysis');
 const { classifyText } = require('../server/video-analysis/explicit');
+const { createSource } = require('../server/video-analysis/source');
 const { REPORT, FRAME_CAPS, DEPTHS } = require('../server/video-analysis/schema');
 
 const HAS_FFMPEG = spawnSync('ffprobe', ['-version']).status === 0 && spawnSync('ffmpeg', ['-version']).status === 0;
@@ -243,6 +247,9 @@ t.test('the cost: every speech-to-text window and every try of a retried frame i
         assert.strictEqual(attempts.filter((a) => a.operation === 'chat').length, 3 + 2 + 1, 'three frames, two asked again, one analysis');
         assert.strictEqual(sum, round(2 * PRICE.transcribe + 5 * PRICE.frame + PRICE.analyse));
         assert.strictEqual(round(out.receipt.cost_usd), sum, 'the receipt counts every provider attempt');
+        // The analysis says succeeded from inside its run; the run row (its cost) is written when that run returns.
+        const live = h.runs.inflight.get(id);
+        assert.strictEqual((await h.runs.wait({ run: { id }, promise: live ? live.promise : null }, 30000)).status, 'succeeded');
         const run = await h.db.prepare('SELECT cost_usd, tokens_in, tokens_out FROM runs WHERE id = ?').get(id);
         assert.strictEqual(round(run.cost_usd), sum, 'the run (and so its settlement) counts every provider attempt');
         assert.strictEqual(Number(run.tokens_in), attempts.reduce((n, a) => n + Number(a.tokens_in), 0), 'and every attempt\'s tokens');
@@ -262,6 +269,121 @@ t.test('a URL that Media does not host is refused before a run is made', async (
         assert.strictEqual(r.body.code, 'input.invalid');
         assert.ok(!tools.calls.length, 'nothing was fetched and no tool ran');
     } finally { await h.stop(); await media.close(); await seam.close(); }
+});
+
+t.test('a download stopped while it writes ends at once: a stopped run or a shutdown is not held by it', async () => {
+    // Media sends 64 KiB of the video and then the rest, so the download is still writing when more of it is
+    // waiting to be read. The first write to the disk is slow (300 ms) and the stop comes 100 ms into it. Node's
+    // `for await` over a fetch body never settles after that stop; the download must end with it.
+    const server = nodeHttp.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'video/mp4' });
+        res.flushHeaders();
+        setTimeout(() => { res.write(FIXTURE.subarray(0, 65536)); setTimeout(() => res.end(FIXTURE.subarray(65536)), 20); }, 20);
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const url = 'http://127.0.0.1:' + server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ai-video-dl-'));
+    const source = createSource({ config: { media: { internalUrl: url }, videoAnalysis: { reserveBytes: 0 } } });
+    const ac = new AbortController();
+    const write = fs.WriteStream.prototype._write;
+    let slowed = false;
+    fs.WriteStream.prototype._write = function (chunk, encoding, cb) {
+        if (slowed) return write.call(this, chunk, encoding, cb);
+        slowed = true;
+        setTimeout(() => ac.abort(), 100);
+        return write.call(this, chunk, encoding, (err) => setTimeout(() => cb(err), 300));
+    };
+    let timer;
+    try {
+        const outcome = await Promise.race([
+            source.download(url + '/video.mp4', { dir, signal: ac.signal, maxBytes: 1e9 }).then(() => 'finished', (err) => 'stopped: ' + (err && err.name)),
+            new Promise((r) => { timer = setTimeout(() => r('still waiting after 5 s'), 5000); }),
+        ]);
+        assert.strictEqual(outcome, 'stopped: AbortError');
+        assert.ok(slowed && ac.signal.aborted, 'the stop came while the download was writing');
+    } finally {
+        clearTimeout(timer);
+        fs.WriteStream.prototype._write = write;
+        server.closeAllConnections();
+        await new Promise((r) => server.close(() => r()));
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+t.test('a write to the disk that fails is the download\'s failure: the service keeps running, a short file is not the video', async () => {
+    // The room is checked before the download; another run can fill the disk while it is under way. Without a
+    // listener the write stream's error stopped the whole service, and a failure on the last write returned the
+    // short file as the whole video.
+    const server = nodeHttp.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'video/mp4' });
+        res.end(req.url === '/small.mp4' ? FIXTURE.subarray(0, 1000) : Buffer.concat([FIXTURE, FIXTURE, FIXTURE, FIXTURE]));
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const url = 'http://127.0.0.1:' + server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ai-video-dl-'));
+    const source = createSource({ config: { media: { internalUrl: url }, videoAnalysis: { reserveBytes: 0 } } });
+    const write = fs.WriteStream.prototype._write;
+    const writev = fs.WriteStream.prototype._writev;
+    const uncaught = [];
+    const onUncaught = (err) => { uncaught.push(err); };
+    const listeners = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    process.on('uncaughtException', onUncaught);
+    let timer;
+    const outcome = (p) => Promise.race([
+        p.then((got) => 'finished: ' + got.size + ' bytes', (err) => 'failed: ' + (err && err.status) + ' ' + (err && err.code)),
+        new Promise((r) => { timer = setTimeout(() => r('still waiting after 5 s'), 5000); }),
+    ]).finally(() => clearTimeout(timer));
+    const fail = (code) => function (chunk, encoding, cb) { (typeof encoding === 'function' ? encoding : cb)(Object.assign(new Error(code + ': failed'), { code })); };
+    try {
+        // The disk fills up in the middle of the video.
+        let writes = 0;
+        fs.WriteStream.prototype._write = function (chunk, encoding, cb) { return ++writes >= 2 ? fail('ENOSPC').call(this, chunk, encoding, cb) : write.call(this, chunk, encoding, cb); };
+        fs.WriteStream.prototype._writev = function (chunks, cb) { return ++writes >= 2 ? cb(Object.assign(new Error('ENOSPC: failed'), { code: 'ENOSPC' })) : writev.call(this, chunks, cb); };
+        assert.strictEqual(await outcome(source.download(url + '/video.mp4', { dir, signal: new AbortController().signal, maxBytes: 1e9 })), 'failed: 503 media.no_space');
+        // The only write fails after the body has been read: the file is short, the download is a failure.
+        fs.WriteStream.prototype._write = function (chunk, encoding, cb) { setImmediate(() => cb(Object.assign(new Error('EIO: failed'), { code: 'EIO' }))); };
+        fs.WriteStream.prototype._writev = function (chunks, cb) { setImmediate(() => cb(Object.assign(new Error('EIO: failed'), { code: 'EIO' }))); };
+        assert.strictEqual(await outcome(source.download(url + '/small.mp4', { dir, signal: new AbortController().signal, maxBytes: 1e9 })), 'failed: 503 media.write_failed');
+        await new Promise((r) => setImmediate(r));
+        assert.deepStrictEqual(uncaught.map((e) => e.code), [], 'no write error escaped the download');
+    } finally {
+        fs.WriteStream.prototype._write = write;
+        fs.WriteStream.prototype._writev = writev;
+        process.removeListener('uncaughtException', onUncaught);
+        for (const l of listeners) process.on('uncaughtException', l);
+        server.closeAllConnections();
+        await new Promise((r) => server.close(() => r()));
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+t.test('an answer without a body is refused, and no file is left open for it', async () => {
+    // A 204, or any ok answer whose body is null, has no video in it. The download opened its file before it
+    // looked at the body, so the body's TypeError left that file open: the run's cleanup removed the name, the
+    // descriptor stayed, and each such run brought the service closer to EMFILE.
+    const server = nodeHttp.createServer((req, res) => { res.writeHead(204); res.end(); });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const url = 'http://127.0.0.1:' + server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ai-video-dl-'));
+    const openIn = () => fs.readdirSync('/proc/self/fd').filter((fd) => {
+        try { return fs.readlinkSync('/proc/self/fd/' + fd).startsWith(dir + path.sep); } catch { return false; }
+    });
+    const outcome = (p) => p.then((got) => 'finished: ' + got.size + ' bytes', (err) => 'failed: ' + (err && err.status) + ' ' + (err && err.code));
+    try {
+        const real = createSource({ config: { media: { internalUrl: url }, videoAnalysis: { reserveBytes: 0 } } });
+        const stub = createSource({ config: { media: { internalUrl: url }, videoAnalysis: { reserveBytes: 0 } }, fetchImpl: async () => new Response(null, { status: 200 }) });
+        const got = [];
+        for (const source of [real, stub]) got.push(await outcome(source.download(url + '/video.mp4', { dir, signal: new AbortController().signal, maxBytes: 1e9 })));
+        await new Promise((r) => setImmediate(r));
+        assert.deepStrictEqual(openIn(), [], 'no file in the work directory is still open');
+        assert.deepStrictEqual(got, ['failed: 503 media.unavailable', 'failed: 503 media.unavailable'], 'a 204 and an ok answer with a null body are both refused');
+        assert.deepStrictEqual(fs.readdirSync(dir), [], 'and no file was made for them');
+    } finally {
+        server.closeAllConnections();
+        await new Promise((r) => server.close(() => r()));
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 t.test('a run: the seven steps, the schema, and the receipt', async () => {

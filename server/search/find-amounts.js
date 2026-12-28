@@ -18,6 +18,7 @@
  *                                  "was 30" speaks only for a field marked earlier (find-profiles.js), never for the price now;
  *                                  url: the page's own address, whose country can narrow "$" or "¥"
  *   localCurrency(url)             the currency of the country a page's address names (timberland.co.jp, …/en-us/…)
+ *   plainNumber(v)                 a value a model gave for a number field: the number, or null when it says none
  */
 const DOLLARS = ['USD', 'CAD', 'AUD', 'NZD', 'HKD', 'SGD', 'TWD', 'MXN'], KRONER = ['SEK', 'NOK', 'DKK'];
 /** What a currency is written as, and which ones it can mean. */
@@ -254,4 +255,20 @@ function supportAmount(type, v, page, { earlier = false, url = '' } = {}) {
     return best;
 }
 
-module.exports = { amountsIn, numberOf, moneyOf, unitOf, supportAmount, localCurrency, tidy };
+/**
+ * A value a model gave for a number field (a schema's { type: ['number', 'null'] }): a finite number, or a string that is
+ * one plain decimal ("1,500", "1 500", "-3.5"). Anything else is no number, so null (unknown), never 0: blank or " " (which
+ * Number() reads as 0), "N/A", "0x10", "1e3", "Infinity", "12,5" (a comma that can be a decimal mark or a thousands one),
+ * true, [] and {}. Find feeds (find-feeds.js factsOf), search v2's decisions (extras.js decisionsAnswers) and search lists' number columns
+ * (lists.js verify) all read it.
+ */
+function plainNumber(v) {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+    if (typeof v !== 'string') return null;
+    const s = v.trim();
+    if (!/^[+-]?(?:\d{1,3}([, \u00a0\u202f])\d{3}(?:\1\d{3})*|\d+)(?:\.\d+)?$/.test(s)) return null;
+    const n = Number(s.replace(/[, \u00a0\u202f]/g, ''));
+    return Number.isFinite(n) ? n : null;
+}
+
+module.exports = { amountsIn, numberOf, moneyOf, unitOf, supportAmount, localCurrency, tidy, plainNumber };

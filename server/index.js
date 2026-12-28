@@ -57,7 +57,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     }
     // D11 owner settings: ai.exchange and ai.provider_keys on openvibe-shared/config. The provider-key store also
     // refreshes the synchronous vault cache, and its one-time migration runs before any provider is built.
-    const settings = await require('./settings').createSettings({ db, config, registry, clock, env, log, onExchange: () => ensureCredits() });
+    const settings = await require('./settings').createSettings({ db, config, registry, clock, env, log, fetchImpl, onExchange: () => ensureCredits() });
     // The GPU provisioner (the design's "OpenVibe GPUs"): it is off until the owner has set a marketplace
     // API key and a monthly cap in the owner settings (ai.gpus). The reconciler rents, health-checks and
     // scales the instances to zero; it never spends past the cap.
@@ -165,6 +165,10 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     const receipts = require('./exchange/receipts').createReceipts({ db, clock, log });
     const measuredMetrics = require('./exchange/metrics-rollup').createMetricsRollup({ db, registry, clock, log,
         retentionDays: config.runs.retentionDays, enabled: config.nodeEnv !== 'test' && !/^(1|true)$/i.test(env.AI_DRILL || '') });
+    const observedHourly = require('./exchange/observed-hourly').createHourlyRollup({
+        db, raw: require('./exchange/observed').createObserved({ db, clock }).raw, clock, log,
+        enabled: config.nodeEnv !== 'test' && !/^(1|true|yes|on)$/i.test(env.AI_DRILL || ''),
+    });
     const observations = require('./exchange/metrics-observations').createObservations({ db, registry, clock, log,
         catalog: require('./exchange/catalog').createCatalog({ db, registry, pool, config, env, clock }),
         enabled: config.nodeEnv !== 'test' && !/^(1|true)$/i.test(env.AI_DRILL || '') });
@@ -211,7 +215,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // Billing hold before it starts and the exact seconds settled when it stops. It is off until the owner has
     // a GPU key and a monthly cap AND Balance billing is on; the public status says which one is missing.
     const ownEndpoints = require('./gpu/endpoints').createOwnEndpoints({ db, gpus, credits: creditsRef, config, clock, fetchImpl, log,
-        // Billing's public price list: the GPU hold's top margin when a person's own prices cannot be read.
+        // Billing's public price list: the most GPU margin the own-endpoints status may show and a rent's hold may take.
         priceBook: require('./price-book').createPriceBook({ billingUrl: config.credits && config.credits.billingUrl, fetchImpl, clock, log }) });
     gpus.attachEndpoints(ownEndpoints);
     settledListeners.push((row, answer) => ownEndpoints.settledLater(row, answer));
@@ -275,6 +279,8 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // The half-price batches (server/batch/): many prompts, answered later, billed through Billing.
     const batches = require('./batch/service').createBatchService({ db, runs, registry, community, priceBook: offPeak, batcher, config, clock, log });
     batcher.attach(batches);
+    // A run cancelled before it was sent closes its customer batch item at once, uncharged.
+    batchRef.runCancelled = (runId) => batches.closeCancelledRuns(runId);
     // The Events consumer side: a signed bench.rating.changed webhook, subscribed at boot (server/bench/events.js).
     const accountData = accountDataLib.create({ db, log, memory });
     const accountSend = env.OV_OAUTH_CLIENT_SECRET ? createNetworkSender({
@@ -360,6 +366,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     if (listen && config.nodeEnv !== 'test' && !/^(1|true|yes|on)$/i.test(String(env.AI_DRILL || ''))) modelSync.start();
     if (listen && config.nodeEnv !== 'test' && !/^(1|true|yes|on)$/i.test(String(env.AI_DRILL || ''))) modelDiscovery.start();
     if (listen) measuredMetrics.start();
+    if (listen) observedHourly.start();
     if (listen) observations.start();
     // The public GPU price reader: public pages only, due-based, off in tests and under a drill.
     if (listen && config.gpuMarket && config.gpuMarket.enabled) gpuMarket.start();
@@ -425,6 +432,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         await attempt(() => modelSync.stop());
         await attempt(() => modelDiscovery.stop());
         await attempt(() => measuredMetrics.stop());
+        await attempt(() => observedHourly.stop());
         await attempt(() => observations.stop());
         await attempt(() => gpuMarket.stop());
         await attempt(() => refusal.stop());
@@ -446,6 +454,9 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
             }));
         }
         await attempt(() => runs.drain());
+        // The shared local model's budget ledger: settled time a failed write kept is tried once more, and still
+        // unwritten it is reported here rather than lost silently (a restart would not count it).
+        await attempt(() => (typeof pool.flushLocalShare === 'function' ? pool.flushLocalShare() : null));
         await attempt(() => require('./events').stop());   // after the runs: their last ai.run.* rows are queued first
         await attempt(() => require('./usage-samples').stop());   // the readings the runs queued get one last send; unsent rows wait for the next start
         await attempt(async () => {

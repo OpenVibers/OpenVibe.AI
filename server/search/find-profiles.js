@@ -136,7 +136,12 @@ const BODY = { type: 'object', additionalProperties: false, properties: {
     language: { type: 'string', default: 'en', description: 'The language names and phrases are answered in' }, region: { type: 'string', pattern: '^[A-Z]{2}$', description: 'Where the asker is, like JP' },
     max_cost_usd: { type: 'number', minimum: 0.02, description: 'The most this call may spend' },
 } };
+/**
+ * How long a find may run before it answers with what it has (find.js). Below the 180 s api.openvibe.exchange's nginx waits
+ * for /v1/find, and the MCP tool waits longer than this (mcp/exchange.js), so the answer always reaches whoever asked.
+ */
+const FIND_TIME_MS = 150000;
 /** GET /v1/find/profiles: every profile with its fields. */
 const listProfiles = (profiles = PROFILES) => ({ data: Object.entries(profiles).map(([id, p]) => ({ id, about: p.about, fields: p.fields })), types: TYPES });
 
-module.exports = { PROFILES, TYPES, BODY, listProfiles, profileSet, checkProfile, fieldOf, schemaFields };
+module.exports = { PROFILES, TYPES, BODY, FIND_TIME_MS, listProfiles, profileSet, checkProfile, fieldOf, schemaFields };
