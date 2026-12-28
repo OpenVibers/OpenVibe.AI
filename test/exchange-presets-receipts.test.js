@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 /**
  * The Exchange's routing presets, receipts, BYOK label, privacy label and hard max_price

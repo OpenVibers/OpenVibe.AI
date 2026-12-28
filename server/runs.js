@@ -878,13 +878,15 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // A Deals or Coupons version whose step does not run the unknowns check may have cached an unchecked draft
         // (the previous release made those entries): it is neither served from nor written to the cache.
         // A workflow may keep some runs out of its cache (hooks.js CACHE_KEEP: a guest's question asked with page text).
+        // A run under a preset keys on its policy (cache.js keyFor), so a key's strict default never gets an answer an
+        // offer outside it gave before the switch was turned on.
         const keep = CACHE_KEEP[wf.key] || null;
         const scope = strictCost || taskChoice || options.cache === false || uncheckedHook(wf) || credentialSubject !== null || projectProvider || pinned || selfKeys || communityOptIn || contentPolicy !== 'standard' || advisorPolicy.enabled || !answerCacheOn || (keep && !keep.input(input)) ? null : cache.scopeFor(wf.cache_mode, ctx);
         let cacheKey = null;
         if (scope) {
             // Some workflows key the cache on less than their whole input (hooks.js CACHE_INPUT: a signed URL's signature).
             const keyInput = CACHE_INPUT[wf.key] ? sha256({ input: CACHE_INPUT[wf.key](input), effortPolicy }) : inputHash;
-            cacheKey = cache.keyFor({ scope, workflowKey: wf.key, workflowVersion: wf.version, templateVersion: base.template_version, routeKey: base.route_key, routeVersion: base.route_version, inputHash: keyInput });
+            cacheKey = cache.keyFor({ scope, workflowKey: wf.key, workflowVersion: wf.version, templateVersion: base.template_version, routeKey: base.route_key, routeVersion: base.route_version, inputHash: keyInput, policy: presetPolicy });
             const stored = await cache.get(cacheKey, scope);
             const home = stored && wf.key === 'ai.embed' && !input.compat_routing ? await embeddingHome() : null;
             // A miss: the new answer takes its place (another embedding home, or a stored answer the workflow no longer lets out).
