@@ -11,6 +11,9 @@
  * The scope is part of the hashed key AND stored beside it, and get() compares both, so an entry
  * written for actor A cannot be read by actor B even on a hash collision. The key also covers the
  * workflow, template and route versions and the input hash, so any new version misses cleanly.
+ * A run under a routing preset (a request's own, or a developer key's saved "default") keys on that
+ * preset's policy too: it only ever gets back an answer made under the same rules, never one an offer
+ * outside them gave before the preset was set. A run with no preset keys as it always has.
  * Synthetic (stub) outputs are never cached.
  */
 const { sha256, iso, parseJson } = require('./util');
@@ -23,8 +26,9 @@ function createCache(db, { clock = { now: () => Date.now() } } = {}) {
         return `private|${req}|actor:${ctx.actorKey || '-'}|target:${ctx.targetKey || '-'}|attr:${ctx.attributionKey || '-'}`;
     }
 
-    function keyFor({ scope, workflowKey, workflowVersion, templateVersion, routeKey, routeVersion, inputHash }) {
-        return sha256({ scope, w: workflowKey, wv: workflowVersion, tv: templateVersion || null, r: routeKey || null, rv: routeVersion || null, i: inputHash });
+    function keyFor({ scope, workflowKey, workflowVersion, templateVersion, routeKey, routeVersion, inputHash, policy = null }) {
+        const p = policy && typeof policy === 'object' && Object.keys(policy).length ? policy : undefined;
+        return sha256({ scope, w: workflowKey, wv: workflowVersion, tv: templateVersion || null, r: routeKey || null, rv: routeVersion || null, i: inputHash, p });
     }
 
     async function get(key, scope) {
