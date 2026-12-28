@@ -400,6 +400,10 @@ t.test('with a loss budget the item runs on regular capacity, and the absorbed a
     const up = await upstream();
     const h = await bootShared(billing);
     try {
+        // The budget is per UTC day, and this test moves the clock 4 hours: it starts at 01:00 UTC of the next
+        // day, so both items fall on the same day whatever the hour the suite runs. (From 20:00 UTC on, the second
+        // item fell on the day after the first, and that day's budget was untouched.)
+        nowMs = Math.floor(Date.now() / 86400000) * 86400000 + 25 * 3600 * 1000;
         await seed(h, up, { primary: 'paid', providers: ['paid'] });
         h.batches.settings.lossBudgetUsdPerDay = 1;
         const id = await submit(h, { hours: 1 });
@@ -415,9 +419,13 @@ t.test('with a loss budget the item runs on regular capacity, and the absorbed a
         h.batches.settings.lossBudgetUsdPerDay = 0.000000001;
         const second = await submit(h, { hours: 1 });
         nowMs += 2 * 3600 * 1000;
+        assert.strictEqual(new Date(nowMs).toISOString().slice(0, 10), new Date(nowMs - 4 * 3600 * 1000).toISOString().slice(0, 10), 'both items fall on one UTC day');
+        const calls = up.calls;
         await h.batches.runOnce();
         const expired = await itemOf(h, second);
         assert.strictEqual(expired.status, 'expired', 'the budget is capped, so the item expires instead');
+        assert.strictEqual(up.calls, calls, 'it is never sent to a provider');
+        assert.strictEqual(expired.run_id, null, 'and has no run');
         assert.strictEqual(String(expired.charged_nano_usd), '0', 'and it is never charged');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
