@@ -300,7 +300,8 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
         if (s.settled || s.released || !meta) return null;
         const rate = await routeRate(facts, meta);
         // The card this request is charged on: the retail card, halved when the request is a batch.
-        const base = retailOf(rate);
+        // A prepaid offer is only ever charged on a card its row names, never on its list price's fingerprint.
+        const base = meta.paid === false && !(rate && rate.version) ? null : retailOf(rate);
         const card = applyDiscount(base, discount);
         // The answering offer's own price before the batch discount, and which offer answered: a batch's
         // settle check needs both to know what the route really cost.

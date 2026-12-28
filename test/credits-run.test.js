@@ -655,7 +655,9 @@ t.test('a person pays for a model whose row names no version, as every row in pr
         assert.strictEqual(card({ in_per_mtok: 1, out_per_mtok: 2 }).fingerprint, card({ out_per_mtok: 2, in_per_mtok: 1 }).fingerprint, 'the same prices are the same card');
         assert.notStrictEqual(card({ in_per_mtok: 1, out_per_mtok: 2 }).fingerprint, card({ in_per_mtok: 1, out_per_mtok: 3 }).fingerprint, 'another price is another card');
         assert.strictEqual(card({ in_per_mtok: 1 }, { rate_version: 'r1' }).version, 'r1+m3', 'a named version stays');
-        assert.strictEqual(card({ in_per_mtok: 1 }).version, undefined, 'and is never made up');
+        assert.strictEqual(card({ in_per_mtok: 1, out_per_mtok: 2 }).version, undefined, 'and is never made up');
+        assert.ok(!card({ out_per_mtok: 1 }).fingerprint && !card({ in_per_mtok: 1 }).fingerprint, 'a half-known price names no card');
+        assert.ok(retailRate({ type: 'embed', cost: { in_per_mtok: 1 }, metadata: {} }).fingerprint, 'an embedding has only an input');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 

@@ -50,8 +50,13 @@ const { createKeys } = require('../server/platform/keys');
         await assert.rejects(keys.reserve(small, 'model'), (e) => e.code === 'exchange.key_cap_held' && /still running/.test(e.message));
         await many[0].settle({ cost_usd: 0 });
         await (await keys.reserve(small, 'model')).settle({ cost_usd: 0.1 });
-        for (const x of many.slice(1)) await x.settle({ cost_usd: 0.11 });
-        await assert.rejects(keys.reserve(small, 'model'), (e) => e.code === 'exchange.key_cap', 'spent is spent');
+        for (const x of many.slice(1)) await x.settle({ cost_usd: 0.1 });
+        await assert.rejects(keys.reserve(small, 'model'), (e) => e.code === 'exchange.key_cap', 'spent is spent, whatever ten times 0.1 is');
+        for (const cap of [0.05, 0.000001]) {
+            const tiny = await keys.resolve((await keys.create('alice', { name: `cap ${cap}`, monthly_cap_usd: cap, allowed_models: [] })).secret);
+            const held = await Promise.all(Array.from({ length: 10 }, () => keys.reserve(tiny, 'model')));
+            assert.ok(held.every((x) => Math.abs(x.amount - cap / 10) < cap * 1e-6), `a tenth of $${cap} each`);
+        }
 
         // A free call takes no hold: its usage row settles and the month is not touched.
         const made = await keys.create('alice', { name: 'free', monthly_cap_usd: 2, allowed_models: [] });

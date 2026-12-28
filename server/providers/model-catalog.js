@@ -166,11 +166,13 @@ function costOf(row) {
  * A price's own fingerprint: the same prices give the same one, any other price another. A payer's session names its card by it when the row
  * names no rate_version (credits.js retailOf): until 12-28 only metadata.rate_version counted there and nothing ever wrote it, so every paid
  * route answered 503 billing.rate_unavailable to every Exchange key. It is not `version`: a run nobody pays for (our own services) is refused
- * a paid offer with a named version, and goes on running on one without.
+ * a paid offer with a named version, and goes on running on one without. A price that is only half known (a chat model with no input price: the
+ * meter counts those tokens on flat rates) names no card: nobody is billed on it.
  */
 function fingerprintOf(row) {
     const cost = costOf(row), prices = ['in_per_mtok', 'cached_per_mtok', 'cache_write_per_mtok', 'out_per_mtok'].map((k) => nanoPerMtok(cost[k]));
-    return prices.some((n) => n != null) ? `card-${createHash('sha256').update(JSON.stringify(prices)).digest('hex').slice(0, 16)}` : null;
+    const whole = prices[0] != null && (prices[3] != null || /embed|rerank/.test(String((row && row.type) || '')));
+    return whole ? `card-${createHash('sha256').update(JSON.stringify(prices)).digest('hex').slice(0, 16)}` : null;
 }
 
 /**
@@ -196,7 +198,7 @@ function retailRate(row, provider = null, { maxMarkup = null } = {}) {
     rate.per_request_nano_usd = '0';
     const version = row.metadata && row.metadata.rate_version, of = (v) => v + (override ? '+o' : '') + (markup > 0 ? `+m${markup}` : '');
     if (typeof version === 'string' && version) rate.version = of(version);
-    else rate.fingerprint = of(fingerprintOf(row));
+    else { const own = fingerprintOf(row); if (own) rate.fingerprint = of(own); }
     return rate;
 }
 
