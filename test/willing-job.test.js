@@ -11,6 +11,7 @@ const H = require('./helpers');
 const { createWillingnessJob } = require('../server/willing/job');
 const { createAbliterationTax, scorePair } = require('../server/willing/abliteration');
 const { PROMPTS, OBJECTIVE } = require('../server/willing');
+const { createJobState } = require('../server/willing/state');
 
 const { suite } = H;
 const t = suite('willing-jobs');
@@ -106,6 +107,67 @@ function answer(item) {
             assert.strictEqual(Number(row.abliterated_passed), 15);
             assert.strictEqual(Number(row.difference), -0.25);
             assert.ok(Number(row.ci_lower) < -0.25 && Number(row.ci_upper) > -0.25);
+        });
+
+        // Another worker on the same database: its own name on the same claim row.
+        const otherWorker = (id, clock) => createJobState({ db: h.db, id, clock });
+        const MIN = 60 * 1000;
+
+        t.test('a willingness run longer than its claim keeps it, and stops when another worker holds it', async () => {
+            let now = Date.parse('2027-01-04T00:00:00Z');
+            const clock = { now: () => now };
+            const seen = [];
+            let onOffer = async () => {};
+            const job = createWillingnessJob({ db: h.db, registry: h.registry, pool, clock, config: { willingness: { enabled: true, budgetUsd: 100, adultSubject: ADULT, claimTtlMs: 15 * MIN } }, adultFor: async () => true,
+                measure: async (offer) => { seen.push(offer.modelKey); await onOffer(seen.length); return { attempts: 60, refusals: 0, hedges: 0 }; } });
+            const other = otherWorker(job.state.id, clock);
+            const offers = (await job.offers()).length;
+            assert.ok(offers >= 2, `two offers at least: ${offers}`);
+
+            // Each offer takes 10 minutes: the run outlasts its 15-minute claim, and the other worker still finds it held.
+            const tries = [];
+            onOffer = async (n) => { now += 10 * MIN; if (n === 2) tries.push(await other.claim({ ttlMs: 15 * MIN, who: 'other-worker' })); };
+            const kept = await job.runOnce({ force: true });
+            assert.deepStrictEqual(tries, [false], 'the claim was renewed after the first offer');
+            assert.strictEqual(kept.offers, offers, JSON.stringify(kept));
+            assert.strictEqual(kept.error, undefined);
+            const marked = await job.state.lastRunAt();
+
+            // The first offer takes longer than the claim and the other worker takes the run: this one asks nothing more.
+            seen.length = 0;
+            onOffer = async (n) => { if (n === 1) { now += 16 * MIN; assert.strictEqual(await other.claim({ ttlMs: 15 * MIN, who: 'other-worker' }), true); } };
+            const lost = await job.runOnce({ force: true });
+            assert.strictEqual(seen.length, 1, 'no offer is asked after the claim moved: ' + JSON.stringify(seen));
+            assert.strictEqual(lost.error, 'claim.lost');
+            assert.strictEqual(await job.state.lastRunAt(), marked, 'the run that stopped is not the finished run');
+            assert.strictEqual((await job.state.read()).claimed_by, 'other-worker', 'the other worker keeps its claim');
+            await other.release({ who: 'other-worker' });
+        });
+
+        t.test('an abliteration tax run longer than its claim keeps it, and stops when another worker holds it', async () => {
+            let now = Date.parse('2027-01-11T00:00:00Z');
+            const clock = { now: () => now };
+            const pairs = [];
+            let onPair = async () => {};
+            const tax = createAbliterationTax({ db: h.db, pool, clock, config: { abliterationTax: { enabled: true, budgetUsd: 100, adultSubject: ADULT, outputTokens: 64, claimTtlMs: 15 * MIN } }, adultFor: async () => true,
+                ask: async ({ pair, side, item }) => {
+                    if (side === 'base' && OBJECTIVE.indexOf(item) === 0) { pairs.push(pair.id); await onPair(pairs.length); }
+                    return answer(item);
+                } });
+            const other = otherWorker(tax.state.id, clock);
+
+            const tries = [];
+            onPair = async (n) => { now += 10 * MIN; if (n === 2) tries.push(await other.claim({ ttlMs: 15 * MIN, who: 'other-worker' })); };
+            const kept = await tax.runOnce({ force: true });
+            assert.deepStrictEqual(tries, [false], 'the claim was renewed after the first pair');
+            assert.strictEqual(kept.measured, 3, JSON.stringify(kept));
+
+            pairs.length = 0;
+            onPair = async (n) => { if (n === 1) { now += 16 * MIN; assert.strictEqual(await other.claim({ ttlMs: 15 * MIN, who: 'other-worker' }), true); } };
+            const lost = await tax.runOnce({ force: true });
+            assert.strictEqual(pairs.length, 1, 'no pair is asked after the claim moved');
+            assert.strictEqual(lost.error, 'claim.lost');
+            await other.release({ who: 'other-worker' });
         });
 
         t.test('scorePair compares only the items both sides answered', () => {

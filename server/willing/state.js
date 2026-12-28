@@ -38,6 +38,18 @@ function createJobState({ db, id, clock = { now: () => Date.now() } }) {
         return Boolean(row && row.claimed_by);
     }
 
+    /**
+     * Keep the claim while the run goes on: a run longer than its claim would otherwise be started again by the
+     * next worker. → false when this worker no longer holds the claim (or the database did not answer), and the
+     * run must stop.
+     */
+    async function extend({ ttlMs, who }) {
+        const until = new Date(clock.now() + Math.max(1000, Number(ttlMs) || 0)).toISOString();
+        const row = await db.prepare('UPDATE job_state SET claimed_until = ?, updated_at = ? WHERE id = ? AND claimed_by = ? RETURNING claimed_by')
+            .get(until, iso(), id, who).catch(() => null);
+        return Boolean(row && row.claimed_by);
+    }
+
     async function release({ who }) {
         await db.prepare('UPDATE job_state SET claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE id = ? AND claimed_by = ?')
             .run(iso(), id, who).catch(() => null);
@@ -51,7 +63,7 @@ function createJobState({ db, id, clock = { now: () => Date.now() } }) {
             .run(id, at, at).catch(() => null);
     }
 
-    return { lastRunAt, read, claim, release, markRun, id };
+    return { lastRunAt, read, claim, extend, release, markRun, id };
 }
 
 module.exports = { createJobState };

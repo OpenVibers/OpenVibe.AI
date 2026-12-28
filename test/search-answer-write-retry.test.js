@@ -10,6 +10,13 @@ const { AiError } = require('../server/util');
 const { createProviderPool } = require('../server/providers');
 const { load } = require('../server/config');
 const { LATE } = require('../server/search/late-read');
+const { createPublicTarget } = require('../server/search/transport');
+
+// The page reader's address check runs as in production, over this file's own name lookup: the test machines' sandbox
+// has no network and no DNS, and a real lookup of example.org failed there, so no page was read and the second write
+// had nothing to read from.
+const looked = [];
+const targetGuard = createPublicTarget({ lookup: (host, opts, cb) => { looked.push(host); cb(null, [{ address: '93.184.215.14', family: 4 }]); } });
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
 const ok = (name) => console.log(`  ✓ ${name}`);
@@ -41,7 +48,7 @@ const fail = (code) => Object.assign(new Error(code), { code });
         throw new Error('unexpected step ' + req.schemaName);
     } };
     const env = { SEARCH_BRAVE_KEY: 'k', SEARCH_DEEPSEEK_KEY: 'k', SEARCH_SERPER_KEY: 'k', SEARCH_JINA_KEY: 'k' };
-    const s = createSearch({ env, fetchImpl, llm, log: { warn() {}, log() {}, error() {} } });
+    const s = createSearch({ targetGuard, env, fetchImpl, llm, log: { warn() {}, log() {}, error() {} } });
     const ask = () => s.search('web', { q: 'lantern makers Lisbon', depth: 'standard', output: 'answer', cache: false });
 
     // The rewrite fails, the preferred writer answers a shape nobody can use, the router's own pick writes the answer.
@@ -57,6 +64,7 @@ const fail = (code) => Object.assign(new Error(code), { code });
     assert.equal(writes[0].prefer, 'deepseek/deepseek-flash');
     assert.equal(writes[1].prefer, null, 'the second write leaves the model to the router');
     assert.match(writes[1].user, /since 1932/, 'the second write reads the same page that was read');
+    assert.ok(looked.includes('example.org'), 'the address check asked this file\'s lookup, not the machine\'s');
     const tries = saved.receipt.steps.filter((x) => x.step === 'answer');
     assert.deepEqual(tries.map((x) => [x.status, x.attempt || 1]), [['error', 1], ['ok', 2]]);
     assert.equal(saved.receipt.steps.find((x) => x.step === 'variants').status, 'error', 'the failed rewrite is on the receipt');
@@ -138,7 +146,7 @@ const fail = (code) => Object.assign(new Error(code), { code });
             : { provider: 'deepseek', model: 'deepseek-flash', result: { text: 'Sure! Here it is.' }, usage: { input: 10, output: 10 }, cost: 0.004 };
     } };
     const registry = { async resolveRoute(key) { return { key, version: 1, timeout_ms: 1000 }; } };
-    const real = createSearch({ env, fetchImpl, llm: createLlm({ registry, pool: fakePool }), log: { warn() {}, log() {}, error() {} } });
+    const real = createSearch({ targetGuard, env, fetchImpl, llm: createLlm({ registry, pool: fakePool }), log: { warn() {}, log() {}, error() {} } });
     const paid = await real.search('web', { q: 'lantern makers Lisbon', depth: 'standard', output: 'answer', cache: false });
     const spent = execs.reduce((n, x) => n + x.cost, 0);
     const answerSteps = paid.receipt.steps.filter((x) => x.step === 'answer');
@@ -217,7 +225,7 @@ const fail = (code) => Object.assign(new Error(code), { code });
                 throw Object.assign(new Error('aborted'), { name: 'AbortError' });
             },
         });
-        const real = createSearch({ env, fetchImpl, llm: createLlm({ registry, pool }), log: { warn() {}, log() {}, error() {} } });
+        const real = createSearch({ targetGuard, env, fetchImpl, llm: createLlm({ registry, pool }), log: { warn() {}, log() {}, error() {} } });
         const go = (signal) => real.search('web', { q: 'lantern makers Lisbon', depth: 'standard', output: 'answer', cache: false }, signal ? { signal } : {});
         const priced = (u) => (u.input * 0.1 + u.output * 10) / 1e6;
 
@@ -295,7 +303,7 @@ const fail = (code) => Object.assign(new Error(code), { code });
                 return new Response(JSON.stringify({ error: 'no' }), { status: 503 });
             },
         });
-        const real = createSearch({ env, fetchImpl, llm: createLlm({ registry, pool }), log: { warn() {}, log() {}, error() {} } });
+        const real = createSearch({ targetGuard, env, fetchImpl, llm: createLlm({ registry, pool }), log: { warn() {}, log() {}, error() {} } });
         const go = (extra = {}) => real.search('web', { q: 'lantern makers Lisbon', depth: 'standard', output: 'answer', cache: false, ...extra });
 
         const dated = await go();
@@ -360,7 +368,7 @@ const fail = (code) => Object.assign(new Error(code), { code });
                 return new Response(JSON.stringify({ error: 'no' }), { status: 503 });
             },
         });
-        const long = createSearch({ env: { SEARCH_BRAVE_KEY: 'k' }, fetchImpl: web, llm: createLlm({ registry, pool }), log: { warn() {}, log() {}, error() {} } });
+        const long = createSearch({ targetGuard, env: { SEARCH_BRAVE_KEY: 'k' }, fetchImpl: web, llm: createLlm({ registry, pool }), log: { warn() {}, log() {}, error() {} } });
         const go = () => long.search('web', { q: 'lantern makers Lisbon', depth: 'standard', summary: true, cache: false });
 
         // Main's spend cap (providers/spend-cap.js, 12-21) counts a text as at most one token a byte and guesses nothing

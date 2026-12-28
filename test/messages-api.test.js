@@ -124,6 +124,20 @@ t.test('a message answers Anthropic\'s shape, from a run of ai.messages that kee
     assert.deepStrictEqual(sent.messages, [{ role: 'user', content: 'Say hello' }]);
 });
 
+t.test('an Exchange key sent as x-api-key, the way Anthropic\'s SDKs send it, is a key', async () => {
+    upstream.mode = 'text';
+    const own = await request(h.base, 'PATCH', '/api/v1/providers/anthropic-fake', { tok: service, body: { provider_access: 'OWN_DEPLOYMENT' } });
+    assert.ok(own.status < 300, own.text);
+    const { createKeys } = require('../server/platform/keys');
+    const made = await createKeys({ db: h.db }).create('usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', { name: 'sdk', monthly_cap_usd: 5, allowed_models: [] });
+    const send = (headers) => fetch(`${h.base}/v1/messages`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01', ...headers },
+        body: JSON.stringify({ max_tokens: 64, messages: [{ role: 'user', content: 'Say hello' }] }) });
+    const res = await send({ 'x-api-key': made.secret });
+    assert.strictEqual(res.status, 200, await res.clone().text());
+    assert.deepStrictEqual((await res.json()).content, [{ type: 'text', text: 'Hello there' }]);
+    assert.strictEqual((await send({ 'x-api-key': 'ovx_' + 'x'.repeat(43) })).status, 401);
+});
+
 t.test('a message with fields the workflow does not name, and no content, comes back as Anthropic sent it', async () => {
     // 12-11: with the anthropic provider on, every real reply was refused "output does not match ai.messages v6".
     upstream.mode = 'newer';

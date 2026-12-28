@@ -1,5 +1,6 @@
 'use strict';
 const { AiError } = require('../util');
+const { isGateway } = require('./privacy');
 const sorts = ['price', 'throughput', 'latency', 'quality', 'value'];
 const fields = [
     'order',
@@ -168,8 +169,12 @@ async function select(list, policy, facts) {
  */
 const DYNAMIC = require('../providers/model-catalog').ALIASES.map((a) => a.id);
 const isPrivateAlias = (model) => model === 'openvibe/private';
-/** The pool's isLocalProvider: the host's own models (metadata.local) and its local speech-to-text. */
-const isLocalProvider = (p) => p.kind === 'whisper' || Boolean(p.metadata && p.metadata.local);
+/**
+ * The pool's isLocalProvider: the host's own models (metadata.local) and its local speech-to-text. A gateway passes the
+ * prompt on to providers it picks whatever its record's local mark says (server/exchange/privacy.js), so it never is one:
+ * openvibe/private through these routes (a provider object, a models list) never reaches it.
+ */
+const isLocalProvider = (p) => p.kind === 'whisper' || Boolean(p.metadata && p.metadata.local && !isGateway(p));
 /**
  * The registry rows one requested model may run on through the compatible routes. The run and its preview share this
  * rule, so a preview never lists an offer the run would refuse (12-21: under Auto the preview listed image models and
@@ -199,6 +204,9 @@ function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstPart
         // while Chat ran it, and a models list naming it answered 404).
         if (!dynamic && ![canonicalOf(row, provider), row.metadata?.id, artifactOf(row, provider)?.id, `${row.provider_key}/${row.model_key}`, ...(named ? [row.model_key] : [])].includes(model)) continue;
         if (row.metadata?.hidden || row.metadata?.synthetic || row.metadata?.restricted || row.metadata?.byok) continue;
+        // An own node's small chat model the registry has no row for (model-catalog catalogRows) answers when named, never an
+        // alias: openvibe/auto and the rest keep leaving it out (#787).
+        if (dynamic && row.metadata?.own_free) continue;
         const access = row.provider_access || row.metadata?.provider_access;
         if (access === 'CUSTOMER_BYOK' || (access === 'RESTRICTED' && !firstParty)) continue;
         out.push({ provider: row.provider_key, model: row.model_key, row });

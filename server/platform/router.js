@@ -9,6 +9,10 @@ const { createSearch, CHARGE } = require('../search');
 const { LATE, LATE_WAIT_MS } = require('../search/late-read');
 const { usdOf } = require('../search/rate-cards');
 const { createAssetEvents } = require('../search/events');
+const { freeChatOffer, FREE_BUSY, FREE_RETRY_AFTER_S } = require('../providers/free-chat');
+// /v1/messages answers only from providers that speak Anthropic's format (api/messages.js), so not from these yet.
+// /v1/responses and /v1/completions are rewritten into chat completions after the key was read: the same limits hold there.
+const FREE_PATHS = new Set(['/v1/chat/completions', '/v1/responses', '/v1/completions']);
 function platform({ db, auth, clock, log, searchFetch, credentials, registry, env = process.env, publicBase, valkey = null, llm = null, webhooks = null }) {
     const keys = createKeys({ db, clock });
     const presets = require('../exchange/compat-presets').createCompatPresets(db);
@@ -379,11 +383,15 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     // What a link, a photo or a few words are about, with facts and the pages that say so (12-21; server/search/find.js).
     r.post('/v1/find', allow, searchLimit, wrap((req, res) => stoppableFind(req, res)));
     r.get('/v1/find/profiles', allow, wrap(() => search.findProfiles()));
+    // The keys with a call to a free model running right now (one at a time per key).
+    const freeCalls = new Set();
     // Exchange keys only enter inference and the search surface. They never authorize management routes.
     async function keyMiddleware(req, res, next) {
         // Exa's SDKs send their key as x-api-key: on /exa/* an Exchange key there counts as a Bearer token.
         const exaCall = req.method === 'POST' && ['/exa/search', '/exa/findSimilar', '/exa/contents', '/exa/answer'].includes(req.path);
         if (exaCall && !req.headers.authorization && /^ovx_/.test(String(req.headers['x-api-key'] || ''))) req.headers.authorization = `Bearer ${req.headers['x-api-key']}`;
+        // Anthropic's SDKs send theirs as x-api-key to /v1/messages; it counts the same.
+        if (req.path === '/v1/messages' && !req.headers.authorization && /^ovx_/.test(String(req.headers['x-api-key'] || ''))) req.headers.authorization = `Bearer ${req.headers['x-api-key']}`;
         const token = String(req.headers.authorization || '').replace(
             /^Bearer /,
             '',
@@ -404,8 +412,11 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                     '/v1/contents',
                     '/v1/find',
                 ].includes(req.path);
-            const inference =
-                req.method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/completions', '/v1/embeddings', '/v1/images/generations'].includes(req.path);
+            // Moderation, rerank and transcription pick their own model (the moderation.classify prompt's, ai.embed's, the
+            // live.stt route's): a caller's model name does not route them, so no preset or routing field applies.
+            const ownModel = req.method === 'POST' && ['/v1/moderations', '/v1/rerank', '/v1/audio/transcriptions'].includes(req.path);
+            const inference = ownModel ||
+                (req.method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/completions', '/v1/embeddings', '/v1/images/generations', '/v1/responses'].includes(req.path));
             const models = req.method === 'GET' && ['/v1/models', '/v1/generation', '/v1/find/profiles'].includes(req.path);
             // A key manages its owner's search monitors (each run is billed to the key that made the monitor).
             const monitorCall = /^\/v1\/search\/monitors(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|runs))?)?$/.test(req.path)
@@ -433,13 +444,26 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                     'token.invalid',
                     'Invalid, expired or revoked Exchange key',
                 );
-            if (inference) req.body = await presets.expand(key.owner, req.body || {}, req.path === '/v1/messages' ? 'messages' : 'openai');
+            // A transcription's form is read by its route, so its body here is empty: the hold's ceiling still rides on it.
+            if (ownModel && (!req.body || typeof req.body !== 'object')) req.body = {};
+            if (inference && !ownModel) req.body = await presets.expand(key.owner, req.body || {}, req.path === '/v1/messages' ? 'messages' : req.path === '/v1/responses' ? 'responses' : 'openai');
             if (inference && isPrivateClipRequest(req.body))
                 throw new AiError(403, 'clip.private_model', 'Private CLIP requires the direct Vision service route');
-            if (inference) require('../exchange/compat-routing').request(req.body || {});
+            if (inference && !ownModel) require('../exchange/compat-routing').request(req.body || {});
             const allowed = JSON.parse(key.allowed_models);
-            if (inference && allowed.length && [req.body?.model || req.body?.models?.[0] || 'openvibe/auto', ...(req.body?.models || [])].some(model => !allowed.includes(require('../exchange/compat-routing').modelName(model).model)))
+            if (ownModel && allowed.length)
+                throw new AiError(403, 'exchange.model_denied', 'This key may only use the models it lists, and this call picks its own model: use a key without a model list');
+            if (inference && !ownModel && allowed.length && [req.body?.model || req.body?.models?.[0] || 'openvibe/auto', ...(req.body?.models || [])].some(model => !allowed.includes(require('../exchange/compat-routing').modelName(model).model)))
                 throw new AiError(403, 'exchange.model_denied', 'This model is not allowed by this key');
+            // 12-28: a chat model our own nodes serve for everyone at price 0 (providers/free-chat.js) answers a key with no
+            // Balance and no hold on its monthly cap, one call at a time per key. The key's model list above still decides.
+            const freeChat = inference && FREE_PATHS.has(req.path) && !(Array.isArray(req.body?.models) && req.body.models.length)
+                ? await freeChatOffer(registry, req.body?.model) : null;
+            if (freeChat) {
+                if (freeCalls.has(key.id)) throw new AiError(429, FREE_BUSY, 'This key already has a call to a free model running; one at a time, so try again when it has finished', { retry_after_seconds: FREE_RETRY_AFTER_S });
+                freeCalls.add(key.id);
+                res.once('close', () => freeCalls.delete(key.id));
+            }
             if (inference && req.get('idempotency-key'))
                 claim = await claimRequest(db, key.owner, req.get('idempotency-key'), req.path === '/v1/chat/completions' ? req.body : { path: req.path, body: req.body });
             // The Unsplash download event is an allowed search-key action but has no engine plan or ceiling.
@@ -454,8 +478,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             }
             const searchCeiling = req.searchPlan?.ceiling || 0;
             const hold = models || claim?.replay ? null : await keys.reserve(
-                key, isSearch ? 'search:' + req.path : require('../exchange/compat-routing').modelName(req.body?.model || req.body?.models?.[0] || 'openvibe/auto').model,
-                isSearch ? (planned ? searchCeiling === 0 : true) : false,
+                key, isSearch ? 'search:' + req.path : ownModel ? req.path.slice(4) : require('../exchange/compat-routing').modelName(req.body?.model || req.body?.models?.[0] || 'openvibe/auto').model,
+                isSearch ? (planned ? searchCeiling === 0 : true) : Boolean(freeChat),
                 planned ? searchCeiling : isSearch ? 0 : Number.isFinite(req.body?.max_cost_usd) ? req.body.max_cost_usd : null,
                 isSearch,
             );
@@ -487,6 +511,10 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                 ns: ['ai.*'],
                 claims: {},
                 exchangeKeyId: key.id,
+                // A replay holds nothing, so its runs must already exist: runs.create refuses to make one (server/runs.js).
+                ...(inference && claim?.replay ? { replayOnly: true } : {}),
+                // The run waits behind our own sites' calls on the node and says busy with a 429 (providers/index.js).
+                ...(freeChat ? { exchangeFree: freeChat.id } : {}),
             };
             if (hold) {
                 let completed = false;
@@ -535,6 +563,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                                 if (v.usage)
                                     result = { ...result, usage: v.usage };
                                 if (v.x_openvibe) result = { ...result, ...v };
+                                // A /v1/responses stream ends with response.completed, its usage and x_openvibe inside.
+                                if (v.type === 'response.completed' && v.response) result = { ...result, usage: v.response.usage || result?.usage, ...(v.response.x_openvibe ? { x_openvibe: v.response.x_openvibe } : {}) };
                             } catch {}
                         }
                     const usage = result?.usage || {};

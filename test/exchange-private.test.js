@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 /**
  * Private AI (the plan of 2026-11-06, "Product lines and features", item 2):
@@ -338,6 +339,42 @@ t.test('only a first-party service names whom it acts for: an app key may not to
     });
     assert.strictEqual(ownProject.status, 201, 'naming its own project is still fine: ' + ownProject.text);
     await request(h.base, 'DELETE', '/api/v1/presets/noted', { tok: key, body: { on_behalf_of: { type: 'project', id: PRJ } } });
+});
+
+t.test('a cached answer keeps its preset: a run turned strict never gets back what an offer outside it said before', async () => {
+    // The cache key is the same one for a request's own preset and a key's saved default (runs.js resolves both into
+    // the run's preset policy first); the service's runs show it without the presets the tests before saved.
+    // The summary's route asks the offer that declares nothing first, and the private one after it; both summarize.
+    for (const k of ['open', 'private']) {
+        const up = await request(h.base, 'PATCH', `/api/v1/providers/${k}`, { tok: service, body: { capabilities: ['chat', 'complete', 'tools', 'json', 'summarize'] } });
+        assert.strictEqual(up.status, 200, up.text);
+    }
+    const route = await request(h.base, 'POST', '/api/v1/routes/default.chat/versions', { tok: service, body: { primary: { provider: 'open', model: 'm' }, fallbacks: [{ provider: 'private', model: 'm' }] } });
+    assert.strictEqual(route.status, 201, route.text);
+    const ask = (options) => request(h.base, 'POST', '/api/v1/runs?wait=10000', {
+        tok: service, body: { workflow: 'ai.summarize', input: { text: 'the same private text to summarize, long enough to be one.' }, ...(options ? { options } : {}) },
+    });
+    // While the private offer is off, the offer that declares nothing answers, and its answer is cached.
+    assert.strictEqual((await request(h.base, 'POST', '/api/v1/providers/private/disable', { tok: service })).status, 200);
+    const first = await ask();
+    assert.strictEqual((await request(h.base, 'POST', '/api/v1/providers/private/enable', { tok: service })).status, 200);
+    assert.strictEqual(first.body.run && first.body.run.status, 'succeeded', first.text);
+    assert.strictEqual(first.body.run.provenance.provider, 'open', 'with no preset, the offer that declares nothing answered');
+    const again = await ask();
+    assert.strictEqual(again.body.run.status, 'cached', 'the same request is served from the cache: ' + again.text);
+
+    const strict = await ask({ preset: { name: 'private' } });
+    const run = strict.body && strict.body.run;
+    assert.notStrictEqual(run && run.status, 'cached', 'the answer cached without the preset is not given back: ' + strict.text);
+    assert.strictEqual(run.status, 'succeeded', strict.text);
+    assert.strictEqual(run.provenance.provider, 'private', 'a private offer answered');
+    // Under the same preset the cache still works: the private answer is served again, and the plain run keeps its own.
+    const strictAgain = await ask({ preset: { name: 'private' } });
+    assert.strictEqual(strictAgain.body.run.status, 'cached', strictAgain.text);
+    assert.strictEqual(strictAgain.body.run.provenance.cached_from, run.id, 'the private answer, not the earlier one');
+    const plainAgain = await ask();
+    assert.strictEqual(plainAgain.body.run.status, 'cached', plainAgain.text);
+    assert.strictEqual(plainAgain.body.run.provenance.cached_from, first.body.run.id, 'a run with no preset keys as it always has');
 });
 
 t.test('shutdown', async () => {

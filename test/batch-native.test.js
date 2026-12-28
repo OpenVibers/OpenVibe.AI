@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 const { bodyOf } = require('./helpers');
 /**

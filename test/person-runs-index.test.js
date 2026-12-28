@@ -1,6 +1,6 @@
 'use strict';
 /**
- * A person's runs are read by their id through an index (migrations/0134_runs_person_index.sql), never by reading
+ * A person's runs are read by their id through an index (migrations/0136_runs_person_index.sql), never by reading
  * the whole runs table:
  *   - the Action Center list (runs.listOnBehalfOf, GET /api/v1/actions?subject=usr_…);
  *   - both queries of the usage summary (user-modules summarize, run by scan() and refresh());

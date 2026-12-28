@@ -65,10 +65,10 @@ const { createKeys } = require('../server/platform/keys');
 
         const first = await call('/v1/chat/completions', inferenceBody);
         assert.equal(first.status, 200, first.text);
-        assert.deepEqual(holds, [.005, 1], 'one bounded hold per search and inference');
+        assert.deepEqual(holds, [.005, .2], 'one bounded hold per search and inference: a tenth of the $2 cap');
         const before = await settled(2);
         const originalClaim = await h.db.prepare('SELECT max_cost_usd FROM exchange_key_requests WHERE owner = ?').get('usr_01JAB2C3D4E5F6G7H8J9K0MNPQ');
-        assert.equal(Number(originalClaim.max_cost_usd), 1);
+        assert.equal(Number(originalClaim.max_cost_usd), .2);
 
         // Exhaust the cap: a replay must still reuse its original admitted ceiling.
         await h.db.prepare('UPDATE exchange_key_months SET spent = 2 WHERE key_id = ?').run(made.key.id);
@@ -76,7 +76,7 @@ const { createKeys } = require('../server/platform/keys');
         assert.equal(replay.status, 200, replay.text);
         assert.equal(replay.headers.get('x-openvibe-replayed'), '1');
         assert.deepEqual(replay.body, first.body);
-        assert.deepEqual(holds, [.005, 1], 'replay does not reserve');
+        assert.deepEqual(holds, [.005, .2], 'replay does not reserve');
         assert.deepEqual(await usage(), before, 'replay does not charge or create a usage row');
         assert.deepEqual(await month(), { spent: 2, reserved: 0 });
         assert.equal((await h.db.prepare('SELECT id FROM runs').all()).length, 1);
