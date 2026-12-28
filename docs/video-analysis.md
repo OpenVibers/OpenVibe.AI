@@ -139,6 +139,11 @@ speech route (`AI_VIDEO_ANALYSIS_STT_ROUTE`, `live.stt` by default), the vision 
 (`AI_VIDEO_ANALYSIS_DESCRIBE_ROUTE`, `background.vision`) and the writing route
 (`AI_VIDEO_ANALYSIS_ANALYSE_ROUTE`, `background.json`). The work directory is `AI_VIDEO_ANALYSIS_DIR`; the video is
 copied there before the tools see it, under a byte cap, and the room on the disk is checked first.
+When a run ends, its video, its audio windows and every frame Media keeps leave the work directory; only a frame Media
+holds no copy of stays, for the frames endpoint, as long as its video analysis exists (a pruned run does not take
+it). On its first use after a start, the work directory loses each run folder more than a day old whose video analysis
+is gone, and each video or audio window more than a day old, which is what a run stopped by a crash or a restart leaves.
+A lookup that fails keeps the folder.
 
 ## Measured: Basic and Standard on synthetic clips
 
