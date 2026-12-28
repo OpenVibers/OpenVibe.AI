@@ -40,6 +40,7 @@ const credentialFetch = async (url, init = {}) => {
         if (mode === 'empty') return json({ data: [] });
         return json({ data: [{ id: 'm-one' }, { id: 'm-two' }, { id: 'm-three' }] });
     }
+    if (String(url).endsWith('/user/balance')) return json({ is_available: true, balance_infos: [{ currency: 'USD', total_balance: '4.20' }] });
     if (String(url).endsWith('/messages')) {
         return json({ model: 'm-one', content: [{ type: 'text', text: 'hello from dana\'s key' }], usage: { input_tokens: 4, output_tokens: 2 } });
     }
@@ -226,6 +227,24 @@ t.test('a key never appears in a response, a log line or an error', async () => 
     assert.ok(!String(row.last_error).includes(key), 'not in the stored error');
     mode = 'ok';
     await request(h.base, 'DELETE', `/api/v1/me/credentials/openai`, { tok: ivan });
+});
+
+t.test('the balance of a person\'s own API key, asked by the provider id the list gives it, comes from the provider', async () => {
+    const KIM = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPY';
+    const kim = token('kim', ALL, { sub: KIM, actorType: 'user' });
+    let r = await request(h.base, 'PUT', '/api/v1/me/credentials/deepseek', { tok: kim, body: { provider: 'deepseek', key: API_KEY } });
+    assert.strictEqual(r.status, 200, r.text);
+    r = await request(h.base, 'GET', '/api/v1/me/credentials', { tok: kim });
+    const listed = r.body.credentials.find((c) => c.kind === 'api_key' && c.provider === 'deepseek');
+    assert.strictEqual(listed && listed.id, 'deepseek', r.text);
+    const before = calls.length;
+    r = await request(h.base, 'GET', `/api/v1/me/credentials/${listed.id}/balance`, { tok: kim });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.ok(calls.slice(before).some((c) => String(c.url).endsWith('/user/balance')), 'the provider was asked');
+    assert.deepStrictEqual(r.body.balance, { provider: 'deepseek', balance: { amount: 4.2, currency: 'USD' } }, r.text);
+    r = await request(h.base, 'GET', '/api/v1/me/credentials/no-such-key/balance', { tok: kim });
+    assert.deepStrictEqual([r.status, r.body.balance], [200, null], r.text);
+    await request(h.base, 'DELETE', '/api/v1/me/credentials/deepseek', { tok: kim });
 });
 
 t.test('shutdown', async () => { await h.stop(); });

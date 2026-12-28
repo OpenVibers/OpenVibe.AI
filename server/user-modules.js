@@ -10,7 +10,8 @@
  *                     for runs on the person's behalf. scan() every 5 minutes (runs finished since the
  *                     last one), refresh() daily (the window moves); only when it changed (ai_module_pushes).
  *
- * Off without OV_OAUTH_CLIENT_SECRET. Only usr_ subjects.
+ * A person with no run left is removed from ai_module_pushes. Their runs are read through runs_person_created
+ * (migrations/0130). Off without OV_OAUTH_CLIENT_SECRET. Only usr_ subjects.
  */
 const crypto = require('crypto');
 
@@ -87,7 +88,11 @@ function createUserModules({ db, config, env = process.env, fetchImpl = globalTh
     async function push(subject, now = clock.now()) {
         if (!enabled || !USR.test(String(subject || ''))) return false;
         const data = await summarize(subject, now);
-        if (!data) return false;
+        if (!data) {
+            // No run left for them (all pruned): forget their last push, so the daily refresh stops asking about them.
+            await db.prepare('DELETE FROM ai_module_pushes WHERE subject_id = ?').run(subject);
+            return false;
+        }
         const hash = crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 32);
         const last = await db.prepare('SELECT hash FROM ai_module_pushes WHERE subject_id = ?').get(subject);
         if (last && last.hash === hash) { stats.unchanged++; return false; }

@@ -56,6 +56,8 @@ function createSessionCookies({ db, config, fetchImpl = guardedFetch, clock = { 
         return (await db.prepare('DELETE FROM session_credentials WHERE owner=? AND subject=? AND id=?').run(owner, subject, id)).changes > 0;
     }
     async function balance(owner, subject, id = null) {
+        // A session cookie's id is a number; an API key's id is its provider name ('deepseek'), so that one is not a cookie.
+        if (id != null && !/^\d+$/.test(String(id))) return null;
         const row = id == null ? await db.prepare('SELECT * FROM session_credentials WHERE owner=? AND subject=? ORDER BY provider LIMIT 1').get(owner, subject) : await db.prepare('SELECT * FROM session_credentials WHERE owner=? AND subject=? AND id=?').get(owner, subject, id);
         if (!row) return null;
         if (row.expires_at && Date.parse(row.expires_at) <= clock.now()) {
