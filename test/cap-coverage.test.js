@@ -274,6 +274,49 @@ t.test('a failed lookup is unavailable, never an empty healthy answer', () => {
     assert.deepEqual(out.gaps.map((g) => g.kind), ['lookup_failed', 'lookup_failed']);
 });
 
+t.test('calls-not-counted: a call on a capped route inside a run the cap does not count is named with its cost; a failed read is unknown', () => {
+    const routes = [R('default.json', { capability: 'vision' }), R('background.vision', { capability: 'vision' }), R('food.vision', { alias_of: 'default.json' }),
+        R('default.chat', { capability: 'chat' }), R('odd.vision', { alias_of: 'default.json' })];
+    const routeCaps = [{ task_kind: 'vision', monthly_cap_usd: 5 }, { task_kind: 'chat', monthly_cap_usd: 9 }];
+    const attempts = [
+        { route_key: 'default.json', run_route_key: null, workflow_key: 'research.deep_dive', run_status: 'succeeded', cost_usd: 2 },    // no route: never checked
+        { route_key: 'background.vision', run_route_key: 'default.chat', workflow_key: 'two.steps', run_status: 'succeeded', cost_usd: 1 }, // counted as chat
+        { route_key: 'default.json', run_route_key: 'default.json', workflow_key: 'food.read', run_status: 'failed', cost_usd: 0.5 },     // failed
+        { route_key: 'default.json', run_route_key: 'default.json', workflow_key: 'food.read', run_status: 'succeeded', cost_usd: 4 },    // counted
+        { route_key: 'default.json', run_route_key: 'food.vision', workflow_key: 'food.read', run_status: 'cached', cost_usd: 3 },       // counted (an alias)
+        { route_key: 'default.json', run_route_key: 'odd.vision', workflow_key: 'odd.read', run_status: 'succeeded', cost_usd: 0.25 },   // named whole above
+        { route_key: 'default.chat', run_route_key: null, workflow_key: 'research.deep_dive', run_status: 'succeeded', cost_usd: 7 },    // chat's
+        { route_key: 'default.json', run_route_key: null, workflow_key: 'free.read', run_status: 'succeeded', cost_usd: 0 },             // cost nothing
+    ];
+    const input = { routeCaps, routes, kindCounts: { vision: 7, chat: 1 }, attempts,
+        routeSpend: [{ route_key: 'default.json', cost_usd: 4 }, { route_key: 'food.vision', cost_usd: 3 }, { route_key: 'odd.vision', cost_usd: 0.25 }],
+        aliasHistory: [{ key: 'food.vision', alias_of: 'default.json' }] };
+    const out = capCoverage(input);
+    assert.equal(out.complete, true, JSON.stringify(out.unavailable));
+    const vision = out.route_caps.find((c) => c.task_kind === 'vision');
+    assert.deepEqual(vision.calls_not_counted.map((c) => [c.route_key, c.run_route_key, c.workflow_key, c.run_status, c.cost_usd, c.counted_by]), [
+        ['background.vision', 'default.chat', 'two.steps', 'succeeded', 1, ['chat']],
+        ['default.json', 'default.json', 'food.read', 'failed', 0.5, []],
+        ['default.json', null, 'research.deep_dive', 'succeeded', 2, []],
+    ]);
+    assert.match(vision.calls_not_counted[0].why, /recorded under default\.chat, so the chat cap checked it and counts it instead/);
+    assert.match(vision.calls_not_counted[1].why, /the run failed, and a cap counts only succeeded and cached runs/);
+    assert.match(vision.calls_not_counted[2].why, /recorded under no route/);
+    assert.deepEqual(vision.recorded_not_counted, [{ route_key: 'odd.vision', cost_usd: 0.25 }], 'a whole run under a key the count does not read is named once, there');
+    const gap = out.gaps.find((g) => g.kind === 'calls_not_counted' && g.task_kind === 'vision');
+    assert.equal(gap.text, '$3.5 spent this month on background.vision, default.json inside runs the vision cap does not count (food.read, research.deep_dive, two.steps).');
+    const chat = out.route_caps.find((c) => c.task_kind === 'chat');
+    assert.deepEqual(chat.calls_not_counted.map((c) => [c.route_key, c.workflow_key, c.cost_usd]), [['default.chat', 'research.deep_dive', 7]]);
+
+    // The calls cannot be read, or which keys a cap counts cannot: unknown, never an empty list.
+    const blind = capCoverage({ ...input, attempts: null });
+    assert.deepEqual(blind.unavailable, ['route_attempts']);
+    assert.ok(blind.gaps.some((g) => g.kind === 'lookup_failed' && g.part === 'route_attempts'));
+    assert.ok(blind.route_caps.every((c) => c.calls_not_counted === null) && !blind.gaps.some((g) => g.kind === 'calls_not_counted'));
+    const noAliases = capCoverage({ ...input, aliasHistory: null });
+    assert.ok(noAliases.route_caps.every((c) => c.calls_not_counted === null));
+});
+
 // ── Through the console, on one boot ──
 let H = null;
 let owner = null;
@@ -384,6 +427,7 @@ t.test('injected-outage-under-runtime-role: each lookup fails in turn, through t
         ['FROM routes r JOIN', ['routes'], (b) => b.route_caps === null],
         ['GROUP BY route_key', ['route_spend'], (b) => b.route_caps.every((c) => c.recorded_not_counted === null && c.spent_usd != null)],
         ['SELECT DISTINCT key, alias_of', ['route_aliases'], (b) => b.route_caps.every((c) => c.counted === null && c.spent_usd != null)],
+        ['JOIN requests q ON q.run_id', ['route_attempts'], (b) => b.route_caps.every((c) => c.calls_not_counted === null && c.spent_usd != null)],
     ];
     for (const [needle, parts, holds] of cases) {
         const r = await outage(h, needle, () => read(h));
@@ -457,6 +501,53 @@ t.test('calls-outside-runs against the real caller: a reached vision cap refuses
         assert.ok(r.body.gaps.some((g) => g.kind === 'calls_outside_runs_not_held' && g.task_kind === 'vision' && g.routes.includes('default.json')));
     } finally {
         await h.db.prepare('DELETE FROM runs WHERE id IN (\'run_capcov_json\', \'run_capcov_bgv\')').run();
+        await h.db.prepare('DELETE FROM task_kind_caps WHERE task_kind = \'vision\'').run();
+    }
+});
+
+t.test('calls-not-counted against check(): a deep dive\'s, a later step\'s and a failed run\'s calls on a capped route are named, and check() never counted them', async () => {
+    const h = await shared();
+    // A deep dive names no route, so runs.create resolves none and check() never runs for it.
+    const dd = await h.registry.activeWorkflow('research.deep_dive');
+    assert.ok(dd && dd.default_route == null && dd.steps.every((st) => !st.route), 'a deep dive names no route for check() to read');
+    const at = new Date().toISOString();
+    const lastMonth = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1) - 86400000).toISOString();
+    await h.db.prepare('INSERT INTO task_kind_caps (task_kind, monthly_cap_usd, updated_at, updated_by) VALUES (\'vision\', 5, ?, \'test\')').run(at);
+    const run = (id, wf, routeKey, status, cost, when = at) => h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, route_key, status, requester_type, requester_id, input, input_hash, cost_usd, created_at)
+        VALUES (?, ?, 1, ?, ?, 'service', 'test', '{}', 'x', ?, ?)`).run(id, wf, routeKey, status, cost, when);
+    const call = (runId, seq, routeKey, cost, when = at) => h.db.prepare(`INSERT INTO requests (run_id, seq, operation, provider_key, route_key, status, cost_usd, created_at)
+        VALUES (?, ?, 'chat', 'stub', ?, 'ok', ?, ?)`).run(runId, seq, routeKey, cost, when);
+    const ids = ['run_cnc_dd', 'run_cnc_two', 'run_cnc_fail', 'run_cnc_ok', 'run_cnc_old'];
+    try {
+        const visionBefore = await setupCaps.kindSpend({ db: h.db, kind: 'vision' });
+        const chatBefore = await setupCaps.kindSpend({ db: h.db, kind: 'chat' });
+        await run('run_cnc_dd', 'research.deep_dive', null, 'succeeded', 3); await call('run_cnc_dd', 0, 'default.json', 2); await call('run_cnc_dd', 1, 'background.vision', 1);
+        await run('run_cnc_two', 'capcov.two', 'default.chat', 'succeeded', 0.6); await call('run_cnc_two', 0, 'default.chat', 0.1); await call('run_cnc_two', 1, 'default.json', 0.5);
+        await run('run_cnc_fail', 'capcov', 'default.json', 'failed', 0.75); await call('run_cnc_fail', 0, 'default.json', 0.75);
+        await run('run_cnc_ok', 'capcov', 'default.json', 'succeeded', 1.25); await call('run_cnc_ok', 0, 'default.json', 1.25);
+        await run('run_cnc_old', 'capcov', 'default.json', 'failed', 8, lastMonth); await call('run_cnc_old', 0, 'default.json', 8, lastMonth);
+        // Enforcement: $5.6 was spent through default.json and background.vision this month; check() counts only the $1.25 run for vision.
+        assert.equal((await setupCaps.check({ db: h.db, routeKey: 'default.json' })).cost, visionBefore + 1.25);
+        assert.equal(await setupCaps.kindSpend({ db: h.db, kind: 'chat' }), chatBefore + 0.6, 'the later step\'s $0.5 is counted by the chat cap');
+        const r = await read(h);
+        assert.equal(r.status, 200, r.text);
+        assert.equal(r.body.complete, true, JSON.stringify(r.body.unavailable));
+        const vision = r.body.route_caps.find((c) => c.task_kind === 'vision');
+        assert.equal(vision.spent_usd, visionBefore + 1.25);
+        assert.deepEqual(vision.calls_not_counted.map((c) => [c.route_key, c.workflow_key, c.run_status, c.cost_usd, c.counted_by]), [
+            ['background.vision', 'research.deep_dive', 'succeeded', 1, []],
+            ['default.json', 'capcov.two', 'succeeded', 0.5, ['chat']],
+            ['default.json', 'capcov', 'failed', 0.75, []],
+            ['default.json', 'research.deep_dive', 'succeeded', 2, []],
+        ], 'last month\'s failed run is not this month');
+        const gap = r.body.gaps.find((g) => g.kind === 'calls_not_counted' && g.task_kind === 'vision');
+        assert.ok(gap && gap.text.startsWith('$4.25 spent this month on background.vision, default.json inside runs the vision cap does not count'), gap && gap.text);
+        assert.ok(!r.body.route_caps.find((c) => c.task_kind === 'chat').calls_not_counted.some((c) => c.workflow_key === 'capcov.two'), 'chat counts its own run');
+    } finally {
+        for (const id of ids) {
+            await h.db.prepare('DELETE FROM requests WHERE run_id = ?').run(id);
+            await h.db.prepare('DELETE FROM runs WHERE id = ?').run(id);
+        }
         await h.db.prepare('DELETE FROM task_kind_caps WHERE task_kind = \'vision\'').run();
     }
 });
