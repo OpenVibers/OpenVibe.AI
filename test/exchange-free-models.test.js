@@ -87,22 +87,18 @@ async function exchangeKey(h, allowed = []) {
     return r.body;
 }
 const FREE = 'local/qwen2.5-1.5b';
-/** The code of a refusal: the key layer answers problem+json, a run's refusal the protocol's own error object. */
-const codeOf = (r) => (r.body && r.body.error && r.body.error.code) || (r.body && r.body.code);
-/**
- * The key's usage rows once no hold is left 'reserved'. The router settles a hold on the response's 'finish' without
- * holding the reply back (server/platform/router.js), so a read straight after the answer can still see it held: read
- * again after one turn of the event loop (no timer), for at most five seconds.
- */
-async function settledUsage(h, keyId, count) {
+/** The key's usage rows once `count` of them are there and none is still 'reserved'. */
+async function settled(h, keyId, count) {
     let rows = [];
-    for (const until = Date.now() + 5000; Date.now() < until;) {
+    for (let i = 0; i < 1500; i++) {
         rows = await h.db.prepare('SELECT cost_usd, tokens_in, tokens_out, status FROM exchange_key_usage WHERE key_id = ? ORDER BY tokens_in').all(keyId);
         if (rows.length >= count && rows.every((r) => r.status !== 'reserved')) return rows;
-        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setTimeout(r, 10));
     }
-    throw new Error(`a hold never settled: ${JSON.stringify(rows)}`);
+    assert.fail(`the key's holds never settled: ${JSON.stringify(rows)}`);
 }
+/** The code of a refusal: the key layer answers problem+json, a run's refusal the protocol's own error object. */
+const codeOf = (r) => (r.body && r.body.error && r.body.error.code) || (r.body && r.body.code);
 const chat = (h, tok, extra = {}) => request(h.base, 'POST', '/v1/chat/completions', { tok, body: { model: FREE, max_tokens: 50, messages: [{ role: 'user', content: 'hello' }], ...extra } });
 
 t.test('the own node\'s chat model is listed at price 0 and answers a key, streamed or not, with no Balance hold and nothing on the cap', async () => {
@@ -134,7 +130,8 @@ t.test('the own node\'s chat model is listed at price 0 and answers a key, strea
 
         assert.strictEqual(up.calls, 2);
         assert.strictEqual(billing.holds, 0, 'no Balance hold');
-        const usage = await settledUsage(h, key.id, 2);
+        // A key's hold settles when the response has finished, so after the client has its answer: wait for both.
+        const usage = await settled(h, key.id, 2);
         const month = await h.db.prepare('SELECT spent, reserved FROM exchange_key_months WHERE key_id = ?').get(key.id);
         assert.deepStrictEqual([Number(month.spent), Number(month.reserved)], [0, 0], 'the monthly cap is untouched');
         assert.strictEqual(usage.length, 2);
