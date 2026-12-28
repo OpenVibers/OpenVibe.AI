@@ -30,7 +30,7 @@ const { AiError, providerSecret } = require('../util');
 const { retailRate, accessOf } = require('../providers/model-catalog');
 const { retailChargeNano, parseCostUsd } = require('../credits');
 const { providerConfig, batchProviderFor } = require('./providers');
-const { NOT_ERASED } = require('./erased');
+const { NOT_ERASED, ERASED_CODE, ERASED_REASON } = require('./erased');
 const { createOpenAiCompatibleAdapter } = require('./providers/openai-compatible');
 const { createAnthropicAdapter } = require('./providers/anthropic');
 const { createGeminiAdapter } = require('./providers/gemini');
@@ -663,6 +663,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             const res = byId.get(String(item.id)) || null;
             await settleItem(item, res);
         }
+        await keepErasedCosts(job, byId);
         await db.prepare(`UPDATE provider_batches SET status = 'completed', finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ?`)
             .run(iso(), iso(), job.id);
     }
@@ -705,6 +706,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         for (const item of items || []) {
             await settleItem(item, byId.get(String(item.id)) || { ok: false, error: { code: 'batch.provider_failed', detail: 'the provider did not answer this request' } });
         }
+        await keepErasedCosts(job, byId);
         await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ?`)
             .run(String(state.status || 'failed').slice(0, 40), 'the provider did not finish the batch', iso(), iso(), job.id);
     }
@@ -737,7 +739,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                 // Only while the row is still being settled: a deleted account's row has ended (server/batch/erased.js).
                 const wrote = await db.prepare("UPDATE batch_queue SET receipt = ? WHERE id = ? AND claimed_by = ? AND status = 'settling' AND receipt IS NULL")
                     .run(JSON.stringify(receipt), item.id, who);
-                if (!wrote.changes) return false;
+                if (!wrote.changes) { await keepErasedCost(item, receipt); return false; }
             }
             // The plan the item was queued with: what a restarted service needs to finish this run.
             const plan = item.plan ? JSON.parse(item.plan) : {};
@@ -763,7 +765,8 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                     WHERE id = ? AND claimed_by = ? AND status = 'settling'`)
                     .run(String((receipt.output && receipt.output.text) || '').slice(0, 20000), JSON.stringify(receipt.rawUsage), String(receipt.nano),
                         receipt.incomplete ? 'batch.incomplete' : null, receipt.stopped, iso(), item.id, who);
-                if (!done.changes) return false;
+                // The account was deleted while this settled: what the provider charged is still kept, its answer is not.
+                if (!done.changes) { await keepErasedCost(item, receipt); return false; }
             } else {
                 const err = receipt.error;
                 await runs.completeBatch(item.run_id, { ok: false, error: err }, { plan, replay });
@@ -776,6 +779,39 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             renew.stop();
         }
         await writeBack(item);
+        return true;
+    }
+
+    /**
+     * The rows of this provider batch that a deleted account's erase ended (server/batch/erased.js): the provider still
+     * answered them and charged for them, so what each cost is kept (keepErasedCost). Nothing else is done with them.
+     */
+    async function keepErasedCosts(job, byId) {
+        const erased = await db.prepare('SELECT * FROM batch_queue WHERE job_id = ? AND status = ? AND error_code = ? AND usage IS NULL ORDER BY created_at, id')
+            .all(job.id, 'failed', ERASED_CODE);
+        for (const item of erased || []) {
+            const res = byId.get(String(item.id)) || null;
+            if (!(res && res.ok)) continue;
+            await keepErasedCost(item, await receiptOf(item, res));
+        }
+    }
+
+    /**
+     * A deleted account's row the provider answered: the provider's measured usage and the batch price of it are kept
+     * on the row, and the cost on its customer item, as the money record of what the network paid. The answer is never
+     * written, no run is finished with it, the item's charge is not touched and its updated_at (the loss budget's day)
+     * never moves. Only a row the erase ended, once. → whether it was kept.
+     */
+    async function keepErasedCost(item, receipt) {
+        if (!receipt || !receipt.ok) return false;
+        const kept = await db.prepare(`UPDATE batch_queue SET usage = ?, cost_nano_usd = ?, updated_at = ?
+            WHERE id = ? AND status = 'failed' AND error_code = ? AND usage IS NULL`)
+            .run(JSON.stringify(receipt.rawUsage || {}), String(receipt.nano), iso(), item.id, ERASED_CODE);
+        if (!kept.changes) return false;
+        if (item.batch_id != null && item.idx != null) {
+            await db.prepare('UPDATE batch_items SET cost_nano_usd = ? WHERE batch_id = ? AND idx = ? AND reason = ?')
+                .run(String(receipt.nano), item.batch_id, item.idx, ERASED_REASON);
+        }
         return true;
     }
 

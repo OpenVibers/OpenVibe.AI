@@ -2641,6 +2641,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 await db.prepare('DELETE FROM requests WHERE run_id = ?').run(id);
                 await db.prepare('DELETE FROM run_advisor_uses WHERE run_id = ? OR advice_run_id = ?').run(id, id);
                 await db.prepare('DELETE FROM citations WHERE run_id = ?').run(id);
+                // A batch-class run's own provider-queue row (no customer batch) held its prompt, request and answer:
+                // once it has ended they go with the run, so no copy outlives it with nothing left to find it by. What
+                // the provider charged (usage, cost) stays on the row.
+                await db.prepare(`UPDATE batch_queue SET prompt = '', request_body = '{}', plan = NULL, answer = NULL, receipt = NULL, error_detail = NULL
+                    WHERE run_id = ? AND batch_id IS NULL AND status IN ('succeeded', 'failed', 'expired', 'rerouted')`).run(id);
                 await db.prepare('DELETE FROM runs WHERE id = ?').run(id);
             }
         });
@@ -2660,6 +2665,22 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         deferred.clear();
         for (const h of inflight.values()) { h.controller.abort(); h.release(); }
         await Promise.allSettled([...inflight.values()].map(h => h.promise));
+    }
+
+    /**
+     * A batch run whose account was deleted (server/batch/erased.js): this process stops holding it. Its input leaves
+     * memory, its tier hold goes back and whoever waits on it is released, so nothing waits for an answer that is never
+     * written onto it. A run that is not waiting for a batch answer here is left alone. → whether one was dropped.
+     */
+    async function dropDeferred(id) {
+        const key = String(id);
+        const d = deferred.get(key);
+        if (!d) return false;
+        deferred.delete(key);
+        inflight.delete(key);
+        if (d.hold && tiers && tiers.release) await tiers.release(d.hold).catch(() => {});
+        d.resolveDone();
+        return true;
     }
 
     /**
@@ -2772,7 +2793,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     /** Queue depth for /metrics and /api/ready: runs waiting for a slot, and runs holding one. */
     function stats() { return { queued: queue.length, running: active, inflight: inflight.size, max_concurrent: config.runs.maxConcurrent, max_queued: config.runs.maxQueued }; }
 
-    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, deferred, assertTranscriptOutput, mediaViewerOf, videoAnalysisReadable };
+    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, dropDeferred, deferred, assertTranscriptOutput, mediaViewerOf, videoAnalysisReadable };
 }
 
 module.exports = { createRuns, entityKey, subjectKey, verifiedMediaViewer };

@@ -8,9 +8,14 @@
  *
  *   - every item's prompt, answer and error detail, and its reason says why;
  *   - an item still waiting or in flight is cancelled; one that never had a run is not charged;
- *   - a provider-queue row (the customer item's, or one of the person's own batch-class runs) that was never
- *     sent is removed, as a run's cancel removes it; one the provider already has ends as failed, so its late
- *     answer is never settled; every row loses its prompt, request, plan, answer and receipt;
+ *   - a provider-queue row (the customer item's, or one of the person's own batch-class runs, found by its run or,
+ *     once that run was pruned, by the person its plan names) that was never sent is removed, as a run's cancel
+ *     removes it; one the provider already has ends as failed, so its late answer is never settled or kept; every
+ *     row loses its prompt, request, plan, answer and receipt. What the provider charged for a row it already has is
+ *     still measured when it answers, and kept on the row and the item (usage and cost, never the answer: the
+ *     batcher's keepErasedCost), so the network's own cost is never lost;
+ *   - a batch-class run of theirs that waits in this process for a provider answer is let go (runs.dropDeferred):
+ *     its prompt leaves memory, and nothing waits on it any longer;
  *   - a batch still open is cancelled.
  *
  * NOT_ERASED is the one check every write of an outcome onto a batch item carries (the batcher's writeAnswer
@@ -24,29 +29,65 @@
  */
 const ERASED_REASON = 'The account this batch belonged to was deleted, with its prompts and answers.';
 const NOT_ERASED = `reason IS DISTINCT FROM '${ERASED_REASON}'`;
+/** The error code of a provider-queue row a deleted account's erase ended. */
+const ERASED_CODE = 'account.erased';
 const OPEN_QUEUE = "('queued', 'submitted', 'settling')";
 
-/** Inside the account erase transaction: subjects are the person's usr_ ids, runIds their runs (erased after this). */
-async function eraseBatches(t, subjects, runIds, counts) {
+/** Does a provider-queue row's plan name one of these people (as the token's person, or the person it ran for)? */
+function planNames(text, subjects) {
+    let plan;
+    try { plan = JSON.parse(String(text || '')); } catch { return false; }
+    if (!plan || typeof plan !== 'object') return false;
+    const p = plan.principal && typeof plan.principal === 'object' ? plan.principal : {};
+    const c = plan.ctx && typeof plan.ctx === 'object' ? plan.ctx : {};
+    const named = [p.onBehalfOf, c.onBehalfOf, c.personSubject];
+    if (p.subject && typeof p.subject === 'object' && p.subject.type === 'user') named.push(p.subject.id);
+    return named.some((n) => n != null && subjects.includes(String(n)));
+}
+
+/**
+ * Inside the account erase transaction: subjects are the person's usr_ ids, runIds their runs (erased after this).
+ * runs (optional): the run service of this process, so the person's batch-class runs it holds are let go.
+ */
+async function eraseBatches(t, subjects, runIds, counts, { runs = null } = {}) {
     const batchIds = (await t.many("SELECT id FROM batches WHERE owner_type = 'user' AND owner_id = ANY($1::text[])", [subjects])).map((r) => r.id);
-    if (!batchIds.length && !runIds.length) return;
-    const queue = '(batch_id = ANY($1::text[]) OR run_id = ANY($2::text[]))';
-    counts.add(counts.erased, 'batch_queue', await t.exec(`DELETE FROM batch_queue WHERE ${queue} AND status = 'queued' AND job_id IS NULL`, [batchIds, runIds]));
+    // A batch-class run's own row whose run was pruned has nothing left to find it by but its plan, which names the
+    // person (the text match only narrows the rows read; planNames decides).
+    const like = subjects.map((s) => `%${s}%`);
+    const planned = (await t.many('SELECT id, plan FROM batch_queue WHERE batch_id IS NULL AND plan LIKE ANY($1::text[])', [like]))
+        .filter((r) => planNames(r.plan, subjects)).map((r) => r.id);
+    if (!batchIds.length && !runIds.length && !planned.length) return;
+    const queue = '(batch_id = ANY($1::text[]) OR run_id = ANY($2::text[]) OR id = ANY($3::text[]))';
+    const args = [batchIds, runIds, planned];
+    // Every run their batches made, so none of it is held in this process after the erase.
+    const held = new Set(runIds.map(String));
+    for (const r of await t.many(`SELECT run_id FROM batch_queue WHERE ${queue} AND run_id IS NOT NULL`, args)) held.add(String(r.run_id));
+    if (batchIds.length) {
+        for (const r of await t.many('SELECT run_id FROM batch_items WHERE batch_id = ANY($1::text[]) AND run_id IS NOT NULL', [batchIds])) held.add(String(r.run_id));
+    }
+    counts.add(counts.erased, 'batch_queue', await t.exec(`DELETE FROM batch_queue WHERE ${queue} AND status = 'queued' AND job_id IS NULL`, args));
     counts.add(counts.erased, 'batch_queue', await t.exec(`UPDATE batch_queue SET prompt = '', request_body = '{}', plan = NULL, answer = NULL, receipt = NULL, error_detail = NULL,
-            error_code = CASE WHEN status IN ${OPEN_QUEUE} THEN 'account.erased' ELSE error_code END,
+            error_code = CASE WHEN status IN ${OPEN_QUEUE} THEN '${ERASED_CODE}' ELSE error_code END,
             status = CASE WHEN status IN ${OPEN_QUEUE} THEN 'failed' ELSE status END,
             claimed_by = NULL, claimed_until = NULL, updated_at = now()
-        WHERE ${queue}`, [batchIds, runIds]));
-    if (!batchIds.length) return;
-    counts.add(counts.erased, 'batch_items', await t.exec(`UPDATE batch_items SET prompt = '', answer = NULL, error_detail = NULL, waiting_reason = NULL, reason = $2,
-            charged_nano_usd = CASE WHEN status IN ('queued', 'waiting') AND run_id IS NULL THEN 0 ELSE charged_nano_usd END,
-            status = CASE WHEN status IN ('queued', 'waiting', 'running') THEN 'cancelled' ELSE status END,
-            run_check = false, claimed_until = NULL, claimed_by = NULL
-        WHERE batch_id = ANY($1::text[])`, [batchIds, ERASED_REASON]));
-    await t.exec(`UPDATE batches SET finished_at = CASE WHEN status IN ('queued', 'running') THEN now() ELSE finished_at END,
-            status = CASE WHEN status IN ('queued', 'running') THEN 'cancelled' ELSE status END,
-            claimed_until = NULL, claimed_by = NULL, updated_at = now()
-        WHERE id = ANY($1::text[])`, [batchIds]);
+        WHERE ${queue}`, args));
+    if (batchIds.length) {
+        counts.add(counts.erased, 'batch_items', await t.exec(`UPDATE batch_items SET prompt = '', answer = NULL, error_detail = NULL, waiting_reason = NULL, reason = $2,
+                charged_nano_usd = CASE WHEN status IN ('queued', 'waiting') AND run_id IS NULL THEN 0 ELSE charged_nano_usd END,
+                status = CASE WHEN status IN ('queued', 'waiting', 'running') THEN 'cancelled' ELSE status END,
+                run_check = false, claimed_until = NULL, claimed_by = NULL
+            WHERE batch_id = ANY($1::text[])`, [batchIds, ERASED_REASON]));
+        await t.exec(`UPDATE batches SET finished_at = CASE WHEN status IN ('queued', 'running') THEN now() ELSE finished_at END,
+                status = CASE WHEN status IN ('queued', 'running') THEN 'cancelled' ELSE status END,
+                claimed_until = NULL, claimed_by = NULL, updated_at = now()
+            WHERE id = ANY($1::text[])`, [batchIds]);
+    }
+    // A run that waits here for a provider answer held its prompt in memory until a restart, and whoever waited on it
+    // for ever. Letting go before the commit is safe: were the erase rolled back, the batcher finishes the run from the
+    // database, as after a restart (runs.completeBatch).
+    if (runs && typeof runs.dropDeferred === 'function') {
+        for (const id of held) await runs.dropDeferred(id);
+    }
 }
 
 /** Is this item a deleted account's? A read that fails says yes: the caller then forgets a run nobody waits for. */
@@ -72,12 +113,15 @@ async function forgetRun({ db, runs, log = console }, runId) {
         const code = String((err && err.code) || '');
         if (code !== 'run.terminal' && code !== 'run.not_found') log.warn(`[batch] ${runId}: a deleted account's late run could not be stopped: ${String((err && err.message) || err)}`);
     }
+    // A run that waits for a provider answer is let go: its promise ends only when that answer is written, which it
+    // never is now (a run whose row the erase already took cannot be cancelled), so waiting on it would never end.
+    if (typeof runs.dropDeferred === 'function') await runs.dropDeferred(String(runId));
     const h = runs.inflight && runs.inflight.get(String(runId));
     if (h && h.promise) await Promise.resolve(h.promise).catch(() => {});
     await db.tx(async () => {
         await db.prepare("DELETE FROM batch_queue WHERE run_id = ? AND status = 'queued' AND job_id IS NULL").run(String(runId));
         await db.prepare(`UPDATE batch_queue SET prompt = '', request_body = '{}', plan = NULL, answer = NULL, receipt = NULL, error_detail = NULL,
-                error_code = CASE WHEN status IN ${OPEN_QUEUE} THEN 'account.erased' ELSE error_code END,
+                error_code = CASE WHEN status IN ${OPEN_QUEUE} THEN '${ERASED_CODE}' ELSE error_code END,
                 status = CASE WHEN status IN ${OPEN_QUEUE} THEN 'failed' ELSE status END,
                 claimed_by = NULL, claimed_until = NULL, updated_at = now()
             WHERE run_id = ?`).run(String(runId));
@@ -87,4 +131,4 @@ async function forgetRun({ db, runs, log = console }, runId) {
     });
 }
 
-module.exports = { ERASED_REASON, NOT_ERASED, eraseBatches, erasedItem, forgetRun };
+module.exports = { ERASED_REASON, ERASED_CODE, NOT_ERASED, eraseBatches, erasedItem, forgetRun, planNames };

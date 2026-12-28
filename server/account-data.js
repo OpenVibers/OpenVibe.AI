@@ -15,7 +15,8 @@
  * - what runs as them in the background (search monitors and Find feeds, search batches, lists and research runs) and
  *   the Exchange webhooks those report to: their own work, exported and erased, so nothing is searched or sent as them;
  * - their batches: exported, and the rows kept for the loss budget; every prompt and answer is cleared, what still waits
- *   is cancelled, and an answer that comes back later is never written onto them (server/batch/erased.js);
+ *   is cancelled (and let go in this process's memory), an answer that comes back later is never written onto them,
+ *   and what the provider charged for it is still kept (server/batch/erased.js);
  * - a private GPU rent (own_endpoints): exported; on deletion it is stopped and its subject erased (0130 lets it be
  *   NULL), and the row stays for Billing to settle the seconds it ran;
  * - the route, template and workflow catalogues: the service's own, with created_by as the staff member's audit trail,
@@ -149,8 +150,11 @@ async function extraExport(db, subject) {
     return [...(runs.length ? [{ name: 'runs.json', content: runs }] : []), { name:'exchange-key-usage.json', content:usage }];
 }
 
-/** The person's runs go, with the rows that hang under them (the requests, the citations, the cached answers). */
-async function extraErase(t, subjects, counts) {
+/**
+ * The person's runs go, with the rows that hang under them (the requests, the citations, the cached answers).
+ * runs: this process's run service, so a batch-class run of theirs that waits here for a provider answer is let go.
+ */
+async function extraErase(t, subjects, counts, { runs = null } = {}) {
     for (const table of ['exchange_key_usage','exchange_key_months']) counts.add(counts.erased, table, await t.exec(`DELETE FROM ${table} WHERE key_id IN (SELECT id FROM exchange_api_keys WHERE owner = ANY($1::text[]))`, [subjects]));
     counts.add(counts.erased, 'exchange_api_keys', await t.exec('DELETE FROM exchange_api_keys WHERE owner = ANY($1::text[])', [subjects]));
     // A private GPU rent is stopped and anonymized now; its Billing hold and money stay until the reconciler
@@ -184,7 +188,7 @@ async function extraErase(t, subjects, counts) {
         counts.add(counts.erased, 'share_rows', Number(members) + Number(requests) + Number(owned) + Number(transfers));
     }
     // Their batches stay as money records, without a prompt or an answer; what still waits is cancelled.
-    await eraseBatches(t, subjects, ids, counts);
+    await eraseBatches(t, subjects, ids, counts, { runs });
     if (!ids.length) return;
     counts.add(counts.erased, 'requests', await t.exec('DELETE FROM requests WHERE run_id = ANY($1::text[])', [ids]));
     counts.add(counts.erased, 'citations', await t.exec('DELETE FROM citations WHERE run_id = ANY($1::text[])', [ids]));
@@ -192,7 +196,7 @@ async function extraErase(t, subjects, counts) {
     counts.add(counts.erased, 'runs', await t.exec('DELETE FROM runs WHERE id = ANY($1::text[])', [ids]));
 }
 
-function create({ db, log = console, memory = null } = {}) {
+function create({ db, log = console, memory = null, runs = null } = {}) {
     // Memory text is sealed; the person's own export gets it decrypted from the module that holds the key. Without the
     // key the rest of the account data still exports, and the memory file says it is unavailable (never any text).
     const exportAll = async (handle, subject) => {
@@ -202,7 +206,7 @@ function create({ db, log = console, memory = null } = {}) {
         catch (err) { log.warn(`[account-data] memory export unavailable: ${err.code || err.message}`); files.push({ name: 'memory-items.json', content: { unavailable: 'AI_MEMORY_KEY is not configured on this service' } }); }
         return files;
     };
-    return createAccountData({ db, service: 'ai', tables: TABLES, extraExport: exportAll, extraErase, log });
+    return createAccountData({ db, service: 'ai', tables: TABLES, extraExport: exportAll, extraErase: (t, subjects, counts) => extraErase(t, subjects, counts, { runs }), log });
 }
 
 // The sharing system's own tables carry a person as a jsonb subject (a member, an access request), which the table
