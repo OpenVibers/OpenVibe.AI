@@ -77,6 +77,12 @@ const { createKeys } = require('../server/platform/keys');
             assert.equal(parseCostUsd(own.amount), nano, `the run gets the caller's own ceiling of $${ceiling}`);
             await own.settle({ cost_usd: 0 });
         }
+        // Three nano-dollars left and two calls of 1.0001 at once: two and one, never four.
+        const three = await keys.resolve((await keys.create('alice', { name: 'three', monthly_cap_usd: 0.000000003, allowed_models: [] })).secret);
+        const two = await Promise.all([keys.reserve(three, 'model', false, 0.0000000010001), keys.reserve(three, 'model', false, 0.0000000010001)]);
+        assert.deepEqual(two.map((x) => parseCostUsd(x.amount)).sort(), [1n, 2n]);
+        await assert.rejects(keys.reserve(three, 'model', false, 0.000000001), (e) => e.code === 'exchange.key_cap_held');
+        for (const x of two) await x.settle({ cost_usd: 0 });
         // Half a cent left of ten thousand dollars is money.
         const big = await keys.resolve((await keys.create('alice', { name: 'big', monthly_cap_usd: 10000, allowed_models: [] })).secret);
         await (await keys.reserve(big, 'model')).settle({ cost_usd: 9999.995 });

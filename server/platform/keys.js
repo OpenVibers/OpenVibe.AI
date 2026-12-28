@@ -1,6 +1,7 @@
 'use strict';
 const { randomBytes, randomUUID, createHash } = require('node:crypto');
 const { AiError } = require('../util');
+const { parseCostUsd } = require('../credits');
 const hash = (s) => createHash('sha256').update(s).digest('hex');
 // A call with no max_cost_usd holds this much of its key's cap until it settles: a tenth of the cap, a dollar at most. It was a dollar for every
 // key until 12-28, so a key with a $1 cap could make one call at a time and one with $5 five, and the next was told its cap was spent.
@@ -8,7 +9,7 @@ const DEFAULT_HOLD_USD = 1;
 // In whole nano-dollars: a tenth of $0.07 is 0.007000000000000001 in JavaScript. A ceiling the caller names is taken as it is.
 const defaultHold = (cap) => Math.min(DEFAULT_HOLD_USD, Math.max(1, Math.floor((Number(cap) || 0) * 1e8 + 1e-3)) / 1e9);
 // Sums of dollars and cents leave crumbs (ten times 0.1 is 0.9999999999999999): less than this is neither left nor held.
-const CRUMB_USD = 1e-9;
+const CRUMB_USD = 5e-10;
 function createKeys({ db, clock = { now: () => Date.now() } }) {
     const iso = () => new Date(clock.now()).toISOString();
     const publicKey = (r) => ({
@@ -106,15 +107,17 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
             .run(key.id, month);
         let amount = 0;
         if (!free) {
-            const want = Number.isFinite(limit) && limit > 0 ? Math.min(limit, DEFAULT_HOLD_USD * 100) : defaultHold(key.monthly_cap_usd);
+            const want = Number.isFinite(limit) && limit > 0 ? Math.min(Number(parseCostUsd(limit)) / 1e9, DEFAULT_HOLD_USD * 100) : defaultHold(key.monthly_cap_usd);
+            // A hold is a whole number of nano-dollars, the caller's ceiling rounded as the run rounds it and what is left of the cap rounded
+            // down: what a call may charge is what was held for it, never a nano-dollar more.
             // One statement, so two calls never both take the last of the cap: the row is locked, and the second
             // reads what the first left.
             const row = await db
                 .prepare(
                     `WITH m AS (
-                        SELECT key_id, month, LEAST(?::double precision, monthly.cap - spent - reserved) AS take
+                        SELECT key_id, month, LEAST(?::double precision, FLOOR((monthly.cap - spent - reserved) * 1e9 + 0.001) / 1e9) AS take
                         FROM exchange_key_months, (SELECT ?::double precision AS cap) monthly
-                        WHERE key_id = ? AND month = ? AND monthly.cap - spent - reserved > ${CRUMB_USD}
+                        WHERE key_id = ? AND month = ? AND FLOOR((monthly.cap - spent - reserved) * 1e9 + 0.001) >= 1
                         FOR UPDATE OF exchange_key_months
                     )
                     UPDATE exchange_key_months x SET reserved = x.reserved + m.take FROM m
