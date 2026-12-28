@@ -247,6 +247,16 @@ t.test('the balance of a person\'s own API key, asked by the provider id the lis
     await request(h.base, 'DELETE', '/api/v1/me/credentials/deepseek', { tok: kim });
 });
 
+t.test('a cookie id past the bigint range is no credential: its balance is null and deleting it is 404, never a 500', async () => {
+    const KIM = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPY';
+    const kim = token('kim', ALL, { sub: KIM, actorType: 'user' });
+    const huge = '9'.repeat(25);
+    let r = await request(h.base, 'GET', `/api/v1/me/credentials/${huge}/balance`, { tok: kim });
+    assert.deepStrictEqual([r.status, r.body.balance], [200, null], r.text);
+    r = await request(h.base, 'DELETE', `/api/v1/me/credentials/${huge}`, { tok: kim });
+    assert.strictEqual(r.status, 404, r.text);
+});
+
 t.test('shutdown', async () => { await h.stop(); });
 
 t.run();
