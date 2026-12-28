@@ -19,9 +19,10 @@
  *   5. prints the table and, with --write, replaces the measured section of docs/video-analysis.md.
  *
  * What it never does: touch a production database or a real provider key (the environment it boots with is
- * built here, name by name), fetch anything but its own clips from this host, or invent a number. A depth
- * the service does not offer is reported as not offered, and an accuracy is published only when a real
- * recognizer answered the speech route: the deterministic stub's words are not a measurement of hearing.
+ * built here, name by name), publish its runs to OpenVibe.Events (the outbox is off while it boots), fetch
+ * anything but its own clips from this host, or invent a number. A depth the service does not offer is
+ * reported as not offered, and an accuracy is published only when a real recognizer answered the speech
+ * route: the deterministic stub's words are not a measurement of hearing.
  *
  * The vision route and the model that writes the analysis are the deterministic stub, so the runtime and
  * the measured cost are those of the pipeline with local tools and no paid model; the list price is the
@@ -330,6 +331,28 @@ function harnessEnv({ dir, mediaUrl, publicKey, whisperBin = null, whisperModel 
     };
 }
 
+/**
+ * Start the service with its Events outbox off. The built environment does not reach server/events.js: start() calls
+ * events.init(db, { log }), which reads EVENTS_URL and OV_OAUTH_CLIENT_SECRET from process.env, so an operator who
+ * sourced ai.env (for WHISPER_*) would have every measured run's ai.run.*, ai.call.recorded and
+ * ai.video_analysis.updated published to the real Events. EVENTS_PUBLISH=off is set while it starts (the only time
+ * init reads it) and put back after; an outbox already running in this process, or one that started anyway, refuses
+ * the measurement.
+ */
+async function startOffline(boot, { events = require('../server/events'), env = process.env } = {}) {
+    if ((await events.status()).enabled) throw new Error('the Events outbox already runs in this process: the measured runs would be published');
+    const had = Object.prototype.hasOwnProperty.call(env, 'EVENTS_PUBLISH');
+    const was = env.EVENTS_PUBLISH;
+    env.EVENTS_PUBLISH = 'off';
+    let h;
+    try { h = await boot(); } finally { if (had) env.EVENTS_PUBLISH = was; else delete env.EVENTS_PUBLISH; }
+    if ((await events.status()).enabled) {
+        await h.close().catch(() => {});
+        throw new Error('the Events outbox started: the measured runs would be published');
+    }
+    return h;
+}
+
 async function bootService({ dir, mediaUrl, whisperBin = null, whisperModel = null, log = console }) {
     const { load } = require('../server/config');
     const { start } = require('../server/index');
@@ -346,7 +369,8 @@ async function bootService({ dir, mediaUrl, whisperBin = null, whisperModel = nu
     const quiet = { log() {}, info() {}, warn(m) { log.warn?.('[measure] ' + m); }, error(m) { log.error?.('[measure] ' + m); } };
     const db = createDb({ pglite: path.join(dir, 'pglite'), service: 'ai', log: quiet });
     await db.migrate({ dir: MIGRATIONS, log: quiet });
-    const h = await start({ config: load(env), db, env, log: quiet, listen: true });
+    let h;
+    try { h = await startOffline(() => start({ config: load(env), db, env, log: quiet, listen: true })); } catch (e) { await db.close().catch(() => {}); throw e; }
     return {
         base: 'http://127.0.0.1:' + h.server.address().port,
         token,
@@ -551,4 +575,4 @@ async function main(argv = process.argv.slice(2), out = console.log, err = conso
 
 if (require.main === module) main().then((code) => process.exit(code), (e) => { console.error(e && e.stack ? e.stack : e); process.exit(1); });
 
-module.exports = { main, measure, runOne, buildClips, summarizeRun, mergeRepeats, renderSection, replaceSection, cells, wordAccuracy, words, mediaStandIn, harnessEnv, bootService, SPEECH, CLIPS, START, END };
+module.exports = { main, measure, runOne, buildClips, summarizeRun, mergeRepeats, renderSection, replaceSection, cells, wordAccuracy, words, mediaStandIn, harnessEnv, startOffline, bootService, SPEECH, CLIPS, START, END };

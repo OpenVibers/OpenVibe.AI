@@ -8,8 +8,9 @@
  *     answered the speech route, never the stub's words
  *   - the measured section: a row for every depth on every clip, a depth the service does not offer said so,
  *     and the section put in a document in place of the one already there
- *   - the whole thing against a booted service: Basic is not offered and nothing is run in its name, Standard
- *     runs on the silent clip and is read back
+ *   - the whole thing against the script's own booted service (bootService): Basic is not offered and nothing is
+ *     run in its name, Standard runs on the silent clip and is read back, and with the operator's Events and
+ *     Network named in process.env nothing is published (the outbox is off while it boots)
  *
  * No test reaches the internet or a paid provider: the clips are made here, OpenVibe.Media is a loopback
  * stand-in, and the speech route is the deterministic stub (so the test asserts that no accuracy is published).
@@ -18,8 +19,10 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const nodeHttp = require('http');
 const { spawnSync } = require('child_process');
-const { boot, token, suite, ALL } = require('./helpers');
+const { suite } = require('./helpers');
+const events = require('../server/events');
 const script = require('../scripts/video-analysis-measure');
 
 const HAS_FFMPEG = spawnSync('ffprobe', ['-version']).status === 0 && spawnSync('ffmpeg', ['-version']).status === 0;
@@ -186,38 +189,97 @@ t.test('the measured section: a row for every depth on every clip, a depth that 
     assert.ok(twice.startsWith('# Video analysis\n\nThe run.\n'));
 });
 
-t.test('against a booted service: Basic is not offered and nothing is run in its name, Standard runs and is read back', async () => {
+/**
+ * An operator's shell that sourced ai.env: the Events and Network names point at a loopback stand-in that counts what
+ * reaches it. The built environment never carries them, but server/events.js reads them from process.env.
+ */
+async function withOperatorEvents(fn) {
+    const hits = [];
+    const stub = nodeHttp.createServer((req, res) => { hits.push(req.method + ' ' + req.url); res.writeHead(503, { 'Content-Type': 'application/json' }); res.end('{}'); });
+    await new Promise((resolve) => stub.listen(0, '127.0.0.1', resolve));
+    const url = 'http://127.0.0.1:' + stub.address().port;
+    const names = ['EVENTS_URL', 'OV_OAUTH_CLIENT_SECRET', 'OV_NETWORK_INTERNAL_URL', 'EVENTS_PUBLISH'];
+    const saved = Object.fromEntries(names.map((k) => [k, Object.prototype.hasOwnProperty.call(process.env, k) ? process.env[k] : undefined]));
+    process.env.EVENTS_URL = url; process.env.OV_OAUTH_CLIENT_SECRET = 'operator-secret'; process.env.OV_NETWORK_INTERNAL_URL = url;
+    delete process.env.EVENTS_PUBLISH;
+    try { return await fn({ hits }); } finally {
+        events._reset();
+        for (const k of names) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+        stub.closeAllConnections?.();
+        await new Promise((resolve) => stub.close(resolve));
+    }
+}
+
+t.test('the harness boots with the Events outbox off, even when the operator\'s shell names the real Events', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ai-measure-events-'));
+    try {
+        await withOperatorEvents(async ({ hits }) => {
+            const service = await script.bootService({ dir, mediaUrl: 'http://127.0.0.1:1', log: { warn() {}, error() {} } });
+            try {
+                assert.deepStrictEqual(await events.status(), { enabled: false }, 'no outbox: nothing a run does is published');
+                assert.strictEqual(process.env.EVENTS_PUBLISH, undefined, 'the operator\'s own EVENTS_PUBLISH is put back as it was');
+                const pricing = await fetch(service.base + '/api/v1/video-analyses/pricing');
+                assert.strictEqual(pricing.status, 200, 'the service answers');
+            } finally { await service.close(); }
+            assert.deepStrictEqual(hits, [], 'nothing reached the operator\'s Events or Network');
+        });
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+t.test('the harness refuses an outbox already running, refuses one that starts anyway, and puts EVENTS_PUBLISH back', async () => {
+    const on = { status: async () => ({ enabled: true }) };
+    let booted = 0;
+    await assert.rejects(script.startOffline(async () => { booted++; }, { events: on, env: {} }), /already runs/);
+    assert.strictEqual(booted, 0, 'nothing was started next to a running outbox');
+    // An outbox that started all the same (EVENTS_PUBLISH not honoured): the service is closed and the run refused.
+    let state = false; let closed = 0;
+    const flips = { status: async () => ({ enabled: state }) };
+    const env = { EVENTS_PUBLISH: 'on' };
+    await assert.rejects(script.startOffline(async () => { assert.strictEqual(env.EVENTS_PUBLISH, 'off', 'off while it starts'); state = true; return { close: async () => { closed++; } }; }, { events: flips, env }), /started/);
+    assert.strictEqual(closed, 1, 'the service that would publish is closed');
+    assert.strictEqual(env.EVENTS_PUBLISH, 'on', 'the operator\'s value is put back');
+    // A boot that throws still puts the environment back.
+    const bare = {};
+    await assert.rejects(script.startOffline(async () => { throw new Error('boom'); }, { events: { status: async () => ({ enabled: false }) }, env: bare }), /boom/);
+    assert.ok(!Object.prototype.hasOwnProperty.call(bare, 'EVENTS_PUBLISH'), 'a name that was not set is not left set');
+});
+
+t.test('against the booted harness: Basic is not offered and nothing is run in its name, Standard runs, is read back and is not published', async () => {
     if (!HAS_FFMPEG) return console.log('video-analysis-measure service: skipped (no ffmpeg/ffprobe)');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ai-measure-'));
     const media = await script.mediaStandIn(dir);
-    const h = await boot({
-        env: { OV_MEDIA_INTERNAL_URL: media.url, OV_MEDIA_URL: media.url, AI_VIDEO_ANALYSIS_DIR: path.join(dir, 'video-tmp'), AI_VIDEO_ANALYSIS_DISK_RESERVE_BYTES: '0' },
-    });
     try {
-        const built = script.buildClips({ dir, seconds: 5, segmentSec: 5 });
-        const clips = built.clips.map((c) => ({ ...c, url: media.url + '/clips/' + c.file }));
-        const measured = await script.measure({ base: h.base, token: token('measure', ALL), clips, depths: ['basic', 'standard'], repeats: 1 });
-        assert.deepStrictEqual(measured.offered.sort(), ['deep', 'quick', 'standard']);
-        const [basic, standard] = measured.rows;
-        assert.strictEqual(basic.offered, false, 'this service has no basic depth');
-        assert.deepStrictEqual(basic.offered_depths.sort(), ['deep', 'quick', 'standard']);
-        assert.strictEqual(basic.clip, undefined, 'no clip was run for a depth the service does not offer');
-        assert.strictEqual(standard.offered, true);
-        assert.strictEqual(standard.depth, 'standard');
-        assert.strictEqual(standard.clip, 'silent');
-        assert.strictEqual(standard.status, 'succeeded', JSON.stringify(standard.error));
-        assert.ok(standard.wall_ms > 0 && standard.runtime.steps_ms > 0, 'the run took time and its steps were timed');
-        assert.ok(standard.scope.frames_taken >= 1, 'a frame was taken');
-        assert.strictEqual(standard.accuracy.measured, false, 'the stub answered the speech route: no accuracy is published');
-        assert.ok(/stub/.test(standard.accuracy.reason), standard.accuracy.reason);
-        // The list price of a standard run on a 5 s clip is its floor; what the stub was paid is nothing.
-        assert.strictEqual(standard.cost.price_usd, 0.2);
-        assert.strictEqual(standard.cost.measured_usd, 0);
-        // Every row renders, and the section says the depth that was not measured.
-        const section = script.renderSection({ result: { ...measured, clips: built }, generatedAt: '2026-12-28', repeats: 1 });
-        assert.ok(section.includes('| basic | every clip | not offered by this service |'));
-        assert.ok(section.includes('| standard | silent (5 s) |'));
-    } finally { await h.stop(); await media.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+        await withOperatorEvents(async ({ hits }) => {
+            const service = await script.bootService({ dir, mediaUrl: media.url, log: { warn() {}, error() {} } });
+            try {
+                const built = script.buildClips({ dir, seconds: 5, segmentSec: 5 });
+                const clips = built.clips.map((c) => ({ ...c, url: media.url + '/clips/' + c.file }));
+                const measured = await script.measure({ base: service.base, token: service.token, clips, depths: ['basic', 'standard'], repeats: 1 });
+                assert.deepStrictEqual(measured.offered.sort(), ['deep', 'quick', 'standard']);
+                const [basic, standard] = measured.rows;
+                assert.strictEqual(basic.offered, false, 'this service has no basic depth');
+                assert.deepStrictEqual(basic.offered_depths.sort(), ['deep', 'quick', 'standard']);
+                assert.strictEqual(basic.clip, undefined, 'no clip was run for a depth the service does not offer');
+                assert.strictEqual(standard.offered, true);
+                assert.strictEqual(standard.depth, 'standard');
+                assert.strictEqual(standard.clip, 'silent');
+                assert.strictEqual(standard.status, 'succeeded', JSON.stringify(standard.error));
+                assert.ok(standard.wall_ms > 0 && standard.runtime.steps_ms > 0, 'the run took time and its steps were timed');
+                assert.ok(standard.scope.frames_taken >= 1, 'a frame was taken');
+                assert.strictEqual(standard.accuracy.measured, false, 'the stub answered the speech route: no accuracy is published');
+                assert.ok(/stub/.test(standard.accuracy.reason), standard.accuracy.reason);
+                // The list price of a standard run on a 5 s clip is its floor; what the stub was paid is nothing.
+                assert.strictEqual(standard.cost.price_usd, 0.2);
+                assert.strictEqual(standard.cost.measured_usd, 0);
+                // Every row renders, and the section says the depth that was not measured.
+                const section = script.renderSection({ result: { ...measured, clips: built }, generatedAt: '2026-12-28', repeats: 1 });
+                assert.ok(section.includes('| basic | every clip | not offered by this service |'));
+                assert.ok(section.includes('| standard | silent (5 s) |'));
+                assert.deepStrictEqual(await events.status(), { enabled: false }, 'the run\'s ai.run.* and ai.video_analysis.updated had no outbox to go to');
+            } finally { await service.close(); }
+            assert.deepStrictEqual(hits, [], 'nothing reached the operator\'s Events or Network');
+        });
+    } finally { await media.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 t.test('the harness boots with an environment that has no database, no provider key and no first-answer cut', () => {
