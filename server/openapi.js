@@ -611,6 +611,7 @@ const videoAnalysis = { type: 'object', additionalProperties: true, required: ['
     step: nullable('string'), progress: { type: 'number', minimum: 0, maximum: 1 }, steps: arrayOf({ type: 'object', additionalProperties: true }),
     depth: str({ enum: ['quick', 'standard', 'deep'] }), media_id: nullable('string'), input: { type: 'object', additionalProperties: true },
     frames: arrayOf({ type: 'object', additionalProperties: true }), report: nullable('object'), gaps: arrayOf(str()), error: nullable('object'), owner: nullable('object'),
+    withheld: { type: 'boolean', description: 'true when Media no longer lets the run\'s verified viewer read the video (deleted or no longer shared): the report and the frames are left out, and the frames route answers 404' },
 } };
 route('get', '/video-analyses/pricing', {
     operationId: 'videoAnalysisPricing', summary: 'The three depths, their frame caps and their price per minute of video', tags: ['video-analyses'], security: [],
