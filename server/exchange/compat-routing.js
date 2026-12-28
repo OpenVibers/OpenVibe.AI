@@ -204,6 +204,9 @@ function eligibleOffers({ rows, providers, model, wantedType = 'chat', firstPart
         // while Chat ran it, and a models list naming it answered 404).
         if (!dynamic && ![canonicalOf(row, provider), row.metadata?.id, artifactOf(row, provider)?.id, `${row.provider_key}/${row.model_key}`, ...(named ? [row.model_key] : [])].includes(model)) continue;
         if (row.metadata?.hidden || row.metadata?.synthetic || row.metadata?.restricted || row.metadata?.byok) continue;
+        // An own node's small chat model the registry has no row for (model-catalog catalogRows) answers when named, never an
+        // alias: openvibe/auto and the rest keep leaving it out (#787).
+        if (dynamic && row.metadata?.own_free) continue;
         const access = row.provider_access || row.metadata?.provider_access;
         if (access === 'CUSTOMER_BYOK' || (access === 'RESTRICTED' && !firstParty)) continue;
         out.push({ provider: row.provider_key, model: row.model_key, row });

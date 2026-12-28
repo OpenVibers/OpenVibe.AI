@@ -18,6 +18,29 @@ const ownFree = (p) => p && p.status === 'active' && p.kind === 'openai' && p.pr
     && p.billing_profile === 'free' && !(p.metadata && p.metadata.synthetic)
     && Array.isArray(p.capabilities) && p.capabilities.includes('chat');
 
+/**
+ * An Exchange key may use these with no Balance and no hold on its monthly cap (12-28): one call at a time per key, behind
+ * our own sites' calls on the node's one queue (server/providers/index.js localTurn), and a 429 with this Retry-After when
+ * the node stays busy with a site's call for longer than FREE_WAIT_MS.
+ */
+const FREE_WAIT_MS = 4000;
+const FREE_RETRY_AFTER_S = 15;
+const FREE_BUSY = 'exchange.free_busy';
+
+/** The free chat model a key asked for, as { provider, model, id }, or null when it is not one (an alias never is). */
+async function freeChatOffer(registry, asked) {
+    const name = String(asked == null ? '' : asked).trim();
+    const slash = name.indexOf('/');
+    if (slash <= 0) return null;
+    const p = await registry.getProvider(name.slice(0, slash)).catch(() => null);
+    if (!ownFree(p)) return null;
+    const model = name.slice(slash + 1);
+    const row = await registry.getModel(p.key, model).catch(() => null);
+    // The provider's own model with no row of its own, or an active chat row that is not gone.
+    const ok = row ? row.status === 'active' && (row.type || 'chat') === 'chat' && !(row.metadata && row.metadata.missing_since) : model === p.default_model;
+    return ok ? { provider: p.key, model, id: `${p.key}/${model}` } : null;
+}
+
 /** `<provider>/<model>` of one free chat model our own nodes serve, or null when there is none. */
 async function freeChatModel(registry) {
     for (const p of (await registry.listProviders()).filter(ownFree)) {
@@ -38,4 +61,4 @@ async function withFreeModel(registry, code, detail) {
     return `${String(detail || 'Your Balance cannot pay for this').replace(/[\s.;:]+$/, '')}; ${free} is free for everyone, so use that model instead.`;
 }
 
-module.exports = { BALANCE_CANNOT_PAY, freeChatModel, withFreeModel };
+module.exports = { BALANCE_CANNOT_PAY, FREE_WAIT_MS, FREE_RETRY_AFTER_S, FREE_BUSY, ownFree, freeChatOffer, freeChatModel, withFreeModel };

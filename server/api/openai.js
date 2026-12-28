@@ -48,7 +48,7 @@ const { appAttribution } = require('../apps');
 const { credentialFor } = require('./credential');
 const models = require('./models');
 const modelCatalog = require('../providers/model-catalog');
-const { BALANCE_CANNOT_PAY } = require('../providers/free-chat');
+const { BALANCE_CANNOT_PAY, FREE_BUSY, FREE_RETRY_AFTER_S } = require('../providers/free-chat');
 const { EXACT_ID } = modelCatalog;
 const { resolveRequest } = require('../exchange/presets');
 const { compact, receiptId } = require('../exchange/receipts');
@@ -68,7 +68,7 @@ const gatewaySafe = (status) => (status === 502 || status === 504 ? 503 : status
  * AI Exchange D3: once the router has picked the offer (route(info)), the stream's first line is the `openvibe`
  * disclosure as an SSE comment, before any data event. The final chunk carries the same object as `openvibe`.
  */
-function createLiveStream(res) {
+function createLiveStream(res, named = null) {
     let run = null;
     let opened = false;
     let any = false;
@@ -84,7 +84,7 @@ function createLiveStream(res) {
         commented = true;
     };
     const write = (o) => { if (alive()) { comment(); res.write(`data: ${JSON.stringify(o)}\n\n`); } };
-    const chunk = (d) => ({ id: `chatcmpl-${run.id}`, object: 'chat.completion.chunk', created, model: d.model || 'openvibe', system_fingerprint: null,
+    const chunk = (d) => ({ id: `chatcmpl-${run.id}`, object: 'chat.completion.chunk', created, model: named || d.model || 'openvibe', system_fingerprint: null,
         choices: [{ index: d.index || 0, delta: d.delta || {}, finish_reason: d.finish_reason || null }] });
     const out = {
         get opened() { return opened; },
@@ -267,7 +267,9 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         let run;
         // stream: true. The run is made first (a refused one keeps its status code); then the event stream opens and every
         // delta the upstream sends goes out as it arrives. A delta that came before the stream opened waits for it.
-        const live = b.stream === true ? createLiveStream(res) : null;
+        // A key's free model (12-28, platform/router.js) is named by the id it is listed and asked under, not the node's file name.
+        const freeModel = typeof (req.principal && req.principal.exchangeFree) === 'string' ? req.principal.exchangeFree : null;
+        const live = b.stream === true ? createLiveStream(res, freeModel) : null;
         try {
             const created = await runs.create(body, req.principal, { trace: req.ov && req.ov.traceId, requestId: req.ov && req.ov.requestId, abuse: req.abuse, ...(strictCost ? { strictCost: true } : {}),
                 ...(live ? { onDelta: live.delta } : {}),
@@ -301,6 +303,8 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         if (run.status === 'failed' || run.status === 'cancelled') {
             const code = (run.error && run.error.code) || 'run.failed';
             if (models.isModelRefusal(code)) return models.sendModelNotFound(res, 'openai', { model: rawModel, code, explain: run.explain });
+            // A key's free call the node could not take (busy with our own sites, or people's share used): 429 and when to try again.
+            if (code === FREE_BUSY) { res.setHeader('Retry-After', String(FREE_RETRY_AFTER_S)); return openaiError(res, 429, (run.error && run.error.detail) || code, code); }
             const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' || code === 'billing.physical_cap' || code === 'billing.physical_rate_unavailable' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) ? 429
                 : code === 'project_secret.refused' ? 403 : code === 'credential.endpoint_refused' ? 422
                 : code === 'policy.adult_required' || code === 'policy.uncensored_refused' || code === 'policy.floor_refused' ? 403
@@ -320,7 +324,7 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         const receiptView = receipt ? compact(receipt) : null;
         const created = Math.floor(Date.parse(run.created_at || new Date().toISOString()) / 1000) || Math.floor(Date.now() / 1000);
         const id = `chatcmpl-${run.id}`;
-        const model = run.output.model || (run.provenance && run.provenance.model) || 'openvibe';
+        const model = freeModel || run.output.model || (run.provenance && run.provenance.model) || 'openvibe';
         const usage = { prompt_tokens: run.usage.tokens_in || 0, completion_tokens: run.usage.tokens_out || 0, total_tokens: (run.usage.tokens_in || 0) + (run.usage.tokens_out || 0) };
         if (b.usage?.include === true) Object.assign(usage, require('./compat-extra').accounting(run));
         const x = {

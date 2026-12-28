@@ -36,6 +36,7 @@ const { createOwnerNotifier } = require('./owner-notify');
 const { sourcesOf, ceilingOf, allowsProvider, allowsCommunity } = require('../free-tier');
 const { isRoutingExcludedModel } = require('./pool-providers');
 const { createStubProvider } = require('./stub');
+const { FREE_BUSY, FREE_WAIT_MS, FREE_RETRY_AFTER_S } = require('./free-chat');
 const { createOpenAiProvider } = require('./openai');
 const { createResponsesProvider } = require('./responses');
 const { createAnthropicProvider } = require('./anthropic');
@@ -357,15 +358,27 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     const localWaitMs = config.localLlm && Number.isFinite(config.localLlm.waitMs) ? config.localLlm.waitMs : 20000;
     const localQueue = [];
     const releaseLocal = () => { const next = localQueue.shift(); if (next) next(true); else localActive--; };
-    /** → true: the slot is this caller's now (never given back in between); false: not in time, a full queue, or the caller left. */
-    function localTurn(signal) {
-        if (localWaitMs <= 0 || localQueue.length >= LOCAL_QUEUE_MAX || (signal && signal.aborted)) return Promise.resolve(false);
+    const freeBusy = (why) => new AiError(429, FREE_BUSY, `${why}; try again in ${FREE_RETRY_AFTER_S} seconds`, { retry_after_seconds: FREE_RETRY_AFTER_S });
+    /**
+     * → true: the slot is this caller's now (never given back in between); false: not in time, a full queue, or the caller left.
+     * `behind` (an Exchange key's free call, 12-28) waits at most waitMs behind every call of our own: a site's call goes
+     * ahead of it in the queue, and takes its place when the queue is full, so a key's call never slows one.
+     */
+    function localTurn(signal, { behind = false, waitMs = localWaitMs } = {}) {
+        if (localWaitMs <= 0 || (signal && signal.aborted)) return Promise.resolve(false);
+        if (localQueue.length >= LOCAL_QUEUE_MAX) {
+            const last = localQueue.findLastIndex((s) => s.behind);
+            if (behind || last < 0) return Promise.resolve(false);
+            localQueue.splice(last, 1)[0](false);
+        }
         return new Promise((resolve) => {
             const settle = (mine) => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', leave); resolve(mine); };
             const leave = () => { const at = localQueue.indexOf(settle); if (at >= 0) localQueue.splice(at, 1); settle(false); };
-            const timer = setTimeout(leave, localWaitMs);
+            const timer = setTimeout(leave, Math.min(waitMs, localWaitMs));
             if (signal) signal.addEventListener('abort', leave, { once: true });
-            localQueue.push(settle);
+            settle.behind = behind;
+            const first = behind ? -1 : localQueue.findIndex((s) => s.behind);
+            if (first < 0) localQueue.push(settle); else localQueue.splice(first, 0, settle);
         });
     }
     const exhaustedCooldownMs = () => Math.max(60000, Number(config.breaker.exhaustedCooldownMs) || 60 * 60000);
@@ -3205,6 +3218,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // itself is taken again when the slot is claimed (below).
             if (local && localShare.enabled) await localShare.ready();
             const share = local ? localShare.admit(ctx) : null;
+            if (share && !share.ok && ctx.exchangeFree) throw freeBusy(`People have used their share of our own model for now (${share.why})`);
             if (share && !share.ok) {
                 statFor(c.provider).skipped++;
                 tried.push({ provider: c.provider, skipped: 'local_budget' });
@@ -3222,8 +3236,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (!r || isLocalModel(r) || traits.trainsOrRetains(r)) continue;
                     if (!await skipReason(r, next.adapter, features, other.model || r.default_model || null)) { elsewhere = true; break; }   // one that is on and able
                 }
-                if (operation === 'embed' || !elsewhere) holdsLocal = localActive < localLimit ? false : await localTurn(ctx.signal);
+                if (ctx.exchangeFree) holdsLocal = localActive < localLimit ? false : await localTurn(ctx.signal, { behind: true, waitMs: FREE_WAIT_MS });
+                else if (operation === 'embed' || !elsewhere) holdsLocal = localActive < localLimit ? false : await localTurn(ctx.signal);
             }
+            // A key's free call that found the node busy with our own sites' calls for FREE_WAIT_MS: a 429, nothing sent.
+            if (local && ctx.exchangeFree && !holdsLocal && localActive >= localLimit) throw freeBusy('Our own model is busy with OpenVibe\'s own sites right now');
             if (local && !holdsLocal && localActive >= localLimit) {
                 resting = true;
                 statFor(c.provider).skipped++;
@@ -3239,6 +3256,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const localClaim = local ? localShare.claim(ctx) : null;
             if (localClaim && !localClaim.ok) {
                 if (holdsLocal) releaseLocal();
+                if (ctx.exchangeFree) throw freeBusy(`People have used their share of our own model for now (${localClaim.why})`);
                 statFor(c.provider).skipped++;
                 tried.push({ provider: c.provider, skipped: 'local_budget' });
                 attempts.push({ key: 'openvibe', provider: c.provider, model, why: chosen || 'the router chose it', status: 'skipped', error: localClaim.why });

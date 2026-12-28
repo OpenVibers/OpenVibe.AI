@@ -9,6 +9,10 @@ const { createSearch, CHARGE } = require('../search');
 const { LATE, LATE_WAIT_MS } = require('../search/late-read');
 const { usdOf } = require('../search/rate-cards');
 const { createAssetEvents } = require('../search/events');
+const { freeChatOffer, FREE_BUSY, FREE_RETRY_AFTER_S } = require('../providers/free-chat');
+// /v1/messages answers only from providers that speak Anthropic's format (api/messages.js), so not from these yet.
+// /v1/responses and /v1/completions are rewritten into chat completions after the key was read: the same limits hold there.
+const FREE_PATHS = new Set(['/v1/chat/completions', '/v1/responses', '/v1/completions']);
 function platform({ db, auth, clock, log, searchFetch, credentials, registry, env = process.env, publicBase, valkey = null, llm = null, webhooks = null }) {
     const keys = createKeys({ db, clock });
     const presets = require('../exchange/compat-presets').createCompatPresets(db);
@@ -379,6 +383,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
     // What a link, a photo or a few words are about, with facts and the pages that say so (12-21; server/search/find.js).
     r.post('/v1/find', allow, searchLimit, wrap((req, res) => stoppableFind(req, res)));
     r.get('/v1/find/profiles', allow, wrap(() => search.findProfiles()));
+    // The keys with a call to a free model running right now (one at a time per key).
+    const freeCalls = new Set();
     // Exchange keys only enter inference and the search surface. They never authorize management routes.
     async function keyMiddleware(req, res, next) {
         // Exa's SDKs send their key as x-api-key: on /exa/* an Exchange key there counts as a Bearer token.
@@ -449,6 +455,15 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                 throw new AiError(403, 'exchange.model_denied', 'This key may only use the models it lists, and this call picks its own model: use a key without a model list');
             if (inference && !ownModel && allowed.length && [req.body?.model || req.body?.models?.[0] || 'openvibe/auto', ...(req.body?.models || [])].some(model => !allowed.includes(require('../exchange/compat-routing').modelName(model).model)))
                 throw new AiError(403, 'exchange.model_denied', 'This model is not allowed by this key');
+            // 12-28: a chat model our own nodes serve for everyone at price 0 (providers/free-chat.js) answers a key with no
+            // Balance and no hold on its monthly cap, one call at a time per key. The key's model list above still decides.
+            const freeChat = inference && FREE_PATHS.has(req.path) && !(Array.isArray(req.body?.models) && req.body.models.length)
+                ? await freeChatOffer(registry, req.body?.model) : null;
+            if (freeChat) {
+                if (freeCalls.has(key.id)) throw new AiError(429, FREE_BUSY, 'This key already has a call to a free model running; one at a time, so try again when it has finished', { retry_after_seconds: FREE_RETRY_AFTER_S });
+                freeCalls.add(key.id);
+                res.once('close', () => freeCalls.delete(key.id));
+            }
             if (inference && req.get('idempotency-key'))
                 claim = await claimRequest(db, key.owner, req.get('idempotency-key'), req.path === '/v1/chat/completions' ? req.body : { path: req.path, body: req.body });
             // The Unsplash download event is an allowed search-key action but has no engine plan or ceiling.
@@ -464,7 +479,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             const searchCeiling = req.searchPlan?.ceiling || 0;
             const hold = models || claim?.replay ? null : await keys.reserve(
                 key, isSearch ? 'search:' + req.path : ownModel ? req.path.slice(4) : require('../exchange/compat-routing').modelName(req.body?.model || req.body?.models?.[0] || 'openvibe/auto').model,
-                isSearch ? (planned ? searchCeiling === 0 : true) : false,
+                isSearch ? (planned ? searchCeiling === 0 : true) : Boolean(freeChat),
                 planned ? searchCeiling : isSearch ? 0 : Number.isFinite(req.body?.max_cost_usd) ? req.body.max_cost_usd : null,
                 isSearch,
             );
@@ -498,6 +513,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                 exchangeKeyId: key.id,
                 // A replay holds nothing, so its runs must already exist: runs.create refuses to make one (server/runs.js).
                 ...(inference && claim?.replay ? { replayOnly: true } : {}),
+                // The run waits behind our own sites' calls on the node and says busy with a 429 (providers/index.js).
+                ...(freeChat ? { exchangeFree: freeChat.id } : {}),
             };
             if (hold) {
                 let completed = false;
