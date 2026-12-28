@@ -31,7 +31,8 @@ async function addRun(db, { route, status = 'succeeded', cost = 0, created = at(
 async function summedFromRuns(db, kind) {
     const where = caps.kindRunsWhere(kind);
     const row = await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM runs
-        WHERE created_at >= ? AND status IN ('succeeded', 'cached') AND ${where.sql}`).get(caps.monthStart(Date.now()), ...where.args);
+        WHERE created_at >= ? AND status IN (${caps.COUNTED_STATUSES.map(() => '?').join(', ')}) AND ${where.sql}`)
+        .get(caps.monthStart(Date.now()), ...caps.COUNTED_STATUSES, ...where.args);
     return Number(row.cost) || 0;
 }
 const near = (a, b, why) => assert.ok(Math.abs(a - b) < 1e-9, `${why}: ${a} vs ${b}`);
@@ -115,6 +116,19 @@ t.test('the running total follows every write to runs exactly as a sum over them
     assert.strictEqual(await caps.kindSpend({ db: h.db, kind: 'chat' }), 0, 'emptied runs leave nothing counted');
     await both('after emptying');
     await h.close();
+});
+
+t.test('the running total counts exactly the statuses the coverage read takes as counted (COUNTED_STATUSES)', async () => {
+    h = await boot();
+    try {
+        assert.deepStrictEqual([...caps.COUNTED_STATUSES].sort(), ['cached', 'succeeded']);
+        for (const status of ['queued', 'waiting', 'running', 'succeeded', 'cached', 'failed', 'cancelled', 'expired']) {
+            const before = await caps.kindSpend({ db: h.db, kind: 'chat' });
+            await addRun(h.db, { route: 'default.chat', status, cost: 0.25 });
+            const moved = (await caps.kindSpend({ db: h.db, kind: 'chat' })) - before;
+            near(moved, caps.COUNTED_STATUSES.includes(status) ? 0.25 : 0, `a ${status} run`);
+        }
+    } finally { await h.close(); }
 });
 
 t.test('runs made before the running total are in the total it starts with', async () => {

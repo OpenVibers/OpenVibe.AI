@@ -255,7 +255,8 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
             for (const kind of countKinds({ routeCaps })) kindCounts[kind] = await tryRead(() => setupCaps.kindSpend({ db, kind, now }));
             return capCoverage({ providers, providerCaps, providerSpend, credentials, routeCaps, routes, kindCounts,
                 routeSpend: await tryRead(() => setupCaps.spendByRouteKey({ db, now })),
-                aliasHistory: await tryRead(() => setupCaps.aliasPairs({ db })) });
+                aliasHistory: await tryRead(() => setupCaps.aliasPairs({ db })),
+                attempts: await tryRead(() => setupCaps.attemptSpend({ db, now })) });
         }
         if (section === 'owner-inference') {
             const providers = await registry.listProviders();
