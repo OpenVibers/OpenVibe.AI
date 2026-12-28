@@ -166,6 +166,11 @@ function responsesToChat(b) {
     const format = responsesTextFormat(b.text && b.text.format);
     if (format) out.response_format = format;
     for (const k of passThrough) if (b[k] !== undefined) out[k] = b[k];
+    // An Exchange key's saved preset is expanded into the Responses body (server/platform/router.js), and it keeps the Chat
+    // names max_tokens, seed and response_format: they bind the call as they do on /v1/chat/completions, under the call's own.
+    if (out.max_tokens == null && b.max_tokens != null) out.max_tokens = b.max_tokens;
+    if (b.seed != null) out.seed = b.seed;
+    if (!(b.text && b.text.format) && b.response_format != null) out.response_format = b.response_format;
     return out;
 }
 
@@ -753,10 +758,13 @@ function compatExtra({ runs, auth, config, log }) {
     };
     // The run the compatible route waits for, with the same admission and charge bookkeeping as the
     // chat and speech routes: the run path records the usage and the money.
-    async function createRun(body, req, res) {
+    // One of several runs of a request (moderation's, one per input) passes `each`: it learns whether this run was
+    // admitted and whether it was replayed, and the request says it was replayed only when all of them were.
+    async function createRun(body, req, res, each = null) {
         const created = await runs.create(body, req.principal, { trace: req.ov?.traceId, requestId: req.ov?.requestId, abuse: req.abuse });
         res.locals.inferenceAdmitted = true;
-        if (created.created === false) res.setHeader('x-openvibe-replayed', '1');
+        if (each) { each.admitted = true; each.replayed = created.created === false; }
+        else if (created.created === false) res.setHeader('x-openvibe-replayed', '1');
         const run = await runs.explained(await runs.wait(created, Math.max(config.runs.maxWaitMs, 120000)));
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);
         if (!['succeeded', 'cached'].includes(run.status)) {
@@ -950,14 +958,25 @@ function compatExtra({ runs, auth, config, log }) {
         const idem = req.get('idempotency-key') || null;
         const keyOf = (i) => (!idem ? undefined : i === 0 ? idem : `mod.${sha256(idem).slice(0, 40)}.${i}`);
         const list = [];
+        let replayed = 0;
         for (const [i, text] of texts.entries()) {
             const extra = { idempotency_key: keyOf(i) };
             if (ceiling != null) { const left = ceiling - nanoOf(list); extra.max_cost_usd = usdOf(left > 0n ? left : 0n); }
             // The charge is every run's, not the last one's; a run whose cost is unknown leaves it unknown (the hold).
             res.locals.inferenceCharge = undefined;
-            try { list.push(await createRun(runBody(req, 'ai.moderate', { text }, extra), req, res)); }
-            catch (err) { if (res.locals.inferenceCharge !== undefined) res.locals.inferenceCharge = Number(usdOf(nanoOf(list) + parseCostUsd(res.locals.inferenceCharge, 'cost_usd'))); throw err; }
+            const each = {};
+            try { list.push(await createRun(runBody(req, 'ai.moderate', { text }, extra), req, res, each)); }
+            catch (err) {
+                if (res.locals.inferenceCharge !== undefined) res.locals.inferenceCharge = Number(usdOf(nanoOf(list) + parseCostUsd(res.locals.inferenceCharge, 'cost_usd')));
+                // Refused before it existed (a 4xx from runs.create): this run cost nothing, the ones before cost what they did.
+                else if (!each.admitted && err && err.status >= 400 && err.status < 500) res.locals.inferenceCharge = costOf(list);
+                throw err;
+            }
+            if (each.replayed) replayed += 1;
         }
+        // A run another request made (the same Idempotency-Key sent again while this one ran) is still this request's
+        // to settle: only an answer whose every run was replayed is a replay (the key's hold settles a replay at 0).
+        if (replayed === list.length) res.setHeader('x-openvibe-replayed', '1');
         res.locals.inferenceCharge = costOf(list);
         const first = list[0];
         return res.json({

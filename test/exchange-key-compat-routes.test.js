@@ -16,6 +16,8 @@ const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNRS';
 const COST = 0.000000123;
 let h, keys;
 const created = [];
+// A test may hold one run's creation back, or refuse it, by its idempotency key.
+let gate = null;
 
 const call = (secret, path, body, headers = {}) => fetch(`${h.base}${path}`, { method: 'POST',
     headers: { authorization: `Bearer ${secret}`, ...(body instanceof FormData ? {} : { 'content-type': 'application/json' }), ...headers },
@@ -43,7 +45,11 @@ t.test('boot, every run costing a known amount', async () => {
         const run = await wait.apply(h.runs, args);
         return run && run.usage && ['succeeded', 'cached'].includes(run.status) ? { ...run, usage: { ...run.usage, cost_usd: COST } } : run;
     };
-    h.runs.create = async (body, ...rest) => { created.push(body); return create.call(h.runs, body, ...rest); };
+    h.runs.create = async (body, ...rest) => {
+        if (gate) await gate(body);
+        created.push(body);
+        return create.call(h.runs, body, ...rest);
+    };
 });
 
 t.test('/v1/responses answers a key and settles its hold at the run\'s cost, streamed or not', async () => {
@@ -120,6 +126,73 @@ t.test('a key that lists its models cannot call a route that picks its own, and 
         assert.match(await res.text(), /picks its own model/);
     }
     assert.equal((await h.db.prepare('SELECT id FROM exchange_key_usage WHERE key_id = ?').all(key.id)).length, 0);
+});
+
+
+t.test('/v1/moderations sent again while it runs: the request that holds the key\'s hold settles every run, also one the retry made', async () => {
+    const key = await newKey('moderations twice at once');
+    let release, held;
+    const released = new Promise((r) => { release = r; });
+    const holding = new Promise((r) => { held = r; });
+    let first = true;
+    // The first request's second run waits until the retry has made that run itself.
+    gate = async (body) => {
+        if (!/^mod\..*\.1$/.test(String(body.idempotency_key || '')) || !first) return;
+        first = false;
+        held();
+        await released;
+    };
+    const body = { input: ['hello one', 'hello two'] };
+    const one = call(key.secret, '/v1/moderations', body, { 'idempotency-key': 'moderate-request-0002' });
+    await holding;
+    const two = await call(key.secret, '/v1/moderations', body, { 'idempotency-key': 'moderate-request-0002' });
+    assert.equal(two.status, 200, await two.clone().text());
+    release();
+    const answer = await one;
+    gate = null;
+    assert.equal(answer.status, 200, await answer.clone().text());
+    assert.equal(answer.headers.get('x-openvibe-replayed'), null, 'it made its first run: not a replay');
+    const two246 = Number((2n * 123n).toString()) / 1e9;
+    assert.deepEqual((await settled(key.id)).map((r) => [r.status, r.cost_usd]), [['settled', two246]]);
+    assert.deepEqual(await month(key.id), { spent: two246, reserved: 0 });
+});
+
+t.test('/v1/moderations whose later run is refused before it exists settles at the runs that ran, not at the hold', async () => {
+    const key = await newKey('moderations refused');
+    const { AiError } = require('../server/util');
+    gate = async (body) => {
+        if (body.workflow === 'ai.moderate' && body.input.text === 'refused') throw new AiError(402, 'billing.insufficient_funds', 'no funds');
+    };
+    const res = await call(key.secret, '/v1/moderations', { input: ['fine', 'refused'] });
+    gate = null;
+    assert.equal(res.status, 402, await res.clone().text());
+    assert.deepEqual((await settled(key.id)).map((r) => [r.status, r.cost_usd]), [['settled', COST]]);
+    assert.deepEqual(await month(key.id), { spent: COST, reserved: 0 });
+});
+
+t.test('a preset\'s max_tokens, seed and response_format bind a key\'s /v1/responses call as they bind its chat call', async () => {
+    const format = { type: 'json_schema', json_schema: { name: 'answer', schema: { type: 'object', properties: { word: { type: 'string' } } } } };
+    await require('../server/exchange/compat-presets').createCompatPresets(h.db).put(OWNER, { name: 'short', model: 'openvibe/auto', max_tokens: 7, seed: 5, response_format: format });
+    const key = await newKey('preset short');
+    const seen = {};
+    for (const [path, body] of [['/v1/chat/completions', { model: '@preset/short', messages: [{ role: 'user', content: 'hi' }] }], ['/v1/responses', { model: '@preset/short', input: 'hi' }]]) {
+        const before = created.length;
+        const res = await call(key.secret, path, body);
+        assert.equal(res.status, 200, await res.clone().text());
+        const { input } = created.slice(before).find((b) => b.workflow === 'ai.complete');
+        seen[path] = { max_tokens: input.max_tokens, seed: input.seed, response_format: input.response_format };
+    }
+    assert.equal(seen['/v1/responses'].max_tokens, 7);
+    assert.equal(seen['/v1/responses'].seed, 5);
+    assert.deepEqual(seen['/v1/responses'].response_format, format);
+    assert.deepEqual(seen['/v1/responses'], seen['/v1/chat/completions']);
+    // The call's own fields still win over the preset's.
+    const before = created.length;
+    const own = await call(key.secret, '/v1/responses', { model: '@preset/short', input: 'hi', max_output_tokens: 9, text: { format: { type: 'text' } } });
+    assert.equal(own.status, 200, await own.clone().text());
+    const { input } = created.slice(before).find((b) => b.workflow === 'ai.complete');
+    assert.equal(input.max_tokens, 9);
+    assert.equal(input.response_format, undefined);
 });
 
 t.test('close', async () => { await h.stop(); });
