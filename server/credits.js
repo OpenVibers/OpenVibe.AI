@@ -62,7 +62,8 @@ const ZERO_RETAIL = Object.freeze({ version: 'prepaid', nano_usd_per_m: Object.f
  */
 function parseCostUsd(value, field = 'max_cost_usd') {
     if (value == null) return null;
-    const raw = (typeof value === 'number' ? String(value) : String(value)).trim();
+    // A number has no spelling: JavaScript writes 0.0000001 as 1e-7. An exponent somebody typed as text is still refused.
+    const raw = (typeof value === 'number' && value > 0 && value < 1e-6 ? value.toFixed(20) : String(value)).trim();
     if (!/^[0-9]+(?:\.[0-9]+)?$/.test(raw)) throw new AiError(422, 'input.invalid', `${field} must be a plain decimal amount with no exponent (for example 0.000000001)`);
     const [whole, frac = ''] = raw.split('.');
     let nano;
@@ -84,15 +85,18 @@ function chargeNano(tokens, nanoPerM) {
     return num % PER_MILLION === 0n ? div : div + 1n;
 }
 
-/** A model row's `retail_rate` (catalog) in the Billing settle shape; null when there is no versioned card. */
+/** A model row's `retail_rate` (catalog) in the Billing settle shape, named by its version or its price's own fingerprint; null without a price.
+ * A card named by its fingerprint was never written down as a whole: what its row leaves out about cached words costs what the meter counts for it
+ * (rate-cards.js: a read a tenth of the input price, a write the input price), not nothing. */
 function retailOf(rate) {
     if (!rate || typeof rate !== 'object') return null;
-    const version = rate.version == null ? '' : String(rate.version).trim();
+    const version = String(rate.version || rate.fingerprint || '').trim();
     if (!version) return null;
+    const own = !rate.version, input = BigInt(String(rate.input_nano_usd_per_m == null ? '0' : rate.input_nano_usd_per_m));
     const perM = {
         input: String(rate.input_nano_usd_per_m == null ? '0' : rate.input_nano_usd_per_m),
-        cached_read: String(rate.cached_read_nano_usd_per_m == null ? '0' : rate.cached_read_nano_usd_per_m),
-        cache_write: String(rate.cache_write_nano_usd_per_m == null ? '0' : rate.cache_write_nano_usd_per_m),
+        cached_read: String(rate.cached_read_nano_usd_per_m == null ? (own ? (input + 9n) / 10n : '0') : rate.cached_read_nano_usd_per_m),
+        cache_write: String(rate.cache_write_nano_usd_per_m == null ? (own ? input : '0') : rate.cache_write_nano_usd_per_m),
         output: String(rate.output_nano_usd_per_m == null ? '0' : rate.output_nano_usd_per_m),
     };
     return { version, nano_usd_per_m: perM, per_request_nano_usd: String(rate.per_request_nano_usd == null ? '0' : rate.per_request_nano_usd) };
@@ -300,7 +304,8 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
         if (s.settled || s.released || !meta) return null;
         const rate = await routeRate(facts, meta);
         // The card this request is charged on: the retail card, halved when the request is a batch.
-        const base = retailOf(rate);
+        // A prepaid offer is only ever charged on a card its row names, never on its list price's fingerprint.
+        const base = meta.paid === false && !(rate && rate.version) ? null : retailOf(rate);
         const card = applyDiscount(base, discount);
         // The answering offer's own price before the batch discount, and which offer answered: a batch's
         // settle check needs both to know what the route really cost.

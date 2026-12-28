@@ -384,6 +384,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         // Exa's SDKs send their key as x-api-key: on /exa/* an Exchange key there counts as a Bearer token.
         const exaCall = req.method === 'POST' && ['/exa/search', '/exa/findSimilar', '/exa/contents', '/exa/answer'].includes(req.path);
         if (exaCall && !req.headers.authorization && /^ovx_/.test(String(req.headers['x-api-key'] || ''))) req.headers.authorization = `Bearer ${req.headers['x-api-key']}`;
+        // Anthropic's SDKs send theirs as x-api-key to /v1/messages; it counts the same.
+        if (req.path === '/v1/messages' && !req.headers.authorization && /^ovx_/.test(String(req.headers['x-api-key'] || ''))) req.headers.authorization = `Bearer ${req.headers['x-api-key']}`;
         const token = String(req.headers.authorization || '').replace(
             /^Bearer /,
             '',
