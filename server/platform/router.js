@@ -406,8 +406,11 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                     '/v1/contents',
                     '/v1/find',
                 ].includes(req.path);
-            const inference =
-                req.method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/completions', '/v1/embeddings', '/v1/images/generations'].includes(req.path);
+            // Moderation, rerank and transcription pick their own model (the moderation.classify prompt's, ai.embed's, the
+            // live.stt route's): a caller's model name does not route them, so no preset or routing field applies.
+            const ownModel = req.method === 'POST' && ['/v1/moderations', '/v1/rerank', '/v1/audio/transcriptions'].includes(req.path);
+            const inference = ownModel ||
+                (req.method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/completions', '/v1/embeddings', '/v1/images/generations', '/v1/responses'].includes(req.path));
             const models = req.method === 'GET' && ['/v1/models', '/v1/generation', '/v1/find/profiles'].includes(req.path);
             // A key manages its owner's search monitors (each run is billed to the key that made the monitor).
             const monitorCall = /^\/v1\/search\/monitors(\/mon_[0-9A-HJKMNP-TV-Z]{26}(\/(run|runs))?)?$/.test(req.path)
@@ -435,12 +438,16 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                     'token.invalid',
                     'Invalid, expired or revoked Exchange key',
                 );
-            if (inference) req.body = await presets.expand(key.owner, req.body || {}, req.path === '/v1/messages' ? 'messages' : 'openai');
+            // A transcription's form is read by its route, so its body here is empty: the hold's ceiling still rides on it.
+            if (ownModel && (!req.body || typeof req.body !== 'object')) req.body = {};
+            if (inference && !ownModel) req.body = await presets.expand(key.owner, req.body || {}, req.path === '/v1/messages' ? 'messages' : req.path === '/v1/responses' ? 'responses' : 'openai');
             if (inference && isPrivateClipRequest(req.body))
                 throw new AiError(403, 'clip.private_model', 'Private CLIP requires the direct Vision service route');
-            if (inference) require('../exchange/compat-routing').request(req.body || {});
+            if (inference && !ownModel) require('../exchange/compat-routing').request(req.body || {});
             const allowed = JSON.parse(key.allowed_models);
-            if (inference && allowed.length && [req.body?.model || req.body?.models?.[0] || 'openvibe/auto', ...(req.body?.models || [])].some(model => !allowed.includes(require('../exchange/compat-routing').modelName(model).model)))
+            if (ownModel && allowed.length)
+                throw new AiError(403, 'exchange.model_denied', 'This key may only use the models it lists, and this call picks its own model: use a key without a model list');
+            if (inference && !ownModel && allowed.length && [req.body?.model || req.body?.models?.[0] || 'openvibe/auto', ...(req.body?.models || [])].some(model => !allowed.includes(require('../exchange/compat-routing').modelName(model).model)))
                 throw new AiError(403, 'exchange.model_denied', 'This model is not allowed by this key');
             if (inference && req.get('idempotency-key'))
                 claim = await claimRequest(db, key.owner, req.get('idempotency-key'), req.path === '/v1/chat/completions' ? req.body : { path: req.path, body: req.body });
@@ -456,7 +463,7 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             }
             const searchCeiling = req.searchPlan?.ceiling || 0;
             const hold = models || claim?.replay ? null : await keys.reserve(
-                key, isSearch ? 'search:' + req.path : require('../exchange/compat-routing').modelName(req.body?.model || req.body?.models?.[0] || 'openvibe/auto').model,
+                key, isSearch ? 'search:' + req.path : ownModel ? req.path.slice(4) : require('../exchange/compat-routing').modelName(req.body?.model || req.body?.models?.[0] || 'openvibe/auto').model,
                 isSearch ? (planned ? searchCeiling === 0 : true) : false,
                 planned ? searchCeiling : isSearch ? 0 : Number.isFinite(req.body?.max_cost_usd) ? req.body.max_cost_usd : null,
                 isSearch,
@@ -537,6 +544,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                                 if (v.usage)
                                     result = { ...result, usage: v.usage };
                                 if (v.x_openvibe) result = { ...result, ...v };
+                                // A /v1/responses stream ends with response.completed, its usage and x_openvibe inside.
+                                if (v.type === 'response.completed' && v.response) result = { ...result, usage: v.response.usage || result?.usage, ...(v.response.x_openvibe ? { x_openvibe: v.response.x_openvibe } : {}) };
                             } catch {}
                         }
                     const usage = result?.usage || {};

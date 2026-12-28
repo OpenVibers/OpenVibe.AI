@@ -1,0 +1,126 @@
+'use strict';
+// An Exchange key opens every model route the API lists (12-28: /v1/responses, /v1/moderations, /v1/rerank and
+// /v1/audio/transcriptions answered 403 exchange.key_scope), with the same hold, ceiling, idempotency and settlement as
+// /v1/chat/completions:
+//   - each settles the key's hold at what its runs really cost, to the nano-USD (a /v1/responses stream too);
+//   - moderation's runs share the request's max_cost_usd, and an Idempotency-Key replays all of them without a charge;
+//   - a transcription's run is held to the key's hold, though its body is a form;
+//   - a key that lists its models cannot call a route that picks its own model.
+const assert = require('node:assert/strict');
+const { boot, suite } = require('./helpers');
+const { createKeys } = require('../server/platform/keys');
+
+const t = suite('exchange-key-compat-routes');
+const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNRS';
+// What each run costs: an amount a rounding to the micro-dollar would lose.
+const COST = 0.000000123;
+let h, keys;
+const created = [];
+
+const call = (secret, path, body, headers = {}) => fetch(`${h.base}${path}`, { method: 'POST',
+    headers: { authorization: `Bearer ${secret}`, ...(body instanceof FormData ? {} : { 'content-type': 'application/json' }), ...headers },
+    body: body instanceof FormData ? body : JSON.stringify(body) });
+const newKey = async (name, allowed = []) => {
+    const made = await keys.create(OWNER, { name, monthly_cap_usd: 1, allowed_models: allowed });
+    return { secret: made.secret, id: (await keys.resolve(made.secret)).id };
+};
+/** The key's usage rows once every hold has settled. */
+async function settled(id) {
+    for (let i = 0; i < 1500; i++) {
+        const rows = await h.db.prepare('SELECT model, cost_usd, status, tokens_out FROM exchange_key_usage WHERE key_id = ? ORDER BY day').all(id);
+        if (rows.length && rows.every((r) => r.status !== 'reserved')) return rows;
+        await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error('a hold never settled');
+}
+const month = (id) => h.db.prepare('SELECT spent, reserved FROM exchange_key_months WHERE key_id = ?').get(id);
+
+t.test('boot, every run costing a known amount', async () => {
+    h = await boot({ env: { AI_FREE_PROVIDERS: 'stub' } });
+    keys = createKeys({ db: h.db });
+    const wait = h.runs.wait, create = h.runs.create;
+    h.runs.wait = async (...args) => {
+        const run = await wait.apply(h.runs, args);
+        return run && run.usage && ['succeeded', 'cached'].includes(run.status) ? { ...run, usage: { ...run.usage, cost_usd: COST } } : run;
+    };
+    h.runs.create = async (body, ...rest) => { created.push(body); return create.call(h.runs, body, ...rest); };
+});
+
+t.test('/v1/responses answers a key and settles its hold at the run\'s cost, streamed or not', async () => {
+    for (const stream of [false, true]) {
+        const key = await newKey('responses ' + stream);
+        const res = await call(key.secret, '/v1/responses', { model: 'openvibe/auto', input: 'Say hello', stream });
+        const text = await res.text();
+        assert.equal(res.status, 200, text);
+        if (stream) assert.match(text, /event: response\.completed/);
+        else assert.equal(JSON.parse(text).object, 'response');
+        const rows = await settled(key.id);
+        assert.deepEqual(rows.map((r) => [r.status, r.cost_usd]), [['settled', COST]], `stream ${stream}: ${JSON.stringify(rows)}`);
+        assert.ok(rows[0].tokens_out > 0, `stream ${stream}: the tokens are the answer's, read from response.completed`);
+        assert.deepEqual(await month(key.id), { spent: COST, reserved: 0 });
+    }
+});
+
+t.test('a preset\'s system prompt reaches a /v1/responses call as its instructions', async () => {
+    await require('../server/exchange/compat-presets').createCompatPresets(h.db).put(OWNER, { name: 'brief', model: 'openvibe/auto', system: 'Answer in one word.' });
+    const key = await newKey('preset');
+    const before = created.length;
+    const res = await call(key.secret, '/v1/responses', { model: '@preset/brief', input: 'Say hello' });
+    assert.equal(res.status, 200, await res.clone().text());
+    const run = created.slice(before).find((b) => b.workflow === 'ai.complete');
+    assert.deepEqual(run.input.messages[0], { role: 'system', content: 'Answer in one word.' });
+});
+
+t.test('/v1/rerank answers a key and settles at the embedding run\'s exact cost', async () => {
+    const key = await newKey('rerank');
+    const res = await call(key.secret, '/v1/rerank', { query: 'a cat', documents: ['a cat on a mat', 'a dog'] });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.equal((await res.json()).x_openvibe.cost_usd, COST, 'the answer says the exact cost');
+    assert.deepEqual((await settled(key.id)).map((r) => [r.model, r.status, r.cost_usd]), [['rerank', 'settled', COST]]);
+});
+
+t.test('/v1/moderations: its runs share the ceiling, the hold settles at their sum, and a retry replays them all', async () => {
+    const key = await newKey('moderations');
+    const before = created.length;
+    const body = { input: ['a friendly hello', 'another hello'], max_cost_usd: 0.000001 };
+    const res = await call(key.secret, '/v1/moderations', body, { 'idempotency-key': 'moderate-request-0001' });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.equal((await res.json()).results.length, 2);
+    const runs = created.slice(before).filter((b) => b.workflow === 'ai.moderate');
+    assert.deepEqual(runs.map((b) => b.max_cost_usd), ['0.000001000', '0.000000877'], 'the second run gets what the first left');
+    assert.equal(runs[0].idempotency_key, 'moderate-request-0001');
+    assert.match(runs[1].idempotency_key, /^mod\.[0-9a-f]{40}\.1$/);
+    const two = Number((2n * 123n).toString()) / 1e9;
+    assert.deepEqual((await settled(key.id)).map((r) => [r.status, r.cost_usd]), [['settled', two]]);
+    const again = await call(key.secret, '/v1/moderations', body, { 'idempotency-key': 'moderate-request-0001' });
+    assert.equal(again.status, 200, await again.clone().text());
+    assert.equal(again.headers.get('x-openvibe-replayed'), '1');
+    assert.equal((await settled(key.id)).length, 1, 'a replay takes no second hold');
+    assert.deepEqual(await month(key.id), { spent: two, reserved: 0 });
+});
+
+t.test('/v1/audio/transcriptions: a key\'s form call is held to its hold and settles at the run\'s cost', async () => {
+    const key = await newKey('transcriptions');
+    const form = new FormData();
+    form.append('model', 'whisper-1');
+    form.append('file', new Blob([Buffer.from('RIFF....WAVEfmt ')], { type: 'audio/wav' }), 'sample.wav');
+    const before = created.length;
+    const res = await call(key.secret, '/v1/audio/transcriptions', form);
+    assert.equal(res.status, 200, await res.clone().text());
+    const run = created.slice(before).find((b) => b.workflow === 'ai.transcribe');
+    assert.equal(run.input.max_cost_usd, 0.1, 'a tenth of the $1 cap, the hold the key took');
+    assert.deepEqual((await settled(key.id)).map((r) => [r.model, r.status, r.cost_usd]), [['audio/transcriptions', 'settled', COST]]);
+});
+
+t.test('a key that lists its models cannot call a route that picks its own, and takes no hold', async () => {
+    const key = await newKey('listed', ['stub/stub']);
+    for (const [path, body] of [['/v1/rerank', { query: 'q', documents: ['d'] }], ['/v1/moderations', { input: 'hello' }]]) {
+        const res = await call(key.secret, path, body);
+        assert.equal(res.status, 403, path);
+        assert.match(await res.text(), /picks its own model/);
+    }
+    assert.equal((await h.db.prepare('SELECT id FROM exchange_key_usage WHERE key_id = ?').all(key.id)).length, 0);
+});
+
+t.test('close', async () => { await h.stop(); });
+t.run();

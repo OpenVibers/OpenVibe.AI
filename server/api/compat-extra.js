@@ -16,6 +16,8 @@ const { CAPS, namespaceAllowed } = require('../auth');
 const { appAttribution } = require('../apps');
 const { AiError, sendError, nameRefusalReceipt } = require('../util');
 const { isPrivateClipRequest } = require('./local-clip');
+const { parseCostUsd } = require('../credits');
+const { sha256 } = require('../util');
 
 function accounting(run) {
     return { cost: Number(run.usage.cost_usd || 0), latency: Math.max(0, Date.parse(run.finished_at) - Date.parse(run.started_at || run.created_at)) || 0,
@@ -776,7 +778,10 @@ function compatExtra({ runs, auth, config, log }) {
         const t = list.reduce((a, run) => ({ in: a.in + Number(run.usage.tokens_in || 0), out: a.out + Number(run.usage.tokens_out || 0) }), { in: 0, out: 0 });
         return { prompt_tokens: t.in, completion_tokens: t.out, total_tokens: t.in + t.out };
     };
-    const costOf = (list) => Math.round(list.reduce((n, run) => n + Number(run.usage.cost_usd || 0), 0) * 1e6) / 1e6;
+    // Exact to the nano-USD, as the runs were charged: an Exchange key's hold settles at this sum (server/platform/router.js).
+    const nanoOf = (list) => list.reduce((n, run) => n + parseCostUsd(Number(run.usage.cost_usd || 0), 'cost_usd'), 0n);
+    const usdOf = (nano) => `${nano / 1000000000n}.${String(nano % 1000000000n).padStart(9, '0')}`;
+    const costOf = (list) => Number(usdOf(nanoOf(list)));
     r.get('/v1/generation', allow, wrap(async (req, res) => {
         // Every client path's own id finds its run: Chat (chatcmpl-), Messages and a Responses message item (msg_), a
         // Responses object (resp_) and Gemini's responseId (the bare run id).
@@ -899,6 +904,9 @@ function compatExtra({ runs, auth, config, log }) {
         if (prompt) input.prompt = prompt;
         if (temperature != null) input.temperature = temperature;
         if (fields.max_cost_usd != null && fields.max_cost_usd !== '') input.max_cost_usd = fields.max_cost_usd;
+        // An Exchange key's hold (server/platform/router.js) is the ceiling too: a form body is not JSON, so it rides on req.body.
+        const held = req.body && Number.isFinite(req.body.max_cost_usd) ? req.body.max_cost_usd : null;
+        if (held != null && (input.max_cost_usd == null || parseCostUsd(held) < parseCostUsd(input.max_cost_usd))) input.max_cost_usd = held;
         const run = await createRun(runBody(req, 'ai.transcribe', input, { idempotency_key: req.get('idempotency-key') || undefined }), req, res);
 
         const output = run.output || {};
@@ -936,9 +944,20 @@ function compatExtra({ runs, auth, config, log }) {
             if (value.length > 8000) return openaiError(res, 400, 'each input is at most 8000 characters', 'input.invalid');
             texts.push(value);
         }
+        // One run per input: max_cost_usd is what all of them may cost together, so each run gets what the ones before left.
+        const ceiling = b.max_cost_usd == null ? null : parseCostUsd(b.max_cost_usd);
+        // Idempotency-Key names the first run; the others take keys made from it, so a retry replays every one of them.
+        const idem = req.get('idempotency-key') || null;
+        const keyOf = (i) => (!idem ? undefined : i === 0 ? idem : `mod.${sha256(idem).slice(0, 40)}.${i}`);
         const list = [];
-        for (const text of texts) list.push(await createRun(runBody(req, 'ai.moderate', { text }), req, res));
-        // The charge is every run's, not the last one's.
+        for (const [i, text] of texts.entries()) {
+            const extra = { idempotency_key: keyOf(i) };
+            if (ceiling != null) { const left = ceiling - nanoOf(list); extra.max_cost_usd = usdOf(left > 0n ? left : 0n); }
+            // The charge is every run's, not the last one's; a run whose cost is unknown leaves it unknown (the hold).
+            res.locals.inferenceCharge = undefined;
+            try { list.push(await createRun(runBody(req, 'ai.moderate', { text }, extra), req, res)); }
+            catch (err) { if (res.locals.inferenceCharge !== undefined) res.locals.inferenceCharge = Number(usdOf(nanoOf(list) + parseCostUsd(res.locals.inferenceCharge, 'cost_usd'))); throw err; }
+        }
         res.locals.inferenceCharge = costOf(list);
         const first = list[0];
         return res.json({
