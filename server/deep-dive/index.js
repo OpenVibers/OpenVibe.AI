@@ -66,6 +66,12 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
 
     function priceOf(depth, kind = 'design') { return kind === 'research' ? general.priceOf(depth) : Number(prices[depth]) || 0; }
     function limitOf(depth, kind = 'design') { return kind === 'research' ? general.limitOf(depth) : Math.min(Number(maxSites[depth]) || 6, ccfg.maxCaptures || 30); }
+    /** The sites a design deep dive really captures: the depth's limit, lowered by options.sites (the API's row and the run's own). */
+    function siteLimitOf(input) {
+        const depth = input && input.depth;
+        const opts = (input && input.options && typeof input.options === 'object') ? input.options : {};
+        return Math.max(1, Math.min(limitOf(depth), Number(opts.sites) || limitOf(depth)));
+    }
 
     async function emit(row, { step = null, status = null, error = null } = {}) {
         try {
@@ -170,7 +176,7 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
         const depth = input.depth;
         // Fully configurable (11-15): every option has the depth's default.
         const opts = (input && input.options && typeof input.options === 'object') ? input.options : {};
-        const siteLimit = Math.max(1, Math.min(limitOf(depth), Number(opts.sites) || limitOf(depth)));
+        const siteLimit = siteLimitOf(input);
         const wantExtras = depth === 'expert' || opts.extras === true;
         const shotViews = Array.isArray(opts.viewports) && opts.viewports.length ? opts.viewports : null;
         const shotThemes = Array.isArray(opts.themes) && opts.themes.length ? opts.themes : null;
@@ -281,7 +287,9 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
                     if (fresh.decision_at) { row = fresh; break; }
                     await new Promise((r) => { const t = setTimeout(r, 1000); t.unref?.(); });
                 }
-                row = await store.get(row.id);
+                // The list is read only once the choice is closed: a person's choice either landed before this (and is
+                // the one captured) or is refused after it, never answered 200 and dropped.
+                row = await store.closeChoice(row.id);
                 if (Array.isArray(row.candidates) && row.candidates.length) chosen = row.candidates.slice(0, siteLimit);
             }
             row = await finishStep(row, 'choose', 0.4, `${chosen.length} sites`);
@@ -539,7 +547,7 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
         }
     }
 
-    return { run, depths, researchDepths: general.depths, priceOf, limitOf, store, capture, mediaStore, sources, general };
+    return { run, depths, researchDepths: general.depths, priceOf, limitOf, siteLimitOf, store, capture, mediaStore, sources, general };
 }
 
 function capidSafe(n, j) { return `${n + 1}_${j + 1}`; }

@@ -8,5 +8,8 @@ const HERE = {
     'billing.physical_disabled': LATER,
     'billing.physical_rate_unavailable': LATER,
     'billing.physical_unavailable': LATER,
+    'deep_dive.ended': { words: 'This research has ended, so its sites can no longer change.', next: 'Open the task to check its details.', action: 'open' },
+    'deep_dive.too_many_sites': { words: 'The research has more sites than it can capture.', next: 'Drop a site for each one you add.', action: 'open' },
+    'layout.suggest_slow': { words: 'The model took too long to suggest a layout.', next: 'Try again later.', action: 'retry_later' },
 };
 module.exports = { ERROR_WORDS: { ...HERE, ...codes } };
