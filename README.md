@@ -286,12 +286,17 @@ Behind `AI_MODEL_CATALOG` (off by default; with it off both `GET /v1/models` end
   `openvibe/economy`, `openvibe/balanced`, `openvibe/fast`, `openvibe/private` and legacy `openvibe` (= auto). An
   alias carries `dynamic: true` and its `policy`. Every entry also carries the response shape of the protocol it was
   asked in: OpenAI's `object`/`created`/`owned_by`, or Anthropic's `type`/`display_name`/`created_at`. An Anthropic
-  client identifies itself with its `anthropic-version` header (or `?format=anthropic`).
+  client identifies itself with its `anthropic-version` header (or `?format=anthropic`). The entries that can answer
+  (`availability: "available"`) come first; `GET /v1/models?available=1` lists only those. A model is available only
+  when it and its provider are active, the provider holds a working key (or needs none) and the offer may be resold:
+  the same check (`model-catalog.js` `offerSkip`) the run uses to skip an offer.
 - **Exact ids:** `model` may be `<org>/<model>[:<quant>]@<revision>` (for example
-  `qwen/qwen3-9b-abliterated:q4_k_m@3f2a1c9`). It runs only that artifact. An artifact that does not exist is 404
-  `ai.model_not_found`; one that exists but cannot run the request (no active deployment, unmet capability, down
-  provider, or an offer that may not be resold) is 400 `ai.model_unavailable`. It is never substituted with another
-  model, in fallback or otherwise. A row without artifact metadata has no exact id; it is still listed and reachable
+  `qwen/qwen3-9b-abliterated:q4_k_m@3f2a1c9`). It runs only that artifact. A model that does not exist, and one that
+  cannot run the request (no active deployment, no key, unmet capability, down provider, or an offer that may not be
+  resold), is 404 `model_not_found` on chat completions, embeddings and `/v1/messages` (in Anthropic's error shape),
+  with one plain sentence; `reason` says `ai.model_not_found` or `ai.model_unavailable` and `explain` carries the
+  router's reasons, never the sentence. A model no offer can answer is refused before a stream opens. It is never
+  substituted with another model, in fallback or otherwise. A row without artifact metadata has no exact id; it is still listed and reachable
   by its legacy `provider/model` id.
 - **Aliases:** the dynamic names resolve through the same provider placement. `economy` ranks price first, `fast`
   measured latency first, `balanced` weighs both, `private` never leaves local/own capacity, and `auto` keeps the
@@ -1102,6 +1107,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | The floor's classifiers are openvibe-shared/text-policy's `ai` profile, the video analysis and description gate its `live` profile; each holds the shared invariants, and the floor refuses every `minor_sexual` one | `test/text-policy-shared.test.js` |
 | Every workflow has versioned, compiling input/output schemas, runs on the stub and validates | `test/workflows.test.js` |
 | A request refused with 422 once its workflow is known has a refusal receipt (`status: refused`, no run, no provider call, $0, never the input): `receipt_id` in the problem and `x-openvibe-receipt-id` on `/api/v1/runs` (stream too), `/v1/chat/completions` and `/v1/messages`; one key, one receipt, and one per owner (a service refused with one key for two people leaves two, each its own person's, and an id already held is never taken over); the key stays free for the corrected request; a failed write leaves the refusal as it was | `test/runs-refusal-receipt.test.js` |
+| The model list says what answers: available models first, `?available=1` lists only them, a model whose provider has no key is not available (the list and the run read one check); an unknown or unavailable model is 404 `model_not_found` with one sentence and its explain in a field of its own on chat completions (streamed too), embeddings and `/v1/messages`; a person's picture search no longer stops at `searchapi`'s 404 and answers from an engine that is set up, or says in a 503 that it is not set up | `test/exchange-list-honest.test.js` |
 | Every route that makes a run names a refusal receipt in `x-openvibe-receipt-id`: the direct operations and research, `/v1/embeddings`, `/v1/images/generations`, `/v1/rerank`, `/v1/audio/speech` and the audio lines, whatever their error shape | `test/runs-refusal-receipt-routes.test.js` |
 | The rental check quotes only the listing's own words for a sign it reports, refuses a verdict other than allow or review, and is the catalogue's verified rental-check | `test/rental-check.test.js` |
 | Deals and Coupons drafts keep unknowns unknown: a price no given source is cited for is empty, an uncited code is left out, an expiry or price time that is not an ISO date is unknown, each said in gaps (before the model's own); a version whose step does not name the check (pinned, queued before, admin-edited) is checked too and never answered from the cache; the cached repeat carries the same checked draft; a caller without the capability or namespace is refused before any model call | `test/product-unknowns.test.js` |

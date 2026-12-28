@@ -1227,7 +1227,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             rank.set(c, p ? traits.trainingRank(p) : 1);
             if (!freeFirst) { rest.push(c); continue; }
             // A provider that is off or has no key is never moved ahead: its free tokens cannot be spent yet.
-            const usable = p && p.status === 'active' && (p.auth_mode === 'none' || credentialNotRequired(p) || Boolean(providerSecret(p, env)));
+            const usable = p && p.status === 'active' && modelCatalog.hasCredential(p, env);
             if (!usable) { rest.push(c); continue; }
             if (privateRequest && traits.trainsOrRetains(p)) { rest.push(c); continue; }
             const row = c.model ? await registry.getModel(c.provider, c.model) : null;
@@ -1501,16 +1501,6 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     const PREPAID_PROFILES = ['subscription', 'free', 'byok'];
     function billingProfile(p) { return (p && p.billing_profile) || 'metered'; }
     function isPrepaidProvider(p) { return PREPAID_PROFILES.includes(billingProfile(p)); }
-    /**
-     * Prepaid capacity that runs with no authority credential in secret_ref: a free server, or a pooled
-     * subscription whose credential is held outside the provider record. A byok key is the caller's own
-     * (executeWithCredential), so a pool record for it still needs a resolvable secret_ref or is skipped.
-     */
-    function credentialNotRequired(p) {
-        const profile = billingProfile(p);
-        if (profile === 'free') return true;
-        return profile === 'subscription' && (p.secret_ref == null || p.secret_ref === '');
-    }
     /** A provider that is never metered: the deterministic stub, free or local servers, and every prepaid profile. */
     function isFreeProvider(p) {
         return p.kind === 'stub' || isLocalProvider(p) || Boolean(p.metadata && p.metadata.paid === false) || isPrepaidProvider(p);
@@ -1662,7 +1652,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             }
             if (traitReason) traitExcluded.push({ provider: p.key, model, eligible: false, excluded_reason: traitReason, cost: null, latency: null });
             seen.add(id);
-            const creds = p.auth_mode === 'none' || credentialNotRequired(p) || Boolean(providerSecret(p, env));
+            const creds = modelCatalog.hasCredential(p, env);
             const h = await health(p.key, undefined, { readOnly: Boolean(ctx.planOnly) });
             const st = stats.get(p.key) || { p95: null, requests: 0, errors: 0 };
             const errorRate = st.requests ? st.errors / st.requests : 0;
@@ -2117,13 +2107,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * starts with it, and the routing preview drops the offers it names (12-22: the preview listed a model sync had
      * marked gone, which every run skips).
      */
-    function recordSkipReason(p, row) {
-        if (p.status !== 'active') return 'disabled';
-        if (row?.metadata?.missing_since) return 'model_gone';
-        if (row && row.status !== 'active') return 'model_disabled';
-        if (p.auth_mode !== 'none' && !credentialNotRequired(p) && !providerSecret(p, env)) return 'no_credentials';
-        return null;
-    }
+    // The same reading as the model list's availability (model-catalog offerSkip): what one calls available, the other runs.
+    function recordSkipReason(p, row) { return modelCatalog.offerSkip(p, row, env); }
 
     /**
      * Why a compatible run would skip an offer before any live state is read, for the caller ctx describes: the gates
