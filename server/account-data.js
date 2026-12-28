@@ -14,6 +14,8 @@
  * - their quota (their own limit) and the marker of what was last pushed to their modules: settings, they go;
  * - what runs as them in the background (search monitors and Find feeds, search batches, lists and research runs) and
  *   the Exchange webhooks those report to: their own work, exported and erased, so nothing is searched or sent as them;
+ * - their batches: exported, and the rows kept for the loss budget; every prompt and answer is cleared, what still waits
+ *   is cancelled, and an answer that comes back later is never written onto them (server/batch/erased.js);
  * - a private GPU rent (own_endpoints): exported; on deletion it is stopped and its subject erased (0130 lets it be
  *   NULL), and the row stays for Billing to settle the seconds it ran;
  * - the route, template and workflow catalogues: the service's own, with created_by as the staff member's audit trail,
@@ -22,6 +24,7 @@
  * Telemetry samples that name a person are covered by the SDK itself (telemetry.json, then subject NULL).
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
+const { eraseBatches } = require('./batch/erased');
 
 const ledger = 'money records: the ledger must still balance and reconcile, and the books are kept as the billing policy requires';
 
@@ -117,12 +120,14 @@ const TABLES = [
     // is one): their saved Exchange presets, their deep dives and their video analyses. Their own content, like the
     // runs, so it is exported and goes with the account (ADR-033).
     { table: 'ai_presets', subject: 'owner_id', file: 'exchange-presets.json', columns: ['name', 'policy', 'created_at', 'updated_at'], order: 'name', erase: 'delete' },
-    // Their batches are exported too, but kept: the owner's daily loss budget is the sum of what the network absorbed
-    // on batch_items (server/batch/service.js), which go with the batch (ON DELETE CASCADE), so a deletion would let
-    // the network absorb more than the budget that day. The runs that answered the prompts go with the runs above.
+    // Their batches are exported too, and the rows are kept: the owner's daily loss budget is the sum of what the
+    // network absorbed on batch_items (server/batch/service.js), which go with the batch (ON DELETE CASCADE), so a
+    // deletion would let the network absorb more than the budget that day. What the person asked and got back goes:
+    // extraErase clears every prompt and answer, cancels what still waits and ends the provider-queue rows
+    // (server/batch/erased.js). The runs that answered the prompts go with the runs above.
     { table: 'batches', subject: 'owner_id', file: 'batches.json', order: 'created_at',
         columns: ['id', 'project_id', 'status', 'items', 'discount', 'deadline_at', 'created_at', 'updated_at', 'finished_at'],
-        erase: { keep: 'money records: the daily loss budget sums what the network absorbed on the batch\'s items' } },
+        erase: { keep: 'money records: the daily loss budget sums what the network absorbed on the batch\'s items; extraErase clears their prompts and answers' } },
     { table: 'deep_dives', subject: 'owner_id', file: 'deep-dives.json', order: 'created_at', erase: 'delete',
         columns: ['id', 'run_id', 'kind', 'status', 'question', 'depth', 'site_limit', 'price_usd', 'report', 'gaps', 'error_code', 'created_at', 'updated_at', 'finished_at'] },
     { table: 'video_analyses', subject: 'owner_id', file: 'video-analyses.json', order: 'created_at', erase: 'delete',
@@ -178,6 +183,8 @@ async function extraErase(t, subjects, counts) {
     if (Number(members) || Number(requests) || Number(owned) || Number(transfers)) {
         counts.add(counts.erased, 'share_rows', Number(members) + Number(requests) + Number(owned) + Number(transfers));
     }
+    // Their batches stay as money records, without a prompt or an answer; what still waits is cancelled.
+    await eraseBatches(t, subjects, ids, counts);
     if (!ids.length) return;
     counts.add(counts.erased, 'requests', await t.exec('DELETE FROM requests WHERE run_id = ANY($1::text[])', [ids]));
     counts.add(counts.erased, 'citations', await t.exec('DELETE FROM citations WHERE run_id = ANY($1::text[])', [ids]));

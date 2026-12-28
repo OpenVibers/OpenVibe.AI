@@ -37,6 +37,7 @@ const { retailRate } = require('../providers/model-catalog');
 const { toCard } = require('./batcher');
 const { batchCapacity, chargeOf, meetsDeadline, totalCost, routeReason } = require('./capacity');
 const { retailChargeNano } = require('../credits');
+const { NOT_ERASED } = require('./erased');
 
 const DEFAULT_MAX_ITEMS = 1000;
 const EXPIRED_REASON = 'No low-cost capacity came free before your deadline. You were not charged.';
@@ -360,7 +361,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
 
     /** Give the claim back, so another worker (or this one, later) may take the item. */
     async function release(item, status = 'waiting', waitingReason = null) {
-        await db.prepare('UPDATE batch_items SET status = ?, waiting_reason = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?')
+        await db.prepare(`UPDATE batch_items SET status = ?, waiting_reason = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ? AND ${NOT_ERASED}`)
             .run(status, waitingReason == null ? null : String(waitingReason).slice(0, 300), iso(), item.batch_id, item.idx);
     }
 
@@ -543,8 +544,8 @@ function createBatchService({ db, runs, registry = null, community = null, price
      */
     async function settleItem(batch, item, run, runId) {
         // Only the item that still waits on this very run is written: one a cancel or another worker already
-        // closed keeps what it says.
-        const where = "WHERE batch_id = ? AND idx = ? AND run_id = ? AND status = 'running'";
+        // closed keeps what it says, and an item whose account was deleted is never written again.
+        const where = `WHERE batch_id = ? AND idx = ? AND run_id = ? AND status = 'running' AND ${NOT_ERASED}`;
         if (run && run.status && !runs.TERMINAL.has(run.status)) {
             await db.prepare(`UPDATE batch_items SET claimed_until = NULL, claimed_by = NULL, updated_at = ? ${where}`)
                 .run(iso(), batch.id, item.idx, runId);
@@ -631,7 +632,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
     /** The item reached its deadline with no low-cost capacity: it expires, and it is never charged. */
     async function expireItem(batch, item) {
         await db.prepare(`UPDATE batch_items SET status = 'expired', reason = ?, charged_nano_usd = 0,
-            claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?`)
+            claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ? AND ${NOT_ERASED}`)
             .run(EXPIRED_REASON, iso(), item.batch_id, item.idx);
         await db.prepare(`UPDATE batches SET status = CASE WHEN status IN ('queued', 'running') THEN 'expired' ELSE status END, updated_at = ? WHERE id = ?`)
             .run(iso(), batch.id);

@@ -394,6 +394,64 @@ t.test('a run cancelled before it was sent cancels its batch item, uncharged, an
     } finally { await h.stop(); await stub.close(); }
 });
 
+t.test('a deleted account\'s batches keep no prompt or answer, and a late answer stays off them; another person\'s batch is answered', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const ada = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+        const bo = token('bo', ALL, { sub: 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2C5', actorType: 'user' });
+        const make = async (tok, items) => {
+            const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items, model: MODEL } });
+            assert.strictEqual(made.status, 201, made.text);
+            return made.body.batch.id;
+        };
+        // Ada's prompt and Bo's go to the provider in one group (two items fill it).
+        const sent = await make(ada, ['a private question']);
+        const kept = await make(bo, ['a question of his own']);
+        for (let i = 0; i < 2; i++) assert.strictEqual((await h.batches.runOnce()).queued, true);
+        await h.batcher.submitOnce();
+        const providerBatch = stub.state.batches.keys().next().value;
+        assert.ok(providerBatch, 'the provider has the group');
+        // Ada's second batch: one prompt queued for the provider but not sent yet, one that never ran.
+        const later = await make(ada, ['a private draft', 'another private draft']);
+        assert.strictEqual((await h.batches.runOnce()).queued, true);
+        const adaItem = await h.db.prepare('SELECT * FROM batch_items WHERE batch_id = ?').get(sent);
+
+        const quiet = { warn() {}, log() {}, info() {}, error() {} };
+        await require('../server/account-data').create({ db: h.db, log: quiet }).erase([PERSON]);
+
+        const text = "(prompt LIKE '%private%' OR answer LIKE '%private%')";
+        assert.strictEqual((await h.db.prepare(`SELECT COUNT(*)::int AS n FROM batch_items WHERE ${text}`).get()).n, 0, 'no prompt of hers is left on an item');
+        assert.strictEqual((await h.db.prepare(`SELECT COUNT(*)::int AS n FROM batch_queue WHERE ${text} OR request_body LIKE '%private%' OR plan LIKE '%private%'`).get()).n, 0,
+            'nor in the provider queue');
+        const items = await h.db.prepare('SELECT batch_id, idx, status, reason, charged_nano_usd FROM batch_items WHERE batch_id IN (?, ?) ORDER BY batch_id = ? DESC, idx').all(sent, later, sent);
+        assert.deepStrictEqual(items.map((i) => i.status), ['cancelled', 'cancelled', 'cancelled'], 'nothing of hers waits');
+        for (const i of items) assert.match(String(i.reason), /account .* was deleted/);
+        assert.strictEqual(String(items[2].charged_nano_usd), '0', 'the prompt that never ran is not charged');
+        const batches = await h.db.prepare('SELECT id, status FROM batches WHERE id IN (?, ?)').all(sent, later);
+        assert.deepStrictEqual(batches.map((b) => b.status), ['cancelled', 'cancelled'], 'her batches stay, as money records, and are closed');
+        const queue = await h.db.prepare('SELECT status, error_code FROM batch_queue WHERE batch_id IN (?, ?)').all(sent, later);
+        assert.deepStrictEqual(queue, [{ status: 'failed', error_code: 'account.erased' }], 'the unsent row is gone; the sent one has ended');
+
+        // The provider answers the group: Bo's prompt is answered as before; Ada's answer is not written anywhere.
+        stub.answer(providerBatch, { text: {} });
+        await h.batcher.pollOnce();
+        const boItem = await h.db.prepare('SELECT status, prompt, answer FROM batch_items WHERE batch_id = ?').get(kept);
+        assert.strictEqual(boItem.status, 'succeeded');
+        assert.strictEqual(boItem.prompt, 'a question of his own');
+        assert.match(String(boItem.answer), /^answer for /);
+        assert.strictEqual((await h.db.prepare('SELECT status FROM batches WHERE id = ?').get(kept)).status, 'succeeded');
+        const adaAfter = await h.db.prepare('SELECT status, answer FROM batch_items WHERE batch_id = ?').get(sent);
+        assert.deepStrictEqual(adaAfter, { status: 'cancelled', answer: null });
+        const row = await h.db.prepare('SELECT status, answer, receipt FROM batch_queue WHERE batch_id = ?').get(sent);
+        assert.deepStrictEqual(row, { status: 'failed', answer: null, receipt: null }, 'the late answer is not kept in the queue either');
+        // A re-routed run written back late leaves her item as it is, and nothing of hers is claimed again.
+        await h.batcher.writeRunOnto({ batchId: sent, idx: 0, runId: adaItem.run_id, detail: 'late' });
+        assert.strictEqual((await h.db.prepare('SELECT status FROM batch_items WHERE batch_id = ?').get(sent)).status, 'cancelled');
+        assert.strictEqual((await h.batches.runOnce()).skipped, 'no item');
+    } finally { await h.stop(); await stub.close(); }
+});
+
 t.test('cancelled-item-parent-finish-retry: a batch whose finish failed after its last unsent item was cancelled closes on the next tick', async () => {
     const stub = await stubProvider();
     const h = await bootWith(stub);
