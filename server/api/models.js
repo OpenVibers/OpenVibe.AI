@@ -164,16 +164,39 @@ async function refusalOf({ registry, model, env = process.env }) {
 
 /**
  * Does the run try a person's own saved keys first (L36 Y1)? Then the run decides, as before, and no 404 is given
- * ahead of it. An unreadable answer counts as yes: the run's own refusal is still the 404 below.
+ * ahead of it. The person is the run's (server/runs.js runPerson): a person's own token, a run token's on_behalf_of claim
+ * (Codes C3: the run puts it in the body), or the body's on_behalf_of; an app's run is its project's and never uses one.
+ * An unreadable answer counts as yes: the run's own refusal is still the 404 below.
  */
 async function ownKeysMayAnswer({ credentials, req, body }) {
     const p = (req && req.principal) || {};
-    const people = [p.kind === 'user' && p.subject ? p.subject.id : null, body && body.on_behalf_of && body.on_behalf_of.id].filter(Boolean);
+    if (p.kind === 'app') return false;
+    const named = body && body.on_behalf_of && body.on_behalf_of.type === 'user' ? body.on_behalf_of.id : null;
+    const people = [p.kind === 'user' && p.subject ? p.subject.id : null, named, typeof p.onBehalfOf === 'string' ? p.onBehalfOf : null].filter(Boolean);
     if (!people.length || !credentials || typeof credentials.hasSelf !== 'function') return false;
-    for (const id of people) {
+    for (const id of new Set(people)) {
         try { if (await credentials.hasSelf(id)) return true; } catch { return true; }
     }
     return false;
+}
+
+/**
+ * Is this the same request again (its idempotency key already names a run of this requester, server/runs.js)? Then the
+ * run's stored answer is the answer, whatever changed since: a retry after a timeout gets the answer it paid for, never
+ * a 404 because a key was withdrawn in between. An unreadable answer counts as yes: the run decides.
+ */
+async function replaysRun({ db, req, body }) {
+    const idem = body && body.idempotency_key != null ? String(body.idempotency_key) : null;
+    const requester = req && req.principal && req.principal.subject;
+    if (!idem || !db || !requester) return false;
+    try {
+        return Boolean(await db.prepare('SELECT 1 AS x FROM runs WHERE requester_type = ? AND requester_id = ? AND idempotency_key = ?').get(String(requester.type), String(requester.id), idem));
+    } catch { return true; }
+}
+
+/** Does the run decide for itself, so no 404 is given ahead of it? A person's own keys, or a replay. */
+async function runDecides({ credentials, db, req, body }) {
+    return (await replaysRun({ db, req, body })) || (await ownKeysMayAnswer({ credentials, req, body }));
 }
 
 /**
@@ -203,4 +226,4 @@ async function disclosureOf({ registry, config, run }) {
     return modelCatalog.disclosureOf({ registry, run });
 }
 
-module.exports = { wantsAnthropic, list, find, sendList, sendOne, sendError, isModelRefusal, refusalOf, ownKeysMayAnswer, modelRefusalSentence, sendModelNotFound, disclosureOf, LEGACY_MODEL };
+module.exports = { wantsAnthropic, list, find, sendList, sendOne, sendError, isModelRefusal, refusalOf, ownKeysMayAnswer, replaysRun, runDecides, modelRefusalSentence, sendModelNotFound, disclosureOf, LEGACY_MODEL };

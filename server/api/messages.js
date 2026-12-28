@@ -262,8 +262,8 @@ function messagesRouter({ runs, auth, config, registry, presets = null, receipts
         const own = credentialFor(req);
         if (own.error) return anthropicError(res, own.status, own.error);
         if (own.credential) body = { ...body, credential: own.credential };
-        // A model no offer here can answer is a 404 before the run (and a stream) starts; a person's own key decides for itself.
-        if (catalogOn && input.model && !body.credential && !(await models.ownKeysMayAnswer({ credentials, req, body }))) {
+        // A model no offer here can answer is a 404 before the run (and a stream) starts; a person's own key, and a replay, decide for themselves.
+        if (catalogOn && input.model && !body.credential && !(await models.runDecides({ credentials, db, req, body }))) {
             const refused = await models.refusalOf({ registry, model: input.model, env });
             if (refused) return models.sendModelNotFound(res, 'anthropic', { model: input.model, ...refused });
         }

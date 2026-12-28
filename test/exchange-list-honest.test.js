@@ -9,7 +9,10 @@
 //     not available (model-catalog offerSkip: the same check the run skips an offer by);
 //   - an unknown or unavailable model is 404 model_not_found with one sentence on chat completions (streamed too),
 //     embeddings and /v1/messages (Anthropic's shape); the explain is a field of its own; an Exchange key is charged 0;
-//   - picture search answers from an engine that is set up, and an engine that is not says so in a 503.
+//   - picture search answers from an engine that is set up, and an engine that is not says so in a 503;
+//   - the 404 ahead of the run never stands in for what the run would do itself: a run token acting for a person whose
+//     own key answers (Codes C3) gets that answer, and a retry with the same Idempotency-Key gets the stored answer
+//     after the provider's key was withdrawn in between.
 const assert = require('assert');
 const http = require('http');
 const { boot, request, token, suite, ALL } = require('./helpers');
@@ -18,9 +21,11 @@ const { createKeys } = require('../server/platform/keys');
 const t = suite('exchange-list-honest');
 const service = token('live', ALL);
 const ALICE = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPX';
+const BOB = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPY';
 const LIVE_ID = 'acme/live@r1';
 const KEYLESS_ID = 'anthropic/claude-x@r1';
 const ANTHROPIC = { 'anthropic-version': '2023-06-01' };
+const PAID_KEY = 'p'.repeat(24);   // the paid provider's key in the environment (a test value)
 const sample = (id) => require('./fixtures/search/' + id + '.json').response;
 
 const upstream = { calls: 0, url: null };
@@ -32,6 +37,8 @@ const server = http.createServer((req, res) => {
         let body = {};
         try { body = JSON.parse(raw || '{}'); } catch { body = {}; }
         res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (String(req.url).endsWith('/messages')) return res.end(JSON.stringify({ id: 'msg_up', type: 'message', role: 'assistant', model: body.model,
+            content: [{ type: 'text', text: 'Hello' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 1 } }));
         res.end(JSON.stringify({ id: 'chatcmpl-up', object: 'chat.completion', model: body.model,
             choices: [{ index: 0, message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 1 } }));
     });
@@ -45,6 +52,16 @@ const searchFetch = async (url) => {
     return id ? new Response(JSON.stringify(sample(id)), { status: 200 }) : new Response('{}', { status: 500 });
 };
 
+// A person's own provider keys (Bob's): an OpenAI-format answer and an Anthropic one.
+const ownKey = { calls: 0 };
+const credentialFetch = async (url) => {
+    const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (String(url).endsWith('/models')) return json({ data: [{ id: 'claude-plain' }] });
+    ownKey.calls++;
+    if (String(url).endsWith('/messages')) return json({ id: 'msg_own', type: 'message', role: 'assistant', model: 'claude-plain', content: [{ type: 'text', text: 'from your own key' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } });
+    return json({ model: 'claude-plain', choices: [{ message: { role: 'assistant', content: 'from your own key' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } });
+};
+
 let h;
 let keys;
 const chat = (model, extra = {}, tok = service) => request(h.base, 'POST', '/v1/chat/completions', { tok, body: { model, messages: [{ role: 'user', content: 'hi' }], ...extra } });
@@ -52,7 +69,7 @@ const oneSentence = (message) => typeof message === 'string' && !/[{}]/.test(mes
 
 t.test('boot: one provider that answers, one active and resold with no key (like anthropic on 12-28)', async () => {
     await listening;
-    h = await boot({ env: { AI_MODEL_CATALOG: '1', AI_STUB_FALLBACK: 'false', AI_CREDENTIALS_KEY: 'ef'.repeat(32) }, searchFetch });
+    h = await boot({ env: { AI_MODEL_CATALOG: '1', AI_STUB_FALLBACK: 'false', AI_CREDENTIALS_KEY: 'ef'.repeat(32), TEST_PAID_API_KEY: PAID_KEY }, searchFetch, credentialFetch });
     keys = createKeys({ db: h.db });
     const mk = (path, body) => request(h.base, 'POST', path, { tok: service, body });
     assert.strictEqual((await mk('/api/v1/providers', { key: 'live', kind: 'openai', base_url: upstream.url, auth_mode: 'none', capabilities: ['chat', 'complete'], default_model: 'live-1', provider_access: 'OWN_DEPLOYMENT' })).status, 201);
@@ -63,6 +80,11 @@ t.test('boot: one provider that answers, one active and resold with no key (like
     assert.strictEqual((await model('live', 'live-1', { org: 'acme', model: 'live', revision: 'r1' })).status, 201);
     assert.strictEqual((await model('keyless', 'claude-x', { org: 'anthropic', model: 'claude-x', revision: 'r1' })).status, 201);
     assert.strictEqual((await model('keyless', 'claude-plain', {})).status, 201);
+    // A provider whose key the owner may withdraw (the idempotent retry below).
+    assert.strictEqual((await mk('/api/v1/providers', { key: 'paid', kind: 'openai', base_url: upstream.url, auth_mode: 'bearer', secret_ref: 'env:TEST_PAID_API_KEY', capabilities: ['chat', 'complete'], default_model: 'paid-1', provider_access: 'OWN_DEPLOYMENT' })).status, 201);
+    assert.strictEqual((await model('paid', 'paid-1', { org: 'acme', model: 'paid', revision: 'r1' })).status, 201);
+    assert.strictEqual((await mk('/api/v1/providers', { key: 'paidm', kind: 'anthropic', base_url: upstream.url.replace(/\/v1$/, ''), auth_mode: 'bearer', secret_ref: 'env:TEST_PAID_API_KEY', capabilities: ['chat', 'messages'], default_model: 'paidm-1', provider_access: 'OWN_DEPLOYMENT' })).status, 201);
+    assert.strictEqual((await model('paidm', 'paidm-1', { org: 'acme', model: 'paidm', revision: 'r1' })).status, 201);
 });
 
 t.test('GET /v1/models lists what answers first, and ?available=1 lists only that', async () => {
@@ -153,6 +175,58 @@ t.test('picture search answers from an engine that is set up; one that is not sa
     const named = await request(h.base, 'POST', '/v1/search/images', { tok: key.secret, body: { q: 'cat', engine: 'searchapi-images' } });
     assert.strictEqual(named.status, 503, named.text);
     assert.match(JSON.stringify(named.body), /searchapi-images is not set up here: it has no key/);
+});
+
+t.test('a run token acting for a person whose own key answers gets that answer, not the 404 ahead of the run', async () => {
+    const bob = token('bob', ALL, { sub: BOB, actorType: 'user' });
+    for (const provider of ['openai', 'anthropic']) {
+        let r = await request(h.base, 'PUT', `/api/v1/me/credentials/${provider}`, { tok: bob, body: { provider, key: `sk-test-own-${provider}-0123456789`, models: { chat: 'claude-plain' } } });
+        assert.strictEqual(r.status, 200, r.text);
+        r = await request(h.base, 'PUT', '/api/v1/me/key-apps/codes', { tok: bob, body: { provider } });
+        assert.strictEqual(r.status, 200, r.text);
+    }
+    // Codes C3: the person is the token's on_behalf_of claim, not a body field.
+    const runToken = token('codes', ALL, { extra: { on_behalf_of: BOB } });
+    const before = ownKey.calls;
+    const res = await chat('claude-plain', {}, runToken);
+    assert.strictEqual(res.status, 200, `the run tries Bob's own key first, as on main: ${res.text}`);
+    assert.strictEqual(res.body.choices[0].message.content, 'from your own key');
+    const msg = await request(h.base, 'POST', '/v1/messages', { tok: runToken, headers: ANTHROPIC, body: { model: 'claude-plain', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] } });
+    assert.strictEqual(msg.status, 200, msg.text);
+    assert.strictEqual(msg.body.content[0].text, 'from your own key');
+    assert.strictEqual(ownKey.calls, before + 2);
+    // Somebody with no keys of their own still gets the 404 before any run.
+    const nobody = await chat('claude-plain', {}, token('codes', ALL, { extra: { on_behalf_of: ALICE } }));
+    assert.deepStrictEqual([nobody.status, nobody.body.error && nobody.body.error.code], [404, 'model_not_found'], nobody.text);
+});
+
+t.test('a retry with the same Idempotency-Key gets the stored answer after the provider\'s key was withdrawn', async () => {
+    const PAID = 'acme/paid@r1';
+    const send = (key) => request(h.base, 'POST', '/v1/chat/completions', { tok: service, headers: { 'Idempotency-Key': key }, body: { model: PAID, messages: [{ role: 'user', content: 'hi' }] } });
+    const sendMessage = (key) => request(h.base, 'POST', '/v1/messages', { tok: service, headers: { ...ANTHROPIC, 'Idempotency-Key': key }, body: { model: 'acme/paidm@r1', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] } });
+    try {
+        const first = await send('exchange-list-honest-retry-1');
+        assert.strictEqual(first.status, 200, first.text);
+        const firstMessage = await sendMessage('exchange-list-honest-retry-m1');
+        assert.strictEqual(firstMessage.status, 200, firstMessage.text);
+        // The client timed out; meanwhile the owner withdrew the provider's key. The run it made answered and was charged.
+        delete h.env.TEST_PAID_API_KEY;
+        const calls = upstream.calls;
+        const again = await send('exchange-list-honest-retry-1');
+        assert.strictEqual(again.status, 200, `the retry replays its run: ${again.text}`);
+        assert.strictEqual(again.body.id, first.body.id, 'the same run');
+        const againMessage = await sendMessage('exchange-list-honest-retry-m1');
+        assert.strictEqual(againMessage.status, 200, `the /v1/messages retry replays its run: ${againMessage.text}`);
+        assert.strictEqual(againMessage.body.id, firstMessage.body.id, 'the same message');
+        assert.strictEqual(upstream.calls, calls, 'no provider was called again');
+        // A new request (another key) is the 404: the model cannot answer now.
+        const fresh = await send('exchange-list-honest-retry-2');
+        assert.deepStrictEqual([fresh.status, fresh.body.error && fresh.body.error.code], [404, 'model_not_found'], fresh.text);
+        const freshMessage = await sendMessage('exchange-list-honest-retry-m2');
+        assert.deepStrictEqual([freshMessage.status, freshMessage.body.error && freshMessage.body.error.code], [404, 'model_not_found'], freshMessage.text);
+    } finally {
+        h.env.TEST_PAID_API_KEY = PAID_KEY;
+    }
 });
 
 t.test('stop', async () => {

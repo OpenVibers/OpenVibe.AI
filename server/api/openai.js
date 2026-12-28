@@ -258,8 +258,8 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         if (personKey.credential) body = { ...body, credential: personKey.credential };
         const own = b.x_openvibe && typeof b.x_openvibe === 'object' ? b.x_openvibe.provider : undefined;
         if (own !== undefined) body = { ...body, project_provider: own };
-        // A model no offer here can answer is a 404 before the run (and a stream) starts; a person's own key or provider decides for itself.
-        if (catalogOn && input.model && !body.credential && own === undefined && !(await models.ownKeysMayAnswer({ credentials, req, body }))) {
+        // A model no offer here can answer is a 404 before the run (and a stream) starts; a person's own key or provider, and a replay, decide for themselves.
+        if (catalogOn && input.model && !body.credential && own === undefined && !(await models.runDecides({ credentials, db, req, body }))) {
             const refused = await models.refusalOf({ registry, model: input.model, env });
             if (refused) return models.sendModelNotFound(res, 'openai', { model: input.model, ...refused });
         }
