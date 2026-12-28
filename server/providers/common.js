@@ -234,22 +234,34 @@ function unreachable(err, what = 'connection failed', secrets = []) {
     return e;
 }
 
-async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, secrets = [] } = {}) {
+async function postJson(url, headers, body, { signal, timeoutMs = 30000, fetchImpl = globalThis.fetch, secrets = [], physical = null } = {}) {
     const hidden = [...secretsOf(headers), ...secretList(secrets)];
-    let res;
+    const bytes = JSON.stringify(body);
+    // The guarded caller owns a ticket for this exact body, never for a logical adapter invocation.
+    // No redirects: one admission cannot authorize a second request to another endpoint.
+    const ticket = physical ? await physical.before(body, { signal }) : null;
+    let res, j, err, text;
     try {
-        res = await fetchImpl(url, { method: 'POST', headers: { 'User-Agent': AGENT, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body), signal: deadline(signal, timeoutMs) });
-    } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || unreachable(err, undefined, hidden);
+        try {
+            res = await fetchImpl(url, { method: 'POST', headers: { 'User-Agent': AGENT, 'Content-Type': 'application/json', ...headers }, body: bytes,
+                signal: deadline(signal, timeoutMs), ...(physical ? { redirect: 'error' } : {}) });
+        } catch (e) {
+            throw describeAbort(e, signal, timeoutMs) || unreachable(e, undefined, hidden);
+        }
+        try { text = await res.text(); } catch (e) {
+            throw describeAbort(e, signal, timeoutMs) || unreachable(e, 'read failed', hidden);
+        }
+        // The raw answer is parsed even on a refusal: the physical ledger reads its usage counters (numbers only).
+        // What leaves this function is main's sanitized, typed upstreamError, never the raw body.
+        try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
+        if (!res.ok) throw upstreamError(res.status, text, hidden);
+        return j;
+    } catch (e) {
+        err = e;
+        throw e;
+    } finally {
+        if (physical) await physical.after(ticket, { response: res, payload: j, error: err });
     }
-    let text;
-    try { text = await res.text(); } catch (err) {
-        throw describeAbort(err, signal, timeoutMs) || unreachable(err, 'read failed', hidden);
-    }
-    if (!res.ok) throw upstreamError(res.status, text, hidden);
-    let j = {};
-    try { j = text ? JSON.parse(text) : {}; } catch { j = { raw: text }; }
-    return j;
 }
 
 /**
@@ -412,9 +424,15 @@ function estimateUsage(req, text) {
 }
 
 function sleep(ms, signal) {
+    // Lifecycle reference: vercel/ai (Apache-2.0), 8956ca55ed9c31b4b7680621a10ad0269f9629b1,
+    // provider-utils/delay.ts: cancellation before the wait and cleanup on both ways out.
     return new Promise((resolve, reject) => {
-        const t = setTimeout(resolve, ms);
-        if (signal) signal.addEventListener('abort', () => { clearTimeout(t); reject(new ProviderError('cancelled', { code: 'provider.cancelled' })); }, { once: true });
+        const cancelled = () => new ProviderError('cancelled', { code: 'provider.cancelled' });
+        if (signal && signal.aborted) { reject(cancelled()); return; }
+        const cleanup = () => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); };
+        const onAbort = () => { cleanup(); reject(cancelled()); };
+        const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
     });
 }
 

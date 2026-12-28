@@ -155,10 +155,18 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         next();
     };
 
-    r.post('/v1/chat/completions', asOpenAiErrors, allow, async (req, res) => {
+    const complete = async (req, res, strictCost) => {
+        if (strictCost && !config.physicalAttemptCap?.enabled) {
+            res.setHeader('Cache-Control', 'no-store');
+            return openaiError(res, 503, 'capped physical attempts are not enabled', 'billing.physical_disabled');
+        }
         let b = req.body && typeof req.body === 'object' ? req.body : {};
         if (db && req.principal.kind === 'user') {
             try { b = await require('../exchange/compat-presets').createCompatPresets(db).expand(req.principal.subject.id, b, 'openai'); } catch (err) { return res.status(err.status || 400).json({ error: { message: err.message, code: err.code } }); }
+        }
+        if (strictCost && (b.max_cost_usd == null || b.stream === true || b.files != null || b.output_file != null || (b.advisor != null && b.advisor !== false) ||
+            (Array.isArray(b.messages) && b.messages.some(m => Array.isArray(m?.content) && m.content.some(part => part?.type !== 'text'))))) {
+            return openaiError(res, 400, 'capped completions require max_cost_usd and non-streaming text without file processing or an advisor', 'input.invalid');
         }
         if (!Array.isArray(b.messages) || !b.messages.length) return openaiError(res, 400, 'messages must be a non-empty array', 'input.invalid');
         if (b.n != null && Number(b.n) !== 1) return openaiError(res, 400, 'n must be 1', 'input.invalid');
@@ -254,7 +262,7 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         // delta the upstream sends goes out as it arrives. A delta that came before the stream opened waits for it.
         const live = b.stream === true ? createLiveStream(res) : null;
         try {
-            const created = await runs.create(body, req.principal, { trace: req.ov && req.ov.traceId, requestId: req.ov && req.ov.requestId, abuse: req.abuse,
+            const created = await runs.create(body, req.principal, { trace: req.ov && req.ov.traceId, requestId: req.ov && req.ov.requestId, abuse: req.abuse, ...(strictCost ? { strictCost: true } : {}),
                 ...(live ? { onDelta: live.delta } : {}),
                 ...(live && config.modelCatalog && config.modelCatalog.enabled ? { onRoute: (info) => live.route(info) } : {}) });
             res.locals.inferenceAdmitted = true;
@@ -270,6 +278,11 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
             if (err && err.extra && err.extra.receipt_id && !res.headersSent) res.setHeader('x-openvibe-receipt-id', err.extra.receipt_id);
             return openaiError(res, status, err && (err.detail || err.message), err && err.code);
         }
+        if (strictCost) {
+            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('X-OpenVibe-Run-Id', run.id);
+            if (run.explain?.physical_cost) res.setHeader('X-OpenVibe-Physical-Cost', JSON.stringify(run.explain.physical_cost));
+        }
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);
         if (live && (run.status === 'failed' || run.status === 'cancelled' || !run.output || !Array.isArray(run.output.choices))) {
             const code = (run.error && run.error.code) || (['failed', 'cancelled'].includes(run.status) ? 'run.failed' : 'run.timeout');
@@ -277,7 +290,7 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         }
         if (run.status === 'failed' || run.status === 'cancelled') {
             const code = (run.error && run.error.code) || 'run.failed';
-            const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) ? 429
+            const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' || code === 'billing.physical_cap' || code === 'billing.physical_rate_unavailable' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) ? 429
                 : code === 'project_secret.refused' ? 403 : code === 'credential.endpoint_refused' ? 422
                 : code === 'policy.adult_required' || code === 'policy.uncensored_refused' || code === 'policy.floor_refused' ? 403
                 : code === 'policy.uncensored_needs_person' ? 400
@@ -303,6 +316,7 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
             run_id: run.id, provider: run.provenance && run.provenance.provider,
             fallback_used: Boolean(run.provenance && run.provenance.fallback_used), cost_usd: run.usage.cost_usd,
             synthetic: Boolean(run.synthetic),
+            ...(strictCost && run.explain?.physical_cost ? { physical_cost: run.explain.physical_cost } : {}),
             ...(community ? { community } : {}),
             ...(run.output.label ? { policy: run.output.policy || 'uncensored', label: run.output.label } : {}),
             privacy: receipt && receipt.privacy ? receipt.privacy.label : null,
@@ -336,7 +350,9 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
             return live.done();
         }
         return res.status(200).json({ id, object: 'chat.completion', created, model, choices: run.output.choices, usage, system_fingerprint: run.output.system_fingerprint || null, x_openvibe: disclosure ? { ...x, ...disclosure } : x });
-    });
+    };
+    r.post('/v1/chat/completions', asOpenAiErrors, allow, (req, res) => complete(req, res, false));
+    r.post('/v1/chat/completions/capped', asOpenAiErrors, allow, (req, res) => complete(req, res, true));
 
     // The model list a client asks for first. With AI_MODEL_CATALOG on it is the registry's real models plus the
     // dynamic aliases (ai.model@1 shape); with it off, the legacy single `openvibe` model. An Anthropic client (one

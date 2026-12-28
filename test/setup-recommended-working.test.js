@@ -168,7 +168,7 @@ t.test('a circuit read that fails keeps every route: unknown health is not a wor
             VALUES ('deepseek', 'deepseek-flash', 'open', 'balance', 3, ?, ?, 0, ?, 'insufficient balance')`).run(Date.now(), Date.now() + 3600000, sha256('r305-deepseek-key-0005'));
 
         const prepare = h.db.prepare.bind(h.db);
-        h.db.prepare = (sql) => (/^SELECT provider_key, model_key, state, key_stamp, failure_class, last_error FROM provider_circuits$/.test(String(sql).trim())
+        h.db.prepare = (sql) => (/^SELECT provider_key, model_key, state, key_stamp, failure_class, last_error, last_success_at FROM provider_circuits$/.test(String(sql).trim())
             ? { all: async () => { throw new Error('canceling statement due to statement timeout'); } }
             : prepare(sql));
         let r;
@@ -181,6 +181,7 @@ t.test('a circuit read that fails keeps every route: unknown health is not a wor
         }
         const chat = view.steps.find((s) => s.id === 'chat');
         assert.deepStrictEqual([chat.recommended.configured, chat.recommended.failing, chat.recommended.working], [true, null, false], 'unknown, not working');
+        assert.strictEqual(chat.recommended.last_success_at, null, 'an unreadable circuit is not evidence of an answer');
         assert.strictEqual(r.status, 200, r.text);
         const applied = r.body.applied.find((x) => x.step === 'chat');
         assert.deepStrictEqual([applied.ok, applied.kept, applied.reason], [false, true, 'health_unknown'], JSON.stringify(applied));

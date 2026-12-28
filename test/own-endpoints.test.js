@@ -980,6 +980,46 @@ t.test('stopped while the GPU is being rented: the new rent is given back and th
     } finally { if (gate) gate.release(); await h.stop(); await billing.close(); }
 });
 
+// Account deletion (server/account-data.js): a person who rents their own GPU deletes their account. The erase is
+// confirmed, the row keeps no trace of who rented it, and the next pass gives the GPU back as the service and settles
+// the hold for the seconds it ran.
+t.test('a person who rents their own GPU deletes their account: the deletion completes, the rent is given back and settles', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    try {
+        await setGpus(h, { cap: '50000000000' });
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        assert.strictEqual(created.status, 201, created.text);
+        const id = created.body.endpoint.id;
+        await h.ownEndpoints.tick();
+        now += 60_000;
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, id)).status, 'running');
+
+        now += 60_000;
+        const accountData = require('../server/account-data').create({ db: h.db, log: { info() {}, warn() {}, error() {} } });
+        const { erased, retained } = await accountData.erase([PERSON]);
+        assert.strictEqual(erased.own_endpoints, 1, JSON.stringify({ erased, retained }));
+        const row = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(id);
+        assert.deepStrictEqual([row.subject, row.status, row.display_name, row.url], [null, 'stopping', 'deleted endpoint', null]);
+        assert.deepStrictEqual(await h.ownEndpoints.list(PERSON), [], 'nothing is listed under the erased account');
+
+        await h.ownEndpoints.tick();
+        assert.deepStrictEqual(await liveRents(h, id), [], 'no GPU runs for the erased account');
+        assert.strictEqual(m.api.calls.destroy.length, 1, 'the rent was given back');
+        const done = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(id);
+        assert.strictEqual(done.status, 'stopped');
+        assert.ok(done.billing_settled_at, 'the hold settled');
+        const settled = [...billing.settlements.values()];
+        assert.strictEqual(settled.length, 1);
+        assert.strictEqual(settled[0].charge_nano_usd, String(done.charged_nano), 'the seconds it ran are paid');
+        assert.strictEqual(billing.held, 0n, 'nothing is left held');
+        const actors = (await h.db.prepare("SELECT actor FROM audit_log WHERE action = 'gpu.instance.destroy' AND target_id = ?").all(done.instance_id)).map((r) => r.actor);
+        assert.deepStrictEqual(actors, ['service:ai'], 'the service gives the rent back, never a person without an id');
+    } finally { await h.stop(); await billing.close(); }
+});
+
 t.test('stopped while the offer is searched: no hold, no rent, and it is stopped', async () => {
     const billing = await fakeBilling();
     const m = marketplace(billing);

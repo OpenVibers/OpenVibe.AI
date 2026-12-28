@@ -54,6 +54,7 @@ const { createStabilityProvider } = require('./stability');
 const { createDeepgramProvider } = require('./deepgram');
 const { createVoyageProvider } = require('./voyage');
 const rates = require('./rate-cards');
+const { tariffFor } = require('../budget/physical-attempts');
 const tiers = require('./tiers');
 const traits = require('./traits');
 const latency = require('../latency');
@@ -80,6 +81,10 @@ function firstAnswerCut(ms, outer, stillCut = null) {
 }
 /** How an attempt ends without the provider ever saying what it billed. */
 const LOST = new Set(['provider.timeout', 'provider.unreachable', 'provider.stream_broken', 'provider.cancelled']);
+/** A capped physical attempt's ledger refusals: these end the run, those skip to the next offer (server/budget/physical-attempts.js). */
+const PHYSICAL_STOP = new Set(['billing.physical_meter_overrun', 'billing.physical_settlement_pending', 'billing.physical_unavailable', 'billing.charge_unknown']);
+const PHYSICAL_SKIP = new Set(['billing.physical_cap', 'billing.physical_rate_unavailable', 'billing.insufficient_funds', 'billing.payer_required']);
+const PHYSICAL_BILLING = new Set([...PHYSICAL_STOP, ...PHYSICAL_SKIP]);
 const { detectTask, capabilitiesOf, hardNeeds, rank, reasonFor, workKind, leadingText, preferredTarget, preferMatches } = require('./task');
 const modelCatalog = require('./model-catalog');
 const { createWarmCache } = require('./warm-cache');
@@ -618,6 +623,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         }
     }
 
+    // The fingerprint of the key each adapter was built with (the same SHA-256 as stampFor), kept beside the adapter
+    // rather than on it: a call's outcome is evidence for the key that sent it, not for one saved while it waited.
+    const sentStamps = new WeakMap();
     async function adapter(key) {
         const p = await registry.getProvider(key);
         if (!p) return null;
@@ -633,6 +641,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const hit = cache.get(key);
         if (hit && hit.stamp === stamp && hit.usesCredential(apiKey)) return { record, adapter: hit.adapter };
         const a = build(record, apiKey);
+        sentStamps.set(a, p.auth_mode !== 'none' && apiKey ? sha256(apiKey) : null);
         cache.set(key, { stamp, adapter: a, usesCredential: (value) => value === apiKey });
         return { record, adapter: a };
     }
@@ -648,17 +657,26 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
           exhausted_at = excluded.exhausted_at, last_error = excluded.last_error, last_success_at = excluded.last_success_at, last_failure_at = excluded.last_failure_at`);
     const getCircuit = db.prepare('SELECT * FROM provider_circuits WHERE provider_key = ? AND model_key = ?');
     const listCircuits = db.prepare('SELECT * FROM provider_circuits WHERE provider_key = ? ORDER BY model_key');
+    // A row is written only for the key it names: never over another key's row, never beside one (Setup and the reset
+    // read a provider's rows as one key's), and only while provider_key_current names that key (claimCurrentKey), in
+    // the same statement: an outcome of a key replaced while it waited (a late answer, a slow write) does not land on
+    // the new key's rows, even in the same millisecond. → changes 0 when it did not land.
     // Two requests that fail together may both read the circuit closed: the later write must not clear the claim the
     // earlier one made on the same open circuit (announceOnce), or the owner hears it twice.
     const putCircuit = db.prepare(`INSERT INTO provider_circuits
             (provider_key, model_key, state, failure_class, consecutive_failures, opened_at, retry_at, backoff_ms, key_stamp, last_error, last_success_at, last_failure_at, notified_at)
-        VALUES (@provider_key, @model_key, @state, @failure_class, @consecutive_failures, @opened_at, @retry_at, @backoff_ms, @key_stamp, @last_error, @last_success_at, @last_failure_at, @notified_at)
+        SELECT CAST(@provider_key AS text), CAST(@model_key AS text), CAST(@state AS text), CAST(@failure_class AS text), CAST(@consecutive_failures AS bigint),
+            CAST(@opened_at AS bigint), CAST(@retry_at AS bigint), CAST(@backoff_ms AS bigint), CAST(@key_stamp AS text), CAST(@last_error AS text),
+            CAST(@last_success_at AS bigint), CAST(@last_failure_at AS bigint), CAST(@notified_at AS bigint)
+        WHERE NOT EXISTS (SELECT 1 FROM provider_circuits other WHERE other.provider_key = CAST(@provider_key AS text) AND NULLIF(other.key_stamp, '') IS DISTINCT FROM CAST(@key_stamp AS text))
+            AND EXISTS (SELECT 1 FROM provider_key_current cur WHERE cur.provider_key = CAST(@provider_key AS text) AND NULLIF(cur.key_stamp, '') IS NOT DISTINCT FROM CAST(@key_stamp AS text))
         ON CONFLICT(provider_key, model_key) DO UPDATE SET
             state = excluded.state, failure_class = excluded.failure_class, consecutive_failures = excluded.consecutive_failures,
             opened_at = excluded.opened_at, retry_at = excluded.retry_at, backoff_ms = excluded.backoff_ms, key_stamp = excluded.key_stamp,
             last_error = excluded.last_error, last_success_at = excluded.last_success_at, last_failure_at = excluded.last_failure_at,
             notified_at = CASE WHEN excluded.notified_at IS NULL AND excluded.state = 'open' AND provider_circuits.state = 'open'
-                AND provider_circuits.failure_class = excluded.failure_class AND excluded.failure_class IN ('balance', 'auth') THEN provider_circuits.notified_at ELSE excluded.notified_at END`);
+                AND provider_circuits.failure_class = excluded.failure_class AND excluded.failure_class IN ('balance', 'auth') THEN provider_circuits.notified_at ELSE excluded.notified_at END
+        WHERE NULLIF(provider_circuits.key_stamp, '') IS NOT DISTINCT FROM excluded.key_stamp`);
     const putFailureCount = db.prepare(`INSERT INTO provider_failure_counts (provider_key, failure_class, count, updated_at)
         VALUES (@provider_key, @failure_class, 1, @updated_at)
         ON CONFLICT(provider_key, failure_class) DO UPDATE SET count = provider_failure_counts.count + excluded.count, updated_at = excluded.updated_at`);
@@ -672,6 +690,24 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
     async function keyStamp(key) { return stampFor(await registry.getProvider(key)); }
 
+    // The key an outcome may write for (migrations/0131). claimCurrentKey names `stamp` there, then reads the key again:
+    // when it moved meanwhile the claim is taken back (only if no one has written since) and the outcome is the
+    // replaced key's. Every circuit write, reset and alert checks this row in its own statement, so a check that
+    // passed before a rotation cannot carry an old key's outcome onto the new key's rows afterwards.
+    const putCurrentKey = db.prepare(`INSERT INTO provider_key_current (provider_key, key_stamp) VALUES (@key, CAST(@stamp AS text))
+        ON CONFLICT (provider_key) DO UPDATE SET key_stamp = excluded.key_stamp WHERE provider_key_current.key_stamp IS DISTINCT FROM excluded.key_stamp`);
+    const undoCurrentKey = db.prepare(`UPDATE provider_key_current SET key_stamp = CAST(@now AS text)
+        WHERE provider_key = @key AND key_stamp IS NOT DISTINCT FROM CAST(@mine AS text)`);
+    /** → whether `stamp` is the provider's key now, recorded as such for the guarded writes. */
+    async function claimCurrentKey(key, stamp) {
+        const mine = stamp || null;
+        await putCurrentKey.run({ key, stamp: mine });
+        const now = (await keyStamp(key)) || null;
+        if (now === mine) return true;
+        await undoCurrentKey.run({ key, mine, now });
+        return false;
+    }
+
     /**
      * A key change closes every circuit on its provider: a new key may answer where the old one was
      * refused. The provider record's secret_ref alone is not enough (an env value can change under the
@@ -681,12 +717,31 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const rows = await listCircuits.all(key);
         return rows.length > 0 && !rows.every((r) => (r.key_stamp || null) === (stamp || null));
     }
-    async function resetForNewKey(key, stamp) {
+    /**
+     * Clears the rows of every other key, only while provider_key_current names `stamp` (in the same statement): a
+     * caller still holding a key that was replaced meanwhile deletes nothing, whatever the rows' times. `claim` names
+     * `stamp` there first (health: a reading not tied to an outcome that has claimed it). → whether any row went.
+     */
+    async function resetForNewKey(key, stamp, { claim = false } = {}) {
         if (!(await keyChanged(key, stamp))) return false;
-        await db.prepare('DELETE FROM provider_circuits WHERE provider_key = ?').run(key);
+        if (claim && !(await claimCurrentKey(key, stamp))) return false;
+        const gone = await db.prepare(`DELETE FROM provider_circuits WHERE provider_key = @key
+            AND NULLIF(key_stamp, '') IS DISTINCT FROM CAST(@stamp AS text)
+            AND EXISTS (SELECT 1 FROM provider_key_current cur WHERE cur.provider_key = @key AND NULLIF(cur.key_stamp, '') IS NOT DISTINCT FROM CAST(@stamp AS text))`)
+            .run({ key, stamp: stamp || null });
+        if (!gone || !gone.changes) return false;
         await db.prepare('DELETE FROM provider_health WHERE provider_key = ?').run(key);
+        if ((await listCircuits.all(key)).length) await syncProviderHealth(key);
         await registry.audit('system', 'provider.circuit_reset', 'provider', key, { metadata: { reason: 'the provider key changed' } });
         return true;
+    }
+    /** putCircuit, once more after the old key's rows are reset when they blocked it; → whether the row landed. */
+    async function putOwnCircuit(row) {
+        const first = await putCircuit.run(row);
+        if (first && first.changes) return true;
+        if (!(await resetForNewKey(row.provider_key, row.key_stamp))) return false;
+        const again = await putCircuit.run(row);
+        return Boolean(again && again.changes);
     }
 
     const CLOSED = Object.freeze({ state: 'closed', consecutive_failures: 0, opened_at: null, retry_at: null, backoff_ms: 0, failure_class: null, last_error: null, last_success_at: null, last_failure_at: null, notified_at: null });
@@ -773,7 +828,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     ? { ...CLOSED, provider_key: key, model_key: String(model || ''), status: 'up', status_reason: null, status_since: null }
                     : { ...CLOSED, provider_key: key, status: 'up', status_reason: null, status_since: null, circuits: [] };
             }
-        } else await resetForNewKey(key, current);
+        } else await resetForNewKey(key, current, { claim: true });
         if (model !== undefined) {
             const row = await getCircuit.get(key, String(model || ''));
             if (row) {
@@ -811,8 +866,26 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return legacy ? legacyView(legacy) : { ...CLOSED, provider_key: key, status: 'up', status_reason: null, status_since: null, circuits: [] };
     }
 
-    async function recordSuccess(key, model = '', { stamp, sentAt = null } = {}) {
+    /**
+     * Whether a call sent with the key `sent` (its adapter's stamp) finished after another key replaced it. Such an
+     * outcome says nothing about the key in use now, so it must not be written as that key's circuit or evidence.
+     * → { stale, current }; `sent` undefined (no adapter stamp) keeps the old reading of the key at completion. A
+     * fresh outcome claims `current` (claimCurrentKey): a key that moves after this is caught by the guarded writes.
+     */
+    async function sentWithReplacedKey(key, sent, stamp) {
+        const current = stamp !== undefined ? stamp : await keyStamp(key);
+        if (sent !== undefined && (sent || null) !== (current || null)) return { stale: true, current };
+        return { stale: !(await claimCurrentKey(key, current)), current };
+    }
+
+    async function recordSuccess(key, model = '', { stamp, sentAt = null, sentStamp } = {}) {
         const modelKey = String(model || '');
+        // An answer to a call sent with a key that has since been replaced is not the current key's answer: no circuit
+        // is closed and no last_success_at is written for it (Setup reports it per key, server/api/setup.js). A key
+        // replaced after this check is kept off the new key's rows by the provider_key_current guard of every write.
+        const late = await sentWithReplacedKey(key, sentStamp, stamp);
+        if (late.stale) { countAnswer(key, modelKey, false); slowOffers.answered(key, modelKey); return; }
+        const current = late.current;
         const row = await getCircuit.get(key, modelKey);
         const sent = sentAt == null ? null : Number(sentAt);
         // A call sent before the provider said the account cannot pay (or its usage limit) answered late: it says nothing
@@ -823,13 +896,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         }
         const wasOpen = row && row.state && row.state !== 'closed';
         if (wasOpen) await registry.audit('system', 'provider.circuit_closed', 'provider', key, { metadata: { after_failures: Number(row.consecutive_failures) || 0, model: modelKey } });
-        const current = stamp !== undefined ? stamp : await keyStamp(key);
         const prev = row || {};
-        await putCircuit.run({
+        const landed = await putOwnCircuit({
             provider_key: key, model_key: modelKey, state: 'closed', failure_class: null, consecutive_failures: 0,
             opened_at: null, retry_at: null, backoff_ms: 0, key_stamp: current,
             last_error: prev.last_error || null, last_success_at: clock.now(), last_failure_at: prev.last_failure_at || null, notified_at: null,
         });
+        if (!landed) { countAnswer(key, modelKey, false); slowOffers.answered(key, modelKey); return; }
         // The key answered, so a usage limit it named on another of its models is over too (sent after that pause opened).
         for (const other of await listCircuits.all(key)) {
             if ((other.model_key || '') === modelKey || other.state !== 'open' || !datedLimit(other)) continue;
@@ -872,18 +945,19 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     /** Takes an offer off the routes for an hour after too many empty answers, and tells the owner once. */
     async function emptyBreak(key, modelKey, counted, current, row) {
         const now = clock.now();
-        await putCircuit.run({
+        const landed = await putOwnCircuit({
             provider_key: key, model_key: modelKey, state: 'open', failure_class: 'empty',
             consecutive_failures: (Number(row && row.consecutive_failures) || 0), opened_at: now, retry_at: now + EMPTY_OFF_MS,
             backoff_ms: EMPTY_OFF_MS, key_stamp: current,
             last_error: `empty on ${counted.empty} of ${counted.answers} answers in 15 minutes`,
             last_success_at: row && row.last_success_at != null ? Number(row.last_success_at) : null, last_failure_at: now, notified_at: null,
         });
+        if (!landed) return { opened: false, stale_key: true };
         await registry.audit('system', 'provider.circuit_opened', 'provider', key, {
             metadata: { failure_class: 'empty', model: modelKey, answers: counted.answers, empty: counted.empty },
         });
         await syncProviderHealth(key);
-        await announceOnce(key, modelKey, 'empty', now, counted);
+        await announceOnce(key, modelKey, 'empty', now, counted, null, current);
         return { opened: true, state: 'open', opened_at: now, retry_at: now + EMPTY_OFF_MS, backoff_ms: EMPTY_OFF_MS };
     }
 
@@ -892,7 +966,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * and a run of transient failures touch the circuit. rate_limit and request failures move this
      * request on without taking the offer away from anyone else.
      */
-    async function recordFailure(key, model = '', err, { stamp } = {}) {
+    async function recordFailure(key, model = '', err, { stamp, sentStamp } = {}) {
         const failure = classifyFailure(err);
         if (!failure) return null;
         const now = clock.now();
@@ -902,15 +976,19 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // Our own policy refusing an answer is not the provider failing: it produced one.
         const counts = err && err.code !== 'policy.floor_refused';
         if (counts) await putFailureCount.run({ provider_key: key, failure_class: failure.class, updated_at: now });
+        // The twin of recordSuccess: a failure of a key that was replaced while the call waited opens, closes or retires
+        // nothing on the key in use now (it would mark the new key failing in Setup and pause it for every caller).
+        const late = await sentWithReplacedKey(key, sentStamp, stamp);
+        if (late.stale) return { ...failure, opened: false, stale_key: true };
+        stamp = late.current;
         // An empty answer is a 'request' failure (it moves this request on); it also counts toward the empty-answer
         // breaker, which may take the offer off the routes for an hour.
         if (err && err.code === 'provider.empty') {
             const counted = countAnswer(key, String(model || ''), true);
             if (counted) {
-                const current = stamp !== undefined ? stamp : await keyStamp(key);
-                await resetForNewKey(key, current);
+                await resetForNewKey(key, stamp);
                 const row = await getCircuit.get(key, String(model || '')) || {};
-                return { ...failure, class: 'empty', ...(await emptyBreak(key, String(model || ''), counted, current, row)) };
+                return { ...failure, class: 'empty', ...(await emptyBreak(key, String(model || ''), counted, stamp, row)) };
             }
         }
         // The model is gone at this provider: switch its catalogue row off with the provider's words, so routes and the
@@ -931,7 +1009,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (!['balance', 'auth', 'transient'].includes(failure.class)) return { ...failure, opened: false };
 
         const modelKey = String(model || '');
-        const current = stamp !== undefined ? stamp : await keyStamp(key);
+        const current = stamp;
         await resetForNewKey(key, current);
         const row = await getCircuit.get(key, modelKey) || { state: 'closed' };
         const failures = (Number(row.consecutive_failures) || 0) + 1;
@@ -992,21 +1070,29 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             last_success_at: row.last_success_at == null ? null : Number(row.last_success_at),
             last_failure_at: now, notified_at: notified,
         };
-        await putCircuit.run(saved);
+        // Another key's row took this place after the check (the key was replaced meanwhile): nothing opened, no alert.
+        if (!(await putOwnCircuit(saved))) return { ...failure, opened: false, stale_key: true };
         await syncProviderHealth(key);
         if (state === 'open' && (failure.class === 'balance' || failure.class === 'auth') && !notified) {
-            await announceOnce(key, modelKey, failure.class, now, null, pausedUntil(saved, now));
+            await announceOnce(key, modelKey, failure.class, now, null, pausedUntil(saved, now), current);
         }
         return { ...failure, opened: state === 'open', state, opened_at: openedAt, retry_at: retryAt, backoff_ms: backoff };
     }
 
     /**
      * Announce an open circuit at most once: the database row is claimed before the push, so two
-     * requests that fail together cannot both send. A failed push releases the claim for a later try.
+     * requests that fail together cannot both send. A failed push releases the claim for a later try. `stamp` (the
+     * key the outcome was sent with) claims only that key's row and only while it is the current one: a refusal of a
+     * key replaced meanwhile tells the owner nothing.
      */
-    async function announceOnce(key, model, failureClass, at = clock.now(), counted = null, until = null) {
-        const claimed = await db.prepare('UPDATE provider_circuits SET notified_at = ? WHERE provider_key = ? AND model_key = ? AND notified_at IS NULL')
-            .run(at, key, String(model || ''));
+    async function announceOnce(key, model, failureClass, at = clock.now(), counted = null, until = null, stamp = undefined) {
+        const claimed = stamp === undefined
+            ? await db.prepare("UPDATE provider_circuits SET notified_at = ? WHERE provider_key = ? AND model_key = ? AND notified_at IS NULL AND state = 'open'")
+                .run(at, key, String(model || ''))
+            : await db.prepare(`UPDATE provider_circuits SET notified_at = @at WHERE provider_key = @key AND model_key = @model AND notified_at IS NULL AND state = 'open'
+                AND NULLIF(key_stamp, '') IS NOT DISTINCT FROM CAST(@stamp AS text)
+                AND EXISTS (SELECT 1 FROM provider_key_current cur WHERE cur.provider_key = @key AND NULLIF(cur.key_stamp, '') IS NOT DISTINCT FROM CAST(@stamp AS text))`)
+                .run({ at, key, model: String(model || ''), stamp: stamp || null });
         if (!claimed || !claimed.changes) return false;
         if (await alertOwner(key, model, failureClass, counted, until)) return true;
         await db.prepare('UPDATE provider_circuits SET notified_at = NULL WHERE provider_key = ? AND model_key = ? AND notified_at = ?')
@@ -2438,6 +2524,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * own keys, a task choice or community capacity would be tried before it, so such a ctx is refused.
      */
     async function execute(route, operation, req, ctx = {}) {
+        if (ctx.physicalBudget && (operation !== 'complete' || ctx.credential || ctx.communityOptIn ||
+            ctx.selfPreferences?.only_my_keys || (ctx.taskChoice && ctx.taskChoice.choice?.source !== 'openvibe'))) {
+            throw new AiError(402, 'billing.physical_rate_unavailable', 'this operation or credential has no bounded physical tariff');
+        }
         if (ctx.planOnly && (ctx.credential || ctx.taskChoice || ctx.communityOptIn
             || (Array.isArray(ctx.selfCredentials) && ctx.selfCredentials.length) || (ctx.selfSubject && ctx.selfPreferences?.only_my_keys)))
             throw new AiError(400, 'input.invalid', 'a routing plan covers the network router only: not a personal key, own keys, a task choice or community capacity');
@@ -2533,7 +2623,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         let dayLimited = null;
         // The adult tier is network supply only: a person's own provider key is not an offer marked uncensored, and
         // only such an offer may answer an uncensored request. Their key is still used for every standard request.
-        const selfList = uncensored || ctx.compatRouting || ctx.routePin ? [] : (Array.isArray(ctx.selfCredentials) ? ctx.selfCredentials : []);
+        const selfList = ctx.physicalBudget || uncensored || ctx.compatRouting || ctx.routePin ? [] : (Array.isArray(ctx.selfCredentials) ? ctx.selfCredentials : []);
         if (!uncensored && (selfList.length || (ctx.selfSubject && prefs.only_my_keys))) {
             const order = [...selfList].sort((a, b) => {
                 const rank = (x) => (x.status === 'failing' ? 2 : x.status === 'untested' ? 1 : 0);
@@ -2956,6 +3046,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const refusingHook = typeof ctx.onRoute === 'function' && ctx.onRoute.mayRefuse !== false;
         const anotherCanAnswer = async (i) => {
             if (!personWaits || attemptsMade >= maxAttempts) return false;
+            // A capped run's ledger (ctx.physicalBudget, server/budget/physical-attempts.js) is such a hook too: inside each
+            // attempt it reads the offer's tariff and reserves its bound against what is left of max_cost_usd, and a cut
+            // attempt's own reserve stays held (no usage, no release). It cannot be asked ahead, so no later offer counts.
+            if (ctx.physicalBudget) return false;
             try {
                 for (const other of list.slice(i + 1)) {
                     const next = await adapter(other.provider);
@@ -3168,13 +3262,41 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             }
             const localTicket = localClaim ? localClaim.ticket : null;
             attemptsMade += 1;
-            rateGate.take(p, model);
+            if (!ctx.physicalBudget) rateGate.take(p, model);
             // Claim the local slot and the provider's concurrency slot synchronously, before any await, so two
             // requests cannot both pass the check.
             if (local && !holdsLocal) localActive++;
             if (concurrencyCap != null) activeCalls.set(c.provider, (activeCalls.get(c.provider) || 0) + 1);
             let lastErr = null;
+            let physicalOffer = null;
             try {
+            if (ctx.physicalBudget) {
+                physicalOffer = ctx.physicalBudget.forOffer({ base, onDispatch() { rateGate.take(p, model); statFor(c.provider).calls++; }, async loadTariff() {
+                    // Re-read on every wire attempt, including an adapter's own recursive retry. The
+                    // existing adapter must still name the same endpoint/credential; never apply another
+                    // route's newer tariff to the old transport.
+                    const current = await registry.getProvider(p.key);
+                    const sameProvider = current?.status === 'active' && ['kind', 'base_url', 'auth_mode', 'secret_ref', 'provider_access', 'billing_profile']
+                        .every(field => current[field] === p[field]);
+                    const row = model && sameProvider ? await registry.getModel(p.key, model) : null;
+                    // The offer's own access, as the router read it (#1060): a gateway's model needs its own evidence.
+                    if (local || !sameProvider || row?.status !== 'active' || row.metadata?.missing_since || !modelCatalog.managedOfferAllowed(current, row, clock.now()))
+                        throw new AiError(402, 'billing.physical_rate_unavailable', 'the exact provider offer is no longer available to cap');
+                    const meta = { retail: modelCatalog.retailRate(row, current), retailFor: (m) => modelCatalog.retailRate(row, current, { maxMarkup: m }) };
+                    const retail = ctx.physicalBalance
+                        ? await ctx.physicalBalance.routeRate({ provider_access: modelCatalog.accessOf(current) }, meta)
+                        : meta.retail;
+                    const tariff = tariffFor({ provider: current, row, model, retail, useRetail: true });
+                    if (!tariff) throw new AiError(402, 'billing.physical_rate_unavailable', 'the exact offer has no complete supply and retail tariff');
+                    // Each tier scales the same base rates by a positive multiplier.
+                    const { supply, charged } = tariff.tiers.standard;
+                    const priced = [...Object.values(supply), ...Object.values(charged)].some(rate => rate !== '0');
+                    if (priced && isFreeProvider(current)) throw new AiError(402, 'billing.physical_rate_unavailable', 'this prepaid offer has no verified zero or bounded retail charge');
+                    if (priced && !ctx.physicalBalance && !ctx.physicalServiceBudgeted)
+                        throw new AiError(402, 'billing.payer_required', 'this priced offer needs a payer before dispatch');
+                    return { tariff, needsFunding: Boolean(ctx.physicalBalance) };
+                } });
+            }
             // An image generation outlasts the shared provider's chat timeout (AI_PROVIDER_TIMEOUT_MS): the route's wins. So does a
             // route that says so (options.outlast_provider_timeout: space.build writes a whole app, a minute or two). Otherwise
             // the provider's timeout stays strict, so a slow provider fails over quickly.
@@ -3295,29 +3417,35 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     earlierUsage = result.measuredUsage;
                     const earlier = await measuredRow(result.measuredUsage);
                     delete result.measuredUsage;
-                    if (ctx.logRequest) ctx.logRequest({ ...base, ...earlier, status: 'error', latency_ms: 0, error: 'cut off before any answer; asked again with more room' });
+                    if (ctx.logRequest && !physicalOffer) ctx.logRequest({ ...base, ...earlier, status: 'error', latency_ms: 0, error: 'cut off before any answer; asked again with more room' });
                 };
                 // Each request to the local model is decided here, with no await before it is sent: the first is the
                 // claim's, a retry only while the caller's budget lasts (it may have run out during the wait before it).
                 // The adapter asks the same before it sends again on its own (a Link machine, then the host's server).
-                if (localTicket) {
+                // A capped (physical) attempt is never sent to a local model (refused just below), so it sends nothing.
+                if (localTicket && !physicalOffer) {
                     if (!localShare.send(localTicket)) break;
                     callReq = { ...callReq, sendAgain: () => localShare.send(localTicket) };
                 }
                 try {
+                    if (physicalOffer && (p.kind !== 'openai' || local || a.machine))
+                        throw new AiError(402, 'billing.physical_rate_unavailable', 'this transport has no bounded physical tariff');
                     const fn = a[operation];
                     if (typeof fn !== 'function') throw new ProviderError(`${operation} not implemented`, { code: 'provider.unsupported' });
-                    statFor(c.provider).calls += p.kind === 'stub' ? 0 : 1;   // stub counts its own calls
+                    if (!physicalOffer && p.kind !== 'stub') statFor(c.provider).calls++;   // stub counts its own calls
                     // BA1: a Flex attempt for a caller that waits gets only the part of the wait it may use, so a
                     // too-slow tier gives way to the standard one in time (ctx.flexBudgetMs, server/runs.js).
                     const flexCapped = askedTier === 'flex' && Number(ctx.flexBudgetMs) > 0;
                     const attemptTimeout = flexCapped ? Math.max(1000, Math.min(timeoutMs, Number(ctx.flexBudgetMs))) : timeoutMs;
                     sent = callReq;
                     cut = firstAnswerMs ? firstAnswerCut(firstAnswerMs, ctx.signal, () => anotherCanAnswer(i)) : null;
-                    const attemptDelta = cut && onDelta ? (d) => { cut.clear(); onDelta(d); } : onDelta;
-                    const result = await fn({ ...callReq, ...(attemptDelta ? { onDelta: attemptDelta } : {}), model, signal: cut ? cut.signal : ctx.signal, timeoutMs: attemptTimeout });
+                    const delta = physicalOffer ? null : onDelta;   // a physical attempt is one unstreamed request
+                    const attemptDelta = cut && delta ? (d) => { cut.clear(); delta(d); } : delta;
+                    const result = await fn({ ...callReq, ...(attemptDelta ? { onDelta: attemptDelta } : {}),
+                        ...(physicalOffer ? { physical: physicalOffer } : {}), model, signal: cut ? cut.signal : ctx.signal, timeoutMs: attemptTimeout });
                     if (cut) cut.clear();
                     answered = result;
+                    if (physicalOffer && !physicalOffer.sent) throw new AiError(503, 'billing.physical_unavailable', 'adapter returned without admitted transport');
                     // The counts a request row and the quotas keep (the output with its reasoning); the price is made on the
                     // provider's own disjoint counts (result.usage), as costOfUsage bills the reasoning beside the output.
                     const usage = billedUsage(result.usage);
@@ -3364,10 +3492,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         : await costOnTier({ providerKey: c.provider, model: pricedModel(result), usage: result.usage || usage, tier: ranOn, p });
                     const cost = priced.cost;
                     statFor(c.provider).ok++;
-                    await recordSuccess(c.provider, model, { sentAt: started });
+                    await recordSuccess(c.provider, model, { sentAt: started, sentStamp: sentStamps.get(a) });
                     // The adapter's earlier call on another model (its retry answered): its own row, at its own price.
                     await logEarlier(result);
-                    if (ctx.logRequest) {
+                    if (ctx.logRequest && !physicalOffer) {
                         ctx.logRequest({
                             ...base, model_key: result.model || model, status: 'ok', synthetic: Boolean(result.synthetic || a.synthetic), output_hash: sha256(result.json || result.text || result.vectors || result.segments || result.images || ''),
                             tokens_in: usage.input || 0, tokens_out: usage.output || 0, tokens_reasoning: usage.reasoning || 0, tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0,
@@ -3411,10 +3539,19 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     // Our own first-answer limit ended the attempt (not the caller): a timeout the next model answers past.
                     if (cut) {
                         cut.clear();
-                        if (cut.fired && !(ctx.signal && ctx.signal.aborted)) err = Object.assign(new ProviderError(`no first answer within ${Math.round(firstAnswerMs / 1000)}s while a person waits; the next model answers`, { code: 'provider.timeout' }), { firstAnswerCut: true });
+                        // A physical attempt's own billing refusal is never relabelled a timeout: the ledger decides it.
+                        if (cut.fired && !(ctx.signal && ctx.signal.aborted) && !(physicalOffer && PHYSICAL_BILLING.has(err?.code))) err = Object.assign(new ProviderError(`no first answer within ${Math.round(firstAnswerMs / 1000)}s while a person waits; the next model answers`, { code: 'provider.timeout' }), { firstAnswerCut: true });
                     }
                     if (quick && err && err.code === 'provider.timeout') slowOffers.note(c.provider, model, Infinity);
                     lastErr = err;
+                    if (physicalOffer && PHYSICAL_STOP.has(err?.code)) throw err;
+                    if (physicalOffer && PHYSICAL_SKIP.has(err?.code)) {
+                        if (!physicalOffer.sent) attemptsMade -= 1;
+                        tried.push({ provider: c.provider, skipped: err.code });
+                        attempts.push({ key: 'openvibe', provider: c.provider, model, offer: offerOf(c.provider, model), status: 'skipped', error: err.code });
+                        if (ctx.logRequest) await ctx.logRequest({ ...base, status: 'skipped', skip_reason: err.code });
+                        continue candidate;
+                    }
                     if (sent && typeof ctx.onFailedSpend === 'function') await failedSpend(ctx, { p, c, model, sent, answered, err, earlier: earlierUsage, capped: Boolean(routed && routed.hard) });
                     // The adapter's failure after a measured provider call keeps its own error (and the fallback it
                     // allows); only the spend rides along, on this attempt's row: measuredUsage names the model that ran
@@ -3427,16 +3564,16 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         err.measuredRetained = true;
                     }
                     if (ctx.signal && ctx.signal.aborted) {
-                        if (ctx.logRequest) ctx.logRequest({ ...base, ...rejectedUsage, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });
+                        if (ctx.logRequest && !physicalOffer) ctx.logRequest({ ...base, ...rejectedUsage, status: 'cancelled', latency_ms: Date.now() - t0, error: 'cancelled' });
                         throw new AiError(409, 'run.cancelled', 'run was cancelled');
                     }
                     await recordEvidence({ provider: c.provider, model, ok: false, timeout: Boolean(err && err.code === 'provider.timeout'), latencyMs: Date.now() - t0 });
                     statFor(c.provider).failures++;
                     const failure = classifyFailure(err);
-                    if (ctx.logRequest) ctx.logRequest({ ...base, ...rejectedUsage, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : err && err.code === 'provider.timeout' ? 'timeout' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: failure ? failure.class : null });
+                    if (ctx.logRequest && !physicalOffer) ctx.logRequest({ ...base, ...rejectedUsage, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : err && err.code === 'provider.timeout' ? 'timeout' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: failure ? failure.class : null });
                     if (rejectedUsage && stopOnEmpty && !err.measuredRetained) {
                         if (err instanceof AiError) throw err;
-                        await recordFailure(c.provider, model, err);
+                        await recordFailure(c.provider, model, err, { sentStamp: sentStamps.get(a) });
                         throw new AiError(502, 'output.empty', 'the provider answered, but not with anything usable');
                     }
                     // A stream that broke off still delivers what the upstream had already said (the guard's held tail
@@ -3481,7 +3618,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             // classifyFailure decides what a failure means: balance/auth open at once, a run of transient
             // failures opens for a doubling backoff, a 429 or a malformed request never opens a circuit.
             // Our own cut says the offer is slow for a person, not that it is down: no circuit, background runs keep it.
-            const failedAs = lastErr && lastErr.firstAnswerCut ? { ...classifyFailure(lastErr), opened: false } : await recordFailure(c.provider, model, lastErr);
+            const failedAs = lastErr && lastErr.firstAnswerCut ? { ...classifyFailure(lastErr), opened: false } : await recordFailure(c.provider, model, lastErr, { sentStamp: a ? sentStamps.get(a) : undefined });
             tried.push({ provider: c.provider, error: String(lastErr && lastErr.message || lastErr).slice(0, 200), error_class: failedAs && failedAs.class });
             attempts.push({ key: 'openvibe', provider: c.provider, model: lastErr && lastErr.model || model, offer: offerOf(c.provider, model), why: chosen || (fallback ? 'the next network provider after an earlier attempt failed' : 'the first network offer for this route'), status: lastErr && lastErr.code === 'provider.timeout' ? 'timeout' : 'failed', error: String(lastErr && lastErr.message || lastErr).slice(0, 300), error_class: failedAs && failedAs.class });
             log.warn(`[ai] ${operation} via ${c.provider}/${model || '-'} failed: ${lastErr && lastErr.message}`);
@@ -3490,6 +3627,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         explain.selected = null;
         explain.paid_by = 'openvibe';
         explain.attempts = attempts;
+        if (ctx.physicalBudget && attempts.some(a => a.error === 'billing.physical_cap' || a.error === 'billing.insufficient_funds')) {
+            throw new AiError(402, 'billing.physical_cap', 'no remaining priced attempt fits this request', { tried, explain });
+        }
+        if (ctx.physicalBudget && !attempts.some(a => a.status !== 'skipped')) {
+            throw new AiError(402, 'billing.physical_rate_unavailable', 'no eligible offer has a complete bounded physical tariff', { tried, explain });
+        }
         // The media itself could not be read: no provider will do better, and the caller should hear why (and not
         // retry as if a provider were down).
         if (unreadable) {

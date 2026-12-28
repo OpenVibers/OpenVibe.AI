@@ -542,7 +542,11 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         for (const row of stranded || []) await releaseDispatch(row.job_id);
     }
 
-    /** Claim one submitted provider batch: the claim is the database's, so two workers never share one. */
+    /**
+     * Claim one submitted provider batch: the claim is the database's, so two workers never share one. The batch
+     * looked at longest ago goes first (every claim and release sets updated_at), so with several batches at the
+     * provider each one is polled in turn, not only the oldest.
+     */
     async function claimJob() {
         const until = new Date(clock.now() + Math.max(10, Number(settings.claimTtlMs) || 0)).toISOString();
         const at = iso();
@@ -552,7 +556,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             WHERE id = (
                 SELECT id FROM provider_batches
                 WHERE status = 'submitted' AND (claimed_until IS NULL OR claimed_until <= ?::timestamptz)${excluding}
-                ORDER BY submitted_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+                ORDER BY updated_at, submitted_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
             RETURNING *`).get(until, who, at, at, ...paused).catch(() => null);
         return row || null;
     }

@@ -454,7 +454,8 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
     async function finishStop(row) {
         if (!row) return false;
         const inst = await liveFor(row.id);
-        if (inst) await gpus.destroyEndpoint(row.id, 'the owner stopped it', { actor: 'user:' + row.subject }).catch(() => null);
+        // A rent whose owner deleted their account has no subject any more (server/account-data.js): AI stops it.
+        if (inst) await gpus.destroyEndpoint(row.id, 'the owner stopped it', { actor: row.subject ? 'user:' + row.subject : 'service:ai' }).catch(() => null);
         if (await liveFor(row.id)) return Boolean(inst);
         await markStopped(row.id);
         await settle(await rowById(row.id)).catch(() => null);
