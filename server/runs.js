@@ -779,6 +779,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             personSubject: runPerson || null, personPays, serviceBudgeted, freeUse,
             // An Exchange key's call to a free model of our own nodes (platform/router.js): it waits behind our sites' calls.
             ...(typeof principal.exchangeFree === 'string' ? { exchangeFree: principal.exchangeFree } : {}),
+            // An Exchange key's run: its model list, so a refusal names only the free models this key may call (free-chat.js).
+            ...(principal.exchangeKeyId ? { exchangeKey: { models: Array.isArray(principal.exchangeModels) ? principal.exchangeModels : [] } } : {}),
             ...(spendConsent && personPays ? { paidBy: 'consent' } : {}),
             ...(spendConsent ? { spendService: String(requester.id || '') } : {}),
             ...(spendConsent ? { spendConsentOn: true } : {}),
@@ -1984,8 +1986,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 detail = `${detail} They let this service spend their Vibes: ask again with pay: 'person'.`;
             }
             // 12-28: Balance could not pay (too low, no whole price, or not usable on this server): the one sentence names a
-            // model our own nodes serve free for everyone, so the next call works (server/providers/free-chat.js).
-            if (!cancelled && !interrupted) detail = await withFreeModel(registry, code, detail);
+            // model our own nodes serve free for everyone, so the next call works (server/providers/free-chat.js). An Exchange
+            // key's run while payments are closed is told so, with the free models it may call now and where the list is.
+            if (!cancelled && !interrupted) detail = await withFreeModel(registry, code, detail, { key: ctx.exchangeKey || null });
             if (!(err instanceof AiError) && !cancelled) log.error(`[runs] ${id} crashed: ${err && err.stack || err}`);
             // ai.resting's detail is the one sentence products show; its tries and Retry-After live in the problem body
             // and the explain, never appended to that sentence. So is a Balance refusal's (12-28).

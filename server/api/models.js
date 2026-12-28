@@ -122,6 +122,53 @@ async function sendList(req, res, { registry, config, protocol, env }) {
     res.json(body);
 }
 
+/**
+ * GET /v1/models with no key (12-28), as openrouter.ai answers it: the public list in OpenAI's shape, the same order and
+ * `?available=1` as with a key, each model with only its public fields (price, context, availability, features) and
+ * `free: true` on the chat models our own nodes serve at price 0, which a key calls with no Balance (free-chat.js). No
+ * row metadata, no provider record. Built at most once a minute per form and limited per address; a caller that sends
+ * a key (Authorization or x-api-key) never reaches it and gets today's answer.
+ */
+const PUBLIC_FIELDS = ['id', 'object', 'created', 'owned_by', 'name', 'description', 'type', 'dynamic', 'context_length', 'pricing',
+    'architecture', 'top_provider', 'availability', 'features'];
+const PUBLIC_TTL_MS = 60_000;
+const sendsKey = (req) => Boolean(req.exchangePrincipal || String((req.headers && (req.headers.authorization || req.headers['x-api-key'])) || '').trim());
+
+function createPublicList({ registry, config, env = process.env, clock = { now: () => Date.now() }, perMinute = 60 }) {
+    const { ownFree } = require('../providers/free-chat');
+    const { createActorLimiter } = require('openvibe-sdk/limits');
+    const limit = createActorLimiter({ limits: { minute: perMinute }, actor: (req) => `ip:${req.ip || 'unknown'}`, standing: false })('ai.models.public');
+    const built = new Map();
+    async function build(onlyAvailable) {
+        const body = await list({ registry, config, env, onlyAvailable, protocol: 'openai' });
+        const enabled = Boolean(config.modelCatalog && config.modelCatalog.enabled);
+        const free = new Set(enabled ? (await modelCatalog.entries({ registry, env }))
+            .filter((x) => ownFree(x.provider) && modelCatalog.kindOf(x.row) === 'chat').map((x) => catalogOpenAi(x).id) : []);
+        const data = body.data.map((m) => ({ ...Object.fromEntries(PUBLIC_FIELDS.filter((k) => m[k] !== undefined).map((k) => [k, m[k]])), free: free.has(m.id) }));
+        return { object: 'list', data };
+    }
+    function cached(onlyAvailable) {
+        const hit = built.get(onlyAvailable);
+        if (hit && clock.now() - hit.at < PUBLIC_TTL_MS) return hit.body;
+        const body = build(onlyAvailable);
+        built.set(onlyAvailable, { at: clock.now(), body });
+        body.catch(() => built.delete(onlyAvailable));
+        return body;
+    }
+    /** Middleware: with a key, next(); without one, the public list (or 429 past the address's limit). */
+    return function publicList(req, res, next) {
+        if (sendsKey(req)) return next();
+        return limit(req, res, () => {
+            const onlyAvailable = /^(1|true)$/i.test(String((req.query && req.query.available) || ''));
+            cached(onlyAvailable).then((body) => {
+                res.set('Cache-Control', `public, max-age=${PUBLIC_TTL_MS / 1000}`);
+                res.set('Vary', 'Authorization, x-api-key');
+                res.json(body);
+            }, () => { if (!res.headersSent) sendError(res, 'openai', 500, 'internal error'); });
+        });
+    };
+}
+
 /** Write a single-model response, or the protocol's 404. */
 async function sendOne(req, res, { registry, config, protocol, env }) {
     const proto = protocol || (wantsAnthropic(req) ? 'anthropic' : 'openai');
@@ -226,4 +273,4 @@ async function disclosureOf({ registry, config, run }) {
     return modelCatalog.disclosureOf({ registry, run });
 }
 
-module.exports = { wantsAnthropic, list, find, sendList, sendOne, sendError, isModelRefusal, refusalOf, ownKeysMayAnswer, replaysRun, runDecides, modelRefusalSentence, sendModelNotFound, disclosureOf, LEGACY_MODEL };
+module.exports = { wantsAnthropic, list, find, createPublicList, sendList, sendOne, sendError, isModelRefusal, refusalOf, ownKeysMayAnswer, replaysRun, runDecides, modelRefusalSentence, sendModelNotFound, disclosureOf, LEGACY_MODEL };

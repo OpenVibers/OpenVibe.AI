@@ -160,17 +160,22 @@ t.test('the token service refuses a hold (400 invalid_scope): the run ends billi
         assert.strictEqual(bare.body.error.code, 'billing.unavailable');
         assert.strictEqual(bare.body.error.message, 'Balance cannot be used on this server right now', 'no free model to name: the plain words alone');
         await ownFree(h, free);
-        const r = await chat(h, 'whole/whole-m', await exchangeKey(h));
+        const r = await chat(h, 'whole/whole-m');
         assert.strictEqual(r.status, 402, r.text);
         assert.strictEqual(r.body.error.code, 'billing.unavailable');
         assert.strictEqual(r.body.error.message, `Balance cannot be used on this server right now; ${FREE}`);
+        // An Exchange key is told payments are closed, with the free models it may call (test/exchange-first-call.test.js).
+        const viaKey = await chat(h, 'whole/whole-m', await exchangeKey(h));
+        assert.strictEqual(viaKey.status, 402, viaKey.text);
+        assert.strictEqual(viaKey.body.error.code, 'billing.unavailable');
+        assert.match(viaKey.body.error.message, /^Payments are closed for now, so this key can only use the free models right now: own\/own-chat \(the list: /);
         // The Anthropic-compatible route answers the same refusal as a 402, in Anthropic's shape.
         await offer(h, 'claude', whole, { in_per_mtok: 1, out_per_mtok: 2 }, 'anthropic');
         const viaMessages = await request(h.base, 'POST', '/v1/messages', { tok: personToken(), body: { model: 'claude/claude-m', max_tokens: 50, messages: [{ role: 'user', content: 'hello' }] } });
         assert.strictEqual(viaMessages.status, 402, viaMessages.text);
         assert.strictEqual(viaMessages.body.error.message, `Balance cannot be used on this server right now; ${FREE}`);
         const runs = await h.db.prepare("SELECT error_code FROM runs WHERE status = 'failed'").all();
-        assert.deepStrictEqual(runs.map((x) => x.error_code), ['billing.unavailable', 'billing.unavailable', 'billing.unavailable']);
+        assert.deepStrictEqual(runs.map((x) => x.error_code), ['billing.unavailable', 'billing.unavailable', 'billing.unavailable', 'billing.unavailable']);
         assert.strictEqual(whole.calls + free.calls, 0);
         assert.strictEqual(billing.holds, 0);
     } finally { await h.stop(); await whole.close(); await free.close(); await billing.close(); }
