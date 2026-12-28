@@ -546,14 +546,20 @@ function createMemory({ db, config, clock = { now: () => Date.now() }, log = con
         if (!grantedScopes(req.principal.claims).has(scope)) throw new AiError(403, 'memory.scope_denied', `the token's grant does not name ${scope}`);
     }
 
-    /** Import up to 200 items. Dedupe is by text_mac within owner and scope; a repeat updates seen_at and the source. */
-    async function batch(req, owner) {
+    /**
+     * Import up to 200 items. Dedupe is by text_mac within owner and scope; a repeat updates seen_at and the source.
+     * `before`, when given, runs inside the write's own transaction first: a throw there writes nothing.
+     */
+    async function batch(req, owner, { before = null } = {}) {
         assertConfigured();
         const items = req.body && req.body.items;
         if (!Array.isArray(items) || items.length < 1 || items.length > MAX_BATCH) throw new AiError(422, 'input.invalid', `items must be an array of 1 to ${MAX_BATCH} items`);
         const at = iso(clock.now());
         const prepared = prepareItems(req, items, at);
-        const written = await db.tx(async () => await writePrepared(owner, prepared, at));
+        const written = await db.tx(async () => {
+            if (before) await before();
+            return await writePrepared(owner, prepared, at);
+        });
         // The write has committed: the answer is built from it even when the reads after it fail.
         const out = await afterWrite(owner, written);
         return { items: out, count: written.created + written.deduped, created: written.created, deduped: written.deduped };
@@ -1615,7 +1621,13 @@ function memoryRouter({ memory, memoryImport = null, services = null, sharing = 
     }));
     r.post('/api/v1/memory/services/:provider/sync', guard(WRITE_CAP), personOnly, run(async (req) => {
         if (!services) unavailable('the memory-service connections');
-        return await services.sync(subjectOf(req), String(req.params.provider));
+        // Bytes the JSON parser did not read (text/plain, a form) would leave the body empty, which means "sync
+        // everything": they are refused before the service is read.
+        const bytes = req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length']) > 0;
+        if (bytes && !req.is(['application/json', 'application/*+json'])) {
+            throw new AiError(415, 'input.unsupported_media_type', 'send the sync body as application/json, or send no body');
+        }
+        return await services.sync(subjectOf(req), String(req.params.provider), req.body);
     }));
 
     // Discovery: read-only and opt-in per source. Only the services the person names are read, and nothing is written.

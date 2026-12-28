@@ -201,6 +201,104 @@ async function waitForRun(h, id, tok, tries = 200) {
         assert.strictEqual(after.status, 'succeeded', JSON.stringify(after.error));
         process.stdout.write('deep dive: choosing sites, add/drop and start ok\n');
 
+        // ── The site limit is the run's own (options.sites), and a list over it is refused, never cut ──
+        // The choose wait sleeps on an unref'd timer: this one keeps the process up until its worker is stopped, so
+        // a failed check below is reported instead of the process ending quietly.
+        const keepAlive = setInterval(() => {}, 250);
+        let two = null;
+        try {
+        r = await request(h.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'a booking page for a barber', depth: 'thorough', on_behalf_of: { type: 'user', id: USER }, options: { sites: 2, writeups: 0, images: { enabled: false } } } });
+        assert.strictEqual(r.status, 202);
+        assert.strictEqual(r.body.deep_dive.site_limit, 2, 'the row holds the sites this run captures');
+        two = r.body.deep_dive.id;
+        const waiting = await waitFor(h, two, exchange, ['choosing', 'failed', 'cancelled']);
+        assert.strictEqual(waiting.status, 'choosing', JSON.stringify(waiting.error));
+        const extra = ['https://example.org/barber-a', 'https://example.org/barber-b', 'https://example.org/barber-c'];
+        r = await request(h.base, 'POST', `/api/v1/deep-dives/${two}/sites`, { tok: exchange, body: { add: extra } });
+        assert.strictEqual(r.status, 422, r.text);
+        assert.strictEqual(r.body.code, 'deep_dive.too_many_sites');
+        // A row made before the API stored the run's limit still has the depth's: the run's own options decide.
+        await h.db.prepare('UPDATE deep_dives SET site_limit = 15 WHERE id = ?').run(two);
+        r = await request(h.base, 'POST', `/api/v1/deep-dives/${two}/sites`, { tok: exchange, body: { add: extra } });
+        assert.strictEqual(r.status, 422, r.text);
+        r = await request(h.base, 'GET', `/api/v1/deep-dives/${two}/state`, { tok: exchange });
+        assert.ok(!r.body.deep_dive.candidates.some((c) => extra.includes(c.url)), 'nothing was added by a refused change');
+
+        // ── A dive cancelled while its run is still queued says cancelled ──
+        const slots = h.config.runs.maxConcurrent;
+        h.config.runs.maxConcurrent = 1;   // the choosing dive above holds the only slot
+        let queued;
+        try {
+            r = await request(h.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question: 'a menu for a noodle bar', depth: 'quick', on_behalf_of: { type: 'user', id: USER }, options: { sites: 1, writeups: 0, images: { enabled: false } } } });
+            assert.strictEqual(r.status, 202, r.text);
+            queued = r.body.deep_dive.id;
+            assert.strictEqual(r.body.deep_dive.status, 'queued');
+            r = await request(h.base, 'POST', `/api/v1/deep-dives/${queued}/cancel`, { tok: exchange, body: {} });
+            assert.strictEqual(r.status, 200, r.text);
+            assert.strictEqual(r.body.deep_dive.status, 'cancelled');
+        } finally { h.config.runs.maxConcurrent = slots; }
+        r = await request(h.base, 'GET', `/api/v1/deep-dives/${queued}/state`, { tok: exchange });
+        assert.strictEqual(r.body.deep_dive.status, 'cancelled', 'the page shows the cancel, not queued for good');
+        assert.strictEqual(r.body.deep_dive.error.code, 'run.cancelled');
+        assert.ok(r.body.deep_dive.finished_at, 'and when it ended');
+        r = await request(h.base, 'GET', '/api/v1/deep-dives', { tok: exchange });
+        assert.strictEqual(r.body.deep_dives.find((d) => d.id === queued).status, 'cancelled', 'the list says the same');
+
+        // ── A restart while the person chooses: the dive shows the failed run, and a late choice is refused ──
+        await h.runs.recoverInterrupted();
+        r = await request(h.base, 'GET', `/api/v1/deep-dives/${two}/state`, { tok: exchange });
+        assert.strictEqual(r.body.deep_dive.status, 'failed', 'the page shows the restart, not choosing for good');
+        assert.strictEqual(r.body.deep_dive.error.code, 'run.interrupted');
+        r = await request(h.base, 'POST', `/api/v1/deep-dives/${two}/sites`, { tok: exchange, body: { start: true } });
+        assert.strictEqual(r.status, 409, r.text);
+        assert.strictEqual(r.body.code, 'deep_dive.ended');
+        process.stdout.write('deep dive: the run\'s site limit holds; a cancelled or interrupted run shows as ended\n');
+        } finally {
+            // This process's worker still waits for the choice; stop it as the restart would have.
+            const held = two && h.runs.inflight.get(two);
+            if (held) { held.controller.abort(); await held.promise.catch(() => {}); }
+            clearInterval(keepAlive);
+        }
+
+        // ── A choice that comes once the choose wait has ended is refused, never answered 200 and left uncaptured ──
+        // The person's POST lands after the worker has taken the list and before Capture starts (the wait is 0 here).
+        {
+            const waitSec = h.config.deepDive.chooseWaitSec;
+            const prepare = h.db.prepare;
+            const question = 'a parking app for a small town';
+            const lateUrl = 'https://example.org/parking-late';
+            let late = null;
+            h.config.deepDive.chooseWaitSec = 0;
+            h.db.prepare = function (sql) {
+                const st = prepare.call(this, sql);
+                if (sql !== 'UPDATE deep_dives SET status = ?, updated_at = ? WHERE id = ?') return st;
+                const run = st.run.bind(st);
+                st.run = async (...args) => {
+                    const row = await prepare.call(h.db, 'SELECT question, candidates FROM deep_dives WHERE id = ?').get(args[2]);
+                    if (args[0] === 'running' && !late && row && row.question === question) {
+                        const was = (typeof row.candidates === 'string' ? JSON.parse(row.candidates) : row.candidates) || [];
+                        late = await request(h.base, 'POST', `/api/v1/deep-dives/${args[2]}/sites`, { tok: exchange, body: { drop: was.map((c) => c.url), add: [lateUrl] } });
+                    }
+                    return run(...args);
+                };
+                return st;
+            };
+            const before = capture.calls.length;
+            let id;
+            try {
+                r = await request(h.base, 'POST', '/api/v1/deep-dives', { tok: exchange, body: { question, depth: 'thorough', on_behalf_of: { type: 'user', id: USER }, options: { sites: 1, writeups: 0, images: { enabled: false } } } });
+                assert.strictEqual(r.status, 202, r.text);
+                id = r.body.deep_dive.id;
+                const done = await waitFor(h, id, exchange, ['succeeded', 'failed', 'cancelled']);
+                assert.strictEqual(done.status, 'succeeded', JSON.stringify(done.error));
+            } finally { h.db.prepare = prepare; h.config.deepDive.chooseWaitSec = waitSec; }
+            assert.ok(late, 'the late choice was sent while the worker went on to Capture');
+            assert.strictEqual(late.status, 409, `a choice after the wait ended is refused (${late.text})`);
+            assert.strictEqual(late.body.code, 'deep_dive.not_choosing');
+            assert.ok(!capture.calls.slice(before).some((c) => c.url === lateUrl), 'and nothing it named was captured');
+            process.stdout.write('deep dive: a choice after the choose wait ended is refused, not dropped behind a 200\n');
+        }
+
         // ── Fully configurable (11-15): one site, phone only, light only, Expert extras on Quick, no write-ups, no image
         // search; each option reaches the capture and the report.
         const before = capture.calls.length;
