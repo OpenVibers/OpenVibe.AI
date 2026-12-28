@@ -5,7 +5,8 @@ const hash = (s) => createHash('sha256').update(s).digest('hex');
 // A call with no max_cost_usd holds this much of its key's cap until it settles: a tenth of the cap, a dollar at most. It was a dollar for every
 // key until 12-28, so a key with a $1 cap could make one call at a time and one with $5 five, and the next was told its cap was spent.
 const DEFAULT_HOLD_USD = 1;
-const defaultHold = (cap) => Math.min(DEFAULT_HOLD_USD, (Number(cap) || 0) / 10);
+// In whole nano-dollars: a tenth of $0.07 is 0.007000000000000001 in JavaScript. A ceiling the caller names is taken as it is.
+const defaultHold = (cap) => Math.min(DEFAULT_HOLD_USD, Math.max(1, Math.floor((Number(cap) || 0) * 1e8 + 1e-3)) / 1e9);
 // Sums of dollars and cents leave crumbs (ten times 0.1 is 0.9999999999999999): less than this is neither left nor held.
 const CRUMB_USD = 1e-9;
 function createKeys({ db, clock = { now: () => Date.now() } }) {
@@ -106,13 +107,12 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
         let amount = 0;
         if (!free) {
             const want = Number.isFinite(limit) && limit > 0 ? Math.min(limit, DEFAULT_HOLD_USD * 100) : defaultHold(key.monthly_cap_usd);
-            // Whole nano-dollars, never one more than asked for: a tenth of $0.07 is 0.007000000000000001 in JavaScript.
             // One statement, so two calls never both take the last of the cap: the row is locked, and the second
             // reads what the first left.
             const row = await db
                 .prepare(
                     `WITH m AS (
-                        SELECT key_id, month, GREATEST(1, FLOOR(LEAST(?::double precision, monthly.cap - spent - reserved) * 1e9 + 0.001)) / 1e9 AS take
+                        SELECT key_id, month, LEAST(?::double precision, monthly.cap - spent - reserved) AS take
                         FROM exchange_key_months, (SELECT ?::double precision AS cap) monthly
                         WHERE key_id = ? AND month = ? AND monthly.cap - spent - reserved > ${CRUMB_USD}
                         FOR UPDATE OF exchange_key_months

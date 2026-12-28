@@ -72,6 +72,11 @@ const { createKeys } = require('../server/platform/keys');
         const share = await keys.reserve(seven, 'model');
         assert.equal(parseCostUsd(share.amount), 7000000n, 'a tenth of seven cents, not a nano-dollar more');
         await share.settle({ cost_usd: 0 });
+        for (const [ceiling, nano] of [[0.0000000010001, 2n], [0.0010000005, 1000001n]]) {
+            const own = await keys.reserve(seven, 'model', false, ceiling);
+            assert.equal(parseCostUsd(own.amount), nano, `the run gets the caller's own ceiling of $${ceiling}`);
+            await own.settle({ cost_usd: 0 });
+        }
         // Half a cent left of ten thousand dollars is money.
         const big = await keys.resolve((await keys.create('alice', { name: 'big', monthly_cap_usd: 10000, allowed_models: [] })).secret);
         await (await keys.reserve(big, 'model')).settle({ cost_usd: 9999.995 });
