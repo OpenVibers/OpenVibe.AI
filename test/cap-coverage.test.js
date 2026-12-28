@@ -438,7 +438,7 @@ t.test('injected-outage-under-runtime-role: each lookup fails in turn, through t
         ['FROM usage_daily WHERE provider_key', ['provider_spend:cc-a'], (b) => b.keys.flatMap((k) => k.providers).find((p) => p.provider === 'cc-a').over === null],
         ['FROM task_kind_caps', ['route_caps'], (b) => b.route_caps === null && b.keys !== null],
         ['FROM routes r JOIN', ['routes'], (b) => b.route_caps === null],
-        ['GROUP BY route_key', ['route_spend'], (b) => b.route_caps.every((c) => c.recorded_not_counted === null && c.spent_usd != null)],
+        ['SELECT route_key, cost_usd AS cost FROM run_route_month_spend', ['route_spend'], (b) => b.route_caps.every((c) => c.recorded_not_counted === null && c.spent_usd != null)],
         ['SELECT DISTINCT key, alias_of', ['route_aliases'], (b) => b.route_caps.every((c) => c.counted === null && c.spent_usd != null)],
         ['JOIN requests q ON q.run_id', ['route_attempts'], (b) => b.route_caps.every((c) => c.calls_not_counted === null && c.spent_usd != null)],
     ];

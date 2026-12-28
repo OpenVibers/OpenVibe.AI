@@ -43,6 +43,7 @@ const { AiError, sendError, providerSecret } = require('../util');
 const decide = require('../workflows/decide');
 const { createDecisionModels } = require('../decisions/models');
 const { KINDS, DEFAULT_THRESHOLD } = require('../decisions/config');
+const taskKindCaps = require('../setup/caps');
 
 const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/decisions';
 const GEMINI_MODEL = 'gemini-decision-1';
@@ -50,6 +51,8 @@ const GEMINI_PER_MTOK = 0.10;
 const NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const MAX_GEMINI_QUESTIONS = 1000;
 const WAIT_MS = 30000;
+/** The Decisions step's route: its task kind (decide) is the cap Google's Decisions API is checked against. */
+const DECISIONS_ROUTE = 'decide.fallback';
 /** The default answer: today's order (the router picks). */
 const AUTO = 'auto';
 
@@ -134,11 +137,16 @@ function createGeminiDecider({ db, registry, env = process.env, fetchImpl = glob
         return Boolean(policy && policy.training === false);
     }
 
-    /** Google's Decisions API with the gemini provider's own key, or null when there is no key. */
+    /**
+     * Google's Decisions API with the gemini provider's own key, or null when there is no key. The Setup page's Decisions
+     * cap holds it as it holds decide.fallback: checked right before the call (429 cap.reached; a failed read throws,
+     * never "no cap"), and the call's cost counts against it (migration 0135 keeps the total from the requests row).
+     */
     async function viaGemini(req) {
         const row = registry && registry.getProvider ? await registry.getProvider('gemini').catch(() => null) : null;
         const key = geminiKey(row, env) || null;
         if (!key) return null;
+        await taskKindCaps.check({ db, routeKey: DECISIONS_ROUTE, now: now() });
         const input = req.onlyText ? req.text : req.parts.map((p) => (p.type === 'text' ? { type: 'text', text: p.text } : { type: p.type, uri: p.uri, ...(p.mime_type ? { mime_type: p.mime_type } : {}) }));
         const res = await fetchImpl(GEMINI_URL, {
             method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
@@ -200,7 +208,11 @@ function decisionsRouter({ runs, auth, db, registry, pool = null, config = {}, e
         let out = null;
         // Calibrated first (Google's Decisions API) unless the caller asked for the cheapest text answer.
         if (req.prefer === 'calibrated' || !req.onlyText) {
-            try { out = await viaGemini(req); } catch (err) { log.warn(`[ai] decisions via gemini failed: ${String(err && err.message || err).slice(0, 160)}`); out = null; }
+            try { out = await viaGemini(req); } catch (err) {
+                // The Decisions cap is reached: it holds the fallback route too, so the caller is told so.
+                if (err && err.code === 'cap.reached') throw err;
+                log.warn(`[ai] decisions via gemini failed: ${String(err && err.message || err).slice(0, 160)}`); out = null;
+            }
         }
         if (!out) {
             if (!req.onlyText) throw new AiError(503, 'decisions.unavailable', 'pictures, audio, video and documents need the Decisions API (a Gemini key on OpenVibe.AI)');
