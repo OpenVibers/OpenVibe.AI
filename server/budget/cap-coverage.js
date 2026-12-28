@@ -20,7 +20,9 @@
  *     same routes and are neither refused nor counted. Inside a run, check() runs once, on the run's own route, and the
  *     run's whole cost is counted under that route's kind, only when it succeeded or was cached: a call on a capped
  *     route in a run recorded under no route (a deep dive), under another kind's route (a later step) or in a run that
- *     failed is not counted by that cap, and the read names what those calls cost (the request log, setup/caps attemptSpend).
+ *     failed is not counted by that cap, nor is a call made this month inside a run created before it (check() counts a run in
+ *     the month it was created); the read names what those calls cost, by each call's own date (the request log, setup/caps
+ *     attemptSpend).
  *
  * A provider is judged the way the router judges it (server/providers/index.js): its class from billingProfile()
  * (a missing profile is metered), isLocalProvider() and metadata.paid; whether it can run at all from the key it
@@ -134,7 +136,8 @@ function countKinds({ routeCaps }) {
  * @param kindCounts     { [kind]: number | null } setup/caps kindSpend per countKinds() kind (null: that read failed)
  * @param routeSpend     setup/caps spendByRouteKey() ([{ route_key, cost_usd }] this month), or null
  * @param aliasHistory   setup/caps aliasPairs() ([{ key, alias_of }] over every version), or null
- * @param attempts       setup/caps attemptSpend() ([{ route_key, run_route_key, workflow_key, run_status, cost_usd }]), or null
+ * @param attempts       setup/caps attemptSpend() ([{ route_key, run_route_key, workflow_key, run_status, run_this_month, cost_usd }]: this
+ *                       month's calls by their own date; a call whose run_this_month is not true is never taken by a count), or null
  */
 function capCoverage({ providers = [], providerCaps = [], providerSpend = {}, credentials = {}, routeCaps = [], routes = [], kindCounts = {}, routeSpend = [], aliasHistory = [], attempts = [] } = {}) {
     const gaps = [];
@@ -290,24 +293,26 @@ function capCoverage({ providers = [], providerCaps = [], providerSpend = {}, cr
             const uncounted = routeSpend && counted ? [...spent.entries()].filter(([k, v]) => v > 0 && !counted.has(k) && kindOfResolved(k) === kind)
                 .map(([k, v]) => ({ route_key: k, cost_usd: v })).sort((a, b) => byText(a.route_key, b.route_key)) : null;
             // Provider calls on a route of this kind, inside a run whose cost this kind's count does not take: the run
-            // failed or was cancelled, or it is recorded under no route or under another kind's route.
+            // failed or was cancelled, it is recorded under no route or under another kind's route, or it was created before
+            // this month (check() counts a run's cost in the month the run was created, never in a later one).
             const callKind = (k) => (resolved.get(k) && resolved.get(k).route ? kindOfRoute(resolved.get(k).route) : kindOfRoute(k));
             // A succeeded or cached run recorded under a key of this kind that the count does not read is named above, whole.
-            const takes = (a) => COUNTED_STATUSES.includes(a.run_status) && Boolean(a.run_route_key)
+            const takes = (a) => a.run_this_month === true && COUNTED_STATUSES.includes(a.run_status) && Boolean(a.run_route_key)
                 && (counted.has(a.run_route_key) || kindOfResolved(a.run_route_key) === kind);
-            const countedElsewhere = (a) => (COUNTED_STATUSES.includes(a.run_status) && a.run_route_key
+            const countedElsewhere = (a) => (a.run_this_month === true && COUNTED_STATUSES.includes(a.run_status) && a.run_route_key
                 ? [...countedByKind.entries()].filter(([k2, set]) => k2 !== kind && set && set.has(a.run_route_key)).map(([k2]) => k2).sort() : []);
             const outside = attempts && counted ? attempts.filter((a) => a && Number(a.cost_usd) > 0 && a.route_key && callKind(a.route_key) === kind && !takes(a))
                 .map((a) => {
                     const elsewhere = countedElsewhere(a);
                     const why = !COUNTED_STATUSES.includes(a.run_status) ? `the run ${a.run_status === 'failed' ? 'failed' : `is ${a.run_status}`}, and a cap counts only succeeded and cached runs`
                         : !a.run_route_key ? 'the run is recorded under no route, so no cap checked it or counts it'
+                            : a.run_this_month !== true ? 'the run was created before this month, so this month\'s count takes none of its cost'
                             : elsewhere.length ? `the run is recorded under ${a.run_route_key}, so the ${list(elsewhere)} cap checked it and counts it instead`
                                 : `the run is recorded under ${a.run_route_key}, which no cap counts`;
                     return { route_key: a.route_key, run_route_key: a.run_route_key || null, workflow_key: a.workflow_key || null, run_status: a.run_status,
-                        cost_usd: Number(a.cost_usd), counted_by: elsewhere, why };
+                        run_this_month: a.run_this_month === true, cost_usd: Number(a.cost_usd), counted_by: elsewhere, why };
                 })
-                .sort((a, b) => byText(`${a.route_key}|${a.workflow_key}|${a.run_route_key}|${a.run_status}`, `${b.route_key}|${b.workflow_key}|${b.run_route_key}|${b.run_status}`)) : null;
+                .sort((a, b) => byText(`${a.route_key}|${a.workflow_key}|${a.run_route_key}|${a.run_status}|${a.run_this_month ? 1 : 0}`, `${b.route_key}|${b.workflow_key}|${b.run_route_key}|${b.run_status}|${b.run_this_month ? 1 : 0}`)) : null;
             const capabilities = new Set(targets.map((r) => latest.get(r).capability).filter(Boolean));
             const heldKeys = new Set(held.map((h) => h.route));
             const sameWork = [...latest.values()].filter((r) => !r.alias_of && r.status === 'active' && r.capability && capabilities.has(r.capability) && !heldKeys.has(r.key)).map((r) => r.key).sort();
