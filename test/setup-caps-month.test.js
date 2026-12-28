@@ -3,9 +3,9 @@
  * Setup monthly caps (server/setup/caps.js):
  * - a cap saved on the Decisions step holds the Decisions fallback route (decide.fallback);
  * - a cap for a step with no route (Web search) is refused with 422, not saved and shown as if it applied;
- * - a check reads the month's running total per route (run_route_month_spend, migration 0132), never the month's runs,
+ * - a check reads the month's running total per route (run_route_month_spend, migration 0133), never the month's runs,
  *   and that total follows every write to runs exactly as a sum over them would;
- * - runs made before migration 0132 are in the total it starts with.
+ * - runs made before migration 0133 are in the total it starts with.
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -27,7 +27,7 @@ async function addRun(db, { route, status = 'succeeded', cost = 0, created = at(
         VALUES (?, 'ai.generate', 1, ?, ?, 'service', 'test', '{}', 'h', ?, ?)`).run(id, route, status, cost, created);
     return id;
 }
-// What the cap counted before migration 0132: a sum over this month's succeeded and cached runs of the kind.
+// What the cap counted before migration 0133: a sum over this month's succeeded and cached runs of the kind.
 async function summedFromRuns(db, kind) {
     const where = caps.kindRunsWhere(kind);
     const row = await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM runs
@@ -119,8 +119,8 @@ t.test('the running total follows every write to runs exactly as a sum over them
 
 t.test('runs made before the running total are in the total it starts with', async () => {
     const dir = tmpDir();
-    const mine = '0132_run_route_month_spend.sql';
-    const before = fs.readdirSync(MIGRATIONS).filter((f) => /^\d{4,}_/.test(f) && Number(f.slice(0, 4)) < 132).sort();
+    const mine = '0133_run_route_month_spend.sql';
+    const before = fs.readdirSync(MIGRATIONS).filter((f) => /^\d{4,}_/.test(f) && Number(f.slice(0, 4)) < Number(mine.slice(0, 4))).sort();
     for (const f of before) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(dir, f));
     const db = createDb({ pglite: true, service: 'setup-caps-month-test', log: silent });
     try {

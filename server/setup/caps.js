@@ -12,7 +12,7 @@
  * whole kind's, every route of that kind and every alias of one, so a Vision cap holds default.json and
  * background.vision together.
  *
- * The month's spend is read from run_route_month_spend (migration 0132): one total per recorded route and month that
+ * The month's spend is read from run_route_month_spend (migration 0133): one total per recorded route and month that
  * the database keeps in step with every write to runs, in the same transaction. So a check reads a few small rows,
  * however many runs the month already has, and counts exactly what a sum over the month's runs would.
  */
