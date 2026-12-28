@@ -140,7 +140,7 @@ function createGeminiDecider({ db, registry, env = process.env, fetchImpl = glob
     /**
      * Google's Decisions API with the gemini provider's own key, or null when there is no key. The Setup page's Decisions
      * cap holds it as it holds decide.fallback: checked right before the call (429 cap.reached; a failed read throws,
-     * never "no cap"), and the call's cost counts against it (migration 0134 keeps the total from the requests row).
+     * never "no cap"), and the call's cost counts against it (migration 0135 keeps the total from the requests row).
      */
     async function viaGemini(req) {
         const row = registry && registry.getProvider ? await registry.getProvider('gemini').catch(() => null) : null;

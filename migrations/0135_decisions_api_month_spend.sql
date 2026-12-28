@@ -1,5 +1,5 @@
 -- phase: expand
--- What Google's Decisions API (gemini-decision-1) has cost this month, beside the route totals of 0133: the Setup page's
+-- What Google's Decisions API (gemini-decision-1) has cost this month, beside the route totals of 0134: the Setup page's
 -- Decisions cap (server/setup/caps.js) counts it with the runs on decide.fallback. A call to it is no run: it is metered
 -- only as a requests row with no run_id (server/api/decisions.js createGeminiDecider, POST /api/v1/decisions and Auto's
 -- routing step). A request of a run is already in its run's cost, so it is left out here.
@@ -31,7 +31,7 @@ END;
 $$;
 CREATE TRIGGER decisions_api_month_spend_truncated AFTER TRUNCATE ON requests FOR EACH STATEMENT EXECUTE FUNCTION decisions_api_month_spend_truncated();
 
--- Calls made before this migration: this month's and last month's, as 0133 does for runs. CREATE TRIGGER above locks
+-- Calls made before this migration: this month's and last month's, as 0134 does for runs. CREATE TRIGGER above locks
 -- requests against writes until this transaction ends, so no call is counted twice or missed.
 INSERT INTO run_route_month_spend (route_key, month, cost_usd)
 SELECT 'gemini/gemini-decision-1', left(created_at, 7), SUM(cost_usd::numeric)

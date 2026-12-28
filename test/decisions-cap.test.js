@@ -2,11 +2,11 @@
 /**
  * The Setup page's Decisions cap holds Google's Decisions API too, not only the fallback route:
  * - with a Gemini key, POST /api/v1/decisions answers through Google (no run), so the cap is checked right before that
- *   call, and what the call cost counts against the cap (the requests ledger, kept as a running total by migration 0134);
+ *   call, and what the call cost counts against the cap (the requests ledger, kept as a running total by migration 0135);
  * - Auto's routing step asks the same Decisions API, so a reached cap leaves Auto's order as it is and Google is not asked;
  * - a named model (gemini/gemini-decision-1) and a picture, which only Google can answer, are refused with cap.reached;
  * - the Setup page's month figure for Decisions shows that spend, the amount the cap counts;
- * - Decisions calls made before migration 0134 are in the total it starts with.
+ * - Decisions calls made before migration 0135 are in the total it starts with.
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -94,7 +94,7 @@ t.test('a failed read of the Decisions cap stops the call to Google; it is never
 
 t.test('Decisions calls made before the running total are in the total it starts with', async () => {
     const dir = tmpDir();
-    const mine = '0134_decisions_api_month_spend.sql';
+    const mine = '0135_decisions_api_month_spend.sql';
     const before = fs.readdirSync(MIGRATIONS).filter((f) => /^\d{4,}_/.test(f) && Number(f.slice(0, 4)) < Number(mine.slice(0, 4))).sort();
     for (const f of before) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(dir, f));
     const db = createDb({ pglite: true, service: 'decisions-cap-test', log: silent });

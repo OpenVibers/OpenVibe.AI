@@ -12,12 +12,12 @@
  * whole kind's, every route of that kind and every alias of one, so a Vision cap holds default.json and
  * background.vision together.
  *
- * The month's spend is read from run_route_month_spend (migration 0133): one total per recorded route and month that
+ * The month's spend is read from run_route_month_spend (migration 0134): one total per recorded route and month that
  * the database keeps in step with every write to runs, in the same transaction. So a check reads a few small rows,
  * however many runs the month already has, and counts exactly what a sum over the month's runs would.
  *
  * The Decisions step is also Google's Decisions API, which answers with no run (server/api/decisions.js): what it cost
- * is kept in the same table under DECISIONS_API_KEY (migration 0134), and the Decisions cap counts it and is checked
+ * is kept in the same table under DECISIONS_API_KEY (migration 0135), and the Decisions cap counts it and is checked
  * right before each call to it.
  */
 const { AiError } = require('../util');
@@ -58,7 +58,7 @@ function kindRunsWhere(kind) {
 
 /**
  * The run statuses check() counts, the one list the coverage read takes too: kindSpend and spendByRouteKey read
- * run_route_month_spend, whose trigger (migration 0133) adds a run's cost only while its status is one of these.
+ * run_route_month_spend, whose trigger (migration 0134) adds a run's cost only while its status is one of these.
  */
 const COUNTED_STATUSES = Object.freeze(['succeeded', 'cached']);
 

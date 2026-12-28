@@ -304,7 +304,7 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
             const month = await db.prepare(`SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
                 WHERE created_at >= ? AND ${where.sql} AND status IN ('succeeded', 'cached')`).get(monthStart.toISOString(), ...where.args);
             // Decisions: Google's Decisions API answers with no run, and its cap counts those calls too (setup/caps
-            // NO_RUN_KEYS): its requests rows with no run, the ones migration 0134 totals.
+            // NO_RUN_KEYS): its requests rows with no run, the ones migration 0135 totals.
             let api30 = null, apiMonth = null;
             if (kind === 'decide') {
                 const calls = `SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM requests
