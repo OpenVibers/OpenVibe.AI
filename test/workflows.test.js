@@ -35,6 +35,7 @@ const EXAMPLES = {
     'media.analyze': { media_url: '__MEDIA__/fixture.mp4', language: 'en' },
     'network.site_copy': { sites: [{ id: 'live', name: 'OpenVibe.Live', what: 'live streaming' }], links: [{ id: 'tools', name: 'Tools', about: 'online tools' }] },
     'network.guest_answer': { question: 'How do I go live from my browser?', context: 'The Go live page', site: 'live' },
+    'network.term_discovery': { site: 'blog', url: 'https://openvibe.blog/p/nat', revision: 'rev-1', title: 'NAT traversal', text: 'Tailscale Funnel and WebRTC help with NAT traversal.' },
     'ai.chat': { messages: [{ role: 'user', content: 'hello' }] },
     'ai.complete': { messages: [{ role: 'user', content: 'hello' }], tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: { q: { type: 'string' } } } } }] },
     'ai.generate': { prompt: 'Write a haiku about SQLite.' },
@@ -87,6 +88,8 @@ const EXAMPLES = {
 for (const k of new Set(Object.values(KIND_TO_WORKFLOW).concat('live.complete'))) EXAMPLES[k] = PASS;
 // Moved from passthrough to a versioned template (WS-O task 2): structured input.
 EXAMPLES['live.viewers.plan'] = { stable: 'Stream: Rust night by ann. Roster: goosebot (a goose who loves croutons), bytebot (a pedantic compiler).', volatile: 'Transcript [1:34] it compiles!\nChat: bob: LETS GO', max_lines: 2, temperature: 0.9 };
+const viewerV3 = require('./fixtures/viewer-plan-v3');
+EXAMPLES[viewerV3.KEY] = viewerV3.scheduled;
 EXAMPLES['live.viewers.reply'] = { stable: 'Stream: Rust night by ann. Roster: goosebot.', situation: 'ann is celebrating a build.', bot: 'goosebot', streamer_line: 'goosebot what do you think', max_words: 18 };
 EXAMPLES['live.viewers.fold'] = { channel_memory: 'croutons', personas: [{ username: 'goosebot', memory: '', lines: ['honk', 'croutons are soup confetti', 'compile faster'] }] };
 EXAMPLES['live.viewers.clone'] = { name: 'bob', overview: 'Hypes every build.', memory: '', samples: ['LETS GO', 'W'] };
@@ -152,7 +155,7 @@ t.test('boot seeds every required workflow key', async () => {
     const keys = (await h.registry.listWorkflows()).map(w => w.key);
     for (const k of ['content.wiki', 'wiki.generate_space', 'wiki.generate_page', 'blog.draft_post', 'blog.write_digest', 'blog.write_satire', 'news.summarize_story', 'news.compare_perspectives', 'news.review_brief', 'publishing.review_cited', 'reviews.summarize_entity', 'deals.enrich_deal',
         'coupons.extract_coupon', 'trade.summarize_market_context', 'trade.summarize_person', 'codes.generate_docs', 'games.generate_lore', 'moderation.classify', 'tools.describe', 'food.suggest_recipes', 'food.read_pantry_photo', 'pics.describe_image', 'rent.screen_listing', 'chat.member.reply', 'chat.member.turn', 'chat.vibe.listen', 'chat.persona.image',
-        'live.translate', 'live.stream.describe_frame', 'live.stream.summarize', 'live.viewers.reply', 'live.chat.insight', 'live.hero.slogans', 'live.stream.recap', 'network.site_copy', 'network.guest_answer']) {
+        'live.translate', 'live.stream.describe_frame', 'live.stream.summarize', 'live.viewers.reply', 'live.chat.insight', 'live.hero.slogans', 'live.stream.recap', 'network.site_copy', 'network.guest_answer', 'network.term_discovery']) {
         assert.ok(keys.includes(k), `missing ${k}`);
     }
     for (const k of ['default.chat', 'default.json', 'default.embedding', 'default.image', 'wiki.generate', 'blog.draft', 'news.summarize', 'reviews.summarize', 'deals.enrich', 'coupons.extract', 'trade.summarize', 'codes.generate_docs', 'games.generate_lore', 'tools.describe', 'moderation.classify', 'food.suggest', 'food.vision', 'rent.screen', 'chat.member']) {
@@ -259,6 +262,100 @@ t.test('translation of non-text short-circuits without a provider call', async (
     assert.strictEqual(r.body.run.output.reason, 'not_translatable');
     assert.strictEqual(r.body.run.provenance.provider, null);
     assert.strictEqual(h.pool.stats.stub.calls, before);
+});
+
+t.test('unversioned scheduled/Preview and explicit old pins keep viewer replies, threads and near-tick streamer intent', async () => {
+    const key = 'live.viewers.plan';
+    const wf = await h.registry.activeWorkflow(key);
+    const tpl = await h.registry.getTemplate(key);
+    assert.strictEqual(wf.steps[0].template, key);
+    assert.strictEqual(tpl.output_schema.properties.lines.items.properties.target.enum[0], 'viewer');
+    const saved = h.pool.execute;
+    const seen = [];
+    const line = { bot: 'goosebot', target: 'viewer', reply_to: 'fixtureviewer', thread: '23', topic: 'compiles', delay_ms: 200, text: 'the build did it!', reason: 'asked in chat' };
+    const reply = { ...line, target: 'streamer', reply_to: null, text: 'yes, the build passed!' };
+    h.pool.execute = async (route, op, req, ctx) => {
+        const exec = await saved(route, op, req, ctx);
+        if (!req.cacheKey?.startsWith(key + ':')) return exec;
+        seen.push(req);
+        const next = req.messages[0].content.includes('Must handle now') ? [reply, line] : [line];
+        return { ...exec, result: { ...exec.result, json: { skip: false, notes: '', lines: next, threads_close: [19] } } };
+    };
+    try {
+        for (const [path, pinned] of [['Scheduled', false], ['Preview', false], ['Explicit legacy pin', true], ['Deferred near-tick', false]]) {
+            const regular = path !== 'Deferred near-tick';
+            const input = { ...EXAMPLES[key], volatile: [
+                path, 'New chat since last look:\nfixtureviewer: did it compile?',
+                'Open conversations:\n- thread #23 (bot to viewer, goosebot & fixtureviewer)',
+                !regular ? 'Must handle now:\n- streamer: goosebot, did the build pass?' : '',
+            ].filter(Boolean).join('\n\n') };
+            const r = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: requestToken(), body: { workflow: key, ...(pinned ? { version: wf.version } : {}), input } });
+            assert.strictEqual(r.status, 201, r.text);
+            assert.strictEqual(r.body.run.status, 'succeeded', r.text);
+            assert.deepStrictEqual(r.body.run.output, { skip: false, notes: '', lines: regular ? [line] : [reply, line], threads_close: ['19'] }, path);
+            assert.match(seen.at(-1).system[0].text, /streamer addressed chat or named an AI viewer, answer that first/);
+            assert.match(seen.at(-1).messages[0].content, /fixtureviewer: did it compile/);
+        }
+        // Fully shaped V3 JSON still cannot opt into the new director via a legacy task key.
+        const stillOld = await request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: requestToken(), body: { workflow: key, input: {
+            stable: JSON.stringify(viewerV3.scheduled.stable), volatile: JSON.stringify(viewerV3.scheduled.volatile), max_lines: 2,
+        } } });
+        assert.strictEqual(stillOld.status, 201, stillOld.text);
+        assert.strictEqual(stillOld.body.run.output.lines[0].target, 'viewer');
+        assert.strictEqual(seen.length, 5);
+    } finally { h.pool.execute = saved; }
+});
+
+t.test('V3 is used only on explicit scoped calls; quiet and rejected inputs do not reach a provider', async () => {
+    const { KEY, scheduled, preview } = viewerV3;
+    const run = (input) => request(h.base, 'POST', '/api/v1/runs?wait=5000', { tok: requestToken(), body: { workflow: KEY, input } });
+    const saved = h.pool.execute;
+    const prompts = [];
+    h.pool.execute = async (route, op, req, ctx) => {
+        assert.ok(req.cacheKey.startsWith(KEY + ':'));
+        prompts.push(req);
+        const exec = await saved(route, op, req, ctx);
+        return { ...exec, result: { ...exec.result, json: { skip: false, notes: '', lines: [
+            { bot: 'goosebot', target: 'ambient', reply_to: null, thread: '23', delay_ms: 800, text: 'it compiled!', reason: 'fresh speech' },
+        ], threads_close: ['23'] } } };
+    };
+    try {
+        for (const mode of ['Scheduled', 'Preview with deliberate local moment']) {
+            const input = mode === 'Scheduled' ? scheduled : { ...scheduled, volatile: { ...scheduled.volatile, moment: { source: 'manual', kind: 'nudge', salience: 0.8 } } };
+            const result = await run(input);
+            assert.strictEqual(result.status, 201, result.text);
+            assert.strictEqual(result.body.run.status, 'succeeded', result.text);
+            assert.strictEqual(result.body.run.output.lines[0].text, 'it compiled!');
+            assert.strictEqual(result.body.run.output.lines[0].thread, null);
+            assert.deepStrictEqual(result.body.run.output.threads_close, []);
+            const text = prompts.at(-1).messages[0].content;
+            assert.ok(text.includes(JSON.stringify(input.volatile)));
+            assert.match(prompts.at(-1).system[0].text, /aggregate message length, emote and question rates/);
+            assert.doesNotMatch(text, /fixtureviewer|Open conversations:/);
+        }
+        const before = h.pool.stats.stub.calls;
+        const zero = { ...scheduled, max_lines: 0, volatile: { ...scheduled.volatile, budget: { ...scheduled.volatile.budget, max_lines: 0 } } };
+        const emptyRoster = { ...preview, stable: { ...preview.stable, bots: [] }, volatile: { ...scheduled.volatile, bot_prior_lines: [], human_chat_style: null } };
+        for (const input of [preview, zero, emptyRoster]) {
+            const r = await run(input);
+            assert.strictEqual(r.status, 201, r.text);
+            assert.strictEqual(r.body.run.status, 'succeeded', r.text);
+            assert.deepStrictEqual(r.body.run.output, { skip: true, notes: '', lines: [], threads_close: [] });
+            assert.strictEqual(r.body.run.provenance.provider, null);
+            assert.strictEqual(Number(r.body.run.usage.cost_usd), 0);
+        }
+        const malformed = (changes) => ({ ...scheduled, volatile: { ...scheduled.volatile, ...changes } });
+        for (const input of [EXAMPLES['live.viewers.plan'], { ...scheduled, max_lines: 9 },
+            malformed({ human_chat_style: undefined }), malformed({ human_chat_style: { median_words: 4, emote_rate: 0.2 } }),
+            malformed({ local_wake_kinds: ['streamer'] }), malformed({ messages: [{ name: 'fictional', text: 'a fixture' }] }),
+        ]) {
+            const bad = await run(input);
+            assert.strictEqual(bad.status, 422, bad.text);
+            assert.strictEqual(bad.body.code, 'input.invalid');
+        }
+        assert.strictEqual(h.pool.stats.stub.calls, before);
+        assert.strictEqual(prompts.length, 2);
+    } finally { h.pool.execute = saved; }
 });
 
 t.test('direct operations are runs of ai.<op>', async () => {

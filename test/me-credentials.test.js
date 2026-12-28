@@ -180,6 +180,9 @@ t.test('a run on behalf of the person tries their key first; only_my_keys never 
     mode = 'ok';
     let r = await request(h.base, 'PUT', '/api/v1/me/credentials/openai', { tok: person, body: { provider: 'openai', key: API_KEY, models: { chat: 'm-chat' } } });
     assert.strictEqual(r.status, 200, r.text);
+    // Dana allows Live, the service that runs for her here, to use her keys (L55 C3).
+    r = await request(h.base, 'PUT', '/api/v1/me/key-apps/live', { tok: person, body: { provider: '*' } });
+    assert.strictEqual(r.status, 200, r.text);
     const run = async () => await request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: service, body: { workflow: 'live.viewers.line', input: { role: 'chat', user: 'say hi' }, on_behalf_of: { type: 'user', id: DANA } } });
     r = await run();
     assert.strictEqual(r.status, 201, r.text);

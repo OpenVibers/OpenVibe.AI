@@ -17,6 +17,8 @@ module.exports = {
     filters: { after: 'native', safe_search: 'native', size: 'local', orientation: 'local', format: 'local' },
     class: 'metasearch',
     setting: 'EXCHANGE_SEARXNG_URL',
+    // A language (ja), or a language in a country (ja-JP); a country alone it cannot ask for (server/search/locale.js).
+    locale: (b) => (b.language ? ['language', 'region'] : []),
     async search(b, { fetchImpl, env, kind = 'web' }) {
         const base = env.EXCHANGE_SEARXNG_URL;
         // An instance on this host's loopback (the operator's own, from config) is asked directly over http; any
@@ -32,6 +34,7 @@ module.exports = {
             safesearch: '1',
             ...(images ? { categories: 'images' } : {}),
             ...(range ? { time_range: range } : {}),
+            ...(!images && b.language ? { language: b.region ? `${b.language}-${b.region.toUpperCase()}` : b.language } : {}),
         }).toString();
         const out = await get(url);
         // No result because the instance's own engines refused it (rate limits, CAPTCHAs: every one of them on 11-20) is

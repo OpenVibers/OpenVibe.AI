@@ -4,9 +4,9 @@
  *
  * A video.analyze run reads one video, and only a video OpenVibe.Media holds:
  *
- *   media_id       a Media object. AI asks Media for a signed download URL as the run's owner; Media
- *                  answers 404 for an object that owner may not read, so Media decides who may read
- *                  what. Nothing else is asked of it.
+ *   media_id       a Media object. AI asks Media for a signed download URL as the run's verified viewer
+ *                  (never the body's on_behalf_of); Media answers 404 for an object that viewer may not
+ *                  read, so Media decides who may read what. Nothing else is asked of it.
  *   attachment_id  a composer attachment (Media's own attachments API, composer.attachment@1). Its id
  *                  is unguessable and Media serves the bytes under it; Media answers 404 when there is
  *                  no such attachment.
@@ -53,24 +53,72 @@ function createSource({ config = {}, mediaStore = null, fetchImpl = globalThis.f
         return Math.min(cfg.maxBytes || 1024 ** 3, room);
     }
 
-    /** The bytes of a URL, into a file in the work directory. */
+    /**
+     * The bytes of a URL, into a file in the work directory.
+     *
+     * The body is read with a reader that the signal cancels. Node's `for await` over a fetch body can stay pending
+     * forever when the signal aborts while the loop is busy writing a chunk (Node 22). A run stopped or shut down
+     * in the middle of its download would then never end, and the shutdown would wait for it.
+     */
     async function download(url, { dir, signal = null, maxBytes }) {
-        const res = await fetchImpl(url, { signal: signal || AbortSignal.timeout(cfg.fetchTimeoutMs || 20 * 60000) });
+        const sig = signal || AbortSignal.timeout(cfg.fetchTimeoutMs || 20 * 60000);
+        const res = await fetchImpl(url, { signal: sig });
         if (res.status === 404) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that video, or the requester may not read it');
         if (res.status === 401 || res.status === 403) throw new AiError(403, 'media.forbidden', 'the requester may not read this video');
         if (!res.ok) throw new AiError(503, 'media.unavailable', 'OpenVibe.Media answered ' + res.status);
+        // An ok answer without a body (a 204, say) holds no video. It is refused before the file is opened: a throw
+        // after the open would leave the file's descriptor open after the run's cleanup removed its name.
+        if (!res.body || typeof res.body.getReader !== 'function') throw new AiError(503, 'media.unavailable', 'OpenVibe.Media answered ' + res.status + ' without the video');
+        const aborted = () => (sig.reason instanceof Error ? sig.reason : Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        const reader = res.body.getReader();
         const file = path.join(dir, 'video-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.bin');
         const out = fs.createWriteStream(file);
+        // A write that fails (the disk filled up after roomFor, or an I/O error) is the run's failure, never an
+        // uncaught error that stops the service, and never a short file taken for the whole video.
+        let writeErr = null;
+        const writeFailed = (err) => (err && (err.code === 'ENOSPC' || err.code === 'EDQUOT')
+            ? new AiError(503, 'media.no_space', 'not enough free disk to analyse a video right now')
+            : new AiError(503, 'media.write_failed', 'the video could not be written to the work directory'));
+        const onWriteError = (err) => { if (!writeErr) writeErr = writeFailed(err); reader.cancel().catch(() => { /* already closed */ }); };
+        out.on('error', onWriteError);
+        const onAbort = () => { reader.cancel().catch(() => { /* already closed */ }); };
+        sig.addEventListener('abort', onAbort, { once: true });
+        const drained = () => new Promise((resolve, reject) => {
+            const settle = () => { out.off('drain', settle); out.off('error', settle); out.off('close', settle); if (writeErr) reject(writeErr); else resolve(); };
+            out.once('drain', settle);
+            out.once('error', settle);
+            out.once('close', settle);
+        });
         let size = 0;
+        let whole = false;
         try {
-            for await (const chunk of res.body) {
-                size += chunk.length;
+            if (sig.aborted) throw aborted();
+            for (;;) {
+                const { done, value } = await reader.read();
+                // A cancel on abort ends the read as if the body were done: that is not the whole video.
+                if (sig.aborted) throw aborted();
+                if (writeErr) throw writeErr;
+                if (done) break;
+                size += value.length;
                 if (size > maxBytes) throw new AiError(413, 'media.too_large', 'the video is larger than the read cap');
-                if (!out.write(chunk)) await new Promise((r) => out.once('drain', r));
+                if (!out.write(value)) await drained();
+                if (writeErr) throw writeErr;
             }
+            whole = true;
+        } catch (err) {
+            reader.cancel().catch(() => { /* already closed */ });
+            throw err;
         } finally {
-            await new Promise((r) => out.end(r));
+            sig.removeEventListener('abort', onAbort);
+            // The file is closed before the download ends either way, so the run's cleanup can remove it.
+            await new Promise((r) => {
+                if (out.closed) return r();
+                out.once('close', r);
+                if (whole && !writeErr) out.end(); else out.destroy();
+            });
         }
+        // The last bytes are written by the end: a failure there is a short file, not the video.
+        if (writeErr) throw writeErr;
         return { file, size };
     }
 

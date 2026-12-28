@@ -20,6 +20,7 @@
  * The provider is not enabled yet (no production key), so nothing here runs in production yet: the
  * adapter is written so that turning the provider on is a one-line change in server/batch/providers.
  */
+const textStatus = require('../../providers/text-status');
 const BatchProviderError = require('./openai-compatible').BatchProviderError;
 
 /** The window Anthropic promises for its answers. */
@@ -84,7 +85,7 @@ function createAnthropicAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch,
         if (!res.ok) {
             let detail = text.slice(0, 300);
             try { const j = JSON.parse(text); detail = (j && j.error && (j.error.message || j.error.code)) || detail; } catch { /* keep the text */ }
-            throw new BatchProviderError(`the provider's batch API refused the request (${res.status}): ${detail}`, { code: 'batch.provider_refused', status: 502 });
+            throw new BatchProviderError(`the provider's batch API refused the request (${res.status}): ${detail}`, { code: 'batch.provider_refused', status: 502, upstreamStatus: res.status, retryAfter: res.headers?.get('Retry-After') });
         }
         if (raw) return text;
         try { return JSON.parse(text || '{}'); } catch { return {}; }
@@ -123,7 +124,7 @@ function createAnthropicAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch,
             if (!fileId) return '';
             if (/^https?:\/\//.test(fileId)) {
                 const res = await fetchImpl(fileId, { headers: { Accept: 'application/json', 'x-api-key': apiKey || '' }, signal: AbortSignal.timeout(timeoutMs) });
-                if (!res.ok) throw new BatchProviderError(`the provider's results file could not be read (${res.status})`, { code: 'batch.provider_refused', status: 502 });
+                if (!res.ok) throw new BatchProviderError(`the provider's results file could not be read (${res.status})`, { code: 'batch.provider_refused', status: 502, upstreamStatus: res.status, retryAfter: res.headers?.get('Retry-After') });
                 return res.text();
             }
             return call('GET', `/messages/batches/${encodeURIComponent(fileId)}`, { raw: true });
@@ -144,7 +145,7 @@ function createAnthropicAdapter({ baseUrl, apiKey, fetchImpl = globalThis.fetch,
                     out.push({
                         custom_id: row.custom_id,
                         ok: true,
-                        output: { text: answer },
+                        ...textStatus.anthropic(result.message), ...(textStatus.anthropic(result.message).incomplete ? { stop_reason: textStatus.stopReason.anthropic(result.message) } : {}), output: { text: answer },
                         usage: { input: (usage && usage.input_tokens) || 0, output: (usage && usage.output_tokens) || 0, cached: 0, cache_write: 0 },
                     });
                 } else {

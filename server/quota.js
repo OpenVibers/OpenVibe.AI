@@ -72,7 +72,7 @@ function estimatePercentile(hist, q) {
     return LATENCY_BUCKETS_MS[LATENCY_BUCKETS_MS.length - 1];
 }
 
-function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAllowance = null, tiers = null } = {}) {
+function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAllowance = null, tiers = null, onUsage = null } = {}) {
     const nowSec = () => Math.floor(clock.now() / 1000);
     const windowStart = (w, t = nowSec()) => Math.floor(t / WINDOWS[w]) * WINDOWS[w];
 
@@ -119,7 +119,7 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         ON CONFLICT(scope_type, scope_id, "window", window_start, workflow_prefix)
         DO UPDATE SET files = usage_counters.files + excluded.files, file_bytes = usage_counters.file_bytes + excluded.file_bytes`);
 
-    const reserveTx = async (ctx, costUsd = 0) => {
+    const reserveTx = async (ctx, costUsd, requestsOnly) => {
         try {
             return await db.tx(async () => {
         const qs = await applicable(ctx);
@@ -130,10 +130,10 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
             const c = await getCounter.get(q.scope_type, cid, q.window, ws, q.workflow_prefix || '') || { requests: 0, tokens: 0, cost_usd: 0 };
             let reason = null;
             if (q.max_requests != null && c.requests + 1 > q.max_requests) reason = `${q.max_requests} requests per ${q.window}`;
-            else if (q.max_tokens != null && c.tokens >= q.max_tokens) reason = `${q.max_tokens} tokens per ${q.window}`;
+            else if (!requestsOnly && q.max_tokens != null && c.tokens >= q.max_tokens) reason = `${q.max_tokens} tokens per ${q.window}`;
             // With a cost estimate (10:13) the cap must hold for spent + estimate, so concurrent
             // reservations see each other's dollars; without one the old at-cap check stands.
-            else if (q.max_cost_usd != null && (costUsd > 0 ? c.cost_usd + costUsd > q.max_cost_usd : c.cost_usd >= q.max_cost_usd)) reason = `$${q.max_cost_usd} per ${q.window}`;
+            else if (!requestsOnly && q.max_cost_usd != null && (costUsd > 0 ? c.cost_usd + costUsd > q.max_cost_usd : c.cost_usd >= q.max_cost_usd)) reason = `$${q.max_cost_usd} per ${q.window}`;
             if (reason) {
                 const retryAfter = ws + WINDOWS[q.window] - t;
                 if (!worst || retryAfter > worst.retryAfter) worst = { q, cid, reason, retryAfter };
@@ -191,9 +191,10 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
      * transaction -- the estimate is bumped into every counter now, so a concurrent
      * reservation is checked against spent + reserved, never the same empty budget twice;
      * account() then reconciles the delta (actual - estimate) via `reservedCostUsd`.
+     * `requestsOnly` counts a server-proven no-inference run without consuming token or cost allowance.
      */
-    async function reserve(ctx, { costUsd = 0 } = {}) {
-        const r = await reserveTx(ctx, Math.max(0, Number(costUsd) || 0));
+    async function reserve(ctx, { costUsd = 0, requestsOnly = false } = {}) {
+        const r = await reserveTx(ctx, requestsOnly ? 0 : Math.max(0, Number(costUsd) || 0), requestsOnly);
         if (!r.ok) {
             throw new AiError(429, 'quota.exceeded', `quota exceeded for ${r.q.scope_type} ${r.cid}: ${r.reason}`, {
                 retry_after_seconds: Math.max(1, r.retryAfter), quota: { id: r.q.id, scope_type: r.q.scope_type, scope_id: r.cid, window: r.q.window },
@@ -241,7 +242,23 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
                 if (q.workflow_prefix) keys.set(`${q.scope_type}|${cid}|${q.window}|${q.workflow_prefix}`, { scope_type: q.scope_type, scope_id: cid, window: q.window, workflow_prefix: q.workflow_prefix, ws: windowStart(q.window, t) });
             }
             for (const k of keys.values()) await bumpFiles.run(k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix, count, bytes);
-            return { files: count, file_bytes: bytes };
+            return { files: count, file_bytes: bytes, counted: [...keys.values()] };
+        });
+    }
+
+    /**
+     * Take back what reserve() (`reserved`, its counted windows) and chargeFiles() (`files`, its result) counted for a
+     * request that was refused before it was stored (runs.js: the run's locked admission refused it), so a refused run is
+     * never counted. Only the request and the files: reserve() moved no dollars for it.
+     */
+    const takeBack = db.prepare(`UPDATE usage_counters SET requests = GREATEST(requests - ?, 0), files = GREATEST(files - ?, 0), file_bytes = GREATEST(file_bytes - ?, 0)
+        WHERE scope_type = ? AND scope_id = ? AND "window" = ? AND window_start = ? AND workflow_prefix = ?`);
+    async function unreserve(reserved, files = null) {
+        await db.tx(async () => {
+            for (const k of Array.isArray(reserved) ? reserved : []) await takeBack.run(1, 0, 0, k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix);
+            for (const k of files && Array.isArray(files.counted) ? files.counted : []) {
+                await takeBack.run(0, Number(files.files) || 0, Number(files.file_bytes) || 0, k.scope_type, k.scope_id, k.window, k.ws, k.workflow_prefix);
+            }
         });
     }
 
@@ -317,7 +334,7 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         for (const a of tried) if (await has(a.provider_key)) covered += Math.max(0, Number(a.cost_usd) || 0);
         return Math.max(0, Number(cost) - covered);
     }
-    async function account(ctx, reserved, { provider, model, tokensIn = 0, tokensOut = 0, tokensCached = 0, cost = 0, attempts = null, writeUsage = true, runId = null, traceId = null, hold = null, reservedCostUsd = 0, unbilled = false }) {
+    async function account(ctx, reserved, { provider, model, tokensIn = 0, tokensOut = 0, tokensCached = 0, cost = 0, attempts = null, writeUsage = true, runId = null, traceId = null, hold = null, reservedCostUsd = 0, unbilled = false, deferTiers = false }) {
         const tokens = tokensIn + tokensOut;
         const day = iso(clock.now()).slice(0, 10);
         let freeUsd = 0;
@@ -355,13 +372,23 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
             }
             await recordStats(day, attempts);
         });
-        if (tiers && hold) {
+        // usage_daily changed: whoever keeps usage totals in memory (the router's placement, plan 241) drops them.
+        const forgetUsage = () => { if (writeUsage && typeof onUsage === 'function') { try { onUsage(); } catch { /* a cache, never the run */ } } };
+        const settleTiers = async () => {
+            if (!(tiers && hold)) return;
             // Confirmed unbilled (10:40): nothing reached a billable provider call, so the
             // hold goes back (release) instead of committing a zero settle that keeps the
             // budget counted until expiry. A billed zero (free allowance) still settles.
             if (unbilled) await tiers.release(hold);
             else await tiers.settle(hold, { tokens: (Number(tokensIn) || 0) + (Number(tokensOut) || 0), usd: Math.max(0, (Number(cost) || 0) - freeUsd) });
-        }
+        };
+        // Called inside a caller's transaction (a batch answer's accounting commits with its run): the tier
+        // budget is another service, told only once that transaction has committed.
+        // The usage cache is dropped now and again once that transaction has committed: a read between the two would
+        // otherwise keep the totals from before this run's usage.
+        forgetUsage();
+        if (deferTiers) return { settleTiers: async () => { forgetUsage(); await settleTiers(); } };
+        await settleTiers();
     }
 
     /**
@@ -502,7 +529,7 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         return { max_cost_usd: Math.min(...rows.map((r) => r.max_cost_usd)), spent, window: 'day' };
     }
 
-    return { reserve, chargeFiles, account, statsFor, list, upsert, usage, usageSeries, counters, paidBudget, freeAllowance, WINDOWS };
+    return { reserve, unreserve, chargeFiles, account, statsFor, list, upsert, usage, usageSeries, counters, paidBudget, freeAllowance, WINDOWS };
 }
 
 module.exports = { createQuotas, WINDOWS };

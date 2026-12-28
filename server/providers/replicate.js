@@ -14,6 +14,7 @@
  * base is https://api.replicate.com/v1; Authorization: Bearer <API token>.
  */
 const { AGENT, ProviderError, deadline, describeAbort } = require('./common');
+const { readCapped, LIMITS } = require('../capped-body');
 
 const DEFAULT_BASE_URL = 'https://api.replicate.com/v1';
 const MODEL_RE = /^[a-z0-9][a-z0-9_.-]{0,63}\/[a-z0-9][a-z0-9_.-]{0,99}$/;
@@ -111,7 +112,10 @@ function createReplicateProvider(record, { apiKey = '', fetchImpl = globalThis.f
             const type = String((res.headers && res.headers.get && res.headers.get('content-type')) || '');
             const fromName = (/\.([a-z0-9]{3,4})(?:\?|$)/i.exec(url) || [])[1] || 'png';
             const format = (/^image\/([a-z0-9.+-]+)/i.exec(type) || [null, fromName])[1].toLowerCase().replace('jpeg', 'jpg').replace('svg+xml', 'svg');
-            images.push({ url: null, b64: Buffer.from(await res.arrayBuffer()).toString('base64'), format });
+            const bytes = await readCapped(res, LIMITS.providerImage).catch((err) => {
+                throw err && err.code === 'body.too_large' ? new ProviderError(`Replicate's picture is larger than ${LIMITS.providerImage} bytes`, { code: 'provider.output' }) : err;
+            });
+            images.push({ url: null, b64: bytes.toString('base64'), format });
         }
         return { images, model, usage: { input: 0, output: images.length, cached: 0 } };
     }

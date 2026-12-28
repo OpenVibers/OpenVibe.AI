@@ -71,6 +71,13 @@ t.test('upstream refusals and thrown errors cannot echo the key; no retries', as
     }
 });
 
+t.test('an empty account (402) is a failed check, though Setup\'s Test reads the key as accepted', async () => {
+    const result = await checkProvider(provider, { env, fetchImpl: async () => response(402, { error: { message: 'Insufficient Balance' } }) });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.error, 'http_402');
+    assert.strictEqual(result.http_status, 402);
+});
+
 t.test('missing keys and cross-origin model lists never make a request', async () => {
     const fetchImpl = async () => { throw new Error('must not fetch'); };
     const missing = await checkProvider(provider, { env: {}, fetchImpl });

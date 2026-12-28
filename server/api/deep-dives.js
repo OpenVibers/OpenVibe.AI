@@ -151,7 +151,7 @@ function deepDivesRouter({ config, runs, auth, deepDive, store, capture = null, 
     r.post('/api/v1/deep-dives/:id/cancel', create, async (req, res) => {
         try {
             const { dd } = await owned(req, req.params.id);
-            const run = await runs.cancel(dd.run_id, req.principal, { trace: req.ov.traceId, principalHas: has });
+            const run = await runs.cancel(dd.run_id, req.principal, { trace: req.ov.traceId, principalHas: (cap) => has(req, cap) });
             const fresh = await store.get(dd.id);
             res.json({ deep_dive: stateOf(fresh, run) });
         } catch (err) { sendError(res, err, req.ov, log); }

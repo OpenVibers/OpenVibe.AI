@@ -1,6 +1,7 @@
 'use strict';
 const { createHash } = require('node:crypto');
 const { requestFor, query } = require('../transport');
+const { readCapped, LIMITS } = require('../../capped-body');
 
 const DAY = 24 * 60 * 60 * 1000;
 const cache = new Map();
@@ -48,7 +49,10 @@ module.exports = {
             throw new Error('Pixabay image host is not allowed');
         const r = await fetchImpl(url.href, { redirect: 'error', signal: AbortSignal.timeout(15000), headers: { accept: 'image/*' } });
         if (!r.ok) throw Object.assign(new Error('Pixabay image unavailable'), { status: 502, code: 'search.image_unavailable' });
-        return { body: Buffer.from(await r.arrayBuffer()), type: r.headers.get('content-type') || 'image/jpeg' };
+        const body = await readCapped(r, LIMITS.searchImage).catch((err) => {
+            throw err && err.code === 'body.too_large' ? Object.assign(new Error('Pixabay image is too large'), { status: 502, code: 'search.image_too_large' }) : err;
+        });
+        return { body, type: r.headers.get('content-type') || 'image/jpeg' };
     },
 };
 

@@ -265,21 +265,40 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
     const holdKey = `ai-hold:${s.requestId}`;
     const settleKey = `ai-settle:${s.requestId}`;
 
+    async function routeRate(facts, meta) {
+        if (s.lockedMargin === undefined) s.lockedMargin = typeof lockedMargin === 'function' ? await lockedMargin(s.subject).catch(() => null) : null;
+        if (s.plan === undefined) s.plan = typeof memberPlan === 'function' ? await memberPlan(s.subject).catch(() => null) : null;
+        const margin = s.plan === 'pro' && facts && facts.provider_access === 'OWN_DEPLOYMENT' ? 0 : s.lockedMargin;
+        return margin != null && typeof meta.retailFor === 'function' ? meta.retailFor(margin) : meta.retail;
+    }
+
+    /** One stable hold for one actual provider request. This never increases the caller's cap. */
+    async function holdPhysical({ amount, version, provider, model }) {
+        if (s.holdId || s.released || s.settled || amount <= 0n || s.maxCostNano != null && amount > s.maxCostNano) {
+            throw new AiError(402, 'billing.physical_cap', 'the physical attempt hold does not fit this request');
+        }
+        const created = await manager.hold({
+            idempotency_key: holdKey, subject: s.subject, ...(s.projectId ? { project_id: s.projectId } : {}),
+            ...(s.credentialId ? { credential_id: s.credentialId } : {}),
+            max_nano_usd: String(amount), rate_version: version,
+            request_fingerprint: sha256({ provider, model, version, amount: String(amount), subject: s.subject, project_id: s.projectId }),
+            service: 'ai', ...(s.forService ? { for_service: s.forService } : {}),
+        }, s.requestId);
+        s.holdId = created.hold_id;
+        s.heldNano = BigInt(String(created.held_nano_usd ?? amount));
+        if (!s.holdId || s.heldNano < amount) {
+            if (s.holdId) await release().catch(() => {});
+            throw new AiError(402, 'billing.physical_cap', 'Balance did not hold the entire attempt');
+        }
+    }
+
     /**
      * The first managed paid attempt holds its worst case. A later managed fallback with a bigger worst case
      * extends the hold by the difference (never above max_cost_usd); a refused extension skips that offer.
      */
     async function onRoute(facts, meta) {
-        if (s.settled || s.released) return null;
-        if (!meta) return null;                                                   // a person's own key or machine
-        // A person's locked margin (Billing's price book, 12-08: the prices in force when you joined are the most you pay),
-        // read once per request; the card is then the lower one. Unknown (Billing unreachable, an app): today's card.
-        if (s.lockedMargin === undefined) s.lockedMargin = typeof lockedMargin === 'function' ? await lockedMargin(s.subject).catch(() => null) : null;
-        // Pro: an open model on OpenVibe's own machines (the offer's provider_access OWN_DEPLOYMENT) at cost, margin 0
-        // (the owner's membership decision of 12-07, plan §2.6). Unknown membership: the card as before.
-        if (s.plan === undefined) s.plan = typeof memberPlan === 'function' ? await memberPlan(s.subject).catch(() => null) : null;
-        const margin = s.plan === 'pro' && facts && facts.provider_access === 'OWN_DEPLOYMENT' ? 0 : s.lockedMargin;
-        const rate = margin != null && typeof meta.retailFor === 'function' ? meta.retailFor(margin) : meta.retail;
+        if (s.settled || s.released || !meta) return null;
+        const rate = await routeRate(facts, meta);
         // The card this request is charged on: the retail card, halved when the request is a batch.
         const base = retailOf(rate);
         const card = applyDiscount(base, discount);
@@ -415,21 +434,19 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
         return { input_tokens: Math.max(0, whole - cached - cacheWrite), cached_read_tokens: cached, cache_write_tokens: cacheWrite, output_tokens: Math.max(0, Math.trunc(Number(usage.output) || 0)) };
     }
 
-    /** One settle, with the four token counts, the answering card, the supply cost and the attempts. */
-    async function settle({ usage = {}, supplyCostUsd = 0, attempts = [] } = {}) {
+    /**
+     * The settle this answer owes, worked out without telling Billing: null when there is nothing to settle,
+     * { exceeded } when a batch's route cost more than the customer was charged (the hold is released instead),
+     * otherwise { body }.
+     */
+    async function prepareSettle({ usage = {}, supplyCostUsd = 0, attempts = [] } = {}) {
         if (!s.holdId || s.settled || s.released) return null;
         if (s.pending) await s.pending;
         // A batch settles only when the route it really used costs at most what the customer was charged.
         // When it does not, the hold is released, nothing is charged, and the caller keeps waiting.
         if (s.costCheck) {
             const check = await s.costCheck({ usage: usageOf(usage), retail: s.retail, retailBase: s.retailBase, provider: s.answeredProvider, model: s.answeredModel, supplyCostUsd });
-            if (check && check.ok === false) {
-                await release();
-                const err = new Error(check.reason || 'the route cost more than the customer was charged');
-                err.code = 'batch.cost_exceeded';
-                err.status = 409;
-                throw err;
-            }
+            if (check && check.ok === false) return { exceeded: check.reason || 'the route cost more than the customer was charged' };
         }
         // The provider's own cost comes as a float from the rate cards; turn it into integer nano-USD through a
         // decimal string (never a nano conversion by float multiplication).
@@ -445,9 +462,45 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
             byok: false,
             attempts: Array.isArray(attempts) ? attempts : [],
         };
+        return { body };
+    }
+
+    /**
+     * Write a prepared settle as owed, in the caller's transaction: it commits with the run it pays for, so a
+     * worker that stops before Billing hears of it (or Billing's answer is lost) leaves the same body and key
+     * for the outbox to deliver, never a run that is finished and unpaid. Throws when it cannot be written.
+     */
+    async function owe(prepared) {
+        if (!prepared || !prepared.body || !s.holdId || s.settled || s.released) return null;
+        if (!manager.enqueueSettle) throw new AiError(503, 'billing.unavailable', 'Billing is not configured on this service, so a settle cannot be kept');
+        const key = await manager.enqueueSettle({ holdId: s.holdId, requestId: s.requestId, body: prepared.body, error: null });
+        s.owed = key || prepared.body.idempotency_key;
+        return s.owed;
+    }
+
+    /** One settle, with the four token counts, the answering card, the supply cost and the attempts. */
+    async function settle(args = {}, { prepared = null } = {}) {
+        if (!s.holdId || s.settled || s.released) return null;
+        const p = prepared || await prepareSettle(args);
+        if (!p) return null;
+        if (p.exceeded) {
+            await release();
+            const err = new Error(p.exceeded);
+            err.code = 'batch.cost_exceeded';
+            err.status = 409;
+            throw err;
+        }
+        const body = p.body;
         s.settled = true;
         try {
-            return await manager.settle(s.holdId, body, s.requestId);
+            const out = await manager.settle(s.holdId, body, s.requestId);
+            // An owed settle Billing took at once: its queued row is closed (Billing's own key makes a second
+            // delivery harmless; closing it saves one).
+            if (s.owed && manager.settleSent) {
+                try { await manager.settleSent(s.owed); }
+                catch (merr) { manager.log.warn(`[credits] settle ${settleKey} was taken; its queued row stays for the outbox: ${merr && merr.message}`); }
+            }
+            return out;
         } catch (err) {
             s.settled = false;
             // Durable: Billing may be down or slow now; the same body and key are retried by the outbox.
@@ -457,6 +510,23 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
             }
             throw err;
         }
+    }
+
+    /**
+     * Preserve the settle with the same database commit as the physical usage record. Return the
+     * immediate delivery step; after a crash or a lost reply the existing outbox uses the same key.
+     */
+    async function queuePhysical({ usage, supplyCostNano, retail, attempts }) {
+        if (!s.holdId || !manager.enqueueSettle || !manager.settleSent)
+            throw new AiError(503, 'billing.physical_unavailable', 'the physical settlement outbox is not available');
+        const body = { idempotency_key: settleKey, usage: usageOf(usage), retail,
+            supply_cost_nano_usd: String(supplyCostNano), byok: false, attempts };
+        await manager.enqueueSettle({ holdId: s.holdId, requestId: s.requestId, body });
+        const holdId = s.holdId;
+        return async () => {
+            await manager.settle(holdId, body, s.requestId);
+            await manager.settleSent(settleKey);
+        };
     }
 
     /** Release a hold whose request never produced a token; harmless when no hold was ever made. */
@@ -472,7 +542,7 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
     }
 
     return {
-        onRoute, holdRoute, observe, settle, release, projectedNano, usageOf, requestId: s.requestId,
+        onRoute, holdRoute, holdPhysical, routeRate, queuePhysical, observe, prepareSettle, owe, settle, release, projectedNano, usageOf, requestId: s.requestId,
         get holdId() { return s.holdId; }, get heldNano() { return s.heldNano; }, get retail() { return s.retail; },
         get streamedChars() { return s.streamedChars; }, get settled() { return s.settled; }, get released() { return s.released; },
         get inputTokens() { return s.inputTokens; }, get payer() { return s.payer; },
@@ -486,7 +556,7 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
  * `tokens` is injectable for tests; production mints a service token for openvibe.billing (the four hold
  * capabilities). Network is reached only for the OAuth token, never to resolve a project's owner (D12).
  */
-function createCredits({ config, db = null, registry = null, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, tokens = null, networkUrl = '' }) {
+function createCredits({ config, db = null, registry = null, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, tokens = null, networkUrl = '', onSettled = null }) {
     const cfg = (config && config.credits) || {};
     // On for everyone, or the owner's testers try it first (12-08): the facade decides per person (server/index.js).
     if (!cfg.enabled && !(Array.isArray(cfg.testers) && cfg.testers.length)) return null;
@@ -509,6 +579,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
         ? require('./credit-settlements').createCreditSettlements({
             db, clock, log, registry,
             send: (row) => billing.settle(row.hold_id, row.body, row.request_id),
+            onSent: onSettled,
             retryMs: cfg.settleRetryMs, maxRetryMs: cfg.settleMaxRetryMs,
         })
         : null;
@@ -571,6 +642,7 @@ function createCredits({ config, db = null, registry = null, env = process.env, 
             return billing.release(holdId, requestId);
         },
         enqueueSettle: settlements ? (row) => settlements.enqueue(row) : null,
+        settleSent: settlements ? (id) => settlements.markSent(id) : null,
         drainSettlements: settlements ? (opts) => settlements.runOnce(opts) : async () => ({ skipped: 'disabled' }),
         pendingSettlements: settlements ? () => settlements.pending() : async () => [],
         startSettlements: settlements ? () => settlements.start() : () => null,

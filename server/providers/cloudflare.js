@@ -15,6 +15,7 @@
  * address). Authorization: Bearer <API token> with Workers AI (and AI Gateway) permissions.
  */
 const { AGENT, ProviderError, postJson, deadline, describeAbort } = require('./common');
+const { readCapped, LIMITS } = require('../capped-body');
 
 const DEFAULT_BASE_URL = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID';
 
@@ -102,7 +103,9 @@ function createCloudflareProvider(record, { apiKey = '', fetchImpl = globalThis.
         }
         const type = String((res.headers && res.headers.get && res.headers.get('content-type')) || '');
         if (res.ok && /^image\//i.test(type)) {
-            const bytes = Buffer.from(await res.arrayBuffer());
+            const bytes = await readCapped(res, LIMITS.providerImage).catch((err) => {
+                throw err && err.code === 'body.too_large' ? new ProviderError(`Cloudflare answered a picture larger than ${LIMITS.providerImage} bytes`, { code: 'provider.output' }) : err;
+            });
             return [{ url: null, b64: bytes.toString('base64'), format: type.replace(/^image\//i, '').replace(/;.*$/, '').replace('jpeg', 'jpg') }];
         }
         const text = await res.text().catch(() => '');

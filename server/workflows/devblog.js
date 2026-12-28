@@ -31,6 +31,9 @@ const workflows = [{ key: 'content.devblog', name: 'Draft a devblog from merged 
             returns: 'A named devblog with sections, hero art and the full patch notes folded in.',
             access: { guest: false, signed_in: true, floor_18: false }, costs_coins: true,
             start_url: 'https://openvibe.blog/write',
+            artifact_type: 'post', destination: { product: 'blog', lands_as: 'draft' },
+            prerequisites: [{ code: 'own_item', text: 'The project must be yours.' }],
+            evidence: { status: 'verified', check: 'OpenVibe.AI test/devblog.test.js' },
         },
     } }];
 const SLOP = /\b(unleashed|supercharged|level up|game changer|next level)\b/i;

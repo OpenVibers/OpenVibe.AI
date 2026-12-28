@@ -109,6 +109,10 @@ function load(env = process.env) {
         trafficShare: {
             k: Math.max(20, int(env.AI_TRAFFIC_SHARE_K, 20)),
         },
+        // The largest JSON answer a public read sends (plan 238, server/transfer-limit.js): 8 MiB, never under 1 KiB.
+        publicReads: {
+            maxAnswerBytes: Math.max(1024, int(env.AI_PUBLIC_MAX_ANSWER_BYTES, 8 * 1024 * 1024)),
+        },
 
         // PostgreSQL (ADR-035): DATABASE_URL serves (PgBouncer), DATABASE_DIRECT_URL migrates (owner role).
         db: { url: env.DATABASE_URL || '', directUrl: env.DATABASE_DIRECT_URL || '' },
@@ -165,6 +169,9 @@ function load(env = process.env) {
             elevenLabsKeyRef: String(env.AI_ELEVENLABS_KEY_REF || 'env:AI_ELEVENLABS_API_KEY').trim(),
             elevenLabsBaseUrl: trimUrl(env.AI_ELEVENLABS_BASE_URL || 'https://api.elevenlabs.io'),
             timeoutMs: int(env.AI_SPEECH_TIMEOUT_MS, 60000),
+            // Read-aloud in a voice on the person's own computer (voice machine:<id>, plan 141): off unless
+            // AI_MACHINE_VOICES=1, and only once OpenVibe.Bot carries bot.command@1 1.2.0's speech value.
+            machineVoices: env.AI_MACHINE_VOICES === '1',
         },
         // ── Spend safety for runs nobody pays for (the free allowance, the anonymous Try it) ──
         // A run with no person's own token, no app project, no service run-token budget and no own key may
@@ -228,6 +235,13 @@ function load(env = process.env) {
         // L36 Y7: the task-aware router's fallback chain tries at most this many providers.
         routing: {
             maxAttempts: Math.max(1, int(env.AI_ROUTING_MAX_ATTEMPTS, 3)),
+            // Plan 241: how long placement keeps a provider's usage totals in memory (per provider and period start,
+            // cleared whenever a run's usage is recorded). 0, the default, reads usage_daily on every decision.
+            usageCacheMs: Math.max(0, Math.min(60000, int(env.AI_ROUTING_USAGE_CACHE_MS, 0))),
+            // A person who waits (an interactive run) gives an offer measured slow (its median answer at or over this,
+            // server/providers/slow-offers.js) only this long to start answering while another model can still take
+            // the run; then the next model answers. Background runs keep their own room. 0 turns it off.
+            firstAnswerMs: Math.max(0, Math.min(60000, int(env.AI_FIRST_ANSWER_MS, 10000))),
         },
         // AI Exchange P7 (PLAN §D/§E): alias routes ranked by measured evidence. Off by default; with the flag
         // off nothing is written and no order changes. The EWMA alpha, the minimum sample count below which
@@ -250,6 +264,8 @@ function load(env = process.env) {
         modelCatalog: {
             enabled: bool(env.AI_MODEL_CATALOG, false),
         },
+        // No capped provider dispatch in a fresh install or after turning the guarded route off.
+        physicalAttemptCap: { enabled: bool(env.AI_PHYSICAL_ATTEMPT_CAP, false) },
         // Configurable local HTTP seam: POST {operation, request} JSON to this URL.
         httpSeamUrl: trimUrl(env.AI_HTTP_SEAM_URL),
         // A local model server speaking the OpenAI API (llama.cpp's llama-server, Ollama's /v1): the provider `local`,
@@ -270,6 +286,10 @@ function load(env = process.env) {
             // In tests the wait caps at 2 s, not 20 s: queued local work still gets its turn (holders in tests run
             // hundreds of ms), but a stuck slot cannot stall a whole file for twenty seconds.
             waitMs: Math.max(0, int(env.AI_LOCAL_LLM_WAIT_MS, nodeEnv === 'test' ? 2000 : 20000)),
+            // One shared service across apps (plan new 243, server/budget/local-share.js): seconds of local model time per
+            // caller per window, e.g. `search=600,live=120,*=300`. Empty (the default) budgets nobody.
+            callerBudgets: String(env.AI_LOCAL_LLM_CALLER_BUDGETS || '').trim(),
+            budgetWindowSeconds: Math.max(1, int(env.AI_LOCAL_LLM_BUDGET_WINDOW_S, 3600)),
             // The same model on a Link machine (plan §AD.23 step 2, server/providers/machine-backed.js): a Bot machine
             // (dev_…), its owner (usr_…) and the model's name there (an Ollama tag, e.g. qwen2.5:1.5b). Unset: the host.
             machine: String(env.AI_LOCAL_LLM_MACHINE || '').trim(),
@@ -392,6 +412,10 @@ function load(env = process.env) {
         // Let routes fall back to the deterministic stub when every real provider fails.
         // Off in production: synthetic output must never stand in for a real answer there.
         stubFallback: bool(env.AI_STUB_FALLBACK, !isProduction),
+        // Plan 210: a search's write step (the sourced answer, the structured fill, research's report) whose pinned
+        // route model cannot answer asks the route's other models once, within the pin's price (4x its output price,
+        // at least $2/Mtok). Off by default: with it off a pin that fails fails the step, as before.
+        searchPinFallback: bool(env.AI_SEARCH_PIN_FALLBACK, false),
         // Live speech streaming (Review 5): default off; AI_AUDIO_STREAM=1 enables /v1/audio/stream.
         audioStreamEnabled: bool(env.AI_AUDIO_STREAM, false),
 
@@ -503,12 +527,16 @@ function load(env = process.env) {
             failureThreshold: Math.max(1, int(env.AI_BREAKER_FAILURES, 3)),
             cooldownMs: int(env.AI_BREAKER_COOLDOWN_MS, 60000),
             // A provider that answered "insufficient balance" is out of money, not flaky: its circuit stays open this
-            // long (10 minutes), shared by every request, before one probe is allowed to spend again.
-            exhaustedCooldownMs: Math.max(60000, int(env.AI_BREAKER_EXHAUSTED_COOLDOWN_MS, 15 * 60000)),
+            // long (an hour), shared by every request, before one probe is allowed to spend again; each failed probe
+            // doubles it up to a day. A usage limit that names a date stays open until that date instead.
+            exhaustedCooldownMs: Math.max(60000, int(env.AI_BREAKER_EXHAUSTED_COOLDOWN_MS, 60 * 60000)),
             // A run of transient failures opens the offer for this long, doubling on every failed probe to the
             // ceiling. The first pause is 30 seconds and the offer is never away for more than 10 minutes.
             transientBackoffMs: Math.max(1000, int(env.AI_BREAKER_BACKOFF_MS, 30000)),
             transientMaxMs: Math.max(30000, int(env.AI_BREAKER_MAX_BACKOFF_MS, 10 * 60000)),
+            // A run of real timeouts in a row (failureThreshold of them) rests the offer this long, not 30 seconds: a slow
+            // free tier is still slow half a minute later (12-23, Gemini's Gemma 4). Capped by transientMaxMs.
+            timeoutRestMs: Math.max(0, int(env.AI_BREAKER_TIMEOUT_REST_MS, 5 * 60000)),
         },
         // One retry on a transient failure (timeout, 429, 5xx, connection reset) before the
         // router moves on to the fallback — Live's rule.
@@ -723,6 +751,8 @@ function load(env = process.env) {
             baseDelayMs: Math.max(100, Math.min(3600000, int(env.AI_WEBHOOK_BASE_DELAY_MS, 10000))),
             maxDelayMs: Math.max(1000, Math.min(86400000, int(env.AI_WEBHOOK_MAX_DELAY_MS, 3600000))),
             tickMs: Math.max(250, Math.min(60000, int(env.AI_WEBHOOK_TICK_MS, 1000))),
+            // find.feed.new|changed|ending (plan new 91): offered to receivers and sent only with Find feeds on.
+            findFeeds: bool(env.AI_FIND_FEEDS, false),
         },
 
         // ── Tier budgets (T6 step 8, server/govern.js): openvibe-sdk/govern in Valkey, off unless AI_GOVERN_TIERS=1.

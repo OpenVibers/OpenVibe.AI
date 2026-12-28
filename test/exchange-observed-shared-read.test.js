@@ -13,6 +13,7 @@ const clock = { now: () => now };
 const sqls = [];
 let calls = 0, fail = false, release = null;
 const db = {
+    tx: async (fn, opts) => { assert.equal(opts.isolation, 'repeatable read'); assert.equal(opts.readOnly, true); return fn(); },
     prepare(sql) {
         sqls.push(sql);
         return { all: async () => { calls++; if (release) await release; if (fail) throw new Error('db away'); return []; } };
@@ -26,7 +27,7 @@ const db = {
         assert.ok(!/created_at::timestamptz\s*>=/.test(sql), 'no per-row cast in the window');
         assert.match(sql, /r\.created_at >= \? AND r\.created_at <= \?/, 'the window compares as text');
     }
-    const perRead = 5;   // attempts, cached, latencies, tokens, the last day's attempts
+    const perRead = 7;   // clean-hour lookup, attempts, cached, latencies, tokens, last day and last hour
 
     let open; release = new Promise((ok) => { open = ok; });
     const both = Promise.all([seen.read({ days: 7 }), seen.read({ days: 7 })]);
@@ -45,8 +46,9 @@ const db = {
 
     now += 61_000; fail = true;
     await assert.rejects(seen.read({ days: 7 }));
+    assert.strictEqual(calls, perRead * 3 + 1, 'failed coverage query stops before any raw scan');
     fail = false;
     await seen.read({ days: 7 });
-    assert.strictEqual(calls, perRead * 5, 'a failed read is not kept');
+    assert.strictEqual(calls, perRead * 4 + 1, 'a failed read is not kept; retry makes a full read');
     console.log('exchange observed: a window is read as text, once, and shared');
 })().catch((e) => { console.error(e); process.exit(1); });

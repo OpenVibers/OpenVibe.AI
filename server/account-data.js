@@ -12,6 +12,10 @@
  * - the free-allowance usage the allowance ledger counts (server/free-allowance.js) and the usage counters: kept,
  *   because the allowance and the spend must still reconcile across their period;
  * - their quota (their own limit) and the marker of what was last pushed to their modules: settings, they go;
+ * - what runs as them in the background (search monitors and Find feeds, search batches, lists and research runs) and
+ *   the Exchange webhooks those report to: their own work, exported and erased, so nothing is searched or sent as them;
+ * - a private GPU rent (own_endpoints): exported; on deletion it is stopped and its subject erased (0130 lets it be
+ *   NULL), and the row stays for Billing to settle the seconds it ran;
  * - the route, template and workflow catalogues: the service's own, with created_by as the staff member's audit trail,
  *   and the audit log itself, which says what was done and by whom.
  *
@@ -33,10 +37,12 @@ const TABLES = [
     // 12-11, "you start it, your Vibes pay": which services a person let spend their Vibes on AI, and the cap a run.
     { table: 'spend_consents', subject: 'subject', file: 'spend-consents.json', columns: ['service', 'task_cap_nano', 'created_at', 'updated_at'], order: 'service', erase: 'delete' },
     { table: 'spend_task_spend', subject: 'subject', file: 'spend-task-spend.json', columns: ['service', 'spent_nano', 'updated_at'], order: 'updated_at', erase: 'delete' },
+    // 12-24: what a run the person's yes pays holds of their caps while it runs (server/spend-consents.js admit/settle).
+    { table: 'spend_task_holds', subject: 'subject', file: 'spend-task-holds.json', columns: ['service', 'hold_nano', 'created_at'], order: 'created_at', erase: 'delete' },
     { table: 'console_sessions', subject: 'subject', file: 'console-sessions.json', columns: ['username', 'created_at', 'expires_at', 'revoked_at'], order: 'created_at' },
     { table: 'person_sessions', subject: 'subject', file: 'person-sessions.json', columns: ['username', 'display_name', 'created_at', 'expires_at', 'revoked_at'], order: 'created_at' },
     { table: 'subject_credentials', subject: 'subject', file: 'provider-credentials.json', order: 'updated_at',
-        columns: ['owner', 'subject', 'provider', 'base_url', 'machine', 'key_hint', 'models', 'budget_usd_day', 'is_default', 'spend_key', 'status', 'checked_at', 'last_error', 'models_count', 'created_at', 'updated_at', 'last_used_at'] },
+        columns: ['owner', 'subject', 'provider', 'base_url', 'machine', 'key_hint', 'models', 'budget_usd_day', 'budget_tz', 'is_default', 'spend_key', 'status', 'checked_at', 'last_error', 'models_count', 'created_at', 'updated_at', 'last_used_at'] },
     // Session-cookie values are never exported; only the person's credential metadata and non-secret reader settings.
     { table: 'session_credentials', subject: 'subject', file: 'provider-session-credentials.json', order: 'created_at',
         columns: ['owner', 'subject', 'provider', 'label', 'created_at', 'last_used_at', 'expires_at', 'expired', 'settings_json'] },
@@ -53,6 +59,8 @@ const TABLES = [
     { table: 'memory_items', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
     { table: 'memory_profiles', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
     { table: 'memory_reads', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
+    // The receipts of a reviewed import or a settled conflict: counts and ids for a retried request, never a text.
+    { table: 'memory_receipts', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
     // Memory M3: import previews are drafts, never part of the person's export; they go with the account like the
     // notes they would become. The payload is sealed, and the row is never read by the account export.
     { table: 'memory_imports', subject: 'owner', value: (usr) => `user:${usr}`, file: null, erase: 'delete' },
@@ -74,6 +82,21 @@ const TABLES = [
     // removed when the account goes, so it stops receiving traffic too.
     { table: 'community_endpoint_offers', subject: 'owner_subject', file: 'community-endpoint-offers.json', order: 'created_at',
         columns: ['id', 'name', 'base_url', 'models', 'hours', 'concurrency', 'price_in', 'price_out', 'audience', 'group_id', 'created_at', 'updated_at'] },
+    // What runs as the person in the background (owner_subject, their usr_ id; a project's prj_ rows are never theirs):
+    // their search monitors and Find feeds, search batches, lists and research runs, and the Exchange webhooks those
+    // and their usage report to. They are the person's own work, so they are exported and go with the account; the
+    // runs, seen rows, things, items and deliveries under them go too (ON DELETE CASCADE), so nothing is searched or
+    // sent as them afterwards. A webhook's signing secret and the key hold of a list or a research run never export.
+    { table: 'search_monitors', subject: 'owner_subject', file: 'search-monitors.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'name', 'search', 'feed', 'interval_s', 'max_cost_usd', 'status', 'next_run_at', 'last_run_at', 'last_error', 'runs', 'created_at', 'updated_at'] },
+    { table: 'exchange_webhook_endpoints', subject: 'owner_subject', file: 'exchange-webhooks.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'url', 'events', 'description', 'created_at', 'updated_at'] },
+    { table: 'search_batches', subject: 'owner_subject', file: 'search-batches.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'status', 'total', 'done_count', 'failed_count', 'cost_usd', 'max_cost_usd', 'created_at', 'updated_at', 'finished_at'] },
+    { table: 'search_lists', subject: 'owner_subject', file: 'search-lists.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'status', 'spec', 'candidates', 'verified', 'matched', 'cost_usd', 'max_cost_usd', 'error', 'created_at', 'updated_at', 'finished_at'] },
+    { table: 'search_research', subject: 'owner_subject', file: 'search-research.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'status', 'spec', 'output', 'rounds', 'cost_usd', 'max_cost_usd', 'error', 'created_at', 'updated_at', 'finished_at'] },
     // Your own endpoint (the Exchange remake, build order 7): a private GPU rent. It is the person's own
     // data while the account lives, so it goes in the export. On deletion the row is anonymized at once and
     // marked stopping, and the next reconciler pass gives the GPU back and lets Billing settle the seconds;
@@ -90,6 +113,28 @@ const TABLES = [
     { table: 'audit_log', subject: 'actor', file: null, erase: { keep: 'the audit trail of what was done and by whom stays; the subject is a tombstone' } },
     // The marker of what was last pushed to the person's modules (server/user-modules.js): their own state.
     { table: 'ai_module_pushes', subject: 'subject_id', file: null },
+    // What a person owns under owner_type 'user' (owner_id is then their usr_ id; an app's or a service's id never
+    // is one): their saved Exchange presets, their deep dives and their video analyses. Their own content, like the
+    // runs, so it is exported and goes with the account (ADR-033).
+    { table: 'ai_presets', subject: 'owner_id', file: 'exchange-presets.json', columns: ['name', 'policy', 'created_at', 'updated_at'], order: 'name', erase: 'delete' },
+    // Their batches are exported too, but kept: the owner's daily loss budget is the sum of what the network absorbed
+    // on batch_items (server/batch/service.js), which go with the batch (ON DELETE CASCADE), so a deletion would let
+    // the network absorb more than the budget that day. The runs that answered the prompts go with the runs above.
+    { table: 'batches', subject: 'owner_id', file: 'batches.json', order: 'created_at',
+        columns: ['id', 'project_id', 'status', 'items', 'discount', 'deadline_at', 'created_at', 'updated_at', 'finished_at'],
+        erase: { keep: 'money records: the daily loss budget sums what the network absorbed on the batch\'s items' } },
+    { table: 'deep_dives', subject: 'owner_id', file: 'deep-dives.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'run_id', 'kind', 'status', 'question', 'depth', 'site_limit', 'price_usd', 'report', 'gaps', 'error_code', 'created_at', 'updated_at', 'finished_at'] },
+    { table: 'video_analyses', subject: 'owner_id', file: 'video-analyses.json', order: 'created_at', erase: 'delete',
+        columns: ['id', 'run_id', 'status', 'media_id', 'depth', 'input', 'report', 'gaps', 'error_code', 'created_at', 'updated_at', 'finished_at'] },
+    // The receipt of each answered request (server/exchange/receipts.js): what it cost and who paid, never the prompt
+    // or the answer. The person reads theirs in the export; the row is a money record kept with the usage.
+    { table: 'ai_receipts', subject: 'owner_id', file: 'receipts.json', columns: ['id', 'run_id', 'body', 'created_at'], order: 'created_at', erase: { keep: ledger } },
+    // The owner settings (server/owner-config.js, server/choices, server/gpu/policy.js, the Setup page): the service's
+    // own configuration, with updated_by as the operator audit trail, kept like the catalogues.
+    ...['ai_category_defaults', 'ai_task_defaults', 'gpu_supply_policy', 'kind_spend_caps', 'owner_economy', 'owner_inference_rules',
+        'owner_routing', 'provider_controls', 'provider_credits', 'provider_secrets', 'provider_spend_caps', 'task_kind_caps']
+        .map((table) => ({ table, subject: 'updated_by', file: null, erase: { keep: 'the owner settings are the service\'s configuration; updated_by is the operator audit trail' } })),
 ];
 
 /** The runs AI made for the person, with their input and their answer. */
@@ -104,7 +149,8 @@ async function extraErase(t, subjects, counts) {
     for (const table of ['exchange_key_usage','exchange_key_months']) counts.add(counts.erased, table, await t.exec(`DELETE FROM ${table} WHERE key_id IN (SELECT id FROM exchange_api_keys WHERE owner = ANY($1::text[]))`, [subjects]));
     counts.add(counts.erased, 'exchange_api_keys', await t.exec('DELETE FROM exchange_api_keys WHERE owner = ANY($1::text[])', [subjects]));
     // A private GPU rent is stopped and anonymized now; its Billing hold and money stay until the reconciler
-    // gives the instance back and settles the seconds (the table's erase is a keep for that reason).
+    // gives the instance back and settles the seconds (the table's erase is a keep for that reason). The subject
+    // may be NULL since migration 0130; the reconciler stops such a rent as the service (server/gpu/endpoints.js).
     counts.add(counts.erased, 'own_endpoints', await t.exec(`UPDATE own_endpoints
         SET status = CASE WHEN status IN ('requested','starting','running','stopping') THEN 'stopping' ELSE status END,
             subject = NULL, display_name = 'deleted endpoint', weights_repo = NULL, weights_file = NULL,
@@ -157,6 +203,15 @@ function create({ db, log = console, memory = null } = {}) {
 const EXEMPT = {
     share_members: 'the sharing system own member rows: the subject is a jsonb subject, so they are erased in extraErase',
     share_access_requests: 'the sharing system own access requests: the subject is a jsonb subject, so they are erased in extraErase',
+    // Columns the SDK's guard reads as a person (openvibe-sdk 0.249.0 checks every person column of a table) that
+    // name none here.
+    'subject_credentials.owner': 'the project, app or `self` the key is stored under, never a person; the row goes with its subject',
+    'session_credentials.owner': 'the project, app or `self` the cookie is stored under, never a person; the row goes with its subject',
+    'templates.owner': 'the product that owns the prompt\'s meaning (ai, blog, chat, network), never a person',
+    'community_endpoint_offers.created_by': 'the caller that registered the offer: its owner themselves or their project\'s app (server/api/seller.js), so the row goes with owner_subject',
+    'citations.author': 'the byline of the cited source as published, never an OpenVibe account; a person\'s citations go with their runs in extraErase',
+    'budget_credit_balances.account_id': 'the provider billing account (an OpenAI or Anthropic organisation from the config), never a person',
+    'budget_credit_attempts.account_id': 'the provider billing account (an OpenAI or Anthropic organisation from the config), never a person',
 };
 
 module.exports = { create, TABLES, TOPICS, EXEMPT, extraExport, extraErase };

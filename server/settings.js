@@ -480,7 +480,7 @@ const classify = (key) => (String(key).endsWith('.key') ? 'secret' : 'internal')
  * The ai.provider_keys store, with the schema rebuilt when a provider is added. `store` is a Proxy so the admin
  * routes, mounted once, keep using the current store; the vault cache is refreshed in onActivate.
  */
-function createProviderKeys({ db, registry, env = process.env, log = console, onChange, imageModel = '' }) {
+function createProviderKeys({ db, registry, env = process.env, clock = { now: () => Date.now() }, log = console, onChange, imageModel = '' }) {
     const vault = require('./vault');
     let store = null;
     let names = [];
@@ -495,10 +495,26 @@ function createProviderKeys({ db, registry, env = process.env, log = console, on
             if (k.endsWith('.key') && (!prev || prev[k] !== v)) changed.add(k.slice(0, -4));
         }
         for (const k of Object.keys(prev || {})) if (k.endsWith('.key') && !(values && Object.prototype.hasOwnProperty.call(values, k))) changed.add(k.slice(0, -4));
+        if (!changed.size) return;
+        const at = new Date(clock.now()).toISOString();
         for (const key of changed) {
-            if (!await registry.getProvider(key)) continue;
+            const prevRow = await registry.getProvider(key);
+            if (!prevRow) continue;
             // The pool's adapter cache stamps itself with updated_at: bumping it rebuilds the adapter with the new key.
-            await registry.upsertProvider({ key }, { actor: `service:${SERVICE}`, origin: 'settings' }).catch((err) => log.warn(`[config] ${PROVIDER_KEYS_NAMESPACE}: ${key} adapter refresh failed: ${err.message}`));
+            // The day the key was set goes with it: a reading of our account's training switch taken before is of the old
+            // key's account (server/providers/account-training.js).
+            await registry.upsertProvider({ key, metadata: { ...(prevRow.metadata || {}), key_changed_at: at } }, { actor: `service:${SERVICE}`, origin: 'settings' })
+                .catch((err) => {
+                    log.warn(`[config] ${PROVIDER_KEYS_NAMESPACE}: ${key} adapter refresh failed: ${err.message}`);
+                    // A reading that would outlive its key is refused with the key: the revision is rejected and the old key restored.
+                    if (prevRow.metadata && prevRow.metadata.account_training) throw err;
+                });
+        }
+        // A record that reads another record's key slot (Gemini's voices read vault:gemini) is on the new key too.
+        for (const p of await registry.listProviders()) {
+            const slot = /^vault:(.+)$/.exec(String(p.secret_ref || ''));
+            if (changed.has(p.key) || !slot || !changed.has(slot[1]) || !p.metadata || !p.metadata.account_training) continue;
+            await registry.upsertProvider({ key: p.key, metadata: { ...p.metadata, key_changed_at: at } }, { actor: `service:${SERVICE}`, origin: p.origin });
         }
     }
 
@@ -602,11 +618,69 @@ function createProviderKeys({ db, registry, env = process.env, log = console, on
     };
 }
 
+const GPU_MARGIN = 'markup_percent';
+const GPU_MARGIN_ITEM = 'ai.gpu';
+
+/**
+ * The write handle of ai.gpus the config routes use (Network's admin page: apply and rollback), with the guard
+ * the provider markup has in server/api/admin.js: Billing's price book is the authority on margins (12-08, locked
+ * prices), so markup_percent may be lowered freely and raised only up to the book's current ai.gpu margin. A
+ * raise is refused when the book has no ai.gpu margin row, and when the book cannot be read (an unread book is
+ * not "no limit"; the owner tries again). The check and the write run in turn, so two saves at once cannot both
+ * compare against the old value. No Billing on this host (development): no book, so no guard.
+ */
+function guardGpuMargin(store, priceBook) {
+    if (!priceBook || !priceBook.configured || typeof priceBook.margin !== 'function') return store;
+    let queue = Promise.resolve();
+    const inTurn = (fn) => { const run = queue.then(fn, fn); queue = run.catch(() => {}); return run; };
+    const field = (message) => [{ path: '/' + GPU_MARGIN, message }];
+    async function check(after) {
+        const before = Number(store.get(GPU_MARGIN)) || 0;
+        if (!(after > before)) return;
+        const book = await priceBook.margin(GPU_MARGIN_ITEM);
+        if (!book.read) {
+            const message = 'Billing\'s price book could not be read, so a higher GPU margin cannot be checked. Nothing changed; try again in a minute.';
+            throw new ConfigError('ai.price_book_unreadable', message, { status: 503, errors: field(message) });
+        }
+        if (book.value == null) {
+            const message = `Billing's price book has no GPU margin yet: a margin above ${before} % needs the owner's ai.gpu row in the book first.`;
+            throw new ConfigError('ai.price_book', message, { status: 422, errors: field(message) });
+        }
+        if (after > book.value) {
+            const message = `A GPU margin of ${after} % is above the ${book.value} % in Billing's price book: a higher price needs the owner's new row in the book first (people who joined before it keep the lower one).`;
+            throw new ConfigError('ai.price_book', message, { status: 422, errors: field(message) });
+        }
+    }
+    const marginOf = (values) => Number(values && values[GPU_MARGIN]) || 0;
+    const guarded = Object.create(store);
+    guarded.apply = (values, o = {}) => inTurn(async () => {
+        const unset = Array.isArray(o.unset) && o.unset.includes(GPU_MARGIN);
+        const given = values && typeof values === 'object' && Object.prototype.hasOwnProperty.call(values, GPU_MARGIN);
+        // Without merge the new revision is only what is sent, so a margin left out is the default 0.
+        const after = unset ? 0 : given ? Number(values[GPU_MARGIN]) : o.merge ? Number(store.get(GPU_MARGIN)) || 0 : 0;
+        await check(after);
+        return store.apply(values, o);
+    });
+    guarded.activate = (revision, o = {}) => inTurn(async () => {
+        const snap = await store.snapshot(revision);
+        if (snap) await check(marginOf(snap.values));
+        return store.activate(revision, o);
+    });
+    guarded.rollback = (o = {}) => inTurn(async () => {
+        const target = await store.rollbackTarget(o.to);
+        const snap = await store.snapshot(target);
+        if (snap) await check(marginOf(snap.values));
+        return store.rollback({ ...o, to: target });
+    });
+    return guarded;
+}
+
 /**
  * The ai.gpus store: the owner's GPU settings. The marketplace origins are written once (AI owns them),
- * the keys and the cap are the owner's.
+ * the keys and the cap are the owner's. `proxy` is the handle the config routes write through: it keeps the
+ * margin within Billing's price book (guardGpuMargin); `store` is AI's own handle (the cap, the quote-only switch).
  */
-async function createGpuSettings({ db, env = process.env, log = console, onChange }) {
+async function createGpuSettings({ db, env = process.env, log = console, onChange, priceBook = null }) {
     const store = await createConfigStore({
         db, service: SERVICE, namespace: GPU_NAMESPACE, schema: GPU_SCHEMA, classify, env, log, onChange,
     });
@@ -644,7 +718,7 @@ async function createGpuSettings({ db, env = process.env, log = console, onChang
 
     return {
         store,
-        proxy: store,
+        proxy: guardGpuMargin(store, priceBook),
         namespace: GPU_NAMESPACE,
         values,
         get sealed() { return Boolean(store.sealed); },
@@ -726,7 +800,9 @@ async function createAccountsSettings({ db, env = process.env, log = console, on
  * Create both namespaces (the DDL is migrations/0028_config.sql), apply ai.exchange to the live config object,
  * load the provider-key cache and reseal plaintext/old-KEK rows once when OV_CONFIG_KEKS is set.
  */
-async function createSettings({ db, config, registry, clock = { now: () => Date.now() }, env = process.env, log = console, onExchange = null }) {
+async function createSettings({ db, config, registry, clock = { now: () => Date.now() }, env = process.env, log = console, onExchange = null, fetchImpl = globalThis.fetch,
+    // The book is read from the Billing that Credits uses, or the usage samples' one (production's colocated Billing).
+    priceBook = require('./price-book').createPriceBook({ billingUrl: (config && config.credits && config.credits.billingUrl) || (config && config.billing && config.billing.billingUrl) || '', fetchImpl, clock, log }) }) {
     const onChange = async ({ namespace, keys, actor, revision }) => {
         const who = actor ? `${actor.type}:${actor.id}` : 'system';
         await registry.audit(who, 'config.change', 'config', namespace, { metadata: { service: SERVICE, namespace, keys, actor: who, revision } });
@@ -739,20 +815,20 @@ async function createSettings({ db, config, registry, clock = { now: () => Date.
         },
     });
     applyExchange(config, exchange.get());
-    const providerKeys = createProviderKeys({ db, registry, env, log, onChange, imageModel: (config.image && config.image.model) || '' });
+    const providerKeys = createProviderKeys({ db, registry, env, clock, log, onChange, imageModel: (config.image && config.image.model) || '' });
     await providerKeys.refresh();
     const batches = await createBatchesSettings({ db, env, log, onChange });
     applyBatches(config, batches.values());
     const free = await createFreeSettings({ db, env, log, onChange, config });
     applyFree(config, free.values());
-    const gpus = await createGpuSettings({ db, env, log, onChange });
+    const gpus = await createGpuSettings({ db, env, log, onChange, priceBook });
     const servers = await createServersSettings({ db, env, log, onChange });
     const accounts = await createAccountsSettings({ db, env, log, onChange });
     // The owner's decisions settings (2026-11-14): per kind, the model, the ladder and the threshold.
     const decisions = await createDecisionsSettings({ db, env, log, onChange });
     if (exchange.sealed) await exchange.reseal().catch((err) => log.warn(`[config] ${EXCHANGE_NAMESPACE}: reseal failed: ${err.message}`));
     if (providerKeys.sealed) await providerKeys.store.reseal().catch((err) => log.warn(`[config] ${PROVIDER_KEYS_NAMESPACE}: reseal failed: ${err.message}`));
-    return { exchange, providerKeys, gpus, servers, accounts, batches, free, decisions, onChange };
+    return { exchange, providerKeys, gpus, servers, accounts, batches, free, decisions, onChange, priceBook };
 }
 
 module.exports = {
@@ -760,5 +836,5 @@ module.exports = {
     FREE_SCHEMA, FREE_RANKS, freeFactors, applyFree,
     SERVICE, SELF, EXCHANGE_SCHEMA, GPU_SCHEMA, GPU_ORIGINS, SERVERS_SCHEMA, ACCOUNTS_SCHEMA, BATCH_SCHEMA,
     applyExchange, applyBatches, originOf, providerKeysSchema, hostRows, accountRows,
-    createGpuSettings, createServersSettings, createAccountsSettings, createBatchesSettings, createSettings,
+    createGpuSettings, createServersSettings, createAccountsSettings, createBatchesSettings, createSettings, guardGpuMargin,
 };

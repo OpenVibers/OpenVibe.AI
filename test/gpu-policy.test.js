@@ -17,7 +17,7 @@ t.test('owner policy saves every changed field with an old and new audit value a
         const policy = createGpuPolicy({ db: h.db, settings: h.settings, clock: { now: () => Date.parse('2026-11-11T12:00:00Z') } });
         const first = await policy.read();
         assert.ok(GPU_SCHEMA.properties['salad.key'] && GPU_SCHEMA.properties['thunder.key'], 'new provider keys use the sealed config schema');
-        assert.strictEqual(first.global.quote_only, true);
+        assert.strictEqual(first.global.quote_only, h.settings.gpus.values().dry_run, 'quote_only is the dry_run switch the provisioner obeys');
         assert.strictEqual(first.providers.find(p => p.key === 'salad').max_replicas, 3);
         assert.strictEqual(first.providers.find(p => p.key === 'vast').enabled, false);
         await policy.save('global', { monthly_cap_nano: '50000000000', interactive_cap_nano: '20000000000', batch_cap_nano: '30000000000' }, owner);
@@ -37,6 +37,28 @@ t.test('owner policy saves every changed field with an old and new audit value a
         assert.ok(rows.some(r => JSON.parse(r.metadata).setting === 'vast.order' && JSON.parse(r.metadata).old === 50 && JSON.parse(r.metadata).new === 3));
         assert.strictEqual(JSON.stringify(rows).includes('test-provider-key-4321'), false);
         await assert.rejects(() => policy.save('salad', { classes: ['interactive'] }, owner), /batch only/);
+    } finally { await h.stop(); }
+});
+
+t.test('quote only is the switch in force: saving it on a fresh install stops rentals, and a later change of dry_run shows', async () => {
+    const h = await boot();
+    try {
+        const policy = createGpuPolicy({ db: h.db, settings: h.settings });
+        const store = h.settings.gpus.store;
+        await store.apply({ dry_run: false }, { merge: true, actor: { type: 'user', id: owner }, reason: 'the test' });
+        await h.db.prepare("DELETE FROM gpu_supply_policy WHERE scope = 'global'").run();
+        // Before: the default here said quotes only while the provisioner rented, and saving quotes only changed nothing.
+        assert.strictEqual((await policy.read()).global.quote_only, false, 'renting is allowed, so the policy says so');
+        const saved = await policy.save('global', { quote_only: true }, owner);
+        assert.strictEqual(saved.quote_only, true);
+        assert.strictEqual(h.settings.gpus.values().dry_run, true, 'the owner asked for quotes only: the provisioner switch is on');
+        assert.strictEqual(h.gpus.config().dry_run, true);
+        assert.strictEqual((await h.ownEndpoints.status()).quote_only, true, 'the public status agrees');
+        // The switch changed elsewhere (the config route): the policy shows the switch, not its own old copy.
+        await store.apply({ dry_run: false }, { merge: true, actor: { type: 'user', id: owner }, reason: 'the test' });
+        assert.strictEqual((await policy.read()).global.quote_only, false);
+        await policy.save('global', { quote_only: true }, owner);
+        assert.strictEqual(h.settings.gpus.values().dry_run, true, 'saving quotes only again is a change, not a no-op');
     } finally { await h.stop(); }
 });
 

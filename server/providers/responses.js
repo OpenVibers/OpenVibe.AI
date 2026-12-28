@@ -12,7 +12,8 @@
  * step-down json_schema -> json_object -> prose for gateways that lack it. No embeddings or
  * transcription: those stay with the `openai` kind.
  */
-const { ProviderError, postJson, schemaInstruction } = require('./common');
+const textStatus = require('./text-status');
+const { ProviderError, postJson, schemaInstruction, scrubKey } = require('./common');
 const usageParser = require('./usage');
 const effortPolicy = require('../effort/providers');
 const { toStrict } = require('./strict-schema');
@@ -44,11 +45,14 @@ function buildBody(req, jsonMode) {
     const hint = json && jsonMode !== 'schema' && jsonMode !== 'strict' ? schemaInstruction(json) : '';
     const sysText = [...(system || []).map(x => x.text), hint].filter(Boolean).join('\n\n');
     if (sysText) body.instructions = sysText;
+    // A spend cap's hard limit (req.hardMaxTokens, providers/spend-cap.js) is all the model may write, its billed reasoning
+    // included: no room on top of it, nor a floor under it.
+    const hard = Number.isSafeInteger(Number(req.hardMaxTokens)) && Number(req.hardMaxTokens) >= 1 ? Number(req.hardMaxTokens) : null;
     if (isReasoningModel(model)) {
-        body.max_output_tokens = Math.max(maxTokens, 256) + 512;
+        body.max_output_tokens = hard || Math.max(maxTokens, 256) + 512;
         body.reasoning = { effort: /^gpt-5/i.test(model) ? 'minimal' : 'low' };
     } else {
-        body.max_output_tokens = maxTokens;
+        body.max_output_tokens = hard || maxTokens;
         if (temperature != null) body.temperature = temperature;
     }
     // 'strict': a loose schema converted so the answer is decoded against it, as in ./openai.js.
@@ -72,15 +76,6 @@ function outputText(j) {
     return parts.join('').trim();
 }
 
-/** An upstream that echoes the bearer key back in its error body never gets it into a thrown error. */
-function scrubKey(err, apiKey) {
-    if (!apiKey || !(err instanceof ProviderError)) return err;
-    if (err.message.includes(apiKey)) err.message = err.message.split(apiKey).join('[redacted]');
-    if (typeof err.stack === 'string' && err.stack.includes(apiKey)) err.stack = err.stack.split(apiKey).join('[redacted]');
-    if (err.body && JSON.stringify(err.body).includes(apiKey)) err.body = null;
-    return err;
-}
-
 function createResponsesProvider(record, { apiKey = '', fetchImpl = globalThis.fetch } = {}) {
     const baseUrl = String(record.base_url || DEFAULT_BASE_URL).replace(/\/+$/, '');
     const headers = () => (apiKey ? { Authorization: `Bearer ${apiKey}` } : {});
@@ -94,7 +89,7 @@ function createResponsesProvider(record, { apiKey = '', fetchImpl = globalThis.f
                 const j = await postJson(`${baseUrl}/responses`, headers(), body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
                 const text = outputText(j);
                 const finishReason = j.status === 'incomplete' ? (j.incomplete_details?.reason || 'incomplete') : undefined;
-                return { text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, finishReason, model: j.model || req.model, usage: usageParser.responsesUsage(j.usage || {}) };
+                return { ...textStatus.responses(j), text: jsonMode === 'strict' ? fitted(text, req.json.schema) : text, json: null, finishReason, model: j.model || req.model, usage: usageParser.responsesUsage(j.usage || {}) };
             } catch (e) {
                 // Gateways without structured-output support: schema -> json_object -> prose.
                 if (e instanceof ProviderError && e.status === 400 && jsonMode && /text\.format|json_schema|json_object|schema|strict/i.test(e.message)) {

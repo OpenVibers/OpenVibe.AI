@@ -65,6 +65,7 @@ function manualMePut(provider, body) {
 }
 const { AiError } = require('./util');
 const { CREDENTIAL_PROVIDERS, credentialProvider } = require('./console/presets');
+const { createKeyDayLimit, validTimeZone, unreadable } = require('./key-day-limit');
 
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 /** The reserved owner of a key the person holds themselves (L36 Y1). */
@@ -198,11 +199,24 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
         return key;
     }
 
+    // "Stop at $X a day" (server/key-day-limit.js): today's use is counted in the person's own day.
+    const dayLimit = createKeyDayLimit({ db, clock, pricing: (config && config.pricing) || {}, keyOf: (row) => row.spend_key || providerKeyFor(row.owner, row.subject) });
     async function spentToday(row) {
-        const day = iso(clock.now()).slice(0, 10);
-        const r = await db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM requests WHERE provider_key = ? AND status = 'ok' AND created_at >= ?").get(row.spend_key || providerKeyFor(row.owner, row.subject), `${day}T00:00:00.000Z`);
-        return r ? Number(r.c) || 0 : 0;
+        return (await dayLimit.usage(row)).used;
     }
+    /**
+     * Taken right before each request on the key: the row is read again then, so a limit set, raised or lowered
+     * while the run waited counts, and a key deleted meanwhile is not used. `service`: a service using the person's
+     * own key, whose grant is read again too (taken back while the run waited: the key is not used). `disclose`: the
+     * refusal may carry the amounts, the limit and the time zone (the person's own run, or a service's own key).
+     */
+    const holdDayOf = (r, { disclose = false, service = null } = {}) => async ({ signal = null } = {}) => {
+        let fresh;
+        try { fresh = await getRow(r.owner, r.subject, r.provider); } catch { throw unreadable(); }
+        if (!fresh) throw new AiError(404, 'credential.not_found', `the ${r.provider} credential was deleted`);
+        if (service && !(grants && await grants.allows(r.subject, service, r.provider))) throw new AiError(403, 'ai.credential_not_allowed', allowHint(service, r.provider));
+        return await dayLimit.hold(fresh, { disclose, signal });
+    };
 
     async function view(row) {
         return {
@@ -342,10 +356,8 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
         }
         if (r.provider === 'link') return;   // the person's own machine: no key, no spend
         secretKey();
-        if (r.budget_usd_day != null && r.budget_usd_day > 0 && await spentToday(r) >= r.budget_usd_day) {
-            const tomorrow = new Date(iso(clock.now()).slice(0, 10) + 'T00:00:00.000Z').getTime() + 86400000;
-            throw new AiError(429, 'quota.exceeded', "this person's own daily budget for their key is spent", { retry_after_seconds: Math.max(60, Math.ceil((tomorrow - clock.now()) / 1000)), quota: { scope: 'credential' } });
-        }
+        // Checked again right before each request (holdDay). Only the service's own key's refusal says how much.
+        await dayLimit.check(r, { disclose: found.own });
     }
 
     /** The decrypted credential for one execution: { providerKey, owner, provider, base_url, apiKey|machine, models, hint }. */
@@ -356,7 +368,7 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
             // The service holds no credential of its own: the person's own key, if they allowed this service (L55 C3).
             const found = await resolveForRun(owner, subject, provider);
             if (found.row) {
-                const self = await selfForRun(subject, provider);
+                const self = await selfForRun(subject, provider, { service: owner });
                 if (self) return self;
             } else if (found.refused) {
                 throw new AiError(403, 'ai.credential_not_allowed', allowHint(owner, provider));
@@ -367,7 +379,7 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
         const providerKey = r.spend_key || providerKeyFor(owner, subject);
         const hint = String(r.key_hint || '').slice(-4);
         if (r.provider === 'link') return { providerKey, owner: r.owner, subject, provider: 'link', machine: r.machine, models: JSON.parse(r.models || '{}'), hint };
-        return { providerKey, owner: r.owner, subject, provider: r.provider, base_url: r.base_url || PROVIDER_BASE_URL[r.provider] || null, apiKey: await openRow(r), models: JSON.parse(r.models || '{}'), hint };
+        return { providerKey, owner: r.owner, subject, provider: r.provider, base_url: r.base_url || PROVIDER_BASE_URL[r.provider] || null, apiKey: await openRow(r), models: JSON.parse(r.models || '{}'), hint, holdDay: holdDayOf(r, { disclose: true }) };
     }
 
     // ── The person's own keys (owner `self`, L36 Y1) ───────────────────────
@@ -377,11 +389,47 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
         if (!SUBJECT_RE.test(String(subject))) return [];
         return await db.prepare("SELECT * FROM subject_credentials WHERE owner = ? AND subject = ? AND provider <> 'link' AND provider NOT LIKE 'search-%' ORDER BY provider").all(SELF_OWNER, subject);
     }
-    async function listSelf(subject) {
-        return (await selfRows(subject)).map(selfView);
+    /** With { limits: true } each key also carries `limit`: its daily limit, today's use and the day's notice. */
+    async function listSelf(subject, { limits = false } = {}) {
+        const rows = await selfRows(subject);
+        if (!limits) return rows.map(selfView);
+        return await Promise.all(rows.map(async (r) => ({ ...selfView(r), limit: await dayLimit.view(r) })));
     }
-    async function hasSelf(subject) {
-        return (await selfRows(subject)).length > 0;
+
+    /**
+     * "Stop at $X a day" beside one of the person's own keys: usd_per_day null (or empty) means no limit; time_zone is
+     * the person's own (IANA, e.g. Europe/Berlin), their day starts at its midnight. A changed amount may notify again.
+     */
+    async function setSelfLimit(subject, provider, body = {}) {
+        if (!SUBJECT_RE.test(String(subject)) || !CREDENTIAL_PROVIDERS.includes(provider)) throw new AiError(404, 'credential.not_found', `no ${provider} key is stored`);
+        const raw = body && body.usd_per_day;
+        const amount = raw == null || raw === '' ? null : Number(raw);
+        if (amount !== null && !(Number.isFinite(amount) && amount > 0 && amount <= 1000)) throw new AiError(422, 'input.invalid', 'The daily limit must be more than $0 and at most $1000, or empty for none.');
+        const zone = body && body.time_zone != null && body.time_zone !== '' ? String(body.time_zone) : null;
+        if (zone !== null && !validTimeZone(zone)) throw new AiError(422, 'input.invalid', 'time_zone must be a time zone name, for example Europe/Berlin.');
+        const prev = await getRow(SELF_OWNER, subject, provider);
+        if (!prev) throw new AiError(404, 'credential.not_found', `no ${provider} key is stored`);
+        const same = prev.budget_usd_day != null && Number(prev.budget_usd_day) === amount;
+        await db.prepare('UPDATE subject_credentials SET budget_usd_day = ?, budget_tz = ?, limit_notice_day = ?, updated_at = ? WHERE owner = ? AND subject = ? AND provider = ?')
+            .run(amount, zone || prev.budget_tz || null, same ? prev.limit_notice_day : null, iso(clock.now()), SELF_OWNER, subject, provider);
+        const row = await getRow(SELF_OWNER, subject, provider);
+        return { provider, limit: await dayLimit.view(row) };
+    }
+    /**
+     * The person's own keys a run may choose by itself. `service`: a service runs for the person (not their own
+     * token), and only the keys of the providers the person allowed that service may be used (L55 C3, the owner's
+     * rule L24: nothing uses a person's key by default); with no grants store, none.
+     */
+    async function grantedRows(subject, service = null) {
+        const rows = await selfRows(subject);
+        if (!service) return rows;
+        if (!grants) return [];
+        const out = [];
+        for (const r of rows) if (await grants.allows(subject, service, r.provider)) out.push(r);
+        return out;
+    }
+    async function hasSelf(subject, { service = null } = {}) {
+        return (await grantedRows(subject, service)).length > 0;
     }
 
     /** A person's provider balance, when that provider exposes one; the key stays inside AI. */
@@ -395,7 +443,7 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
     }
 
     /** A person's own credential for one provider (no key returned to the caller; server-side use only). */
-    async function selfForRun(subject, provider) {
+    async function selfForRun(subject, provider, { service = null } = {}) {
         if (provider === 'link') {
             // Their own computer (plan L55 C3): the machine and the model, no key. Only an app they allowed reaches it.
             const n = await getRow(SELF_OWNER, subject, 'link');
@@ -411,14 +459,15 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
             providerKey: r.spend_key || providerKeyFor(SELF_OWNER, subject, provider), owner: SELF_OWNER, subject,
             provider: r.provider, base_url: r.base_url || PROVIDER_BASE_URL[r.provider] || null,
             apiKey: await openRow(r), models: JSON.parse(r.models || '{}'), hint: String(r.key_hint || '').slice(-4), status: r.status,
+            holdDay: holdDayOf(r, { disclose: !service, service }),
         };
     }
     /** Every self credential a run may try first (L36 Y6). A row whose key cannot be opened is skipped, never fatal. */
-    async function selfForAllRuns(subject) {
+    async function selfForAllRuns(subject, { service = null } = {}) {
         const out = [];
-        for (const r of await selfRows(subject)) {
+        for (const r of await grantedRows(subject, service)) {
             try {
-                const cred = await selfForRun(subject, r.provider);
+                const cred = await selfForRun(subject, r.provider, { service });
                 if (cred) out.push(cred);
             } catch { /* a broken row must not take the person's other keys with it */ }
         }
@@ -444,7 +493,9 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
                       key_hint = excluded.key_hint, models = excluded.models, budget_usd_day = excluded.budget_usd_day,
                       status = 'untested', checked_at = NULL, last_error = NULL, models_count = 0, updated_at = excluded.updated_at`)
             .run(SELF_OWNER, subject, provider, body.base_url || null, seal(key, aadFor(SELF_OWNER, subject, provider)), hintOf(key),
-                JSON.stringify(body.models || {}), body.budget_usd_per_day ? Number(body.budget_usd_per_day) : null,
+                JSON.stringify(body.models || {}),
+                // A save that leaves budget_usd_per_day out keeps the limit already set: a key re-saved never loses it.
+                body.budget_usd_per_day !== undefined ? (Number(body.budget_usd_per_day) > 0 ? Number(body.budget_usd_per_day) : null) : (prev ? prev.budget_usd_day : null),
                 providerKeyFor(SELF_OWNER, subject, provider), prev ? prev.created_at : at, at);
         await testSelf(subject, provider);
         return selfView(await getRow(SELF_OWNER, subject, provider));
@@ -635,7 +686,7 @@ function createCredentials({ db, config, clock = { now: () => Date.now() }, fetc
     return {
         put, get, remove, admit, forRun, spentToday, providerKeyFor,
         putSearch, listSearch, removeSearch, searchForRun,
-        listSelf, hasSelf, selfForRun, selfForAllRuns, putSelf, removeSelf, testSelf, balanceSelf, markFailed, getSelfNode, putSelfNode, removeSelfNode,
+        listSelf, setSelfLimit, hasSelf, selfForRun, selfForAllRuns, putSelf, removeSelf, testSelf, balanceSelf, markFailed, getSelfNode, putSelfNode, removeSelfNode,
         allowedProvidersWithKey, consentUse,
     };
 }

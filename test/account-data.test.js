@@ -203,5 +203,142 @@ t.test('L36: the person\'s self credentials export without the key, and deletion
     } finally { }
 });
 
+// 12-24: what a paid run holds of a person's caps names them (spend_task_holds.subject): it goes in their export, and
+// their deletion erases it with the rest of their spend rows, never someone else's.
+t.test('the holds of their paid runs go in their export and are erased with the account', async () => {
+    const { h, stub } = await getShared();
+    try {
+        for (const [subject, run] of [[A, 'run_hold_ada'], [B, 'run_hold_bo']]) {
+            await h.db.exec("INSERT INTO spend_task_holds (run_id, jti, task_ref, subject, service, hold_nano, created_at) VALUES ($1, $2, NULL, $3, 'codes', 1000000000, '2026-12-24T10:00:00.000Z')", [run, `tok_${run}`, subject]);
+        }
+        const deliver = async (event) => {
+            const body = JSON.stringify({ event, seq: 1 });
+            const res = await fetch(`${h.base}/internal/events`, { method: 'POST', body, headers: { 'Content-Type': 'application/json', ...signDeliveryHeaders(body, SECRET) } });
+            return { status: res.status, json: await res.json().catch(() => null) };
+        };
+        const r = await deliver(ev('evt_01JZ0000000000000000000E04', 'network.account.export_requested', { export_id: 'exp_01JZ0000000000000000000EX4', subject: A }));
+        assert.deepStrictEqual([r.status, r.json.outcome], [200, 'exported']);
+        const part = stub.calls.find((c) => c.url === '/internal/account-exports/exp_01JZ0000000000000000000EX4/parts');
+        const files = Object.fromEntries(part.body.files.map((f) => [f.name, f.content]));
+        assert.deepStrictEqual(files['spend-task-holds.json'].map((x) => [x.service, String(x.hold_nano), new Date(x.created_at).toISOString()]), [['codes', '1000000000', '2026-12-24T10:00:00.000Z']], JSON.stringify(files['spend-task-holds.json']));
+        assert.ok(!JSON.stringify(part.body).includes(B), 'nobody else\'s rows');
+
+        const d = await deliver(ev('evt_01JZ0000000000000000000D04', 'network.account.deleted', { deletion_id: 'del_01JZ0000000000000000000DX4', subject: A, aliases: [] }));
+        assert.deepStrictEqual([d.status, d.json.outcome], [200, 'erased']);
+        assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM spend_task_holds WHERE subject = $1', [A])), 0, 'her holds are erased');
+        assert.strictEqual(Number(await h.db.value('SELECT count(*)::int FROM spend_task_holds WHERE subject = $1', [B])), 1, 'Bo\'s stays');
+    } finally { }
+});
+
+// openvibe-sdk 0.249.0: what a person owns under owner_type 'user' (owner_id) is theirs to read. Their presets, deep
+// dives and video analyses go with the account; their batches and receipts are money records and stay. An app's rows
+// and Bo's are never touched.
+t.test('what they own by owner_id goes in their export; presets, deep dives and video analyses are erased, batches and receipts kept', async () => {
+    const { h, stub } = await getShared();
+    try {
+        const at = '2026-12-24T10:00:00.000Z';
+        for (const [type, id, name] of [['user', A, 'ada'], ['user', B, 'bo'], ['app', 'app_01JZ0000000000000000000APP', 'app']]) {
+            await h.db.exec('INSERT INTO ai_presets (owner_type, owner_id, name, policy, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)', [type, id, `cheap-${name}`, JSON.stringify({ max_usd: 1 }), at]);
+            await h.db.exec("INSERT INTO batches (id, owner_type, owner_id, status, items, created_at, updated_at) VALUES ($1, $2, $3, 'succeeded', 1, $4, $4)", [`bat_${name}`, type, id, at]);
+            await h.db.exec("INSERT INTO deep_dives (id, run_id, owner_type, owner_id, question, depth, site_limit, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'quick', 3, $6, $6)", [`dd_${name}`, `run_dd_${name}`, type, id, `What does ${name} ask?`, at]);
+            await h.db.exec('INSERT INTO video_analyses (id, run_id, owner_type, owner_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)', [`va_${name}`, `run_va_${name}`, type, id, at]);
+            await h.db.exec('INSERT INTO ai_receipts (id, run_id, owner_type, owner_id, body, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [`rcpt_${name}`, `run_rc_${name}`, type, id, JSON.stringify({ cost_usd: 0.01 }), at]);
+        }
+        const deliver = async (event) => {
+            const body = JSON.stringify({ event, seq: 1 });
+            const res = await fetch(`${h.base}/internal/events`, { method: 'POST', body, headers: { 'Content-Type': 'application/json', ...signDeliveryHeaders(body, SECRET) } });
+            return { status: res.status, json: await res.json().catch(() => null) };
+        };
+        const r = await deliver(ev('evt_01JZ0000000000000000000E05', 'network.account.export_requested', { export_id: 'exp_01JZ0000000000000000000EX5', subject: A }));
+        assert.deepStrictEqual([r.status, r.json.outcome], [200, 'exported']);
+        const part = stub.calls.find((c) => c.url === '/internal/account-exports/exp_01JZ0000000000000000000EX5/parts');
+        const files = Object.fromEntries(part.body.files.map((f) => [f.name, f.content]));
+        assert.deepStrictEqual(files['exchange-presets.json'].map((x) => x.name), ['cheap-ada']);
+        assert.deepStrictEqual(files['batches.json'].map((x) => x.id), ['bat_ada']);
+        assert.deepStrictEqual(files['deep-dives.json'].map((x) => [x.id, x.question]), [['dd_ada', 'What does ada ask?']]);
+        assert.deepStrictEqual(files['video-analyses.json'].map((x) => x.id), ['va_ada']);
+        assert.deepStrictEqual(files['receipts.json'].map((x) => x.id), ['rcpt_ada']);
+        assert.ok(!JSON.stringify(part.body).includes(B) && !JSON.stringify(part.body).includes('_bo') && !JSON.stringify(part.body).includes('_app'), 'nobody else\'s rows');
+
+        const d = await deliver(ev('evt_01JZ0000000000000000000D05', 'network.account.deleted', { deletion_id: 'del_01JZ0000000000000000000DX5', subject: A, aliases: [] }));
+        assert.deepStrictEqual([d.status, d.json.outcome], [200, 'erased']);
+        const count = async (table, id) => Number(await h.db.value(`SELECT count(*)::int FROM ${table} WHERE owner_id = $1`, [id]));
+        for (const table of ['ai_presets', 'deep_dives', 'video_analyses']) {
+            assert.strictEqual(await count(table, A), 0, `her ${table} are erased`);
+            assert.strictEqual(await count(table, B), 1, `Bo's ${table} stay`);
+            assert.strictEqual(await count(table, 'app_01JZ0000000000000000000APP'), 1, `the app's ${table} stay`);
+        }
+        for (const table of ['batches', 'ai_receipts']) assert.strictEqual(await count(table, A), 1, `${table} are money records and stay`);
+    } finally { }
+});
+
+// What runs as the person in the background, by owner_subject: their search monitors (with the runs, seen rows and Find
+// feed things under them), search batches, lists and research, and their Exchange webhooks with the deliveries. All of
+// it goes in their export (never a webhook secret) and goes with the account, so no later event is queued for them. A
+// project's webhook and Bo's monitor are never touched.
+t.test('their search monitors, search work and webhooks go in their export and are erased with the account', async () => {
+    const { h, stub } = await getShared();
+    try {
+        const at = '2026-12-27T10:00:00.000Z';
+        const P = 'prj_01JZ0000000000000000000PRJ';
+        for (const [owner, name] of [[A, 'ada'], [B, 'bo'], [P, 'prj']]) {
+            await h.db.exec(`INSERT INTO exchange_webhook_endpoints (id, owner_subject, url, secret, events, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, ARRAY['search.monitor', 'usage']::text[], $5, $5)`, [`whk_${name}`, owner, `https://${name}.example.com/hook`, `whsec_secret_${name}`, at]);
+            await h.db.exec(`INSERT INTO exchange_webhook_deliveries (id, endpoint_id, owner_subject, event_id, event_type, payload, status, created_at)
+                VALUES ($1, $2, $3, $4, 'usage', '{}', 'pending', $5)`, [`whd_${name}`, `whk_${name}`, owner, `evt_${name}`, at]);
+            if (owner === P) continue;
+            await h.db.exec(`INSERT INTO search_monitors (id, owner_subject, name, search, interval_s, status, next_run_at, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, 3600, 'active', $5, $5, $5)`, [`mon_${name}`, owner, `news-${name}`, JSON.stringify({ query: `what ${name} follows` }), at]);
+            await h.db.exec("INSERT INTO search_monitor_runs (id, monitor_id, started_at, status) VALUES ($1, $2, $3, 'ok')", [`monr_${name}`, `mon_${name}`, at]);
+            await h.db.exec('INSERT INTO search_monitor_seen (monitor_id, url_key, first_seen) VALUES ($1, $2, $3)', [`mon_${name}`, `https://${name}.example.com/a`, at]);
+            await h.db.exec(`INSERT INTO find_feed_things (id, monitor_id, thing_key, facts, sources, first_seen, last_seen, changed_at)
+                VALUES ($1, $2, 'k', '{}', '[]', $3, $3, $3)`, [`fthg_${name}`, `mon_${name}`, at]);
+            await h.db.exec("INSERT INTO search_batches (id, owner_subject, status, total, created_at, updated_at) VALUES ($1, $2, 'queued', 1, $3, $3)", [`sbat_${name}`, owner, at]);
+            await h.db.exec("INSERT INTO search_batch_items (batch_id, idx, custom_id, path, body, status) VALUES ($1, 0, 'one', '/v1/search', $2, 'queued')", [`sbat_${name}`, JSON.stringify({ query: `batch ${name}` })]);
+            await h.db.exec("INSERT INTO search_lists (id, owner_subject, status, spec, created_at, updated_at) VALUES ($1, $2, 'verifying', $3, $4, $4)", [`slst_${name}`, owner, JSON.stringify({ query: `list ${name}` }), at]);
+            await h.db.exec("INSERT INTO search_list_items (list_id, idx, name, status, data, created_at) VALUES ($1, 0, 'one', 'match', '{}', $2)", [`slst_${name}`, at]);
+            await h.db.exec("INSERT INTO search_research (id, owner_subject, status, spec, created_at, updated_at) VALUES ($1, $2, 'searching', $3, $4, $4)", [`sres_${name}`, owner, JSON.stringify({ instructions: `research ${name}` }), at]);
+        }
+        const deliver = async (event) => {
+            const body = JSON.stringify({ event, seq: 1 });
+            const res = await fetch(`${h.base}/internal/events`, { method: 'POST', body, headers: { 'Content-Type': 'application/json', ...signDeliveryHeaders(body, SECRET) } });
+            return { status: res.status, json: await res.json().catch(() => null) };
+        };
+        const r = await deliver(ev('evt_01JZ0000000000000000000E06', 'network.account.export_requested', { export_id: 'exp_01JZ0000000000000000000EX6', subject: A }));
+        assert.deepStrictEqual([r.status, r.json.outcome], [200, 'exported']);
+        const part = stub.calls.find((c) => c.url === '/internal/account-exports/exp_01JZ0000000000000000000EX6/parts');
+        const files = Object.fromEntries(part.body.files.map((f) => [f.name, f.content]));
+        assert.deepStrictEqual(files['search-monitors.json'].map((x) => [x.id, x.name]), [['mon_ada', 'news-ada']]);
+        assert.deepStrictEqual(files['exchange-webhooks.json'].map((x) => [x.id, x.url]), [['whk_ada', 'https://ada.example.com/hook']]);
+        assert.deepStrictEqual(files['search-batches.json'].map((x) => x.id), ['sbat_ada']);
+        assert.deepStrictEqual(files['search-lists.json'].map((x) => x.id), ['slst_ada']);
+        assert.deepStrictEqual(files['search-research.json'].map((x) => x.id), ['sres_ada']);
+        assert.ok(!JSON.stringify(part.body).includes('whsec_'), 'a webhook secret is never exported');
+        assert.ok(!JSON.stringify(part.body).includes('_bo') && !JSON.stringify(part.body).includes('_prj'), 'nobody else\'s rows');
+        assert.strictEqual(await h.webhooks.emit({ owner: A, type: 'search.monitor', source: 'before', data: {} }), 1, 'her webhook takes events while the account lives');
+
+        const d = await deliver(ev('evt_01JZ0000000000000000000D06', 'network.account.deleted', { deletion_id: 'del_01JZ0000000000000000000DX6', subject: A, aliases: [] }));
+        assert.deepStrictEqual([d.status, d.json.outcome], [200, 'erased']);
+        const left = async (sql, id) => Number(await h.db.value(sql, [id]));
+        for (const [table, prefix] of [['search_monitors', 'mon'], ['exchange_webhook_endpoints', 'whk'], ['search_batches', 'sbat'], ['search_lists', 'slst'], ['search_research', 'sres']]) {
+            assert.strictEqual(await left(`SELECT count(*)::int FROM ${table} WHERE id = $1`, `${prefix}_ada`), 0, `her ${table} are erased`);
+            assert.strictEqual(await left(`SELECT count(*)::int FROM ${table} WHERE id = $1`, `${prefix}_bo`), 1, `Bo's ${table} stay`);
+        }
+        for (const [table, column] of [['search_monitor_runs', 'monitor_id'], ['search_monitor_seen', 'monitor_id'], ['find_feed_things', 'monitor_id']]) {
+            assert.strictEqual(await left(`SELECT count(*)::int FROM ${table} WHERE ${column} = $1`, 'mon_ada'), 0, `the ${table} under her monitor go`);
+        }
+        assert.strictEqual(await left('SELECT count(*)::int FROM search_batch_items WHERE batch_id = $1', 'sbat_ada'), 0);
+        assert.strictEqual(await left('SELECT count(*)::int FROM search_list_items WHERE list_id = $1', 'slst_ada'), 0);
+        assert.strictEqual(await left('SELECT count(*)::int FROM exchange_webhook_deliveries WHERE owner_subject = $1', A), 0, 'her deliveries go with the webhook');
+        assert.strictEqual(await left('SELECT count(*)::int FROM exchange_webhook_endpoints WHERE owner_subject = $1', P), 1, 'a project\'s webhook stays');
+        assert.strictEqual(await h.webhooks.emit({ owner: A, type: 'search.monitor', source: 'after', data: {} }), 0, 'nothing is queued for her afterwards');
+        assert.strictEqual(await h.webhooks.emit({ owner: B, type: 'search.monitor', source: 'after', data: {} }), 1, 'Bo still gets his');
+        const confirmation = stub.calls.find((c) => c.url === '/internal/account-deletions/del_01JZ0000000000000000000DX6/confirmations');
+        assert.ok(confirmation, 'the confirmation was sent');
+        assert.strictEqual(confirmation.body.erased.search_monitors, 1);
+        assert.strictEqual(confirmation.body.erased.exchange_webhook_endpoints, 1);
+    } finally { }
+});
+
 t.test('shutdown', async () => { if (sharedH) await sharedH.stop(); if (sharedStub) await sharedStub.close(); });
 t.run();

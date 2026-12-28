@@ -117,6 +117,26 @@ const creation = {
             properties: { guest: { type: 'boolean' }, signed_in: { type: 'boolean' }, floor_18: { type: 'boolean' } },
         },
         costs_coins: { type: 'boolean' }, start_url: str({ format: 'uri' }),
+        // The typed fields of ai.creation@1 1.1.0: optional, so an entry written before them is still a creation.
+        artifact_type: str({ enum: ['post', 'article', 'outline', 'image', 'icon', 'caption', 'alt_text', 'summary', 'comparison', 'analysis', 'documentation', 'app', 'recipe', 'check', 'text'] }),
+        prerequisites: arrayOf({
+            type: 'object', additionalProperties: false, required: ['code', 'text'],
+            properties: { code: str({ enum: ['sign_in', 'age_18', 'coins', 'product_role', 'connected_account', 'own_item'] }), text: str({ maxLength: 160 }) },
+        }),
+        destination: {
+            type: 'object', additionalProperties: false, required: ['product', 'lands_as'],
+            properties: {
+                product: str({ enum: ['ai', 'blog', 'codes', 'community', 'design', 'food', 'games', 'live', 'media', 'meme', 'news', 'pics', 'quest', 'rent', 'reviews', 'space', 'tools', 'trade', 'wiki'] }),
+                lands_as: str({ enum: ['draft', 'proposal', 'saved', 'shown'] }), place: str({ maxLength: 80 }), url: str({ format: 'uri' }),
+            },
+        },
+        evidence: {
+            type: 'object', additionalProperties: false, required: ['status'],
+            properties: {
+                status: str({ enum: ['verified', 'uncertain'] }), check: str({ maxLength: 200 }), result_contract: str(),
+                checked_at: str({ format: 'date-time' }), note: str({ maxLength: 200 }),
+            },
+        },
     },
 };
 const creationList = {
@@ -125,7 +145,7 @@ const creationList = {
 };
 route('get', '/creations', {
     operationId: 'listCreations', summary: 'What AI can make: every creation that is live now', tags: ['creations'], security: [],
-    description: 'Public, cached for five minutes and open to every origin (Access-Control-Allow-Origin: *). One entry per thing AI can make, built from the registered workflows and tasks (ai.creation-list@1): the product, a plain name, what the person gives it and what comes back, the workflow or task behind it, who may use it, whether it can cost coins and where to start. Only a workflow whose status is active is listed. The same list as Markdown is GET /api/v1/creations.md, or this path with ?format=markdown, and it is in /llms.txt.',
+    description: 'Public, cached for five minutes and open to every origin (Access-Control-Allow-Origin: *). Each answer carries an ETag over what it says (generated_at and the "as of" time in the Markdown left out); send it back in If-None-Match and an unchanged list answers 304 with no body. One entry per thing AI can make, built from the registered workflows and tasks (ai.creation-list@1): the product, a plain name, what the person gives it and what comes back, the workflow or task behind it, who may use it, whether it can cost coins and where to start. Only a workflow whose status is active is listed. The same list as Markdown is GET /api/v1/creations.md, or this path with ?format=markdown, and it is in /llms.txt.',
     responses: { 200: json('The live catalogue', creationList), ...errors([429]) },
 });
 route('get', '/creations.md', {
@@ -134,6 +154,64 @@ route('get', '/creations.md', {
     responses: { 200: { description: 'The catalogue as Markdown', content: { 'text/markdown': { schema: { type: 'string' } } } }, ...errors([429]) },
 });
 
+
+// ── The AI companies OpenVibe sends work to now (server/companies.js) ───────────────────────
+const answer = str({ enum: ['yes', 'no', 'unknown'] });
+const aiCompany = {
+    type: 'object', additionalProperties: false,
+    required: ['id', 'company', 'label', 'says', 'uses', 'models', 'keeps', 'trains', 'our_account', 'region', 'wording', 'policy_url', 'checked_on'],
+    properties: {
+        id: str({ pattern: '^[a-z0-9-]{1,80}$' }), company: str(),
+        label: str({ enum: ['private', 'anonymized', 'community'] }),
+        says: str({ description: 'What the company does with what you send, in plain words; "We don\'t know" when nobody recorded it' }),
+        uses: arrayOf(str()), models: arrayOf(str()),
+        keeps: { type: 'object', additionalProperties: false, required: ['answer', 'days', 'source'], properties: { answer, days: nullable('integer'), source: nullable('string', { format: 'uri' }) } },
+        trains: { type: 'object', additionalProperties: false, required: ['answer', 'source'], properties: { answer, source: nullable('string', { format: 'uri' }) } },
+        our_account: arrayOf({
+            type: 'object', additionalProperties: false, required: ['switch', 'on', 'proof', 'source', 'checked_on'],
+            description: 'Where the company trains unless an account turns it off: which side our account is on. on is null when nobody checked in the last 90 days, and then it may train.',
+            properties: {
+                switch: str({ description: 'The side where it does not train, in words ("on the Gemini API paid tier")' }), on: nullable('boolean'),
+                proof: nullable('string', { description: 'What was seen on our account, and where' }), source: nullable('string', { format: 'uri' }),
+                checked_on: nullable('string', { format: 'date' }),
+            },
+        }),
+        region: nullable('string'), wording: nullable('string', { description: 'The company\'s own words, as read on its page' }),
+        policy_url: nullable('string', { format: 'uri' }), checked_on: nullable('string', { format: 'date' }),
+    },
+};
+const workCount = { type: 'object', additionalProperties: false, required: ['workflow', 'n'], properties: {
+    workflow: str(), n: { type: ['integer', 'null'], minimum: 5 },
+} };
+const workFacts = { type: 'object', additionalProperties: false, required: ['average_ms', 'timed_runs', 'own_runs', 'lent_runs', 'located_runs'],
+    properties: { average_ms: { type: ['integer', 'null'], minimum: 0 },
+        ...Object.fromEntries(['timed_runs', 'own_runs', 'lent_runs', 'located_runs'].map((k) => [k, integer({ minimum: 0 })])) } };
+const workPeriod = { type: 'object', additionalProperties: false, required: ['total', 'work', 'facts'], properties: {
+    total: integer({ minimum: 0 }), work: arrayOf(workCount), facts: workFacts,
+} };
+const workHour = { type: 'object', additionalProperties: false, required: ['hour', 'n', 'work'], properties: {
+    hour: str({ format: 'date-time' }), n: integer({ minimum: 0 }), work: arrayOf(workCount),
+} };
+route('get', '/work-day', {
+    operationId: 'getWorkDay', summary: 'Finished work across OpenVibe, with thirty days of hourly aggregates', tags: ['creations'], security: [],
+    description: 'Public, cached for five minutes. Only successful, non-synthetic service work without a person on whose behalf it ran. Fixed UTC workflow/hour cells below five are excluded from every total and comparison. Inside each cell a timed, own or lent count of one to four is dropped before any sum, so no two windows differ by it. Own and lent runs need evidence of the hardware (the host\'s own model, a community machine or pool), not only who paid; located is their sum. average_ms is null without five timed runs. No person, prompt, answer, model or cost.',
+    responses: {
+        200: json('The counts', { type: 'object', additionalProperties: false,
+            required: ['as_of', 'from', 'hours', 'total', 'work', 'facts', 'by_hour', 'history', 'comparisons', 'periods'], properties: {
+                ...workPeriod.properties, as_of: str({ format: 'date-time' }), from: str({ format: 'date-time' }), hours: integer({ minimum: 24, maximum: 24 }),
+                by_hour: { ...arrayOf(workHour), minItems: 24, maxItems: 24 }, history: { ...arrayOf(workHour), minItems: 720, maxItems: 720 },
+                comparisons: { type: 'object', additionalProperties: false, required: ['previous_day', 'previous_week'], properties: { previous_day: workPeriod, previous_week: workPeriod } },
+                periods: { type: 'object', additionalProperties: false, required: ['week', 'month'], properties: Object.fromEntries(['week', 'month'].map((k) => [k, {
+                    ...workPeriod, required: [...workPeriod.required, 'previous'], properties: { ...workPeriod.properties, previous: workPeriod },
+                }])) },
+            } }), ...errors([429, 503]),
+    },
+});
+route('get', '/ai-companies', {
+    operationId: 'listAiCompanies', summary: 'The AI companies OpenVibe sends work to now, and what each does with it', tags: ['privacy'], security: [],
+    description: 'Public, cached for five minutes and open to every origin. One entry per company the router may send work to right now (switched on, with its key present), and Google whenever POST /api/v1/decisions can call its Decisions API: its name, what it is used for and which models, whether it keeps what it is sent and for how long, whether it trains on it, each fact with the page it was read from, its policy link and the day it was checked. A fact nobody recorded is "unknown". No key, price, spend or internal name is in it. A failed read answers 503, never an empty list.',
+    responses: { 200: json('The companies in use now', { type: 'object', additionalProperties: false, required: ['companies', 'count', 'generated_at'], properties: { companies: arrayOf(aiCompany), count: integer({ minimum: 0 }), generated_at: str({ format: 'date-time' }) } }), ...errors([429, 503]) },
+});
 
 // ── The owner's hosts and what they cost (plan §AB.10, §AB.17) ───────────────────────────────────────
 const priceRow = {
@@ -197,8 +275,8 @@ route('post', '/tasks', {
     responses: { 200: json('The registered task', { type: 'object', required: ['task'], properties: { task: ref('Task') } }), 422: problem, ...errors([400, 401, 403]) },
 });
 route('get', '/choices', {
-    operationId: 'getChoice', summary: 'The resolved model for a task, and the options to choose from', tags: ['choices'], security: [],
-    description: 'The person\'s own token is optional: with none, the signed-out default resolves. Returns the choice, why that step picked it (run, saved, kind, owner, category, builtin), the owner\'s recommendation and the options grouped by source (openvibe, keys, machines). Price is an estimate for one run; a missing measurement stays null, never zero.',
+    operationId: 'getChoice', summary: 'The resolved selection for a task and the options to choose from', tags: ['choices'], security: [],
+    description: 'The person\'s own token is optional: with none, the signed-out default resolves. Use picked for the selection, why for its source (run, saved, kind, owner, category, builtin), and recommended_pick for the recommendation. choice and recommended carry the same selections (Auto stays openvibe/auto); a catalogue example for Auto or Cheapest is only in catalog_estimate. Only run.answered tells you what answered. Options are grouped by source (openvibe, keys, machines); an unknown price stays null.',
     parameters: [query('task', str({ pattern: '^[a-z][a-z0-9_-]*\\.[a-z0-9_.-]{1,100}$' }), 'The task (design.icon). Omitted, the route answers 404.')],
     responses: { 200: json('The resolved choice and the options', ref('ChoiceView')), 401: problem, 404: problem, 422: problem, ...errors([429]) },
 });
@@ -237,9 +315,9 @@ route('get', '/memory/items', {
     responses: { 200: json('The person’s items', memoryResult), 403: problem, 503: problem, ...errors([401]) },
 });
 route('delete', '/memory/items', {
-    operationId: 'deleteMemorySource', summary: 'Delete everything from one source', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. Delete means gone: the rows are removed and the profiles that used them are rebuilt.',
-    parameters: [{ ...query('source', str(), 'The adapter id or service to delete'), required: true }, query('on_behalf_of', str())],
+    operationId: 'deleteMemorySource', summary: 'Delete everything from one source, one scope, or both', tags: ['memory'], security: memorySecurity,
+    description: 'ai.memory.write. Name a source, a scope (user or project:<slug>), or both; naming neither is refused. Delete means gone: the rows are removed and the profiles of every scope that changed are rebuilt. A note another source also holds in its own words is kept with the named source removed (unlinked), and a note merged into a deleted one comes back (restored).',
+    parameters: [query('source', str(), 'The adapter id or service to delete'), query('scope', str(), 'user or project:<slug>'), query('on_behalf_of', str())],
     responses: { 200: json('How many rows were removed', memoryResult), 422: problem, 503: problem, ...errors([401, 403]) },
 });
 route('get', '/memory/items/{id}', {
@@ -266,7 +344,7 @@ route('post', '/memory/items/{id}/split', {
 });
 route('post', '/memory/items/{id}/settle', {
     operationId: 'settleMemoryConflict', summary: 'Settle a conflict between two notes', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. The person’s own token only. keep names the item that stays (active again); the other one is archived. A conflict never reaches an agent until it is settled.',
+    description: 'ai.memory.write. The person’s own token only. keep names the item that stays (active again); every other item of the conflict both belong to now is archived (archived_ids). Both must be marked conflict and in the same conflict when it runs, or it is refused with 409 memory.not_conflict and changes nothing; the same settle sent again after it committed answers with its receipt and replayed: true. A conflict never reaches an agent until it is settled.',
     parameters: [path('id', str())],
     requestBody: body({ type: 'object', required: ['keep'], properties: { keep: str({ description: 'The id of the item that stays' }) } }),
     responses: { 200: json('The kept item and the archived one', memoryResult), 404: problem, 409: problem, 422: problem, 503: problem, ...errors([401, 403]) },
@@ -309,15 +387,27 @@ route('post', '/memory/services/{provider}/sync', {
     parameters: [path('provider', str({ enum: ['mem0', 'letta', 'zep'] }))],
     responses: { 200: json('What the sync found and imported', { type: 'object', additionalProperties: true }), 502: problem, 503: problem, ...errors([401, 403]) },
 });
+route('get', '/memory/discover', {
+    operationId: 'discoverMemory', summary: 'See what the named memory services hold, without writing anything', tags: ['memory'], security: memorySecurity,
+    description: 'ai.memory.read, the person’s own token only. Read-only and opt-in per source: only the services named in sources are read, and nothing is written (no item, no sync time, no connection health). Per source: found, new, same (already in the store) and skipped (only a secret) counts, and up to 200 redacted notes with their change. A source that is not connected or fails is reported on its own.',
+    parameters: [query('sources', str({ description: 'Comma-separated: mem0, letta, zep. Required; nothing is read unless named.' }))],
+    responses: { 200: json('What each named source holds', { type: 'object', additionalProperties: true }), 404: problem, 422: problem, 503: problem, ...errors([401, 403]) },
+});
 route('get', '/memory/export', {
     operationId: 'exportMemory', summary: 'The one portable memory file (ai.memory-export@1)', tags: ['memory'], security: memorySecurity,
     description: 'ai.memory.read. The person’s own items decrypted for their own export, at most 10,000, with no id, owner, merge link or conflict pair. The body is the person’s plaintext: answer it no-store.',
-    parameters: [query('scope', str({ description: 'user or project:<slug>; empty for every scope' }))],
+    parameters: [query('scope', str({ description: 'user or project:<slug>; empty for every scope' })), query('source', str({ description: 'one source: the notes it holds in its own words, written under that source; empty for every source' }))],
     responses: { 200: json('The portable file', { type: 'object', additionalProperties: true }), 503: problem, ...errors([401, 403]) },
+});
+route('post', '/memory/import:preview', {
+    operationId: 'previewMemoryImport', summary: 'What a portable memory file would do to the store', tags: ['memory'], security: memorySecurity,
+    description: 'ai.memory.write, the person’s own token. Writes nothing. Each item is new, same (already kept), conflict (the store holds a different text from the same source, file and heading; the answer shows both) or skip (empty or only a secret). A conflict is also two or more texts in the file for one source, file and heading (alternatives). The file_hash names this file and the store_revision the part of the store it was compared with, for a reviewed import.',
+    requestBody: body({ type: 'object', additionalProperties: true }),
+    responses: { 200: json('The preview', { type: 'object', additionalProperties: true }), 422: problem, 503: problem, ...errors([401, 403]) },
 });
 route('post', '/memory/import', {
     operationId: 'importMemory', summary: 'Import a portable memory file', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. The body must validate ai.memory-export@1. Each item is redacted again; a secret-only item is skipped and a conflict is imported as a suggestion. Dedupe is by text MAC within owner and scope.',
+    description: 'ai.memory.write. The body must validate ai.memory-export@1. Each item is redacted again; a secret-only item is skipped and a conflict is imported as a suggestion. Dedupe is by text MAC within owner and scope. The whole file is written in one transaction. With keep (indexes into items) and the preview’s file_hash and store_revision beside the file, only the ticked items are written; any one of the three makes it a reviewed import and all three are then required. A different file (409 memory.file_changed) or a store that moved since the preview (409 memory.store_changed) is refused, and kept items that conflict with the store or with each other are marked as one conflict. The same approval sent again after it committed answers with its receipt and replayed: true; nothing is written twice.',
     requestBody: body({ type: 'object', additionalProperties: true }),
     responses: { 200: json('What was imported', { type: 'object', additionalProperties: true }), 422: problem, 503: problem, ...errors([401, 403]) },
 });
@@ -444,14 +534,15 @@ route('get', '/runs/{id}', {
 });
 route('post', '/runs/{id}/cancel', {
     operationId: 'cancelRun', summary: 'Cancel a queued or running run (owner)', tags: ['runs'], security: SERVICE,
-    description: 'ai.run.create.',
+    description: 'ai.run.create. A batch-class run is cancelled, and error.detail says plainly whether its work was already sent: one not yet sent to the provider is never sent and not charged; one being sent or already sent to the provider\'s batch stays cancelled, and an answer the provider returns for it is charged. When the service cannot tell which it is, the answer is 503 run.cancel_unavailable and nothing is cancelled.',
     parameters: [path('id', str())],
-    responses: { 200: json('The run', { type: 'object', required: ['run'], properties: { run: ref('Run') } }), ...errors([401, 403, 404, 409, 429]) },
+    responses: { 200: json('The run', { type: 'object', required: ['run'], properties: { run: ref('Run') } }), ...errors([401, 403, 404, 409, 429, 503]) },
 });
 route('post', '/runs/{id}/retry', {
     operationId: 'retryRun', summary: 'Retry a failed run as a new run (owner)', tags: ['runs'], security: SERVICE,
-    description: 'ai.run.create. The new run carries retry_of.',
+    description: 'ai.run.create. The new run carries retry_of. A failed or cancelled run whose input was not retained (passthrough or retain_input false) requires fresh input in the request body; the recovery run still retains no input, is idempotent per source run and fresh input, and is bounded to three recoveries in a retry lineage.',
     parameters: [path('id', str()), query('wait', integer({ minimum: 0 }))],
+    requestBody: body({ type: 'object', properties: { input: { type: 'object', description: 'Fresh input for a run whose input was not retained; ignored for ordinary retries.' } } }),
     responses: { 201: json('The new run', { type: 'object', required: ['run'], properties: { run: ref('Run') } }),
         202: json('Still running', { type: 'object', required: ['run'], properties: { run: ref('Run') } }), ...errors([401, 403, 404, 409, 429]) },
 });
@@ -516,6 +607,7 @@ const videoAnalysis = { type: 'object', additionalProperties: true, required: ['
     step: nullable('string'), progress: { type: 'number', minimum: 0, maximum: 1 }, steps: arrayOf({ type: 'object', additionalProperties: true }),
     depth: str({ enum: ['quick', 'standard', 'deep'] }), media_id: nullable('string'), input: { type: 'object', additionalProperties: true },
     frames: arrayOf({ type: 'object', additionalProperties: true }), report: nullable('object'), gaps: arrayOf(str()), error: nullable('object'), owner: nullable('object'),
+    withheld: { type: 'boolean', description: 'true when Media no longer lets the run\'s verified viewer read the video (deleted or no longer shared): the report and the frames are left out, and the frames route answers 404' },
 } };
 route('get', '/video-analyses/pricing', {
     operationId: 'videoAnalysisPricing', summary: 'The three depths, their frame caps and their price per minute of video', tags: ['video-analyses'], security: [],
@@ -707,6 +799,7 @@ const exchangeOffer = {
         status: { type: 'string', enum: ['up', 'degraded', 'down'], description: 'Measured, never guessed: down while this offer\'s circuit is open; degraded when more than 5% of at least 10 requests in the last hour failed; up otherwise.' },
         status_reason: nullable('string', { description: 'Plain words for a degraded or down offer: "the provider says the account is out of credit", "the key was refused" or "too many errors in the last hour"' }),
         status_since: nullable('string', { description: 'When the current status began (ISO 8601)' }),
+        paused_until: nullable('string', { description: 'The provider stopped this offer until this moment (ISO 8601), e.g. its usage limit; the offer is skipped until then and tried once after' }),
         status_class: nullable('string', { enum: ['balance', 'auth', 'rate_limit', 'transient', 'request'], description: 'The failure class behind a degraded or down status' }),
         price: nullable('object', { properties: { in: { type: 'number' }, out: { type: 'number' }, cached: { type: 'number' }, per: str(), currency: str() } }),
         price_source: nullable('string', { description: 'The price page the card was read from, when recorded' }),
@@ -728,6 +821,8 @@ const exchangeOffer = {
         updated_at: nullable('string'),
     },
 };
+// One of a company's rules on its model: its words, its own page and the day it was read (both null: not checked yet).
+const ruleLine = { type: 'object', additionalProperties: false, required: ['says', 'source', 'read_on'], properties: { says: str(), source: nullable('string', { format: 'uri' }), read_on: nullable('string', { format: 'date' }) } };
 const exchangeModel = {
     type: 'object', required: ['slug', 'name', 'family', 'kind', 'uncensored', 'offers'],
     properties: {
@@ -743,6 +838,14 @@ const exchangeModel = {
         cached_7d: integer({ minimum: 0 }), cached_today: integer({ minimum: 0 }), community: { type: 'boolean' },
         cache_hit_share_7d: nullable('number', { minimum: 0, maximum: 1, description: 'The prompt-cache share over this model\'s offers in the window (cached prompt tokens / reported prompt tokens). Null when no offer has enough attempts to measure one.' }),
         offers: arrayOf(exchangeOffer),
+        rules: {
+            type: 'object', additionalProperties: false, required: ['company', 'age', 'places', 'business', 'may_not', 'key'],
+            description: 'The model\'s own company\'s rules, each line with the company\'s page and the day it was read; a line nobody has read says "Not checked yet" with no page or day. What is kept or trained on is each offer\'s data_policy.',
+            properties: {
+                company: nullable('string'), age: ruleLine, places: ruleLine, business: ruleLine, may_not: arrayOf(ruleLine),
+                key: { type: 'object', additionalProperties: false, required: ['answer', 'says'], properties: { answer: str({ enum: ['ours', 'yours', 'open'] }), says: str() } },
+            },
+        },
     },
 };
 route('get', '/exchange/market', {
@@ -776,6 +879,13 @@ route('get', '/exchange/estimate', {
     operationId: 'exchangeEffortEstimate', summary: 'A current-price p25–p75 cost estimate from 30 days of receipts', tags: ['exchange'], security: [],
     parameters: [query('model', str()), query('effort', effortFields.effort), query('kind', str()), query('input_tokens', integer({ minimum: 1 }))],
     responses: { 200: json('Under twenty observations: null prices with n and basis.status no_data', { type: 'object', required: ['low_usd', 'high_usd', 'n', 'basis'], properties: { low_usd: nullable('number'), high_usd: nullable('number'), n: integer(), basis: { type: 'object' } } }), ...errors([422]) },
+});
+route('get', '/exchange/curves', {
+    operationId: 'exchangeEffortCurves', summary: 'Matched Bench fidelity and receipt cost curves by provider, model and effort', tags: ['exchange'], security: [],
+    responses: { 200: json('Points need both a Bench fidelity score and >=20 receipts for the same provider/model', { type: 'object', required: ['points', 'basis'], properties: {
+        points: arrayOf({ type: 'object', properties: { provider: str(), model: str(), effort: str({ enum: ['low', 'medium', 'high', 'max'] }), quality_score: { type: 'number' }, fidelity_n: integer(), cost_low_usd: nullable('number'), cost_high_usd: nullable('number'), receipts_n: integer() } }),
+        basis: { type: 'object' },
+    } }), ...errors([422]) },
 });
 route('get', '/me/ladders/{id}', {
     operationId: 'myEffortLadder', summary: 'Your own ladder costs by rung', tags: ['exchange'], security: SERVICE,
@@ -824,9 +934,12 @@ route('get', '/exchange/catalog', {
     operationId: 'exchangeCatalog', summary: 'Every model and every offer that serves it', tags: ['exchange'], security: [],
     description: 'Public. The live offers: measured status (up/degraded/down, with a plain reason and since when), price in, out and cached per million tokens, measured p50/p95, uptime, requests, and the provider data policy. Speed and uptime are read from the last seven days of real runs (time to the first token where a receipt recorded one, else the answering attempt\'s total); cached answers are counted apart and excluded from speed, uptime and requests. Uptime is succeeded / (succeeded + failed); null when no data, never 0. A prepaid offer has no price (free: true); free_tier says whether the free allowance and the anonymous Try it may use an offer at all (a named AI_FREE_PROVIDERS source under the output price ceiling). Models carry a kind (chat, embedding, stt, image); chat lists must use kind "chat" and never mix embeddings or speech-to-text.',
     parameters: [query('kind', str({ enum: ['chat', 'embedding', 'stt', 'image'] }), 'Only models of this kind'),
-        query('window', str({ enum: ['24h', '7d', '30d', 'all'] }), 'The window the measured uptime, speed and counts cover: the rolling day, the week (default), 30 days or all time. requests_7d, cached_7d and cache_hit_share_7d are there on the week only; requests and cached on every window')],
-    responses: { 200: json('The models, grouped by model, with their offers', { type: 'object', required: ['models'], properties: {
-        generated_at: str({ format: 'date-time' }), window_days: integer(), window: str({ enum: ['24h', '7d', '30d', 'all'] }), count: integer(),
+        query('window', str({ enum: ['24h', '7d', '30d', 'all'] }), 'The window the measured uptime, speed and counts cover: the rolling day, the week (default), 30 days or all time. requests_7d, cached_7d and cache_hit_share_7d are there on the week only; requests and cached on every window'),
+        query('limit', integer({ minimum: 1, maximum: 500, default: 100 }), 'Page the models (at most 500 a page, in slug order). Without limit or cursor the whole catalogue, unless it is over the 8 MiB answer limit (503 exchange.answer_too_large)'),
+        query('cursor', str(), 'Continue with next_cursor and the same filters')],
+    responses: { 422: problem, 503: problem, 200: json('The models, grouped by model, with their offers', { type: 'object', required: ['models'], properties: {
+        generated_at: str({ format: 'date-time' }), window_days: integer(), window: str({ enum: ['24h', '7d', '30d', 'all'] }), count: integer({ description: 'Models in the whole catalogue, on a page too' }),
+        limit: integer({ description: 'On a page only' }), cursor: nullable('string', { description: 'On a page only; the cursor this page continues from, null on the first page' }), next_cursor: nullable('string', { description: 'On a page only; null on the last page' }),
         kind: str({ enum: ['chat', 'embedding', 'stt', 'image'] }),
         families: arrayOf({ type: 'object', properties: { name: str(), models: integer(), offers: integer() } }),
         kinds: arrayOf({ type: 'object', properties: { kind: str(), models: integer(), offers: integer() } }),
@@ -870,14 +983,18 @@ route('get', '/exchange/abliteration-tax', {
 });
 route('get', '/exchange/endpoints', {
     operationId: 'exchangeOwnEndpointStatus', summary: 'Your own endpoint: whether it is on, and the plain reason when it is not', tags: ['exchange'], security: [],
-    description: 'Public. Your own endpoint (the Exchange remake, product line 6) is a private GPU rent: a chosen model or your own Hugging Face weights, reached only by its owner, scaled to zero when idle, and paid for by the owner\'s Balance. It is off while the owner has no GPU provider key (ai.gpus vast.key or runpod.key), no monthly GPU cap (ai.gpus monthly_cap), or Balance billing is not on. `reason` is a plain sentence the Exchange page shows; `reasons` lists each missing piece. `models` is what a private endpoint may serve today.',
+    description: 'Public. Your own endpoint (the Exchange remake, product line 6) is a private GPU rent: a chosen model or your own Hugging Face weights, reached only by its owner, scaled to zero when idle, and paid for by the owner\'s Balance. It is off while the owner has no GPU provider key (ai.gpus vast.key or runpod.key), no monthly GPU cap (ai.gpus monthly_cap), Balance billing is not on, or rentals are set to quotes only (ai.gpus dry_run). `quote_only` and `monthly_cap_nano` are the GPU policy in force. `reason` is a plain sentence the Exchange page shows; `reasons` lists each missing piece. `models` is what a private endpoint may serve today.',
     responses: { 200: json('The status', { type: 'object', required: ['enabled', 'reason'], properties: {
         enabled: { type: 'boolean' },
         reason: str(),
         reasons: arrayOf(str()),
         billing: { type: 'boolean' },
+        quote_only: { type: 'boolean', description: 'The owner set GPU rentals to quotes only (ai.gpus dry_run): prices can be compared, nothing is rented' },
+        monthly_cap_nano: nullable('string', { description: 'The owner\'s monthly GPU cap in nano-USD, or null when none is set (then nothing is rented)' }),
         marketplace: nullable('string'),
         idle_minutes: integer(), max_idle_minutes: integer(), max_runtime_minutes: integer(),
+        markup_percent: integer({ description: 'OpenVibe\'s margin on the GPU\'s cost: the owner\'s setting, never above the ai.gpu margin in Billing\'s price book' }),
+        markup_checked: { type: 'boolean', description: 'false when no Billing is set up or its price book could not be read, so markup_percent is the setting unchecked' },
         public_base: str(),
         models: arrayOf({ type: 'object', properties: { key: str(), display_name: str(), context_window: integer(), vram_mb: integer(), gpu_names: arrayOf(str()) } }),
     } }) },
@@ -1065,11 +1182,12 @@ route('get', '/exchange/price-changes', {
 });
 
 // ── Webhooks: usage, earnings and offer.down (the design's "For builders", item 7) ─────────────
+const WEBHOOK_EVENTS = ['usage', 'earnings', 'offer.down', 'search.monitor', 'find.feed.new', 'find.feed.changed', 'find.feed.ending'];
 const exchangeWebhook = {
     type: 'object', required: ['id', 'url', 'events', 'created_at'], properties: {
         id: str({ pattern: '^whk_[0-9A-HJKMNP-TV-Z]{26}$' }),
         url: str({ description: 'The https receiver the signed deliveries go to' }),
-        events: arrayOf(str({ enum: ['usage', 'earnings', 'offer.down'] })),
+        events: arrayOf(str({ enum: WEBHOOK_EVENTS })),
         description: nullable('string'),
         created_at: str({ format: 'date-time' }), updated_at: str({ format: 'date-time' }),
         secret: str({ description: 'The HMAC signing secret (whsec_…), in the create answer only. Keep it; it is never shown again.' }),
@@ -1077,7 +1195,7 @@ const exchangeWebhook = {
 };
 const exchangeWebhookDelivery = {
     type: 'object', required: ['id', 'event_id', 'event_type', 'status', 'attempts'], properties: {
-        id: str({ pattern: '^whd_[0-9A-HJKMNP-TV-Z]{26}$' }), event_id: str(), event_type: str({ enum: ['usage', 'earnings', 'offer.down'] }),
+        id: str({ pattern: '^whd_[0-9A-HJKMNP-TV-Z]{26}$' }), event_id: str(), event_type: str({ enum: WEBHOOK_EVENTS }),
         status: str({ enum: ['pending', 'delivered', 'failed'] }), attempts: integer({ minimum: 0 }),
         last_status: nullable('integer'), last_error: nullable('string'),
         last_attempt_at: nullable('string', { format: 'date-time' }), next_attempt_at: nullable('string', { format: 'date-time' }),
@@ -1087,10 +1205,10 @@ const exchangeWebhookDelivery = {
 };
 route('post', '/exchange/webhooks', {
     operationId: 'createExchangeWebhook', summary: 'Register an https webhook receiver', tags: ['exchange'], security: SERVICE_OR_APP,
-    description: 'ai.app.run (a developer key) or a person\'s own token; a first-party service token is refused. The body is {url, events?, description?}. The receiver URL is judged at registration by the egress guard: https, a public DNS answer, never an IP literal, port 443 or 8443, no query or fragment. The signing secret (whsec_…) is in this answer only. Every delivery carries X-OpenVibe-Signature-V2: t=<unix seconds>, v2=<hex HMAC-SHA256 of "<t>.<raw body>">, exactly the header openvibe-sdk/exchange verifyWebhook checks.',
+    description: 'ai.app.run (a developer key) or a person\'s own token; a first-party service token is refused. The body is {url, events?, description?}; events defaults to every event offered, and find.feed.new|changed|ending are offered only while Find feeds are switched on (AI_FIND_FEEDS=1). The receiver URL is judged at registration by the egress guard: https, a public DNS answer, never an IP literal, port 443 or 8443, no query or fragment. The signing secret (whsec_…) is in this answer only. Every delivery carries X-OpenVibe-Signature-V2: t=<unix seconds>, v2=<hex HMAC-SHA256 of "<t>.<raw body>">, exactly the header openvibe-sdk/exchange verifyWebhook checks.',
     requestBody: body({ type: 'object', required: ['url'], properties: {
         url: str({ description: 'https receiver, a public host name' }),
-        events: arrayOf(str({ enum: ['usage', 'earnings', 'offer.down'] }), { minItems: 1, maxItems: 3 }),
+        events: arrayOf(str({ enum: WEBHOOK_EVENTS })),
         description: str({ maxLength: 200 }),
     } }),
     responses: { 201: json('The receiver, with its secret once', { type: 'object', required: ['webhook'], properties: { webhook: exchangeWebhook } }), 409: problem, 422: problem, ...errors([401, 403]) },
@@ -1186,6 +1304,23 @@ route('get', '/actions', {
     description: 'ai.actions.read: a service token names one usr_ subject and gets only the runs whose on_behalf_of is that person — queued and running, then done and failed from the last 30 days, at most 50.',
     parameters: [query('subject', str({ pattern: '^usr_[0-9A-HJKMNP-TV-Z]{26}$' }), 'Required')],
     responses: { 200: json('common.action-list-result@1', { type: 'object', required: ['items'], properties: { items: arrayOf(ref('ActionItem')) } }), ...errors([400, 401, 403, 429]) },
+});
+
+// ── The resource index (ADR-048, plan 212) ───────────────────────────────────────────────────
+route('get', '/resources', {
+    operationId: 'listResources', summary: 'AI\'s resource index: every batch as ai.batch metadata', tags: ['batches'], security: SERVICE,
+    description: 'ai.resource.read (first-party service; OpenVibe.Services). A page of common.resource-summary@1 (common.resource-list-result@1): kind ai.batch, the bat_ id, its size as the name, its status as the state, its owner, and an app\'s project_id. Never a prompt, an answer, a model or a price. An unknown kind matches nothing.',
+    parameters: [
+        query('project', str({ pattern: '^prj_[0-9A-HJKMNP-TV-Z]{26}$' })), query('owner', str(), 'usr_ or app_ id, or a service id'),
+        query('kind', str()), query('cursor', str(), 'next_cursor of the previous page'), query('limit', integer({ minimum: 1, maximum: 1000 })),
+    ],
+    responses: { 200: json('common.resource-list-result@1', { type: 'object', required: ['resources', 'next_cursor'], properties: { resources: arrayOf({ type: 'object' }), next_cursor: { type: ['string', 'null'] } } }), ...errors([400, 401, 403]) },
+});
+route('get', '/resources/{ovrn}', {
+    operationId: 'getResource', summary: 'One resource by its OVRN: always 404, since a batch has no OVRN', tags: ['batches'], security: SERVICE,
+    description: 'ai.resource.read. A bat_ id is not a ULID, so no batch carries an OVRN and every name answers 404.',
+    parameters: [path('ovrn', str())],
+    responses: { 404: problem, ...errors([401, 403]) },
 });
 
 // ── People's own controls (2026-11-11) ───────────────────────────────────────────────────────
@@ -1327,7 +1462,13 @@ function openapi() {
                     tasks: arrayOf(str()),
                 } },
                 ChoiceView: { type: 'object', required: ['task', 'choice', 'why', 'options'], properties: {
-                    task: ref('Task'), choice: ref('Choice'), recommended: ref('Choice'),
+                    task: ref('Task'), picked: ref('Choice'), recommended_pick: ref('Choice'),
+                    choice: ref('Choice'), recommended: ref('Choice'),
+                    catalog_estimate: nullable('object', {
+                        description: 'Lowest priced standard managed catalogue example for Auto or Cheapest: one picture for images, 1,000 input and 1,000 output tokens for text, code and vision. Not a quote, cap or routing prediction. Null for search, fixed selections or no known price.',
+                        required: ['basis', 'model', 'price_estimate_usd'],
+                        properties: { basis: str({ enum: ['lowest_priced_standard_offer'] }), model: str(), price_estimate_usd: { type: 'number' } },
+                    }),
                     why: str({ enum: ['run', 'saved', 'kind', 'owner', 'category', 'builtin'], description: 'which resolution step picked the choice' }),
                     quality: taskQuality, category_source: nullable('string', { enum: ['measurement', 'owner', null] }),
                     options: { type: 'object', properties: { openvibe: arrayOf(ref('ChoiceOption')), keys: arrayOf(ref('ChoiceOption')), machines: arrayOf(ref('ChoiceOption')) } },
@@ -1335,7 +1476,7 @@ function openapi() {
                 } },
                 ChoiceOption: { type: 'object', required: ['model', 'source', 'name'], properties: {
                     model: str(), source: str({ enum: ['openvibe', 'keys', 'machines'] }), name: str(), maker: nullable('string'),
-                    price_estimate_usd: nullable('number', { description: 'an estimate for one run (1,000 input and 1,000 output tokens); null when no price was measured' }),
+                    price_estimate_usd: nullable('number', { description: 'an estimate for one picture (image tasks) or 1,000 input and 1,000 output tokens (text, code and vision); null without a known price' }),
                     speed_ms: nullable('number'), quality: nullable('number'), adult: { type: 'boolean' }, machine: str(), machine_name: str(),
                 } },
                 WorkflowRef: { type: 'object', required: ['key', 'version'], properties: { key: str(), version: integer() } },
@@ -1479,14 +1620,14 @@ function routes() {
     return [...Object.entries(PATHS).flatMap(([p, item]) => Object.keys(item).map((method) => `${method.toUpperCase()} ${MOUNT}${p}`)), ...Object.entries(searchPaths).flatMap(([p, item]) => Object.keys(item).map(method => `${method.toUpperCase()} ${p}`))].sort();
 }
 
-/** Serve GET /openapi.json here; GET /api/v1/openapi.json redirects to it (308). */
+/**
+ * Serve GET /openapi.json here, and the same bytes at /openapi.<hash>.json for a year (server/agent-files.js);
+ * GET /api/v1/openapi.json redirects to it (308).
+ */
 function mount(app, document = openapi()) {
-    const send = (_req, res) => {
-        res.set('Cache-Control', 'public, max-age=300');
-        res.type('application/json; charset=utf-8').send(JSON.stringify(document));
-    };
-    app.get('/openapi.json', send);
+    const served = require('./agent-files').mountDocument(app, '/openapi.json', document);
     app.get('/api/v1/openapi.json', (_req, res) => res.redirect(308, '/openapi.json'));
+    return served;
 }
 
 module.exports = { openapi, routes, mount, MOUNT };
