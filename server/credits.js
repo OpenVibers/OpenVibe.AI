@@ -211,13 +211,25 @@ function billingError(status, body, what) {
     return new AiError(503, 'billing.unavailable', UNUSABLE);
 }
 
+/**
+ * The token service could not give AI a Billing token. Only when it answered and refused (a 4xx such as 400 invalid_scope)
+ * are payments closed here (`paymentsClosed`, which an Exchange key's refusal says: providers/free-chat.js); a token
+ * service that is slow, down or answers 5xx is Balance not usable for a moment, and the next call may pay.
+ */
+function tokenRefused(err) {
+    const out = new AiError(503, 'billing.unavailable', UNUSABLE);
+    const status = Number(err && err.status);
+    if (status >= 400 && status < 500) out.paymentsClosed = true;
+    return out;
+}
+
 function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalThis.fetch, timeoutMs = 5000 }) {
     const base = String(billingUrl || '').replace(/\/+$/, '');
     async function call(method, path, body, requestId) {
         let token;
         // The token service may refuse AI the Billing scopes (12-28: 400 invalid_scope): that is Balance not usable here,
         // said plainly (and a settle stays queued, 503), never a crash read as run.internal.
-        try { token = await tokens.getToken({ audience }); } catch { throw new AiError(503, 'billing.unavailable', UNUSABLE); }
+        try { token = await tokens.getToken({ audience }); } catch (err) { throw tokenRefused(err); }
         const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
         if (body !== undefined) headers['Content-Type'] = 'application/json';
         if (requestId) headers['X-OpenVibe-Request-Id'] = requestId;
