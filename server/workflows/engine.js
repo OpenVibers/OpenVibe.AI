@@ -357,8 +357,8 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
                 throw new AiError(400, 'input.invalid', 'One to eight routing models are required');
             const entries = source.entries.map(e => routing.modelName(e.model + (e.variant ? ':' + e.variant : '')));
             const policy = routing.normalize(source.policy);
-            const providers = new Map((await registry.listProviders()).map(p => [p.key, p]));
-            const rows = await registry.listModels();
+            // The catalog's rows: an own node's chat model with no row of its own runs too (12-28, model-catalog catalogRows).
+            const { providers, rows } = await modelCatalog.catalogRows(registry);
             const offers = [];
             const firstParty = Boolean(ctx && ctx.requesterType === 'service');
             const wantedType = base.capability === 'embed' ? 'embedding' : base.capability === 'image' ? 'image' : 'chat';

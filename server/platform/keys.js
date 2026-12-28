@@ -1,9 +1,18 @@
 'use strict';
 const { randomBytes, randomUUID, createHash } = require('node:crypto');
 const { AiError } = require('../util');
+const { parseCostUsd } = require('../credits');
 const hash = (s) => createHash('sha256').update(s).digest('hex');
-// A call with no max_cost_usd holds this much of its key's cap until it settles.
+// A call with no max_cost_usd holds this much of its key's cap until it settles: a tenth of the cap, a dollar at most. It was a dollar for every
+// key until 12-28, so a key with a $1 cap could make one call at a time and one with $5 five, and the next was told its cap was spent.
 const DEFAULT_HOLD_USD = 1;
+// In whole nano-dollars: a tenth of $0.07 is 0.007000000000000001 in JavaScript. A ceiling the caller names is taken as it is.
+const defaultHold = (cap) => Math.min(DEFAULT_HOLD_USD, Math.max(1, Math.floor((Number(cap) || 0) * 1e8 + 1e-3)) / 1e9);
+// Sums of dollars and cents leave crumbs (ten times 0.1 is 0.9999999999999999): less than this is neither left nor held.
+const CRUMB_USD = 5e-10;
+// The whole nano-dollars left of a cap. The columns are doubles, and each way of reading them alone is wrong somewhere: as decimals, 15 digits of a million
+// dollars end above the nano-dollar; as doubles, ten times 0.1 leaves a crumb. The smaller answer is right in every case.
+const LEFT_NANO = `LEAST(FLOOR((monthly.cap::numeric - spent::numeric - reserved::numeric) * 1000000000)::double precision, FLOOR((monthly.cap - spent - reserved) * 1e9 + 0.001))`;
 function createKeys({ db, clock = { now: () => Date.now() } }) {
     const iso = () => new Date(clock.now()).toISOString();
     const publicKey = (r) => ({
@@ -83,7 +92,7 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
     }
     /**
      * A hold for one call against the key's monthly cap: the call's own ceiling (`limit`, its max_cost_usd) or
-     * DEFAULT_HOLD_USD, never more than what is left this month. Holds add up, so calls run side by side while their
+     * defaultHold() of its cap, never more than what is left this month. Holds add up, so calls run side by side while their
      * holds fit under the cap; settle() charges what the call cost (the hold when the cost is unknown, e.g. the client
      * hung up) and gives the rest of the hold back. Free search calls take no hold; paid search holds its ceiling. Search skips the model list.
      */
@@ -101,15 +110,17 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
             .run(key.id, month);
         let amount = 0;
         if (!free) {
-            const want = Number.isFinite(limit) && limit > 0 ? Math.min(limit, DEFAULT_HOLD_USD * 100) : DEFAULT_HOLD_USD;
+            const want = Number.isFinite(limit) && limit > 0 ? Number(parseCostUsd(Math.min(limit, DEFAULT_HOLD_USD * 100))) / 1e9 : defaultHold(key.monthly_cap_usd);
+            // A hold is a whole number of nano-dollars, the caller's ceiling rounded as the run rounds it and what is left of the cap rounded
+            // down: what a call may charge is what was held for it, never a nano-dollar more.
             // One statement, so two calls never both take the last of the cap: the row is locked, and the second
             // reads what the first left.
             const row = await db
                 .prepare(
                     `WITH m AS (
-                        SELECT key_id, month, LEAST(?::double precision, monthly.cap - spent - reserved) AS take
+                        SELECT key_id, month, LEAST(?::double precision, ${LEFT_NANO} / 1e9) AS take
                         FROM exchange_key_months, (SELECT ?::double precision AS cap) monthly
-                        WHERE key_id = ? AND month = ? AND spent + reserved < monthly.cap
+                        WHERE key_id = ? AND month = ? AND ${LEFT_NANO} >= 1
                         FOR UPDATE OF exchange_key_months
                     )
                     UPDATE exchange_key_months x SET reserved = x.reserved + m.take FROM m
@@ -119,8 +130,13 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
                     RETURNING m.take AS take`,
                 )
                 .get(want, key.monthly_cap_usd, key.id, month, iso());
-            if (!row)
+            if (!row) {
+                // Spent, or only held by calls that still run: two different things to do about it.
+                const now = await db.prepare('SELECT spent, reserved FROM exchange_key_months WHERE key_id = ? AND month = ?').get(key.id, month);
+                if (now && Number(now.reserved) > CRUMB_USD)
+                    throw new AiError(429, 'exchange.key_cap_held', "Calls that are still running hold the rest of this key's monthly cap. Try again when one has finished, or send a smaller max_cost_usd");
                 throw new AiError(429, 'exchange.key_cap', "This key's monthly cap is spent");
+            }
             amount = Number(row.take);
         }
         await db

@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // Community AI offers (the design's "Offer to the network"; plan E4): only an opted-in request may run on a person's
 // machine; a new machine serves the free tier only; canaries and the model fingerprint verify it before traffic; a

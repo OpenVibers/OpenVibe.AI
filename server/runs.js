@@ -22,6 +22,7 @@ const { shadowWorkflowMatches } = require('./budget/shadow-lineage');
 const { ids } = require('openvibe-contracts');
 const { AiError, sha256, stableStringify, parseJson, iso } = require('./util');
 const { parseCostUsd, retailChargeNano } = require('./credits');
+const { withFreeModel, BALANCE_CANNOT_PAY } = require('./providers/free-chat');
 const { CACHE_INPUT, CACHE_KEEP } = require('./workflows/hooks');
 const viewerPlan = require('./workflows/viewer-plan-v3');
 const { uncheckedHook } = require('./workflows/product-unknowns');
@@ -447,6 +448,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (idem !== null && !/^[A-Za-z0-9._:-]{8,128}$/.test(idem)) throw new AiError(422, 'input.invalid', 'idempotency_key must be 8-128 of [A-Za-z0-9._:-]');
         const prev = idem ? await db.prepare('SELECT * FROM runs WHERE requester_type = ? AND requester_id = ? AND idempotency_key = ?').get(requester.type, requester.id, idem) : null;
         const conflict = () => { throw new AiError(409, 'idempotency.conflict', 'this idempotency_key was used with a different workflow, input or route'); };
+        // An Exchange key's replay takes no hold (server/platform/router.js): it hands back the runs its first request made and
+        // never makes one. 12-28: a moderation whose run 2 was refused made run 2 on the retry, paid and outside the key's cap.
+        if (!prev && principal.replayOnly) throw new AiError(409, 'idempotency.incomplete', 'The request with this Idempotency-Key did not make this run (it is still running, or it stopped before it); send it again with a new Idempotency-Key');
         const namedTask = choices && body.task ? await choices.task(String(body.task)) : null;
         if (body.task && !namedTask) throw new AiError(404, 'task.not_found', 'unknown task');
         const wfKey = String(body.workflow || namedTask?.workflow || '');
@@ -643,6 +647,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             presetPolicy = require('./exchange/presets').withCallerDataPolicy(presetPolicy, askedDataPolicy, { keyDefault });
             presetName = presetName || `caller data policy: ${presetPolicy.data_policy}`;
         }
+        // `options.private: true` is the same ask as data_policy 'private' (README, Privacy labels), the strictest one, so
+        // no data_policy beside it loosens it. It was read nowhere on a native run before routing, and a retaining offer
+        // answered it. Anything but a boolean is refused rather than read as "not private".
+        if (options.private != null && typeof options.private !== 'boolean') throw new AiError(422, 'input.invalid', 'options.private must be true or false');
+        if (options.private === true && !(presetPolicy && presetPolicy.data_policy === 'private')) {
+            presetPolicy = require('./exchange/presets').withCallerDataPolicy(presetPolicy, 'private');
+            presetName = presetName || 'caller data policy: private';
+        }
         if (presetPolicy && typeof presetPolicy.community === 'boolean') communityOptIn = presetPolicy.community;
         if (projectProvider) {
             if (!app) throw new AiError(403, 'capability.denied', 'only a developer app names its project\'s own provider');
@@ -765,6 +777,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // Only the person's own token may hold their Balance; a service naming them draws free capacity only
             // (or its own run-token budget). The run still records the person, so preferences and cache follow them.
             personSubject: runPerson || null, personPays, serviceBudgeted, freeUse,
+            // An Exchange key's call to a free model of our own nodes (platform/router.js): it waits behind our sites' calls.
+            ...(typeof principal.exchangeFree === 'string' ? { exchangeFree: principal.exchangeFree } : {}),
             ...(spendConsent && personPays ? { paidBy: 'consent' } : {}),
             ...(spendConsent ? { spendService: String(requester.id || '') } : {}),
             ...(spendConsent ? { spendConsentOn: true } : {}),
@@ -859,13 +873,15 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // A Deals or Coupons version whose step does not run the unknowns check may have cached an unchecked draft
         // (the previous release made those entries): it is neither served from nor written to the cache.
         // A workflow may keep some runs out of its cache (hooks.js CACHE_KEEP: a guest's question asked with page text).
+        // A run under a preset keys on its policy (cache.js keyFor), so a key's strict default never gets an answer an
+        // offer outside it gave before the switch was turned on.
         const keep = CACHE_KEEP[wf.key] || null;
         const scope = strictCost || taskChoice || options.cache === false || uncheckedHook(wf) || credentialSubject !== null || projectProvider || pinned || selfKeys || communityOptIn || contentPolicy !== 'standard' || advisorPolicy.enabled || !answerCacheOn || (keep && !keep.input(input)) ? null : cache.scopeFor(wf.cache_mode, ctx);
         let cacheKey = null;
         if (scope) {
             // Some workflows key the cache on less than their whole input (hooks.js CACHE_INPUT: a signed URL's signature).
             const keyInput = CACHE_INPUT[wf.key] ? sha256({ input: CACHE_INPUT[wf.key](input), effortPolicy }) : inputHash;
-            cacheKey = cache.keyFor({ scope, workflowKey: wf.key, workflowVersion: wf.version, templateVersion: base.template_version, routeKey: base.route_key, routeVersion: base.route_version, inputHash: keyInput });
+            cacheKey = cache.keyFor({ scope, workflowKey: wf.key, workflowVersion: wf.version, templateVersion: base.template_version, routeKey: base.route_key, routeVersion: base.route_version, inputHash: keyInput, policy: presetPolicy });
             const stored = await cache.get(cacheKey, scope);
             const home = stored && wf.key === 'ai.embed' && !input.compat_routing ? await embeddingHome() : null;
             // A miss: the new answer takes its place (another embedding home, or a stored answer the workflow no longer lets out).
@@ -1341,21 +1357,32 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     }
 
     /**
+     * The provider of the person's key that answered: the attempt that succeeded. Their own keys are tried in turn
+     * (providers/index.js), so the first attempt may be a key that failed or was skipped, whose house record is not
+     * what answered. A run with one attempt (an explicit key) reads that one, as before.
+     */
+    function answeredKeyProvider(explain) {
+        const attempts = explain && Array.isArray(explain.attempts) ? explain.attempts : [];
+        const ok = [...attempts].reverse().find((a) => a && a.status === 'ok' && a.provider);
+        const first = attempts[0] && attempts[0].provider ? attempts[0] : null;
+        return (ok || first || {}).provider || null;
+    }
+
+    /**
      * The privacy label of an answer, from the offer that answered: the provider's declared policy, the person's
      * own machine, or the host's own deployment (server/exchange/privacy.js). The receipt and the run's explain
      * both carry it, so every surface that reads the run shows the same label.
      */
     async function privacyLabelFor({ provider = null, explain = null } = {}) {
         const byok = Boolean(provider && String(provider).startsWith('byo:'));
-        const credentialProvider = byok && explain && Array.isArray(explain.attempts) && explain.attempts[0] && explain.attempts[0].provider
-            ? explain.attempts[0].provider : null;
+        const credentialProvider = byok ? answeredKeyProvider(explain) : null;
         const record = (provider ? await registry.getProvider(provider) : null)
             || (credentialProvider ? await registry.getProvider(credentialProvider) : null);
         // A community machine (`community:`) or a registered community endpoint (`community-endpoint:`) sees the prompt.
         const communityAnswer = Boolean(provider && /^community[:-]/.test(String(provider))) || Boolean(explain && explain.community);
         return communityAnswer
             ? privacy.labelFor({ record: { metadata: { data_policy: { trust: 'community' } } } })
-            : privacy.labelFor({ record, credential: byok ? { provider: credentialProvider } : null });
+            : privacy.labelFor({ record, credential: byok ? { provider: credentialProvider, gateway: Boolean(explain && explain.gateway === true) } : null });
     }
 
     /**
@@ -1371,8 +1398,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // A person's own key is metered under byo:<owner>:<subject>: the offer that answered is their key's
             // provider, and the price is that provider's list price (they pay it themselves, at no fee here).
             const byok = Boolean(answerProvider && String(answerProvider).startsWith('byo:'));
-            const credentialProvider = byok && explain && Array.isArray(explain.attempts) && explain.attempts[0] && explain.attempts[0].provider
-                ? explain.attempts[0].provider : null;
+            const credentialProvider = byok ? answeredKeyProvider(explain) : null;
             let cards = answerProvider && pool ? await pool.rateCardsFor(answerProvider, answerModel) : null;
             if (!cards && byok && credentialProvider && pool) cards = await pool.rateCardsFor(credentialProvider, answerModel);
             const prices = cards ? {
@@ -1786,6 +1812,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 creditsRequired: Boolean(ctx.creditsRequired),
                 // The free allowance / anonymous Try it: the router may use only offers under the output price ceiling.
                 freeUse: Boolean(ctx.freeUse),
+                // An Exchange key's free model (12-28): it waits behind our own sites' calls on the node, or is told 429.
+                ...(ctx.exchangeFree ? { exchangeFree: ctx.exchangeFree } : {}),
                 // Opted in to community capacity: the pool may place this run on a person's machine.
                 communityOptIn: Boolean(ctx.communityOptIn),
                 communityFree,
@@ -1955,10 +1983,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (ctx.spendConsentOn && ctx.personPays === false && (code === 'ai.allowance_spent' || code === 'ai.free_unavailable')) {
                 detail = `${detail} They let this service spend their Vibes: ask again with pay: 'person'.`;
             }
+            // 12-28: Balance could not pay (too low, no whole price, or not usable on this server): the one sentence names a
+            // model our own nodes serve free for everyone, so the next call works (server/providers/free-chat.js).
+            if (!cancelled && !interrupted) detail = await withFreeModel(registry, code, detail);
             if (!(err instanceof AiError) && !cancelled) log.error(`[runs] ${id} crashed: ${err && err.stack || err}`);
             // ai.resting's detail is the one sentence products show; its tries and Retry-After live in the problem body
-            // and the explain, never appended to that sentence.
-            const extra = err instanceof AiError && err.extra && err.code !== 'ai.resting' ? JSON.stringify(err.extra).slice(0, 2000) : null;
+            // and the explain, never appended to that sentence. So is a Balance refusal's (12-28).
+            const extra = err instanceof AiError && err.extra && err.code !== 'ai.resting' && !BALANCE_CANNOT_PAY.has(err.code) ? JSON.stringify(err.extra).slice(0, 2000) : null;
             // A capped physical run's spend, attempts and disclosure are its attempt ledger's.
             const physical = physicalBudget ? await physicalBudget.summary() : null;
             const failureExplain = err instanceof AiError && err.extra?.explain ? err.extra.explain : null;

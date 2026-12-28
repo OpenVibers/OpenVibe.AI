@@ -88,6 +88,19 @@ function providerRouting(routing) {
     return Object.keys(out).length ? out : null;
 }
 
+/**
+ * The routing settings a call must carry or not be made: what keeps a prompt from an upstream (zdr, data_collection
+ * deny, only, ignore, no fallbacks past the order) and what caps its price (max_price). The rest (sort, order with
+ * fallbacks, quantizations, latency and throughput, require_parameters, distillable text) is a preference.
+ */
+function bindingRouting(routing) {
+    if (!routing) return false;
+    const listed = (v) => Array.isArray(v) ? v.length > 0 : v != null && v !== '';
+    return routing.zdr === true || String(routing.data_collection || '').toLowerCase() === 'deny'
+        || listed(routing.only) || listed(routing.ignore) || routing.allow_fallbacks === false
+        || (routing.max_price != null && !(typeof routing.max_price === 'object' && !Array.isArray(routing.max_price) && !Object.keys(routing.max_price).length));
+}
+
 /** The most a capped attempt may write, thinking included (req.hardMaxTokens, set by the pool from a spend cap), or null. */
 function hardLimit(req) { const n = Number(req && req.hardMaxTokens); return Number.isSafeInteger(n) && n >= 1 ? n : null; }
 
@@ -187,6 +200,9 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         if (recordRouting.data_collection === 'deny') merged.data_collection = 'deny';
         return { ...req, routing: merged };
     };
+    // The same routing on the endpoints that do not build a chat body: an embedding or a picture on a gateway goes to
+    // the providers it picks just as a chat does (server/exchange/privacy.js labels the record by this routing).
+    const withRouting = (body) => (recordRouting ? { ...body, provider: { ...recordRouting } } : body);
 
     async function chat(req) {
         // A loose schema goes strict first; refused, it goes as the caller wrote it, then json_object, then prose. A
@@ -227,7 +243,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     }
 
     async function embed(req) {
-        const j = await postJson(`${embedBaseUrl}/embeddings`, headers(), { model: req.model, input: req.input }, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+        const j = await postJson(`${embedBaseUrl}/embeddings`, headers(), withRouting({ model: req.model, input: req.input }), { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
         const vectors = (j.data || []).sort((a, b) => a.index - b.index).map(d => d.embedding);
         const u = j.usage || {};
         return { vectors, model: j.model || req.model, usage: { input: u.prompt_tokens || u.total_tokens || 0, output: 0, cached: 0 } };
@@ -236,6 +252,11 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     async function transcribe(req) {
         if (!req.filePath || !fs.existsSync(req.filePath)) throw new ProviderError('transcription audio file missing', { code: 'provider.input' });
         if (!req.model) throw new ProviderError('transcription model is not configured', { code: 'provider.model' });
+        // An audio upload has no place for the provider's routing. A record whose routing binds who may see the
+        // recording or what it may cost (bindingRouting: zdr, deny, only, ignore, no fallbacks, a price ceiling) is not
+        // sent it without that; the router moves on to the next offer. A preference alone (sort, latency, throughput,
+        // quantization) is not a promise, so a provider with only that still transcribes, as before.
+        if (bindingRouting(recordRouting)) throw new ProviderError('the provider\'s routing cannot go with an audio upload', { code: 'provider.unsupported' });
         const form = new FormData();
         form.append('file', new Blob([fs.readFileSync(req.filePath)], { type: 'audio/wav' }), path.basename(req.filePath));
         form.append('model', req.model);
@@ -275,7 +296,7 @@ function createOpenAiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
         const body = { model, prompt: String(req.prompt || ''), n: Math.max(1, Math.min(Number(req.n) || 1, /^dall-e-3/i.test(model) ? 1 : 4)) };
         if (req.size) body.size = String(req.size);
         if (!/^gpt-image-1/i.test(model)) body.response_format = 'b64_json';
-        const j = await postJson(`${baseUrl}/images/generations`, headers(), body, { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
+        const j = await postJson(`${baseUrl}/images/generations`, headers(), withRouting(body), { signal: req.signal, timeoutMs: req.timeoutMs, fetchImpl });
         const list = (Array.isArray(j.data) ? j.data : []).filter(d => d && (d.b64_json || d.url))
             .map(d => ({ b64: d.b64_json || null, url: d.url || null, revised_prompt: d.revised_prompt || null }));
         if (!list.length) throw new ProviderError('image response has no data', { code: 'provider.output' });

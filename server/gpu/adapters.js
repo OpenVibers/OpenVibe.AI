@@ -23,6 +23,11 @@ const PROVIDERS = Object.freeze([
 ]);
 // The ones that can be quoted and rented right now. The owner enables them in the console.
 const KEYED = Object.freeze(PROVIDERS.filter((p) => p !== 'reserved'));
+// The ones whose createInstance starts the container command it is given (Vast.ai and RunPod args, Salad's command,
+// Shadeform's docker args). A person's own endpoint is rented only there, since its llama-server must start with its
+// own key: TensorDock, Verda and Thunder boot a plain machine, RunPod Serverless a saved template, and the reserved
+// server is the owner's own box, so none of them would ever run that key.
+const RUNS_COMMAND = Object.freeze(['vast', 'runpod', 'salad', 'shadeform']);
 
 /** The string option, or the fallback; policy options are all strings. */
 function option(options, name, fallback = '') {
@@ -67,4 +72,4 @@ function createAdapter(provider, { fetchImpl = globalThis.fetch, key = null, opt
     }
 }
 
-module.exports = { PROVIDERS, KEYED, createAdapter, option };
+module.exports = { PROVIDERS, KEYED, RUNS_COMMAND, createAdapter, option };

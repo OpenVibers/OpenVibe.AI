@@ -13,7 +13,9 @@ function createCompatPresets(db) {
         const { name, system, ...defaults } = saved;
         const out = { ...defaults, ...body, model: defaults.model || defaults.models[0] };
         if (system && protocol === 'messages') out.system = body.system ?? system;
-        if (system && protocol !== 'messages') out.messages = [{ role: 'system', content: system }, ...(body.messages || [])];
+        // The Responses API takes a system prompt as instructions; its turns are `input`, not messages.
+        if (system && protocol === 'responses') out.instructions = body.instructions ?? system;
+        if (system && protocol === 'openai') out.messages = [{ role: 'system', content: system }, ...(body.messages || [])];
         return out;
     }
     return {

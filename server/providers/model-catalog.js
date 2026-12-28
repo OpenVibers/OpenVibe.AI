@@ -24,7 +24,8 @@
  * The ai.model@1 catalog shape is CHECKPOINT D4 (Contracts 0.284.0); apps call with ai.app.run (D8'), and the
  * route disclosure joins x_openvibe (D3').
  */
-const { AiError } = require('../util');
+const { createHash } = require('node:crypto');
+const { AiError, providerSecret } = require('../util');
 
 const ACCESS = ['OWN_DEPLOYMENT', 'AUTHORIZED_WHOLESALE', 'CUSTOMER_BYOK', 'RESTRICTED', 'UNVERIFIED'];
 const MANAGED_ACCESS = ['OWN_DEPLOYMENT', 'AUTHORIZED_WHOLESALE'];
@@ -155,6 +156,25 @@ function markupOf(provider) {
     return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+/** The price a row states, with the owner's override. */
+function costOf(row) {
+    const override = row && row.metadata && row.metadata.owner_override && row.metadata.owner_override.cost;
+    return { ...((row && row.cost) || {}), ...(override || {}) };
+}
+
+/**
+ * A price's own fingerprint: the same prices give the same one, any other price another. A payer's session names its card by it when the row
+ * names no rate_version (credits.js retailOf): until 12-28 only metadata.rate_version counted there and nothing ever wrote it, so every paid
+ * route answered 503 billing.rate_unavailable to every Exchange key. It is not `version`: a run nobody pays for (our own services) is refused
+ * a paid offer with a named version, and goes on running on one without. A price that is only half known (a chat model with no input price: the
+ * meter counts those tokens on flat rates) names no card: nobody is billed on it.
+ */
+function fingerprintOf(row) {
+    const cost = costOf(row), prices = ['in_per_mtok', 'cached_per_mtok', 'cache_write_per_mtok', 'out_per_mtok'].map((k) => nanoPerMtok(cost[k]));
+    const whole = prices[0] != null && (prices[3] != null || /embed|rerank/.test(String((row && row.type) || '')));
+    return whole ? `card-${createHash('sha256').update(JSON.stringify(prices)).digest('hex').slice(0, 16)}` : null;
+}
+
 /**
  * The card a Balance charge is settled on: the model's price with the owner's override, plus the provider's margin
  * when the provider is given, never more than maxMarkup (a person's locked margin, Billing's price book).
@@ -164,7 +184,7 @@ function markupOf(provider) {
  */
 function retailRate(row, provider = null, { maxMarkup = null } = {}) {
     const override = row && row.metadata && row.metadata.owner_override && row.metadata.owner_override.cost;
-    const cost = { ...((row && row.cost) || {}), ...(override || {}) };
+    const cost = costOf(row);
     let markup = provider ? markupOf(provider) : 0;
     if (maxMarkup != null && Number.isFinite(Number(maxMarkup))) markup = Math.max(0, Math.min(markup, Number(maxMarkup)));
     const scale = (usd) => (usd == null || usd === '' ? usd : Number(usd) * (1 + markup / 100));
@@ -176,8 +196,9 @@ function retailRate(row, provider = null, { maxMarkup = null } = {}) {
     put('output_nano_usd_per_m', nanoPerMtok(scale(cost.out_per_mtok)));
     if (!Object.keys(rate).length) return null;
     rate.per_request_nano_usd = '0';
-    const version = row.metadata && row.metadata.rate_version;
-    if (typeof version === 'string' && version) rate.version = version + (override ? '+o' : '') + (markup > 0 ? `+m${markup}` : '');
+    const version = row.metadata && row.metadata.rate_version, of = (v) => v + (override ? '+o' : '') + (markup > 0 ? `+m${markup}` : '');
+    if (typeof version === 'string' && version) rate.version = of(version);
+    else { const own = fingerprintOf(row); if (own) rate.fingerprint = of(own); }
     return rate;
 }
 
@@ -190,9 +211,32 @@ function modalitiesOf(row) {
     return [...seen];
 }
 
-function availabilityOf(row, provider) {
+/**
+ * Prepaid capacity that runs with no authority credential in secret_ref: a free server, or a pooled subscription whose
+ * credential is held outside the provider record. A byok key is the caller's own, so a pool record for it still needs one.
+ */
+function credentialNotRequired(p) {
+    const profile = (p && p.billing_profile) || 'metered';
+    return profile === 'free' || (profile === 'subscription' && (p.secret_ref == null || p.secret_ref === ''));
+}
+/** Does the network hold a key this provider answers with (or need none)? */
+const hasCredential = (p, env = process.env) => Boolean(p) && (p.auth_mode === 'none' || credentialNotRequired(p) || Boolean(providerSecret(p, env)));
+/**
+ * Why an offer cannot answer, read off its records alone; null when it can. The one place both the model list
+ * (availabilityOf) and the run (the pool's recordSkipReason) decide it: until 12-28 the list called every active
+ * anthropic/* model available while the run skipped each one for want of a key and answered ai.model_unavailable.
+ */
+function offerSkip(provider, row, env = process.env) {
+    if (!provider || provider.status !== 'active') return 'disabled';
+    if (row && row.metadata && row.metadata.missing_since) return 'model_gone';
+    if (row && row.status !== 'active') return 'model_disabled';
+    if (!hasCredential(provider, env)) return 'no_credentials';
+    return null;
+}
+
+function availabilityOf(row, provider, env = process.env) {
     if (row && row.metadata && row.metadata.missing_since) return 'deprecated';
-    if (!row || row.status !== 'active' || !provider || provider.status !== 'active') return 'unavailable';
+    if (!row || offerSkip(provider, row, env)) return 'unavailable';
     // Managed routing (every API caller: an Exchange key, an app, a person paying from their allowance) runs only on
     // offers the network may resell (OWN_DEPLOYMENT, AUTHORIZED_WHOLESALE). A model listed as available from an
     // UNVERIFIED provider answered 404 ai.model_not_found when asked for (12-07: 867 listed, 2 answered).
@@ -244,7 +288,7 @@ function effectiveCost(row, provider) {
 }
 
 /** One registry model as an ai.model@1 catalog entry. Legacy fields stay for readers of the old shape. */
-function entryOf(row, provider) {
+function entryOf(row, provider, env = process.env) {
     const meta = (row && row.metadata) || {};
     const artifact = artifactOf(row, provider);
     const cost = effectiveCost(row, provider);
@@ -268,7 +312,7 @@ function entryOf(row, provider) {
         features: featuresOf(row, provider),
         created_at: row.created_at || null,
         updated_at: row.updated_at || null,
-        availability: availabilityOf(row, provider),
+        availability: availabilityOf(row, provider, env),
         capabilities: { tools: Boolean(row.supports.tools), json: Boolean(row.supports.json), vision: Boolean(row.supports.vision), stream: Boolean(row.supports.streaming) },
         modalities: modalitiesOf(row),
     };
@@ -288,14 +332,38 @@ function entryOf(row, provider) {
     return out;
 }
 
-/** Every non-synthetic registry model as a catalog entry, with its provider record. */
-async function entries({ registry }) {
+/**
+ * The chat model our own node serves for everyone at price 0 (free-chat.js ownFree: `local`, `local2`) when the registry
+ * has no row for it: the seed writes none, so until 12-28 the list had only `local`'s embedding model and an Exchange key
+ * asking for the chat model by its id got a 404. Its price is 0, written down whole; nothing else is claimed for it.
+ */
+const ownFreeRow = (p) => ({ provider_key: p.key, model_key: p.default_model, display_name: p.default_model, type: 'chat', status: 'active',
+    context_window: null, max_output: null, cost: { in_per_mtok: 0, out_per_mtok: 0 }, supports: {}, metadata: { own_free: true },
+    created_at: p.created_at || null, updated_at: p.updated_at || null });
+
+/**
+ * The registry's model rows as the catalog and the run read them, with its providers: plus each own node's chat model that has
+ * no row (ownFreeRow), and an own node's chat price as 0 where its row left it out.
+ */
+async function catalogRows(registry) {
+    const { ownFree } = require('./free-chat');
     const providers = new Map((await registry.listProviders()).map((p) => [p.key, p]));
+    const listed = await registry.listModels();
+    const rows = listed.map((row) => (ownFree(providers.get(row.provider_key)) && kindOf(row) === 'chat'
+        ? { ...row, cost: { ...row.cost, in_per_mtok: row.cost?.in_per_mtok ?? 0, out_per_mtok: row.cost?.out_per_mtok ?? 0 } } : row));
+    for (const p of providers.values())
+        if (ownFree(p) && p.default_model && !listed.some((r) => r.provider_key === p.key && r.model_key === p.default_model)) rows.push(ownFreeRow(p));
+    return { providers, rows };
+}
+
+/** Every non-synthetic registry model as a catalog entry, with its provider record. env is where its keys resolve. */
+async function entries({ registry, env = process.env }) {
+    const { providers, rows } = await catalogRows(registry);
     const out = [];
-    for (const row of await registry.listModels()) {
+    for (const row of rows) {
         const provider = providers.get(row.provider_key);
         if (!provider || provider.kind === 'stub' || (provider.metadata && provider.metadata.synthetic)) continue;
-        out.push({ row, provider, entry: entryOf(row, provider) });
+        out.push({ row, provider, entry: entryOf(row, provider, env) });
     }
     return out;
 }
@@ -396,5 +464,6 @@ const isPrivateAlias = (model) => typeof model === 'string' && model.trim().toLo
 
 module.exports = { markupOf,
     ACCESS, MANAGED_ACCESS, ALIASES, EXACT_ID, FEATURE_KEYS, isPrivateAlias,
+    credentialNotRequired, hasCredential, offerSkip, availabilityOf, catalogRows,
     accessOf, managedAccessAllowed, managedCatalogOfferAllowed, perModelAccess, accessEvidenceOf, offerAccessOf, managedOfferAllowed, accessReason, artifactOf, entryOf, entries, exactOffers, select, facts, disclosureOf, retailRate, kindOf, featuresOf,
 };

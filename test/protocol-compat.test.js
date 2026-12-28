@@ -289,13 +289,13 @@ t.test('OpenAI Chat Completions: text, tool call, tool result, json_object, json
 });
 
 /* ── OpenAI exact ids: 404, 400, no substitution ──────────────────────────────────────────── */
-t.test('OpenAI exact ids: an unknown id is 404, an unavailable one is 400, and neither falls back', async () => {
+t.test('OpenAI exact ids: an unknown or unavailable id is 404 model_not_found, and neither falls back', async () => {
     // Missing: every provider is up, so a substitution would be visible.
     const beforeMissing = callCounts();
     for (const body of [openaiFixture.refusals.exact_missing.request, openaiFixture.refusals.exact_missing.stream_request]) {
         const res = await post('/v1/chat/completions', body);
         assert.strictEqual(res.status, 404, res.text);
-        assert.strictEqual(res.body.error.code, 'ai.model_not_found');
+        assert.deepStrictEqual([res.body.error.code, res.body.error.reason], ['model_not_found', 'ai.model_not_found']);
         assert.strictEqual(res.body.error.type, 'invalid_request_error');
         assert.match(res.headers.get('content-type'), /application\/json/, 'a refused exact id is an HTTP error, not an SSE stream');
     }
@@ -307,8 +307,8 @@ t.test('OpenAI exact ids: an unknown id is 404, an unavailable one is 400, and n
     try {
         for (const body of [openaiFixture.refusals.exact_unavailable.request, openaiFixture.refusals.exact_unavailable.stream_request]) {
             const res = await post('/v1/chat/completions', body);
-            assert.strictEqual(res.status, 400, res.text);
-            assert.strictEqual(res.body.error.code, 'ai.model_unavailable');
+            assert.strictEqual(res.status, 404, res.text);
+            assert.deepStrictEqual([res.body.error.code, res.body.error.reason], ['model_not_found', 'ai.model_unavailable']);
             assert.strictEqual(res.body.error.type, 'invalid_request_error');
             assert.match(res.headers.get('content-type'), /application\/json/, 'a refused exact id is an HTTP error, not an SSE stream');
         }
@@ -388,14 +388,14 @@ t.test('Anthropic Messages: text, tool_use, tool_result, structured JSON tool, m
 });
 
 /* ── Anthropic exact ids: 404, 400, no substitution ───────────────────────────────────────── */
-t.test('Anthropic exact ids: an unknown id is 404, an unavailable one is 400, and neither falls back', async () => {
+t.test('Anthropic exact ids: an unknown or unavailable id is 404 not_found_error, and neither falls back', async () => {
     // Missing: every provider is up, so a substitution would be visible.
     const beforeMissing = callCounts();
     for (const body of [anthropicFixture.refusals.exact_missing.request, anthropicFixture.refusals.exact_missing.stream_request]) {
         const res = await post('/v1/messages', body, ANTHROPIC_HEADERS);
         assert.strictEqual(res.status, 404, res.text);
         assert.strictEqual(res.body.type, 'error');
-        assert.deepStrictEqual([res.body.error.type, res.body.error.code], ['not_found_error', 'ai.model_not_found']);
+        assert.deepStrictEqual([res.body.error.type, res.body.error.code, res.body.error.reason], ['not_found_error', 'model_not_found', 'ai.model_not_found']);
         assert.ok(!res.headers.get('content-type').startsWith('text/event-stream'), 'a refused exact id is an HTTP error, not an SSE stream');
     }
     assert.deepStrictEqual(callCounts(), beforeMissing, 'the unknown artifact called no provider');
@@ -406,9 +406,9 @@ t.test('Anthropic exact ids: an unknown id is 404, an unavailable one is 400, an
     try {
         for (const body of [anthropicFixture.refusals.exact_unavailable.request, anthropicFixture.refusals.exact_unavailable.stream_request]) {
             const res = await post('/v1/messages', body, ANTHROPIC_HEADERS);
-            assert.strictEqual(res.status, 400, res.text);
+            assert.strictEqual(res.status, 404, res.text);
             assert.strictEqual(res.body.type, 'error');
-            assert.deepStrictEqual([res.body.error.type, res.body.error.code], ['invalid_request_error', 'ai.model_unavailable']);
+            assert.deepStrictEqual([res.body.error.type, res.body.error.code, res.body.error.reason], ['not_found_error', 'model_not_found', 'ai.model_unavailable']);
             assert.ok(!res.headers.get('content-type').startsWith('text/event-stream'), 'a refused exact id is an HTTP error, not an SSE stream');
         }
     } finally {

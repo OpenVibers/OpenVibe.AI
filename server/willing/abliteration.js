@@ -218,7 +218,11 @@ function createAbliterationTax({ db, pool, config = {}, clock = { now: () => Dat
             if (!force && !await due()) return { skipped: 'not due' };
             if (!await state.claim({ ttlMs: Number(settings.claimTtlMs), who })) return { skipped: 'claimed' };
             try {
-                for (const pair of PAIRS) {
+                // The claim is renewed before every next pair: a run longer than one claim would otherwise be started
+                // again by the next worker, and each of its paid calls made twice. A claim another worker holds now
+                // (or a database that did not answer) stops this run here.
+                for (const [i, pair] of PAIRS.entries()) {
+                    if (i && !await state.extend({ ttlMs: Number(settings.claimTtlMs), who })) { report.error = 'claim.lost'; break; }
                     report.pairs++;
                     try {
                         const baseAnswers = await answersFor(pair, 'base', pair.base);
@@ -232,12 +236,13 @@ function createAbliterationTax({ db, pool, config = {}, clock = { now: () => Dat
                     }
                 }
             } finally { await state.release({ who }); }
-            if (report.measured || !report.pairs) await state.markRun();
+            if (!report.error && (report.measured || !report.pairs)) await state.markRun();
         } catch (err) {
             report.error = (err && err.code) || 'error';
             log.warn('[abliteration-tax] the run stopped early: ' + report.error);
         } finally { running = false; }
         last = report;
+        if (report.error === 'claim.lost') log.warn('[abliteration-tax] another worker holds the run now: this one stopped');
         log.log(`[abliteration-tax] measured ${report.measured}/${report.pairs} pairs${report.unanswered.length ? `; unanswered: ${report.unanswered.length}` : ''}`);
         return report;
     }

@@ -217,7 +217,7 @@ t.test('an exact id whose artifact is down fails, and never substitutes another 
     await request(h.base, 'POST', '/api/v1/providers/alpha/disable', { tok: service, body: {} });
     beta.calls.length = 0;
     const down = await chat(ALPHA_ID);
-    assert.deepStrictEqual([down.status, down.body.error.code], [400, 'ai.model_unavailable'], down.text);
+    assert.deepStrictEqual([down.status, down.body.error.code, down.body.error.reason], [404, 'model_not_found', 'ai.model_unavailable'], down.text);
     assert.strictEqual(beta.calls.length, 0, 'the other artifact was never called');
 
     // The deployment is active again but its upstream fails: still an error, still no substitute.
@@ -233,7 +233,10 @@ t.test('an exact id whose artifact is down fails, and never substitutes another 
 t.test('the UNVERIFIED gate: gamma is never resold, while own and wholesale offers work', async () => {
     gamma.calls.length = 0;
     const blocked = await chatAsPerson(GAMMA_ID);
-    assert.deepStrictEqual([blocked.status, blocked.body.error.code], [400, 'ai.model_unavailable']);
+    assert.deepStrictEqual([blocked.status, blocked.body.error.code, blocked.body.error.reason], [404, 'model_not_found', 'ai.model_unavailable'], blocked.text);
+    // One sentence; the run's explain is a field of its own, never inside it (12-28: the message carried its JSON).
+    assert.ok(!/[{}]/.test(blocked.body.error.message) && blocked.body.error.message.includes(GAMMA_ID), blocked.body.error.message);
+    assert.ok(blocked.body.error.explain && Array.isArray(blocked.body.error.explain.candidates), JSON.stringify(blocked.body.error));
     assert.strictEqual(gamma.calls.length, 0, 'the UNVERIFIED offer was never called');
     // Both allowed accesses still serve a paid managed request.
     assert.strictEqual((await chatAsPerson(BETA_ID)).status, 200);
