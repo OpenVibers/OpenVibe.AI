@@ -144,3 +144,22 @@ holds no copy of stays, for the frames endpoint, as long as its video analysis e
 it). On its first use after a start, the work directory loses each run folder more than a day old whose video analysis
 is gone, and each video or audio window more than a day old, which is what a run stopped by a crash or a restart leaves.
 A lookup that fails keeps the folder.
+
+## Measured: Basic and Standard on synthetic clips
+
+<!-- video-analysis-measure:start -->
+Measured by `node scripts/video-analysis-measure.js` on 2026-12-28 on `workstation` with ffmpeg 6.1.1-3ubuntu5. Each row is the median of 3 runs of that depth on that clip; its accuracy, scope and cost are those of the first of them a real recognizer answered, or of the first run when none did.
+
+| depth | clip | runtime | accuracy | scope | cost |
+| --- | --- | --- | --- | --- | --- |
+| basic | every clip | not offered by this service | not measured | not measured | not measured |
+| standard | silent (40 s) | 16.3 s wall, of it 9.1 s audio steps and 7.8 s frame steps | nothing was said; 0 words heard | 8 of 8 frames read, 0 words, 2 chapters, 0 names, 2 gaps | $0.2000 list, $0.0000 paid to providers, 10630 tokens (9679 of them reading the frames) |
+| standard | speech-only (40 s) | 35.5 s wall, of it 26.7 s audio steps and 8.8 s frame steps | 98.5 % of 131 words (129 right, 1 wrong, 1 missed, 0 extra) | 8 of 8 frames read, 130 words, 2 chapters, 0 names, 1 gap | $0.2000 list, $0.0000 paid to providers, 10690 tokens (9679 of them reading the frames) |
+| standard | noisy (40 s) | 20.9 s wall, of it 11.6 s audio steps and 8.2 s frame steps | 73.3 % of 131 words (97 right, 31 wrong, 3 missed, 1 extra) | 8 of 8 frames read, 129 words, 3 chapters, 0 names, 1 gap | $0.2000 list, $0.0000 paid to providers, 10797 tokens (9679 of them reading the frames) |
+
+How it was measured (the host's one-minute load average was 16.8 when the runs started, so the runtimes are read with that in mind). The clips are made by the script with ffmpeg: 8 picture segments of 5 s cut together (so the scene detector finds cuts), and for sound digital silence, the flite voice `slt` reading 131 fixed words, or the same voice with pink noise 6 dB under it (seed 12345). The speech route was whisper / ggml-base.en.bin, a real recognizer on this host. The pool's first-answer limit for a person waiting is off (AI_FIRST_ANSWER_MS=0), so a local recognizer that is slow on this host is measured instead of being cut after ten seconds and answered by the next model. The frames and the written analysis were read by stub; a paid provider is never called, so "paid to providers" is what the stub and the local recognizer cost, which is nothing, the token counts are the stub's own estimates, and the runtime has no vision model in it. The list price is the service's own for a clip of this length.
+
+Not measured: basic. This service offers quick, standard, deep, so there is no run of that depth to measure; run the script again when it does.
+
+The audio steps are probe, transcript, analyse, explicit and report; the frame steps are the keyframes and the reading of them. An audio-first depth would run the audio steps only: it would take about the time of the audio steps and would not spend the tokens that reading the frames costs (here the stub's own estimates of them).
+<!-- video-analysis-measure:end -->
