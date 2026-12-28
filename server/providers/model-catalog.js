@@ -24,6 +24,7 @@
  * The ai.model@1 catalog shape is CHECKPOINT D4 (Contracts 0.284.0); apps call with ai.app.run (D8'), and the
  * route disclosure joins x_openvibe (D3').
  */
+const { createHash } = require('node:crypto');
 const { AiError } = require('../util');
 
 const ACCESS = ['OWN_DEPLOYMENT', 'AUTHORIZED_WHOLESALE', 'CUSTOMER_BYOK', 'RESTRICTED', 'UNVERIFIED'];
@@ -155,6 +156,23 @@ function markupOf(provider) {
     return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+/** The price a row states, with the owner's override. */
+function costOf(row) {
+    const override = row && row.metadata && row.metadata.owner_override && row.metadata.owner_override.cost;
+    return { ...((row && row.cost) || {}), ...(override || {}) };
+}
+
+/**
+ * A price's own fingerprint: the same prices give the same one, any other price another. A payer's session names its card by it when the row
+ * names no rate_version (credits.js retailOf): until 12-28 only metadata.rate_version counted there and nothing ever wrote it, so every paid
+ * route answered 503 billing.rate_unavailable to every Exchange key. It is not `version`: a run nobody pays for (our own services) is refused
+ * a paid offer with a named version, and goes on running on one without.
+ */
+function fingerprintOf(row) {
+    const cost = costOf(row), prices = ['in_per_mtok', 'cached_per_mtok', 'cache_write_per_mtok', 'out_per_mtok'].map((k) => nanoPerMtok(cost[k]));
+    return prices.some((n) => n != null) ? `card-${createHash('sha256').update(JSON.stringify(prices)).digest('hex').slice(0, 16)}` : null;
+}
+
 /**
  * The card a Balance charge is settled on: the model's price with the owner's override, plus the provider's margin
  * when the provider is given, never more than maxMarkup (a person's locked margin, Billing's price book).
@@ -164,7 +182,7 @@ function markupOf(provider) {
  */
 function retailRate(row, provider = null, { maxMarkup = null } = {}) {
     const override = row && row.metadata && row.metadata.owner_override && row.metadata.owner_override.cost;
-    const cost = { ...((row && row.cost) || {}), ...(override || {}) };
+    const cost = costOf(row);
     let markup = provider ? markupOf(provider) : 0;
     if (maxMarkup != null && Number.isFinite(Number(maxMarkup))) markup = Math.max(0, Math.min(markup, Number(maxMarkup)));
     const scale = (usd) => (usd == null || usd === '' ? usd : Number(usd) * (1 + markup / 100));
@@ -176,8 +194,9 @@ function retailRate(row, provider = null, { maxMarkup = null } = {}) {
     put('output_nano_usd_per_m', nanoPerMtok(scale(cost.out_per_mtok)));
     if (!Object.keys(rate).length) return null;
     rate.per_request_nano_usd = '0';
-    const version = row.metadata && row.metadata.rate_version;
-    if (typeof version === 'string' && version) rate.version = version + (override ? '+o' : '') + (markup > 0 ? `+m${markup}` : '');
+    const version = row.metadata && row.metadata.rate_version, of = (v) => v + (override ? '+o' : '') + (markup > 0 ? `+m${markup}` : '');
+    if (typeof version === 'string' && version) rate.version = of(version);
+    else rate.fingerprint = of(fingerprintOf(row));
     return rate;
 }
 

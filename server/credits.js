@@ -84,10 +84,10 @@ function chargeNano(tokens, nanoPerM) {
     return num % PER_MILLION === 0n ? div : div + 1n;
 }
 
-/** A model row's `retail_rate` (catalog) in the Billing settle shape; null when there is no versioned card. */
+/** A model row's `retail_rate` (catalog) in the Billing settle shape, named by its version or its price's own fingerprint; null without a price. */
 function retailOf(rate) {
     if (!rate || typeof rate !== 'object') return null;
-    const version = rate.version == null ? '' : String(rate.version).trim();
+    const version = String(rate.version || rate.fingerprint || '').trim();
     if (!version) return null;
     const perM = {
         input: String(rate.input_nano_usd_per_m == null ? '0' : rate.input_nano_usd_per_m),

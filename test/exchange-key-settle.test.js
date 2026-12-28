@@ -43,6 +43,16 @@ const { createKeys } = require('../server/platform/keys');
             assert.deepEqual(await state(key.id, hold.ref.id), { status, spent, reserved: 0 }, `${label}: charged once`);
         }
 
+        // Without max_cost_usd a call holds a tenth of its key's cap, so ten run side by side; the eleventh is told what is in its way.
+        const small = await keys.resolve((await keys.create('alice', { name: 'small', monthly_cap_usd: 1, allowed_models: [] })).secret);
+        const many = await Promise.all(Array.from({ length: 10 }, () => keys.reserve(small, 'model')));
+        assert.ok(many.every((x) => Math.abs(x.amount - 0.1) < 1e-9), JSON.stringify(many.map((x) => x.amount)));
+        await assert.rejects(keys.reserve(small, 'model'), (e) => e.code === 'exchange.key_cap_held' && /still running/.test(e.message));
+        await many[0].settle({ cost_usd: 0 });
+        await (await keys.reserve(small, 'model')).settle({ cost_usd: 0.1 });
+        for (const x of many.slice(1)) await x.settle({ cost_usd: 0.11 });
+        await assert.rejects(keys.reserve(small, 'model'), (e) => e.code === 'exchange.key_cap', 'spent is spent');
+
         // A free call takes no hold: its usage row settles and the month is not touched.
         const made = await keys.create('alice', { name: 'free', monthly_cap_usd: 2, allowed_models: [] });
         const key = await keys.resolve(made.secret);
