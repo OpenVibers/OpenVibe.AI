@@ -496,6 +496,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
                 ns: ['ai.*'],
                 claims: {},
                 exchangeKeyId: key.id,
+                // A replay holds nothing, so its runs must already exist: runs.create refuses to make one (server/runs.js).
+                ...(inference && claim?.replay ? { replayOnly: true } : {}),
             };
             if (hold) {
                 let completed = false;

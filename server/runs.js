@@ -447,6 +447,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (idem !== null && !/^[A-Za-z0-9._:-]{8,128}$/.test(idem)) throw new AiError(422, 'input.invalid', 'idempotency_key must be 8-128 of [A-Za-z0-9._:-]');
         const prev = idem ? await db.prepare('SELECT * FROM runs WHERE requester_type = ? AND requester_id = ? AND idempotency_key = ?').get(requester.type, requester.id, idem) : null;
         const conflict = () => { throw new AiError(409, 'idempotency.conflict', 'this idempotency_key was used with a different workflow, input or route'); };
+        // An Exchange key's replay takes no hold (server/platform/router.js): it hands back the runs its first request made and
+        // never makes one. 12-28: a moderation whose run 2 was refused made run 2 on the retry, paid and outside the key's cap.
+        if (!prev && principal.replayOnly) throw new AiError(409, 'idempotency.incomplete', 'The request with this Idempotency-Key did not make this run (it is still running, or it stopped before it); send it again with a new Idempotency-Key');
         const namedTask = choices && body.task ? await choices.task(String(body.task)) : null;
         if (body.task && !namedTask) throw new AiError(404, 'task.not_found', 'unknown task');
         const wfKey = String(body.workflow || namedTask?.workflow || '');

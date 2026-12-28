@@ -4,6 +4,7 @@
 // /v1/chat/completions:
 //   - each settles the key's hold at what its runs really cost, to the nano-USD (a /v1/responses stream too);
 //   - moderation's runs share the request's max_cost_usd, and an Idempotency-Key replays all of them without a charge;
+//   - a key's replay holds nothing, so it may only hand back runs that exist: it never makes one (runs.create, 409);
 //   - a transcription's run is held to the key's hold, though its body is a form;
 //   - a key that lists its models cannot call a route that picks its own model.
 const assert = require('node:assert/strict');
@@ -129,13 +130,13 @@ t.test('a key that lists its models cannot call a route that picks its own, and 
 });
 
 
-t.test('/v1/moderations sent again while it runs: the request that holds the key\'s hold settles every run, also one the retry made', async () => {
+t.test('/v1/moderations sent again while it runs: the retry holds nothing, so it makes no run, and the request that holds settles every run', async () => {
     const key = await newKey('moderations twice at once');
     let release, held;
     const released = new Promise((r) => { release = r; });
     const holding = new Promise((r) => { held = r; });
     let first = true;
-    // The first request's second run waits until the retry has made that run itself.
+    // The first request's second run waits until the retry has asked for that run itself.
     gate = async (body) => {
         if (!/^mod\..*\.1$/.test(String(body.idempotency_key || '')) || !first) return;
         first = false;
@@ -145,16 +146,78 @@ t.test('/v1/moderations sent again while it runs: the request that holds the key
     const body = { input: ['hello one', 'hello two'] };
     const one = call(key.secret, '/v1/moderations', body, { 'idempotency-key': 'moderate-request-0002' });
     await holding;
+    const before = created.length;
     const two = await call(key.secret, '/v1/moderations', body, { 'idempotency-key': 'moderate-request-0002' });
-    assert.equal(two.status, 200, await two.clone().text());
+    assert.equal(two.status, 409, await two.clone().text());
+    assert.equal((await two.json()).error.code, 'idempotency.incomplete');
+    const asked = created.slice(before).filter((b) => b.workflow === 'ai.moderate').map((b) => b.idempotency_key);
     release();
     const answer = await one;
     gate = null;
     assert.equal(answer.status, 200, await answer.clone().text());
-    assert.equal(answer.headers.get('x-openvibe-replayed'), null, 'it made its first run: not a replay');
+    assert.equal(answer.headers.get('x-openvibe-replayed'), null, 'it made its runs: not a replay');
+    const runs = await h.db.prepare("SELECT idempotency_key FROM runs WHERE workflow_key = 'ai.moderate' AND idempotency_key IN (?, ?)").all(asked[0], asked[1]);
+    assert.equal(runs.length, 2, 'two runs, both the first request\'s');
     const two246 = Number((2n * 123n).toString()) / 1e9;
     assert.deepEqual((await settled(key.id)).map((r) => [r.status, r.cost_usd]), [['settled', two246]]);
     assert.deepEqual(await month(key.id), { spent: two246, reserved: 0 });
+});
+
+t.test('/v1/moderations whose run 2 was refused: the retry with the same Idempotency-Key makes no unheld run', async () => {
+    const key = await newKey('moderations refused then retried');
+    const { AiError } = require('../server/util');
+    gate = async (body) => {
+        if (body.workflow === 'ai.moderate' && body.input.text === 'later refused') throw new AiError(429, 'quota.exceeded', 'too many');
+    };
+    const body = { input: ['first fine', 'later refused'] };
+    const res = await call(key.secret, '/v1/moderations', body, { 'idempotency-key': 'moderate-request-0003' });
+    gate = null;
+    assert.equal(res.status, 429, await res.clone().text());
+    assert.deepEqual((await settled(key.id)).map((r) => [r.status, r.cost_usd]), [['settled', COST]]);
+    // The quota has room again; the same request is sent again with the same key. It holds nothing (a replay).
+    const runsBefore = (await h.db.prepare("SELECT id FROM runs WHERE workflow_key = 'ai.moderate'").all()).length;
+    const again = await call(key.secret, '/v1/moderations', body, { 'idempotency-key': 'moderate-request-0003' });
+    assert.equal(again.status, 409, await again.clone().text());
+    assert.equal((await again.json()).error.code, 'idempotency.incomplete');
+    assert.equal((await h.db.prepare("SELECT id FROM runs WHERE workflow_key = 'ai.moderate'").all()).length, runsBefore, 'no new run');
+    assert.deepEqual((await settled(key.id)).map((r) => [r.status, r.cost_usd]), [['settled', COST]], 'no second hold');
+    assert.deepEqual(await month(key.id), { spent: COST, reserved: 0 });
+    // A new Idempotency-Key is a new request: it holds, and pays for both runs.
+    const fresh = await call(key.secret, '/v1/moderations', body, { 'idempotency-key': 'moderate-request-0004' });
+    assert.equal(fresh.status, 200, await fresh.clone().text());
+    assert.equal(fresh.headers.get('x-openvibe-replayed'), null);
+});
+
+t.test('/v1/moderations whose first run was made with the person\'s own token: the key\'s replay makes no run without a ceiling', async () => {
+    const key = await newKey('moderations person first');
+    const person = { kind: 'user', sub: OWNER, subject: { type: 'user', id: OWNER }, ns: ['ai.*'], claims: {} };
+    const made = await h.runs.create({ workflow: 'ai.moderate', input: { text: 'person one' }, idempotency_key: 'moderate-request-0005' }, person);
+    await h.runs.wait(made, 60000);
+    const runsBefore = (await h.db.prepare("SELECT id FROM runs WHERE workflow_key = 'ai.moderate'").all()).length;
+    const res = await call(key.secret, '/v1/moderations', { input: ['person one', 'person two'] }, { 'idempotency-key': 'moderate-request-0005' });
+    assert.equal(res.status, 409, await res.clone().text());
+    assert.equal((await res.json()).error.code, 'idempotency.incomplete');
+    assert.equal((await h.db.prepare("SELECT id FROM runs WHERE workflow_key = 'ai.moderate'").all()).length, runsBefore, 'no new run');
+    assert.equal((await h.db.prepare('SELECT id FROM exchange_key_usage WHERE key_id = ?').all(key.id)).length, 0);
+});
+
+t.test('/v1/audio/transcriptions: the same Idempotency-Key with another file is refused, never answered with the first transcript', async () => {
+    const key = await newKey('transcriptions twice');
+    const form = (bytes) => {
+        const f = new FormData();
+        f.append('model', 'whisper-1');
+        f.append('file', new Blob([Buffer.from(bytes)], { type: 'audio/wav' }), 'sample.wav');
+        return f;
+    };
+    const one = await call(key.secret, '/v1/audio/transcriptions', form('RIFF....WAVEfmt one'), { 'idempotency-key': 'transcribe-request-0001' });
+    assert.equal(one.status, 200, await one.clone().text());
+    const same = await call(key.secret, '/v1/audio/transcriptions', form('RIFF....WAVEfmt one'), { 'idempotency-key': 'transcribe-request-0001' });
+    assert.equal(same.status, 200, await same.clone().text());
+    assert.equal(same.headers.get('x-openvibe-replayed'), '1');
+    const other = await call(key.secret, '/v1/audio/transcriptions', form('RIFF....WAVEfmt two'), { 'idempotency-key': 'transcribe-request-0001' });
+    assert.equal(other.status, 409, await other.clone().text());
+    assert.equal((await other.json()).error.code, 'idempotency.conflict');
+    assert.deepEqual((await settled(key.id)).map((r) => [r.status, r.cost_usd]), [['settled', COST]]);
 });
 
 t.test('/v1/moderations whose later run is refused before it exists settles at the runs that ran, not at the hold', async () => {
