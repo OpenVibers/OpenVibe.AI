@@ -774,6 +774,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // Only the person's own token may hold their Balance; a service naming them draws free capacity only
             // (or its own run-token budget). The run still records the person, so preferences and cache follow them.
             personSubject: runPerson || null, personPays, serviceBudgeted, freeUse,
+            // An Exchange key's call to a free model of our own nodes (platform/router.js): it waits behind our sites' calls.
+            ...(typeof principal.exchangeFree === 'string' ? { exchangeFree: principal.exchangeFree } : {}),
             ...(spendConsent && personPays ? { paidBy: 'consent' } : {}),
             ...(spendConsent ? { spendService: String(requester.id || '') } : {}),
             ...(spendConsent ? { spendConsentOn: true } : {}),
@@ -1805,6 +1807,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 creditsRequired: Boolean(ctx.creditsRequired),
                 // The free allowance / anonymous Try it: the router may use only offers under the output price ceiling.
                 freeUse: Boolean(ctx.freeUse),
+                // An Exchange key's free model (12-28): it waits behind our own sites' calls on the node, or is told 429.
+                ...(ctx.exchangeFree ? { exchangeFree: ctx.exchangeFree } : {}),
                 // Opted in to community capacity: the pool may place this run on a person's machine.
                 communityOptIn: Boolean(ctx.communityOptIn),
                 communityFree,
