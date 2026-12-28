@@ -140,7 +140,9 @@ The Exchange's product line 6, "your own endpoint", is the same provisioner with
 - the rented GPU asks for a key too: its llama-server starts with `--api-key`, a key of its own per rent made
   from the rent's id and `AI_CREDENTIALS_KEY` (never stored, the same after a restart), and AI sends it on the
   health check and on every request it forwards. The person's token never reaches the GPU, and the key is never
-  shown to anyone;
+  shown to anyone. So it is rented only on a marketplace that starts the command it is given (Vast.ai, RunPod,
+  Salad, Shadeform); TensorDock, Verda, Thunder, RunPod Serverless and the reserved server never run that key, so
+  they are not searched for it;
 - the person's Balance pays for it. Before the marketplace is called, a Billing hold is taken for the
   worst case the rent may cost (the reservation); when it stops, the exact seconds are settled:
   `usage.input_tokens` carries the milliseconds, `retail.version` is `gpu-second@1`, and the per-request

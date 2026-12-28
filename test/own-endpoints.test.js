@@ -553,6 +553,54 @@ t.test('without the server key a private endpoint is off, with a plain reason; n
     } finally { await h.stop(); await billing.close(); }
 });
 
+t.test('a private rent goes only where its key is started: never to a marketplace that drops the command', async () => {
+    // TensorDock (like Verda, Thunder, RunPod Serverless and the reserved server) starts what it starts and never
+    // the command it is given, so a private rent there would answer without its key.
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const deployed = [];
+    let listed = 0;
+    const h = await billingHarness(m);
+    currentFetch = async (url, opts = {}) => {
+        const u = String(url);
+        const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+        if (u.startsWith('https://dashboard.tensordock.com/')) {
+            if (u.endsWith('/client/list_gpus')) { listed += 1; return reply(200, [{ id: 'td-4090', model: 'RTX 4090', vram_gb: 24, price_per_hour: 0.01, location: 'US', storage: 200 }]); }
+            if (u.endsWith('/client/deploy/single')) { deployed.push(JSON.parse(opts.body || '{}')); return reply(200, { vm_id: 'td-vm-1' }); }
+        }
+        return m.fetchImpl(url, opts);
+    };
+    const id = 'oep_' + 'T'.repeat(26);
+    const spec = h.ownEndpoints.specFor({ id, source: 'weights', weights_repo: 'someone/My-Model-GGUF', weights_file: 'My-Model-Q4_K_M.gguf', context_window: 8192 });
+    try {
+        // Only a TensorDock key: the private rent is refused before any hold, and nothing is deployed.
+        await setGpus(h, { key: null });
+        await h.settings.gpus.store.setSecret('tensordock.key', 'td-test-key', { actor: OWNER, reason: 'the test' });
+        let held = 0;
+        const refused = await h.gpus.launchSpec(spec, { ownEndpointId: id, beforeCreate: async () => { held += 1; } });
+        assert.strictEqual(refused.ok, false, 'a private rent cannot start where its key is never started');
+        assert.strictEqual(held, 0, 'no hold was taken');
+        assert.strictEqual(deployed.length, 0, 'nothing was deployed on TensorDock');
+        assert.strictEqual(m.api.calls.create.length, 0, 'nothing was rented');
+        // The cheaper TensorDock card beside Vast.ai: the private rent goes to Vast.ai, which starts its key.
+        await h.settings.gpus.store.setSecret('vast.key', 'vast-test-key', { actor: OWNER, reason: 'the test' });
+        const res = await h.gpus.launchSpec(spec, { ownEndpointId: id, beforeCreate: async () => { held += 1; } });
+        assert.strictEqual(res.ok, true, res.reason);
+        assert.strictEqual(deployed.length, 0, 'TensorDock was not rented');
+        assert.strictEqual(m.api.calls.create.length, 1, 'Vast.ai was');
+        const inst = await h.db.prepare('SELECT * FROM gpu_instances WHERE own_endpoint_id = ?').get(id);
+        assert.strictEqual(inst.marketplace, 'vast');
+        assert.ok(String(m.api.calls.create[0].body.args).endsWith(' --api-key ' + h.gpus.rentKey(inst)), 'started with its key');
+        // A shared offer still sees every marketplace: TensorDock's card is the cheapest quote.
+        const shared = await h.gpus.preview('deepseek-r1-32b', { runtimeSpec: spec });
+        assert.strictEqual(shared.selected && shared.selected.marketplace, 'tensordock', JSON.stringify(shared.reasons));
+        assert.ok(listed >= 1);
+    } finally {
+        await h.settings.gpus.store.deleteSecret('tensordock.key', { actor: OWNER, reason: 'test reset' }).catch(() => {});
+        await h.stop(); await billing.close();
+    }
+});
+
 t.test('the owner monthly cap stops a new start, with a plain reason', async () => {
     const billing = await fakeBilling();
     const m = marketplace(billing);

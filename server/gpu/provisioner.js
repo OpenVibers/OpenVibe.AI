@@ -24,7 +24,7 @@ const { AiError } = require('../util');
 const { createBackgroundBackoff } = require('../background-backoff');
 const { classOf, checkpointOf, pickOffer } = require('./classes');
 const { createGpuPolicy } = require('./policy');
-const { createAdapter, KEYED } = require('./adapters');
+const { createAdapter, KEYED, RUNS_COMMAND } = require('./adapters');
 const money = require('./money');
 const catalog = require('./catalog');
 const { vastAdapter } = require('./vast');
@@ -362,7 +362,7 @@ function createGpuProvisioner({
     }
 
     /** A quote never creates a request, takes a Billing hold or rents anything. */
-    async function preview(modelKey, { strategy = config().strategy, region = config().region, runtimeSpec = null, rentalOnly = false, jobClass = 'interactive', checkpoint = null } = {}) {
+    async function preview(modelKey, { strategy = config().strategy, region = config().region, runtimeSpec = null, rentalOnly = false, privateRent = false, jobClass = 'interactive', checkpoint = null } = {}) {
         const spec = runtimeSpec || models.find(m => m.key === modelKey) || catalog.find(modelKey);
         if (!spec) throw new AiError(404, 'ai.not_found', 'no such GPU model');
         if (!STRATEGIES.includes(strategy)) throw new AiError(422, 'ai.invalid', 'unknown compute strategy');
@@ -374,12 +374,15 @@ function createGpuProvisioner({
         // The reserved server is registered by its endpoint rather than a key, so it joins the search
         // when the owner has saved one.
         const reservedReady = Boolean((policies.get('reserved') || {}).options && (policies.get('reserved') || {}).options.endpoint && (policies.get('reserved') || {}).options.monthly_nano);
-        const names = [...PROVIDER_KEYS, 'reserved'].filter((name) => {
+        const searchable = [...PROVIDER_KEYS, 'reserved'].filter((name) => {
             if (name === 'reserved') return reservedReady;
             return !rentalOnly || (cfg.keys && cfg.keys[name]);
         });
         const offers = [];
         const failures = [];
+        // A private rent (privateRent) is searched only where its container command, and so its own key, is started.
+        const names = privateRent ? searchable.filter((name) => RUNS_COMMAND.includes(name)) : searchable;
+        for (const name of searchable) if (!names.includes(name)) failures.push(name + ': cannot start a private endpoint with its own key');
         // The owner's approved supply plan pins the hourly and monthly ceilings per model (server/platform/supply.js).
         // Enforcing them here, at rent time, is what makes an approved host a bound and not only a comparison: a
         // live marketplace offer above the ceiling is not selected, however good it looks.
@@ -530,10 +533,11 @@ function createGpuProvisioner({
         }
         const existing = ownEndpointId ? await liveInstanceForEndpoint(ownEndpointId) : await liveInstance(spec.key);
         if (existing) return { ok: true, instance: describe(existing), note: 'already running' };
-        const quote = await preview(spec.key, { strategy, runtimeSpec: spec, rentalOnly: true, jobClass: job_class, checkpoint: ckpt });
+        const quote = await preview(spec.key, { strategy, runtimeSpec: spec, rentalOnly: true, privateRent: Boolean(ownEndpointId), jobClass: job_class, checkpoint: ckpt });
         const offer = quote.selected;
         if (!offer) return { ok: false, code: 'gpu.no_offer', reason: quote.reasons.join('; ') };
         const marketplace = offer.marketplace;
+        if (ownEndpointId && !RUNS_COMMAND.includes(marketplace)) return { ok: false, code: 'gpu.no_rent_key', reason: marketplace + ' cannot start a private endpoint with its own key' };
         const adapter = adapterFor(marketplace, cfg);
         if (!adapter) return { ok: false, code: 'gpu.no_key', reason: 'no ' + marketplace + ' API key' };
 
