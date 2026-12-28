@@ -63,7 +63,7 @@ const ZERO_RETAIL = Object.freeze({ version: 'prepaid', nano_usd_per_m: Object.f
 function parseCostUsd(value, field = 'max_cost_usd') {
     if (value == null) return null;
     // A number has no spelling: JavaScript writes 0.0000001 as 1e-7. An exponent somebody typed as text is still refused.
-    const raw = (typeof value === 'number' && value > 0 && value < 1e-6 ? value.toFixed(12) : String(value)).trim();
+    const raw = (typeof value === 'number' && value > 0 && value < 1e-6 ? value.toFixed(20) : String(value)).trim();
     if (!/^[0-9]+(?:\.[0-9]+)?$/.test(raw)) throw new AiError(422, 'input.invalid', `${field} must be a plain decimal amount with no exponent (for example 0.000000001)`);
     const [whole, frac = ''] = raw.split('.');
     let nano;

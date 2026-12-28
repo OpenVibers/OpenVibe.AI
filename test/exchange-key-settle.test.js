@@ -67,6 +67,11 @@ const { createKeys } = require('../server/platform/keys');
         assert.ok(Math.abs((await state(pair.id, first.ref.id)).reserved - 0.005) < 1e-12, 'the first hold is whole');
         await first.settle({ cost_usd: 0 });
         assert.throws(() => parseCostUsd('1e-7'), /no exponent/);
+        assert.deepEqual([parseCostUsd(0.0000000010001), parseCostUsd(0.0000003), parseCostUsd(0.000001)], [2n, 300n, 1000n], 'a ceiling rounds up to the next nano-dollar, a small number too');
+        const seven = await keys.resolve((await keys.create('alice', { name: 'seven', monthly_cap_usd: 0.07, allowed_models: [] })).secret);
+        const share = await keys.reserve(seven, 'model');
+        assert.equal(parseCostUsd(share.amount), 7000000n, 'a tenth of seven cents, not a nano-dollar more');
+        await share.settle({ cost_usd: 0 });
         // Half a cent left of ten thousand dollars is money.
         const big = await keys.resolve((await keys.create('alice', { name: 'big', monthly_cap_usd: 10000, allowed_models: [] })).secret);
         await (await keys.reserve(big, 'model')).settle({ cost_usd: 9999.995 });

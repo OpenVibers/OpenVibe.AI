@@ -106,12 +106,13 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
         let amount = 0;
         if (!free) {
             const want = Number.isFinite(limit) && limit > 0 ? Math.min(limit, DEFAULT_HOLD_USD * 100) : defaultHold(key.monthly_cap_usd);
+            // Whole nano-dollars, never one more than asked for: a tenth of $0.07 is 0.007000000000000001 in JavaScript.
             // One statement, so two calls never both take the last of the cap: the row is locked, and the second
             // reads what the first left.
             const row = await db
                 .prepare(
                     `WITH m AS (
-                        SELECT key_id, month, LEAST(?::double precision, monthly.cap - spent - reserved) AS take
+                        SELECT key_id, month, GREATEST(1, FLOOR(LEAST(?::double precision, monthly.cap - spent - reserved) * 1e9 + 0.001)) / 1e9 AS take
                         FROM exchange_key_months, (SELECT ?::double precision AS cap) monthly
                         WHERE key_id = ? AND month = ? AND monthly.cap - spent - reserved > ${CRUMB_USD}
                         FOR UPDATE OF exchange_key_months
