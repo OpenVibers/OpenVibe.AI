@@ -5,7 +5,9 @@
  *
  * Money: a batch made with an Exchange key bills that key item by item (each item held at its own ceiling and settled
  * at what it cost, as the same request would be), and stops starting items once the batch's max_cost_usd is spent
- * (those items are `skipped`). One made with a person's own sign-in runs every search on free engines only.
+ * (those items are `skipped`). Each paid item takes its own share of that cap before it runs and gives it back when it
+ * settles, so items running together never spend past it. An item left running past its lease (a restart) is closed
+ * as an error, never run again. One made with a person's own sign-in runs every search on free engines only.
  *
  *   POST /v1/search/batches { requests: [{ custom_id, path: /v1/search | /v1/contents, body }], max_cost_usd? }
  *   GET  /v1/search/batches, GET /v1/search/batches/:id, GET /v1/search/batches/:id/results, POST …/:id/cancel
@@ -22,6 +24,7 @@ const MAX_ITEMS = 100;
 const PARALLEL = 3;
 const TICK_MS = 2000;
 const KEEP_DAYS = 7;
+const LEASE_MS = 10 * 60000;   // an item running longer than this was stopped before it finished (expire)
 const MAX_RESULT = 200000;     // characters of one item's answer kept
 const ID = /^sbat_[0-9A-HJKMNP-TV-Z]{26}$/;
 const CUSTOM = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -120,19 +123,37 @@ function createBatches({ db, search, keys = null, now = () => Date.now(), log = 
         return true;
     }
 
+    /**
+     * Takes `amount` of the batch's max_cost_usd for one item, in one statement and only while what was spent and what
+     * the other items hold leave room for it: items running together never hold more than the cap between them.
+     */
+    async function claim(batchId, amount) {
+        return !!(await db.prepare(`UPDATE search_batches SET reserved_usd = reserved_usd + ?::double precision
+            WHERE id = ? AND cost_usd + reserved_usd + ?::double precision <= max_cost_usd + 1e-9 RETURNING id`).get(amount, batchId, amount));
+    }
+
     /** One item: as its own request would run, billed to the batch's key (or free engines only), within the batch cap. */
     async function runItem(batch, item) {
-        const started = now();
         const body = typeof item.body === 'string' ? JSON.parse(item.body) : { ...item.body };
         const kind = item.path === '/v1/contents' ? 'contents' : 'web';
-        let hold = null, cost = 0, out = null, error = null;
+        let hold = null, cost = 0, out = null, error = null, share = 0;
         try {
-            const spent = Number((await db.prepare('SELECT cost_usd FROM search_batches WHERE id = ?').get(batch.id) || {}).cost_usd) || 0;
-            const room = Number(batch.max_cost_usd) - spent;
-            if (batch.key_id && keys && room > 0) {
-                const key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(batch.key_id);
+            // The item's plan within what is left of the cap, and that much of the cap taken for it before it runs. When
+            // another item took the room first, it plans again within what is left then; with nothing left, it runs free.
+            let plan = null, key = null;
+            for (let tries = 0; batch.key_id && keys && !plan && tries < 3; tries++) {
+                const cur = await db.prepare('SELECT cost_usd, reserved_usd, max_cost_usd FROM search_batches WHERE id = ?').get(batch.id);
+                if (!cur) break;
+                const room = Number(cur.max_cost_usd) - (Number(cur.cost_usd) || 0) - (Number(cur.reserved_usd) || 0);
+                if (!(room > 1e-9)) break;
+                if (!key) key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(batch.key_id);
                 if (!key) throw new AiError(401, 'token.invalid', 'The Exchange key that pays for this batch is gone');
-                const plan = await search.prepare(kind, { ...body, max_cost_usd: Math.min(room, Number.isFinite(body.max_cost_usd) ? body.max_cost_usd : room) }, { subject: batch.owner_subject });
+                const p = await search.prepare(kind, { ...body, max_cost_usd: Math.min(room, Number.isFinite(body.max_cost_usd) ? body.max_cost_usd : room) }, { subject: batch.owner_subject });
+                const ceiling = Number(p.ceiling) || 0;
+                if (ceiling <= 0) plan = p;
+                else if (await claim(batch.id, ceiling)) { plan = p; share = ceiling; }
+            }
+            if (plan) {
                 if (plan.ceiling > 0) hold = await keys.reserve(key, `search:${item.path}`, false, plan.ceiling, true);
                 out = kind === 'contents'
                     ? await search.contents(body, { subject: batch.owner_subject, plan, ...(hold ? { budget: hold.amount } : {}) })
@@ -152,10 +173,30 @@ function createBatches({ db, search, keys = null, now = () => Date.now(), log = 
         }
         let result = out ? JSON.stringify(out) : null;
         if (result && result.length > MAX_RESULT) { result = null; error = error || `the answer was larger than ${MAX_RESULT} characters`; }
-        await db.prepare('UPDATE search_batch_items SET status = ?, result = ?, error = ?, cost_usd = ?, started_at = ?, finished_at = ? WHERE batch_id = ? AND idx = ?')
-            .run(error && !result ? 'error' : 'ok', result, error, usd(cost), iso(started), iso(now()), batch.id, item.idx);
-        await db.prepare(`UPDATE search_batches SET cost_usd = cost_usd + ?, done_count = done_count + ?, failed_count = failed_count + ?, updated_at = ? WHERE id = ?`)
-            .run(usd(cost), error && !result ? 0 : 1, error && !result ? 1 : 0, iso(now()), batch.id);
+        const failed = Boolean(error && !result);
+        // Only the item still running is closed and counted here. One closed meanwhile (past its lease, by expire)
+        // stays closed and counted once; what it cost still counts against the cap, and its share is given back.
+        const mine = await db.prepare(`UPDATE search_batch_items SET status = ?, result = ?, error = ?, cost_usd = ?, finished_at = ?
+            WHERE batch_id = ? AND idx = ? AND status = 'running' RETURNING idx`)
+            .get(failed ? 'error' : 'ok', result, error, usd(cost), iso(now()), batch.id, item.idx);
+        if (!mine) await db.prepare('UPDATE search_batch_items SET cost_usd = ? WHERE batch_id = ? AND idx = ?').run(usd(cost), batch.id, item.idx);
+        await db.prepare(`UPDATE search_batches SET cost_usd = cost_usd + ?, reserved_usd = GREATEST(0, reserved_usd - ?::double precision),
+            done_count = done_count + ?, failed_count = failed_count + ?, updated_at = ? WHERE id = ?`)
+            .run(usd(cost), share, mine && !failed ? 1 : 0, mine && failed ? 1 : 0, iso(now()), batch.id);
+    }
+
+    /**
+     * Items still running past their lease were stopped by a restart or a crash before they finished: they are closed
+     * as errors and counted as failed, never run again (a paid search is never sent twice), so their batch can end.
+     * Items started by a release before started_at was set when an item is taken have none, and are closed too.
+     */
+    async function expire() {
+        await db.prepare(`WITH gone AS (
+                UPDATE search_batch_items SET status = 'error', error = ?, finished_at = ?
+                WHERE status = 'running' AND (started_at IS NULL OR started_at < ?::timestamptz) RETURNING batch_id
+            ), n AS (SELECT batch_id, count(*)::int AS n FROM gone GROUP BY batch_id)
+            UPDATE search_batches b SET failed_count = b.failed_count + n.n, updated_at = ? FROM n WHERE b.id = n.batch_id`)
+            .run('stopped before it finished (the service restarted); not run again', iso(now()), iso(now() - LEASE_MS), iso(now()));
     }
 
     /** The next items of the oldest open batches, three at a time; a batch with none left is done. */
@@ -169,6 +210,7 @@ function createBatches({ db, search, keys = null, now = () => Date.now(), log = 
                 lastPrune = now();
                 await db.prepare("DELETE FROM search_batches WHERE created_at < ? AND status IN ('done', 'cancelled')").run(iso(now() - KEEP_DAYS * 86400000));
             }
+            await expire();
             const open = await db.prepare("SELECT * FROM search_batches WHERE status IN ('queued', 'running') ORDER BY created_at LIMIT 10").all();
             for (const b of open) {
                 if (ran >= PARALLEL) break;
@@ -177,7 +219,7 @@ function createBatches({ db, search, keys = null, now = () => Date.now(), log = 
                 if (b.status === 'queued') await db.prepare("UPDATE search_batches SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'").run(iso(now()), b.id);
                 const taken = [];
                 for (const it of items) {
-                    const got = await db.prepare("UPDATE search_batch_items SET status = 'running' WHERE batch_id = ? AND idx = ? AND status = 'queued' RETURNING idx").get(b.id, it.idx);
+                    const got = await db.prepare("UPDATE search_batch_items SET status = 'running', started_at = ? WHERE batch_id = ? AND idx = ? AND status = 'queued' RETURNING idx").get(iso(now()), b.id, it.idx);
                     if (got) taken.push(it);
                 }
                 await Promise.all(taken.map((it) => runItem(b, it)));
