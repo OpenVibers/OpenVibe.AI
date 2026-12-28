@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // Pictures a plan credit pays for (12-13): the images-wide budget counts OpenVibe's own money, so a model on a provider whose
 // monthly plan credit has some left is neither stopped by the budget nor counted toward it. One fake image host behind
