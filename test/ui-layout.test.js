@@ -129,6 +129,28 @@ t.test('the generic run API can run the task, and the task is registered under i
     assert.strictEqual(done.output.ok, true);
 });
 
+t.test('a model slower than the wait makes one run, cancelled, and a 503 to try again', async () => {
+    const before = seam.calls;
+    const waitMs = h.config.runs.maxWaitMs;
+    const handler = seam.handler;
+    seam.handler = async () => { await new Promise((r) => setTimeout(r, 1500)); return answer(validLayout()); };
+    h.config.runs.maxWaitMs = 150;
+    try {
+        const r = await request(h.base, 'POST', '/api/v1/ui/layout/suggest', { tok: CAP, headers: { 'X-OV-Subject': SUBJECT }, body: requestBody() });
+        assert.strictEqual(r.status, 503, r.text);
+        assert.strictEqual(r.body.code, 'layout.suggest_slow');
+        assert.ok(Number(r.headers.get('retry-after')) > 0, 'Retry-After says when to ask again');
+        assert.ok(!/Couldn't do that/.test(r.text), 'nothing was refused, so nothing says it was');
+        await new Promise((r2) => setTimeout(r2, 1700));
+        assert.strictEqual(seam.calls - before, 1, 'one run, no second one beside it');
+        const runsMade = await h.db.prepare("SELECT status FROM runs WHERE workflow_key = 'ui.layout.suggest' ORDER BY created_at DESC, id DESC LIMIT 1").all();
+        assert.strictEqual(runsMade[0].status, 'cancelled', 'the slow run does not keep going');
+    } finally {
+        h.config.runs.maxWaitMs = waitMs;
+        seam.handler = handler;
+    }
+});
+
 t.test('cleanup', async () => {
     await seam.close();
     await h.stop();
