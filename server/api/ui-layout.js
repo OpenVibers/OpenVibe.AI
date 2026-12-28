@@ -7,7 +7,9 @@
  *
  * The run is the workflow ui.layout.suggest on the cheap structured-output route. If its answer
  * breaks a rule, this route makes ONE more run with the validator's reasons in the input (the same
- * catalog and words, no other change). It never applies a layout: the caller previews it for the
+ * catalog and words, no other change). A run still queued or running when the wait ends is cancelled and the
+ * answer is 503 with Retry-After: never a second run beside it, never a "couldn't" for a run that refused nothing.
+ * It never applies a layout: the caller previews it for the
  * person. The person the service names in X-OV-Subject is the run's owner, so their own AI limits,
  * preferences and cache scope apply.
  */
@@ -22,6 +24,8 @@ const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const WAIT_MS = 20000;
 const LIMIT = 10;
 const WINDOW_MS = 60_000;
+const UNFINISHED = new Set(['queued', 'running']);
+const SLOW_RETRY_S = 10;
 
 function uiLayoutRouter({ runs, auth, log = console, now = () => Date.now() }) {
     const r = express.Router();
@@ -54,7 +58,20 @@ function uiLayoutRouter({ runs, auth, log = console, now = () => Date.now() }) {
         const created = await runs.create({ workflow: 'ui.layout.suggest', task: 'ui.layout.suggest', input }, req.principal, {
             trace: req.ov && req.ov.traceId, requestId: req.ov && req.ov.requestId, callerWaitMs: WAIT_MS,
         });
-        return await runs.explained(await runs.wait(created, WAIT_MS));
+        return await finished(await runs.explained(await runs.wait(created, WAIT_MS)), req);
+    }
+
+    /** A run the wait left unfinished is cancelled; if it finished just then, its answer is used, else 503. */
+    async function finished(run, req) {
+        if (!run || !UNFINISHED.has(run.status)) return run;
+        try {
+            await runs.cancel(run.id, req.principal, { trace: req.ov && req.ov.traceId });
+        } catch (err) {
+            if (!(err && err.status === 409)) log.warn && log.warn(`[ui-layout] ${run.id}: the slow run could not be cancelled: ${String((err && err.message) || err).slice(0, 200)}`);
+        }
+        const now = await runs.explained(await runs.get(run.id));
+        if (now && (now.status === 'succeeded' || now.status === 'failed')) return now;
+        throw new AiError(503, 'layout.suggest_slow', 'the model took too long to answer, so nothing was suggested; try again', { retry_after_seconds: SLOW_RETRY_S, run_id: String(run.id) });
     }
 
     const unavailable = (run) => run && run.error && ['provider.unavailable', 'route.unavailable', 'ai.resting', 'workflow.not_found', 'task.not_found'].includes(run.error.code);
