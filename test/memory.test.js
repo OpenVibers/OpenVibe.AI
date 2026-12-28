@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 /**
  * Memory M2a/M4: the person's store in OpenVibe.AI. Sealing and AAD binding, dedupe, server-side redaction, owner

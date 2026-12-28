@@ -303,7 +303,17 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
                 WHERE created_at >= ? AND ${where.sql} AND status IN ('succeeded', 'cached')`).get(since, ...where.args);
             const month = await db.prepare(`SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
                 WHERE created_at >= ? AND ${where.sql} AND status IN ('succeeded', 'cached')`).get(monthStart.toISOString(), ...where.args);
-            return { calls_30d: Number(last30 && last30.calls) || 0, cost_30d: money(last30 && last30.cost), calls_month: Number(month && month.calls) || 0, cost_month: money(month && month.cost) };
+            // Decisions: Google's Decisions API answers with no run, and its cap counts those calls too (setup/caps
+            // NO_RUN_KEYS): its requests rows with no run, the ones migration 0135 totals.
+            let api30 = null, apiMonth = null;
+            if (kind === 'decide') {
+                const calls = `SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM requests
+                    WHERE provider_key = 'gemini' AND created_at >= ? AND model_key = 'gemini-decision-1' AND run_id IS NULL`;
+                api30 = await db.prepare(calls).get(since);
+                apiMonth = await db.prepare(calls).get(monthStart.toISOString());
+            }
+            const sum = (a, b, f) => (Number(a && a[f]) || 0) + (Number(b && b[f]) || 0);
+            return { calls_30d: sum(last30, api30, 'calls'), cost_30d: money(sum(last30, api30, 'cost')), calls_month: sum(month, apiMonth, 'calls'), cost_month: money(sum(month, apiMonth, 'cost')) };
         } catch { return { calls_30d: 0, cost_30d: 0, calls_month: 0, cost_month: 0 }; }
     }
 
@@ -418,7 +428,8 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         else if (route && !route.disabled && routedOffers.length) state = 'not_set';
 
         const spend = step.route ? await spendOf(step.route) : { calls_30d: 0, cost_30d: 0, calls_month: 0, cost_month: 0 };
-        const cap = await capOf(step.id);
+        // A step no cap can hold (no route) shows none, also when an older release saved one for it.
+        const cap = step.route && kindOfRoute(step.route) === step.id ? await capOf(step.id) : 0;
         const hint = await hintOf(step.recommended.provider);
 
         // The options the defaults table offers: the curated ones first, then the registry's own
@@ -840,6 +851,10 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
     r.put('/api/v1/setup/caps/:step', write, wrap(async (req) => {
         const step = stepById(req.params.step);
         if (!step) throw new AiError(404, 'setup.step_unknown', 'no such setup step');
+        // A cap is checked on the route a run uses, under that route's task kind (server/setup/caps.js): a step with no
+        // route (Web search), or one whose route is not of its own kind, has nothing the cap could hold, so it is
+        // refused rather than saved and shown as if it applied.
+        if (!step.route || kindOfRoute(step.route) !== step.id) throw new AiError(422, 'setup.cap_unsupported', `${step.name} has no monthly cap: its spend is not made through one route`);
         const cap = Number(body(req).cap_usd);
         if (!Number.isFinite(cap) || cap < 0 || cap > 100000) throw new AiError(422, 'setup.cap_invalid', 'the cap is a monthly amount from 0 to 100,000');
         const at = new Date(clock.now()).toISOString();

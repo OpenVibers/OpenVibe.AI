@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 /**
  * The GPU provisioner: the cheapest offer that fits the model, the monthly cap it never passes, the

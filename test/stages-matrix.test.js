@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // Plan item 123 (Stages): the matrix in docs/stages-matrix.md must not drift from the code on this
 // repo. Pin the on-main AI facts it cites (policy admission, community verification exports, the

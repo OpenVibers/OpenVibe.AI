@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // One local model shared by every app (plan new 243): each caller's time on it is counted on /metrics, and with
 // AI_LOCAL_LLM_CALLER_BUDGETS a caller that has used its seconds is skipped on the local offer while others are served.

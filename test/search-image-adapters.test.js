@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 const assert = require('node:assert/strict');
 const { createSearch } = require('../server/search');
