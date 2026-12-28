@@ -10,6 +10,9 @@ const HERE = {
     'billing.physical_unavailable': LATER,
     'deep_dive.ended': { words: 'This research has ended, so its sites can no longer change.', next: 'Open the task to check its details.', action: 'open' },
     'deep_dive.too_many_sites': { words: 'The research has more sites than it can capture.', next: 'Drop a site for each one you add.', action: 'open' },
+    'input.unsupported_media_type': { words: 'The request was sent in a format this does not read.', next: 'Send it again as JSON.', action: 'open' },
     'layout.suggest_slow': { words: 'The model took too long to suggest a layout.', next: 'Try again later.', action: 'retry_later' },
+    'memory.discovery_changed': { words: 'The memory service holds different notes than when you looked.', next: 'Look again, then choose.', action: 'open' },
+    'memory.service_disconnected': { words: 'The memory service was disconnected during the sync.', next: 'Connect it again to sync.', action: 'open' },
 };
 module.exports = { ERROR_WORDS: { ...HERE, ...codes } };

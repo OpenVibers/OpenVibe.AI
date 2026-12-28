@@ -148,6 +148,7 @@ idempotent replay):
 | `POST /api/v1/memory/items:batch`, `GET/PATCH/DELETE /api/v1/memory/items[/:id]`, `DELETE /api/v1/memory/items?source=&scope=`, `POST /api/v1/memory/import:preview`, `GET /api/v1/memory/profile` | `ai.memory.read` / `ai.memory.write` (the person's own token, or a service acting `on_behalf_of` them) |
 | `GET /api/v1/memory/search?q=&scopes=` — active items only, at most 8, in the grant's scopes, audited | `ai.memory.read` plus `on_behalf_of` |
 | `GET /api/v1/memory/discover?sources=` — read-only: reads only the named memory services and shows which notes are new, writes nothing (`docs/memory-m5.md`) | `ai.memory.read`, the person's own token only |
+| `POST /api/v1/memory/services/:provider/sync` with `keep: [indexes]` and `discovery_hash` — a reviewed sync: writes only the ticked notes, and nothing when the service changed since the discovery | `ai.memory.write`, the person's own token only |
 | `GET/PUT/DELETE /api/v1/me/credentials[/:provider]`, `POST /api/v1/me/credentials/:provider/test`, `GET/PUT /api/v1/me/ai/preferences` | `ai.me.read` / `ai.me.manage` — the person's own token or AI-site session only; a service token or `on_behalf_of` is refused. A site session token (audience `openvibe.network`) may read these hints and settings but never write them: a write needs a token whose `aud` includes `openvibe.ai`, or AI's own same-origin session |
 | `GET /api/v1/workflows\|templates\|routes[/:key]` | `ai.run.create`, `ai.workflow.manage` or `ai.usage.read` |
 | `GET /api/v1/routes?operation=generate` | the same read: every route's `offers` (`{provider, model}`), plus the operation's deduplicated `offers` |
@@ -410,6 +411,25 @@ Every answer carries a privacy label — `private`, `anonymized` or `community` 
 declared data policy: the person's own machine is private, an offer that keeps nothing and trains on
 nothing is private, a community offer is community, and anything else is anonymized. The label is on the
 receipt and in the answer's `x_openvibe`.
+
+A gateway (OpenRouter by key, kind or host, or `metadata.gateway: true`) passes the prompt on to providers it picks
+and to the next one when the first fails, so its own declared policy is not theirs. It is private only when its
+record's `metadata.routing` holds `{ zdr: true, data_collection: 'deny' }`, which goes with every call and no offer
+can turn off; otherwise its label is anonymized with retention and training unknown. Only the OpenAI-format adapter
+(kind `openai`) sends that routing, on chat, completions, embeddings and pictures alike, and refuses an audio upload,
+which has no place for it, when the routing binds who sees the recording or its price (`zdr`, `data_collection: 'deny'`,
+`only`, `ignore`, `allow_fallbacks: false`, `max_price`); a preference alone (`sort`, latency, throughput, quantization)
+still transcribes. A gateway of another kind holds nothing. The same rule decides the private preset, private
+data (`options.private: true` on a run, the same as `data_policy: 'private'` and never loosened by a `data_policy`
+beside it), a compat `provider.zdr` / `data_collection` request and the "prefer no-train" order. An
+answer on a person's own gateway key, by its provider's name or by the endpoint they stored, is never private by the
+house record: that call carries none of its routing, whether they named the key or it was one of their own keys tried
+first, and the receipt reads the key that answered, not one that failed before it. A request for private data (a
+preset's or the caller's `data_policy`) is never sent to a person's own key whose answer would be labelled below it:
+a named key is refused before the call, and one of their own keys tried first is skipped. A host with a trailing dot
+(`openrouter.ai.`) is the same gateway, and a `metadata.local` mark never makes a gateway private or lets it answer
+`openvibe/private`, on the native route or the compatible one (a `provider` object or a models list), nor makes it a
+`provider_scope: local` offer (`media.local`).
 
 ## Memory
 
@@ -1136,6 +1156,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Word timing (`live.media.transcribe` with `words: true`): whisper's `-ojf` tokens and Parakeet's token lines become each segment's words with their times; punctuation joins a word without moving its end; one unit per token in Japanese; fillers and control tokens are not words | `test/word-timing.test.js` |
 | `media.analyze` on a real 28 s fixture: signals, scenes and loud moments measured, highlights with evidence, the local model's overview from the facts only; the local model down → extractive and said; paid only with `allow_paid` and a `media.paid` budget, never past it; too little disk refused before downloading | `test/media-analysis.test.js` |
 | Import from a Live snapshot: dry run, holds, idempotent re-run | `test/import.test.js` |
+| A gateway is private only when its routing holds every upstream to `zdr` and `deny`: the catalog label, the private preset, a compat `zdr` request (refused before any call), the private-data fence, the no-train order, a gateway on another adapter, embeddings and pictures carrying the routing (audio refused), a person's own key at a gateway's endpoint (named, or tried first on their own run, read off the key that answered), a private request never sent to an own key labelled below it, a trailing-dot host and a gateway marked local (native, compat and `provider_scope: local`) | `test/gateway-privacy.test.js` |
 | Routing presets: the five built-in ones, a caller's own stored per account and per project, each knob applied (floor, ceiling, max_price, quantization, region, data policy, community), a hard max_price refused before the call with a problem document, every answer's receipt (offer, price, tokens, cache hits, latency, why, fallbacks, privacy label, BYOK at 0 %) in the headers and at `GET /v1/receipts/{id}`, and the Anthropic endpoint and the stream carrying the same receipt | `test/exchange-presets-receipts.test.js` |
 | Capability proposals are valid contracts documents matching what is enforced | `test/proposals.test.js` |
 | The living price book: every listing read in its own shape, the guard refusing an IP literal, a change of 20% or less applied at once, one of more than 20% waiting for the owner and applied only on approval, the change log, the catalog's "price checked" date, the public changelog, the job off under a drill, the book due-based (a restart before the week does not run it, a restart after it does) and two instances at the same moment never both running | `test/price-book.test.js` |
@@ -1144,6 +1165,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | A search answer whose write fails or comes back blank is written once more, only by a writer that has not written it (none left: the receipt says `no_other_writer`), from the same read sources and inside the same answer hold, with every write's spend charged (the search owns the retry, and each write is one provider call under a hard limit of what is left of the hold, `providers/spend-cap.js`; never after a floor refusal); a write nobody can say the cost of is booked at its limit and not written again, and one the search stops waiting for is booked at its limit and charged what it did cost once it ends; a blank answer is never shown or remembered; with no answer, `no_answer` names the step that failed (search, sources or answer) and why | `test/search-answer-write-retry.test.js` |
 | A model call reports the spend and the writers of all its attempts, on its result and on its error; offers are named by the router's stable `provider:model` (never the name a provider answers with), an offer a caller excludes (`ctx.excludeOffers`) is never asked, and with no other eligible offer the pool fails `provider.no_other_offer` before calling anyone; `ctx.singleAttempt` is one provider call, and an offer the call's spend cap skips does not use it up (off unless set) | `test/deep-dive-retry-other-model.test.js`, `test/provider-exclude-offers.test.js` |
 | Memory discovery reads only the services named in `sources`, refuses none or an unknown name (a prototype name such as `constructor` too) before any call, sends a key replaced mid-read only to its own host, shows `new`/`same`/`skipped` with redacted text and no key, and writes no item, sync time or connection health | `test/memory-discover.test.js` |
+| A reviewed sync writes only the notes ticked in a discovery, once; refuses a malformed choice, a JSON list, any other field or a body that is not JSON before any read and never falls back to syncing everything; writes nothing when the service's notes changed (409) or the service was disconnected during the sync, reviewed or not; a sync without a choice still writes every note | `test/memory-reviewed-sync.test.js` |
 
 ## Security
 
@@ -1246,6 +1268,6 @@ The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, pro
 
 <!-- versions:start -->
 - openvibe-contracts: v0.515.0
-- openvibe-sdk: v0.261.0
+- openvibe-sdk: v0.262.0
 - openvibe-shared: v4.556.0
 <!-- versions:end -->
