@@ -48,7 +48,7 @@ identity (OpenVibe.Network), or the meaning of a product's prompt (each workflow
 - **Config:** [server/config.js](server/config.js) — pure `load(env)`; secrets are only ever read by
   **name** through `secretRef()`.
 - **Database:** [server/db.js](server/db.js) opens/migrates `ov_ai`; schema in
-  [migrations/](migrations/) (currently `0001_initial.sql` … `0130_own_endpoint_erased_subject.sql`).
+  [migrations/](migrations/) (currently `0001_initial.sql` … `0132_search_batch_item_hold.sql`).
 - **Auth:** [server/auth.js](server/auth.js) — `openvibe-contracts` `serviceAuth` + capabilities; the
   JWKS key comes from `openvibe-sdk/auth`. Person sessions in [server/person-session.js](server/person-session.js).
 - **API:** [server/api/](server/api/) — `runs.js`, `admin.js`, `exchange.js`, `openai.js`,
