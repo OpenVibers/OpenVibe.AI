@@ -16,6 +16,7 @@
  *   trains_note        the provider's own wording about training, when it is not in data_policy
  */
 
+const { gatewayUnproven, isGateway } = require('../exchange/privacy');
 const CLASSES = ['interactive', 'background', 'batch'];
 const RETENTION_KEEPS = new Set(['limited', 'standard']);
 
@@ -112,6 +113,9 @@ function allowancePeriodStart(record, now = Date.now()) {
     return null;
 }
 
+/** A model OpenVibe runs itself (metadata.local). A gateway passes the prompt on, so it never is one. */
+const ownModel = (record) => Boolean(record && record.metadata && record.metadata.local === true && !isGateway(record));
+
 /**
  * Does this provider train on or retain a prompt? The two facts the private rule reads. A provider that
  * says nothing is not trusted with a person's private data: unknown counts as retaining. The exception is a model
@@ -119,8 +123,10 @@ function allowancePeriodStart(record, now = Date.now()) {
  * private data was refused by the only machines it never has to leave.
  */
 function trainsOrRetains(record) {
+    // A gateway's own policy is not its upstreams': without routing that holds every one of them, it may keep it.
+    if (gatewayUnproven(record)) return true;
     const p = policyOf(record);
-    if (!p) return !(record && record.metadata && record.metadata.local === true);
+    if (!p) return !ownModel(record);
     // Training must be an explicit "no": a provider that says nothing is not trusted with private data.
     if (p.trains !== false && p.training !== false) return true;
     if (p.retention == null) return true;
@@ -133,9 +139,12 @@ function trainsOrRetains(record) {
  * rule's fence, where silence counts as training), silence here is the middle: only a stated "trains" is overflow.
  */
 function trainingRank(record) {
-    if (record && record.metadata && record.metadata.local === true) return 0;
+    // A gateway whose routing does not hold its upstreams: its own "never trains" is not theirs, so it is not known,
+    // and a gateway is never OpenVibe's own model, whatever its record's local mark says.
+    if (ownModel(record)) return 0;
     const p = policyOf(record);
     if (!p) return 1;
+    if ((p.trains === false || p.training === false) && gatewayUnproven(record)) return 1;
     if (p.trains === true || p.training === true) return 2;
     if (p.trains === false || p.training === false) return 0;
     return 1;

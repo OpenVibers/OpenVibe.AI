@@ -69,8 +69,8 @@ function createServiceKeys({ db, config, clock = { now: () => Date.now() } }) {
         return rows.map(view);
     }
 
-    async function row(subject, provider) {
-        return await db.maybe('SELECT * FROM memory_service_connections WHERE subject = $1 AND provider = $2', [String(subject), String(provider)]);
+    async function row(subject, provider, { hold = false } = {}) {
+        return await db.maybe(`SELECT * FROM memory_service_connections WHERE subject = $1 AND provider = $2${hold ? ' FOR SHARE' : ''}`, [String(subject), String(provider)]);
     }
 
     /** Store or replace a key. The key itself never comes back. */
@@ -98,9 +98,12 @@ function createServiceKeys({ db, config, clock = { now: () => Date.now() } }) {
         return Number(gone) > 0;
     }
 
-    /** The row and its decrypted key, for one sync only. Never returned to a route. */
-    async function openFor(subject, provider) {
-        const r = await row(subject, provider);
+    /**
+     * The row and its decrypted key, for one sync only. Never returned to a route. `hold`, inside a transaction, keeps
+     * the row from being removed or replaced until that transaction ends.
+     */
+    async function openFor(subject, provider, { hold = false } = {}) {
+        const r = await row(subject, provider, { hold });
         if (!r) throw new AiError(404, 'memory.service_not_found', 'that memory service is not connected');
         let key;
         try { key = open(r.key_enc, aadFor(subject, provider)); }
