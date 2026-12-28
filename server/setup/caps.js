@@ -11,12 +11,16 @@
  * The kind is the route's own job, one table: the same routes the Setup page walks. The spend is the
  * whole kind's, every route of that kind and every alias of one, so a Vision cap holds default.json and
  * background.vision together.
+ *
+ * The month's spend is read from run_route_month_spend (migration 0132): one total per recorded route and month that
+ * the database keeps in step with every write to runs, in the same transaction. So a check reads a few small rows,
+ * however many runs the month already has, and counts exactly what a sum over the month's runs would.
  */
 const { AiError } = require('../util');
 
 const KIND_BY_ROUTE = Object.freeze({
     'default.chat': 'chat', 'default.json': 'vision', 'default.image': 'image', 'live.stt': 'stt',
-    'default.speech': 'speech', 'default.embedding': 'embedding', 'space.build': 'code',
+    'default.speech': 'speech', 'default.embedding': 'embedding', 'space.build': 'code', 'decide.fallback': 'decide',
 });
 // Routes that are aliases of a step's route (food.vision → default.json, chat.member → default.chat).
 // The direct map wins; the alias map is for a run whose recorded route is the alias itself.
@@ -56,6 +60,11 @@ function monthStart(now) {
     return start.toISOString();
 }
 
+/** This month (UTC) as the run_route_month_spend key: the first seven characters of an ISO created_at, YYYY-MM. */
+function monthOf(now) {
+    return monthStart(now).slice(0, 7);
+}
+
 /**
  * What check() counts for a task kind this month: runs recorded under any route of the kind, or under a key that ever
  * was a direct alias of one (every route version), succeeded or cached. The one query check() and the coverage read
@@ -65,8 +74,8 @@ function monthStart(now) {
 async function kindSpend({ db, kind, now = Date.now() }) {
     if (!routesOfKind(kind).length) return 0;
     const where = kindRunsWhere(kind);
-    const spent = await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM runs
-        WHERE created_at >= ? AND status IN ('succeeded', 'cached') AND ${where.sql}`).get(monthStart(now), ...where.args);
+    const spent = await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM run_route_month_spend
+        WHERE month = ? AND ${where.sql}`).get(monthOf(now), ...where.args);
     return Number(spent && spent.cost) || 0;
 }
 
@@ -94,8 +103,7 @@ async function check({ db, routeKey, now = Date.now() }) {
  * failed read throws; it is never an empty month.
  */
 async function spendByRouteKey({ db, now = Date.now() }) {
-    const rows = await db.prepare(`SELECT route_key, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
-        WHERE created_at >= ? AND status IN ('succeeded', 'cached') AND route_key IS NOT NULL GROUP BY route_key`).all(monthStart(now));
+    const rows = await db.prepare('SELECT route_key, cost_usd AS cost FROM run_route_month_spend WHERE month = ?').all(monthOf(now));
     return rows.map((r) => ({ route_key: r.route_key, cost_usd: Number(r.cost) || 0 }));
 }
 
@@ -105,4 +113,4 @@ async function aliasPairs({ db }) {
     return rows.map((r) => ({ key: r.key, alias_of: r.alias_of }));
 }
 
-module.exports = { check, kindSpend, spendByRouteKey, aliasPairs, monthStart, kindOfRoute, routesOfKind, kindRunsWhere, KIND_BY_ROUTE, KIND_BY_ALIAS, firstOfNextMonth };
+module.exports = { check, kindSpend, spendByRouteKey, aliasPairs, monthStart, monthOf, kindOfRoute, routesOfKind, kindRunsWhere, KIND_BY_ROUTE, KIND_BY_ALIAS, firstOfNextMonth };

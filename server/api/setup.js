@@ -418,7 +418,8 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
         else if (route && !route.disabled && routedOffers.length) state = 'not_set';
 
         const spend = step.route ? await spendOf(step.route) : { calls_30d: 0, cost_30d: 0, calls_month: 0, cost_month: 0 };
-        const cap = await capOf(step.id);
+        // A step no cap can hold (no route) shows none, also when an older release saved one for it.
+        const cap = step.route && kindOfRoute(step.route) === step.id ? await capOf(step.id) : 0;
         const hint = await hintOf(step.recommended.provider);
 
         // The options the defaults table offers: the curated ones first, then the registry's own
@@ -840,6 +841,10 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
     r.put('/api/v1/setup/caps/:step', write, wrap(async (req) => {
         const step = stepById(req.params.step);
         if (!step) throw new AiError(404, 'setup.step_unknown', 'no such setup step');
+        // A cap is checked on the route a run uses, under that route's task kind (server/setup/caps.js): a step with no
+        // route (Web search), or one whose route is not of its own kind, has nothing the cap could hold, so it is
+        // refused rather than saved and shown as if it applied.
+        if (!step.route || kindOfRoute(step.route) !== step.id) throw new AiError(422, 'setup.cap_unsupported', `${step.name} has no monthly cap: its spend is not made through one route`);
         const cap = Number(body(req).cap_usd);
         if (!Number.isFinite(cap) || cap < 0 || cap > 100000) throw new AiError(422, 'setup.cap_invalid', 'the cap is a monthly amount from 0 to 100,000');
         const at = new Date(clock.now()).toISOString();
