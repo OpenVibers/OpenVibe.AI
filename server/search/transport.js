@@ -2,6 +2,7 @@
 const { guardedFetch } = require('../providers/guarded-fetch');
 const { safeLookup } = require('../fetcher');
 const net = require('node:net');
+const egress = require('openvibe-shared/egress');
 
 /** An error answer's own code ({ error: { code } } or { code }) when it is a bare code, else null. Never its text. */
 async function errorCodeOf(r) {
@@ -40,13 +41,19 @@ const since = (freshness, now = Date.now()) => new Date(now - ({ day: 1, month: 
 const web = (r, snippet = r.snippet, published = r.published) => ({ title: String(r.title || ''), url: r.url, snippet: String(snippet || ''), published: published == null ? null : String(published) });
 // Remote readers must pass the same public-address rule before receiving a target URL.
 // Direct reads also recheck at connect time in guardedFetch (including DNS rebinding).
-async function publicTarget(input) {
-    const url = new URL(input);
-    if (url.protocol !== 'https:' || url.username || url.password || net.isIP(url.hostname.replace(/^\[|\]$/g, '')))
-        throw new Error('An HTTPS URL without credentials or IP-literal host is required');
-    await new Promise((resolve, reject) => safeLookup(url.hostname, { all: true }, (e) => e ? reject(e) : resolve()));
-    return url.href;
+// `lookup` replaces only the name lookup (a test's own answers, as the other egress tests here bring theirs); every
+// answer is still judged by openvibe-shared/egress, so a private or internal answer is refused all the same.
+function createPublicTarget({ lookup = null } = {}) {
+    const look = lookup ? egress.createSafeLookup({ lookup }) : safeLookup;
+    return async function publicTarget(input) {
+        const url = new URL(input);
+        if (url.protocol !== 'https:' || url.username || url.password || net.isIP(url.hostname.replace(/^\[|\]$/g, '')))
+            throw new Error('An HTTPS URL without credentials or IP-literal host is required');
+        await new Promise((resolve, reject) => look(url.hostname, { all: true }, (e) => e ? reject(e) : resolve()));
+        return url.href;
+    };
 }
+const publicTarget = createPublicTarget();
 /** A picture sent inside a request (a base64 data URL, 5 MB at most): its bytes and type. */
 function decodeImage(data) {
     const match = /^data:(image\/(?:png|jpe?g|gif|bmp|tiff|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(data));
@@ -57,4 +64,4 @@ function decodeImage(data) {
     const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
     return { buffer, mime, extension: mime.split('/')[1].replace('jpeg', 'jpg') };
 }
-module.exports = { requestFor, post, bearer, query, since, web, publicTarget, recencyOf, decodeImage };
+module.exports = { requestFor, post, bearer, query, since, web, publicTarget, createPublicTarget, recencyOf, decodeImage };

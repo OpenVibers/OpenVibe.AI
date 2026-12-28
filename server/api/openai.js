@@ -48,6 +48,7 @@ const { appAttribution } = require('../apps');
 const { credentialFor } = require('./credential');
 const models = require('./models');
 const modelCatalog = require('../providers/model-catalog');
+const { BALANCE_CANNOT_PAY, FREE_BUSY, FREE_RETRY_AFTER_S } = require('../providers/free-chat');
 const { EXACT_ID } = modelCatalog;
 const { resolveRequest } = require('../exchange/presets');
 const { compact, receiptId } = require('../exchange/receipts');
@@ -67,7 +68,7 @@ const gatewaySafe = (status) => (status === 502 || status === 504 ? 503 : status
  * AI Exchange D3: once the router has picked the offer (route(info)), the stream's first line is the `openvibe`
  * disclosure as an SSE comment, before any data event. The final chunk carries the same object as `openvibe`.
  */
-function createLiveStream(res) {
+function createLiveStream(res, named = null) {
     let run = null;
     let opened = false;
     let any = false;
@@ -83,7 +84,7 @@ function createLiveStream(res) {
         commented = true;
     };
     const write = (o) => { if (alive()) { comment(); res.write(`data: ${JSON.stringify(o)}\n\n`); } };
-    const chunk = (d) => ({ id: `chatcmpl-${run.id}`, object: 'chat.completion.chunk', created, model: d.model || 'openvibe', system_fingerprint: null,
+    const chunk = (d) => ({ id: `chatcmpl-${run.id}`, object: 'chat.completion.chunk', created, model: named || d.model || 'openvibe', system_fingerprint: null,
         choices: [{ index: d.index || 0, delta: d.delta || {}, finish_reason: d.finish_reason || null }] });
     const out = {
         get opened() { return opened; },
@@ -125,7 +126,7 @@ function openaiError(res, status, message, code, type) {
     res.status(status).json({ error: { message: String(message || 'error').slice(0, 1000), type: type || (status === 401 || status === 403 ? 'authentication_error' : status === 429 ? 'rate_limit_error' : status === 402 ? 'insufficient_quota' : status >= 500 ? 'api_error' : 'invalid_request_error'), code: code || null, param: null } });
 }
 
-function openaiRouter({ runs, auth, config, registry, presets = null, receipts = null, db = null, log = console }) {
+function openaiRouter({ runs, auth, config, registry, presets = null, receipts = null, db = null, env = process.env, credentials = null, log = console }) {
     const r = express.Router();
     // Developer apps call with ai.app.run, the public capability they already hold (ADR-014; AI Exchange D8').
     const allow = auth.appOrCap(CAPS.appRun, CAPS.runCreate);
@@ -206,6 +207,7 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
                 try {
                     await modelCatalog.select({ registry, model: requested, route: null });
                 } catch (err) {
+                    if (err && models.isModelRefusal(err.code)) return models.sendModelNotFound(res, 'openai', { model: requested, code: err.code });
                     if (err && err.status) return openaiError(res, err.status, err.detail || err.message, err.code);
                     throw err;
                 }
@@ -257,10 +259,17 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         if (personKey.credential) body = { ...body, credential: personKey.credential };
         const own = b.x_openvibe && typeof b.x_openvibe === 'object' ? b.x_openvibe.provider : undefined;
         if (own !== undefined) body = { ...body, project_provider: own };
+        // A model no offer here can answer is a 404 before the run (and a stream) starts; a person's own key or provider, and a replay, decide for themselves.
+        if (catalogOn && input.model && !body.credential && own === undefined && !(await models.runDecides({ credentials, db, req, body }))) {
+            const refused = await models.refusalOf({ registry, model: input.model, env });
+            if (refused) return models.sendModelNotFound(res, 'openai', { model: input.model, ...refused });
+        }
         let run;
         // stream: true. The run is made first (a refused one keeps its status code); then the event stream opens and every
         // delta the upstream sends goes out as it arrives. A delta that came before the stream opened waits for it.
-        const live = b.stream === true ? createLiveStream(res) : null;
+        // A key's free model (12-28, platform/router.js) is named by the id it is listed and asked under, not the node's file name.
+        const freeModel = typeof (req.principal && req.principal.exchangeFree) === 'string' ? req.principal.exchangeFree : null;
+        const live = b.stream === true ? createLiveStream(res, freeModel) : null;
         try {
             const created = await runs.create(body, req.principal, { trace: req.ov && req.ov.traceId, requestId: req.ov && req.ov.requestId, abuse: req.abuse, ...(strictCost ? { strictCost: true } : {}),
                 ...(live ? { onDelta: live.delta } : {}),
@@ -276,6 +285,7 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
             if (status >= 500) log.warn(`[ai] /v1/chat/completions: ${err && err.message}`);
             // A request refused before its run still has a receipt (server/runs.js withRefusalReceipt): its id goes in the header.
             if (err && err.extra && err.extra.receipt_id && !res.headersSent) res.setHeader('x-openvibe-receipt-id', err.extra.receipt_id);
+            if (err && models.isModelRefusal(err.code)) return models.sendModelNotFound(res, 'openai', { model: rawModel, code: err.code, explain: err.extra && err.extra.explain });
             return openaiError(res, status, err && (err.detail || err.message), err && err.code);
         }
         if (strictCost) {
@@ -286,16 +296,21 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);
         if (live && (run.status === 'failed' || run.status === 'cancelled' || !run.output || !Array.isArray(run.output.choices))) {
             const code = (run.error && run.error.code) || (['failed', 'cancelled'].includes(run.status) ? 'run.failed' : 'run.timeout');
+            // The stream's 200 is sent; the refusal is still one sentence, its explain on the run (GET /api/v1/runs/{id}).
+            if (models.isModelRefusal(code)) return live.fail(models.modelRefusalSentence(rawModel, code), 'model_not_found');
             return live.fail((run.error && run.error.detail) || (code === 'run.timeout' ? `the completion is still running; GET /api/v1/runs/${run.id}` : code), code);
         }
         if (run.status === 'failed' || run.status === 'cancelled') {
             const code = (run.error && run.error.code) || 'run.failed';
+            if (models.isModelRefusal(code)) return models.sendModelNotFound(res, 'openai', { model: rawModel, code, explain: run.explain });
+            // A key's free call the node could not take (busy with our own sites, or people's share used): 429 and when to try again.
+            if (code === FREE_BUSY) { res.setHeader('Retry-After', String(FREE_RETRY_AFTER_S)); return openaiError(res, 429, (run.error && run.error.detail) || code, code); }
             const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' || code === 'billing.physical_cap' || code === 'billing.physical_rate_unavailable' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) ? 429
                 : code === 'project_secret.refused' ? 403 : code === 'credential.endpoint_refused' ? 422
                 : code === 'policy.adult_required' || code === 'policy.uncensored_refused' || code === 'policy.floor_refused' ? 403
                 : code === 'policy.uncensored_needs_person' ? 400
                 : code === 'ai.model_unavailable' ? 400 : code === 'ai.model_not_found' ? 404
-                : code === 'ai.max_price_exceeded' ? 400 : 503;
+                : code === 'ai.max_price_exceeded' ? 400 : BALANCE_CANNOT_PAY.has(code) ? 402 : 503;
             return openaiError(res, status, (run.error && run.error.detail) || code, code);
         }
         if (!['succeeded', 'cached'].includes(run.status) || !run.output || !Array.isArray(run.output.choices)) {
@@ -309,7 +324,7 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         const receiptView = receipt ? compact(receipt) : null;
         const created = Math.floor(Date.parse(run.created_at || new Date().toISOString()) / 1000) || Math.floor(Date.now() / 1000);
         const id = `chatcmpl-${run.id}`;
-        const model = run.output.model || (run.provenance && run.provenance.model) || 'openvibe';
+        const model = freeModel || run.output.model || (run.provenance && run.provenance.model) || 'openvibe';
         const usage = { prompt_tokens: run.usage.tokens_in || 0, completion_tokens: run.usage.tokens_out || 0, total_tokens: (run.usage.tokens_in || 0) + (run.usage.tokens_out || 0) };
         if (b.usage?.include === true) Object.assign(usage, require('./compat-extra').accounting(run));
         const x = {
@@ -365,10 +380,10 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
         }
     };
     r.get('/v1/models', asOpenAiErrors, notAnthropic, allow, modelRoute(async (req, res) => {
-        await models.sendList(req, res, { registry, config, protocol: 'openai' });
+        await models.sendList(req, res, { registry, config, env, protocol: 'openai' });
     }));
     r.get('/v1/models/*', asOpenAiErrors, notAnthropic, allow, modelRoute(async (req, res) => {
-        await models.sendOne(req, res, { registry, config, protocol: 'openai' });
+        await models.sendOne(req, res, { registry, config, env, protocol: 'openai' });
     }));
 
     return r;

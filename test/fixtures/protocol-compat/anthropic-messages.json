@@ -997,7 +997,8 @@
                 "stream": true
             },
             "status": 404,
-            "code": "ai.model_not_found"
+            "code": "model_not_found",
+            "reason": "ai.model_not_found"
         },
         "exact_unavailable": {
             "request": {
@@ -1021,8 +1022,9 @@
                 ],
                 "stream": true
             },
-            "status": 400,
-            "code": "ai.model_unavailable"
+            "status": 404,
+            "code": "model_not_found",
+            "reason": "ai.model_unavailable"
         }
     },
     "aliases": [

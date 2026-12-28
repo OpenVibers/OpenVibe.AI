@@ -34,6 +34,7 @@ const { appAttribution } = require('../apps');
 const { credentialFor } = require('./credential');
 const models = require('./models');
 const modelCatalog = require('../providers/model-catalog');
+const { BALANCE_CANNOT_PAY } = require('../providers/free-chat');
 const { EXACT_ID } = modelCatalog;
 const { resolveRequest } = require('../exchange/presets');
 const { compact, receiptId } = require('../exchange/receipts');
@@ -148,7 +149,7 @@ function replay(res, message, run) {
     res.emit('message_stop', { type: 'message_stop' });
 }
 
-function messagesRouter({ runs, auth, config, registry, presets = null, receipts = null, db = null, log = console }) {
+function messagesRouter({ runs, auth, config, registry, presets = null, receipts = null, db = null, env = process.env, credentials = null, log = console }) {
     const r = express.Router();
     // Developer apps call with ai.app.run, the public capability they already hold (ADR-014; AI Exchange D8').
     const allow = auth.appOrCap(CAPS.appRun, CAPS.runCreate);
@@ -219,6 +220,7 @@ function messagesRouter({ runs, auth, config, registry, presets = null, receipts
                 try {
                     await modelCatalog.select({ registry, model: requested, route: null });
                 } catch (err) {
+                    if (err && models.isModelRefusal(err.code)) return models.sendModelNotFound(res, 'anthropic', { model: requested, code: err.code });
                     if (err && err.status) return anthropicError(res, err.status, err.detail || err.message, null, err.code);
                     throw err;
                 }
@@ -261,6 +263,11 @@ function messagesRouter({ runs, auth, config, registry, presets = null, receipts
         const own = credentialFor(req);
         if (own.error) return anthropicError(res, own.status, own.error);
         if (own.credential) body = { ...body, credential: own.credential };
+        // A model no offer here can answer is a 404 before the run (and a stream) starts; a person's own key, and a replay, decide for themselves.
+        if (catalogOn && input.model && !body.credential && !(await models.runDecides({ credentials, db, req, body }))) {
+            const refused = await models.refusalOf({ registry, model: input.model, env });
+            if (refused) return models.sendModelNotFound(res, 'anthropic', { model: input.model, ...refused });
+        }
         // stream: true. The run is made first (a refused one keeps its status code); then the event stream opens and every
         // event the upstream sends goes out as it arrives. One that came before the stream opened waits for it.
         const live = b.stream === true ? createEventStream(res) : null;
@@ -278,21 +285,24 @@ function messagesRouter({ runs, auth, config, registry, presets = null, receipts
             if ((err && err.status) >= 500) log.warn(`[ai] /v1/messages: ${err && err.message}`);
             // A request refused before its run still has a receipt (server/runs.js withRefusalReceipt): its id goes in the header.
             if (err && err.extra && err.extra.receipt_id && !res.headersSent) res.setHeader('x-openvibe-receipt-id', err.extra.receipt_id);
+            if (err && models.isModelRefusal(err.code)) return models.sendModelNotFound(res, 'anthropic', { model: rawModel, code: err.code, explain: err.extra && err.extra.explain });
             return anthropicError(res, (err && err.status) || 500, err && (err.detail || err.message), err && err.code === 'credential.unsupported' ? 'invalid_request_error' : null);
         }
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);
         if (live && (run.status === 'failed' || run.status === 'cancelled' || !run.output || !Array.isArray(run.output.content))) {
             const code = (run.error && run.error.code) || (['failed', 'cancelled'].includes(run.status) ? 'run.failed' : 'run.timeout');
+            if (models.isModelRefusal(code)) return live.fail(models.modelRefusalSentence(rawModel, code), 'model_not_found');
             return live.fail((run.error && run.error.detail) || (code === 'run.timeout' ? `the message is still running; GET /api/v1/runs/${run.id}` : code), code);
         }
         if (run.status === 'failed' || run.status === 'cancelled') {
             const code = (run.error && run.error.code) || 'run.failed';
+            if (models.isModelRefusal(code)) return models.sendModelNotFound(res, 'anthropic', { model: rawModel, code, explain: run.explain });
             const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) ? 429
                 : code === 'credential.unsupported' ? 422 : code === 'credential.not_found' ? 404
                 : code === 'policy.adult_required' || code === 'policy.uncensored_refused' || code === 'policy.floor_refused' ? 403
                 : code === 'policy.uncensored_needs_person' ? 400
                 : code === 'ai.model_unavailable' ? 400 : code === 'ai.model_not_found' ? 404
-                : code === 'ai.max_price_exceeded' ? 400 : 529;
+                : code === 'ai.max_price_exceeded' ? 400 : BALANCE_CANNOT_PAY.has(code) ? 402 : 529;
             return anthropicError(res, status, (run.error && run.error.detail) || code, null, code);
         }
         if (!['succeeded', 'cached'].includes(run.status) || !run.output || !Array.isArray(run.output.content)) {
@@ -361,10 +371,10 @@ function messagesRouter({ runs, auth, config, registry, presets = null, receipts
         }
     };
     r.get('/v1/models', asAnthropicErrors, onlyAnthropic, allow, modelRoute(async (req, res) => {
-        await models.sendList(req, res, { registry, config, protocol: 'anthropic' });
+        await models.sendList(req, res, { registry, config, env, protocol: 'anthropic' });
     }));
     r.get('/v1/models/*', asAnthropicErrors, onlyAnthropic, allow, modelRoute(async (req, res) => {
-        await models.sendOne(req, res, { registry, config, protocol: 'anthropic' });
+        await models.sendOne(req, res, { registry, config, env, protocol: 'anthropic' });
     }));
 
     return r;

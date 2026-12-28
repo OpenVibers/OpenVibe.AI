@@ -22,8 +22,9 @@ let h, upstream;
 
 t.test('the access rule: a gateway model without its own evidence is UNVERIFIED', () => {
     const now = Date.parse('2026-12-23T00:00:00Z');
-    const gw = { key: 'openrouter', kind: 'openai', status: 'active', provider_access: 'AUTHORIZED_WHOLESALE', metadata: {} };
-    const plain = { key: 'deepseek', kind: 'openai', status: 'active', provider_access: 'AUTHORIZED_WHOLESALE', metadata: {} };
+    // auth_mode none: the key check (model-catalog offerSkip) is not what this test is about.
+    const gw = { key: 'openrouter', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'AUTHORIZED_WHOLESALE', metadata: {} };
+    const plain = { key: 'deepseek', kind: 'openai', status: 'active', auth_mode: 'none', provider_access: 'AUTHORIZED_WHOLESALE', metadata: {} };
     const row = (metadata = {}) => ({ provider_key: 'openrouter', model_key: 'x', status: 'active', type: 'chat', metadata,
         supports: { tools: false, json: true, vision: false, streaming: true } });
     assert.strictEqual(modelCatalog.offerAccessOf(gw, row(), now), 'UNVERIFIED', 'no evidence');
