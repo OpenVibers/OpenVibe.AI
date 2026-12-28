@@ -383,13 +383,17 @@ route('delete', '/memory/services/{provider}', {
 });
 route('post', '/memory/services/{provider}/sync', {
     operationId: 'syncMemoryService', summary: 'Read a connected service and put its notes in the store', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.write. The key is opened for this call only. Up to 1,000 records are read; the store redacts each item again and dedupes by its text MAC. The answer is counts, never text.',
+    description: 'ai.memory.write. The key is opened for this call only. Up to 1,000 records are read; the store redacts each item again and dedupes by its text MAC. The answer is counts, never text. A reviewed sync sends keep (the index of each note ticked in a discovery) and that source’s discovery_hash: only those notes are written, and nothing (409 memory.discovery_changed) when the service now holds other notes than the discovery showed. Without either field (no body, or {}) every note is synced, as before. A body that is not a JSON object, or has any other field, is refused (422), and so is one that is not application/json (415), before the service is read. A service disconnected during the sync gets nothing more written (409 memory.service_disconnected).',
     parameters: [path('provider', str({ enum: ['mem0', 'letta', 'zep'] }))],
-    responses: { 200: json('What the sync found and imported', { type: 'object', additionalProperties: true }), 502: problem, 503: problem, ...errors([401, 403]) },
+    requestBody: body({ type: 'object', additionalProperties: false, properties: {
+        keep: { ...arrayOf(integer({ minimum: 0, maximum: 199 })), maxItems: 200, description: 'The notes to write, by their index in the discovery' },
+        discovery_hash: str({ description: 'The discovery_hash that discovery answered for this source' }),
+    } }, false),
+    responses: { 200: json('What the sync found and imported', { type: 'object', additionalProperties: true }), 409: problem, 415: problem, 422: problem, 502: problem, 503: problem, ...errors([401, 403]) },
 });
 route('get', '/memory/discover', {
     operationId: 'discoverMemory', summary: 'See what the named memory services hold, without writing anything', tags: ['memory'], security: memorySecurity,
-    description: 'ai.memory.read, the person’s own token only. Read-only and opt-in per source: only the services named in sources are read, and nothing is written (no item, no sync time, no connection health). Per source: found, new, same (already in the store) and skipped (only a secret) counts, and up to 200 redacted notes with their change. A source that is not connected or fails is reported on its own.',
+    description: 'ai.memory.read, the person’s own token only. Read-only and opt-in per source: only the services named in sources are read, and nothing is written (no item, no sync time, no connection health). Per source: found, new, same (already in the store) and skipped (only a secret) counts, and up to 200 redacted notes with their index and change, and a discovery_hash of exactly those notes for a reviewed sync. A source that is not connected or fails is reported on its own.',
     parameters: [query('sources', str({ description: 'Comma-separated: mem0, letta, zep. Required; nothing is read unless named.' }))],
     responses: { 200: json('What each named source holds', { type: 'object', additionalProperties: true }), 404: problem, 422: problem, 503: problem, ...errors([401, 403]) },
 });
@@ -699,7 +703,7 @@ route('get', '/deep-dives/{id}/state', {
 });
 route('post', '/deep-dives/{id}/sites', {
     operationId: 'setDeepDiveSites', summary: 'Add or drop sites before Capture, or start it', tags: ['deep-dives'], security: SERVICE,
-    description: 'ai.run.create. Allowed while the deep dive is choosing sites (Quick goes on by itself). Any call records the person\'s decision, so Capture starts.',
+    description: 'ai.run.create. Allowed while the deep dive is choosing sites (Quick goes on by itself). Any call records the person\'s decision, so Capture starts. 409 once the run has ended or the sites were already chosen; 422 when the list would hold more sites than the run captures (site_limit): drop one for each site you add.',
     parameters: [path('id', str({ pattern: '^run_' }))],
     requestBody: body({ type: 'object', properties: { add: arrayOf(str({ format: 'uri' })), drop: arrayOf(str()), start: { type: 'boolean' } } }),
     responses: { 200: json('Updated', { type: 'object', required: ['deep_dive'], properties: { deep_dive: deepDive } }), ...errors() },
@@ -1355,7 +1359,7 @@ const uiLayoutSuggestion = {
 };
 route('post', '/ui/layout/suggest', {
     operationId: 'suggestUiLayout', summary: 'Turn words into a checked arrangement of one surface', tags: ['ui'], security: SERVICE,
-    description: 'ai.layout.suggest: a first-party service sends a ui.surface@1 catalog, the ui.layout@1 shown now (or null), the person\'s words (1-500 characters) and the device class. Answers ui.layout-suggestion@1: a layout openvibe-sdk/ui-layout accepted, with a one-sentence summary and reasons, or ok false with the validator\'s plain reasons. If the first answer is refused, the task makes ONE more run with those reasons, then says honestly that it could not. The layout is never applied; the caller previews it. X-OV-Subject names the person the run belongs to, so their own AI limits, preferences and cache scope apply.',
+    description: 'ai.layout.suggest: a first-party service sends a ui.surface@1 catalog, the ui.layout@1 shown now (or null), the person\'s words (1-500 characters) and the device class. Answers ui.layout-suggestion@1: a layout openvibe-sdk/ui-layout accepted, with a one-sentence summary and reasons, or ok false with the validator\'s plain reasons. If the first answer is refused, the task makes ONE more run with those reasons, then says honestly that it could not. A model that has not answered when the wait ends is stopped and the answer is 503 layout.suggest_slow with Retry-After: no second run. The layout is never applied; the caller previews it. X-OV-Subject names the person the run belongs to, so their own AI limits, preferences and cache scope apply.',
     parameters: [{ name: 'X-OV-Subject', in: 'header', required: false, schema: str({ pattern: '^usr_[0-9A-HJKMNP-TV-Z]{26}$' }), description: 'The person the arrangement is for' }],
     requestBody: body({
         type: 'object', additionalProperties: false, required: ['catalog', 'layout', 'words', 'device'],

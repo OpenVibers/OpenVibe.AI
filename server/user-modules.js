@@ -11,7 +11,7 @@
  *                     last one), refresh() daily (the window moves); only when it changed (ai_module_pushes).
  *
  * A person with no run left is removed from ai_module_pushes. Their runs are read through runs_person_created
- * (migrations/0133). Off without OV_OAUTH_CLIENT_SECRET. Only usr_ subjects.
+ * (migrations/0134). Off without OV_OAUTH_CLIENT_SECRET. Only usr_ subjects.
  */
 const crypto = require('crypto');
 
