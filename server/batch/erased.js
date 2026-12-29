@@ -14,7 +14,8 @@
  *     row loses its prompt, request, plan, answer and receipt. What the provider charged for a row it already has is
  *     still measured when it answers, and kept on the row and the item (usage and cost, never the answer: the
  *     batcher's keepErasedCost); a receipt a stopped settle saved is kept the same way before it goes, so the
- *     network's own cost is never lost;
+ *     network's own cost is never lost; an item whose row already settled is written with that cost and its charge,
+ *     as its write-back would have; the rows are locked first, so no settle writes between what is read and cleared;
  *   - a batch-class run of theirs that waits in this process for a provider answer is let go (runs.dropDeferred):
  *     its prompt leaves memory, and nothing waits on it any longer;
  *   - a batch still open is cancelled.
@@ -68,22 +69,37 @@ async function eraseBatches(t, subjects, runIds, counts, { runs = null } = {}) {
     if (!batchIds.length && !runIds.length && !planned.length) return;
     const queue = '(batch_id = ANY($1::text[]) OR run_id = ANY($2::text[]) OR id = ANY($3::text[]))';
     const args = [batchIds, runIds, planned];
+    // Every row of theirs is locked before anything on it is read. A settle saves its receipt, then finishes its row,
+    // then its item, each as its own write: one that landed between a read here and the clear below would have its
+    // receipt (the provider's measured cost) wiped unseen. Locked, a settle's write waits for this erase and then finds
+    // its row ended (the batcher's keepErasedCost keeps the cost), and the rows read here are the ones cleared below.
+    const rows = await t.many(`SELECT id, batch_id, idx, run_id, status, receipt, usage FROM batch_queue WHERE ${queue} ORDER BY id FOR UPDATE`, args);
     // Every run their batches made, so none of it is held in this process after the erase.
     const held = new Set(runIds.map(String));
-    for (const r of await t.many(`SELECT run_id FROM batch_queue WHERE ${queue} AND run_id IS NOT NULL`, args)) held.add(String(r.run_id));
+    for (const r of rows) if (r.run_id != null) held.add(String(r.run_id));
     if (batchIds.length) {
         for (const r of await t.many('SELECT run_id FROM batch_items WHERE batch_id = ANY($1::text[]) AND run_id IS NOT NULL', [batchIds])) held.add(String(r.run_id));
     }
     // A settle that stopped after it wrote its receipt left the only record of what the provider charged in that
     // receipt (a replay settles from it once the provider's file is gone). Before the receipt goes, its measured usage
     // and cost are kept, as keepErasedCost keeps a late answer's, so the network's cost is never lost.
-    for (const r of await t.many(`SELECT id, batch_id, idx, receipt FROM batch_queue WHERE ${queue} AND receipt IS NOT NULL AND usage IS NULL`, args)) {
+    for (const r of rows) {
+        if (r.receipt == null || r.usage != null) continue;
         const cost = costOfReceipt(r.receipt);
         if (!cost) continue;
         await t.exec('UPDATE batch_queue SET usage = $1, cost_nano_usd = $2 WHERE id = $3', [cost.usage, cost.nano, r.id]);
         if (r.batch_id != null && r.idx != null) {
             await t.exec('UPDATE batch_items SET cost_nano_usd = $1 WHERE batch_id = $2 AND idx = $3', [cost.nano, r.batch_id, r.idx]);
         }
+    }
+    // A settle that finished its row (its usage and cost written, the customer charged on the run) but not yet its item:
+    // that item is never written now (NOT_ERASED), so it is written here as the batcher's writeAnswer would have
+    // written it (succeeded, its cost and that charge), without the answer and without moving updated_at.
+    const settled = rows.filter((r) => r.status === 'succeeded' && r.usage != null && r.batch_id != null && r.idx != null && r.run_id != null).map((r) => r.id);
+    if (settled.length) {
+        await t.exec(`UPDATE batch_items i SET status = 'succeeded', cost_nano_usd = q.cost_nano_usd, charged_nano_usd = q.cost_nano_usd, error_code = q.error_code
+            FROM batch_queue q
+            WHERE q.id = ANY($1::text[]) AND i.batch_id = q.batch_id AND i.idx = q.idx AND i.run_id = q.run_id AND i.status = 'running'`, [settled]);
     }
     counts.add(counts.erased, 'batch_queue', await t.exec(`DELETE FROM batch_queue WHERE ${queue} AND status = 'queued' AND job_id IS NULL`, args));
     counts.add(counts.erased, 'batch_queue', await t.exec(`UPDATE batch_queue SET prompt = '', request_body = '{}', plan = NULL, answer = NULL, receipt = NULL, error_detail = NULL,
