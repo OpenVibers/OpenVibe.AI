@@ -197,6 +197,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     // The owner's economy switches (server/owner-config.js). An unconfigured kind keeps its old
     // behaviour (ECONOMY_DEFAULTS), so this only ever turns a way of paying less off.
     const economyConfig = ownerConfig || (() => { try { return require('./owner-config').createOwnerConfig({ db, registry, clock }); } catch { return null; } })();
+    // Free speech (12-28): a line read for a person without a key is held by the speech caps before each provider call.
+    const freeSpeech = require('./speech-free').createFreeSpeech({ db, config, clock });
     const inflight = new Map();     // run id -> { controller, promise, release, caller }
     // BA2: the runs that wait for a provider's own batch API: they are created at once and finish later.
     const deferred = new Map();     // run id -> { controller, scope, ctx, input, hold, resolveDone }
@@ -817,10 +819,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // Plan E5: the free tier's allowance, device count, network signals and anomaly throttle. Paid runs only
         // teach the device table; a refusal here is a 402 (allowance spent) or a 429 (throttled) before any
         // provider or queue slot is touched.
+        // Free speech has its own share (characters a day, server/speech-free.js), so the token allowance does not hold it.
+        if (freeUse && runPerson && wf.key === 'ai.speak' && freeSpeech.enabled) ctx.speechFree = true;
         if (abuse && requestAbuse) {
             let admission = null;
             try {
-                admission = await abuse.admit({ principal, ctx, request: requestAbuse, inputHash, free: freeUse, anonymous: freeUse && anonymousTryIt, selfKeys, noInference });
+                admission = await abuse.admit({ principal, ctx, request: requestAbuse, inputHash, free: freeUse, anonymous: freeUse && anonymousTryIt, selfKeys, noInference: noInference || Boolean(ctx.speechFree) });
             } catch (err) {
                 // Their free allowance is spent and they said yes to this service: from here their Vibes pay (12-11).
                 if (!(err instanceof AiError && err.code === 'ai.allowance_spent' && spendConsent && freeUse)) throw err;
@@ -1675,6 +1679,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         let firstDeltaAt = null;
         let streamed = false;
         let onRoute = null;
+        // Free speech's holds (server/speech-free.js): each line is held before its provider call, and settled once.
+        let speechHold = null;
+        let speechAnswered = false;
         // A provider's batch answer: its run's accounting (the owed settle, the receipt, the usage record, the
         // quota and budget counts) commits in the same transaction as the run's terminal status. A failure of
         // that transaction commits nothing and is thrown, so the batcher's replay settles the same answer again.
@@ -1726,9 +1733,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     ctx.onDelta(d);
                 }
                 : null;
-            // Balance holds first (a 402 must land before the provider), then the router's own disclosure hook.
-            onRoute = (credit || typeof ctx.onRoute === 'function')
+            // A rank with no daily cap (the abuse admission's exempt 'rank') is held by the caps, not by the share.
+            if (ctx.speechFree && ctx.freeUse) speechHold = freeSpeech.begin({ runId: id, subject: ctx.personSubject, unlimited: Boolean(ctx.abuse && ctx.abuse.exempt === 'rank') });
+            // Free speech's hold and Balance holds first (a refusal must land before the provider), then the disclosure hook.
+            onRoute = (credit || speechHold || typeof ctx.onRoute === 'function')
                 ? async (facts, meta) => {
+                    if (speechHold) await speechHold.reserve(meta);
                     const routed = credit ? await credit.onRoute(facts, meta) : null;
                     if (typeof ctx.onRoute === 'function') await ctx.onRoute(facts, meta);
                     return routed;
@@ -1736,7 +1746,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 : null;
             // Only the Balance session can refuse an offer (the disclosure hook's answer is not read): the pool may cut a
             // slow model for a paid next one only when nothing here can refuse that one (server/providers/index.js).
-            if (onRoute) onRoute.mayRefuse = Boolean(credit);
+            if (onRoute) onRoute.mayRefuse = Boolean(credit || speechHold);
             // A run on a person's behalf follows their ai.preferences (Network user module): style, length and
             // perspective shape the prompt; history: false keeps neither their input nor a cache entry.
             const preferences = userModules && row.on_behalf_of ? await userModules.preferencesFor(row.on_behalf_of) : {};
@@ -1814,6 +1824,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 creditsRequired: Boolean(ctx.creditsRequired),
                 // The free allowance / anonymous Try it: the router may use only offers under the output price ceiling.
                 freeUse: Boolean(ctx.freeUse),
+                // Free speech: the voices' own providers may answer, each call held first (onRoute above).
+                ...(speechHold ? { speechHeld: true } : {}),
                 // An Exchange key's free model (12-28): it waits behind our own sites' calls on the node, or is told 429.
                 ...(ctx.exchangeFree ? { exchangeFree: ctx.exchangeFree } : {}),
                 // Opted in to community capacity: the pool may place this run on a person's machine.
@@ -1926,8 +1938,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (!batchSettle && r.provider && (reserved || (opts.self_subject && !usedOwnKey))) await quotas.account(ctx, reserved, { provider: r.provider, model: r.model, tokensIn: r.usage.input, tokensOut: r.usage.output, tokensCached: r.usage.cached, cost: r.cost, attempts: logged, runId: id, traceId: row.trace_id, hold });
             // Plan E5: the free tokens this run spent go on its allowance (or its shared device counter) and on the
             // per-minute velocity buckets. A failure here is logged, never allowed to fail an answer already made.
+            // A free speech line is counted by its own share, not as tokens (server/speech-free.js).
+            speechAnswered = true;
             if (abuse && ctx.abuse && !usedOwnKey && !String(r.provider || '').startsWith('byo:')) {
-                try { await abuse.record({ admission: ctx.abuse, tokens: personTokens(input, r.usage), inputHash: row.input_hash }); }
+                try { await abuse.record({ admission: ctx.abuse, tokens: ctx.speechFree ? 0 : personTokens(input, r.usage), inputHash: row.input_hash }); }
                 catch (err) { log.warn(`[runs] ${id}: the abuse counters were not written: ${err && err.message}`); }
             }
             // The record of the run (L40): the tokens with the cache apart, the money and who paid. A batch answer's
@@ -1971,8 +1985,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // nothing spent, because that refusal arrives as billing.payer_required too. When every candidate was one the
             // free tier cannot use, no allowance was ever in play: it is the free tier that cannot take it. (With a free
             // candidate among them, billing.payer_required still means the allowance is spent.)
-            const onlyFreeIncapable = tried.length > 0 && tried.every((t) => t && t.skipped === 'free_provider_not_allowed');
-            if (ctx.personPays === false && ctx.personSubject && !ctx.serviceBudgeted && freeIncapable && !payerSkipped
+            // A pinned offer (a voice, an exact model) names its skip in the explain's candidates instead (12-28: every voice
+            // line was answered "allowance spent" while nothing was spent).
+            const exactSkips = err instanceof AiError && err.extra && err.extra.explain && err.extra.explain.objective === 'exact'
+                ? (err.extra.explain.candidates || []) : [];
+            const exactFreeIncapable = exactSkips.length > 0 && exactSkips.every((c) => String(c.excluded_reason || '').split(',').includes('free_provider_not_allowed'));
+            const onlyFreeIncapable = exactFreeIncapable || (tried.length > 0 && tried.every((t) => t && t.skipped === 'free_provider_not_allowed'));
+            if (ctx.personPays === false && ctx.personSubject && !ctx.serviceBudgeted && (freeIncapable || exactFreeIncapable) && !payerSkipped
                 && (code === 'provider.unavailable' || (code === 'billing.payer_required' && onlyFreeIncapable))) {
                 code = 'ai.free_unavailable';
                 detail = 'No free model can take this run right now (the ones that can do what it needs are outside the free tier), and the calling service has no budget to cover it. Add a key for the person, use their own computer, or pick a model their Balance pays for.';
@@ -1992,8 +2011,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (!cancelled && !interrupted) detail = await withFreeModel(registry, code, detail, { key: ctx.exchangeKey || null, paymentsClosed: Boolean(err && err.paymentsClosed) });
             if (!(err instanceof AiError) && !cancelled) log.error(`[runs] ${id} crashed: ${err && err.stack || err}`);
             // ai.resting's detail is the one sentence products show; its tries and Retry-After live in the problem body
-            // and the explain, never appended to that sentence. So is a Balance refusal's (12-28).
-            const extra = err instanceof AiError && err.extra && err.code !== 'ai.resting' && !BALANCE_CANNOT_PAY.has(err.code) ? JSON.stringify(err.extra).slice(0, 2000) : null;
+            // and the explain, never appended to that sentence. So is a Balance refusal's (12-28), and free speech's (its reset
+            // and cheaper voice are in the explain, server/speech-free.js).
+            const extra = err instanceof AiError && err.extra && err.code !== 'ai.resting' && !BALANCE_CANNOT_PAY.has(err.code) && !(err.extra.explain && err.extra.explain.speech_free) ? JSON.stringify(err.extra).slice(0, 2000) : null;
             // A capped physical run's spend, attempts and disclosure are its attempt ledger's.
             const physical = physicalBudget ? await physicalBudget.summary() : null;
             const failureExplain = err instanceof AiError && err.extra?.explain ? err.extra.explain : null;
@@ -2168,6 +2188,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             await accountFailed(finished.terminal, false);
         } finally {
             inflight.delete(id);
+            // A line the provider answered is spent even when the run then failed (an empty audio, a late error): it was billed.
+            if (speechHold) await speechHold.settle(speechAnswered || logged.some((e) => e && e.operation === 'speak' && e.status === 'ok'))
+                .catch((e) => log.warn(`[runs] ${id}: the free speech hold was not settled: ${e && e.message}`));
         }
     }
 

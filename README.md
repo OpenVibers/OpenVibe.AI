@@ -722,6 +722,16 @@ their price out. It is pricing, never admission: quotas, request counting and th
 unchanged, and no call is ever refused because the allowance is used up. Every card defaults to 0, so
 nothing is free and the field is absent until an operator configures an allowance.
 
+Free speech (`AI_FREE_SPEECH_PROVIDERS`, default `google-tts,gemini-tts,polly`; `none` turns it off): a line
+read aloud for a person without their own key (`POST /v1/audio/speech` with `on_behalf_of`) may use its voice's own
+provider on the network's account. Each provider call is held first, in one locked transaction, at the voice's price per
+million characters: the speech cap (`kind_spend_caps` kind `speech`, seeded at $1.00 a day; `POST
+/api/v1/admin/console/speech/budget`), the provider's own caps (`provider_spend_caps`, pinned voices included) and the
+person's share (`AI_FREE_SPEECH_CHARS_PER_DAY`, default 6000; a rank with no daily cap is held by the caps only). A used
+share answers 402 `ai.allowance_spent` (again at UTC midnight); a used cap answers 429 `ai.speech_cap_reached` with
+`retry_at` at its reset and, when one would pass, a `cheaper_voice` of the same language (never switched to). Tested in
+`test/speech-free.test.js`.
+
 Free-use sources and price ceiling (`AI_FREE_PROVIDERS`, default `deepseek,local,community`;
 `AI_FREE_MAX_OUTPUT_PRICE_USD_PER_MTOK`, default 1.5): a run that nobody pays for — the free allowance
 (a first-party service naming a person, without that person's own token) or the Exchange's anonymous Try
