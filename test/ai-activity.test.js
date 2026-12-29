@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 // Actual mounted AI completion/outbox, with only an inert loopback provider and a test-owned
 // publication authority. Neither the provider outcome nor the caller's refs prove publication.

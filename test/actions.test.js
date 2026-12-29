@@ -2,7 +2,7 @@
 /**
  * AI's Action Center read (plan 2026-10-28 §3.10, common.action-list-result@1): a first-party service with
  * ai.actions.read names one person and gets the runs made on their behalf (on_behalf_of), never anyone else's —
- * running first-class, done and failed from the last 30 days only, newest updated first, at most 50, plain text,
+ * running first-class, done and failed from the last seven days only, newest updated first, at most 1000, plain text,
  * https links and the right actions. A person's token, a token without the capability, an app token and a bad subject
  * are refused.
  */
@@ -80,7 +80,7 @@ t.test('only that person\'s runs, newest first, with the buckets, actions, text 
     assert.ok(!JSON.stringify(byId.get(failed)).includes('it broke'), 'raw provider detail stays out of the list');
     assert.deepStrictEqual([byId.get(cancelled).bucket, byId.get(cancelled).actions], ['failed', ['open', 'retry']]);
     assert.ok(byId.has(otherRequester), 'the run is the person\'s though another service asked for it');
-    assert.ok(!byId.has(old), 'done and failed older than 30 days are gone');
+    assert.ok(!byId.has(old), 'done and failed older than seven days are gone');
     assert.ok(!byId.has(theirs) && !byId.has(notPersonal), 'never another person\'s or a project\'s run');
     for (const it of r.body.items) {
         assert.strictEqual(it.href, `https://ai.openvibe.services/runs/${it.id}`);
@@ -91,7 +91,21 @@ t.test('only that person\'s runs, newest first, with the buckets, actions, text 
     assert.deepStrictEqual(times, [...times].sort().reverse(), 'newest updated first');
 });
 
-t.test('at most 50 items, newest first', async () => {
+t.test('automatic speech and scheduled drafts stay out while a requested draft remains actionable', async () => {
+    const person = ids.newId('user');
+    const speech = await addRun({ subject: person, workflowKey: 'ai.speak', requester: 'chat', status: 'failed', errorCode: 'ai.allowance_spent' });
+    const automatic = await addRun({ subject: person, workflowKey: 'blog.draft_post', requester: 'blog', status: 'failed', errorCode: 'ai.resting' });
+    await h.db.prepare('UPDATE runs SET input = ? WHERE id = ?').run(JSON.stringify({ tone: 'Plain and specific. Say what changed and stop. First person plural.', audience: 'OpenVibe members and contributors, many on a phone' }), automatic);
+    const requested = await addRun({ subject: person, workflowKey: 'blog.draft_post', requester: 'blog', status: 'failed', errorCode: 'output.empty' });
+    const r = await request(h.base, 'GET', `/api/v1/actions?subject=${person}`, { tok: token('network', ['ai.actions.read']) });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(r.body.items.map((x) => x.id), [requested]);
+    assert.ok(!r.body.items.some((x) => x.id === speech || x.id === automatic));
+    assert.match(r.body.items[0].work_key, /^[a-f0-9]{64}$/);
+    assert.equal(r.body.items[0].run_error.words, items.safeError({ code: 'output.empty' }).words);
+});
+
+t.test('more than 50 runs survive until the hub can group them', async () => {
     const now = Date.now();
     const mara = ids.newId('user');
     const newest = `run_${ids.ulid()}`;
@@ -100,7 +114,7 @@ t.test('at most 50 items, newest first', async () => {
     }
     const r = await request(h.base, 'GET', `/api/v1/actions?subject=${mara}`, { tok: token('network', ['ai.actions.read']) });
     assert.strictEqual(r.status, 200, r.text);
-    assert.strictEqual(r.body.items.length, 50);
+    assert.strictEqual(r.body.items.length, 55);
     assert.strictEqual(r.body.items[0].id, newest);
 });
 

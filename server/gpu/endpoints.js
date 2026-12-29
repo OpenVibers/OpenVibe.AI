@@ -19,6 +19,8 @@
  *   1. no GPU marketplace key (ai.gpus vast.key / runpod.key),
  *   2. no monthly GPU cap (ai.gpus monthly_cap),
  *   3. Balance billing is not on (AI_CREDITS + Billing), because an endpoint must be paid for.
+ *   4. no AI_CREDENTIALS_KEY, because each rent's llama-server asks for a key of its own that only AI holds
+ *      (server/gpu/provisioner.js rentKey), and AI sends it on every request it forwards.
  *
  * Nothing here reaches a GPU provider in a test: the marketplace calls go through the provisioner's
  * injected fetch (the recorded answers in test/fixtures/gpu), and Billing through the Credits manager's.
@@ -134,9 +136,11 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         if (!billing) reasons.push(BILLING_OFF);
         // The quote-only switch the provisioner obeys (ai.gpus dry_run): said in words, not left as an empty reason.
         if (cfg.dry_run) reasons.push(QUOTE_ONLY);
+        const keyed = !gpus || typeof gpus.canKeyRents !== 'function' || gpus.canKeyRents();
+        if (!keyed) reasons.push(gpus.NO_RENT_KEY);
         const marketplace = cfg.vast_key ? 'vast' : (cfg.runpod_key ? 'runpod' : null);
         return {
-            enabled: Boolean(cfg.enabled && billing && !cfg.dry_run),
+            enabled: Boolean(cfg.enabled && billing && !cfg.dry_run && keyed),
             strategy: cfg.strategy || 'cheapest',
             dry_run: Boolean(cfg.dry_run),
             // The GPU policy in force, for the Exchange page: quotes only or renting, and the monthly cap.
@@ -454,7 +458,8 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
     async function finishStop(row) {
         if (!row) return false;
         const inst = await liveFor(row.id);
-        if (inst) await gpus.destroyEndpoint(row.id, 'the owner stopped it', { actor: 'user:' + row.subject }).catch(() => null);
+        // A rent whose owner deleted their account has no subject any more (server/account-data.js): AI stops it.
+        if (inst) await gpus.destroyEndpoint(row.id, 'the owner stopped it', { actor: row.subject ? 'user:' + row.subject : 'service:ai' }).catch(() => null);
         if (await liveFor(row.id)) return Boolean(inst);
         await markStopped(row.id);
         await settle(await rowById(row.id)).catch(() => null);
@@ -671,7 +676,7 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
 
     /**
      * Forward one request from an endpoint's owner to the rented GPU. The caller's token, headers and
-     * cookies never reach the instance: it gets the body and nothing else. Marking the use is what
+     * cookies never reach the instance: it gets the body and the rent's own key, nothing else. Marking the use is what
      * keeps the scale-to-zero timer honest.
      */
     async function forward({ subject, id, method, path, body, signal = null }) {
@@ -684,6 +689,8 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         await gpus.noteUse(inst.provider_key);
         const url = String(inst.endpoint).replace(/\/+$/, '') + path;
         const headers = { Accept: 'application/json' };
+        const key = typeof gpus.rentKey === 'function' ? gpus.rentKey(inst) : null;
+        if (key) headers.Authorization = 'Bearer ' + key;
         let payload;
         if (body !== undefined && String(method).toUpperCase() !== 'GET') {
             headers['Content-Type'] = 'application/json';

@@ -8,7 +8,9 @@
  *   body                                       OpenAI audio/speech: model, input (the text, at most 4096
  *                                              characters), voice (a Chat voice id, one per provider voice —
  *                                              server/providers/speech.js), response_format (mp3|ogg_opus|wav,
- *                                              default mp3), speed (0.25–4, default 1)
+ *                                              default mp3), speed (0.25–4, default 1), style (plain|expressive,
+ *                                              default plain: how a Gemini voice reads it; other voices ignore it;
+ *                                              anything else is refused 422)
  *
  * Each request is a run of workflow ai.speak, so it has the run's quota, free allowance, cost, audit and
  * explain (x_openvibe in the receipt); the text is not kept. The answer is the audio bytes (the voice's
@@ -18,14 +20,18 @@
 const express = require('express');
 const { CAPS } = require('../auth');
 const { appAttribution } = require('../apps');
-const { VOICES, FORMATS } = require('../providers/speech');
+const { VOICES, FORMATS, SPEECH_STYLES } = require('../providers/speech');
 const { compact, receiptId } = require('../exchange/receipts');
 const { nameRefusalReceipt } = require('../util');
 
 const gatewaySafe = (status) => (status === 502 || status === 504 ? 503 : status === 422 ? 400 : status);
 
-function openaiError(res, status, message, code, type) {
-    res.status(status).json({ error: { message: String(message || 'error').slice(0, 1000), type: type || (status === 401 || status === 403 ? 'authentication_error' : status === 429 ? 'rate_limit_error' : status === 402 ? 'insufficient_quota' : status >= 500 ? 'api_error' : 'invalid_request_error'), code: code || null, param: null } });
+function openaiError(res, status, message, code, type, { retryAt: when = null, extra = null } = {}) {
+    // The personal allowance is a UTC day (abuse/index.js); callers can stop asking until it resets. Free speech's caps
+    // say their own reset (a day or a month, server/speech-free.js).
+    const retryAt = when || (code === 'ai.allowance_spent' ? new Date(new Date().setUTCHours(24, 0, 0, 0)).toISOString() : null);
+    if (retryAt) res.setHeader('Retry-After', String(Math.max(1, Math.ceil((Date.parse(retryAt) - Date.now()) / 1000))));
+    res.status(status).json({ ...(retryAt ? { retry_at: retryAt } : {}), ...(extra || {}), error: { message: String(message || 'error').slice(0, 1000), type: type || (status === 401 || status === 403 ? 'authentication_error' : status === 429 ? 'rate_limit_error' : status === 402 ? 'insufficient_quota' : status >= 500 ? 'api_error' : 'invalid_request_error'), code: code || null, param: null } });
 }
 
 const MACHINE_VOICE = 'machine:';
@@ -96,6 +102,10 @@ function speechRouter({ runs, auth, config, machines = null, presets = null, rec
         if (text.length > 4096) return openaiError(res, 400, 'input is longer than 4096 characters', 'input.invalid');
         const voice = b.voice;
         if (typeof voice !== 'string' || !voice) return openaiError(res, 400, 'voice must be a voice id', 'input.invalid');
+        // How a Gemini voice reads it; every other voice ignores it, but an unknown style is refused for all of them. It is
+        // always in the run's input, resolved, so the same line in another style is another line.
+        const style = b.style == null ? 'plain' : b.style;
+        if (!SPEECH_STYLES.includes(style)) return openaiError(res, 422, `style must be ${SPEECH_STYLES.join(' or ')}`, 'input.invalid');
         if (voice.startsWith(MACHINE_VOICE) && machineVoices) {
             const format = b.response_format == null ? 'mp3' : b.response_format;
             if (!FORMATS[format]) return openaiError(res, 400, 'response_format must be mp3, ogg_opus or wav', 'input.invalid');
@@ -109,7 +119,7 @@ function speechRouter({ runs, auth, config, machines = null, presets = null, rec
         const speed = b.speed == null ? 1 : Number(b.speed);
         if (!Number.isFinite(speed) || speed < 0.25 || speed > 4) return openaiError(res, 400, 'speed must be between 0.25 and 4', 'input.invalid');
 
-        const input = { voice, text, response_format: format, speed };
+        const input = { voice, text, response_format: format, speed, style };
         // AI Exchange F: the caller's liability cap for the Balance hold (an OpenVibe extension, like x_openvibe).
         if (b.max_cost_usd != null) input.max_cost_usd = b.max_cost_usd;
         let body = { workflow: 'ai.speak', input, idempotency_key: req.get('idempotency-key') || undefined };
@@ -144,10 +154,13 @@ function speechRouter({ runs, auth, config, machines = null, presets = null, rec
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);
         if (run.status === 'failed' || run.status === 'cancelled') {
             const code = (run.error && run.error.code) || 'run.failed';
-            const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) ? 429
+            const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) || code === 'ai.speech_cap_reached' ? 429
                 : code === 'ai.model_not_found' ? 404
                 : code === 'ai.model_unavailable' ? 400 : 503;
-            return openaiError(res, status, (run.error && run.error.detail) || code, code);
+            // Free speech's refusal names when it starts again and, for a cap, a cheaper voice that would pass (never used by itself).
+            const held = run.explain && run.explain.speech_free;
+            return openaiError(res, status, (run.error && run.error.detail) || code, code, undefined, held ? { retryAt: held.retry_at || null,
+                extra: { speech_cap: { refused: held.refused, ...(held.cap ? { cap: held.cap, window: held.window } : {}) }, ...(held.cheaper_voice ? { cheaper_voice: held.cheaper_voice } : {}) } } : {});
         }
         if (!['succeeded', 'cached'].includes(run.status) || !run.output || typeof run.output.audio !== 'string') {
             return openaiError(res, 504, `the synthesis is still running; GET /api/v1/runs/${run.id}`, 'run.timeout');

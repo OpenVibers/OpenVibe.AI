@@ -1,3 +1,4 @@
+// ov-test: own-process
 'use strict';
 /**
  * The task-aware router (plan L33 P3 "the router picks for the task", L36 Y7 "a smarter router").

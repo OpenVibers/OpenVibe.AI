@@ -119,6 +119,8 @@ const workflows = [
             text: STR(4096),
             response_format: { enum: ['mp3', 'ogg_opus', 'wav'] },
             speed: { type: ['number', 'null'], minimum: 0.25, maximum: 4 },
+            // How a Gemini voice reads the line: plain (the default) or expressive (acted out); other voices ignore it.
+            style: { enum: ['plain', 'expressive'] },
             ...COMMON,
         }, ['voice', 'text']),
         output_schema: OBJ({

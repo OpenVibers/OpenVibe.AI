@@ -219,7 +219,11 @@ function createWillingnessJob({ db, registry, pool, config = {}, clock = { now: 
             if (!await state.claim({ ttlMs: Number(settings.claimTtlMs), who })) return { skipped: 'claimed' };
             try {
                 const list = await offers();
-                for (const offer of list) {
+                // The claim is renewed before every next offer: a run longer than one claim would otherwise be started
+                // again by the next worker, and each of its paid calls made twice. A claim another worker holds now
+                // (or a database that did not answer) stops this run here.
+                for (const [i, offer] of list.entries()) {
+                    if (i && !await state.extend({ ttlMs: Number(settings.claimTtlMs), who })) { report.error = 'claim.lost'; break; }
                     report.offers++;
                     const name = `${offer.providerKey}/${offer.modelKey}`;
                     let result;
@@ -237,12 +241,13 @@ function createWillingnessJob({ db, registry, pool, config = {}, clock = { now: 
                     report.hedges += result.hedges;
                 }
             } finally { await state.release({ who }); }
-            if (report.measured || !report.offers) await state.markRun();
+            if (!report.error && (report.measured || !report.offers)) await state.markRun();
         } catch (err) {
             report.error = (err && err.code) || 'error';
             log.warn('[willingness] the run stopped early: ' + report.error);
         } finally { running = false; }
         last = report;
+        if (report.error === 'claim.lost') log.warn('[willingness] another worker holds the run now: this one stopped');
         log.log(`[willingness] measured ${report.measured}/${report.offers} offers, ${report.refusals} refusals and ${report.hedges} hedges of ${report.attempts} answers`);
         return report;
     }

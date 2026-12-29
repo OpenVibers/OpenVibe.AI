@@ -119,7 +119,7 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
         ON CONFLICT(scope_type, scope_id, "window", window_start, workflow_prefix)
         DO UPDATE SET files = usage_counters.files + excluded.files, file_bytes = usage_counters.file_bytes + excluded.file_bytes`);
 
-    const reserveTx = async (ctx, costUsd = 0) => {
+    const reserveTx = async (ctx, costUsd, requestsOnly) => {
         try {
             return await db.tx(async () => {
         const qs = await applicable(ctx);
@@ -130,10 +130,10 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
             const c = await getCounter.get(q.scope_type, cid, q.window, ws, q.workflow_prefix || '') || { requests: 0, tokens: 0, cost_usd: 0 };
             let reason = null;
             if (q.max_requests != null && c.requests + 1 > q.max_requests) reason = `${q.max_requests} requests per ${q.window}`;
-            else if (q.max_tokens != null && c.tokens >= q.max_tokens) reason = `${q.max_tokens} tokens per ${q.window}`;
+            else if (!requestsOnly && q.max_tokens != null && c.tokens >= q.max_tokens) reason = `${q.max_tokens} tokens per ${q.window}`;
             // With a cost estimate (10:13) the cap must hold for spent + estimate, so concurrent
             // reservations see each other's dollars; without one the old at-cap check stands.
-            else if (q.max_cost_usd != null && (costUsd > 0 ? c.cost_usd + costUsd > q.max_cost_usd : c.cost_usd >= q.max_cost_usd)) reason = `$${q.max_cost_usd} per ${q.window}`;
+            else if (!requestsOnly && q.max_cost_usd != null && (costUsd > 0 ? c.cost_usd + costUsd > q.max_cost_usd : c.cost_usd >= q.max_cost_usd)) reason = `$${q.max_cost_usd} per ${q.window}`;
             if (reason) {
                 const retryAfter = ws + WINDOWS[q.window] - t;
                 if (!worst || retryAfter > worst.retryAfter) worst = { q, cid, reason, retryAfter };
@@ -191,9 +191,10 @@ function createQuotas(db, { clock = { now: () => Date.now() }, registry, freeAll
      * transaction -- the estimate is bumped into every counter now, so a concurrent
      * reservation is checked against spent + reserved, never the same empty budget twice;
      * account() then reconciles the delta (actual - estimate) via `reservedCostUsd`.
+     * `requestsOnly` counts a server-proven no-inference run without consuming token or cost allowance.
      */
-    async function reserve(ctx, { costUsd = 0 } = {}) {
-        const r = await reserveTx(ctx, Math.max(0, Number(costUsd) || 0));
+    async function reserve(ctx, { costUsd = 0, requestsOnly = false } = {}) {
+        const r = await reserveTx(ctx, requestsOnly ? 0 : Math.max(0, Number(costUsd) || 0), requestsOnly);
         if (!r.ok) {
             throw new AiError(429, 'quota.exceeded', `quota exceeded for ${r.q.scope_type} ${r.cid}: ${r.reason}`, {
                 retry_after_seconds: Math.max(1, r.retryAfter), quota: { id: r.q.id, scope_type: r.q.scope_type, scope_id: r.cid, window: r.q.window },

@@ -18,13 +18,13 @@
  *   4. It picks the cheapest offer that fits (VRAM, disk, reliability, region) and the choice is
  *      deterministic: the same offers in the same order always give the same instance.
  */
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHmac } = require('node:crypto');
 const { STRATEGIES } = require('openvibe-sdk/compute');
 const { AiError } = require('../util');
 const { createBackgroundBackoff } = require('../background-backoff');
 const { classOf, checkpointOf, pickOffer } = require('./classes');
 const { createGpuPolicy } = require('./policy');
-const { createAdapter, KEYED } = require('./adapters');
+const { createAdapter, KEYED, RUNS_COMMAND } = require('./adapters');
 const money = require('./money');
 const catalog = require('./catalog');
 const { vastAdapter } = require('./vast');
@@ -115,6 +115,31 @@ function createGpuProvisioner({
     const PROVIDER_KEYS = KEYED;
     const ALL_PROVIDERS = Object.freeze([...KEYED, 'reserved']);
     let currentPolicies = new Map();
+
+    // ── a private rent's own key ──────────────────────────────────────────
+    // A person's own endpoint is theirs through AI's proxy only: its llama-server starts with --api-key, and AI sends
+    // that key on the health check and on every request it forwards. The key is one per rent, made from the row id
+    // and the server's AI_CREDENTIALS_KEY, so it is never stored and is the same after a restart. Without that key
+    // no private rent starts. A shared offer (no own endpoint) is unchanged.
+    const NO_RENT_KEY = 'Private endpoints need the server key AI_CREDENTIALS_KEY, so the GPU can ask for a key that only AI holds. The owner must set it first.';
+    function rentKeySecret() {
+        const hex = String((env && env.AI_CREDENTIALS_KEY) || '').trim();
+        return /^[0-9a-f]{64}$/i.test(hex) ? Buffer.from(hex, 'hex') : null;
+    }
+    /** Whether a private rent can be given its own key now. */
+    function canKeyRents() { return Boolean(rentKeySecret()); }
+    /** The key a private rent's llama-server asks for, or null for a shared offer (or when no key can be made). */
+    function rentKey(row) {
+        if (!row || !row.own_endpoint_id || !row.id) return null;
+        const secret = rentKeySecret();
+        return secret ? createHmac('sha256', secret).update('ai.gpu-rent-key:' + String(row.id)).digest('base64url') : null;
+    }
+    /** The container command of a rent: a private one's llama-server asks for its key. */
+    function commandFor(spec, row) {
+        const command = catalog.commandOf(spec);
+        const key = rentKey(row);
+        return key ? command + ' --api-key ' + key : command;
+    }
 
     // ── the owner's settings ──────────────────────────────────────────────
 
@@ -337,7 +362,7 @@ function createGpuProvisioner({
     }
 
     /** A quote never creates a request, takes a Billing hold or rents anything. */
-    async function preview(modelKey, { strategy = config().strategy, region = config().region, runtimeSpec = null, rentalOnly = false, jobClass = 'interactive', checkpoint = null } = {}) {
+    async function preview(modelKey, { strategy = config().strategy, region = config().region, runtimeSpec = null, rentalOnly = false, privateRent = false, jobClass = 'interactive', checkpoint = null } = {}) {
         const spec = runtimeSpec || models.find(m => m.key === modelKey) || catalog.find(modelKey);
         if (!spec) throw new AiError(404, 'ai.not_found', 'no such GPU model');
         if (!STRATEGIES.includes(strategy)) throw new AiError(422, 'ai.invalid', 'unknown compute strategy');
@@ -349,12 +374,15 @@ function createGpuProvisioner({
         // The reserved server is registered by its endpoint rather than a key, so it joins the search
         // when the owner has saved one.
         const reservedReady = Boolean((policies.get('reserved') || {}).options && (policies.get('reserved') || {}).options.endpoint && (policies.get('reserved') || {}).options.monthly_nano);
-        const names = [...PROVIDER_KEYS, 'reserved'].filter((name) => {
+        const searchable = [...PROVIDER_KEYS, 'reserved'].filter((name) => {
             if (name === 'reserved') return reservedReady;
             return !rentalOnly || (cfg.keys && cfg.keys[name]);
         });
         const offers = [];
         const failures = [];
+        // A private rent (privateRent) is searched only where its container command, and so its own key, is started.
+        const names = privateRent ? searchable.filter((name) => RUNS_COMMAND.includes(name)) : searchable;
+        for (const name of searchable) if (!names.includes(name)) failures.push(name + ': cannot start a private endpoint with its own key');
         // The owner's approved supply plan pins the hourly and monthly ceilings per model (server/platform/supply.js).
         // Enforcing them here, at rent time, is what makes an approved host a bound and not only a comparison: a
         // live marketplace offer above the ceiling is not selected, however good it looks.
@@ -499,12 +527,17 @@ function createGpuProvisioner({
         if (!cfg.enabled) return { ok: false, code: 'gpu.off', reason: cfg.reason };
         if (!STRATEGIES.includes(strategy)) throw new AiError(422, 'ai.invalid', 'unknown compute strategy');
         if (strategy === 'private' || strategy === 'own') return { ok: false, code: 'gpu.no_offer', reason: 'this strategy requires an existing Link or OpenVibe machine' };
+        // A private rent must ask for its own key, so it is refused before any search, hold or rent when it cannot.
+        if (ownEndpointId && (!canKeyRents() || !spec.runtime || spec.runtime.kind !== 'llama.cpp')) {
+            return { ok: false, code: 'gpu.no_rent_key', reason: canKeyRents() ? 'only a llama.cpp model can be locked with its own key' : NO_RENT_KEY };
+        }
         const existing = ownEndpointId ? await liveInstanceForEndpoint(ownEndpointId) : await liveInstance(spec.key);
         if (existing) return { ok: true, instance: describe(existing), note: 'already running' };
-        const quote = await preview(spec.key, { strategy, runtimeSpec: spec, rentalOnly: true, jobClass: job_class, checkpoint: ckpt });
+        const quote = await preview(spec.key, { strategy, runtimeSpec: spec, rentalOnly: true, privateRent: Boolean(ownEndpointId), jobClass: job_class, checkpoint: ckpt });
         const offer = quote.selected;
         if (!offer) return { ok: false, code: 'gpu.no_offer', reason: quote.reasons.join('; ') };
         const marketplace = offer.marketplace;
+        if (ownEndpointId && !RUNS_COMMAND.includes(marketplace)) return { ok: false, code: 'gpu.no_rent_key', reason: marketplace + ' cannot start a private endpoint with its own key' };
         const adapter = adapterFor(marketplace, cfg);
         if (!adapter) return { ok: false, code: 'gpu.no_key', reason: 'no ' + marketplace + ' API key' };
 
@@ -625,7 +658,7 @@ function createGpuProvisioner({
         let created;
         try {
             created = await adapter.createInstance(offer, spec, {
-                command: catalog.commandOf(spec),
+                command: commandFor(spec, { id, own_endpoint_id: ownEndpointId }),
                 weights_url: catalog.weightsUrl(spec),
                 label: id,
                 job_class,
@@ -710,10 +743,11 @@ function createGpuProvisioner({
     }
 
     /** Is the endpoint answering? The OpenAI-compatible /models is the cheapest honest check. */
-    async function healthy(endpoint) {
+    async function healthy(endpoint, row = null) {
         if (!endpoint) return false;
+        const key = rentKey(row);
         try {
-            const res = await fetchImpl(String(endpoint).replace(/\/+$/, '') + '/v1/models', { method: 'GET', headers: { Accept: 'application/json' } });
+            const res = await fetchImpl(String(endpoint).replace(/\/+$/, '') + '/v1/models', { method: 'GET', headers: { Accept: 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) } });
             return Boolean(res && res.ok);
         } catch {
             return false;
@@ -917,7 +951,7 @@ function createGpuProvisioner({
                 return { changed: true, action: 'died', reason: 'the instance ' + state };
             }
             const endpoint = info && info.endpoint ? String(info.endpoint) : '';
-            if (endpoint && !(await healthy(endpoint))) {
+            if (endpoint && !(await healthy(endpoint, row))) {
                 // the endpoint is there but does not answer: the instance is dead, not slow
                 const failures = Number(row.health_failures || 0) + 1;
                 await db.prepare('UPDATE gpu_instances SET health_failures = ?, last_health_at = ?, updated_at = ? WHERE id = ?')
@@ -929,7 +963,7 @@ function createGpuProvisioner({
                 }
                 return { changed: false, health_failures: failures };
             }
-            if (endpoint && await healthy(endpoint)) {
+            if (endpoint && await healthy(endpoint, row)) {
                 // the cold start: from the launch to the first answered request
                 await db.prepare("UPDATE gpu_instances SET status = 'running', endpoint = ?, ready_at = ?, last_health_at = ?, health_failures = 0, cold_start_ms = ?, updated_at = ? WHERE id = ?")
                     .run(endpoint, iso(t), iso(t), String(Math.max(0, t - started)), iso(t), row.id);
@@ -946,7 +980,7 @@ function createGpuProvisioner({
         if (row.status === 'running') {
             const lastHealth = toMs(row.last_health_at) || 0;
             if (t - lastHealth < HEALTH_INTERVAL_MS) return { changed: false };
-            const ok = await healthy(row.endpoint);
+            const ok = await healthy(row.endpoint, row);
             if (ok) {
                 await db.prepare('UPDATE gpu_instances SET health_failures = 0, last_health_at = ?, updated_at = ? WHERE id = ?')
                     .run(iso(t), iso(t), row.id);
@@ -1182,6 +1216,9 @@ function createGpuProvisioner({
         instanceForEndpoint,
         noteUse,
         destroyEndpoint,
+        rentKey,
+        canKeyRents,
+        NO_RENT_KEY,
         /** For the tests: the same thing the reconciler does with one instance. */
         reconcileInstance,
         inWarmWindow,

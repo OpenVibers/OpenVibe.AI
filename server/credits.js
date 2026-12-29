@@ -62,7 +62,8 @@ const ZERO_RETAIL = Object.freeze({ version: 'prepaid', nano_usd_per_m: Object.f
  */
 function parseCostUsd(value, field = 'max_cost_usd') {
     if (value == null) return null;
-    const raw = (typeof value === 'number' ? String(value) : String(value)).trim();
+    // A number has no spelling: JavaScript writes 0.0000001 as 1e-7. An exponent somebody typed as text is still refused.
+    const raw = (typeof value === 'number' && value > 0 && value < 1e-6 ? value.toFixed(20) : String(value)).trim();
     if (!/^[0-9]+(?:\.[0-9]+)?$/.test(raw)) throw new AiError(422, 'input.invalid', `${field} must be a plain decimal amount with no exponent (for example 0.000000001)`);
     const [whole, frac = ''] = raw.split('.');
     let nano;
@@ -84,15 +85,18 @@ function chargeNano(tokens, nanoPerM) {
     return num % PER_MILLION === 0n ? div : div + 1n;
 }
 
-/** A model row's `retail_rate` (catalog) in the Billing settle shape; null when there is no versioned card. */
+/** A model row's `retail_rate` (catalog) in the Billing settle shape, named by its version or its price's own fingerprint; null without a price.
+ * A card named by its fingerprint was never written down as a whole: what its row leaves out about cached words costs what the meter counts for it
+ * (rate-cards.js: a read a tenth of the input price, a write the input price), not nothing. */
 function retailOf(rate) {
     if (!rate || typeof rate !== 'object') return null;
-    const version = rate.version == null ? '' : String(rate.version).trim();
+    const version = String(rate.version || rate.fingerprint || '').trim();
     if (!version) return null;
+    const own = !rate.version, input = BigInt(String(rate.input_nano_usd_per_m == null ? '0' : rate.input_nano_usd_per_m));
     const perM = {
         input: String(rate.input_nano_usd_per_m == null ? '0' : rate.input_nano_usd_per_m),
-        cached_read: String(rate.cached_read_nano_usd_per_m == null ? '0' : rate.cached_read_nano_usd_per_m),
-        cache_write: String(rate.cache_write_nano_usd_per_m == null ? '0' : rate.cache_write_nano_usd_per_m),
+        cached_read: String(rate.cached_read_nano_usd_per_m == null ? (own ? (input + 9n) / 10n : '0') : rate.cached_read_nano_usd_per_m),
+        cache_write: String(rate.cache_write_nano_usd_per_m == null ? (own ? input : '0') : rate.cache_write_nano_usd_per_m),
         output: String(rate.output_nano_usd_per_m == null ? '0' : rate.output_nano_usd_per_m),
     };
     return { version, nano_usd_per_m: perM, per_request_nano_usd: String(rate.per_request_nano_usd == null ? '0' : rate.per_request_nano_usd) };
@@ -194,6 +198,9 @@ function projectOf({ projectId = null, attribution = null } = {}) {
     return PROJECT_RE.test(id) ? id : null;
 }
 
+/** Billing could not be reached or used: the one sentence a person reads, never a path or an internal word. */
+const UNUSABLE = 'Balance cannot be used on this server right now';
+
 /** A Billing error -> the API's own error: 402 keeps its code, everything else fails closed as unavailable. */
 function billingError(status, body, what) {
     const detail = (body && (body.detail || body.title || body.message)) || `Billing ${what} failed`;
@@ -201,13 +208,28 @@ function billingError(status, body, what) {
     if (status === 402) return new AiError(402, 'billing.insufficient_funds', 'Not enough Vibes for this');
     if (status === 409) return new AiError(409, 'billing.conflict', String(detail).slice(0, 500));
     if (status === 422) return new AiError(422, 'billing.invalid_request', String(detail).slice(0, 500));
-    return new AiError(503, 'billing.unavailable', `Billing ${what} is unavailable (${status})`);
+    return new AiError(503, 'billing.unavailable', UNUSABLE);
+}
+
+/**
+ * The token service could not give AI a Billing token. Only when it answered and refused (a 4xx such as 400 invalid_scope)
+ * are payments closed here (`paymentsClosed`, which an Exchange key's refusal says: providers/free-chat.js); a token
+ * service that is slow, down or answers 5xx is Balance not usable for a moment, and the next call may pay.
+ */
+function tokenRefused(err) {
+    const out = new AiError(503, 'billing.unavailable', UNUSABLE);
+    const status = Number(err && err.status);
+    if (status >= 400 && status < 500) out.paymentsClosed = true;
+    return out;
 }
 
 function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalThis.fetch, timeoutMs = 5000 }) {
     const base = String(billingUrl || '').replace(/\/+$/, '');
     async function call(method, path, body, requestId) {
-        const token = await tokens.getToken({ audience });
+        let token;
+        // The token service may refuse AI the Billing scopes (12-28: 400 invalid_scope): that is Balance not usable here,
+        // said plainly (and a settle stays queued, 503), never a crash read as run.internal.
+        try { token = await tokens.getToken({ audience }); } catch (err) { throw tokenRefused(err); }
         const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
         if (body !== undefined) headers['Content-Type'] = 'application/json';
         if (requestId) headers['X-OpenVibe-Request-Id'] = requestId;
@@ -215,7 +237,7 @@ function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalT
         try {
             res = await fetchImpl(`${base}${path}`, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(timeoutMs) });
         } catch (err) {
-            throw new AiError(503, 'billing.unavailable', `Billing is unreachable: ${(err && err.name === 'TimeoutError') ? 'timeout' : 'network error'}`);
+            throw new AiError(503, 'billing.unavailable', `${UNUSABLE} (${(err && err.name === 'TimeoutError') ? 'Billing did not answer in time' : 'Billing could not be reached'})`);
         }
         const json = await res.json().catch(() => null);
         if (!res.ok) throw billingError(res.status, json, path);
@@ -235,7 +257,7 @@ function createBillingClient({ billingUrl, audience, tokens, fetchImpl = globalT
  * One request's Balance session. Created by `begin()`; the run drives it:
  *
  *   onRoute(facts, meta)   before each provider attempt; returns { maxTokens } to clamp the attempt,
- *                          { skip: 'hold_not_extended' } to pass on that offer, or null (not a Balance offer)
+ *                          { skip: 'hold_not_extended' | 'rate_unavailable' } to pass on that offer, or null (not a Balance offer)
  *   observe(delta)         each streamed delta; extends the hold when the output nears it
  *   settle({...})          once, after the answer (or after the partial usage of an abort/failure)
  *   release()              once, when no token was produced at all
@@ -265,23 +287,43 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
     const holdKey = `ai-hold:${s.requestId}`;
     const settleKey = `ai-settle:${s.requestId}`;
 
+    async function routeRate(facts, meta) {
+        if (s.lockedMargin === undefined) s.lockedMargin = typeof lockedMargin === 'function' ? await lockedMargin(s.subject).catch(() => null) : null;
+        if (s.plan === undefined) s.plan = typeof memberPlan === 'function' ? await memberPlan(s.subject).catch(() => null) : null;
+        const margin = s.plan === 'pro' && facts && facts.provider_access === 'OWN_DEPLOYMENT' ? 0 : s.lockedMargin;
+        return margin != null && typeof meta.retailFor === 'function' ? meta.retailFor(margin) : meta.retail;
+    }
+
+    /** One stable hold for one actual provider request. This never increases the caller's cap. */
+    async function holdPhysical({ amount, version, provider, model }) {
+        if (s.holdId || s.released || s.settled || amount <= 0n || s.maxCostNano != null && amount > s.maxCostNano) {
+            throw new AiError(402, 'billing.physical_cap', 'the physical attempt hold does not fit this request');
+        }
+        const created = await manager.hold({
+            idempotency_key: holdKey, subject: s.subject, ...(s.projectId ? { project_id: s.projectId } : {}),
+            ...(s.credentialId ? { credential_id: s.credentialId } : {}),
+            max_nano_usd: String(amount), rate_version: version,
+            request_fingerprint: sha256({ provider, model, version, amount: String(amount), subject: s.subject, project_id: s.projectId }),
+            service: 'ai', ...(s.forService ? { for_service: s.forService } : {}),
+        }, s.requestId);
+        s.holdId = created.hold_id;
+        s.heldNano = BigInt(String(created.held_nano_usd ?? amount));
+        if (!s.holdId || s.heldNano < amount) {
+            if (s.holdId) await release().catch(() => {});
+            throw new AiError(402, 'billing.physical_cap', 'Balance did not hold the entire attempt');
+        }
+    }
+
     /**
      * The first managed paid attempt holds its worst case. A later managed fallback with a bigger worst case
      * extends the hold by the difference (never above max_cost_usd); a refused extension skips that offer.
      */
     async function onRoute(facts, meta) {
-        if (s.settled || s.released) return null;
-        if (!meta) return null;                                                   // a person's own key or machine
-        // A person's locked margin (Billing's price book, 12-08: the prices in force when you joined are the most you pay),
-        // read once per request; the card is then the lower one. Unknown (Billing unreachable, an app): today's card.
-        if (s.lockedMargin === undefined) s.lockedMargin = typeof lockedMargin === 'function' ? await lockedMargin(s.subject).catch(() => null) : null;
-        // Pro: an open model on OpenVibe's own machines (the offer's provider_access OWN_DEPLOYMENT) at cost, margin 0
-        // (the owner's membership decision of 12-07, plan §2.6). Unknown membership: the card as before.
-        if (s.plan === undefined) s.plan = typeof memberPlan === 'function' ? await memberPlan(s.subject).catch(() => null) : null;
-        const margin = s.plan === 'pro' && facts && facts.provider_access === 'OWN_DEPLOYMENT' ? 0 : s.lockedMargin;
-        const rate = margin != null && typeof meta.retailFor === 'function' ? meta.retailFor(margin) : meta.retail;
+        if (s.settled || s.released || !meta) return null;
+        const rate = await routeRate(facts, meta);
         // The card this request is charged on: the retail card, halved when the request is a batch.
-        const base = retailOf(rate);
+        // A prepaid offer is only ever charged on a card its row names, never on its list price's fingerprint.
+        const base = meta.paid === false && !(rate && rate.version) ? null : retailOf(rate);
         const card = applyDiscount(base, discount);
         // The answering offer's own price before the batch discount, and which offer answered: a batch's
         // settle check needs both to know what the route really cost.
@@ -293,7 +335,9 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
         if (meta.paid === false) { if (s.holdId) s.retail = card || ZERO_RETAIL; return null; }
         if (!MANAGED_ACCESS.has(facts && facts.provider_access)) return null;     // BYOK/unverified: no managed offer
         const retail = card;
-        if (!retail) throw new AiError(503, 'billing.rate_unavailable', 'this route has no versioned retail rate card, so its credit cannot be held');
+        // A price nobody wrote down whole (no card): nobody can be charged for it, so the offer is passed over and the next one
+        // answers (12-28: an input-only price ended openvibe/economy, balanced and fast as 503 for every Exchange key).
+        if (!retail) return { skip: 'rate_unavailable' };
         const requested = Math.max(1, Math.trunc(Number(meta.maxTokens) || 1024));
         let plan;
         try {
@@ -493,6 +537,23 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
         }
     }
 
+    /**
+     * Preserve the settle with the same database commit as the physical usage record. Return the
+     * immediate delivery step; after a crash or a lost reply the existing outbox uses the same key.
+     */
+    async function queuePhysical({ usage, supplyCostNano, retail, attempts }) {
+        if (!s.holdId || !manager.enqueueSettle || !manager.settleSent)
+            throw new AiError(503, 'billing.physical_unavailable', 'the physical settlement outbox is not available');
+        const body = { idempotency_key: settleKey, usage: usageOf(usage), retail,
+            supply_cost_nano_usd: String(supplyCostNano), byok: false, attempts };
+        await manager.enqueueSettle({ holdId: s.holdId, requestId: s.requestId, body });
+        const holdId = s.holdId;
+        return async () => {
+            await manager.settle(holdId, body, s.requestId);
+            await manager.settleSent(settleKey);
+        };
+    }
+
     /** Release a hold whose request never produced a token; harmless when no hold was ever made. */
     async function release() {
         if (!s.holdId || s.settled || s.released) return null;
@@ -506,7 +567,7 @@ function createSession({ manager, requestId, payer, projectId, credentialId = nu
     }
 
     return {
-        onRoute, holdRoute, observe, prepareSettle, owe, settle, release, projectedNano, usageOf, requestId: s.requestId,
+        onRoute, holdRoute, holdPhysical, routeRate, queuePhysical, observe, prepareSettle, owe, settle, release, projectedNano, usageOf, requestId: s.requestId,
         get holdId() { return s.holdId; }, get heldNano() { return s.heldNano; }, get retail() { return s.retail; },
         get streamedChars() { return s.streamedChars; }, get settled() { return s.settled; }, get released() { return s.released; },
         get inputTokens() { return s.inputTokens; }, get payer() { return s.payer; },

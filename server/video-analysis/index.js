@@ -36,6 +36,9 @@ const { classifyText } = require('./explicit');
 const prompts = require('./prompts');
 const { STEPS, REPORT, FRAME_OUTPUT, ANALYSIS_OUTPUT } = require('./schema');
 
+/** A run's folder in the work directory: named by its run id, so nothing else in the directory is touched. */
+const RUN_DIR = /^run_[0-9A-HJKMNP-TV-Z]{26}$/;
+
 /** The steps ai.video-analysis@1 allows in receipt.models. */
 const RECEIPT_MODEL_STEPS = new Set(['describe', 'analyse', 'explicit']);
 
@@ -138,6 +141,47 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
     const prices = cfg.pricePerMinute || { quick: 0.02, standard: 0.06, deep: 0.2 };
     const floors = cfg.priceMinUsd || { quick: 0.05, standard: 0.2, deep: 0.6 };
     const caps = cfg.frameCaps || { quick: 12, standard: 32, deep: 96 };
+    // The frames endpoint serves a frame Media keeps from Media, so this host's copy of it is not needed.
+    const mediaServesFrames = () => Boolean(mediaStore && typeof mediaStore.bytes === 'function');
+
+    /**
+     * The work directory. On its first use after a start the leftovers go (in the background; a run is not held by
+     * it): a run folder whose video analysis is gone (an erased account, a pruned analysis: nothing serves its frames
+     * any more), and a video or an audio window more than a day old (what a run stopped by a crash or a restart left;
+     * a running run's download is never that old). A folder whose analysis still exists keeps its frames, for the
+     * frames endpoint serves them as long as the analysis lists them, whatever became of the run; a lookup that fails
+     * keeps the folder too.
+     */
+    let swept = null;
+    function sweep() {
+        if (!swept) swept = sweepNow().catch((err) => { log.warn('[video-analysis] the work directory could not be cleaned: ' + String((err && err.message) || err).slice(0, 160)); });
+        return swept;
+    }
+    async function sweepNow() {
+        const dir = source.workDir();
+        const now = Date.now(); // the files' own times are the wall clock's
+        let removed = 0;
+        for (const name of fs.readdirSync(dir)) {
+            if (!RUN_DIR.test(name)) continue;
+            const runDir = path.join(dir, name);
+            try {
+                const st = fs.statSync(runDir);
+                if (!st.isDirectory()) continue;
+                // The row is written before its folder is made, so a folder a day old with no row is no run's.
+                if (now - st.mtimeMs > 86400000 && !await store.get(name)) { fs.rmSync(runDir, { recursive: true, force: true }); removed++; continue; }
+                for (const f of fs.readdirSync(runDir)) {
+                    if (/\.jpg$/.test(f)) continue;
+                    const p = path.join(runDir, f);
+                    if (now - fs.statSync(p).mtimeMs > 86400000) { fs.unlinkSync(p); removed++; }
+                }
+            } catch { /* the next folder; a failed lookup keeps this one */ }
+        }
+        if (removed) log.log('[video-analysis] removed ' + removed + ' leftover file(s) and folder(s) from the work directory');
+    }
+    function workDir() {
+        sweep();
+        return source.workDir();
+    }
 
     /** What a depth costs: the price per minute of video, with a floor per depth. */
     function priceOf(depth, minutes) {
@@ -223,10 +267,11 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
         let row = await store.ensure({ runId, input, depth, mediaId: input.media_id || null, owner });
         if (!row) throw new AiError(500, 'video_analysis.not_stored', 'the video analysis row could not be written');
 
-        const dir = source.workDir();
+        const dir = workDir();
         const runDir = path.join(dir, runId);
         fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
         let file = null;
+        const frames = [];
 
         try {
             // 1. Probe
@@ -258,7 +303,6 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
             check();
             const cap = Math.max(1, Number(caps[depth]) || 12);
             const every = Math.max(1, Number(cfg.frameEverySec) || 30);
-            const frames = [];
             let framesFailed = false;
             const t1 = clock.now();
             try {
@@ -444,20 +488,24 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
             } catch (e) { log.warn('[video-analysis] could not record the failure: ' + e.message); }
             throw err;
         } finally {
-            // The video and the audio windows are large and go now; the keyframes are small and stay, so the
-            // frames endpoint can still serve them when Media holds no copy of them.
+            // The video and the audio windows go now, and so does every frame Media keeps (the frames endpoint serves
+            // those from Media). Only a frame Media holds no copy of stays, so the endpoint can still serve it; the
+            // folder goes when nothing is left in it.
+            const served = mediaServesFrames();
+            const keep = new Set(frames.filter((f) => !(f.media_id && served)).map((f) => path.basename(f.path)));
             try {
-                for (const f of fs.readdirSync(runDir)) if (!/\.jpg$/.test(f)) { try { fs.unlinkSync(path.join(runDir, f)); } catch { /* */ } }
-            } catch { /* the work directory is cleaned by the operator */ }
+                for (const f of fs.readdirSync(runDir)) if (!keep.has(f)) { try { fs.unlinkSync(path.join(runDir, f)); } catch { /* */ } }
+                if (!keep.size) fs.rmdirSync(runDir);
+            } catch { /* the next first use of the work directory cleans what is left */ }
         }
     }
 
     /** Where a frame's JPEG is on this host (the copy Media does not hold). */
     function framePath(runId, index) {
-        return path.join(source.workDir(), String(runId), 'frame-' + String(index).padStart(3, '0') + '.jpg');
+        return path.join(workDir(), String(runId), 'frame-' + String(index).padStart(3, '0') + '.jpg');
     }
 
-    return { run, depths, priceOf, store, source, ffmpeg, framePath };
+    return { run, depths, priceOf, store, source, ffmpeg, framePath, sweep };
 }
 
 module.exports = { createVideoAnalysis, pickTimes, wordsOf, verifyEntities, verifyChapters, ownerOf, viewerOf };
