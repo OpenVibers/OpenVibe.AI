@@ -8,7 +8,9 @@
  *   body                                       OpenAI audio/speech: model, input (the text, at most 4096
  *                                              characters), voice (a Chat voice id, one per provider voice —
  *                                              server/providers/speech.js), response_format (mp3|ogg_opus|wav,
- *                                              default mp3), speed (0.25–4, default 1)
+ *                                              default mp3), speed (0.25–4, default 1), style (plain|expressive,
+ *                                              default plain: how a Gemini voice reads it; other voices ignore it;
+ *                                              anything else is refused 422)
  *
  * Each request is a run of workflow ai.speak, so it has the run's quota, free allowance, cost, audit and
  * explain (x_openvibe in the receipt); the text is not kept. The answer is the audio bytes (the voice's
@@ -18,7 +20,7 @@
 const express = require('express');
 const { CAPS } = require('../auth');
 const { appAttribution } = require('../apps');
-const { VOICES, FORMATS } = require('../providers/speech');
+const { VOICES, FORMATS, SPEECH_STYLES } = require('../providers/speech');
 const { compact, receiptId } = require('../exchange/receipts');
 const { nameRefusalReceipt } = require('../util');
 
@@ -100,6 +102,10 @@ function speechRouter({ runs, auth, config, machines = null, presets = null, rec
         if (text.length > 4096) return openaiError(res, 400, 'input is longer than 4096 characters', 'input.invalid');
         const voice = b.voice;
         if (typeof voice !== 'string' || !voice) return openaiError(res, 400, 'voice must be a voice id', 'input.invalid');
+        // How a Gemini voice reads it; every other voice ignores it, but an unknown style is refused for all of them. It is
+        // always in the run's input, resolved, so the same line in another style is another line.
+        const style = b.style == null ? 'plain' : b.style;
+        if (!SPEECH_STYLES.includes(style)) return openaiError(res, 422, `style must be ${SPEECH_STYLES.join(' or ')}`, 'input.invalid');
         if (voice.startsWith(MACHINE_VOICE) && machineVoices) {
             const format = b.response_format == null ? 'mp3' : b.response_format;
             if (!FORMATS[format]) return openaiError(res, 400, 'response_format must be mp3, ogg_opus or wav', 'input.invalid');
@@ -113,7 +119,7 @@ function speechRouter({ runs, auth, config, machines = null, presets = null, rec
         const speed = b.speed == null ? 1 : Number(b.speed);
         if (!Number.isFinite(speed) || speed < 0.25 || speed > 4) return openaiError(res, 400, 'speed must be between 0.25 and 4', 'input.invalid');
 
-        const input = { voice, text, response_format: format, speed };
+        const input = { voice, text, response_format: format, speed, style };
         // AI Exchange F: the caller's liability cap for the Balance hold (an OpenVibe extension, like x_openvibe).
         if (b.max_cost_usd != null) input.max_cost_usd = b.max_cost_usd;
         let body = { workflow: 'ai.speak', input, idempotency_key: req.get('idempotency-key') || undefined };
