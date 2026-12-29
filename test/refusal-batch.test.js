@@ -630,6 +630,35 @@ t.test('a slow batch run that a restart interrupted waits again: the item is not
     } finally { h.config.runs.maxWaitMs = cap; await h.stop(); await up.close(); await billing.close(); }
 });
 
+t.test('an account deleted while its batch prompt is being run: no run, prompt or answer of it is kept', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream();
+    const h = await bootShared(billing);
+    const create = h.runs.create;
+    const person = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B3';
+    try {
+        await seed(h, up, { primary: 'own' });
+        const tok = token('dana', ALL, { sub: person, actorType: 'user' });
+        const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: [{ prompt: 'a private question' }] } });
+        assert.strictEqual(made.status, 201, made.text);
+        // The worker has taken the item and is making its run (a slow Balance hold, say) when the account goes.
+        let erased = 0;
+        h.runs.create = async (...args) => {
+            if (!erased++) await require('../server/account-data').create({ db: h.db, log: { warn() {}, log() {}, info() {}, error() {} } }).erase([person]);
+            return create.apply(h.runs, args);
+        };
+        const res = await h.batches.runOnce();
+        h.runs.create = create;
+        assert.strictEqual(erased, 1, 'the run was made after the erase');
+        assert.notStrictEqual(res.ok, true, JSON.stringify(res));
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs WHERE on_behalf_of LIKE ?').get(`%${person}%`)).n, 0, 'no run is kept for her');
+        assert.strictEqual((await h.db.prepare("SELECT COUNT(*)::int AS n FROM runs WHERE output LIKE '%an answer from upstream%'").get()).n, 0, 'nor its answer');
+        const item = await h.db.prepare('SELECT status, prompt, answer, run_id FROM batch_items WHERE batch_id = ?').get(made.body.batch.id);
+        assert.deepStrictEqual(item, { status: 'cancelled', prompt: '', answer: null, run_id: null });
+        assert.strictEqual((await h.batches.runOnce()).skipped, 'no item', 'and nothing of hers is run again');
+    } finally { h.runs.create = create; await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('a batch over the cap is refused, and nothing is stored', async () => {
     const h = await getDefaultBoot();
     try {
