@@ -45,10 +45,14 @@ function createSessionCookies({ db, config, fetchImpl = guardedFetch, clock = { 
         if (!READERS[provider] || typeof body.cookie !== 'string' || body.cookie.length < 16 || body.cookie.length > 4096) throw new TypeError('provider and session cookie are required');
         const now = new Date(clock.now()).toISOString();
         const row = { owner, subject, provider };
-        await db.prepare(`INSERT INTO session_credentials(owner,subject,provider,label,secret_enc,created_at,expires_at,settings_json,expired,notified_expired) VALUES(?,?,?,?,?,?,?,?,0,0)
-            ON CONFLICT(owner,subject,provider) DO UPDATE SET label=excluded.label, secret_enc=excluded.secret_enc, created_at=excluded.created_at, last_used_at=NULL, expires_at=excluded.expires_at, settings_json=excluded.settings_json, expired=0, notified_expired=0`)
-            .run(owner, subject, provider, String(body.label || `${provider} browser session`).slice(0, 80), seal(body.cookie, aad(row)), now, body.expires_at || null, JSON.stringify(provider === 'anthropic' ? { org_id: orgIdOf(body.org_id) } : {}));
-        return view({ ...row, label: String(body.label || `${provider} browser session`).slice(0, 80), created_at: now, expires_at: body.expires_at || null, expired: 0 });
+        // The reply is the row as stored, with the id it has (a new one, or the one a session saved earlier for
+        // this provider keeps), so the saved session can be read or deleted by that id at once.
+        const saved = await db.prepare(`INSERT INTO session_credentials(owner,subject,provider,label,secret_enc,created_at,expires_at,settings_json,expired,notified_expired) VALUES(?,?,?,?,?,?,?,?,0,0)
+            ON CONFLICT(owner,subject,provider) DO UPDATE SET label=excluded.label, secret_enc=excluded.secret_enc, created_at=excluded.created_at, last_used_at=NULL, expires_at=excluded.expires_at, settings_json=excluded.settings_json, expired=0, notified_expired=0
+            RETURNING id, provider, label, created_at, last_used_at, expires_at, expired`)
+            .get(owner, subject, provider, String(body.label || `${provider} browser session`).slice(0, 80), seal(body.cookie, aad(row)), now, body.expires_at || null, JSON.stringify(provider === 'anthropic' ? { org_id: orgIdOf(body.org_id) } : {}));
+        if (!saved || saved.id == null) throw new Error('the browser session was not saved');
+        return view(saved);
     }
     async function list(owner, subject) { return (await db.prepare('SELECT * FROM session_credentials WHERE owner=? AND subject=? ORDER BY provider').all(owner, subject)).map(view); }
     // A session cookie's id is a bigint; an API key's id is its provider name ('deepseek'), and digits past the bigint

@@ -13,7 +13,7 @@ let h, n = 0;
 const add = (workflow, at, times = 1, { status = 'succeeded', service = 'live', person = null } = {}) => Promise.all(Array.from({ length: times }, () => h.db.prepare(`INSERT INTO runs
     (id, workflow_key, workflow_version, status, requester_type, requester_id, on_behalf_of, source_service, input, input_hash, output, created_at)
     VALUES (?, ?, 1, ?, 'service', 'svc:secret-requester', ?, ?, '{"text":"a private prompt"}', 'x', '{"text":"a private answer"}', ?)`)
-    // on_behalf_of as runs.js writes it, a SubjectRef's JSON (the person runs index, migrations/0136, reads its id).
+    // on_behalf_of as runs.js writes it, a SubjectRef's JSON (the person runs index, migrations/0137, reads its id).
     .run(`run_workday_${++n}`, workflow, status, person && JSON.stringify(person), service, iso(Date.parse(at)))));   // the text runs.js writes
 
 t.test('it counts the finished work of the last 24 completed hours, by workflow and by hour', async () => {

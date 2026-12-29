@@ -57,8 +57,25 @@ const ELEVEN_PRICE = { 'multilingual-v2': 80, turbo: 40, flash: 40 };
 // Gemini's speech models bill audio output tokens (25 a second of speech), and the free tier on our key covers them
 // (2026-12-05). The paid rate for Gemini 2.5 Flash TTS is $10 per million audio tokens (ai.google.dev/gemini-api/docs/pricing);
 // at about 15 characters a second that is about $16 per million characters, the price shown until Google lists 3.8's.
+// The plain reading's style direction (GEMINI_PLAIN_STYLE) is input text, about 25 tokens a line: at 3.8's $0.50 per
+// million input tokens (read 2026-12-28) that is about $0.0125 per thousand lines, within this estimate (3.8's $9 per
+// million audio tokens is about $15 per million characters), so the price stays $16.
 const GEMINI_TTS_PRICE = 16;
 const GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
+/**
+ * How a Gemini voice reads a line (POST /v1/audio/speech `style`). Gemini's speech models act a line out unless told
+ * how to read it (12-28: "why does my tts voice sound so sassy"). Gemini 3.8 TTS takes the line as a verbatim transcript
+ * in `parts[].text` and the delivery in `parts[].speech_metadata.style` (ai.google.dev/gemini-api/docs/speech-generation,
+ * read 2026-12-28), so the direction is never read aloud and the line can never give one: whatever it says is read out.
+ *   plain        the default: even, calm, natural, exactly the words. Inline vocal tags in the line (`<laugh>`, `<sigh>`)
+ *                lose their angle brackets, so the word is read and no sound is added.
+ *   expressive   as before 12-28: no direction, the voice acts the line out, tags and all.
+ * Other providers read plainly already and ignore it.
+ */
+const SPEECH_STYLES = Object.freeze(['plain', 'expressive']);
+const GEMINI_PLAIN_STYLE = 'even, calm and natural, like someone reading a chat message aloud; no acting, no added sounds';
+// Gemini 3.8 tags are angle-bracketed words (<laugh>, <short pause>); "x < y" and "<3" are not tags and stay as typed.
+const GEMINI_TAG = /<([A-Za-z][A-Za-z -]{0,40})>/g;
 // Gemini's prebuilt voices and the character Google gives each (ai.google.dev/gemini-api/docs/speech-generation).
 const GEMINI_VOICES = [
     ['Zephyr', 'Bright', 'FEMALE'], ['Puck', 'Upbeat', 'MALE'], ['Charon', 'Informative', 'MALE'], ['Kore', 'Firm', 'FEMALE'],
@@ -336,13 +353,16 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     }
 
     // Gemini answers WAV from 3.8 on; older speech models answer raw 16-bit PCM ("audio/l16; rate=24000"), wrapped here.
-    async function speakGemini(entry, { text, speed, timeoutMs, signal }) {
+    async function speakGemini(entry, { text, speed, style, timeoutMs, signal }) {
         if (!apiKey) throw new ProviderError('the Gemini key is not set', { code: 'provider.auth' });
         const model = String(record.default_model && !VOICES[record.default_model] ? record.default_model : entry.engine);
-        // Gemini takes pace as a direction in the prompt, not a number.
-        const pace = speed && speed >= 1.2 ? 'Say quickly: ' : speed && speed <= 0.85 ? 'Say slowly: ' : '';
+        const plain = style !== 'expressive';
+        // Gemini takes pace as a direction, not a number: in speech_metadata.style beside the line, never in the line.
+        const pace = speed && speed >= 1.2 ? 'speaking quickly' : speed && speed <= 0.85 ? 'speaking slowly' : '';
+        const direction = [plain ? GEMINI_PLAIN_STYLE : '', pace].filter(Boolean).join('; ');
+        const line = plain ? text.replace(GEMINI_TAG, '$1') : text;
         const body = {
-            contents: [{ parts: [{ text: `${pace}${text}` }] }],
+            contents: [{ role: 'user', parts: [{ text: line, ...(direction ? { speech_metadata: { style: direction } } : {}) }] }],
             generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: entry.voiceName } } } },
         };
         const j = await postJson(`${geminiBase}/v1beta/models/${encodeURIComponent(model)}:generateContent`,
@@ -471,7 +491,8 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     }
 
     /**
-     * Synthesize one line. req: { voice (a VOICES id), text, format, speed, model, timeoutMs, signal }.
+     * Synthesize one line. req: { voice (a VOICES id), text, format, speed, style (SPEECH_STYLES; Gemini only, default
+     * plain), model, timeoutMs, signal }. The characters counted are the line's, never the direction's.
      * → { audio (Buffer), mimeType, model, usage }. usage.input carries the characters (the rate
      * cards price these models' `in_per_mtok` as dollars per million characters), and
      * usage.characters carries the same count for the receipt.
@@ -500,4 +521,4 @@ function createSpeechProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
     return { key: record.key, kind: 'speech', synthetic: false, speak, refuses, supports: (f) => f === 'speak' };
 }
 
-module.exports = { createSpeechProvider, pollyHeaders, POLLY_ENGINE_REGIONS, pollyEngineServed, pollyRegion, pollyOrigin, pollyRefusal, VOICES, STAND_INS, standInsOf, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, GOOGLE_ENDPOINT, wavFromPcm };
+module.exports = { createSpeechProvider, pollyHeaders, POLLY_ENGINE_REGIONS, pollyEngineServed, pollyRegion, pollyOrigin, pollyRefusal, VOICES, STAND_INS, standInsOf, FORMATS, googleTierOf, GOOGLE_PRICE, POLLY_PRICE, ELEVEN_PRICE, GEMINI_TTS_PRICE, GEMINI_TTS_MODEL, SPEECH_STYLES, GEMINI_PLAIN_STYLE, GOOGLE_ENDPOINT, wavFromPcm };

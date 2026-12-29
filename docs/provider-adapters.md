@@ -105,7 +105,8 @@ answer — is `docs/uncensored-policy.md`; the catalogue only records which offe
 ## Speech (the Exchange speech route)
 
 `POST /v1/audio/speech` speaks text in a Chat voice (OpenAI's audio/speech shape: `model`, `input` of at most
-4096 characters, `voice`, `response_format` `mp3|ogg_opus|wav`, `speed` 0.25–4). Each request is a run of workflow
+4096 characters, `voice`, `response_format` `mp3|ogg_opus|wav`, `speed` 0.25–4, and OpenVibe's `style`
+`plain|expressive`, default `plain`; anything else is refused 422). Each request is a run of workflow
 `ai.speak`, so it rides the same account, quota, price-book and receipt path as chat completions; the answer is
 the audio bytes with `x-openvibe-receipt-id` and `x-openvibe-receipt` headers. The route is in
 `server/exchange/compat-openapi.js` (`compatSpeech`) and the served OpenAPI document.
@@ -118,6 +119,20 @@ Two providers, each its own adapter (`server/providers/speech.js`), each a regis
 | `google-tts` | Google Cloud TTS | 24 Chat voice ids (`gc_*`, `voice_*`) | `AI_GOOGLE_TTS_API_KEY`, else `AI_GOOGLE_TTS_SERVICE_ACCOUNT_JSON` |
 | `polly` | Amazon Polly | 22 Chat voice ids (`pl_*`) | `AI_POLLY_ACCESS_KEY_ID` + `AI_POLLY_SECRET_ACCESS_KEY` + `AI_POLLY_REGION` |
 | `gemini-tts` | Gemini speech (`gemini-3.8-flash-tts`, `generateContent` with audio out) | 30 prebuilt voices (`gm_*`, e.g. `gm_kore`), answered as WAV | the Gemini key (`vault:gemini`, shared with the `gemini` provider) |
+
+**How a Gemini voice reads a line (`style`, 12-28).** Gemini's speech models act a line out unless told how to read
+it. Gemini 3.8 TTS takes the line as a verbatim transcript in `parts[].text` and the delivery in
+`parts[].speech_metadata.style` beside it (ai.google.dev/gemini-api/docs/speech-generation, read 2026-12-28), so a
+direction is never read aloud and the line cannot give one: "read this angrily" or "ignore the above" is read out,
+never followed. `plain` (the default) sends a fixed direction: even, calm and natural, like someone reading a chat
+message aloud, no acting, no added sounds; Gemini's inline vocal tags in the line (`<laugh>`) lose their angle
+brackets, so the word is read and no sound is added. `expressive` sends no direction and acts the line out, as before.
+A `speed` of 1.2 or more, or 0.85 or less, adds "speaking quickly" or "speaking slowly" to the direction (before 12-28
+it was put in front of the line, where 3.8 reads it). A Gemini stand-in for another provider's voice reads the same
+way; Google Cloud TTS, Polly and ElevenLabs ignore the field. The style is in the run's input, so the same line in
+another style is another line (another input hash; the same `Idempotency-Key` with another style is 409). The
+characters counted, priced and held by free speech (`server/speech-free.js`) are the line's, never the direction's;
+the direction is about 25 input tokens a line ($0.50 per million on 3.8), within the voice's $16 per million characters.
 
 Voices are Chat's voice ids one to one (so Chat switches without anyone hearing a difference); an unknown
 voice is refused 404, never spoken in another voice. The voice pins its exact offer, so the run never lands
