@@ -102,9 +102,11 @@ t.test('exact-offer: a provider cap is never claimed for a run pinned to one exa
     assert.deepEqual(exact.map((g) => [g.provider, g.voices]).sort(), [['gemini', 0], ['google-tts', Object.values(VOICES).filter((v) => v.provider === 'google-tts').length], ['w1', 0]],
         'every capped provider, none uncapped; a speech provider with the number of voices speakStep pins to its exact offer');
     assert.ok(exact.find((g) => g.provider === 'google-tts').voices > 0);
-    assert.match(exact.find((g) => g.provider === 'google-tts').text, /checked only when the router chooses among offers: a run pinned to one exact offer of google-tts, as every speech run in one of its \d+ voices is, is never stopped by it/);
+    assert.match(exact.find((g) => g.provider === 'google-tts').text, /checked when the router chooses among offers and before each free speech line \(a person's line without their own key\): any other run pinned to one exact offer of google-tts, as a speech run in one of its \d+ voices that a service, an app or a Balance pays for is, is never stopped by it/);
+    assert.match(exact.find((g) => g.provider === 'gemini').text, /checked only when the router chooses among offers: a run pinned to one exact offer of gemini, such as a request that names its model, is never stopped/);
     const rows = out.keys.flatMap((k) => k.providers);
     assert.deepEqual(rows.filter((r) => 'exact_runs_held' in r).map((r) => [r.provider, r.exact_runs_held]).sort(), [['gemini', false], ['google-tts', false], ['w1', false]]);
+    assert.deepEqual(rows.filter((r) => r.free_speech_held).map((r) => r.provider), ['google-tts'], 'free speech lines are held by the cap of a voice provider');
 
     const vision = out.route_caps.find((c) => c.task_kind === 'vision');
     assert.equal(vision.calls_outside_runs_held, false);

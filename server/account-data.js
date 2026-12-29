@@ -10,7 +10,8 @@
  * - their runs: the workflows AI ran for them (runs.on_behalf_of is their SubjectRef) and the requests, citations and
  *   private cache entries under them. Those are the person's own content, so they go with the account (ADR-033);
  * - the free-allowance usage the allowance ledger counts (server/free-allowance.js) and the usage counters: kept,
- *   because the allowance and the spend must still reconcile across their period;
+ *   because the allowance and the spend must still reconcile across their period; their free speech lines
+ *   (server/speech-free.js) are exported, and kept with no subject as the network's spend under its caps;
  * - their quota (their own limit) and the marker of what was last pushed to their modules: settings, they go;
  * - what runs as them in the background (search monitors and Find feeds, search batches, lists and research runs) and
  *   the Exchange webhooks those report to: their own work, exported and erased, so nothing is searched or sent as them;
@@ -109,6 +110,10 @@ const TABLES = [
         columns: ['id', 'status', 'source', 'catalog_key', 'display_name', 'weights_repo', 'weights_file', 'lora_repo', 'lora_file',
             'idle_minutes', 'max_runtime_minutes', 'marketplace', 'price_per_hour', 'charged_nano', 'created_at', 'ready_at', 'stopped_at'],
         erase: { keep: 'the GPU rent and its Billing hold are money records; extraErase anonymizes them and stops the rent so Billing can settle' } },
+    // Free speech (12-28, server/speech-free.js): each line read aloud for them, its characters and its estimate. The
+    // network's own spend under its speech and provider caps, so on deletion the rows stay with no subject.
+    { table: 'speech_free_holds', subject: 'subject', file: 'free-speech.json', columns: ['voice', 'day', 'chars', 'state', 'created_at'], order: 'created_at',
+        erase: { keep: 'the network\'s spend under its speech and provider caps; extraErase removes the subject' } },
     // The person's own quota (server/quota.js): a limit that only means something while the account lives.
     { table: 'quotas', subject: 'scope_id', value: (usr) => `user:${usr}`, file: null },
     // What the person used, counted against their allowance: the spend ledger, kept.
@@ -165,6 +170,7 @@ async function extraErase(t, subjects, counts, { runs = null } = {}) {
             subject = NULL, display_name = 'deleted endpoint', weights_repo = NULL, weights_file = NULL,
             lora_repo = NULL, lora_file = NULL, url = NULL, updated_at = now()
         WHERE subject = ANY($1::text[])`, [subjects]));
+    counts.add(counts.erased, 'speech_free_holds', await t.exec('UPDATE speech_free_holds SET subject = NULL WHERE subject = ANY($1::text[])', [subjects]));
     // Plan E5: the free-tier counters. A shared device counter is kept while another account still uses the device;
     // when this person was the last one, the device counter and its velocity bucket go too.
     const hashes = (await t.many('SELECT DISTINCT device_hash FROM abuse_devices WHERE subject = ANY($1::text[])', [subjects])).map((r) => r.device_hash);

@@ -24,11 +24,12 @@ const { nameRefusalReceipt } = require('../util');
 
 const gatewaySafe = (status) => (status === 502 || status === 504 ? 503 : status === 422 ? 400 : status);
 
-function openaiError(res, status, message, code, type) {
-    // The personal allowance is a UTC day (abuse/index.js); callers can stop asking until it resets.
-    const retryAt = code === 'ai.allowance_spent' ? new Date(new Date().setUTCHours(24, 0, 0, 0)).toISOString() : null;
+function openaiError(res, status, message, code, type, { retryAt: when = null, extra = null } = {}) {
+    // The personal allowance is a UTC day (abuse/index.js); callers can stop asking until it resets. Free speech's caps
+    // say their own reset (a day or a month, server/speech-free.js).
+    const retryAt = when || (code === 'ai.allowance_spent' ? new Date(new Date().setUTCHours(24, 0, 0, 0)).toISOString() : null);
     if (retryAt) res.setHeader('Retry-After', String(Math.max(1, Math.ceil((Date.parse(retryAt) - Date.now()) / 1000))));
-    res.status(status).json({ ...(retryAt ? { retry_at: retryAt } : {}), error: { message: String(message || 'error').slice(0, 1000), type: type || (status === 401 || status === 403 ? 'authentication_error' : status === 429 ? 'rate_limit_error' : status === 402 ? 'insufficient_quota' : status >= 500 ? 'api_error' : 'invalid_request_error'), code: code || null, param: null } });
+    res.status(status).json({ ...(retryAt ? { retry_at: retryAt } : {}), ...(extra || {}), error: { message: String(message || 'error').slice(0, 1000), type: type || (status === 401 || status === 403 ? 'authentication_error' : status === 429 ? 'rate_limit_error' : status === 402 ? 'insufficient_quota' : status >= 500 ? 'api_error' : 'invalid_request_error'), code: code || null, param: null } });
 }
 
 const MACHINE_VOICE = 'machine:';
@@ -147,10 +148,13 @@ function speechRouter({ runs, auth, config, machines = null, presets = null, rec
         if (['succeeded', 'cached'].includes(run.status) || (['failed', 'cancelled'].includes(run.status) && run.usage.attempts === 0)) res.locals.inferenceCharge = Number(run.usage.cost_usd || 0);
         if (run.status === 'failed' || run.status === 'cancelled') {
             const code = (run.error && run.error.code) || 'run.failed';
-            const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) ? 429
+            const status = code === 'ai.run_budget_reached' || code === 'ai.allowance_spent' || code === 'ai.free_unavailable' || code === 'billing.insufficient_funds' || code === 'billing.payer_required' ? 402 : /^(input|validation)\./.test(code) ? 400 : /quota|allowance|budget/.test(code) || code === 'ai.speech_cap_reached' ? 429
                 : code === 'ai.model_not_found' ? 404
                 : code === 'ai.model_unavailable' ? 400 : 503;
-            return openaiError(res, status, (run.error && run.error.detail) || code, code);
+            // Free speech's refusal names when it starts again and, for a cap, a cheaper voice that would pass (never used by itself).
+            const held = run.explain && run.explain.speech_free;
+            return openaiError(res, status, (run.error && run.error.detail) || code, code, undefined, held ? { retryAt: held.retry_at || null,
+                extra: { speech_cap: { refused: held.refused, ...(held.cap ? { cap: held.cap, window: held.window } : {}) }, ...(held.cheaper_voice ? { cheaper_voice: held.cheaper_voice } : {}) } } : {});
         }
         if (!['succeeded', 'cached'].includes(run.status) || !run.output || typeof run.output.audio !== 'string') {
             return openaiError(res, 504, `the synthesis is still running; GET /api/v1/runs/${run.id}`, 'run.timeout');

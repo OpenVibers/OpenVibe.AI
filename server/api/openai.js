@@ -379,7 +379,8 @@ function openaiRouter({ runs, auth, config, registry, presets = null, receipts =
             if (!res.headersSent) models.sendError(res, 'openai', 500, 'internal error');
         }
     };
-    r.get('/v1/models', asOpenAiErrors, notAnthropic, allow, modelRoute(async (req, res) => {
+    // With no key, the public list (cached, limited per address); with one, today's answer.
+    r.get('/v1/models', asOpenAiErrors, notAnthropic, models.createPublicList({ registry, config, env }), allow, modelRoute(async (req, res) => {
         await models.sendList(req, res, { registry, config, env, protocol: 'openai' });
     }));
     r.get('/v1/models/*', asOpenAiErrors, notAnthropic, allow, modelRoute(async (req, res) => {
