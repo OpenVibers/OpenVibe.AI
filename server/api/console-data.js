@@ -325,6 +325,9 @@ function consoleDataRouter({ db, registry, pool, quotas, cache, runs, ops, auth,
     }));
     r.post('/api/v1/admin/console/credits', json, write, wrap(async (req) => ({ credit: await ownerConfig.setCredit(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
     r.post('/api/v1/admin/console/images/budget', json, write, wrap(async (req) => ({ budget: await ownerConfig.setKindCap({ ...(req.body || {}), kind: 'image' }, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
+    // Free speech's day/month cap (kind_spend_caps kind `speech`, server/speech-free.js), beside the picture budget.
+    r.get('/api/v1/admin/console/speech/budget', read, wrap(async () => ({ budget: await require('../speech-free').createFreeSpeech({ db, config: { freeUse: {} }, clock }).summary() })));
+    r.post('/api/v1/admin/console/speech/budget', json, write, wrap(async (req) => ({ budget: await ownerConfig.setKindCap({ ...(req.body || {}), kind: 'speech' }, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
     r.post('/api/v1/admin/console/images/models', json, write, wrap(async (req) => ({ model: await images.setModel(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
     r.post('/api/v1/admin/console/owner-inference/spend-caps', json, write, wrap(async (req) => ({ cap: await ownerConfig.setCap(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
     r.post('/api/v1/admin/console/owner-inference/routing', json, write, wrap(async (req) => ({ routing: await ownerConfig.setRouting(req.body || {}, { actor: actor(req), trace: req.ov && req.ov.traceId }) })));
