@@ -184,6 +184,43 @@ t.test('a rank with no daily cap (the owner, admins) passes the share but not th
     } finally { h.abuse.admit = admit; }
 });
 
+t.test('a person\'s share is money too: a dear voice cannot use up everybody\'s day, and a plainer one is named', async () => {
+    const { createFreeSpeech } = require('../server/speech-free');
+    await oc.setKindCap({ kind: 'speech', daily_usd: 1 }, { actor: 'test' });
+    const speech = createFreeSpeech({ db: h.db, config: { freeUse: { speechCharsPerDay: 6000, speechUsdPerDay: 0.15 } }, clock: { now: () => Date.parse('2026-12-28T10:00:00Z') } });
+    const line = (n) => speech.begin({ runId: `dear${n}`, subject: person(40) }).reserve({ model: 'gc_studio_m', provider: 'google-tts', characters: 300 });   // $160 a million: $0.048
+    for (const n of [1, 2, 3]) await line(n);
+    await assert.rejects(line(4), (err) => err.code === 'ai.allowance_spent' && /plainer voice lasts longer/.test(err.message || err.detail)
+        && err.extra.explain.speech_free.cheaper_voice && err.extra.explain.speech_free.usd_per_day === 0.15);
+    await speech.begin({ runId: 'plain', subject: person(40) }).reserve({ model: 'gc_smooth_operator', provider: 'google-tts', characters: 300 });
+    await speech.begin({ runId: 'rank', subject: person(40), unlimited: true }).reserve({ model: 'gc_studio_m', provider: 'google-tts', characters: 300 });
+});
+
+t.test('over midnight: the day is the one when the lock is held, and a line still running counts toward the new day too', async () => {
+    const { createFreeSpeech } = require('../server/speech-free');
+    let now = Date.parse('2027-01-30T23:59:59Z');
+    const config = { freeUse: { speechCharsPerDay: 1e9, speechUsdPerDay: 100 } };
+    const speech = createFreeSpeech({ db: h.db, config, clock: { now: () => now } });
+    const polly = (id) => { const run = speech.begin({ runId: id, subject: person(41) }); return { run, go: () => run.reserve({ model: 'pl_joanna_std', provider: 'polly', characters: 10 }) }; };
+    await oc.setCap({ provider_key: 'polly', daily_usd: STD, monthly_usd: null }, { actor: 'test' });
+    const late = polly('late');
+    await late.go();
+    assert.strictEqual(await h.db.value("SELECT day FROM speech_free_holds WHERE run_id = 'late'"), '2027-01-30');
+    now = Date.parse('2027-01-31T00:00:01Z');
+    await assert.rejects(polly('early').go(), { code: 'ai.speech_cap_reached' }, 'the line of 23:59:59 is still running: Polly may book it today');
+    await late.run.settle(false);
+    await polly('early2').go();
+    assert.strictEqual(await h.db.value("SELECT day FROM speech_free_holds WHERE run_id = 'early2'"), '2027-01-31');
+    // Two at once around midnight, the clock moving while the second waits for the lock.
+    await oc.setCap({ provider_key: 'polly', daily_usd: null, monthly_usd: null }, { actor: 'test' });
+    now = Date.parse('2027-01-31T23:59:59.999Z');
+    const ticking = createFreeSpeech({ db: h.db, config, clock: { now: () => now++ } });
+    await Promise.all(['t1', 't2', 't3'].map((id) => ticking.begin({ runId: id, subject: person(42) }).reserve({ model: 'pl_joanna_std', provider: 'polly', characters: 10 })));
+    const days = (await h.db.prepare("SELECT day, created_at FROM speech_free_holds WHERE run_id IN ('t1', 't2', 't3')").all());
+    assert.deepStrictEqual(days.map((r) => r.day === r.created_at.slice(0, 10)), [true, true, true], 'each line is on the day of its own moment');
+    assert.deepStrictEqual([...new Set(days.map((r) => r.day))].sort(), ['2027-01-31', '2027-02-01']);
+});
+
 t.test('account deletion keeps the network\'s spend under its caps, with no subject', async () => {
     const mine = Number(await h.db.value('SELECT COUNT(*)::int FROM speech_free_holds WHERE subject = $1', [person(1)]));
     assert.strictEqual(mine, 3);

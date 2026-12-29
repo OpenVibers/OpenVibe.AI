@@ -186,6 +186,8 @@ function load(env = process.env) {
             // person's characters a day. `none` switches free speech off.
             speechProviders: String(env.AI_FREE_SPEECH_PROVIDERS || '').trim() === 'none' ? [] : list(env.AI_FREE_SPEECH_PROVIDERS, DEFAULT_SPEECH_PROVIDERS),
             speechCharsPerDay: Math.max(0, int(env.AI_FREE_SPEECH_CHARS_PER_DAY, 6000)),
+            // And in money: 6000 characters of the dearest voice are $0.96, nearly everybody's whole day.
+            speechUsdPerDay: Math.max(0, Number.isFinite(parseFloat(env.AI_FREE_SPEECH_USD_PER_DAY)) ? parseFloat(env.AI_FREE_SPEECH_USD_PER_DAY) : 0.15),
         },
         // ── Plan E5: abuse prevention for the free tier (server/abuse/) ──
         // A signed HttpOnly device id (set by the AI Exchange API host for openvibe.exchange), the local

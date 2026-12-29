@@ -7,7 +7,12 @@
  *
  *   - the speech day/month cap (kind_spend_caps kind `speech`, seeded at $1.00 a day; no row refuses);
  *   - the provider's own caps (provider_spend_caps), counted as usage_daily plus the lines still held on it;
- *   - the person's characters a day (AI_FREE_SPEECH_CHARS_PER_DAY), except for a rank with no daily cap.
+ *   - the person's share of a day, in characters (AI_FREE_SPEECH_CHARS_PER_DAY) and in money (AI_FREE_SPEECH_USD_PER_DAY,
+ *     so a dear voice cannot use up everybody's day), except for a rank with no daily cap.
+ *
+ * The day is the one at the moment the lock is held, not when the line began to wait for it. A line that runs over
+ * midnight counts on the day it was held; until it ends it also counts toward its provider's cap of the new day (or
+ * month), because the provider's own count (usage_daily) books it on the day it ends.
  *
  * The estimate is the voice's list price per million characters (server/providers/speech.js) in whole nano-USD; a
  * voice with no price is refused. A line's hold becomes its spend when the run answers and goes back when it fails.
@@ -20,6 +25,7 @@ const { speechSourcesOf } = require('./free-tier');
 const LOCK = "SELECT pg_advisory_xact_lock(hashtext('ai.speech-free'))";
 const nano = (usd) => (usd == null ? null : Math.round(Number(usd) * 1e9));
 const nextDay = (t) => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1); };
+const dayBefore = (day) => new Date(Date.parse(`${day}T00:00:00.000Z`) - 86400000).toISOString().slice(0, 10);
 const nextMonth = (t) => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1); };
 const lang = (v) => String((v && v.locale) || '').split('-')[0].toLowerCase();
 const estimateNano = (v, chars) => {
@@ -30,6 +36,7 @@ const estimateNano = (v, chars) => {
 function createFreeSpeech({ db, config, clock = { now: () => Date.now() } }) {
     const sources = speechSourcesOf(config.freeUse);
     const charsPerDay = Math.max(0, Number(config.freeUse && config.freeUse.speechCharsPerDay) || 0);
+    const nanoPerDay = nano(config.freeUse && config.freeUse.speechUsdPerDay);   // null: no share in money
     const enabled = sources.size > 0;
 
     /** What the caps hold now (inside the locked transaction). */
@@ -52,7 +59,7 @@ function createFreeSpeech({ db, config, clock = { now: () => Date.now() } }) {
         if (s.providers.has(key)) return s.providers.get(key);
         const cap = await db.prepare('SELECT daily_usd, monthly_usd FROM provider_spend_caps WHERE provider_key = ?').get(key);
         const used = async (where, arg) => nano((await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS c FROM usage_daily WHERE provider_key = ? AND ${where}`).get(key, arg)).c)
-            + Number((await db.prepare(`SELECT COALESCE(SUM(usd_nano), 0)::bigint AS n FROM speech_free_holds WHERE state = 'held' AND provider_key = ? AND ${where}`).get(key, arg)).n);
+            + Number((await db.prepare(`SELECT COALESCE(SUM(usd_nano), 0)::bigint AS n FROM speech_free_holds WHERE state = 'held' AND provider_key = ? AND (${where} OR day = ?)`).get(key, arg, dayBefore(s.day))).n);
         const out = { cap, today: await used('day = ?', s.day), month: await used('substr(day, 1, 7) = ?', s.month) };
         s.providers.set(key, out);
         return out;
@@ -69,11 +76,11 @@ function createFreeSpeech({ db, config, clock = { now: () => Date.now() } }) {
         return null;
     }
     /** A cheaper voice of the same language that every cap would let through now (it is named, never switched to). */
-    async function cheaperVoice(s, voice, chars) {
+    async function cheaperVoice(s, voice, chars, left = Infinity) {
         const price = voice.price_per_million_chars_usd;
         const same = Object.values(VOICES).filter((v) => v.id !== voice.id && sources.has(v.provider) && v.price_per_million_chars_usd < price
             && (lang(v) === lang(voice) || lang(v) === 'multi')).sort((a, b) => a.price_per_million_chars_usd - b.price_per_million_chars_usd);
-        for (const v of same) if (!(await capPassed(s, v.provider, estimateNano(v, chars)))) return v.id;
+        for (const v of same) { const est = estimateNano(v, chars); if (est <= left && !(await capPassed(s, v.provider, est))) return v.id; }
         return null;
     }
 
@@ -89,13 +96,21 @@ function createFreeSpeech({ db, config, clock = { now: () => Date.now() } }) {
             const chars = Math.max(1, Number(meta.characters) || 0);
             const est = estimateNano(voice, chars);
             if (est == null) throw new AiError(503, 'provider.unavailable', `The voice ${voice.id} has no known price, so it cannot be read for free.`);
-            const at = clock.now();
-            const day = new Date(at).toISOString().slice(0, 10);
             const id = `${runId}:${ids.length + 1}`;
             await db.tx(async () => {
                 await db.prepare(LOCK).get();
+                const at = clock.now();   // inside the lock: a line that waited over midnight is the new day's
+                const day = new Date(at).toISOString().slice(0, 10);
                 if (!unlimited) {
-                    const used = Number((await db.prepare("SELECT COALESCE(SUM(chars), 0)::bigint AS n FROM speech_free_holds WHERE subject = ? AND day = ? AND state IN ('held', 'spent')").get(subject, day)).n);
+                    const mine = await db.prepare("SELECT COALESCE(SUM(chars), 0)::bigint AS n, COALESCE(SUM(usd_nano), 0)::bigint AS usd FROM speech_free_holds WHERE subject = ? AND day = ? AND state IN ('held', 'spent')").get(subject, day);
+                    const used = Number(mine.n), usd = Number(mine.usd);
+                    if (used + chars <= charsPerDay && nanoPerDay != null && usd + est > nanoPerDay) {
+                        const retry = nextDay(at);
+                        const cheaper = await cheaperVoice(await state(day), voice, chars, nanoPerDay - usd);
+                        throw new AiError(402, 'ai.allowance_spent', `Your free cloud voices for today are used. They start again at midnight UTC${cheaper ? '; a plainer voice lasts longer' : ''}.`,
+                            { retry_after_seconds: Math.max(1, Math.ceil((retry - at) / 1000)), explain: { speech_free: { refused: 'share', used_usd: usd / 1e9, usd_per_day: nanoPerDay / 1e9,
+                                retry_at: new Date(retry).toISOString(), ...(cheaper ? { cheaper_voice: cheaper } : {}) } } });
+                    }
                     if (used + chars > charsPerDay) {
                         const retry = nextDay(at);
                         throw new AiError(402, 'ai.allowance_spent', `Your free cloud voice reading for today is used (${used} of ${charsPerDay} characters). It starts again at midnight UTC.`,
