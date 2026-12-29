@@ -53,12 +53,50 @@ async function freeChatModel(registry) {
     return null;
 }
 
-/** The refusal's one sentence with the free model named, or the sentence as it was when there is none to name. */
-async function withFreeModel(registry, code, detail) {
+/** Where a key reads which models answer it now (GET /v1/models?available=1 on the Exchange's API host). */
+const MODELS_URL = 'https://api.openvibe.exchange/v1/models?available=1';
+/** At most this many free ids in one sentence; the list has the rest. */
+const NAMED_MAX = 5;
+
+/**
+ * Every free chat model our own nodes serve that answers right now, as the `<provider>/<model>` id a key calls: the same
+ * reading as GET /v1/models (model-catalog entries, availability `available`), so the sentence and the list agree.
+ */
+async function freeChatModels(registry, env = process.env) {
+    const modelCatalog = require('./model-catalog');
+    return (await modelCatalog.entries({ registry, env }))
+        .filter((x) => ownFree(x.provider) && modelCatalog.kindOf(x.row) === 'chat' && x.entry.availability === 'available')
+        .map((x) => `${x.provider.key}/${x.row.model_key}`);
+}
+
+/**
+ * 12-28: an Exchange key asked for a model that costs something while paying from Balance is closed (billing.unavailable).
+ * One plain sentence: payments are closed, the free models this key may call right now (its own model list still decides;
+ * read live, never a fixed name) and where the list is. `allowed` is the key's model list ([] allows every model).
+ */
+async function paymentsClosedSentence(registry, allowed = [], env = process.env) {
+    const live = await freeChatModels(registry, env).catch(() => null);
+    // The live list could not be read: name none and never say none works, the list has them.
+    if (!live) return `Payments are closed for now, so this key can only use the free models right now (the list: ${MODELS_URL}).`;
+    const free = live.filter((id) => !allowed.length || allowed.includes(id));
+    const shown = free.slice(0, NAMED_MAX).join(', ') + (free.length > NAMED_MAX ? ` and ${free.length - NAMED_MAX} more` : '');
+    return free.length
+        ? `Payments are closed for now, so this key can only use the free models right now: ${shown} (the list: ${MODELS_URL}).`
+        : `Payments are closed for now, and no free model works with this key right now (the list: ${MODELS_URL}).`;
+}
+
+/**
+ * The refusal's one sentence with the free model named, or the sentence as it was when there is none to name. For an
+ * Exchange key's run (`key: { models }`) refused because the token service refuses AI the Billing scopes
+ * (`paymentsClosed`, credits.js tokenRefused) it says payments are closed and lists the free models; a Billing that is
+ * slow, unreachable or answers 5xx is not "closed" and keeps its own sentence.
+ */
+async function withFreeModel(registry, code, detail, { key = null, paymentsClosed = false, env = process.env } = {}) {
     if (!NAMES_FREE_MODEL.has(code)) return detail;
+    if (key && paymentsClosed && code === 'billing.unavailable') return paymentsClosedSentence(registry, Array.isArray(key.models) ? key.models : [], env);
     const free = await freeChatModel(registry).catch(() => null);
     if (!free) return detail;
     return `${String(detail || 'Your Balance cannot pay for this').replace(/[\s.;:]+$/, '')}; ${free} is free for everyone, so use that model instead.`;
 }
 
-module.exports = { BALANCE_CANNOT_PAY, FREE_WAIT_MS, FREE_RETRY_AFTER_S, FREE_BUSY, ownFree, freeChatOffer, freeChatModel, withFreeModel };
+module.exports = { BALANCE_CANNOT_PAY, FREE_WAIT_MS, FREE_RETRY_AFTER_S, FREE_BUSY, MODELS_URL, ownFree, freeChatOffer, freeChatModel, freeChatModels, paymentsClosedSentence, withFreeModel };

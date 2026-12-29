@@ -33,7 +33,7 @@ const { AiError, providerSecret, sha256 } = require('../util');
 const { retryable, sleep, ProviderError, schemaInstruction, insufficientBalance } = require('./common');
 const { classifyFailure, reasonForClass, circuitStatus, offerStatus, pausedUntil, datedLimit, whenOf, iso } = require('./failure');
 const { createOwnerNotifier } = require('./owner-notify');
-const { sourcesOf, ceilingOf, allowsProvider, allowsCommunity } = require('../free-tier');
+const { sourcesFor, ceilingOf, allowsProvider, allowsCommunity } = require('../free-tier');
 const { isRoutingExcludedModel } = require('./pool-providers');
 const { createStubProvider } = require('./stub');
 const { FREE_BUSY, FREE_WAIT_MS, FREE_RETRY_AFTER_S } = require('./free-chat');
@@ -2613,7 +2613,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // token (their Balance) or their own key is not capped this way. A person's own price ceiling still
         // applies to the network fallback as before.
         const freeCeiling = ctx.freeUse ? ceilingOf(config.freeUse) : null;
-        const freeSources = ctx.freeUse ? sourcesOf(config.freeUse) : null;
+        // A held free speech call (ctx.speechHeld, server/speech-free.js) may also use the voices' own providers.
+        const freeSources = ctx.freeUse ? sourcesFor(config.freeUse, operation, ctx) : null;
         const ceiling = freeCeiling != null ? freeCeiling : prefs.price_ceiling_usd_per_mtok;
         let freeCeilingSkipped = false;   // every capable offer was dearer than the free ceiling
         let freeProviderSkipped = false;  // every capable offer came from a source the free tier may not use
@@ -3365,7 +3366,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     : modelMaxBase;
                 const attemptMeta = { provider: p ? p.key : null, model, maxTokens: modelMax, paid: !isFreeProvider(p), retail: modelCatalog.retailRate(attemptRow, p),
                     // A person's locked margin (Billing's price book) charges the lower one: the Balance session asks for it.
-                    retailFor: (maxMarkup) => modelCatalog.retailRate(attemptRow, p, { maxMarkup }) };
+                    retailFor: (maxMarkup) => modelCatalog.retailRate(attemptRow, p, { maxMarkup }),
+                    // A speech line's length, so a hold on its characters is taken before the call (server/speech-free.js).
+                    ...(operation === 'speak' ? { characters: String(req.text || '').length } : {}) };
                 const routed = typeof ctx.onRoute === 'function' ? await ctx.onRoute(attemptFacts, attemptMeta) : null;
                 if (routed && routed.skip) {
                     statFor(c.provider).skipped++;

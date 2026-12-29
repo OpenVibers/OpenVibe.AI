@@ -8,8 +8,10 @@
  *   - a provider cap (provider_spend_caps, migration 0072) skips ONE provider over its day/month amount, counted
  *     from usage_daily for that provider (owner-config capHit). Two providers that send the same key charge the
  *     same key, yet a cap on one never skips the other. It is checked only where the router chooses among offers
- *     (providers/index.js applyOwner): a run pinned to one exact offer skips it, and every speech run is pinned to
- *     its voice's offer (workflows/engine.js speakStep). What such a run spends is still counted toward the cap.
+ *     (providers/index.js applyOwner), and before each free speech line (a person's line without their own key; it is
+ *     held there with the lines still running, server/speech-free.js). Any other run pinned to one exact offer skips it,
+ *     and every speech run is pinned to its voice's offer (workflows/engine.js speakStep): a line a service, an app or a
+ *     Balance pays for is not stopped by it. What such a run spends is still counted toward the cap.
  *   - a Setup cap per step (task_kind_caps; server/setup/caps.js) is checked on the route a run resolves to, and
  *     counts that route's whole task kind this month (setup/caps kindSpend): runs recorded under any route of the kind
  *     plus runs recorded under any key that ever was a direct alias of one, in any route version. One count per kind.
@@ -174,12 +176,15 @@ function capCoverage({ providers = [], providerCaps = [], providerSpend = {}, cr
             const rows = members.sort((a, b) => byText(a.p.key, b.p.key)).map(({ p, row }) => {
                 const out = { provider: p.key, display_name: p.display_name || p.key, class: row.class, availability: row.availability, vendor: vendorOf(p.base_url), cap: row.cap, ...(row.why ? { why: row.why } : {}) };
                 if (!row.cap) return out;
-                // The router reads this cap only while it chooses among offers (applyOwner); a run pinned to one exact
-                // offer, which every speech run is, never meets it.
+                // The router reads this cap while it chooses among offers (applyOwner), and free speech before each line
+                // (server/speech-free.js); any other run pinned to one exact offer, as a paid speech run is, never meets it.
                 out.exact_runs_held = false;
                 const voices = VOICES_BY_PROVIDER.get(p.key) || 0;
+                if (voices) out.free_speech_held = true;
                 gaps.push({ kind: 'exact_runs_not_held', provider: p.key, voices,
-                    text: `The cap on ${p.key} is checked only when the router chooses among offers: a run pinned to one exact offer of ${p.key}${voices ? `, as every speech run in one of its ${voices} voices is,` : ', such as a request that names its model,'} is never stopped by it, though what it spends still counts toward it.` });
+                    text: voices
+                        ? `The cap on ${p.key} is checked when the router chooses among offers and before each free speech line (a person's line without their own key): any other run pinned to one exact offer of ${p.key}, as a speech run in one of its ${voices} voices that a service, an app or a Balance pays for is, is never stopped by it, though what it spends still counts toward it.`
+                        : `The cap on ${p.key} is checked only when the router chooses among offers: a run pinned to one exact offer of ${p.key}, such as a request that names its model, is never stopped by it, though what it spends still counts toward it.` });
                 const s = providerSpend ? providerSpend[p.key] : null;
                 if (!s) {
                     failed(`provider_spend:${p.key}`, `What ${p.key} spent could not be read, so whether its cap is reached is unknown.`);

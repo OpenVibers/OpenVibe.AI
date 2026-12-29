@@ -616,10 +616,13 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         if (!text.trim()) throw new AiError(422, 'input.invalid', 'speech needs text');
         const format = input.response_format || 'mp3';
         const speed = input.speed == null ? 1 : Number(input.speed);
+        // How a Gemini voice reads it (plain unless asked; server/providers/speech.js), a stand-in Gemini voice too.
+        // The style is part of the run's input, so a line in another style is another line (its own hash and key).
+        const style = input.style || 'plain';
         const exact = { id: `voice:${voice}`, offers: [{ provider: entry.provider, model: voice }] };
-        const req = { voice, text, format, speed, model: voice, timeoutMs: route.timeout_ms || 60000 };
+        const req = { voice, text, format, speed, style, model: voice, timeoutMs: route.timeout_ms || 60000 };
         const base = { ...ctx, ...selectionCtx(selection), routeKey: route.key, routeVersion: route.version,
-            promptHash: sha256({ v: voice, t: text, f: format, s: speed }) };
+            promptHash: sha256({ v: voice, t: text, f: format, s: speed, y: style }) };
         let exec;
         try {
             exec = await pool.execute(route, 'speak', req, { ...base, exact: ctx.exact || exact });

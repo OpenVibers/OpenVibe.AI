@@ -20,7 +20,8 @@
  * price-book off-peak window. The scheduler holds an item until such a route exists.
  *
  * The settle check: the run settles only if the route it really used costs at most what the customer was
- * charged. If it does not, the settle is refused and the item keeps waiting; nothing is charged.
+ * charged. If it does not, the settle is refused and nothing is charged; the answer that run gave is the
+ * item's all the same, and the prompt is never run a second time.
  *
  * The owner's loss budget (ai.batches.loss_budget_usd_per_day): when it is above zero, an item that reaches
  * its deadline may run on ordinary capacity, and the network absorbs the difference, up to that budget per
@@ -37,6 +38,7 @@ const { retailRate } = require('../providers/model-catalog');
 const { toCard } = require('./batcher');
 const { batchCapacity, chargeOf, meetsDeadline, totalCost, routeReason } = require('./capacity');
 const { retailChargeNano } = require('../credits');
+const { NOT_ERASED, erasedItem, forgetRun } = require('./erased');
 
 const DEFAULT_MAX_ITEMS = 1000;
 const EXPIRED_REASON = 'No low-cost capacity came free before your deadline. You were not charged.';
@@ -360,7 +362,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
 
     /** Give the claim back, so another worker (or this one, later) may take the item. */
     async function release(item, status = 'waiting', waitingReason = null) {
-        await db.prepare('UPDATE batch_items SET status = ?, waiting_reason = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?')
+        await db.prepare(`UPDATE batch_items SET status = ?, waiting_reason = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ? AND ${NOT_ERASED}`)
             .run(status, waitingReason == null ? null : String(waitingReason).slice(0, 300), iso(), item.batch_id, item.idx);
     }
 
@@ -401,7 +403,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
 
     /**
      * The settle check: the run settles only if the route it really used costs at most what the customer
-     * was charged. A route that costs more is refused, and the item keeps waiting.
+     * was charged. A route that costs more is refused: nothing is charged, and the item keeps the answer (settleItem).
      */
     function settleCheck({ item, route, charge, batch }) {
         return async ({ usage, retailBase, provider, model }) => {
@@ -428,9 +430,16 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 return { ok: true, charged: String(charged), absorbed: String(absorbed), real: String(real) };
             }
             // The route cost more than the customer paid: the settle is refused, the item is marked, and
-            // it waits for a route it can afford. Nothing is charged.
-            await db.prepare("UPDATE batch_items SET error_code = 'batch.cost_exceeded', error_detail = ?, absorbed_nano_usd = 0, updated_at = ? WHERE batch_id = ? AND idx = ?")
-                .run('the route cost more than the customer was charged', iso(), item.batch_id, item.idx);
+            // the item keeps the answer the run gave (settleItem). Nothing is charged, so the network paid the
+            // whole route: that is what it absorbed, and it counts against the day's loss budget. Otherwise the
+            // budget never falls, and every later item at its deadline runs on ordinary capacity for nothing.
+            const marked = await db.prepare(`UPDATE batch_items SET error_code = 'batch.cost_exceeded', error_detail = ?, absorbed_nano_usd = ?, updated_at = ?
+                WHERE batch_id = ? AND idx = ? AND error_code IS DISTINCT FROM 'batch.cost_exceeded' RETURNING idx`)
+                .get('the route cost more than the customer was charged', String(real), iso(), item.batch_id, item.idx);
+            if (marked) {
+                await db.prepare('UPDATE batches SET ran_on_regular_capacity = ran_on_regular_capacity OR ?, absorbed_nano_usd = absorbed_nano_usd + ?, updated_at = ? WHERE id = ?')
+                    .run(!route, String(real), iso(), batch.id);
+            }
             return { ok: false, reason: 'the route cost more than the customer was charged', charged: String(charged), real: String(real) };
         };
     }
@@ -469,9 +478,14 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 charge,
                 servicePaid: principal.kind === 'service',
             });
-            await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, route_provider = ?, route_model = ?, route_reason = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ?
-                WHERE batch_id = ? AND idx = ? AND status = 'running'`)
+            const kept = await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, route_provider = ?, route_model = ?, route_reason = ?, claimed_until = NULL, claimed_by = NULL, updated_at = ?
+                WHERE batch_id = ? AND idx = ? AND status = 'running' AND ${NOT_ERASED}`)
                 .run(queued.runId || null, route.provider, route.model, reason, iso(), batch.id, item.idx);
+            // The account was deleted while the run was made: the provider is given nothing, and nothing is kept.
+            if (!kept.changes && await erasedItem(db, batch.id, item.idx)) {
+                await forgetRun({ db, runs, log }, queued.runId);
+                return { ok: false, code: 'batch.cancelled', gone: true };
+            }
             return { ok: true };
         } catch (err) {
             log.warn('[batch] an item could not be queued for the provider\'s batch API: ' + String((err && err.message) || err));
@@ -527,11 +541,16 @@ function createBatchService({ db, runs, registry = null, community = null, price
         // its route, so a cancel tells the truth and no later pass starts the same prompt again. The claim
         // stays while this worker waits; if this worker dies, the claim expires and the next pass checks the run.
         const runId = created && created.run && created.run.id;
-        await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, run_check = true, capacity = ?, route_provider = ?, route_model = ?, route_reason = ?, updated_at = ?
-            WHERE batch_id = ? AND idx = ? AND status = 'running'`)
+        const kept = await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, run_check = true, capacity = ?, route_provider = ?, route_model = ?, route_reason = ?, updated_at = ?
+            WHERE batch_id = ? AND idx = ? AND status = 'running' AND ${NOT_ERASED}`)
             .run(runId || null, regular ? 'regular' : (route ? route.source : 'low-cost'),
                 route ? route.provider : null, route ? route.model : null,
                 regular ? 'the deadline passed and the owner\'s loss budget covered ordinary capacity' : reason, iso(), batch.id, item.idx);
+        // The account was deleted while the run was made: the run is stopped and forgotten, and nothing is kept for them.
+        if (!kept.changes && await erasedItem(db, batch.id, item.idx)) {
+            await forgetRun({ db, runs, log }, runId);
+            return { ok: false, gone: true };
+        }
         const run = await runs.wait(created, waitMs);
         return settleItem(batch, item, run, runId);
     }
@@ -543,8 +562,8 @@ function createBatchService({ db, runs, registry = null, community = null, price
      */
     async function settleItem(batch, item, run, runId) {
         // Only the item that still waits on this very run is written: one a cancel or another worker already
-        // closed keeps what it says.
-        const where = "WHERE batch_id = ? AND idx = ? AND run_id = ? AND status = 'running'";
+        // closed keeps what it says, and an item whose account was deleted is never written again.
+        const where = `WHERE batch_id = ? AND idx = ? AND run_id = ? AND status = 'running' AND ${NOT_ERASED}`;
         if (run && run.status && !runs.TERMINAL.has(run.status)) {
             await db.prepare(`UPDATE batch_items SET claimed_until = NULL, claimed_by = NULL, updated_at = ? ${where}`)
                 .run(iso(), batch.id, item.idx, runId);
@@ -573,15 +592,13 @@ function createBatchService({ db, runs, registry = null, community = null, price
                     iso(), batch.id, item.idx, runId);
             return { ok: false, code };
         }
-        // The settle may have been refused (the route cost more than the customer paid): the item waits
-        // again and the customer is charged nothing.
+        // The settle may have been refused (the route cost more than the customer paid): the hold was released
+        // and nothing was charged. The run answered all the same, so the item is finished with that answer and
+        // charged nothing, as a re-routed item is (batcher writeRunOnto). It never waits again: the next pass
+        // would run the same prompt a second time and pay the provider twice.
         const marked = await db.prepare('SELECT error_code FROM batch_items WHERE batch_id = ? AND idx = ?').get(batch.id, item.idx);
-        if (marked && marked.error_code === 'batch.cost_exceeded') {
-            await db.prepare(`UPDATE batch_items SET status = 'waiting', run_check = false, claimed_until = NULL, claimed_by = NULL, updated_at = ? ${where}`)
-                .run(iso(), batch.id, item.idx, runId);
-            return { ok: false, code: 'batch.cost_exceeded' };
-        }
-        await db.prepare(`UPDATE batch_items SET status = 'succeeded', run_check = false, answer = ?,
+        const refused = Boolean(marked && marked.error_code === 'batch.cost_exceeded');
+        await db.prepare(`UPDATE batch_items SET status = 'succeeded', run_check = false, answer = ?,${refused ? ' charged_nano_usd = 0,' : ''}
             waiting_reason = NULL, claimed_until = NULL, claimed_by = NULL, updated_at = ? ${where}`)
             .run(textOf(run), iso(), batch.id, item.idx, runId);
         return { ok: true, run };
@@ -621,6 +638,33 @@ function createBatchService({ db, runs, registry = null, community = null, price
         return { batch: item.batch_id, item: item.idx, checked: res.ok ? 'succeeded' : (res.waiting || res.code === 'batch.cost_exceeded' ? 'waiting' : 'failed') };
     }
 
+    /**
+     * A waiting item that already has a run the settle check refused (an earlier release let it wait again): when
+     * that run succeeded, the item is taken back to that run and written from it as settleItem writes it
+     * (succeeded, that answer, charged nothing). A run that did not succeed answered nothing, so the item goes on
+     * as before (null). A run that cannot be read now leaves the item waiting under no claim, and it is never
+     * sent again on a failed lookup. → the pass's result, or null to go on.
+     */
+    async function answeredBefore(batch, item) {
+        let run;
+        try {
+            run = await runs.get(item.run_id);
+        } catch (err) {
+            log.warn('[batch] the run of a refused item could not be read; it is checked again on the next pass: ' + String((err && err.message) || err));
+            await db.prepare('UPDATE batch_items SET claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ? AND claimed_by = ?')
+                .run(iso(), batch.id, item.idx, who);
+            return { batch: batch.id, item: item.idx, checked: 'error' };
+        }
+        if (!run || run.status !== 'succeeded') return null;
+        const taken = await db.prepare(`UPDATE batch_items SET status = 'running', updated_at = ?
+            WHERE batch_id = ? AND idx = ? AND run_id = ? AND status = 'waiting' AND error_code = 'batch.cost_exceeded' AND claimed_by = ? RETURNING idx`)
+            .get(iso(), batch.id, item.idx, String(item.run_id), who);
+        if (!taken) return { batch: batch.id, item: item.idx, gone: true };
+        const res = await settleItem(batch, item, run, String(item.run_id));
+        await finishBatch(batch);
+        return { batch: batch.id, item: item.idx, answered: res.ok };
+    }
+
     /** The item ran on a route that cost more than the charge: it is refused, and the item waits again. */
     async function refuseRoute(item, reason) {
         await db.prepare(`UPDATE batch_items SET status = 'waiting', error_code = 'batch.cost_exceeded', error_detail = ?,
@@ -631,7 +675,7 @@ function createBatchService({ db, runs, registry = null, community = null, price
     /** The item reached its deadline with no low-cost capacity: it expires, and it is never charged. */
     async function expireItem(batch, item) {
         await db.prepare(`UPDATE batch_items SET status = 'expired', reason = ?, charged_nano_usd = 0,
-            claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?`)
+            claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ? AND ${NOT_ERASED}`)
             .run(EXPIRED_REASON, iso(), item.batch_id, item.idx);
         await db.prepare(`UPDATE batches SET status = CASE WHEN status IN ('queued', 'running') THEN 'expired' ELSE status END, updated_at = ? WHERE id = ?`)
             .run(iso(), batch.id);
@@ -665,6 +709,12 @@ function createBatchService({ db, runs, registry = null, community = null, price
                 await batcher.writeRunOnto({ batchId: item.batch_id, idx: item.idx, runId: item.run_id, detail: item.error_detail });
                 await finishBatch(batch);
                 return { batch: batch.id, item: item.idx, rerouted: true };
+            }
+            // An item an earlier release put back to waiting after its run answered on a route that cost more than
+            // the customer paid: that run is its answer. It is written from that run now, never run a second time.
+            if (item.run_id && item.status === 'waiting' && item.error_code === 'batch.cost_exceeded') {
+                const answered = await answeredBefore(batch, item);
+                if (answered) return answered;
             }
             const model = await resolveModel(batch, item);
             const charge = model ? chargeOf(model) : null;

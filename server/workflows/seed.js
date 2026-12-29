@@ -279,7 +279,7 @@ async function seed({ registry, quotas, config, env = process.env, db }) {
                 metadata: { configured_by: 'AI_SPEECH_SEED', unit: 'characters', price_per_million_chars_usd: v.price_per_million_chars_usd,
                     cloud_voice: v.voice || v.voiceId || null, cloud_engine: v.engine || googleTierOf(v.voice),
                     ...(v.voice && /Journey/i.test(v.voice) ? { pricing_note: 'Journey has no row on the current pricing page; priced at the Neural2 SKU until Google publishes one.' } : {}),
-                    ...(v.provider === 'gemini-tts' ? { style: v.style, pricing_note: 'Free on the Gemini free tier; the paid price is estimated from Gemini 2.5 Flash TTS ($10 per million audio tokens, about $16 per million characters).' } : {}) },
+                    ...(v.provider === 'gemini-tts' ? { style: v.style, pricing_note: 'Free on the Gemini free tier; the paid price is estimated from Gemini 2.5 Flash TTS ($10 per million audio tokens, about $16 per million characters). The plain reading adds a style direction of about 25 input tokens a line ($0.50 per million on Gemini 3.8 TTS), within this estimate; the characters counted are the line\'s only.' } : {}) },
             };
             if (!prev || !poolSeed.sameModel(prev, input)) await poolSeed.writeModelIfMatch(registry, input, prev, { actor: 'seed' });
         }
