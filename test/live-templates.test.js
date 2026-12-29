@@ -577,6 +577,24 @@ t.test('live.clip.title uses only a complete wire object and preserves complete,
         [wire('I need more context please.'), null],
         [wire('Please provide more context, thanks!'), null],
         [wire("There's not enough information — please"), null],
+        // Review of 76e69962: a stop mark before the polite tail is still the missing-context refusal.
+        [wire('I need more context. Thanks!'), null],
+        [wire('I need more context. Please.'), null],
+        [wire('There is not enough context. Thanks!'), null],
+        [wire('Please provide more context. Thanks!'), null],
+        [wire('I need more context。 Thanks!'), null],
+        [wire('I need more context… please'), null],
+        [wire('I need more context... thank you.'), null],
+        [wire('I need more context! Thanks'), null],
+        [wire('We need more details？ Please'), null],
+        [wire('I need more context.Thanks'), null],
+        [wire('I Need More Context. Thanks, Chat!'), 'I Need More Context. Thanks, Chat!'],
+        // A kept title is at most 80 characters; a longer field is refused before the (quadratic) quote/stop stripping.
+        [wire('Cat falls off ' + 'x'.repeat(400)), null],
+        [wire('“'.repeat(300) + 'Cat falls off desk' + '”'.repeat(300)), null],
+        [wire('Cat falls off ' + '.'.repeat(200000) + 'x'), null],
+        [wire('Cat falls off ' + '!'.repeat(200000) + 'x'), null],
+        [wire('Cat falls off desk ' + ' '.repeat(5000)), 'Cat falls off desk'],
         [wire("I'll have to decline to answer"), null],
         [wire("I Won't Be Able To Stop Laughing"), "I Won't Be Able To Stop Laughing"],
         [wire("I Must Decline The Last Slice"), "I Must Decline The Last Slice"],
@@ -603,7 +621,10 @@ t.test('live.clip.title uses only a complete wire object and preserves complete,
     for (const [text, expected, json, isSynthetic = false] of cases) {
         result = { text, ...(json ? { json } : {}) };
         synthetic = isSynthetic;
-        assert.deepStrictEqual(direct({ ...result, synthetic }), expected === null ? null : { title: expected }, JSON.stringify(result));
+        const started = Date.now();
+        assert.deepStrictEqual(direct({ ...result, synthetic }), expected === null ? null : { title: expected }, JSON.stringify(result).slice(0, 200));
+        // 200k stop marks took tens of seconds while the stripping was quadratic; bounded it is milliseconds.
+        assert.ok(Date.now() - started < 2000, 'bounded parse: ' + JSON.stringify(result).slice(0, 80));
         const pending = engine.execute(workflow, {}, { draft: 'Original human draft', context: 'The cat is on a desk.' }, {});
         if (expected === null) await assert.rejects(pending, { code: 'output.empty' }, JSON.stringify(result));
         else assert.deepStrictEqual((await pending).output, { title: expected });

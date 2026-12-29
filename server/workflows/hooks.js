@@ -547,13 +547,18 @@ function clipTitleAnswer(r) {
     if (!Object.hasOwn(j, 'title')) return null;
 
     // The prompt asks for no enclosing quotes or trailing full stop. Keep expressive ? and ! in the title.
-    const withoutStop = (s) => s.trim().replace(/[.…。．｡۔।॥።։။]+$/u, '').trimEnd();
+    const stops = '.…。．｡۔।॥።։။';
+    const withoutStop = (s) => s.trim().replace(new RegExp('[' + stops + ']+$', 'u'), '').trimEnd();
     const quotes = {
         '"': '"', "'": "'", '\x60': '\x60', '“': '”', '‘': '’', '«': '»', '‹': '›',
         '»': '«', '›': '‹',
         '„': '“', '‚': '‘', '「': '」', '『': '』', '《': '》', '〈': '〉', '〝': '〞', '＂': '＂', '＇': '＇',
     };
-    let text = withoutStop(j.title.replace(/\s+/g, ' '));
+    // A kept title is at most 80 characters; the quote and stop stripping below is quadratic in the length, and a
+    // provider body may be megabytes. Anything this long is not a 3-8 word title.
+    const collapsed = j.title.replace(/\s+/g, ' ').trim();
+    if (collapsed.length > 400) return null;
+    let text = withoutStop(collapsed);
     while (text.length >= 2 && quotes[text[0]] === text.at(-1)) text = withoutStop(text.slice(1, -1));
 
     // Refuse task-directed boilerplate, not first-person titles. Punctuation after "I can't answer" alone
@@ -568,8 +573,8 @@ function clipTitleAnswer(r) {
     // "Please provide more context". Only a bare statement or one that ends in a help-style action counts.
     const need = String.raw`(?:(?:some|a bit|a little bit|a little|a few|a couple of|a lot|much) (?:of )?)?(?:more|additional|further|extra)`;
     const stuff = String.raw`(?:context|information|details)`;
-    // A polite tail ("I need more context, please") is still the bare statement.
-    const toDo = String.raw`(?:(?:\s*[,;:—–-]?\s*(?:please|thanks|thank you))?$| to (?:help|assist|answer|generate|provide|create|write|suggest|craft|title|work with|proceed|determine)\b)`;
+    // A polite tail ("I need more context, please", "… context. Thanks!", "… context。 Please") is still the bare statement.
+    const toDo = String.raw`(?:(?:[\s,;:—–${stops}!?！？-]*(?:please|thanks|thank you))?$| to (?:help|assist|answer|generate|provide|create|write|suggest|craft|title|work with|proceed|determine)\b)`;
     const noContext = new RegExp('^(?:'
         + String.raw`(?:i|we) (?:(?:don't|do not) have (?:enough|any|the necessary)|(?:need|require) ` + need + ')'
         + String.raw`|(?:(?:there(?:'s| is| are)|(?:it|that|this)(?:'s| is)) )?(?:not (?:enough|sufficient)|insufficient|too little|no (?:further|additional|more)|no)`
