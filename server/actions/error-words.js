@@ -6,6 +6,7 @@ const LATER = { words: 'The payment is unavailable right now.', next: 'Try again
 const HERE = {
     // The advice run outlasted the wait: its use stays counted (a retry is refused), so the next step is to look, not retry.
     'advisor.timeout': { words: 'The helper model is still working on its advice.', next: 'Open the task to check its details.', action: 'open' },
+    'ai.speech_cap_reached': { words: 'Cloud voices have used what OpenVibe spends on them for now.', next: 'Try again later, or let your device read.', action: 'retry_later' },
     'billing.physical_cap': { words: 'This work would cost more than its limit allows.', next: 'Ask for less, or raise the limit.', action: 'open' },
     'billing.physical_disabled': LATER,
     'billing.physical_rate_unavailable': LATER,

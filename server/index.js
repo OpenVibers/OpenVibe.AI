@@ -282,7 +282,7 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     // A run cancelled before it was sent closes its customer batch item at once, uncharged.
     batchRef.runCancelled = (runId) => batches.closeCancelledRuns(runId);
     // The Events consumer side: a signed bench.rating.changed webhook, subscribed at boot (server/bench/events.js).
-    const accountData = accountDataLib.create({ db, log, memory, config });
+    const accountData = accountDataLib.create({ db, log, memory, runs, config });
     const accountSend = env.OV_OAUTH_CLIENT_SECRET ? createNetworkSender({
         networkInternalUrl: config.networkInternalUrl, clientId: config.console.clientId,
         clientSecret: env.OV_OAUTH_CLIENT_SECRET, fetch: fetchImpl,

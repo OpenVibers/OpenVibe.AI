@@ -136,14 +136,16 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
 
     // ── Spend caps per kind of work (12-13: images) ─────────────
     // What OpenVibe's own money may spend on one kind a day / a month (kind_spend_caps, migration 0104), beside the per-
-    // provider caps. Only the image kind is read by the router today: over it, OpenVibe's own pictures use free models
-    // only. A run a person pays for with their own Vibes (runs.options person_pays) is never counted. The flag is read as
-    // JSON: a run with history off has its options rewritten by Postgres (runs.js), which writes `"person_pays": true`.
+    // provider caps. The router reads the image kind: over it, OpenVibe's own pictures use free models only. The speech
+    // kind holds free speech before each call (server/speech-free.js). A run a person pays for with their own Vibes
+    // (runs.options person_pays) is never counted. The flag is read as JSON: a run with history off has its options
+    // rewritten by Postgres (runs.js), which writes `"person_pays": true`.
     async function getKindCaps() {
         return await db.prepare('SELECT kind, daily_usd, monthly_usd, updated_by, updated_at FROM kind_spend_caps ORDER BY kind').all().catch(() => []);
     }
     async function setKindCap(input, { actor = 'system', trace = null } = {}) {
-        const k = kind((input || {}).kind);
+        // `speech` here is reading aloud (free speech, server/speech-free.js), not the transcription kind it names elsewhere.
+        const k = String((input || {}).kind || '').trim().toLowerCase() === 'speech' ? 'speech' : kind((input || {}).kind);
         const daily = usd(input.daily_usd);
         const monthly = usd(input.monthly_usd);
         if (!usdOk(daily) || !usdOk(monthly)) throw new AiError(422, 'ai.invalid', 'spend caps are dollar amounts between 0 and 1e9');

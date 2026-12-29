@@ -18,6 +18,12 @@
 
 /** The sources a free run may use when AI_FREE_PROVIDERS is unset (the design's three funding sources). */
 const DEFAULT_PROVIDERS = ['deepseek', 'local', 'community'];
+/**
+ * Free speech (12-28): the cloud voices' own providers, on the network's Google and Amazon accounts, when
+ * AI_FREE_SPEECH_PROVIDERS is unset. Only the speech operation ever adds them, and only for a run whose every line
+ * is held by server/speech-free.js before the call (ctx.speechHeld); never text, pictures or transcription.
+ */
+const DEFAULT_SPEECH_PROVIDERS = ['google-tts', 'gemini-tts', 'polly'];
 
 const isLocal = (provider) => Boolean(provider) && (provider.kind === 'whisper' || Boolean(provider.metadata && provider.metadata.local));
 
@@ -25,6 +31,20 @@ const isLocal = (provider) => Boolean(provider) && (provider.kind === 'whisper' 
 function sourcesOf(freeUse) {
     const list = freeUse && Array.isArray(freeUse.providers) ? freeUse.providers : DEFAULT_PROVIDERS;
     return new Set(list.map((s) => String(s).trim().toLowerCase()).filter(Boolean));
+}
+
+/** The configured free speech sources, lowercased (an empty Set when free speech is off). */
+function speechSourcesOf(freeUse) {
+    const list = freeUse && Array.isArray(freeUse.speechProviders) ? freeUse.speechProviders : DEFAULT_SPEECH_PROVIDERS;
+    return new Set(list.map((s) => String(s).trim().toLowerCase()).filter(Boolean));
+}
+
+/** The sources one free attempt may use: the speech sources join only a held speech call. */
+function sourcesFor(freeUse, operation, ctx = {}) {
+    const sources = sourcesOf(freeUse);
+    if (operation !== 'speak' || !ctx.speechHeld) return sources;
+    for (const s of speechSourcesOf(freeUse)) sources.add(s);
+    return sources;
 }
 
 /** The output price ceiling in USD per 1M tokens, or null when the config names no usable number. */
@@ -60,4 +80,4 @@ function allowsOffer({ providerKey, providerRecord = null, outputPrice = null },
     return !(Number(outputPrice) > ceiling);
 }
 
-module.exports = { DEFAULT_PROVIDERS, isLocal, sourcesOf, ceilingOf, allowsProvider, allowsCommunity, allowsOffer };
+module.exports = { DEFAULT_PROVIDERS, DEFAULT_SPEECH_PROVIDERS, isLocal, sourcesOf, speechSourcesOf, sourcesFor, ceilingOf, allowsProvider, allowsCommunity, allowsOffer };

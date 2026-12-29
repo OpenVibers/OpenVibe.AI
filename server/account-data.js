@@ -10,10 +10,14 @@
  * - their runs: the workflows AI ran for them (runs.on_behalf_of is their SubjectRef) and the requests, citations and
  *   private cache entries under them. Those are the person's own content, so they go with the account (ADR-033);
  * - the free-allowance usage the allowance ledger counts (server/free-allowance.js) and the usage counters: kept,
- *   because the allowance and the spend must still reconcile across their period;
+ *   because the allowance and the spend must still reconcile across their period; their free speech lines
+ *   (server/speech-free.js) are exported, and kept with no subject as the network's spend under its caps;
  * - their quota (their own limit) and the marker of what was last pushed to their modules: settings, they go;
  * - what runs as them in the background (search monitors and Find feeds, search batches, lists and research runs) and
  *   the Exchange webhooks those report to: their own work, exported and erased, so nothing is searched or sent as them;
+ * - their batches: exported, and the rows kept for the loss budget; every prompt and answer is cleared, what still waits
+ *   is cancelled (and let go in this process's memory), an answer that comes back later is never written onto them,
+ *   and what the provider charged for it is still kept (server/batch/erased.js);
  * - a private GPU rent (own_endpoints): exported; on deletion it is stopped and its subject erased (0130 lets it be
  *   NULL), and the row stays for Billing to settle the seconds it ran;
  * - the route, template and workflow catalogues: the service's own, with created_by as the staff member's audit trail,
@@ -23,6 +27,7 @@
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
 const { removeOrphanFrames } = require('./video-analysis/store');
+const { eraseBatches } = require('./batch/erased');
 
 const ledger = 'money records: the ledger must still balance and reconcile, and the books are kept as the billing policy requires';
 
@@ -106,6 +111,10 @@ const TABLES = [
         columns: ['id', 'status', 'source', 'catalog_key', 'display_name', 'weights_repo', 'weights_file', 'lora_repo', 'lora_file',
             'idle_minutes', 'max_runtime_minutes', 'marketplace', 'price_per_hour', 'charged_nano', 'created_at', 'ready_at', 'stopped_at'],
         erase: { keep: 'the GPU rent and its Billing hold are money records; extraErase anonymizes them and stops the rent so Billing can settle' } },
+    // Free speech (12-28, server/speech-free.js): each line read aloud for them, its characters and its estimate. The
+    // network's own spend under its speech and provider caps, so on deletion the rows stay with no subject.
+    { table: 'speech_free_holds', subject: 'subject', file: 'free-speech.json', columns: ['voice', 'day', 'chars', 'state', 'created_at'], order: 'created_at',
+        erase: { keep: 'the network\'s spend under its speech and provider caps; extraErase removes the subject' } },
     // The person's own quota (server/quota.js): a limit that only means something while the account lives.
     { table: 'quotas', subject: 'scope_id', value: (usr) => `user:${usr}`, file: null },
     // What the person used, counted against their allowance: the spend ledger, kept.
@@ -118,12 +127,14 @@ const TABLES = [
     // is one): their saved Exchange presets, their deep dives and their video analyses. Their own content, like the
     // runs, so it is exported and goes with the account (ADR-033).
     { table: 'ai_presets', subject: 'owner_id', file: 'exchange-presets.json', columns: ['name', 'policy', 'created_at', 'updated_at'], order: 'name', erase: 'delete' },
-    // Their batches are exported too, but kept: the owner's daily loss budget is the sum of what the network absorbed
-    // on batch_items (server/batch/service.js), which go with the batch (ON DELETE CASCADE), so a deletion would let
-    // the network absorb more than the budget that day. The runs that answered the prompts go with the runs above.
+    // Their batches are exported too, and the rows are kept: the owner's daily loss budget is the sum of what the
+    // network absorbed on batch_items (server/batch/service.js), which go with the batch (ON DELETE CASCADE), so a
+    // deletion would let the network absorb more than the budget that day. What the person asked and got back goes:
+    // extraErase clears every prompt and answer, cancels what still waits and ends the provider-queue rows
+    // (server/batch/erased.js). The runs that answered the prompts go with the runs above.
     { table: 'batches', subject: 'owner_id', file: 'batches.json', order: 'created_at',
         columns: ['id', 'project_id', 'status', 'items', 'discount', 'deadline_at', 'created_at', 'updated_at', 'finished_at'],
-        erase: { keep: 'money records: the daily loss budget sums what the network absorbed on the batch\'s items' } },
+        erase: { keep: 'money records: the daily loss budget sums what the network absorbed on the batch\'s items; extraErase clears their prompts and answers' } },
     { table: 'deep_dives', subject: 'owner_id', file: 'deep-dives.json', order: 'created_at', erase: 'delete',
         columns: ['id', 'run_id', 'kind', 'status', 'question', 'depth', 'site_limit', 'price_usd', 'report', 'gaps', 'error_code', 'created_at', 'updated_at', 'finished_at'] },
     { table: 'video_analyses', subject: 'owner_id', file: 'video-analyses.json', order: 'created_at', erase: 'delete',
@@ -145,9 +156,12 @@ async function extraExport(db, subject) {
     return [...(runs.length ? [{ name: 'runs.json', content: runs }] : []), { name:'exchange-key-usage.json', content:usage }];
 }
 
-/** The person's runs go, with the rows that hang under them (the requests, the citations, the cached answers, the
- * advisor uses and video analyses), and the keyframes on disk of their video analyses. */
-async function extraErase(t, subjects, counts, { videoDir = null, log = console } = {}) {
+/**
+ * The person's runs go, with the rows that hang under them (the requests, the citations, the cached answers, the
+ * advisor uses and video analyses), and the keyframes on disk of their video analyses.
+ * runs: this process's run service, so a batch-class run of theirs that waits here for a provider answer is let go.
+ */
+async function extraErase(t, subjects, counts, { runs = null, videoDir = null, log = console } = {}) {
     for (const table of ['exchange_key_usage','exchange_key_months']) counts.add(counts.erased, table, await t.exec(`DELETE FROM ${table} WHERE key_id IN (SELECT id FROM exchange_api_keys WHERE owner = ANY($1::text[]))`, [subjects]));
     counts.add(counts.erased, 'exchange_api_keys', await t.exec('DELETE FROM exchange_api_keys WHERE owner = ANY($1::text[])', [subjects]));
     // A private GPU rent is stopped and anonymized now; its Billing hold and money stay until the reconciler
@@ -158,6 +172,7 @@ async function extraErase(t, subjects, counts, { videoDir = null, log = console 
             subject = NULL, display_name = 'deleted endpoint', weights_repo = NULL, weights_file = NULL,
             lora_repo = NULL, lora_file = NULL, url = NULL, updated_at = now()
         WHERE subject = ANY($1::text[])`, [subjects]));
+    counts.add(counts.erased, 'speech_free_holds', await t.exec('UPDATE speech_free_holds SET subject = NULL WHERE subject = ANY($1::text[])', [subjects]));
     // Plan E5: the free-tier counters. A shared device counter is kept while another account still uses the device;
     // when this person was the last one, the device counter and its velocity bucket go too.
     const hashes = (await t.many('SELECT DISTINCT device_hash FROM abuse_devices WHERE subject = ANY($1::text[])', [subjects])).map((r) => r.device_hash);
@@ -169,7 +184,10 @@ async function extraErase(t, subjects, counts, { videoDir = null, log = console 
         counts.add(counts.erased, 'abuse_daily_usage', await t.exec('DELETE FROM abuse_daily_usage WHERE subject = $1', [`device:${hash}`]));
         counts.add(counts.erased, 'abuse_velocity', await t.exec("DELETE FROM abuse_velocity WHERE kind = 'device' AND key_hash = $1", [hash]));
     }
-    const ids = (await t.many(`SELECT id FROM runs WHERE on_behalf_of IS NOT NULL AND on_behalf_of::jsonb ->> 'type' = 'user' AND on_behalf_of::jsonb ->> 'id' = ANY($1::text[])`, [subjects])).map((r) => r.id);
+    // Their runs are locked for the rest of the erase: a batch-class run's prompt is queued for the provider only while
+    // its run is there (server/batch/batcher.js enqueueRun), so it is either queued before this looks at the queue, or
+    // never.
+    const ids = (await t.many(`SELECT id FROM runs WHERE on_behalf_of IS NOT NULL AND on_behalf_of::jsonb ->> 'type' = 'user' AND on_behalf_of::jsonb ->> 'id' = ANY($1::text[]) FOR UPDATE`, [subjects])).map((r) => r.id);
     // Memory M5: the store's share rows. The person's own store goes, their memberships and requests go, and a
     // transfer with them on either side goes. The append-only log stays as a tombstone, like every other audit row.
     const forms = subjects.map((s) => JSON.stringify({ type: 'user', id: s }));
@@ -180,6 +198,8 @@ async function extraErase(t, subjects, counts, { videoDir = null, log = console 
     if (Number(members) || Number(requests) || Number(owned) || Number(transfers)) {
         counts.add(counts.erased, 'share_rows', Number(members) + Number(requests) + Number(owned) + Number(transfers));
     }
+    // Their batches stay as money records, without a prompt or an answer; what still waits is cancelled.
+    await eraseBatches(t, subjects, ids, counts, { runs });
     if (ids.length) {
         counts.add(counts.erased, 'requests', await t.exec('DELETE FROM requests WHERE run_id = ANY($1::text[])', [ids]));
         counts.add(counts.erased, 'citations', await t.exec('DELETE FROM citations WHERE run_id = ANY($1::text[])', [ids]));
@@ -197,7 +217,7 @@ async function extraErase(t, subjects, counts, { videoDir = null, log = console 
     if (videoDir) await removeOrphanFrames(t, videoDir, log);
 }
 
-function create({ db, log = console, memory = null, config = null } = {}) {
+function create({ db, log = console, memory = null, runs = null, config = null } = {}) {
     const videoDir = config && config.videoAnalysis ? config.videoAnalysis.workDir : null;
     // Memory text is sealed; the person's own export gets it decrypted from the module that holds the key. Without the
     // key the rest of the account data still exports, and the memory file says it is unavailable (never any text).
@@ -208,7 +228,7 @@ function create({ db, log = console, memory = null, config = null } = {}) {
         catch (err) { log.warn(`[account-data] memory export unavailable: ${err.code || err.message}`); files.push({ name: 'memory-items.json', content: { unavailable: 'AI_MEMORY_KEY is not configured on this service' } }); }
         return files;
     };
-    const eraseAll = (t, subjects, counts) => extraErase(t, subjects, counts, { videoDir, log });
+    const eraseAll = (t, subjects, counts) => extraErase(t, subjects, counts, { runs, videoDir, log });
     return createAccountData({ db, service: 'ai', tables: TABLES, extraExport: exportAll, extraErase: eraseAll, log });
 }
 
