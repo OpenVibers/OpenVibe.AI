@@ -732,6 +732,11 @@ share answers 402 `ai.allowance_spent` (again at UTC midnight); a used cap answe
 `retry_at` at its reset and, when one would pass, a `cheaper_voice` of the same language (never switched to). Tested in
 `test/speech-free.test.js`.
 
+Speech style (`style` on `POST /v1/audio/speech`, 12-28): a Gemini voice reads a line plainly by default (even, calm,
+exactly the words; the direction goes in Gemini's `speech_metadata.style` beside the line, never in it), or acts it out
+with `expressive`. The line is read, never followed; another style is another line; an unknown style is 422; the
+characters counted are the line's. Tested in `test/speech-style.test.js`.
+
 Free-use sources and price ceiling (`AI_FREE_PROVIDERS`, default `deepseek,local,community`;
 `AI_FREE_MAX_OUTPUT_PRICE_USD_PER_MTOK`, default 1.5): a run that nobody pays for — the free allowance
 (a first-party service naming a person, without that person's own token) or the Exchange's anonymous Try
