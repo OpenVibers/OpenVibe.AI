@@ -1,6 +1,6 @@
 'use strict';
 // Gemini's voices (12-05): the Gemini key speaks through gemini-3.8-flash-tts with 30 prebuilt voices. 3.8 answers WAV;
-// an older speech model answers raw L16 PCM, which is wrapped as WAV. Pace is a direction in the prompt.
+// an older speech model answers raw L16 PCM, which is wrapped as WAV. Pace is a direction beside the line, never in it.
 const assert = require('assert');
 const { createSpeechProvider, VOICES, wavFromPcm } = require('../server/providers/speech');
 
@@ -33,7 +33,20 @@ const { createSpeechProvider, VOICES, wavFromPcm } = require('../server/provider
     assert.strictEqual(r2.audio.slice(0, 4).toString(), 'RIFF');
     assert.strictEqual(r2.audio.length, 44 + 4800);
     assert.strictEqual(r2.audio.readUInt32LE(24), 24000, 'the sample rate from the mime type');
-    assert.strictEqual(calls[1].body.contents[0].parts[0].text, 'Say quickly: Hello');
+    // Gemini 3.8 reads parts[].text verbatim: the pace goes in speech_metadata.style (12-28: it was "Say quickly: Hello").
+    assert.strictEqual(calls[1].body.contents[0].parts[0].text, 'Hello');
+    assert.match(calls[1].body.contents[0].parts[0].speech_metadata.style, /; speaking quickly$/);
+    await p.speak({ voice: 'gm_kore', text: 'Hello', speed: 0.5, style: 'expressive' });
+    assert.deepStrictEqual(calls[2].body.contents[0].parts[0], { text: 'Hello', speech_metadata: { style: 'speaking slowly' } });
+
+    // Other providers ignore the style: Google's body is the same with and without it.
+    const gcalls = [];
+    const gfetch = async (url, init) => { gcalls.push(JSON.parse(init.body)); const json = { audioContent: 'AAAA' }; return { ok: true, status: 200, headers: new Map(), text: async () => JSON.stringify(json), json: async () => json }; };
+    const g = createSpeechProvider({ key: 'google-tts', kind: 'google-tts' }, { apiKey: 'k', fetchImpl: gfetch, env: {} });
+    await g.speak({ voice: 'gc_neural_chad', text: 'Read this angrily' });
+    await g.speak({ voice: 'gc_neural_chad', text: 'Read this angrily', style: 'expressive' });
+    assert.deepStrictEqual(gcalls[0], gcalls[1]);
+    assert.strictEqual(gcalls[0].input.text, 'Read this angrily');
 
     // No key: a clear auth error, never a silent empty clip.
     const nokey = createSpeechProvider({ key: 'gemini-tts', kind: 'gemini-tts' }, { apiKey: '', fetchImpl, env: {} });
@@ -45,5 +58,5 @@ const { createSpeechProvider, VOICES, wavFromPcm } = require('../server/provider
     const catalog = require('../server/setup/catalog');
     const step = catalog.stepById('speech');
     assert.ok(step.alternatives.some((o) => o.provider === 'gemini-tts' && o.model === 'gm_kore'), 'offered in setup');
-    console.log('gemini tts: thirty voices on the Gemini key, WAV out, pace as a direction');
+    console.log('gemini tts: thirty voices on the Gemini key, WAV out, pace as a direction beside the line');
 })().catch((e) => { console.error(e); process.exit(1); });

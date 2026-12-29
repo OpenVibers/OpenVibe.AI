@@ -30,6 +30,7 @@ const { AiError, providerSecret } = require('../util');
 const { retailRate, accessOf } = require('../providers/model-catalog');
 const { retailChargeNano, parseCostUsd } = require('../credits');
 const { providerConfig, batchProviderFor } = require('./providers');
+const { NOT_ERASED, ERASED_CODE, ERASED_REASON } = require('./erased');
 const { createOpenAiCompatibleAdapter } = require('./providers/openai-compatible');
 const { createAnthropicAdapter } = require('./providers/anthropic');
 const { createGeminiAdapter } = require('./providers/gemini');
@@ -311,10 +312,17 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         const deadline = new Date(clock.now() + hours * 3600 * 1000).toISOString();
         const id = `bni_${crypto.randomBytes(10).toString('hex')}`;
         const data = { ...(plan.data || {}), deadlineHours: hours };
-        await db.prepare(`INSERT INTO batch_queue (id, run_id, kind, batch_id, idx, provider, model, prompt, request_body, hold_card, plan, status, deadline_at, created_at, updated_at)
-            VALUES (?, ?, 'service', NULL, NULL, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`)
-            .run(id, runId, plan.provider, plan.model, plan.prompt || '', JSON.stringify(plan.body),
-                plan.holdCard ? JSON.stringify(plan.holdCard) : null, JSON.stringify(data), deadline, iso(), iso());
+        // Only while the run is still there: an account erase that took it (server/account-data.js locks the person's
+        // runs before it looks at the queue) leaves nothing to queue, and the prompt is never stored or sent. The lock
+        // holds the run until the row is in, so an erase that comes after it finds the row and ends it.
+        await db.tx(async () => {
+            const run = await db.prepare('SELECT id FROM runs WHERE id = ? FOR SHARE').get(String(runId));
+            if (!run) throw Object.assign(new AiError(404, 'run.not_found', 'the run is gone: the account it belonged to was deleted'), { runGone: true });
+            await db.prepare(`INSERT INTO batch_queue (id, run_id, kind, batch_id, idx, provider, model, prompt, request_body, hold_card, plan, status, deadline_at, created_at, updated_at)
+                VALUES (?, ?, 'service', NULL, NULL, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`)
+                .run(id, runId, plan.provider, plan.model, plan.prompt || '', JSON.stringify(plan.body),
+                    plan.holdCard ? JSON.stringify(plan.holdCard) : null, JSON.stringify(data), deadline, iso(), iso());
+        });
         return { id, runId };
     }
 
@@ -674,6 +682,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             const res = byId.get(String(item.id)) || null;
             await settleItem(item, res);
         }
+        await keepErasedCosts(job, byId);
         await db.prepare(`UPDATE provider_batches SET status = 'completed', finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ?`)
             .run(iso(), iso(), job.id);
     }
@@ -716,6 +725,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         for (const item of items || []) {
             await settleItem(item, byId.get(String(item.id)) || { ok: false, error: { code: 'batch.provider_failed', detail: 'the provider did not answer this request' } });
         }
+        await keepErasedCosts(job, byId);
         await db.prepare(`UPDATE provider_batches SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ?, updated_at = ?, claimed_until = NULL, claimed_by = NULL WHERE id = ?`)
             .run(String(state.status || 'failed').slice(0, 40), 'the provider did not finish the batch', iso(), iso(), job.id);
     }
@@ -745,9 +755,10 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             const replay = Boolean(receipt);
             if (!receipt) {
                 receipt = await receiptOf(item, res);
-                const wrote = await db.prepare('UPDATE batch_queue SET receipt = ? WHERE id = ? AND claimed_by = ? AND receipt IS NULL')
+                // Only while the row is still being settled: a deleted account's row has ended (server/batch/erased.js).
+                const wrote = await db.prepare("UPDATE batch_queue SET receipt = ? WHERE id = ? AND claimed_by = ? AND status = 'settling' AND receipt IS NULL")
                     .run(JSON.stringify(receipt), item.id, who);
-                if (!wrote.changes) return false;
+                if (!wrote.changes) { await keepErasedCost(item, receipt); return false; }
             }
             // The plan the item was queued with: what a restarted service needs to finish this run.
             const plan = item.plan ? JSON.parse(item.plan) : {};
@@ -773,7 +784,8 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                     WHERE id = ? AND claimed_by = ? AND status = 'settling'`)
                     .run(String((receipt.output && receipt.output.text) || '').slice(0, 20000), JSON.stringify(receipt.rawUsage), String(receipt.nano),
                         receipt.incomplete ? 'batch.incomplete' : null, receipt.stopped, iso(), item.id, who);
-                if (!done.changes) return false;
+                // The account was deleted while this settled: what the provider charged is still kept, its answer is not.
+                if (!done.changes) { await keepErasedCost(item, receipt); return false; }
             } else {
                 const err = receipt.error;
                 await runs.completeBatch(item.run_id, { ok: false, error: err }, { plan, replay });
@@ -787,6 +799,43 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         }
         await writeBack(item);
         return true;
+    }
+
+    /**
+     * The rows of this provider batch that a deleted account's erase ended (server/batch/erased.js): the provider still
+     * answered them and charged for them, so what each cost is kept (keepErasedCost). Nothing else is done with them.
+     */
+    async function keepErasedCosts(job, byId) {
+        const erased = await db.prepare('SELECT * FROM batch_queue WHERE job_id = ? AND status = ? AND error_code = ? AND usage IS NULL ORDER BY created_at, id')
+            .all(job.id, 'failed', ERASED_CODE);
+        for (const item of erased || []) {
+            const res = byId.get(String(item.id)) || null;
+            if (!(res && res.ok)) continue;
+            await keepErasedCost(item, await receiptOf(item, res));
+        }
+    }
+
+    /**
+     * A deleted account's row the provider answered: the provider's measured usage and the batch price of it are kept
+     * on the row, and the cost on its customer item, as the money record of what the network paid. The answer is never
+     * written, no run is finished with it, the item's charge is not touched and its updated_at (the loss budget's day)
+     * never moves. Only a row the erase ended, once. The row's usage and the item's cost are one write: the row's
+     * usage is what says "kept", so a stop between the two would leave the item's cost at zero for good, and a retry
+     * finds both still to do. → whether it was kept.
+     */
+    async function keepErasedCost(item, receipt) {
+        if (!receipt || !receipt.ok) return false;
+        return db.tx(async () => {
+            const kept = await db.prepare(`UPDATE batch_queue SET usage = ?, cost_nano_usd = ?, updated_at = ?
+                WHERE id = ? AND status = 'failed' AND error_code = ? AND usage IS NULL`)
+                .run(JSON.stringify(receipt.rawUsage || {}), String(receipt.nano), iso(), item.id, ERASED_CODE);
+            if (!kept.changes) return false;
+            if (item.batch_id != null && item.idx != null) {
+                await db.prepare('UPDATE batch_items SET cost_nano_usd = ? WHERE batch_id = ? AND idx = ? AND reason = ?')
+                    .run(String(receipt.nano), item.batch_id, item.idx, ERASED_REASON);
+            }
+            return true;
+        });
     }
 
     /**
@@ -843,7 +892,9 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
                     .run(JSON.stringify(opts), item.run_id).catch(() => null);
             }
             await runs.completeBatch(item.run_id, { reroute: true }, { plan });
-            await db.prepare(`UPDATE batch_queue SET status = 'rerouted', error_code = 'batch.rerouted', error_detail = ?, claimed_by = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?`)
+            // A row a deleted account's erase ended while it re-routed stays ended (server/batch/erased.js).
+            await db.prepare(`UPDATE batch_queue SET status = 'rerouted', error_code = 'batch.rerouted', error_detail = ?, claimed_by = NULL, claimed_until = NULL, updated_at = ?
+                WHERE id = ? AND error_code IS DISTINCT FROM 'account.erased'`)
                 .run(String(reason || '').slice(0, 300), iso(), item.id);
         } finally {
             renew.stop();
@@ -894,12 +945,12 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         }
     }
 
-    /** The provider's own batch answer (or its failure), written onto the customer's item. */
+    /** The provider's own batch answer (or its failure), written onto the customer's item (never onto a deleted account's). */
     async function writeAnswer(item, row) {
         const status = row.status === 'succeeded' ? 'succeeded' : 'failed';
         await db.prepare(`UPDATE batch_items SET status = ?, run_id = ?, answer = ?, cost_nano_usd = ?, charged_nano_usd = ?, error_code = ?, error_detail = ?,
             claimed_until = NULL, claimed_by = NULL, updated_at = ?
-            WHERE batch_id = ? AND idx = ?`)
+            WHERE batch_id = ? AND idx = ? AND ${NOT_ERASED}`)
             .run(status, item.run_id || null, row.answer || null, row.cost_nano_usd || '0', row.cost_nano_usd || '0',
                 row.error_code || null, row.error_detail || null, iso(), item.batch_id, item.idx);
     }
@@ -911,7 +962,8 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
      * run it a second time, or expire it as "not charged" after the run was charged.
      *
      * A run that has not finished, or a run or item that cannot be read now, leaves the item running with that
-     * run: it is never claimed again, and never told it was charged or not charged.
+     * run: it is never claimed again, and never told it was charged or not charged. An item whose account was
+     * deleted is never written (server/batch/erased.js).
      */
     async function writeRunOnto({ batchId, idx, runId, detail = null }) {
         const run = runId
@@ -925,7 +977,7 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             if (!runId) return;
             log.warn(`[batch] ${batchId}/${idx}: the re-routed run ${runId} has not finished (or could not be read); the item keeps it`);
             await db.prepare(`UPDATE batch_items SET status = 'running', run_id = ?, error_code = 'batch.rerouted', error_detail = ?, capacity = 'rerouted',
-                claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?`)
+                claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ? AND ${NOT_ERASED}`)
                 .run(String(runId), String(detail || '').slice(0, 300) || null, iso(), batchId, idx);
             return;
         }
@@ -936,14 +988,14 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             const answer = service && typeof service.textOf === 'function' ? service.textOf(run) : null;
             await db.prepare(`UPDATE batch_items SET status = 'succeeded', run_id = ?, answer = ?, cost_nano_usd = ?, charged_nano_usd = ?, error_code = ?, error_detail = ?,
                 capacity = 'rerouted', route_provider = COALESCE(?, route_provider), route_model = COALESCE(?, route_model), waiting_reason = NULL,
-                claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?`)
+                claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ? AND ${NOT_ERASED}`)
                 .run(String(runId), answer, String(cost), refused ? '0' : String(cost),
                     refused ? mark.error_code : null, refused ? mark.error_detail : null,
                     run.provider_key || null, run.model_key || null, iso(), batchId, idx);
             return;
         }
         await db.prepare(`UPDATE batch_items SET status = ?, run_id = ?, answer = NULL, cost_nano_usd = ?, charged_nano_usd = 0, error_code = ?, error_detail = ?,
-            capacity = 'rerouted', waiting_reason = NULL, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ?`)
+            capacity = 'rerouted', waiting_reason = NULL, claimed_until = NULL, claimed_by = NULL, updated_at = ? WHERE batch_id = ? AND idx = ? AND ${NOT_ERASED}`)
             .run(run.status, String(runId), String(cost), String(run.error_code || (run.status === 'cancelled' ? 'run.cancelled' : 'run_failed')).slice(0, 80),
                 String(run.error_detail || 'the re-routed run did not succeed').slice(0, 500), iso(), batchId, idx);
     }

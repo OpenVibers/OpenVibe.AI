@@ -70,7 +70,7 @@ owns publication truth: Wiki, Blog, News, Live, … decide what to publish.
 - OpenVibe.Media (recordings `media.analyze` reads, over allow-listed https URLs or signed URLs)
 - provider APIs configured by the operator (OpenAI-compatible, OpenAI Responses, Anthropic, the HTTP seam), whisper.cpp
   and the local model server `openvibe-llm.service` on this host
-- `openvibe-contracts` v0.517.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
+- `openvibe-contracts` v0.520.0, `openvibe-sdk` v0.82.0 (service tokens, events outbox, redact),
   `openvibe-shared` v4.109.2, pinned by release tarball
 
 ## Capabilities
@@ -722,6 +722,21 @@ their price out. It is pricing, never admission: quotas, request counting and th
 unchanged, and no call is ever refused because the allowance is used up. Every card defaults to 0, so
 nothing is free and the field is absent until an operator configures an allowance.
 
+Free speech (`AI_FREE_SPEECH_PROVIDERS`, default `google-tts,gemini-tts,polly`; `none` turns it off): a line
+read aloud for a person without their own key (`POST /v1/audio/speech` with `on_behalf_of`) may use its voice's own
+provider on the network's account. Each provider call is held first, in one locked transaction, at the voice's price per
+million characters: the speech cap (`kind_spend_caps` kind `speech`, seeded at $1.00 a day; `POST
+/api/v1/admin/console/speech/budget`), the provider's own caps (`provider_spend_caps`, pinned voices included) and the
+person's share (`AI_FREE_SPEECH_CHARS_PER_DAY`, default 6000; a rank with no daily cap is held by the caps only). A used
+share answers 402 `ai.allowance_spent` (again at UTC midnight); a used cap answers 429 `ai.speech_cap_reached` with
+`retry_at` at its reset and, when one would pass, a `cheaper_voice` of the same language (never switched to). Tested in
+`test/speech-free.test.js`.
+
+Speech style (`style` on `POST /v1/audio/speech`, 12-28): a Gemini voice reads a line plainly by default (even, calm,
+exactly the words; the direction goes in Gemini's `speech_metadata.style` beside the line, never in it), or acts it out
+with `expressive`. The line is read, never followed; another style is another line; an unknown style is 422; the
+characters counted are the line's. Tested in `test/speech-style.test.js`.
+
 Free-use sources and price ceiling (`AI_FREE_PROVIDERS`, default `deepseek,local,community`;
 `AI_FREE_MAX_OUTPUT_PRICE_USD_PER_MTOK`, default 1.5): a run that nobody pays for — the free allowance
 (a first-party service naming a person, without that person's own token) or the Exchange's anonymous Try
@@ -1119,6 +1134,7 @@ mix vectors from different providers (re-embed when the provider changes).
 | Where a company trains unless the account turns it off, the list (`our_account`) and the Exchange catalog's `data_policy.trains` say which side our account is on: Google's Gemini API paid tier (seen in AI Studio's billing on 2026-12-13) and the AWS AI services opt-out policy (not checked yet, so Amazon may train); "does not train" only from a reading with proof, an https page and a day at most 90 days old, never from one that is missing, broken (2026-02-30 too), future-dated or older, nor from one taken before the record's key was set again (Setup, the console, the settings; Gemini's voices on the same key too), and a key whose stamp cannot be written is refused; the router's own facts unchanged; a row made before the field gets it from the seed and a later owner reading stays | `test/ai-account-training.test.js` |
 | A person's yes to a service ("your Vibes pay", `server/spend-consents.js`): a run it pays holds its whole limit from the moment it is stored, with the task and the yes locked, so runs started together (one task, or several tasks the same day) share what is left of the task and daily caps and what they may be charged adds up to at most the cap; the run's end replaces the hold with what it spent (a run that broke before any answer gives it all back), once; a yes taken back or lowered a moment ago binds the next run even while the old one is cached; a run stopped while its answer is written, stopped while it waits, failed by a restart, or a batch run finished after a restart (its plan stored before this too) settles its hold the same way, at once; a paid stream stopped or broken part way counts at least what Billing charges for what it streamed; a run that admission refuses is not stored and not counted against the quotas (its request and files); the holds go in the person's export and with their account | `test/credits-run.test.js`, `test/batch-run.test.js`, `test/account-data.test.js` |
 | When a person's Balance cannot pay, they read one plain sentence, never a 503 or "internal error": `openvibe/economy`, `balanced` and `fast` pass over an offer whose price is only half known and the next one answers; with no whole price anywhere the run ends `402 billing.rate_unavailable`; a token service that refuses AI the Billing scopes (`400 invalid_scope`) ends the run as `billing.unavailable` (a 402), not `run.internal`; and a 402 for a Balance too low, no whole price or Balance not usable here names a model our own nodes serve free for everyone (`server/providers/free-chat.js`). Nothing is asked, held or charged | `test/balance-refusals.test.js` |
+| An Exchange key's first call: `GET /v1/models` (OpenAI form, also `?available=1`) with no key answers the public list as openrouter.ai does (each model's public fields only: price, context, availability, features, and `free: true` on our own nodes' free chat models), built at most once a minute and limited to 60 a minute per address; with a key the answer is unchanged. A key's paid call while payments are closed (`402 billing.unavailable`, code, type and status unchanged) says so in one sentence with the free models this key may call now, read from the live list and its model list, and the list's address (a list that cannot be read names none and never says none works); a Billing or token service that is only down or answers 5xx is not "closed" and keeps the sentence that says so | `test/exchange-first-call.test.js` |
 | An Exchange key can always use the small chat models our own nodes serve for everyone (`local`, `local2`: kind openai, `OWN_DEPLOYMENT`, the free profile): `GET /v1/models` lists each one available at price 0 under its id, also with no model row of its own; on `/v1/chat/completions`, streamed or not, it answers with no Balance hold, even when Balance cannot be used here, and takes nothing from the key's monthly cap (its usage row is settled at 0 with its tokens); the answer's `model` is that id; the key's model list still decides; one call at a time per key; the call waits a few seconds behind our own sites' calls on the node's one queue (a site's call goes ahead of it and takes its place in a full queue), and when the node stays busy, or people's share of it (`AI_LOCAL_LLM_CALLER_BUDGETS`) is used, the key gets `429 exchange.free_busy` with `Retry-After`; `openvibe/auto` and the other aliases keep leaving these models out (#787) | `test/exchange-free-models.test.js` |
 | Read-aloud in a voice on the person's own computer (`POST /v1/audio/speech`, voice `machine:<voice>`, plan 141): off unless `AI_MACHINE_VOICES=1` (the voice is then unknown and Bot is never asked); only the person's own token or the Frame (`svc:network`) naming one person, never an app, another service or a second person; at most 1000 characters at a speed of 0.5 to 2; sent through Bot as the person (X-OV-Subject) only to a machine of theirs that is on, lets their AI use it, says `ai.speech` and lists the voice and the model, with no volume or format; the machine's sound comes back as it is, with no run and no charge; Bot failing, or answering its machine list with anything but a list, is an error, never "no machines" and never an OpenVibe voice; an answer in another voice, empty or refused goes to the next machine; two at once on a busy machine fail only the second; a caller that leaves cancels the command | `test/speech-own-machine.test.js` |
 | The resource index lists batches as `ai.batch` metadata only, filters and pages, 404s every OVRN, and needs `ai.resource.read` | `test/resource-index.test.js` |
@@ -1279,7 +1295,7 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, provider configuration, verified tariffs, personal keys and receipts are documented in [docs/search-engines.md](docs/search-engines.md). `GET /api/v1/exchange/search/engines` publishes the current adapter catalog; `/openapi.json` describes every search/fetch endpoint.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.517.0
-- openvibe-sdk: v0.262.0
-- openvibe-shared: v4.562.0
+- openvibe-contracts: v0.520.0
+- openvibe-sdk: v0.263.0
+- openvibe-shared: v4.574.0
 <!-- versions:end -->

@@ -212,6 +212,31 @@ t.test('a run on behalf of the person tries their key first; only_my_keys never 
     await request(h.base, 'DELETE', '/api/v1/me/credentials/openai', { tok: person });
 });
 
+t.test('a saved browser session answers with its own id: it can be deleted by that id at once, only by its owner', async () => {
+    const LEE = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPW';
+    const lee = token('lee', ALL, { sub: LEE, actorType: 'user' });
+    const cookie = 'sess-lee-browser-session-0123456789';
+    let r = await request(h.base, 'POST', '/api/v1/me/credentials', { tok: lee, body: { kind: 'session_cookie', provider: 'openai', cookie } });
+    assert.strictEqual(r.status, 200, r.text);
+    const id = r.body.credential.id;
+    assert.match(String(id), /^\d+$/, `the reply names the saved session: ${r.text}`);
+    assert.ok(!r.text.includes(cookie), 'the cookie is not in the reply');
+    r = await request(h.base, 'GET', '/api/v1/me/credentials', { tok: lee });
+    const listed = r.body.credentials.find((c) => c.kind === 'session_cookie' && c.provider === 'openai');
+    assert.strictEqual(listed && listed.id, id, 'the list names it with the same id');
+    // Saving again for the same provider replaces it and keeps its id.
+    r = await request(h.base, 'POST', '/api/v1/me/credentials', { tok: lee, body: { kind: 'session_cookie', provider: 'openai', cookie: `${cookie}-new`, label: 'work' } });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.deepStrictEqual([r.body.credential.id, r.body.credential.label], [id, 'work'], r.text);
+    // Another person cannot delete it; its owner can.
+    r = await request(h.base, 'DELETE', `/api/v1/me/credentials/${id}`, { tok: person });
+    assert.strictEqual(r.status, 404, r.text);
+    r = await request(h.base, 'DELETE', `/api/v1/me/credentials/${id}`, { tok: lee });
+    assert.strictEqual(r.status, 204, r.text);
+    r = await request(h.base, 'GET', '/api/v1/me/credentials', { tok: lee });
+    assert.ok(!r.body.credentials.some((c) => c.kind === 'session_cookie'), 'it is gone');
+});
+
 t.test('a key never appears in a response, a log line or an error', async () => {
     const IVAN = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPZ';
     const ivan = token('ivan', ALL, { sub: IVAN, actorType: 'user' });

@@ -409,6 +409,47 @@ t.test('a discounted queued batch stores and sends only the affordable token cap
     } finally { await h.stop(); await billing.close(); await stub.close(); }
 });
 
+t.test('an account deleted after its batch-class run was stored and before its prompt was queued: nothing of it is queued, sent, run or held', async () => {
+    const stub = await sharedStub();
+    const h = await bootShared(stub);
+    const audit = h.registry.audit;
+    const ADA = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2D7';
+    const BO = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8';
+    const quiet = { warn() {}, log() {}, info() {}, error() {} };
+    // Each person's own token: the run is theirs (on_behalf_of), and paid by them, so it is a batch-class run.
+    const ask = (sub, content) => request(h.base, 'POST', '/api/v1/runs', { tok: token('dana', ALL, { sub, actorType: 'user' }), body: {
+        workflow: 'ai.complete', input: { messages: [{ role: 'user', content }] }, options: { latency: 'batch', cache: false } } });
+    try {
+        // The run is stored, and the account goes while its creation is audited (before it is queued for the provider).
+        let made = null;
+        let failed = null;
+        h.registry.audit = async function (sub, action, type, id, ...rest) {
+            if (action === 'run.create' && !made) {
+                made = id;
+                try { await require('../server/account-data').create({ db: h.db, log: quiet, runs: h.runs }).erase([ADA]); }
+                catch (err) { failed = err; }
+            }
+            return audit.call(this, sub, action, type, id, ...rest);
+        };
+        const res = await ask(ADA, 'a private question');
+        h.registry.audit = audit;
+        assert.ok(made, 'the erase landed while the run was made');
+        assert.strictEqual(failed, null, 'the erase went through');
+        assert.deepStrictEqual([res.status, res.body && res.body.code], [404, 'run.not_found'], String(res.text).slice(0, 300));
+        assert.ok(!h.runs.deferred.has(made) && !h.runs.inflight.has(made), 'her run is not held in this process');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM batch_queue').get()).n, 0, 'her prompt is not queued for the provider');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs').get()).n, 0, 'no run is kept for her, in any class');
+        await ageGroup(h);
+        await h.batcher.submitOnce();
+        assert.ok(!stub.state.calls.some((c) => JSON.stringify(c.body || '').includes('private')), 'the provider is never given her prompt');
+        // Anyone else's batch-class run is queued as before.
+        const his = await ask(BO, 'a question of his own');
+        assert.strictEqual(his.status, 202, his.text.slice(0, 300));
+        assert.strictEqual(his.body.run.latency_class, 'batch', 'a person\'s own run is a batch-class run');
+        assert.strictEqual((await h.db.prepare('SELECT prompt FROM batch_queue WHERE run_id = ?').get(his.body.run.id)).prompt, 'a question of his own', 'his run waits in the queue');
+    } finally { h.registry.audit = audit; await h.stop(); await stub.close(); }
+});
+
 t.test('cancelling a batch run before it is sent: cancelled, never sent, and it says it was not charged', async () => {
     const stub = await sharedStub();
     const h = await bootShared(stub);

@@ -19,7 +19,8 @@
  *   - items waiting for capacity take turns, so one that waits does not hold back the others;
  *   - with a loss budget it runs on regular capacity, and the absorbed amount is recorded and capped
  *     per day;
- *   - the settle check refuses a route whose cost exceeds the charge.
+ *   - the settle check refuses a route whose cost exceeds the charge: the item keeps the answer, uncharged,
+ *     and the prompt is never run again.
  */
 const assert = require('assert');
 const http = require('http');
@@ -399,6 +400,10 @@ t.test('with a loss budget the item runs on regular capacity, and the absorbed a
     const up = await upstream();
     const h = await bootShared(billing);
     try {
+        // The budget is per UTC day, and this test moves the clock 4 hours: it starts at 01:00 UTC of the next
+        // day, so both items fall on the same day whatever the hour the suite runs. (From 20:00 UTC on, the second
+        // item fell on the day after the first, and that day's budget was untouched.)
+        nowMs = Math.floor(Date.now() / 86400000) * 86400000 + 25 * 3600 * 1000;
         await seed(h, up, { primary: 'paid', providers: ['paid'] });
         h.batches.settings.lossBudgetUsdPerDay = 1;
         const id = await submit(h, { hours: 1 });
@@ -414,10 +419,39 @@ t.test('with a loss budget the item runs on regular capacity, and the absorbed a
         h.batches.settings.lossBudgetUsdPerDay = 0.000000001;
         const second = await submit(h, { hours: 1 });
         nowMs += 2 * 3600 * 1000;
+        assert.strictEqual(new Date(nowMs).toISOString().slice(0, 10), new Date(nowMs - 4 * 3600 * 1000).toISOString().slice(0, 10), 'both items fall on one UTC day');
+        const calls = up.calls;
         await h.batches.runOnce();
         const expired = await itemOf(h, second);
         assert.strictEqual(expired.status, 'expired', 'the budget is capped, so the item expires instead');
+        assert.strictEqual(up.calls, calls, 'it is never sent to a provider');
+        assert.strictEqual(expired.run_id, null, 'and has no run');
         assert.strictEqual(String(expired.charged_nano_usd), '0', 'and it is never charged');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('at the deadline a run the loss budget cannot cover keeps its answer, uncharged, and is not expired or run again', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream();
+    const h = await bootShared(billing);
+    try {
+        // A budget above zero lets the item run on ordinary capacity, but it is too small for the difference.
+        await seed(h, up, { primary: 'paid', providers: ['paid'] });
+        h.batches.settings.lossBudgetUsdPerDay = 0.000000001;
+        const id = await submit(h, { hours: 1 });
+        nowMs += 2 * 3600 * 1000;
+        await h.batches.runOnce();
+        const item = await itemOf(h, id);
+        assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
+        assert.strictEqual(item.answer, 'an answer from upstream', 'the answer the run gave is the item\'s');
+        assert.strictEqual(String(item.charged_nano_usd), '0', 'and it is charged nothing');
+        assert.strictEqual(item.error_code, 'batch.cost_exceeded', 'it says why it was not charged');
+        assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'nothing was charged');
+        const calls = up.calls;
+        await h.batches.runOnce();
+        assert.strictEqual(up.calls, calls, 'the prompt went to a provider only once');
+        const batch = (await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch;
+        assert.strictEqual(batch.status, 'succeeded', 'the batch is finished');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
@@ -432,9 +466,19 @@ t.test('the settle check refuses a route whose cost exceeds the charge', async (
         const id = await submit(h);
         await h.batches.runOnce();
         const item = await itemOf(h, id);
-        assert.strictEqual(item.status, 'waiting', 'the item waits for a route it can afford');
-        assert.strictEqual(item.error_code, 'batch.cost_exceeded', 'and says why');
+        // The run answered: the item is finished with that answer, and the network paid for it.
+        assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
+        assert.strictEqual(item.answer, 'an answer from upstream', 'the answer the run gave is the item\'s');
+        assert.strictEqual(String(item.charged_nano_usd), '0', 'and it is charged nothing');
+        assert.strictEqual(item.error_code, 'batch.cost_exceeded', 'it says why it was not charged');
         assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'nothing was charged');
+        // The next passes never run the same prompt again.
+        const calls = up.calls;
+        await h.batches.runOnce();
+        await h.batches.runOnce();
+        assert.strictEqual(up.calls, calls, 'the prompt went to a provider only once');
+        assert.strictEqual((await itemOf(h, id)).status, 'succeeded', 'and the item stays finished');
+        assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'still nothing was charged');
     } finally { await h.stop(); await up.close(); await billing.close(); }
 });
 
@@ -586,6 +630,35 @@ t.test('a slow batch run that a restart interrupted waits again: the item is not
     } finally { h.config.runs.maxWaitMs = cap; await h.stop(); await up.close(); await billing.close(); }
 });
 
+t.test('an account deleted while its batch prompt is being run: no run, prompt or answer of it is kept', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream();
+    const h = await bootShared(billing);
+    const create = h.runs.create;
+    const person = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2B3';
+    try {
+        await seed(h, up, { primary: 'own' });
+        const tok = token('dana', ALL, { sub: person, actorType: 'user' });
+        const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: [{ prompt: 'a private question' }] } });
+        assert.strictEqual(made.status, 201, made.text);
+        // The worker has taken the item and is making its run (a slow Balance hold, say) when the account goes.
+        let erased = 0;
+        h.runs.create = async (...args) => {
+            if (!erased++) await require('../server/account-data').create({ db: h.db, log: { warn() {}, log() {}, info() {}, error() {} } }).erase([person]);
+            return create.apply(h.runs, args);
+        };
+        const res = await h.batches.runOnce();
+        h.runs.create = create;
+        assert.strictEqual(erased, 1, 'the run was made after the erase');
+        assert.notStrictEqual(res.ok, true, JSON.stringify(res));
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs WHERE on_behalf_of LIKE ?').get(`%${person}%`)).n, 0, 'no run is kept for her');
+        assert.strictEqual((await h.db.prepare("SELECT COUNT(*)::int AS n FROM runs WHERE output LIKE '%an answer from upstream%'").get()).n, 0, 'nor its answer');
+        const item = await h.db.prepare('SELECT status, prompt, answer, run_id FROM batch_items WHERE batch_id = ?').get(made.body.batch.id);
+        assert.deepStrictEqual(item, { status: 'cancelled', prompt: '', answer: null, run_id: null });
+        assert.strictEqual((await h.batches.runOnce()).skipped, 'no item', 'and nothing of hers is run again');
+    } finally { h.runs.create = create; await h.stop(); await up.close(); await billing.close(); }
+});
+
 t.test('a batch over the cap is refused, and nothing is stored', async () => {
     const h = await getDefaultBoot();
     try {
@@ -596,6 +669,68 @@ t.test('a batch over the cap is refused, and nothing is stored', async () => {
         const rows = await h.db.prepare('SELECT COUNT(*)::int AS n FROM batches').get();
         assert.strictEqual(rows.n, 0, 'nothing was stored');
     } finally { }
+});
+
+t.test('a refused run at the deadline counts against the loss budget: once it is spent, the next item expires unsent', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream();
+    const h = await bootShared(billing);
+    try {
+        // A budget above zero lets the first item run on ordinary capacity; the refused run's cost uses it up.
+        await seed(h, up, { primary: 'paid', providers: ['paid'] });
+        h.batches.settings.lossBudgetUsdPerDay = 0.000000001;
+        const id = await submit(h, { hours: 1, items: [{ prompt: 'one' }, { prompt: 'two' }, { prompt: 'three' }] });
+        nowMs += 2 * 3600 * 1000;
+        for (let i = 0; i < 4; i++) await h.batches.runOnce();
+        const batch = (await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch;
+        assert.strictEqual(up.calls, 1, 'only one prompt went to the paid provider: ' + JSON.stringify(batch.items));
+        const [first, ...rest] = batch.items;
+        assert.strictEqual(first.status, 'succeeded', JSON.stringify(first));
+        assert.strictEqual(first.answer, 'an answer from upstream');
+        assert.ok(BigInt(first.absorbed_nano_usd) > 0n, 'what the network paid for it is written on the item');
+        assert.strictEqual(String(BigInt(batch.absorbed_nano_usd)), String(BigInt(first.absorbed_nano_usd)), 'and on the batch');
+        assert.strictEqual(batch.ran_on_regular_capacity, true, 'the batch says it ran on regular capacity');
+        for (const it of rest) {
+            assert.strictEqual(it.status, 'expired', JSON.stringify(it));
+            assert.strictEqual(it.run_id, null, 'it was never sent');
+            assert.strictEqual(String(it.charged_nano_usd), '0');
+        }
+        assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'nothing was charged');
+    } finally { await h.stop(); await up.close(); await billing.close(); }
+});
+
+t.test('an item the release before left waiting with its answered, refused run is written from that run, never run again', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream({ failFirst: true });
+    const h = await bootShared(billing);
+    const get = h.runs.get;
+    try {
+        await seed(h, up, { primary: 'own', fallbacks: [{ provider: 'paid', model: 'gpt-up' }] });
+        const id = await submit(h);
+        await h.batches.runOnce();
+        const runId = (await itemOf(h, id)).run_id;
+        assert.ok(runId);
+        // What the release that runs now leaves: the item waits again, with its run and the refusal mark.
+        await h.db.prepare("UPDATE batch_items SET status = 'waiting', answer = NULL, run_check = false WHERE batch_id = ?").run(id);
+        await h.db.prepare("UPDATE batches SET status = 'running', finished_at = NULL WHERE id = ?").run(id);
+        const calls = up.calls;
+        // A run that cannot be read now: the item keeps waiting, and nothing is sent.
+        h.runs.get = async () => { throw new Error('the database is away'); };
+        await h.batches.runOnce();
+        h.runs.get = get;
+        assert.strictEqual(up.calls, calls, 'a failed lookup sends nothing');
+        assert.strictEqual((await itemOf(h, id)).status, 'waiting');
+        await h.batches.runOnce();
+        await h.batches.runOnce();
+        const item = await itemOf(h, id);
+        assert.strictEqual(up.calls, calls, 'the prompt went to a provider only once');
+        assert.strictEqual(item.status, 'succeeded', JSON.stringify(item));
+        assert.strictEqual(item.run_id, runId, 'with the run it already had');
+        assert.strictEqual(item.answer, 'an answer from upstream');
+        assert.strictEqual(String(item.charged_nano_usd), '0', 'and charged nothing');
+        assert.strictEqual(billing.calls.filter((c) => c.path.endsWith('/settle')).length, 0, 'nothing was charged');
+        assert.strictEqual((await request(h.base, 'GET', `/api/v1/batches/${id}`, { tok: producer })).body.batch.status, 'succeeded');
+    } finally { h.runs.get = get; await h.stop(); await up.close(); await billing.close(); }
 });
 
 // Strict cleanup: the shared boot and stub are stopped as a test, so a teardown failure fails

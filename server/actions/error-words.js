@@ -4,6 +4,7 @@
 const { codes } = require('openvibe-contracts/manifests/ai-run-error-codes.v1.json');
 const LATER = { words: 'The payment is unavailable right now.', next: 'Try again later.', action: 'retry_later' };
 const HERE = {
+    'ai.speech_cap_reached': { words: 'Cloud voices have used what OpenVibe spends on them for now.', next: 'Try again later, or let your device read.', action: 'retry_later' },
     'billing.hold_mismatch': { words: 'The payment was set aside for someone else, so this work did not start.', next: 'Open the task to check its details.', action: 'open' },
     'billing.receipt_mismatch': { words: 'The payment receipt does not match this work.', next: 'Open the task to check its details.', action: 'open' },
     'billing.physical_cap': { words: 'This work would cost more than its limit allows.', next: 'Ask for less, or raise the limit.', action: 'open' },

@@ -394,6 +394,454 @@ t.test('a run cancelled before it was sent cancels its batch item, uncharged, an
     } finally { await h.stop(); await stub.close(); }
 });
 
+t.test('a deleted account\'s batches keep no prompt or answer, and a late answer stays off them; another person\'s batch is answered', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const ada = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+        const bo = token('bo', ALL, { sub: 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2C5', actorType: 'user' });
+        const make = async (tok, items) => {
+            const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items, model: MODEL } });
+            assert.strictEqual(made.status, 201, made.text);
+            return made.body.batch.id;
+        };
+        // Ada's prompt and Bo's go to the provider in one group (two items fill it).
+        const sent = await make(ada, ['a private question']);
+        const kept = await make(bo, ['a question of his own']);
+        for (let i = 0; i < 2; i++) assert.strictEqual((await h.batches.runOnce()).queued, true);
+        await h.batcher.submitOnce();
+        const providerBatch = stub.state.batches.keys().next().value;
+        assert.ok(providerBatch, 'the provider has the group');
+        // Ada's second batch: one prompt queued for the provider but not sent yet, one that never ran.
+        const later = await make(ada, ['a private draft', 'another private draft']);
+        assert.strictEqual((await h.batches.runOnce()).queued, true);
+        const adaItem = await h.db.prepare('SELECT * FROM batch_items WHERE batch_id = ?').get(sent);
+        const adaRuns = (await h.db.prepare('SELECT run_id FROM batch_items WHERE batch_id IN (?, ?) AND run_id IS NOT NULL').all(sent, later)).map((r) => r.run_id);
+        const boRun = (await h.db.prepare('SELECT run_id FROM batch_items WHERE batch_id = ?').get(kept)).run_id;
+        assert.strictEqual(adaRuns.length, 2);
+        for (const id of [...adaRuns, boRun]) assert.ok(h.runs.deferred.has(id), 'each run waits in this process for its answer');
+
+        const quiet = { warn() {}, log() {}, info() {}, error() {} };
+        await require('../server/account-data').create({ db: h.db, log: quiet, runs: h.runs }).erase([PERSON]);
+        // Her runs no longer wait in this process with her prompts in memory; Bo's still does.
+        for (const id of adaRuns) assert.ok(!h.runs.deferred.has(id) && !h.runs.inflight.has(id), `her run ${id} is let go`);
+        assert.ok(h.runs.deferred.has(boRun), 'his run still waits for its answer');
+
+        const text = "(prompt LIKE '%private%' OR answer LIKE '%private%')";
+        assert.strictEqual((await h.db.prepare(`SELECT COUNT(*)::int AS n FROM batch_items WHERE ${text}`).get()).n, 0, 'no prompt of hers is left on an item');
+        assert.strictEqual((await h.db.prepare(`SELECT COUNT(*)::int AS n FROM batch_queue WHERE ${text} OR request_body LIKE '%private%' OR plan LIKE '%private%'`).get()).n, 0,
+            'nor in the provider queue');
+        const items = await h.db.prepare('SELECT batch_id, idx, status, reason, charged_nano_usd FROM batch_items WHERE batch_id IN (?, ?) ORDER BY batch_id = ? DESC, idx').all(sent, later, sent);
+        assert.deepStrictEqual(items.map((i) => i.status), ['cancelled', 'cancelled', 'cancelled'], 'nothing of hers waits');
+        for (const i of items) assert.match(String(i.reason), /account .* was deleted/);
+        assert.strictEqual(String(items[2].charged_nano_usd), '0', 'the prompt that never ran is not charged');
+        const batches = await h.db.prepare('SELECT id, status FROM batches WHERE id IN (?, ?)').all(sent, later);
+        assert.deepStrictEqual(batches.map((b) => b.status), ['cancelled', 'cancelled'], 'her batches stay, as money records, and are closed');
+        const queue = await h.db.prepare('SELECT status, error_code FROM batch_queue WHERE batch_id IN (?, ?)').all(sent, later);
+        assert.deepStrictEqual(queue, [{ status: 'failed', error_code: 'account.erased' }], 'the unsent row is gone; the sent one has ended');
+
+        // The provider answers the group: Bo's prompt is answered as before; Ada's answer is not written anywhere.
+        stub.answer(providerBatch, { text: {} });
+        await h.batcher.pollOnce();
+        const boItem = await h.db.prepare('SELECT status, prompt, answer FROM batch_items WHERE batch_id = ?').get(kept);
+        assert.strictEqual(boItem.status, 'succeeded');
+        assert.strictEqual(boItem.prompt, 'a question of his own');
+        assert.match(String(boItem.answer), /^answer for /);
+        assert.strictEqual((await h.db.prepare('SELECT status FROM batches WHERE id = ?').get(kept)).status, 'succeeded');
+        const adaAfter = await h.db.prepare('SELECT status, answer FROM batch_items WHERE batch_id = ?').get(sent);
+        assert.deepStrictEqual(adaAfter, { status: 'cancelled', answer: null });
+        const row = await h.db.prepare('SELECT status, answer, receipt FROM batch_queue WHERE batch_id = ?').get(sent);
+        assert.deepStrictEqual(row, { status: 'failed', answer: null, receipt: null }, 'the late answer is not kept in the queue either');
+        // What the provider charged for her answer is still the network's cost: measured and kept, without the answer.
+        const boCost = await h.db.prepare('SELECT q.cost_nano_usd AS q, i.cost_nano_usd AS i FROM batch_queue q JOIN batch_items i ON i.batch_id = q.batch_id AND i.idx = q.idx WHERE q.batch_id = ?').get(kept);
+        assert.ok(BigInt(boCost.q) > 0n, 'his answer cost something');
+        const paid = await h.db.prepare('SELECT cost_nano_usd, usage FROM batch_queue WHERE batch_id = ?').get(sent);
+        assert.strictEqual(String(paid.cost_nano_usd), String(boCost.q), 'her row keeps what the provider charged (the same usage as his)');
+        assert.strictEqual(JSON.parse(paid.usage).output, 50, 'and the measured usage');
+        const paidItem = await h.db.prepare('SELECT cost_nano_usd, charged_nano_usd FROM batch_items WHERE batch_id = ?').get(sent);
+        assert.strictEqual(String(paidItem.cost_nano_usd), String(boCost.i), 'her item keeps the cost');
+        assert.strictEqual(BigInt(paidItem.charged_nano_usd || 0), 0n, 'and nobody is charged for it');
+        // A re-routed run written back late leaves her item as it is, and nothing of hers is claimed again.
+        await h.batcher.writeRunOnto({ batchId: sent, idx: 0, runId: adaItem.run_id, detail: 'late' });
+        assert.strictEqual((await h.db.prepare('SELECT status FROM batch_items WHERE batch_id = ?').get(sent)).status, 'cancelled');
+        assert.strictEqual((await h.batches.runOnce()).skipped, 'no item');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+const QUIET = { warn() {}, log() {}, info() {}, error() {} };
+const BO = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2C5';
+const eraseAccount = (h, subject, wired = true) => require('../server/account-data').create({ db: h.db, log: QUIET, ...(wired ? { runs: h.runs } : {}) }).erase([subject]);
+
+t.test('an account deleted while the provider\'s answer is being settled: what it cost is kept, the answer is not', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const completeBatch = h.runs.completeBatch;
+    try {
+        const tok = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+        const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: ['a private question', 'another private question'], model: MODEL } });
+        assert.strictEqual(made.status, 201, made.text);
+        const id = made.body.batch.id;
+        for (let i = 0; i < 2; i++) assert.strictEqual((await h.batches.runOnce()).queued, true);
+        await h.batcher.submitOnce();
+        stub.answer(stub.state.batches.keys().next().value, { text: {} });
+        // The account goes while the first answer is written onto its run: its receipt is written, its row is settling.
+        let erased = 0;
+        h.runs.completeBatch = async (...args) => {
+            if (!erased++) await eraseAccount(h, PERSON);
+            return completeBatch.apply(h.runs, args);
+        };
+        await h.batcher.pollOnce();
+        h.runs.completeBatch = completeBatch;
+        assert.strictEqual(erased, 1, 'the erase landed during the settle');
+        const rows = await h.db.prepare('SELECT status, error_code, answer, receipt, usage, cost_nano_usd FROM batch_queue WHERE batch_id = ? ORDER BY idx').all(id);
+        assert.strictEqual(rows.length, 2);
+        const items = await h.db.prepare('SELECT status, answer, cost_nano_usd, charged_nano_usd FROM batch_items WHERE batch_id = ? ORDER BY idx').all(id);
+        rows.forEach((r, i) => {
+            assert.deepStrictEqual([r.status, r.error_code, r.answer, r.receipt], ['failed', 'account.erased', null, null], `row ${i}: ended, no answer kept`);
+            assert.ok(BigInt(r.cost_nano_usd) > 0n, `row ${i}: what the provider charged is kept`);
+            assert.strictEqual(JSON.parse(r.usage).output, 50, `row ${i}: with its measured usage`);
+            assert.deepStrictEqual([items[i].status, items[i].answer, String(items[i].cost_nano_usd), BigInt(items[i].charged_nano_usd || 0)],
+                ['cancelled', null, String(r.cost_nano_usd), 0n], `item ${i}: the cost, no answer and no charge`);
+        });
+        assert.strictEqual((await h.db.prepare("SELECT COUNT(*)::int AS n FROM runs WHERE output LIKE '%answer for%'").get()).n, 0, 'no run keeps her answer');
+    } finally { h.runs.completeBatch = completeBatch; await h.stop(); await stub.close(); }
+});
+
+/**
+ * The account goes after the worker made the item's run (it waits here for the provider answer) and before the item
+ * names it. wired: the erase is given this process's runs (as server/index.js does); without it, the batch worker's
+ * own forgetRun lets the run go.
+ */
+async function eraseAfterRunMade(wired) {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const create = h.runs.create;
+    let made = null;
+    let held = null;
+    let stuck = false;
+    try {
+        const ada = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+        const mine = await request(h.base, 'POST', '/api/v1/batches', { tok: ada, body: { items: ['a private question'], model: MODEL } });
+        assert.strictEqual(mine.status, 201, mine.text);
+        h.runs.create = async (...args) => {
+            const out = await create.apply(h.runs, args);
+            if (!made) {
+                made = out.run.id;
+                await eraseAccount(h, PERSON, wired);
+                held = h.runs.deferred.has(made);
+                if (wired && held) throw new Error('the erase left the run in memory');
+            }
+            return out;
+        };
+        // forgetRun would wait on a run that still waits here for an answer that is never written: for ever.
+        h.runs.inflight.get = function (k) {
+            const v = Map.prototype.get.call(this, k);
+            if (k === made && v && h.runs.deferred.has(k)) { stuck = true; return undefined; }
+            return v;
+        };
+        const res = await h.batches.runOnce();
+        h.runs.create = create;
+        assert.ok(made, 'the run was made');
+        if (wired) assert.strictEqual(held, false, 'the erase let go of her run, with her prompt');
+        assert.strictEqual(stuck, false, 'nothing waits on her run for ever');
+        assert.ok(!h.runs.deferred.has(made) && !Map.prototype.has.call(h.runs.inflight, made), 'her run is not held in this process');
+        assert.notStrictEqual(res.queued, true, JSON.stringify(res));
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM batch_queue').get()).n, 0, 'nothing of hers waits for the provider');
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM runs WHERE on_behalf_of LIKE ?').get(`%${PERSON}%`)).n, 0, 'and no run is kept for her');
+        const item = await h.db.prepare('SELECT status, prompt, run_id FROM batch_items WHERE batch_id = ?').get(mine.body.batch.id);
+        assert.deepStrictEqual(item, { status: 'cancelled', prompt: '', run_id: null });
+        // The worker goes on serving everyone else.
+        const bo = token('bo', ALL, { sub: BO, actorType: 'user' });
+        const his = await request(h.base, 'POST', '/api/v1/batches', { tok: bo, body: { items: ['a question of his own'], model: MODEL } });
+        assert.strictEqual(his.status, 201, his.text);
+        assert.strictEqual((await h.batches.runOnce()).queued, true, 'his prompt is queued next');
+        assert.strictEqual((await h.db.prepare('SELECT prompt FROM batch_queue WHERE batch_id = ?').get(his.body.batch.id)).prompt, 'a question of his own');
+    } finally { h.runs.create = create; delete h.runs.inflight.get; await h.stop(); await stub.close(); }
+}
+
+t.test('an account deleted after its prompt\'s run was made, before its item names it: the erase lets the run go, and the worker serves the next batch', () => eraseAfterRunMade(true));
+
+t.test('the same, with an erase that cannot reach the runs: the worker lets the run go itself and never waits for it', () => eraseAfterRunMade(false));
+
+/** Two queued customer items, Ada's and Bo's, turned into standalone batch-class rows that were answered. */
+async function answeredStandaloneRows(h) {
+    const make = async (sub, prompt) => {
+        const made = await request(h.base, 'POST', '/api/v1/batches', { tok: token('x', ALL, { sub, actorType: 'user' }), body: { items: [prompt], model: MODEL } });
+        assert.strictEqual(made.status, 201, made.text);
+        assert.strictEqual((await h.batches.runOnce()).queued, true);
+        const row = await h.db.prepare('SELECT id, run_id FROM batch_queue WHERE batch_id = ?').get(made.body.batch.id);
+        if (typeof h.runs.dropDeferred === 'function') await h.runs.dropDeferred(row.run_id);
+        else { h.runs.deferred.delete(row.run_id); h.runs.inflight.delete(row.run_id); }
+        await h.db.prepare("UPDATE batch_queue SET batch_id = NULL, idx = NULL, kind = 'service', status = 'succeeded', answer = ?, usage = ?, cost_nano_usd = 1234 WHERE id = ?")
+            .run(`the answer to ${prompt}`, JSON.stringify({ input: 100, output: 50 }), row.id);
+        return row;
+    };
+    // His prompt names her id: only the plan's own fields say whose a row is.
+    return { ada: await make(PERSON, 'a private question'), bo: await make(BO, `a question of his own about ${PERSON}`) };
+}
+
+t.test('an account deleted after its standalone batch-class run was pruned: the provider-queue row is found by its plan', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const { ada, bo } = await answeredStandaloneRows(h);
+        // An earlier prune took both runs and left their rows (the rows have no batch, and no run to match).
+        await h.db.prepare('DELETE FROM runs WHERE id IN (?, ?)').run(ada.run_id, bo.run_id);
+        await eraseAccount(h, PERSON);
+        const hers = await h.db.prepare('SELECT prompt, request_body, plan, answer, status, usage, cost_nano_usd FROM batch_queue WHERE id = ?').get(ada.id);
+        assert.deepStrictEqual({ ...hers, cost_nano_usd: String(hers.cost_nano_usd) },
+            { prompt: '', request_body: '{}', plan: null, answer: null, status: 'succeeded', usage: JSON.stringify({ input: 100, output: 50 }), cost_nano_usd: '1234' },
+            'her prompt and answer go; what it cost stays');
+        const his = await h.db.prepare('SELECT prompt, answer FROM batch_queue WHERE id = ?').get(bo.id);
+        assert.deepStrictEqual(his, { prompt: `a question of his own about ${PERSON}`, answer: `the answer to a question of his own about ${PERSON}` }, 'his row stays as it was');
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('a pruned standalone batch-class run takes its provider-queue row\'s prompt and answer with it', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    try {
+        const { ada, bo } = await answeredStandaloneRows(h);
+        // His row stays a customer item's row: its batch keeps its own record, and the prune leaves it alone.
+        const boBatch = (await h.db.prepare("SELECT id FROM batches WHERE owner_id = ?").get(BO)).id;
+        await h.db.prepare('UPDATE batch_queue SET batch_id = ?, idx = 0 WHERE id = ?').run(boBatch, bo.id);
+        await h.db.prepare("UPDATE runs SET status = 'succeeded', finished_at = ? WHERE id IN (?, ?)").run('2020-01-01T00:00:00.000Z', ada.run_id, bo.run_id);
+        assert.strictEqual(await h.runs.prune(30), 2, 'both runs are pruned');
+        const hers = await h.db.prepare('SELECT prompt, request_body, plan, answer, receipt, status, usage, cost_nano_usd FROM batch_queue WHERE id = ?').get(ada.id);
+        assert.deepStrictEqual({ ...hers, cost_nano_usd: String(hers.cost_nano_usd) },
+            { prompt: '', request_body: '{}', plan: null, answer: null, receipt: null, status: 'succeeded', usage: JSON.stringify({ input: 100, output: 50 }), cost_nano_usd: '1234' },
+            'its prompt and answer go with the run; what it cost stays');
+        assert.strictEqual((await h.db.prepare('SELECT prompt FROM batch_queue WHERE id = ?').get(bo.id)).prompt, `a question of his own about ${PERSON}`);
+    } finally { await h.stop(); await stub.close(); }
+});
+
+t.test('an account deleted while its prompt is being queued for the provider: nothing of it is queued, sent or kept', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const create = h.runs.create;
+    try {
+        const tok = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+        const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: ['a private question'], model: MODEL } });
+        assert.strictEqual(made.status, 201, made.text);
+        // The worker has taken the item and is making its run (a slow Balance probe, say) when the account goes.
+        let erased = 0;
+        h.runs.create = async (...args) => {
+            if (!erased++) await require('../server/account-data').create({ db: h.db, log: { warn() {}, log() {}, info() {}, error() {} } }).erase([PERSON]);
+            return create.apply(h.runs, args);
+        };
+        const res = await h.batches.runOnce();
+        h.runs.create = create;
+        assert.strictEqual(erased, 1, 'the run was made after the erase');
+        assert.notStrictEqual(res.queued, true, JSON.stringify(res));
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*)::int AS n FROM batch_queue').get()).n, 0, 'nothing of hers waits for the provider');
+        assert.strictEqual((await h.db.prepare(`SELECT COUNT(*)::int AS n FROM runs WHERE on_behalf_of LIKE ?`).get(`%${PERSON}%`)).n, 0, 'and no run is kept for her');
+        const item = await h.db.prepare('SELECT status, prompt, run_id FROM batch_items WHERE batch_id = ?').get(made.body.batch.id);
+        assert.deepStrictEqual(item, { status: 'cancelled', prompt: '', run_id: null });
+        await h.db.prepare('UPDATE batch_queue SET created_at = ?').run(new Date(Date.now() - 120000).toISOString());
+        await h.batcher.submitOnce();
+        assert.ok(!stub.state.calls.some((c) => JSON.stringify(c.body).includes('private')), 'the provider is never given her prompt');
+    } finally { h.runs.create = create; await h.stop(); await stub.close(); }
+});
+
+t.test('an account deleted while its queued prompt re-routes: the provider-queue row stays ended', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const completeBatch = h.runs.completeBatch;
+    try {
+        const tok = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+        const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: ['a private question'], model: MODEL } });
+        assert.strictEqual(made.status, 201, made.text);
+        assert.strictEqual((await h.batches.runOnce()).queued, true);
+        // Its deadline passed before the provider took it: it re-routes, and the account goes meanwhile.
+        await h.db.prepare('UPDATE batch_queue SET deadline_at = ?').run(new Date(Date.now() - 1000).toISOString());
+        h.runs.completeBatch = async (...args) => {
+            await require('../server/account-data').create({ db: h.db, log: { warn() {}, log() {}, info() {}, error() {} } }).erase([PERSON]);
+            return completeBatch.apply(h.runs, args);
+        };
+        await h.batcher.submitOnce();
+        h.runs.completeBatch = completeBatch;
+        const row = await h.db.prepare('SELECT status, error_code, prompt FROM batch_queue WHERE batch_id = ?').get(made.body.batch.id);
+        assert.deepStrictEqual(row, { status: 'failed', error_code: 'account.erased', prompt: '' });
+        const item = await h.db.prepare('SELECT status, answer FROM batch_items WHERE batch_id = ?').get(made.body.batch.id);
+        assert.deepStrictEqual(item, { status: 'cancelled', answer: null });
+    } finally { h.runs.completeBatch = completeBatch; await h.stop(); await stub.close(); }
+});
+
+/** One prompt of Ada's on the native route, sent to the provider, which has answered it. */
+async function hersAnswered(h, stub) {
+    const tok = token('dana', ALL, { sub: PERSON, actorType: 'user' });
+    const made = await request(h.base, 'POST', '/api/v1/batches', { tok, body: { items: ['a private question'], model: MODEL } });
+    assert.strictEqual(made.status, 201, made.text);
+    assert.strictEqual((await h.batches.runOnce()).queued, true);
+    await h.db.prepare("UPDATE batch_queue SET created_at = ? WHERE status = 'queued'").run(new Date(Date.now() - 120000).toISOString());
+    assert.strictEqual((await h.batcher.submitOnce()).sent, 1);
+    const providerBatch = [...stub.state.batches.keys()].at(-1);
+    stub.answer(providerBatch);
+    return { batchId: made.body.batch.id, providerBatch };
+}
+
+t.test('an account deleted after a settle stopped with its receipt saved: the receipt\'s measured cost is kept, also once the provider\'s file is gone', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const prepare = h.db.prepare;
+    try {
+        const { batchId, providerBatch } = await hersAnswered(h, stub);
+        // The worker stops after it wrote the receipt, at the run's terminal write.
+        let refused = 0;
+        h.db.prepare = function (sql, ...rest) {
+            const stmt = prepare.call(this, sql, ...rest);
+            if (/UPDATE runs SET status = 'succeeded'/.test(sql)) return { ...stmt, run: async () => { refused++; throw new Error('fixture: the worker stopped'); } };
+            return stmt;
+        };
+        try { await h.batcher.pollOnce(); } finally { h.db.prepare = prepare; }
+        assert.ok(refused >= 1, 'the settle reached the run\'s terminal write');
+        const held = await h.db.prepare('SELECT status, receipt, usage FROM batch_queue WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([held.status, held.usage], ['settling', null]);
+        const measured = String(JSON.parse(held.receipt).nano);
+        assert.ok(BigInt(measured) > 0n, 'the receipt holds what the provider charged');
+
+        await eraseAccount(h, PERSON);
+        // The provider's file is gone by the time anyone looks again, and every claim has expired.
+        stub.state.files.set(stub.state.batches.get(providerBatch).output_file_id, '');
+        const old = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+        await h.db.prepare('UPDATE batch_queue SET claimed_until = ?, updated_at = ?').run(old, old);
+        await h.db.prepare('UPDATE provider_batches SET claimed_until = NULL').run();
+        await h.batcher.pollOnce();
+        await h.batcher.pollOnce();
+
+        const row = await h.db.prepare('SELECT status, error_code, prompt, answer, receipt, usage, cost_nano_usd FROM batch_queue WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([row.status, row.error_code, row.prompt, row.answer, row.receipt], ['failed', 'account.erased', '', null, null], 'her row ended, with nothing of hers on it');
+        assert.strictEqual(String(row.cost_nano_usd), measured, 'what the provider charged stays on the row');
+        assert.strictEqual(JSON.parse(row.usage).output, 50, 'with its measured usage');
+        const item = await h.db.prepare('SELECT status, answer, cost_nano_usd FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([item.status, item.answer, String(item.cost_nano_usd)], ['cancelled', null, measured], 'and on her item, without the answer');
+    } finally { h.db.prepare = prepare; await h.stop(); await stub.close(); }
+});
+
+t.test('a deleted account\'s late answer whose item-cost write was interrupted: the retry keeps the cost on the row and the item together', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const prepare = h.db.prepare;
+    try {
+        const { batchId } = await hersAnswered(h, stub);
+        await eraseAccount(h, PERSON);
+        // The worker stops at the item's cost, after the row's usage.
+        let refused = 0;
+        h.db.prepare = function (sql, ...rest) {
+            const stmt = prepare.call(this, sql, ...rest);
+            if (/^UPDATE batch_items SET cost_nano_usd = \?/.test(sql) && !refused) return { ...stmt, run: async () => { refused++; throw new Error('fixture: the worker stopped'); } };
+            return stmt;
+        };
+        try { await h.batcher.pollOnce(); } finally { h.db.prepare = prepare; }
+        assert.strictEqual(refused, 1, 'the item-cost write was interrupted');
+        // The poll is tried again once its claim is gone.
+        await h.db.prepare('UPDATE provider_batches SET claimed_until = NULL').run();
+        await h.batcher.pollOnce();
+        const row = await h.db.prepare('SELECT status, error_code, usage, cost_nano_usd FROM batch_queue WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([row.status, row.error_code], ['failed', 'account.erased']);
+        assert.ok(BigInt(row.cost_nano_usd) > 0n, 'the row keeps what the provider charged');
+        assert.strictEqual(JSON.parse(row.usage).output, 50);
+        const item = await h.db.prepare('SELECT cost_nano_usd, answer FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([String(item.cost_nano_usd), item.answer], [String(row.cost_nano_usd), null], 'and so does her item');
+    } finally { h.db.prepare = prepare; await h.stop(); await stub.close(); }
+});
+
+/**
+ * Ada's erase, with a settle's write landing inside it just before her queue rows are cleared (on PostgreSQL another
+ * connection, here run through the erase's own handle). A row lock the erase already took holds that write back until
+ * the erase commits, as PostgreSQL does: write(t, locked) is then told so, and does not run inside.
+ */
+function eraseWithWrite(h, write) {
+    let locked = false;
+    let done = false;
+    const hook = (t) => ({
+        ...t,
+        many: async (sql, args) => {
+            if (/FROM batch_queue[\s\S]*FOR UPDATE/.test(sql)) locked = true;
+            return t.many(sql, args);
+        },
+        exec: async (sql, args) => {
+            if (!done && /^UPDATE batch_queue SET prompt = ''/.test(String(sql).trim())) { done = true; await write(t, locked); }
+            return t.exec(sql, args);
+        },
+    });
+    const db = { ...h.db, tx: (fn, opts) => h.db.tx((t) => fn(hook(t)), opts) };
+    return require('../server/account-data').create({ db, log: QUIET, runs: h.runs }).erase([PERSON]).then(() => done);
+}
+
+t.test('an account deleted while a settle saves its receipt: the erase locks her rows first, so the measured cost is kept once the provider\'s file is gone', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const prepare = h.db.prepare;
+    try {
+        const { batchId, providerBatch } = await hersAnswered(h, stub);
+        // The worker saves the receipt while the account goes: after the erase looked at her rows, before it clears them.
+        // Unless the erase's lock holds the write back, the receipt lands and the worker then stops.
+        let reached = false;
+        let landed = false;
+        h.db.prepare = function (sql, ...rest) {
+            const stmt = prepare.call(this, sql, ...rest);
+            if (!reached && /^UPDATE batch_queue SET receipt = \?/.test(sql)) {
+                return { ...stmt, run: async (receipt, id, who) => {
+                    reached = await eraseWithWrite(h, async (t, locked) => {
+                        if (locked) return;
+                        landed = true;
+                        await t.exec("UPDATE batch_queue SET receipt = $1 WHERE id = $2 AND claimed_by = $3 AND status = 'settling' AND receipt IS NULL", [receipt, id, who]);
+                    });
+                    if (landed) throw new Error('fixture: the worker stopped');
+                    return stmt.run(receipt, id, who);
+                } };
+            }
+            return stmt;
+        };
+        try { await h.batcher.pollOnce(); } finally { h.db.prepare = prepare; }
+        assert.strictEqual(reached, true, 'the erase ran while the receipt was being saved');
+        // The provider's file is gone by the time anyone looks again, and every claim has expired.
+        stub.state.files.set(stub.state.batches.get(providerBatch).output_file_id, '');
+        const old = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+        await h.db.prepare('UPDATE batch_queue SET claimed_until = ?, updated_at = ?').run(old, old);
+        await h.db.prepare('UPDATE provider_batches SET claimed_until = NULL').run();
+        await h.batcher.pollOnce();
+
+        const row = await h.db.prepare('SELECT status, error_code, prompt, answer, receipt, usage, cost_nano_usd FROM batch_queue WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([row.status, row.error_code, row.prompt, row.answer, row.receipt], ['failed', 'account.erased', '', null, null], 'her row ended, with nothing of hers on it');
+        assert.ok(BigInt(row.cost_nano_usd) > 0n, 'what the provider charged stays on the row');
+        assert.strictEqual(JSON.parse(row.usage).output, 50, 'with its measured usage');
+        const item = await h.db.prepare('SELECT status, answer, cost_nano_usd FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([item.status, item.answer, String(item.cost_nano_usd)], ['cancelled', null, String(row.cost_nano_usd)], 'and on her item, without the answer');
+        assert.strictEqual(landed, false, 'the erase had locked her row before it read it, so the receipt waited for it');
+    } finally { h.db.prepare = prepare; await h.stop(); await stub.close(); }
+});
+
+t.test('an account deleted after a settle finished its row and before it wrote the item: the item keeps the settled cost and charge, not the answer', async () => {
+    const stub = await stubProvider();
+    const h = await bootWith(stub);
+    const prepare = h.db.prepare;
+    try {
+        const { batchId } = await hersAnswered(h, stub);
+        // The row is settled (its usage and cost written, the run charged); the account goes as the item is to be written.
+        let erased = 0;
+        h.db.prepare = function (sql, ...rest) {
+            const stmt = prepare.call(this, sql, ...rest);
+            if (!erased && /^SELECT status, answer, usage, cost_nano_usd, error_code, error_detail FROM batch_queue WHERE id = \?/.test(sql)) {
+                return { ...stmt, get: async (...args) => { erased++; await eraseAccount(h, PERSON); return stmt.get(...args); } };
+            }
+            return stmt;
+        };
+        try { await h.batcher.pollOnce(); } finally { h.db.prepare = prepare; }
+        assert.strictEqual(erased, 1, 'the erase landed between the row and the item');
+        const row = await h.db.prepare('SELECT status, answer, usage, cost_nano_usd FROM batch_queue WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([row.status, row.answer], ['succeeded', null], 'the row settled; its answer is gone');
+        assert.ok(BigInt(row.cost_nano_usd) > 0n, 'the provider charged for it');
+        assert.strictEqual(JSON.parse(row.usage).output, 50);
+        const item = await h.db.prepare('SELECT status, prompt, answer, cost_nano_usd, charged_nano_usd, reason FROM batch_items WHERE batch_id = ?').get(batchId);
+        assert.deepStrictEqual([item.status, item.prompt, item.answer, String(item.cost_nano_usd), String(item.charged_nano_usd)],
+            ['succeeded', '', null, String(row.cost_nano_usd), String(row.cost_nano_usd)], 'her item keeps what it cost and what she was charged, without her prompt or answer');
+        assert.match(String(item.reason), /account .* was deleted/);
+        assert.strictEqual((await h.db.prepare("SELECT COUNT(*)::int AS n FROM batch_items WHERE answer LIKE '%answer for%'").get()).n, 0, 'no answer of hers is kept');
+    } finally { h.db.prepare = prepare; await h.stop(); await stub.close(); }
+});
+
 t.test('cancelled-item-parent-finish-retry: a batch whose finish failed after its last unsent item was cancelled closes on the next tick', async () => {
     const stub = await stubProvider();
     const h = await bootWith(stub);

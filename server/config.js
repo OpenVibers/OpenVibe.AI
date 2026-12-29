@@ -14,7 +14,7 @@
 
 const path = require('path');
 const { loadGovern } = require('./govern');
-const { DEFAULT_PROVIDERS: DEFAULT_FREE_PROVIDERS } = require('./free-tier');
+const { DEFAULT_PROVIDERS: DEFAULT_FREE_PROVIDERS, DEFAULT_SPEECH_PROVIDERS } = require('./free-tier');
 
 const int = (v, d) => {
     const n = parseInt(v, 10);
@@ -181,6 +181,13 @@ function load(env = process.env) {
         freeUse: {
             providers: list(env.AI_FREE_PROVIDERS, DEFAULT_FREE_PROVIDERS),
             maxOutputPricePerMtok: Math.max(0, float(env.AI_FREE_MAX_OUTPUT_PRICE_USD_PER_MTOK, 1.5)),
+            // Free speech (12-28, server/speech-free.js): the voices' own providers, on the network's accounts, for the
+            // speech operation only, each line held before the call by the speech day cap, the provider's caps and a
+            // person's characters a day. `none` switches free speech off.
+            speechProviders: String(env.AI_FREE_SPEECH_PROVIDERS || '').trim() === 'none' ? [] : list(env.AI_FREE_SPEECH_PROVIDERS, DEFAULT_SPEECH_PROVIDERS),
+            speechCharsPerDay: Math.max(0, int(env.AI_FREE_SPEECH_CHARS_PER_DAY, 6000)),
+            // And in money: 6000 characters of the dearest voice are $0.96, nearly everybody's whole day.
+            speechUsdPerDay: Math.max(0, Number.isFinite(parseFloat(env.AI_FREE_SPEECH_USD_PER_DAY)) ? parseFloat(env.AI_FREE_SPEECH_USD_PER_DAY) : 0.15),
         },
         // ── Plan E5: abuse prevention for the free tier (server/abuse/) ──
         // A signed HttpOnly device id (set by the AI Exchange API host for openvibe.exchange), the local
