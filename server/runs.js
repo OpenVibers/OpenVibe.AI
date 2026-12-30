@@ -38,6 +38,7 @@ const usageSamples = require('./usage-samples');
 const effortDefaults = require('./effort/defaults');
 const { receiptEffort } = require('./effort/receipt');
 const advisor = require('./advisor');
+const { removeOrphanFrames } = require('./video-analysis/store');
 const { buildReceipt, refusalReceipt } = require('./exchange/receipts');
 const privacy = require('./exchange/privacy');
 const exchangeConstraints = require('./exchange/constraints');
@@ -329,11 +330,15 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return await gateRun(decode(row), viewer !== undefined ? viewer : rowMediaViewer(row));
     };
 
+    // The advice runs a call stopped waiting for (advise): each records its use, or gives it back, when it ends.
+    const lateAdvice = new Set();
     /** Every advisor use on a run, oldest first, in ai.advice@1 shape (the receipt and explain carry them). */
     async function advisorUsesOf(runId) {
-        const rows = await db.prepare(`SELECT run_id, seq AS use, advice_run_id, model, effort, tokens_in, tokens_out, cost_usd, words, created_at
-            FROM run_advisor_uses WHERE run_id = ? ORDER BY seq`).all(String(runId || ''));
-        return rows.map((r) => ({ ...r, tokens_in: Number(r.tokens_in) || 0, tokens_out: Number(r.tokens_out) || 0, cost_usd: Number(r.cost_usd) || 0, use: Number(r.use) || 1, words: r.words == null ? undefined : Number(r.words) }));
+        // A use still being answered (words NULL, server/runs.js advise) is not on the receipt until its advice is back;
+        // the use number counts the answered ones, so a reservation that was given back leaves no gap.
+        const rows = await db.prepare(`SELECT run_id, seq, advice_run_id, model, effort, tokens_in, tokens_out, cost_usd, words, created_at
+            FROM run_advisor_uses WHERE run_id = ? AND words IS NOT NULL ORDER BY seq`).all(String(runId || ''));
+        return rows.map(({ seq, ...r }, i) => ({ ...r, tokens_in: Number(r.tokens_in) || 0, tokens_out: Number(r.tokens_out) || 0, cost_usd: Number(r.cost_usd) || 0, use: i + 1, words: Number(r.words) }));
     }
     const advisorPolicyOf = (options) => parseJson(options, {}).advisor_policy || { max_uses: 3, max_words: 100 };
     const advisorSummaryOf = async (row) => {
@@ -2562,64 +2567,120 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         }
         if (!chosen) throw new AiError(503, 'advisor.model_unavailable', `no chat offer on route ${routeKey} can advise this run`);
         const built = advisor.messagesFor(transcript, question, maxWords);
-        const created = await create({
-            workflow: 'ai.chat',
-            input: { system: built.system, messages: built.messages },
-            route: { provider: chosen.provider, model: chosen.model },
-            effort,
-            // The adult tier's floor travels with the advice: an uncensored run's transcript is only sent
-            // to an uncensored offer, and the child run passes the same 18+ admission.
-            ...(opts.policy ? { policy: opts.policy } : {}),
-            // The same preset rides the child run, so the router checks the pinned offer against it again at send time.
-            ...(preset ? { preset } : {}),
-            ...(row.on_behalf_of ? { on_behalf_of: parseJson(row.on_behalf_of, null) } : {}),
-            ...(row.attribution ? { attribution: parseJson(row.attribution, null) } : {}),
-            options: { cache: false },
-        }, principal, { trace, advisorInternal: true, taskParent: id });
-        const done = await wait(created, config.runs.maxWaitMs);
-        if (!done || ['failed', 'cancelled'].includes(done.status)) throw new AiError(502, 'advisor.failed', (done && done.error && done.error.detail) || 'the advisor run did not answer');
-        const cut = advisor.words(done.output && done.output.text, maxWords);
-        if (!cut.text) throw new AiError(502, 'advisor.empty', 'the advisor answered with no advice');
-        const cost = Number(done.usage && done.usage.cost_usd) || 0;
-        const tokensIn = Number(done.usage && done.usage.tokens_in) || 0;
-        const tokensOut = Number(done.usage && done.usage.tokens_out) || 0;
-        // The offer may name only its provider (a stub or the host's own model leaves model null): the run's
-        // provenance names the artifact that actually answered.
-        const answeredModel = chosen.model || (done.provenance && done.provenance.model) || 'default';
-        const entry = {
-            run_id: id, use: used.length + 1, advice_run_id: done.id, model: `${chosen.provider}/${answeredModel}`, effort,
-            tokens_in: tokensIn, tokens_out: tokensOut, cost_usd: cost, words: cut.count, created_at: iso(clock.now()),
-        };
+        // The use is reserved under the run's advisor lock before the advice run is made, so two calls at once never
+        // both pay for advice when one use is left: the second is refused here, before anything is charged. The
+        // reservation (words still NULL) is filled in when the advice comes back and removed when it does not; one left
+        // by a process that stopped mid-call lapses after twice the longest wait, once its advice run is no longer working.
+        const reservation = `adv_${ids.ulid()}`;
+        const lapsed = iso(clock.now() - 2 * (Number(config.runs.maxWaitMs) || 60000) - 60000);
         await db.tx(async () => {
             // One advisor counter per run, so two concurrent calls cannot make a fourth use.
             await db.prepare('SELECT pg_advisory_xact_lock(hashtext(?))').get(`advisor:${id}`);
-            const count = Number((await db.prepare('SELECT COUNT(*)::int n FROM run_advisor_uses WHERE run_id = ?').get(id)).n) || 0;
-            if (count >= policy.max_uses) throw new AiError(409, 'advisor.exhausted', `this run has used its ${policy.max_uses} advisor calls`);
-            entry.use = count + 1;
-            await db.prepare(`INSERT INTO run_advisor_uses (id, run_id, seq, advice_run_id, model, effort, tokens_in, tokens_out, cost_usd, words, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-                .run(`adv_${ids.ulid()}`, id, entry.use, entry.advice_run_id, entry.model, entry.effort, entry.tokens_in, entry.tokens_out, entry.cost_usd, entry.words, entry.created_at);
-            const latest = await getRow(id);
-            const uses = await advisorUsesOf(id);
-            const explain = { ...(parseJson(latest.explain, {}) || {}), advisor: advisor.summary(uses, advisorPolicyOf(latest.options)) };
-            await db.prepare('UPDATE runs SET explain = ? WHERE id = ?').run(JSON.stringify(explain), id);
+            await db.prepare(`DELETE FROM run_advisor_uses u WHERE u.run_id = ? AND u.words IS NULL AND u.created_at COLLATE "C" < ?
+                AND NOT EXISTS (SELECT 1 FROM runs a WHERE a.id = u.advice_run_id AND a.status IN ('queued', 'running'))`).run(id, lapsed);
+            const taken = await db.prepare('SELECT COUNT(*)::int n, COALESCE(MAX(seq), 0)::int top FROM run_advisor_uses WHERE run_id = ?').get(id);
+            if ((Number(taken.n) || 0) >= policy.max_uses) throw new AiError(409, 'advisor.exhausted', `this run has used its ${policy.max_uses} advisor calls`);
+            await db.prepare('INSERT INTO run_advisor_uses (id, run_id, seq, model, effort, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+                .run(reservation, id, (Number(taken.top) || 0) + 1, `${chosen.provider}/${chosen.model || 'default'}`, effort, iso(clock.now()));
         });
-        // The run may have finished before this call: its receipt is already written, so add the same block to it.
-        // A run that finishes after this call picks the uses up in writeReceipt.
-        try {
-            if (receipts) {
-                const existing = await receipts.forRun(id);
-                if (existing) {
-                    const uses = await advisorUsesOf(id);
-                    await receipts.record({ ...existing, advisor: advisor.summary(uses, policy) }, {
-                        requester: { type: row.requester_type, id: row.requester_id },
-                        owner: person ? { type: 'user', id: person } : null,
-                    });
+        const giveBack = async () => {
+            try { await db.prepare('DELETE FROM run_advisor_uses WHERE id = ? AND words IS NULL').run(reservation); }
+            catch (e) { log.warn(`[runs] ${id}: the advisor reservation was not given back: ${e && e.message}`); }
+        };
+        // The advice that came back fills the reservation (or is recorded again when it lapsed), and lands on the run's
+        // explain and, when the run already has one, its receipt.
+        const recordUse = async (done, cut) => {
+            const cost = Number(done.usage && done.usage.cost_usd) || 0;
+            const tokensIn = Number(done.usage && done.usage.tokens_in) || 0;
+            const tokensOut = Number(done.usage && done.usage.tokens_out) || 0;
+            // The offer may name only its provider (a stub or the host's own model leaves model null): the run's
+            // provenance names the artifact that actually answered.
+            const answeredModel = chosen.model || (done.provenance && done.provenance.model) || 'default';
+            const entry = {
+                run_id: id, use: 0, advice_run_id: done.id, model: `${chosen.provider}/${answeredModel}`, effort,
+                tokens_in: tokensIn, tokens_out: tokensOut, cost_usd: cost, words: cut.count, created_at: iso(clock.now()),
+            };
+            await db.tx(async () => {
+                await db.prepare('SELECT pg_advisory_xact_lock(hashtext(?))').get(`advisor:${id}`);
+                const filled = await db.prepare('UPDATE run_advisor_uses SET advice_run_id = ?, model = ?, effort = ?, tokens_in = ?, tokens_out = ?, cost_usd = ?, words = ?, created_at = ? WHERE id = ?')
+                    .run(entry.advice_run_id, entry.model, entry.effort, entry.tokens_in, entry.tokens_out, entry.cost_usd, entry.words, entry.created_at, reservation);
+                if (!Number(filled && filled.changes)) {
+                    // The reservation lapsed while the advice ran: the advice was paid for, so the use is recorded all the same.
+                    const top = Number((await db.prepare('SELECT COALESCE(MAX(seq), 0)::int top FROM run_advisor_uses WHERE run_id = ?').get(id)).top) || 0;
+                    await db.prepare(`INSERT INTO run_advisor_uses (id, run_id, seq, advice_run_id, model, effort, tokens_in, tokens_out, cost_usd, words, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+                        .run(reservation, id, top + 1, entry.advice_run_id, entry.model, entry.effort, entry.tokens_in, entry.tokens_out, entry.cost_usd, entry.words, entry.created_at);
                 }
+                const latest = await getRow(id);
+                const uses = await advisorUsesOf(id);
+                entry.use = uses.findIndex((u) => u.advice_run_id === entry.advice_run_id) + 1 || uses.length;
+                const explain = { ...(parseJson(latest.explain, {}) || {}), advisor: advisor.summary(uses, advisorPolicyOf(latest.options)) };
+                await db.prepare('UPDATE runs SET explain = ? WHERE id = ?').run(JSON.stringify(explain), id);
+            });
+            // The run may have finished before this call: its receipt is already written, so add the same block to it.
+            // A run that finishes after this call picks the uses up in writeReceipt.
+            try {
+                if (receipts) {
+                    const existing = await receipts.forRun(id);
+                    if (existing) {
+                        const uses = await advisorUsesOf(id);
+                        await receipts.record({ ...existing, advisor: advisor.summary(uses, policy) }, {
+                            requester: { type: row.requester_type, id: row.requester_id },
+                            owner: person ? { type: 'user', id: person } : null,
+                        });
+                    }
+                }
+            } catch (err) {
+                log.warn(`[runs] ${id}: the receipt did not take the advisor use: ${err && err.message}`);
             }
+            return entry;
+        };
+        let created = null;
+        let pending = false;
+        let done;
+        let cut;
+        try {
+            created = await create({
+                workflow: 'ai.chat',
+                input: { system: built.system, messages: built.messages },
+                route: { provider: chosen.provider, model: chosen.model },
+                effort,
+                // The adult tier's floor travels with the advice: an uncensored run's transcript is only sent
+                // to an uncensored offer, and the child run passes the same 18+ admission.
+                ...(opts.policy ? { policy: opts.policy } : {}),
+                // The same preset rides the child run, so the router checks the pinned offer against it again at send time.
+                ...(preset ? { preset } : {}),
+                ...(row.on_behalf_of ? { on_behalf_of: parseJson(row.on_behalf_of, null) } : {}),
+                ...(row.attribution ? { attribution: parseJson(row.attribution, null) } : {}),
+                options: { cache: false },
+            }, principal, { trace, advisorInternal: true, taskParent: id });
+            await db.prepare('UPDATE run_advisor_uses SET advice_run_id = ? WHERE id = ?').run(created.run.id, reservation);
+            done = await wait(created, config.runs.maxWaitMs);
+            if (done && !TERMINAL.has(done.status)) {
+                // The wait ended before the advice run did. It is still working and is paid for when it answers, so the
+                // use stays taken (the same call sent again is refused, never paid twice) and is recorded, or given back
+                // when the advice run fails or is stopped, once it ends.
+                const late = Promise.resolve(created.promise).then(async () => {
+                    const end = await get(created.run.id);
+                    if (end && !TERMINAL.has(end.status)) return;   // still working (a provider batch): it lapses once it ends
+                    const lateCut = end && ['succeeded', 'cached'].includes(end.status) ? advisor.words(end.output && end.output.text, maxWords) : null;
+                    if (lateCut && lateCut.text) await recordUse(end, lateCut);
+                    else await giveBack();
+                }).catch((e) => log.warn(`[runs] ${id}: the late advice was not recorded: ${e && e.message}`))
+                    .finally(() => lateAdvice.delete(late));
+                lateAdvice.add(late);
+                pending = true;
+                throw new AiError(504, 'advisor.timeout', 'the advice was not back in time; this use stays counted while its advice run works, and is given back if that run fails');
+            }
+            if (!done || ['failed', 'cancelled'].includes(done.status)) throw new AiError(502, 'advisor.failed', (done && done.error && done.error.detail) || 'the advisor run did not answer');
+            cut = advisor.words(done.output && done.output.text, maxWords);
+            if (!cut.text) throw new AiError(502, 'advisor.empty', 'the advisor answered with no advice');
         } catch (err) {
-            log.warn(`[runs] ${id}: the receipt did not take the advisor use: ${err && err.message}`);
+            // No advice came back: the use is given back, so the run can still ask.
+            if (!pending) await giveBack();
+            throw err;
         }
+        const entry = await recordUse(done, cut);
         return {
             run_id: id, use: entry.use, max_uses: policy.max_uses, max_words: maxWords, advice: cut.text, why,
             model: entry.model, effort, usage: { tokens_in: entry.tokens_in, tokens_out: entry.tokens_out, cost_usd: entry.cost_usd },
@@ -2745,6 +2806,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 await db.prepare('DELETE FROM requests WHERE run_id = ?').run(id);
                 await db.prepare('DELETE FROM run_advisor_uses WHERE run_id = ? OR advice_run_id = ?').run(id, id);
                 await db.prepare('DELETE FROM citations WHERE run_id = ?').run(id);
+                // A video analysis (its input, transcript, summary and named people) goes with its run.
+                await db.prepare('DELETE FROM video_analyses WHERE run_id = ?').run(id);
                 // A batch-class run's own provider-queue row (no customer batch) held its prompt, request and answer:
                 // once it has ended they go with the run, so no copy outlives it with nothing left to find it by. What
                 // the provider charged (usage, cost) stays on the row.
@@ -2752,7 +2815,14 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     WHERE run_id = ? AND batch_id IS NULL AND status IN ('succeeded', 'failed', 'expired', 'rerouted')`).run(id);
                 await db.prepare('DELETE FROM runs WHERE id = ?').run(id);
             }
+            // An analysis whose run is already gone goes too: releases before this one pruned the runs and kept their
+            // analyses. A row is written only while its run works (server/video-analysis/index.js), so it always has a run.
+            await db.prepare('DELETE FROM video_analyses v WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = v.run_id)').run();
         });
+        // And the keyframes on disk of every analysis that no longer has a row (these, an erased account's, older ones).
+        // A failure here is logged and the sweep runs again at the next prune; it never stops the rest of the retention.
+        try { await removeOrphanFrames(db, config.videoAnalysis && config.videoAnalysis.workDir, log); }
+        catch (err) { log.warn(`[runs] video frames not swept: ${err && err.message}`); }
         return old.length;
     }
 
@@ -2897,7 +2967,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     /** Queue depth for /metrics and /api/ready: runs waiting for a slot, and runs holding one. */
     function stats() { return { queued: queue.length, running: active, inflight: inflight.size, max_concurrent: config.runs.maxConcurrent, max_queued: config.runs.maxQueued }; }
 
-    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, dropDeferred, deferred, assertTranscriptOutput, mediaViewerOf, videoAnalysisReadable };
+    // Resolves once every late advice has been recorded or given back (the tests, and a shutdown that wants them).
+    const adviceSettled = () => Promise.allSettled([...lateAdvice]);
+    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, adviceSettled, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, dropDeferred, deferred, assertTranscriptOutput, mediaViewerOf, videoAnalysisReadable };
 }
 
 module.exports = { createRuns, entityKey, subjectKey, verifiedMediaViewer };

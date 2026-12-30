@@ -835,7 +835,7 @@ t.test('the first use of the work folder removes what older and stopped runs lef
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-t.test('a run past the run retention keeps the frames its analysis still lists; only a folder whose analysis is gone goes', async () => {
+t.test('a run folder more than a day old keeps the frames its analysis still lists; only a folder whose analysis is gone goes', async () => {
     const media = await mediaServer();
     const seam = await modelSeam();
     const tools = fakeTools({ duration: 30, cuts: [10] });
@@ -856,12 +856,14 @@ t.test('a run past the run retention keeps the frames its analysis still lists; 
         const state = await waitFor(h.base, id);
         assert.strictEqual(state.status, 'succeeded', JSON.stringify(state.error));
         assert.ok(state.frames.length >= 1 && state.frames.every((f) => !f.media_id), JSON.stringify(state.frames));
-        // 40 days later: the run is pruned with the run retention, the analysis (and the frames it lists) is not.
+        // 40 days later, under a run retention of 60 days: the run and its analysis stay, so the frames it lists stay
+        // too, however old their folder is. (A run past its retention takes its analysis and its frames with it:
+        // test/video-analysis-retention.test.js.)
         const runDir = path.join(h.dir, id);
         for (const f of fs.readdirSync(runDir)) ago(path.join(runDir, f), 40);
         ago(runDir, 40);
         await h.db.prepare('UPDATE runs SET finished_at = ? WHERE id = ?').run(new Date(Date.now() - 40 * DAY).toISOString(), id);
-        assert.strictEqual(await h.runs.prune(30), 1, 'the run is pruned');
+        assert.strictEqual(await h.runs.prune(60), 0, 'the run is within its retention');
         // A folder whose analysis is gone (an erased account, a pruned analysis): nothing serves it, so it goes.
         const orphan = path.join(h.dir, 'run_01JAB2C3D4E5F6G7H8J9K0MNP9');
         fs.mkdirSync(orphan); fs.writeFileSync(path.join(orphan, 'frame-000.jpg'), PNG); ago(path.join(orphan, 'frame-000.jpg'), 40); ago(orphan, 40);
