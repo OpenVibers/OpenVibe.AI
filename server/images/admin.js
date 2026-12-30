@@ -63,7 +63,7 @@ function createImagesAdmin({ db, registry, ownerConfig, choices = null, clock = 
 
     async function recent(limit = 25) {
         const rows = await db.prepare(`SELECT q.created_at, q.provider_key, q.model_key, q.status, q.cost_usd, q.latency_ms, r.task_key, r.source_service,
-                CASE WHEN COALESCE(r.options, '') LIKE '%"person_pays":true%' THEN 'person' ELSE 'openvibe' END AS paid_by
+                CASE WHEN COALESCE(r.options::jsonb ->> 'person_pays', '') = 'true' THEN 'person' ELSE 'openvibe' END AS paid_by
             FROM requests q JOIN runs r ON r.id = q.run_id WHERE q.operation = 'image' ORDER BY q.created_at DESC LIMIT ?`).all(limit).catch(() => []);
         return rows.map((x) => ({ at: x.created_at, task: x.task_key || null, service: x.source_service || null, provider: x.provider_key, model: x.model_key,
             status: x.status, cost_usd: Number(x.cost_usd || 0), latency_ms: x.latency_ms == null ? null : Number(x.latency_ms), paid_by: x.paid_by }));

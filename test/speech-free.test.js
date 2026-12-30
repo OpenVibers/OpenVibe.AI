@@ -221,6 +221,32 @@ t.test('over midnight: the day is the one when the lock is held, and a line stil
     assert.deepStrictEqual([...new Set(days.map((r) => r.day))].sort(), ['2027-01-31', '2027-02-01']);
 });
 
+// A line a person pays for with their own Vibes is theirs, never OpenVibe's: also when their history is off, where the
+// run's options are rewritten by Postgres (server/runs.js) and come back as `"person_pays": true`, with a space.
+t.test('speech a person paid for stays out of the speech day cap, with their history off too', async () => {
+    const { createFreeSpeech } = require('../server/speech-free');
+    await oc.setKindCap({ kind: 'speech', daily_usd: 0.01 }, { actor: 'test' });
+    const at = '2027-03-10T01:00:00.000Z';
+    const speech = createFreeSpeech({ db: h.db, config: { freeUse: { speechCharsPerDay: 1e9, speechUsdPerDay: 100 } }, clock: { now: () => Date.parse('2027-03-10T10:00:00Z') } });
+    const spoken = async (id, options, cost, historyOff) => {
+        await h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, status, requester_type, requester_id, options, input, input_hash, created_at, finished_at)
+            VALUES (?, 'ai.speak', 1, 'succeeded', 'service', 'chat', ?, '{}', ?, ?, ?)`).run(id, JSON.stringify(options), id, at, at);
+        // The same rewrite runs.js makes when the person's history is off.
+        if (historyOff) await h.db.prepare("UPDATE runs SET input = 'null', cache_key = NULL, options = (COALESCE(options, '{}')::jsonb || jsonb_build_object('input_retained', false, 'history', false))::text WHERE id = ?").run(id);
+        await h.db.prepare("INSERT INTO requests (run_id, operation, provider_key, model_key, status, cost_usd, created_at) VALUES (?, 'speak', 'google-tts', 'gc_smooth_operator', 'ok', ?, ?)").run(id, cost, at);
+    };
+    await spoken('run_01JZ00000000000000000SPK01', { person_pays: true }, 0.02, true);
+    await spoken('run_01JZ00000000000000000SPK02', { person_pays: true }, 0.02, false);
+    await spoken('run_01JZ00000000000000000SPK03', {}, 0.005, false);
+    assert.match(await h.db.value("SELECT options FROM runs WHERE id = 'run_01JZ00000000000000000SPK01'"), /"person_pays": true/, 'the history-off run carries the spaced form');
+    const line = (id) => speech.begin({ runId: id, subject: person(43) }).reserve({ model: 'gc_smooth_operator', provider: 'google-tts', characters: 10 });
+    await line('paid1');
+    // OpenVibe's own speech still counts: another $0.005 of it fills the day.
+    await spoken('run_01JZ00000000000000000SPK04', {}, 0.005, false);
+    await assert.rejects(line('paid2'), { code: 'ai.speech_cap_reached' });
+    await oc.setKindCap({ kind: 'speech', daily_usd: 1 }, { actor: 'test' });
+});
+
 t.test('account deletion keeps the network\'s spend under its caps, with no subject', async () => {
     const mine = Number(await h.db.value('SELECT COUNT(*)::int FROM speech_free_holds WHERE subject = $1', [person(1)]));
     assert.strictEqual(mine, 3);

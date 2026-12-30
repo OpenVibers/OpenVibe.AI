@@ -44,9 +44,11 @@ function createFreeSpeech({ db, config, clock = { now: () => Date.now() } }) {
         const month = day.slice(0, 7);
         const kindCap = await db.prepare("SELECT daily_usd, monthly_usd FROM kind_spend_caps WHERE kind = 'speech'").get();
         const held = async (where, ...args) => Number((await db.prepare(`SELECT COALESCE(SUM(usd_nano), 0)::bigint AS n FROM speech_free_holds WHERE state IN ('held', 'spent') AND ${where}`).get(...args)).n);
-        // Speech the network paid for outside free use (a service's own budget) counts toward the day too.
+        // Speech the network paid for outside free use (a service's own budget) counts toward the day too. A line a person
+        // paid for is theirs; the flag is read as JSON, as a run with history off has its options rewritten by Postgres
+        // (runs.js), which writes `"person_pays": true`.
         const other = async (from) => nano((await db.prepare(`SELECT COALESCE(SUM(q.cost_usd), 0) AS c FROM requests q JOIN runs r ON r.id = q.run_id
-            WHERE q.operation = 'speak' AND q.status = 'ok' AND q.created_at >= ? AND COALESCE(r.options, '') NOT LIKE '%"person_pays":true%'
+            WHERE q.operation = 'speak' AND q.status = 'ok' AND q.created_at >= ? AND COALESCE(r.options::jsonb ->> 'person_pays', '') <> 'true'
               AND NOT EXISTS (SELECT 1 FROM speech_free_holds h WHERE h.run_id = q.run_id)`).get(from)).c);
         return {
             day, month, kindCap,

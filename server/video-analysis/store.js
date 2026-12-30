@@ -7,6 +7,9 @@
  * JPEG was kept in), and the finished report. Every write is small and immediate, so a deploy that
  * interrupts a run leaves a page that says what happened rather than one that spins.
  */
+const fs = require('fs');
+const path = require('path');
+
 const iso = (v) => (v ? new Date(v).toISOString() : null);
 const parse = (v, d) => { try { return v == null ? d : (typeof v === 'string' ? JSON.parse(v) : v); } catch { return d; } };
 
@@ -58,4 +61,32 @@ function createVideoAnalysisStore({ db, clock = { now: () => Date.now() }, log =
     return { ensure, get, patch, stepsWith, decode };
 }
 
-module.exports = { createVideoAnalysisStore };
+/** A run's own folder in the work directory (server/video-analysis/index.js: <workDir>/<run id>/frame-NNN.jpg). */
+const RUN_FOLDER = /^run_[0-9A-HJKMNP-TV-Z]{26}$/i;
+
+/**
+ * Remove the work-directory folders (the keyframe JPEGs) of every video analysis whose row is gone: an erased
+ * account's, a pruned run's, or one an older release left behind. `db` may be a transaction, which then sees its own
+ * deletes. Only folders named like a run id are touched, so a work directory shared with anything else is safe. A row
+ * is written before its folder is made (index.js), so a folder of a run still working always has its row. Returns how
+ * many folders went; a folder that could not be read or removed is logged, never counted.
+ */
+async function removeOrphanFrames(db, dir, log = console) {
+    if (!dir) return 0;
+    let names;
+    try { names = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && RUN_FOLDER.test(e.name)).map((e) => e.name); }
+    catch (err) { if (err && err.code !== 'ENOENT') log.warn(`[video-analysis] work directory unreadable: ${err.code || err.message}`); return 0; }
+    let removed = 0;
+    for (let i = 0; i < names.length; i += 500) {
+        const batch = names.slice(i, i + 500);
+        const kept = new Set((await db.many('SELECT id FROM video_analyses WHERE id = ANY($1::text[])', [batch])).map((r) => r.id));
+        for (const name of batch) {
+            if (kept.has(name)) continue;
+            try { fs.rmSync(path.join(dir, name), { recursive: true, force: true }); removed++; }
+            catch (err) { log.warn(`[video-analysis] ${name}: frames not removed: ${err.code || err.message}`); }
+        }
+    }
+    return removed;
+}
+
+module.exports = { createVideoAnalysisStore, removeOrphanFrames };
