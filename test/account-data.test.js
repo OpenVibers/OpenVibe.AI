@@ -9,7 +9,9 @@ const assert = require('assert');
 const http = require('http');
 const { uncovered, createNetworkSender } = require('openvibe-sdk/account-data');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
-const { boot, suite } = require('./helpers');
+const fs = require('fs');
+const path = require('path');
+const { boot, suite, tmpDir } = require('./helpers');
 const { TABLES, EXEMPT } = require('../server/account-data');
 
 const t = suite('account-data');
@@ -39,10 +41,11 @@ async function startNetworkStub() {
 
 let sharedStub = null;
 let sharedH = null;
+const videoDir = tmpDir();
 async function getShared() {
     if (!sharedH) {
         sharedStub = await startNetworkStub();
-        sharedH = await boot({ env: { AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: sharedStub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret' } });
+        sharedH = await boot({ env: { AI_EVENTS_SECRET: SECRET, AI_EVENTS_SUBSCRIBE: '0', OV_NETWORK_INTERNAL_URL: sharedStub.url, OV_OAUTH_CLIENT_SECRET: 'ai-secret', AI_VIDEO_ANALYSIS_DIR: videoDir } });
     }
     sharedStub.calls.length = 0;
     return { h: sharedH, stub: sharedStub };
@@ -338,6 +341,36 @@ t.test('their search monitors, search work and webhooks go in their export and a
         assert.strictEqual(confirmation.body.erased.search_monitors, 1);
         assert.strictEqual(confirmation.body.erased.exchange_webhook_endpoints, 1);
     } finally { }
+});
+
+// A video analysis holds the video's input, transcript, captions, summary and named people, and its keyframes are
+// JPEGs in the work directory. Hers go with her account: the one she owns, and the one a service started for her
+// (the run names her; the row names no owner). Bo's stays, on disk too.
+t.test('her video analyses and their keyframes on disk go with her account; Bo\'s stay', async () => {
+    const { h } = await getShared();
+    const at = '2026-12-24T10:00:00.000Z';
+    const rows = [
+        ['run_01JZ0000000000000000000VA1', 'user', A, A],
+        ['run_01JZ0000000000000000000VA2', null, null, A],
+        ['run_01JZ0000000000000000000VB1', 'user', B, B],
+    ];
+    for (const [id, ownerType, ownerId, person] of rows) {
+        await h.db.exec(`INSERT INTO runs (id, workflow_key, workflow_version, status, requester_type, requester_id, on_behalf_of, input, input_hash, output, created_at)
+            VALUES ($1, 'video.analyze', 1, 'succeeded', 'service', 'live', $2, '{}', $1, '{}', $3)`, [id, JSON.stringify({ type: 'user', id: person }), at]);
+        await h.db.exec("INSERT INTO run_advisor_uses (id, run_id, seq, words, created_at) VALUES ($1, $2, 1, 5, $3)", [`adv_${id}`, id, at]);
+        await h.db.exec(`INSERT INTO video_analyses (id, run_id, owner_type, owner_id, input, report, created_at, updated_at)
+            VALUES ($1, $1, $2, $3, $4, $5, $6, $6)`, [id, ownerType, ownerId, JSON.stringify({ media_id: 'med_x' }), JSON.stringify({ summary: 'what was said' }), at]);
+        fs.mkdirSync(path.join(videoDir, id), { recursive: true });
+        fs.writeFileSync(path.join(videoDir, id, 'frame-000.jpg'), 'jpeg');
+    }
+    const body = JSON.stringify({ event: ev('evt_01JZ0000000000000000000D07', 'network.account.deleted', { deletion_id: 'del_01JZ0000000000000000000DX7', subject: A, aliases: [] }), seq: 1 });
+    const res = await fetch(`${h.base}/internal/events`, { method: 'POST', body, headers: { 'Content-Type': 'application/json', ...signDeliveryHeaders(body, SECRET) } });
+    assert.strictEqual((await res.json()).outcome, 'erased');
+    const left = (await h.db.many('SELECT id FROM video_analyses WHERE id = ANY($1::text[]) ORDER BY id', [rows.map((r) => r[0])])).map((r) => r.id);
+    assert.deepStrictEqual(left, ['run_01JZ0000000000000000000VB1'], 'her analyses are erased, the one a service started for her too');
+    const uses = (await h.db.many('SELECT run_id FROM run_advisor_uses WHERE run_id = ANY($1::text[]) ORDER BY run_id', [rows.map((r) => r[0])])).map((r) => r.run_id);
+    assert.deepStrictEqual(uses, ['run_01JZ0000000000000000000VB1'], 'the advisor uses on her runs go with them');
+    assert.deepStrictEqual(rows.map(([id]) => fs.existsSync(path.join(videoDir, id))), [false, false, true], 'her keyframes are removed from disk, Bo\'s stay');
 });
 
 t.test('shutdown', async () => { if (sharedH) await sharedH.stop(); if (sharedStub) await sharedStub.close(); });

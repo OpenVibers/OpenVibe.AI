@@ -66,6 +66,78 @@ const png = (color, w = 1280, h = 800) => sharp({ create: { width: w, height: h,
     assert.strictEqual(mine.brief.motif, 'orbit');
     assert.ok(/no image model/.test(mine.art_note));
 
+    // 3b. art: 'ai' says what happened to the image run, and a run still going when the cover stops waiting is
+    //     cancelled and its cost counted; one whose cancel does not take is listed as pending, its cost unknown.
+    {
+        let image = null; const cancelled = []; let cancelAnswer = null;
+        const slow = {
+            create: async (body) => ({ id: body.workflow === 'ai.image' ? 'run_img' : 'run_brief', workflow: body.workflow }),
+            wait: async (created) => (created.workflow === 'ai.image' ? { id: created.id, ...image } : { id: created.id, status: 'succeeded', output: {}, usage: { cost_usd: 0.001 } }),
+            cancel: async (id) => { cancelled.push(id); if (cancelAnswer instanceof Error) throw cancelAnswer; return { id, ...cancelAnswer }; },
+            get: async (id) => ({ id, status: 'running', usage: { cost_usd: 0 } }),
+        };
+        const slowKit = createCovers({ runs: slow, fetcher, log: null });
+        const ask = () => slowKit.make({ title: 'Slow art', images: [{ data_url: data[0] }], art: 'ai' }, { sub: 'usr_x', subject: { type: 'user', id: 'usr_x' } });
+
+        image = { status: 'running', usage: { cost_usd: 0 } };
+        cancelAnswer = { status: 'cancelled', usage: { cost_usd: 0.04, attempts: 1 }, error: { code: 'run.cancelled' } };
+        const late = await ask();
+        assert.deepStrictEqual(cancelled, ['run_img'], 'the image run still going is cancelled');
+        assert.strictEqual(late.art, 'drawn');
+        assert.ok(/did not answer in time/.test(late.art_note) && !/no image model/.test(late.art_note), late.art_note);
+        assert.strictEqual(late.cost_usd, 0.041, 'the cancelled image run\'s cost is in the cover\'s cost');
+        assert.strictEqual(late.cost_pending, undefined);
+
+        cancelled.length = 0;
+        image = { status: 'failed', usage: { cost_usd: 0.002, attempts: 1 }, error: { code: 'provider.unavailable' } };
+        const failed = await ask();
+        assert.deepStrictEqual(cancelled, [], 'a run that ended is not cancelled');
+        assert.ok(/failed \(provider\.unavailable\)/.test(failed.art_note) && !/no image model/.test(failed.art_note), failed.art_note);
+        assert.strictEqual(failed.cost_usd, 0.003);
+
+        image = { status: 'running', usage: { cost_usd: 0 } };
+        cancelAnswer = Object.assign(new Error('could not tell'), { code: 'run.cancel_unavailable' });
+        const stuck = await ask();
+        assert.deepStrictEqual(stuck.cost_pending, ['run_img'], 'a run whose cancel did not take is pending');
+        assert.ok(/still running/.test(stuck.art_note), stuck.art_note);
+        assert.strictEqual(stuck.cost_usd, 0.001, 'only the known cost');
+
+        // A wait that fails after the image run was made (its lookup errored) says nothing about the run: it is stopped,
+        // and when that does not take either its cost is pending, never read as nothing.
+        {
+            const stopped = [];
+            const broken = { ...slow,
+                create: async (body) => ({ run: { id: body.workflow === 'ai.image' ? 'run_img2' : 'run_brief2' }, workflow: body.workflow }),
+                wait: async (created) => { if (created.workflow === 'ai.image') throw new Error('the database did not answer'); return { id: created.run.id, status: 'succeeded', output: {}, usage: { cost_usd: 0.001 } }; },
+                cancel: async (id) => { stopped.push(id); return { id, status: 'cancelled', usage: { cost_usd: 0.04, attempts: 1 }, error: { code: 'run.cancelled' } }; },
+            };
+            const made = await createCovers({ runs: broken, fetcher, log: null }).make({ title: 'Lost wait', images: [{ data_url: data[0] }], art: 'ai' }, { sub: 'usr_x', subject: { type: 'user', id: 'usr_x' } });
+            assert.deepStrictEqual(stopped, ['run_img2'], 'the run whose wait failed is stopped');
+            assert.deepStrictEqual(made.runs, ['run_brief2', 'run_img2'], 'and listed');
+            assert.strictEqual(made.cost_usd, 0.041, 'its settled cost is counted');
+            const stuckKit = createCovers({ runs: { ...broken, cancel: async () => { throw new Error('the database did not answer'); }, get: async () => { throw new Error('the database did not answer'); } }, fetcher, log: null });
+            const lost = await stuckKit.make({ title: 'Lost wait', images: [{ data_url: data[0] }], art: 'ai' }, { sub: 'usr_x', subject: { type: 'user', id: 'usr_x' } });
+            assert.deepStrictEqual(lost.cost_pending, ['run_img2'], 'a run nobody could read or stop is pending, its cost unknown');
+            assert.strictEqual(lost.art, 'drawn');
+        }
+
+        const app = express();
+        app.use(express.json({ limit: '20mb' }));
+        app.use(coverRoutes({ runs: slow, auth: { appOrCap: () => (req, _res, next) => { req.principal = { sub: 'usr_x', subject: { type: 'user', id: 'usr_x' } }; next(); } }, config: {}, log: { error() {}, warn() {} }, fetcher }));
+        const srv = app.listen(0);
+        try {
+            const res = await fetch(`http://127.0.0.1:${srv.address().port}/v1/images/covers`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'Slow art', images: [{ data_url: data[0] }], art: 'ai' }) });
+            const body = await res.json();
+            assert.strictEqual(res.status, 200);
+            assert.strictEqual(body.x_openvibe.cost_usd, null, 'a pending cost is never told as known');
+            assert.deepStrictEqual(body.x_openvibe.cost_pending, ['run_img']);
+            assert.strictEqual(body.x_openvibe.cost_known_usd, 0.001);
+            assert.ok(/still running/.test(body.art_note));
+        } finally {
+            srv.close();
+        }
+    }
+
     // 4. The request's checks.
     const refused = (b) => { try { readRequest(b); return null; } catch (e) { return e.code || e.message; } };
     assert.strictEqual(refused({ images: [{ data_url: data[0] }] }), 'input.invalid', 'a title');

@@ -138,7 +138,8 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
     // What OpenVibe's own money may spend on one kind a day / a month (kind_spend_caps, migration 0104), beside the per-
     // provider caps. The router reads the image kind: over it, OpenVibe's own pictures use free models only. The speech
     // kind holds free speech before each call (server/speech-free.js). A run a person pays for with their own Vibes
-    // (runs.options person_pays) is never counted.
+    // (runs.options person_pays) is never counted. The flag is read as JSON: a run with history off has its options
+    // rewritten by Postgres (runs.js), which writes `"person_pays": true`.
     async function getKindCaps() {
         return await db.prepare('SELECT kind, daily_usd, monthly_usd, updated_by, updated_at FROM kind_spend_caps ORDER BY kind').all().catch(() => []);
     }
@@ -164,7 +165,7 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
         for (const r of await getCredits()) { const st = await creditState(r.provider_key).catch(() => null); if (st && st.left_usd > 0) credited.push(r.provider_key); }
         const notCredited = credited.length ? ` AND q.provider_key NOT IN (${credited.map(() => '?').join(', ')})` : '';
         const sum = async (from) => db.prepare(`SELECT COALESCE(SUM(q.cost_usd), 0) AS c, COUNT(*) AS n FROM requests q JOIN runs r ON r.id = q.run_id
-            WHERE q.operation = 'image' AND q.status = 'ok' AND q.created_at >= ? AND COALESCE(r.options, '') NOT LIKE '%"person_pays":true%'${task ? ' AND r.task_key = ?' : ''}${notCredited}`)
+            WHERE q.operation = 'image' AND q.status = 'ok' AND q.created_at >= ? AND COALESCE(r.options::jsonb ->> 'person_pays', '') <> 'true'${task ? ' AND r.task_key = ?' : ''}${notCredited}`)
             .get(...(task ? [from, task] : [from]), ...credited);
         const [today, mon] = await Promise.all([sum(day), sum(month)]);
         return { today_usd: Number(today.c || 0), pictures_today: Number(today.n || 0), month_usd: Number(mon.c || 0), pictures_month: Number(mon.n || 0) };
