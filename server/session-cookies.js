@@ -55,11 +55,15 @@ function createSessionCookies({ db, config, fetchImpl = guardedFetch, clock = { 
         return view(saved);
     }
     async function list(owner, subject) { return (await db.prepare('SELECT * FROM session_credentials WHERE owner=? AND subject=? ORDER BY provider').all(owner, subject)).map(view); }
+    // A session cookie's id is a bigint; an API key's id is its provider name ('deepseek'), and digits past the bigint
+    // range name no row either (PostgreSQL would refuse the comparison with an error, not answer "none").
+    const cookieId = (id) => /^\d{1,18}$/.test(String(id));
     async function remove(owner, subject, id) {
-        if (!/^\d+$/.test(String(id))) return false;
+        if (!cookieId(id)) return false;
         return (await db.prepare('DELETE FROM session_credentials WHERE owner=? AND subject=? AND id=?').run(owner, subject, id)).changes > 0;
     }
     async function balance(owner, subject, id = null) {
+        if (id != null && !cookieId(id)) return null;
         const row = id == null ? await db.prepare('SELECT * FROM session_credentials WHERE owner=? AND subject=? ORDER BY provider LIMIT 1').get(owner, subject) : await db.prepare('SELECT * FROM session_credentials WHERE owner=? AND subject=? AND id=?').get(owner, subject, id);
         if (!row) return null;
         if (row.expires_at && Date.parse(row.expires_at) <= clock.now()) {
