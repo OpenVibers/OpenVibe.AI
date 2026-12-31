@@ -218,7 +218,8 @@ address is no proof of what a page shows, and a bare number is no price ("bake a
   with no wall, or a price with its currency (`Trail Boot — CAD 240` is a product card, read). With nothing else given, nothing is searched, `things`
   is empty and `gaps` asks for a photo or a few words. When a link or a photo is given, every thing answered is one it
   names (most of its name, or a price, day, code or address the link's page writes whole); a thing only other pages name
-  is left out (`receipt.things_dropped`).
+  is left out (`receipt.things_dropped`). A word of the name written in katakana counts as written (`ウォータープルーフブーツ`
+  is `Waterproof Boots`) when it has three consonants or more (`server/search/find-kana.js`, `test/find-kana.test.js`).
 - **Time.** A find answers within 150 s (`FIND_TIME_MS`): then nothing more starts, the model step or search still running
   is stopped (`reason: "time"` on its step), and the answer is what was found by then, charged for what ran, with a gap
   that says so. api.openvibe.exchange waits 180 s for it and the MCP tool 170 s, so the answer always reaches the caller.

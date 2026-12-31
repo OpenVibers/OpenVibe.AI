@@ -21,6 +21,7 @@ const { siteOf, words } = require('./fusion');
 
 const { numberOf, moneyOf, unitOf, supportAmount, tidy } = require('./find-amounts');
 const { dateOf, supportDate } = require('./find-dates');
+const { kanaOf, inKana, numbersAfter } = require('./find-kana');
 
 const flat = (s) => String(s == null ? '' : s).normalize('NFKC').toLowerCase();
 const bare = (s) => flat(s).normalize('NFD').replace(/\p{M}+/gu, '');
@@ -145,15 +146,16 @@ function namePieces(text) {
  * Whether what was given (a page's words, what a photo shows, the asker's words) names a thing: at least half of its own
  * name (not its maker's) is there, and none of its numbers meets another one in the same place ("Air Max 90" is not named
  * by "Air Max 1"; "Moc Toe Mid" is not by a post that only says "timberland"; "6-inch Premium Waterproof Boots" is not by
- * one about the Sonic × Timberland 6-inch boot).
+ * one about the Sonic × Timberland 6-inch boot). A word of the name written in katakana is there as well (find-kana.js):
+ * a Japanese post that writes "ウォータープルーフブーツ" says "Waterproof Boots".
  */
 function namedBy(name, maker, given) {
-    const theirs = new Set(namePieces(maker)), all = namePieces(name), there = namePieces(given), has = new Set(there);
+    const theirs = new Set(namePieces(maker)), all = namePieces(name), there = namePieces(given), has = new Set(there), kana = kanaOf(given);
     const own = [...new Set(all)].filter((w) => !theirs.has(w));
     if (!own.length) return false;
-    const after = (w) => new Set(there.flatMap((x, i) => (x === w && i + 1 < there.length ? [there[i + 1]] : [])));
+    const after = (w) => new Set([...there.flatMap((x, i) => (x === w && i + 1 < there.length ? [there[i + 1]] : [])), ...numbersAfter(w, kana)]);
     const clash = all.some((w, i) => /^\d+$/.test(w) && !has.has(w) && i > 0 && [...after(all[i - 1])].some((x) => /^\d+$/.test(x)));
-    return !clash && own.filter((w) => has.has(w)).length * 2 >= own.length;
+    return !clash && own.filter((w) => has.has(w) || inKana(w, kana)).length * 2 >= own.length;
 }
 
 /** The voices among pages: one per site, and pages that carry the same text are one voice wherever they are. */
@@ -257,13 +259,15 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
  * a thing stands only when a page the model cites for it names it (half of its name's words, on that page), or writes one
  * of its numbers, prices, days, codes or addresses whole in its own words. Not by being at that address (the link given is
  * no proof of what it shows), and not by a bare number where the value is a price ("bake at 250 degrees" is no US$250).
- * A page about something else names nothing. rows: what the model says of the thing, [{ field, value, cited }].
+ * A page about something else names nothing. A word of the name it writes in katakana it names, as namedBy counts it.
+ * rows: what the model says of the thing, [{ field, value, cited }].
  */
 function aboutIt(name, rows, { fields, sources, cited = [] }) {
     const want = [...piecesOf(name)];
     const named = want.length && [...new Set(cited)].some((n) => {
-        const have = Number.isInteger(n) && sources[n - 1] ? piecesOf(`${sources[n - 1].title || ''}\n${sources[n - 1].text || ''}`) : new Set();
-        return want.filter((w) => have.has(w)).length * 2 >= want.length;
+        const page = Number.isInteger(n) && sources[n - 1] ? `${sources[n - 1].title || ''}\n${sources[n - 1].text || ''}` : '';
+        const have = piecesOf(page), kana = kanaOf(page.slice(0, 4000));
+        return want.filter((w) => have.has(w) || inKana(w, kana)).length * 2 >= want.length;
     });
     if (named) return true;
     const checked = new Map(fields.filter((f) => f.type !== 'text').map((f) => [f.name, f]));
