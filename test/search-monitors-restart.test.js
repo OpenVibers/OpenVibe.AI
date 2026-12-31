@@ -3,7 +3,9 @@
 // ref on its row; past the timeout the tick closes it as an error and gives the hold back (the key's reserved goes to
 // 0, nothing is charged); a run still going in this process is never closed; a late answer from the old process is not
 // kept or sent and not charged; a run made by an older release (no ref) closes too; a give-back that fails leaves the
-// run for the next round; and deleting the monitor gives the hold back first.
+// run for the next round; and deleting the monitor gives the hold back first. A hold and its ref commit together; a settle
+// that fails keeps the ref and the run's cost for the tick; a tick and a run's end never both end it; a delete reads every
+// page of held runs and refuses while any hold is left.
 const assert = require('node:assert/strict');
 const { testDb } = require('./db');
 const { createKeys } = require('../server/platform/keys');
@@ -145,6 +147,134 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         assert.equal((await old2Run.catch((e) => ({ threw: e.message }))).threw, undefined, 'the old process\'s late answer never throws');
         assert.equal((await monthOf(key.id)).spent, spentNow, 'and charges nothing');
         ok('deleting a monitor gives back the hold of a run left going');
+
+        const near = (a, b) => Math.abs(a - b) < 1e-9;
+        const iso = (ms) => new Date(ms).toISOString();
+
+        // reserve-gap: the process stops after the key's hold is taken and before the run's row says so. The hold and its
+        // ref commit together, so a stop before that commit leaves neither (a throw there rolls back as a dropped connection
+        // does); a stop after it leaves the ref, and the tick past the timeout gives the hold back, once.
+        const keyA = await keyFor(owner);
+        const stopping = { ...keys, reserve: async (...a) => { await keys.reserve(...a); throw new Error('the process stopped'); } };
+        const gapProc = boot(quick, stopping);
+        const monA = await gapProc.create(owner, { ...body, name: 'Gap lanterns' }, { keyId: keyA.id });
+        await gapProc.runNow(owner, monA.id).catch(() => null);
+        at += STALE_MS + 1;
+        await boot().tick();
+        assert.deepEqual(await monthOf(keyA.id), { spent: 0, reserved: 0 }, 'a stop before the hold and its ref commit holds nothing');
+        const h3 = hang();
+        const afterProc = boot(h3.search);
+        afterProc.runNow(owner, monA.id).catch(() => null);   // that process stops here: its search never answers
+        await h3.there;
+        const [linked] = (await afterProc.runs(owner, monA.id)).data;
+        assert.ok((await runOf(linked.id)).hold && (await monthOf(keyA.id)).reserved > 0, 'after the commit the run holds, with its ref');
+        at += STALE_MS + 1;
+        const recover = boot();
+        await recover.tick();
+        await recover.tick();
+        assert.deepEqual(await monthOf(keyA.id), { spent: 0, reserved: 0 }, 'the tick gives that hold back');
+        assert.deepEqual([(await runOf(linked.id)).status, (await runOf(linked.id)).hold], ['error', null]);
+        ok('a hold and its run\'s ref commit together: a stop before holds nothing, one after is given back once');
+
+        // settle-retry: the run answered ($0.02) but its settle failed and its last write did not. The ref and what the run
+        // cost stay on its row, and the next tick settles that cost, once; a settle that works charges once and leaves nothing.
+        const keyB = await keyFor(owner);
+        const pays = { search: async () => answer(0.02) };
+        const flaky = { ...keys, reserve: async (...a) => { const h = await keys.reserve(...a); return { ...h, settle: async () => { throw new Error('connection reset'); } }; } };
+        const flakyProc = boot(pays, flaky);
+        const monB = await flakyProc.create(owner, { ...body, name: 'Settle lanterns' }, { keyId: keyB.id });
+        const settledLater = await flakyProc.runNow(owner, monB.id);
+        assert.deepEqual([settledLater.status, settledLater.cost_usd], ['ok', 0.02], JSON.stringify(settledLater));
+        const owing = await runOf(settledLater.id);
+        assert.ok(owing.hold && owing.hold.id && near(owing.hold.cost_usd, 0.02), `the ref and the run's cost stay on its row: ${JSON.stringify(owing)}`);
+        assert.ok(near((await monthOf(keyB.id)).reserved, 0.05), 'still held');
+        await boot().tick();
+        await boot().tick();
+        const paidB = await monthOf(keyB.id);
+        assert.ok(near(paidB.spent, 0.02) && near(paidB.reserved, 0), `the tick settles $0.02, once: ${JSON.stringify(paidB)}`);
+        const closedB = await runOf(settledLater.id);
+        assert.deepEqual([closedB.status, Number(closedB.cost_usd), closedB.hold], ['ok', 0.02, null]);
+        const keyC = await keyFor(owner);
+        const monC = await boot(pays).create(owner, { ...body, name: 'Settled lanterns' }, { keyId: keyC.id });
+        const settledNow = await boot(pays).runNow(owner, monC.id);
+        await boot().tick();
+        const paidC = await monthOf(keyC.id);
+        assert.ok(near(paidC.spent, 0.02) && near(paidC.reserved, 0) && (await runOf(settledNow.id)).hold === null, `a settle that works charges once: ${JSON.stringify(paidC)}`);
+        ok('a run whose settle failed keeps its ref and cost, and the tick settles it once');
+
+        // close-after-read: another process's tick comes in after the run read itself 'running' and before it marks what it
+        // found as seen. The run's end and the close take its row in turn (inside the run's ending transaction the tick's
+        // statements wait for it, as they wait on the row's lock in PostgreSQL), so one of them wins whole: here the run, with
+        // its one new result, its event and its count; the tick then finds nothing to close.
+        const keyD = await keyFor(owner);
+        let closer = null, closing = null;
+        const pausing = { tx: (fn) => db.tx(fn), prepare: (sql) => {
+            const st = db.prepare(sql);
+            if (!/INSERT INTO search_monitor_seen/.test(sql)) return st;
+            return { ...st, get: async (...a) => {
+                const c = closer;
+                closer = null;
+                if (c) { if (db.inTransaction()) closing = db.detached(() => c.tick()); else await c.tick(); }
+                return st.get(...a);
+            } };
+        } };
+        const longSearch = { search: async () => { at += STALE_MS + 1; return answer(0.02); } };
+        const racing = createMonitors({ db: pausing, search: longSearch, keys, webhooks, now: clock, log: quiet, CHARGE });
+        const monD = await racing.create(owner, { ...body, name: 'Racing lanterns' }, { keyId: keyD.id });
+        const sentBefore = sent.length;
+        closer = boot();
+        const raced = await racing.runNow(owner, monD.id);
+        await closing;
+        assert.deepEqual([raced.status, raced.new_count], ['ok', 1], JSON.stringify(raced));
+        assert.equal((await runOf(raced.id)).status, 'ok', 'the tick did not close the run that ended');
+        assert.equal((await db.prepare('SELECT count(*)::int AS n FROM search_monitor_seen WHERE monitor_id = ?').get(monD.id)).n, 1);
+        assert.equal(sent.length - sentBefore, 1, 'one event');
+        assert.equal((await boot().get(owner, monD.id)).runs, 1, 'counted once');
+        const paidD = await monthOf(keyD.id);
+        assert.ok(near(paidD.spent, 0.02) && near(paidD.reserved, 0), JSON.stringify(paidD));
+        ok('a tick that comes in while a run ends never leaves what it found marked seen on a closed run');
+
+        // delete-pages: older runs without a ref fill whole pages before a paid run a stopped process left; deleting the
+        // monitor gives every hold back (199, 200, 201 of them), and refuses, keeping the monitor and the ref, while one cannot.
+        const filled = async (n, name, k = keys) => {
+            const keyE = await keyFor(owner);
+            const monE = await boot().create(owner, { ...body, name }, { keyId: keyE.id });
+            const from = at - STALE_MS - 3600000;
+            await db.prepare("INSERT INTO search_monitor_runs (id, monitor_id, started_at, status) SELECT 'monr_page_' || ? || '_' || lpad(g::text, 4, '0'), ?, ?::timestamptz + g * interval '1 millisecond', 'running' FROM generate_series(1, ?::int) g")
+                .run(name, monE.id, iso(from), n);
+            const h = await k.reserve(await keyRow(keyE.id), 'search:/v1/search/monitors', false, 0.05, true);
+            const paidRun = `monr_paid_${name}`;
+            await db.prepare("INSERT INTO search_monitor_runs (id, monitor_id, started_at, status, hold) VALUES (?, ?, ?, 'running', ?)").run(paidRun, monE.id, iso(from + 60000), JSON.stringify(h.ref));
+            return { keyE, monE, paidRun };
+        };
+        for (const n of [199, 200, 201]) {
+            const { keyE, monE } = await filled(n, `p${n}`);
+            assert.deepEqual(await boot().remove(owner, monE.id), { id: monE.id, removed: true });
+            assert.deepEqual(await monthOf(keyE.id), { spent: 0, reserved: 0 }, `${n} older runs: the paid run's hold is given back`);
+        }
+        const stuckPage = await filled(200, 'stuck');
+        const refused = await boot(quick, broken).remove(owner, stuckPage.monE.id).then(() => null, (e) => e);
+        assert.deepEqual([refused && refused.status, refused && refused.code], [503, 'search.monitor_busy'], String(refused));
+        assert.equal((await next.get(owner, stuckPage.monE.id)).id, stuckPage.monE.id, 'the monitor stays');
+        assert.ok((await runOf(stuckPage.paidRun)).hold && (await monthOf(stuckPage.keyE.id)).reserved > 0, 'and so do the ref and its hold');
+        await boot().remove(owner, stuckPage.monE.id);
+        assert.deepEqual(await monthOf(stuckPage.keyE.id), { spent: 0, reserved: 0 });
+        // A run started after this process booted, by a process that stopped since: the delete waits for it to be closed.
+        const keyG = await keyFor(owner);
+        const remover = boot();
+        const h4 = hang();
+        const stopped = boot(h4.search);
+        const monG = await stopped.create(owner, { ...body, name: 'Stopped lanterns' }, { keyId: keyG.id });
+        stopped.runNow(owner, monG.id).catch(() => null);   // never answers
+        await h4.there;
+        const wait = await remover.remove(owner, monG.id).then(() => null, (e) => e);
+        assert.deepEqual([wait && wait.status, wait && wait.code], [503, 'search.monitor_busy'], String(wait));
+        assert.ok((await monthOf(keyG.id)).reserved > 0 && (await remover.get(owner, monG.id)).id === monG.id, 'the monitor and its hold stay');
+        at += STALE_MS + 1;
+        await remover.tick();
+        assert.deepEqual(await remover.remove(owner, monG.id), { id: monG.id, removed: true });
+        assert.deepEqual(await monthOf(keyG.id), { spent: 0, reserved: 0 });
+        ok('deleting a monitor gives back every page of held runs, or refuses and keeps them');
     } finally { await dbh.close(); }
     console.log(`search monitors restart: ${pass} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

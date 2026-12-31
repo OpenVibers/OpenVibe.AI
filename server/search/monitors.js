@@ -32,6 +32,7 @@ const KEEP_NEW = 50;          // new results kept on a run, and sent
 const SEND_NEW = 25;          // new results in a webhook event
 const TICK_MS = 60_000;
 const DUE_PER_TICK = 5;
+const PAGE = 200;           // runs read at a time when closing cut-off runs
 // A run another process started and never finished (it restarted mid-run) is closed after this long: longer than any
 // one search runs. Runs going in this process are never closed this way, however long they take.
 const STALE_MS = 15 * 60000;
@@ -139,10 +140,20 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
     }
     async function remove(owner, id) {
         const r = await own(owner, id);
-        // A run a stopped process left going may hold on the key: it gives its hold back first, as its ref goes with the row.
-        if ((await closeCutOff({ before: bootAt, monitorId: r.id })).kept)
-            throw new AiError(503, 'search.monitor_busy', 'A run of this monitor still holds part of its key\'s cap and it could not be given back yet: try again in a minute');
-        await db.prepare('DELETE FROM search_monitors WHERE id = ?').run(r.id);
+        const busy = () => new AiError(503, 'search.monitor_busy', 'A run of this monitor still holds part of its key\'s cap and it could not be given back yet: try again in a minute');
+        // A run a stopped process left going may hold on the key, and so may a run whose settle failed: each gives its hold
+        // back first (every page of them), as its ref goes with the row.
+        if ((await closeCutOff({ before: bootAt, monitorId: r.id })).kept) throw busy();
+        // The delete itself refuses while any run still keeps a ref (one going now, or one started after the pass above):
+        // the monitor and its runs' rows are locked first, so a hold cannot be linked to a run between the check and the delete.
+        const removed = await db.tx(async () => {
+            await db.prepare('SELECT id FROM search_monitors WHERE id = ? FOR UPDATE').get(r.id);
+            const open = await db.prepare("SELECT id, hold FROM search_monitor_runs WHERE monitor_id = ? AND (status = 'running' OR hold IS NOT NULL) FOR UPDATE").all(r.id);
+            if (open.some((x) => x.hold != null)) return false;
+            await db.prepare('DELETE FROM search_monitors WHERE id = ?').run(r.id);
+            return true;
+        });
+        if (!removed) throw busy();
         return { id: r.id, removed: true };
     }
     async function runs(owner, id, { limit = 20 } = {}) {
@@ -172,9 +183,15 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 if (maxCost <= 0) body.free_only = true;
                 else {
                     body.max_cost_usd = maxCost;
-                    hold = await keys.reserve(key, 'search:/v1/search/monitors', false, maxCost, true);
-                    // Kept with the run, so a restart before it settles can still give it back.
-                    await db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running'").run(JSON.stringify(hold.ref), runId);
+                    // The hold and its ref on the run commit together: a process that stops before the commit took neither,
+                    // one that stops after it left the ref for the tick to give the hold back with. A run closed or removed
+                    // meanwhile takes no hold at all.
+                    hold = await db.tx(async () => {
+                        const h = await keys.reserve(key, 'search:/v1/search/monitors', false, maxCost, true);
+                        const linked = await db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running' RETURNING id").get(JSON.stringify(h.ref), runId);
+                        if (!linked) throw new AiError(409, 'search.monitor_run_closed', 'this run was closed, or its monitor removed, before it could hold on its key');
+                        return h;
+                    });
                 }
             } else body.free_only = true;
             out = await search.search('web', body, { subject: m.owner_subject, ...(hold ? { budget: hold.amount } : {}) });
@@ -182,46 +199,63 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         } catch (err) {
             error = (err && err.message) ? String(err.message).slice(0, 300) : 'the search failed';
             if (err && err[CHARGE] != null) cost = await settledCharge(err, CHARGE);
-        } finally {
-            if (hold) await hold.settle({ cost_usd: cost }).catch((e) => log.warn(`[monitors] settle ${m.id}: ${e.message}`));
         }
-        // Closed meanwhile as cut off (its hold given back at no charge, so the settle above charged nothing), or gone with
-        // its monitor: what it found is not kept, so the next run still finds it new, and nothing is sent.
-        const still = await db.prepare('SELECT status, cost_usd FROM search_monitor_runs WHERE id = ?').get(runId);
-        if (!still || still.status !== 'running') return { id: runId, status: 'error', new_count: 0, cost_usd: still ? usd(still.cost_usd) : usd(cost), error: still ? CUT_OFF : 'the monitor was removed while it ran' };
-        const fresh = [];
-        if (out) {
-            for (const r of out.results || []) {
-                const key = canonicalUrl(r.url);
-                if (!key) continue;
-                const added = await db.prepare('INSERT INTO search_monitor_seen (monitor_id, url_key, first_seen) VALUES (?, ?, ?) ON CONFLICT DO NOTHING RETURNING url_key').get(m.id, key, iso(started));
-                if (added) fresh.push({ title: r.title, url: r.url, snippet: r.snippet || '', published: r.published || null, ...(r.highlights ? { highlights: r.highlights } : {}), ...(r.summary ? { summary: r.summary } : {}) });
+        // The end of the run is one transaction with its row locked, and closeCutOff() takes the row the same way: either the
+        // tick closed it first (its hold given back at no charge) and nothing here is kept, or this run ends it, and only
+        // then are its results marked seen, its feed's records written and the run counted. The hold is settled at what the
+        // run cost; a settle that fails leaves the ref and that cost on the row, for the tick to settle (once) later.
+        const told = [];   // a feed's webhooks, sent once the transaction has committed
+        const end = await db.tx(async () => {
+            const still = await db.prepare('SELECT status, cost_usd FROM search_monitor_runs WHERE id = ? FOR UPDATE').get(runId);
+            const won = !!still && still.status === 'running';
+            let owed = null;
+            if (hold) {
+                await db.tx(() => hold.settle({ cost_usd: cost })).catch((e) => {
+                    log.warn(`[monitors] settle ${m.id}: ${e.message}`);
+                    if (won) owed = { ...hold.ref, cost_usd: usd(cost) };
+                });
             }
-        }
-        // A Find feed keeps one record per thing, its changes and its new/changed/ending events (server/search/find-feeds.js).
-        // Its records failing, or its facts step not running, is the run failing (it was paid for and learned nothing), never ok.
-        let feed = null;
-        if (out && m.feed) {
-            feed = await absorb(db, m, out.results, runId, started, { webhooks, log, now }).catch((e) => {
-                log.warn(`[monitors] feed ${m.id}: ${e.message}`);
-                error = error || `the feed's records could not be written: ${String((e && e.message) || 'unknown').slice(0, 200)}`;
-                return null;
-            });
-            const facts = (out.receipt && Array.isArray(out.receipt.steps) ? out.receipt.steps : []).find((x) => x && x.step === 'summaries');
-            if (facts && facts.status !== 'ok') error = error || `the feed's facts step did not run (${String(facts.reason || facts.status).slice(0, 60)}): nothing was read from the pages`;
-        }
-        const kept = fresh.slice(0, KEEP_NEW);
-        const wrote = await db.prepare("UPDATE search_monitor_runs SET finished_at = ?, status = ?, found = ?, new_count = ?, cost_usd = ?, results = ?, error = ?, hold = NULL WHERE id = ? AND status = 'running' RETURNING id")
-            .get(iso(now()), error ? 'error' : 'ok', out ? (out.results || []).length : 0, fresh.length, usd(cost), JSON.stringify(kept), error, runId);
-        if (!wrote) return { id: runId, status: 'error', new_count: 0, cost_usd: 0, error: CUT_OFF };   // closed as cut off meanwhile: counted once
-        await db.prepare('UPDATE search_monitors SET last_run_at = ?, last_error = ?, runs = runs + 1, updated_at = ? WHERE id = ?').run(iso(started), error, iso(now()), m.id);
-        if (fresh.length && !m.feed && webhooks && typeof webhooks.emit === 'function') {
+            // Closed meanwhile as cut off (the settle above then charged nothing: the hold was given back already), or gone
+            // with its monitor: what it found is not kept, so the next run still finds it new, and nothing is sent.
+            if (!won) return { id: runId, status: 'error', new_count: 0, cost_usd: still ? usd(still.cost_usd) : usd(cost), error: still ? CUT_OFF : 'the monitor was removed while it ran' };
+            const fresh = [];
+            if (out) {
+                for (const r of out.results || []) {
+                    const key = canonicalUrl(r.url);
+                    if (!key) continue;
+                    const added = await db.prepare('INSERT INTO search_monitor_seen (monitor_id, url_key, first_seen) VALUES (?, ?, ?) ON CONFLICT DO NOTHING RETURNING url_key').get(m.id, key, iso(started));
+                    if (added) fresh.push({ title: r.title, url: r.url, snippet: r.snippet || '', published: r.published || null, ...(r.highlights ? { highlights: r.highlights } : {}), ...(r.summary ? { summary: r.summary } : {}) });
+                }
+            }
+            // A Find feed keeps one record per thing, its changes and its new/changed/ending events (server/search/find-feeds.js).
+            // Its records failing, or its facts step not running, is the run failing (it was paid for and learned nothing), never ok.
+            let feed = null;
+            if (out && m.feed) {
+                const later = webhooks && typeof webhooks.findFeed === 'function' ? { findFeed: async (x) => { told.push(x); return 1; } } : null;
+                feed = await db.tx(() => absorb(db, m, out.results, runId, started, { webhooks: later, log, now })).catch((e) => {
+                    log.warn(`[monitors] feed ${m.id}: ${e.message}`);
+                    error = error || `the feed's records could not be written: ${String((e && e.message) || 'unknown').slice(0, 200)}`;
+                    told.length = 0;
+                    return null;
+                });
+                const facts = (out.receipt && Array.isArray(out.receipt.steps) ? out.receipt.steps : []).find((x) => x && x.step === 'summaries');
+                if (facts && facts.status !== 'ok') error = error || `the feed's facts step did not run (${String(facts.reason || facts.status).slice(0, 60)}): nothing was read from the pages`;
+            }
+            const kept = fresh.slice(0, KEEP_NEW);
+            await db.prepare("UPDATE search_monitor_runs SET finished_at = ?, status = ?, found = ?, new_count = ?, cost_usd = ?, results = ?, error = ?, hold = ? WHERE id = ?")
+                .run(iso(now()), error ? 'error' : 'ok', out ? (out.results || []).length : 0, fresh.length, usd(cost), JSON.stringify(kept), error, owed ? JSON.stringify(owed) : null, runId);
+            await db.prepare('UPDATE search_monitors SET last_run_at = ?, last_error = ?, runs = runs + 1, updated_at = ? WHERE id = ?').run(iso(started), error, iso(now()), m.id);
+            return { id: runId, status: error ? 'error' : 'ok', new_count: fresh.length, cost_usd: usd(cost), ...(error ? { error } : {}), ...(feed ? { feed } : {}), kept };
+        });
+        const { kept, ...result } = end;
+        for (const x of told) await webhooks.findFeed(x).catch((e) => log.warn(`[find-feeds] ${m.id} ${x.event && x.event.type} ${x.event && x.event.id} webhook: ${e && e.message}`));
+        if (kept && kept.length && !m.feed && webhooks && typeof webhooks.emit === 'function') {
             await webhooks.emit({ owner: m.owner_subject, type: 'search.monitor', source: runId, data: {
-                monitor: { id: m.id, name: m.name }, run: { id: runId, at: iso(started), new_count: fresh.length, cost_usd: usd(cost) },
+                monitor: { id: m.id, name: m.name }, run: { id: runId, at: iso(started), new_count: result.new_count, cost_usd: result.cost_usd },
                 results: kept.slice(0, SEND_NEW),
             } }).catch((e) => log.warn(`[monitors] webhook ${m.id}: ${e.message}`));
         }
-        return { id: runId, status: error ? 'error' : 'ok', new_count: fresh.length, cost_usd: usd(cost), ...(error ? { error } : {}), ...(feed ? { feed } : {}) };
+        return result;
     }
 
     /** Run it now (outside its schedule), and say what was new. */
@@ -237,35 +271,55 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
      * Runs left 'running' by a process that stopped mid-run: started before `before` and not going here. Each gives its
      * key hold back (no answer, so no charge) and then ends as an error, its cost what the key was charged for it (0, or
      * what the process that ran it settled first); when the hold cannot be given back the run is left as it is
-     * (`kept`), so the next round tries again and its ref is never lost.
+     * (`kept`), so the next round tries again and its ref is never lost. Runs that ended but whose settle failed (their
+     * ref still on the row, with what they cost) are settled at that cost. Every page is read, never only the first.
+     * Each run is taken with its row locked, as the end of a run takes it (runIt): one of the two ends it, never both;
+     * a row its own process is ending right now is skipped, and seen again next round if it is still open.
      */
     async function closeCutOff({ before, monitorId = null }) {
-        const rows = await db.prepare(`SELECT id, monitor_id, started_at, hold FROM search_monitor_runs WHERE status = 'running' AND started_at < ?${monitorId ? ' AND monitor_id = ?' : ''}
-            ORDER BY started_at LIMIT 200`).all(...[iso(before), ...(monitorId ? [monitorId] : [])]);
+        const parse = (v) => (v == null ? null : typeof v === 'string' ? JSON.parse(v) : v);
         let closed = 0, kept = 0;
-        for (const x of rows) {
-            if (live.has(x.id)) continue;
-            const ref = x.hold == null ? null : typeof x.hold === 'string' ? JSON.parse(x.hold) : x.hold;
-            let charged = 0;
+        const one = (x) => db.tx(async () => {
+            const cur = await db.prepare('SELECT status, hold, cost_usd, started_at, monitor_id FROM search_monitor_runs WHERE id = ? FOR UPDATE SKIP LOCKED').get(x.id);
+            if (!cur) return;
+            const running = cur.status === 'running';
+            const ref = parse(cur.hold);
+            if (!running && !ref) return;
+            let charged = null;
             if (ref) {
-                try {
-                    if (!keys) throw new Error('no Exchange keys here');
-                    const h = await keys.resume(ref);        // null: settled already, so nothing is held
-                    if (h) await h.settle({ cost_usd: 0 });
-                    const u = await db.prepare("SELECT cost_usd FROM exchange_key_usage WHERE id = ? AND key_id = ? AND status <> 'reserved'").get(String(ref.id), String(ref.key_id));
-                    charged = u ? usd(u.cost_usd) : 0;
-                } catch (e) { log.warn(`[monitors] settle ${x.monitor_id}: ${e.message}`); kept++; continue; }
+                if (!keys) throw new Error('no Exchange keys here');
+                const h = await keys.resume(ref);        // null: settled already, so nothing is held
+                const owed = ref.cost_usd != null && Number.isFinite(Number(ref.cost_usd)) ? Number(ref.cost_usd) : Number(cur.cost_usd) || 0;
+                if (h) await h.settle({ cost_usd: running ? 0 : owed });
+                const u = await db.prepare("SELECT cost_usd FROM exchange_key_usage WHERE id = ? AND key_id = ? AND status <> 'reserved'").get(String(ref.id), String(ref.key_id));
+                charged = u ? usd(u.cost_usd) : null;
             }
-            const took = await db.prepare("UPDATE search_monitor_runs SET status = 'error', error = ?, cost_usd = ?, hold = NULL, finished_at = ? WHERE id = ? AND status = 'running' RETURNING id")
-                .get(CUT_OFF, charged, iso(now()), x.id);
-            if (!took) continue;
-            const at = new Date(x.started_at).toISOString();
+            if (!running) {
+                await db.prepare('UPDATE search_monitor_runs SET hold = NULL, cost_usd = COALESCE(?::double precision, cost_usd) WHERE id = ?').run(charged, x.id);
+                return;
+            }
+            await db.prepare("UPDATE search_monitor_runs SET status = 'error', error = ?, cost_usd = ?, hold = NULL, finished_at = ? WHERE id = ?")
+                .run(CUT_OFF, charged || 0, iso(now()), x.id);
+            const at = new Date(cur.started_at).toISOString();
             await db.prepare(`UPDATE search_monitors SET runs = runs + 1, updated_at = ?,
                 last_error = CASE WHEN last_run_at IS NULL OR last_run_at <= ?::timestamptz THEN ? ELSE last_error END,
                 last_run_at = CASE WHEN last_run_at IS NULL OR last_run_at < ?::timestamptz THEN ?::timestamptz ELSE last_run_at END WHERE id = ?`)
-                .run(iso(now()), at, CUT_OFF, at, at, x.monitor_id);
-            closed++;
-        }
+                .run(iso(now()), at, CUT_OFF, at, at, cur.monitor_id);
+            return 'closed';
+        }).then((done) => { if (done === 'closed') closed++; }, (e) => { log.warn(`[monitors] settle ${x.monitor_id}: ${e && e.message}`); kept++; });
+        // Page by page, after the last row read (not from the start again), so runs left kept never hide the ones behind them.
+        const pages = async (where, args) => {
+            const scope = monitorId ? ' AND monitor_id = ?' : '';
+            for (let after = null; ;) {
+                const rows = await db.prepare(`SELECT id, monitor_id, started_at FROM search_monitor_runs WHERE ${where}${scope}${after ? ' AND (started_at, id) > (?::timestamptz, ?)' : ''}
+                    ORDER BY started_at, id LIMIT ${PAGE}`).all(...args, ...(monitorId ? [monitorId] : []), ...(after ? [after.started_at, after.id] : []));
+                for (const x of rows) if (!live.has(x.id)) await one(x);
+                if (rows.length < PAGE) return;
+                after = rows[rows.length - 1];
+            }
+        };
+        await pages("status = 'running' AND started_at < ?", [iso(before)]);
+        await pages("status <> 'running' AND hold IS NOT NULL", []);
         if (closed) log.warn(`[monitors] closed ${closed} run(s) cut off by a restart`);
         return { closed, kept };
     }
