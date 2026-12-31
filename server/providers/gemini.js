@@ -105,7 +105,7 @@ function createGeminiProvider(record, { apiKey = '', fetchImpl = globalThis.fetc
             }
         }
         const text = textOf(j);
-        return { ...textStatus.gemini(j), text, json: null, model: j.modelVersion || model(req), usage: u, ...(measured ? { measuredUsage: measured } : {}) };
+        return { ...textStatus.gemini(j), text, json: null, reportedModel: j.modelVersion, model: j.modelVersion || model(req), usage: u, ...(measured ? { measuredUsage: measured } : {}) };
     }
 
     const chat = async (req) => {

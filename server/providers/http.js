@@ -37,7 +37,7 @@ function createHttpSeamProvider(record, { apiKey = '', fetchImpl = globalThis.fe
             text: typeof j.text === 'string' ? j.text : (j.json ? JSON.stringify(j.json) : ''),
             json: j.json && typeof j.json === 'object' ? j.json : null,
             vectors: Array.isArray(j.vectors) ? j.vectors : undefined,
-            model: j.model || req.model,
+            reportedModel: j.model, model: j.model || req.model,
             synthetic: j.synthetic === true,
             usage: { input: Number(u.input) || 0, output: Number(u.output) || 0, cached: Number(u.cached) || 0 },
             ...(stop ? { finishReason: stop } : {}),

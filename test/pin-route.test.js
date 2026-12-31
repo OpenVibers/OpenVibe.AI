@@ -185,6 +185,33 @@ t.test('an explicit offer takes precedence over a task category winner', async (
     }
 });
 
+t.test('a Bench pin is a request, not confirmation of the model that answered', async () => {
+    const bench = () => token('bench', ['ai.run.create', 'ai.run.read'], { ns: ['ai.*'] });
+    const previous = a.handler;
+    try {
+        for (const [caller, reported, expected] of [
+            [bench, undefined, 'unknown'], [bench, '   ', 'unknown'],
+            [bench, 'a-model', 'a-model'], [bench, 'alternate', 'alternate'],
+            [design, undefined, 'a-model'],
+        ]) {
+            a.handler = () => ({ text: 'done', model: reported, usage: { input: 3, output: 4 } });
+            const tok = caller();
+            const r = await request(h.base, 'POST', '/api/v1/generate?wait=60000', { tok, body: {
+                prompt: 'compare', route: { provider: 'seam-a', model: 'a-model' }, options: { cache: false },
+            } });
+            assert.equal(r.status, 201, r.text);
+            assert.equal(a.last.model, 'a-model', 'the pin still selects the requested model');
+            assert.equal(r.body.run.provenance.model, expected);
+            const saved = await request(h.base, 'GET', `/api/v1/runs/${r.body.run.id}`, { tok });
+            assert.equal(saved.status, 200, saved.text);
+            assert.equal(saved.body.run.provenance.model, expected, 'polling shows the same answer label');
+            if (!reported) assert.equal(saved.body.requests.find(x => x.status === 'ok').model_key, 'a-model');
+        }
+    } finally {
+        a.handler = previous;
+    }
+});
+
 t.test('shutdown', async () => {
     await h.stop();
     await a.close();
