@@ -2243,7 +2243,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 ...(tools ? { tools, toolChoice: o.tool_choice === 'none' ? 'none' : 'auto' } : {}) });
             const usage = result.usage;
             const latency = Date.now() - t0;
-            if (ctx.logRequest) ctx.logRequest({ ...base, model_key: result.model, status: 'ok', output_hash: sha256(result.text || ''), tokens_in: usage.input, tokens_out: usage.output, tokens_cached: 0, tokens_estimated: 0, cost_usd: 0, latency_ms: latency });
+            // credential_provider and run_cost_usd stay in memory (the run's failed path reads them, server/runs.js): a
+            // machine's answer is the person's own and costs the run 0.
+            if (ctx.logRequest) ctx.logRequest({ ...base, model_key: result.model, status: 'ok', output_hash: sha256(result.text || ''), tokens_in: usage.input, tokens_out: usage.output, tokens_cached: 0, tokens_estimated: 0, cost_usd: 0, latency_ms: latency, credential_provider: 'link', run_cost_usd: 0 });
             const message = result.message || { role: 'assistant', content: result.text };
             const out = completing
                 ? { completion: { choices: [{ index: 0, message, finish_reason: result.finish || (message.tool_calls ? 'tool_calls' : 'stop') }], system_fingerprint: null }, text: result.text, json: null, model: result.model, usage }
@@ -2256,7 +2258,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     attempts: [{ key: 'your machine', provider: 'link', model: result.model, why: 'your own machine', status: 'ok', error: null }],
                     openvibe: ownFacts } };
         } catch (err) {
-            if (ctx.logRequest) ctx.logRequest({ ...base, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: classifyFailure(err)?.class || null });
+            if (ctx.logRequest) ctx.logRequest({ ...base, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : 'error', latency_ms: Date.now() - t0, error: String(err && err.message || err).slice(0, 500), error_class: classifyFailure(err)?.class || null, credential_provider: 'link' });
             if (ctx.signal && ctx.signal.aborted) throw new AiError(409, 'run.cancelled', 'run was cancelled');
             throw err;
         }
@@ -2385,7 +2387,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 charge = { model: result.model || model, cost: keyCost.usd, reported: keyCost.reported, tokensIn: usage.input || 0, tokensOut: usage.output || 0 };
                 if (ctx.logRequest) {
                     logged = ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0, tokens_reasoning: usage.reasoning || 0,
-                        tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: keyCost.usd, cost_reported: keyCost.reported, latency_ms: latency });
+                        tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: keyCost.usd, cost_reported: keyCost.reported, latency_ms: latency,
+                        // In memory only: the run's failed path (server/runs.js) counts the run's cost, not the key's, and its
+                        // receipt names the key's provider (a run that fails after this answer has no explain to read it from).
+                        credential_provider: cred.provider, run_cost_usd: cost });
                 }
                 // A key stored with a gateway's endpoint (a base_url at OpenRouter on another provider's name): the receipt's
                 // privacy label must not read the house record of that name (server/exchange/privacy.js). Only the fact.
@@ -2395,7 +2400,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             } catch (err) {
                 lastErr = err;
                 if (ctx.signal && ctx.signal.aborted) throw new AiError(409, 'run.cancelled', 'run was cancelled');
-                if (ctx.logRequest) ctx.logRequest({ ...base, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : err && err.code === 'provider.timeout' ? 'timeout' : 'error', latency_ms: Date.now() - t0, error: scrub(err && err.message || err).slice(0, 500), error_class: classifyFailure(err)?.class || null });
+                if (ctx.logRequest) ctx.logRequest({ ...base, ...(err && err.cooling ? { skip_reason: 'node_cooling_down' } : {}), status: err && err.cooling ? 'skipped' : err && err.code === 'provider.timeout' ? 'timeout' : 'error', latency_ms: Date.now() - t0, error: scrub(err && err.message || err).slice(0, 500), error_class: classifyFailure(err)?.class || null, credential_provider: cred.provider });
                 // L36 Y8: the provider refused the key (401/403). The key becomes failing and the event says so.
                 if (err && (err.status === 401 || err.status === 403) && typeof ctx.onCredentialFailed === 'function') {
                     await ctx.onCredentialFailed({ owner: cred.owner || null, subject: cred.subject || null, provider: cred.provider, providerKey: cred.providerKey, error: scrub(err.message) });

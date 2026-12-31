@@ -1456,14 +1456,15 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
      * the latency, why the router chose it, the fallbacks it would have used, who paid and the privacy label.
      * A receipt that cannot be written never fails the answer: it is written after it.
      */
-    async function writeReceipt({ row, explain = null, usage = {}, provider = null, model = null, latencyMs = null, ttftMs = null, money = null, payer = null, strict = false }) {
+    async function writeReceipt({ row, explain = null, usage = {}, provider = null, model = null, latencyMs = null, ttftMs = null, money = null, payer = null, keyProvider = null, strict = false }) {
         if (!receipts) return null;
         try {
             const answerProvider = provider || row.provider_key || null;
             const answerModel = model || row.model_key || null;
             // A person's own key is metered under byo:<owner>:<subject>: the offer that answered is their key's provider.
             const byok = Boolean(answerProvider && String(answerProvider).startsWith('byo:'));
-            const credentialProvider = byok ? answeredKeyProvider(explain) : null;
+            // keyProvider: the failed path's, from its last attempt (its explain is often null, and names no attempt).
+            const credentialProvider = byok ? (keyProvider || answeredKeyProvider(explain)) : null;
             // Its price is the one the run's cost was worked out on (pool.ownKeyRunPrice: AI_PRICING_JSON as typed), not
             // the network's card for that provider, which carries the network's markup and the owner's override (12-24).
             // A model AI_PRICING_JSON does not price, and the person's own machine, cost the run 0: no price is shown.
@@ -2131,7 +2132,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 usage.reasoning += Number(attempt.tokens_reasoning) || 0;
                 usage.cached += Number(attempt.tokens_cached) || 0;
                 usage.cache_write += Number(attempt.tokens_cache_write) || 0;
-                cost += Number(attempt.cost_usd) || 0;
+                // An answer on a person's own key logs what the key spent (its daily limit reads that); the run's own cost
+                // is what the pool worked out for the run (run_cost_usd, AI_PRICING_JSON only, 0 on their machine), as on
+                // the success path: what the key spent is not OpenVibe's, also when the run fails after the answer.
+                cost += Number(attempt.run_cost_usd ?? attempt.cost_usd) || 0;
             }
             if (physical) {
                 Object.assign(usage, physical.usage);
@@ -2183,7 +2187,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // that transaction has committed. settled: Billing's answer to a settle told before (an ordinary run).
             const accountFailed = async (finished, inTx, settled = null) => {
                 const money = settled && settled.charge_nano_usd != null ? { charged_usd: Number(settled.charge_nano_usd) / 1e9 } : null;
-                await writeReceipt({ row: finished, explain: parseJson(explain, null), usage, money, strict: inTx });
+                await writeReceipt({ row: finished, explain: parseJson(explain, null), usage, money, keyProvider: (lastAttempt && lastAttempt.credential_provider) || null, strict: inTx });
                 // What the settle charged their Balance: Billing's answer, else the charge of the staged body (Billing
                 // hears of a batch answer's after the commit). None when the hold was released, or when the route cost
                 // more than the customer was charged.

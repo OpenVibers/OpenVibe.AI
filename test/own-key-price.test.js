@@ -11,7 +11,8 @@
 //     rates; a 0 nobody reported (a row from before requests.cost_reported, an answer not logged) is still not free;
 //   - an answer's reasoning is priced once: the key's row counts it in its output, its price counts it once;
 //   - what the key spent is the key's, not OpenVibe's: the run's own cost stays as before, so the Setup page's monthly
-//     cap and an Exchange key's monthly cap do not count it.
+//     cap and an Exchange key's monthly cap do not count it;
+//   - the run's receipt shows the price its cost was worked out on, also for a run that fails after its answer.
 const assert = require('assert');
 const { boot, request, token, suite, ALL } = require('./helpers');
 const { openAiCompatibleUsage, addUsage } = require('../server/providers/usage');
@@ -20,11 +21,13 @@ const { createKeyDayLimit } = require('../server/key-day-limit');
 const t = suite('own-key-price');
 const KEY = 'cd'.repeat(32);
 const API_KEY = 'sk-test-price-0123456789WXYZ';
-const people = { jo: 'usr_01JAB2C3D4E5F6G7H8J9K0PRD1', kim: 'usr_01JAB2C3D4E5F6G7H8J9K0PRD2', ana: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC1', ben: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC2', cy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC3', di: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC4', ed: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC6', gus: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC7', hal: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC8', ivy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC9' };
+const people = { jo: 'usr_01JAB2C3D4E5F6G7H8J9K0PRD1', kim: 'usr_01JAB2C3D4E5F6G7H8J9K0PRD2', ana: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC1', ben: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC2', cy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC3', di: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC4', ed: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC6', gus: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC7', hal: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC8', ivy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC9', max: 'usr_01JAB2C3D4E5F6G7H8J9K0PRD3', nia: 'usr_01JAB2C3D4E5F6G7H8J9K0PRD4' };
 const tok = (who) => token(who, ALL, { sub: people[who], actorType: 'user' });
 const logs = [];
 const capture = { log: (...a) => logs.push(a.join(' ')), info: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) };
 let h;
+// A person's own machine (server/machines.js): it answers 100 prompt tokens with words no JSON workflow can use.
+const machineModels = { enabled: true, async chat(args) { return { text: 'not json at all', model: args.model, usage: { input: 100, output: 0, cached: 0 } }; } };
 
 // The provider: every answer used 100 prompt tokens; OpenRouter also says what it cost. think-model also wrote 100
 // completion tokens, 40 of them reasoning.
@@ -61,7 +64,7 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
 
 t.test('boot', async () => {
     // Only 'listed' has an AI_PRICING_JSON entry (no default); the standard rates are $3 / $15 per million tokens.
-    h = await boot({ env: { AI_CREDENTIALS_KEY: KEY, AI_FREE_PROVIDERS: 'stub', AI_PRICING_JSON: JSON.stringify({ listed: { in: 2000, out: 0 } }), AI_INPUT_COST_PER_MTOK: '3', AI_OUTPUT_COST_PER_MTOK: '15' }, credentialFetch, log: capture });
+    h = await boot({ env: { AI_CREDENTIALS_KEY: KEY, AI_FREE_PROVIDERS: 'stub', AI_PRICING_JSON: JSON.stringify({ listed: { in: 2000, out: 0 } }), AI_INPUT_COST_PER_MTOK: '3', AI_OUTPUT_COST_PER_MTOK: '15' }, credentialFetch, log: capture, machineModels });
     for (const [provider, base] of [['openai', 'https://api.openai.com/v1'], ['openrouter', 'https://openrouter.ai/api/v1']]) {
         if (!await h.registry.getProvider(provider)) await h.registry.upsertProvider({ key: provider, kind: 'openai', status: 'disabled', base_url: base }, { origin: 'admin' });
         // The catalog's list price: $1000 per million input tokens, so 100 tokens cost $0.10.
@@ -262,6 +265,45 @@ t.test('an own-key run\'s receipt shows the price of the run\'s cost, not the ne
         await h.registry.upsertProvider(openai, { origin: 'admin' });
         await h.registry.upsertModel({ provider_key: 'openai', model_key: 'listed', type: 'chat', status: 'active', cost: { in_per_mtok: 1000, out_per_mtok: 0 }, metadata: {} });
     }
+});
+
+// A run that fails after the answer (the workflow found nothing usable in it) is priced as one that succeeded: the run's
+// cost is what the answer cost the run, never what the key spent, and its receipt names the price that cost was worked
+// out on. Max's run on his key was stored at the key's $0.10; a failed answer on a person's machine showed $2000 a million.
+t.test('an own-key or own-machine run that fails after its answer costs the run what a success would, and its receipt agrees', async () => {
+    const { createReceipts } = require('../server/exchange/receipts');
+    const receipts = createReceipts({ db: h.db });
+    const failedRun = (tk, extra = {}) => request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: tk, body: { workflow: 'ai.classify', input: { text: 'hello', labels: ['a', 'b'] }, ...extra } });
+    const settled = async (r) => {
+        assert.strictEqual(r.status, 201, r.text.slice(0, 400));
+        assert.strictEqual(r.body.run.status, 'failed', r.text.slice(0, 600));
+        assert.strictEqual(r.body.run.error.code, 'output.empty');
+        const row = await h.db.prepare('SELECT cost_usd FROM runs WHERE id = ?').get(r.body.run.id);
+        return { cost: Number(row.cost_usd), receipt: await receipts.forRun(r.body.run.id) };
+    };
+    // cat-model: AI_PRICING_JSON does not price it, so it costs the run 0; the key's own row still carries its $0.10.
+    await addKey('max', 'openai', 'cat-model');
+    let { cost, receipt } = await settled(await failedRun(tok('max')));
+    assert.deepStrictEqual(await costs('max', 'openai'), [0.1], 'the key\'s row carries what the key spent (its daily limit reads it)');
+    assert.strictEqual(cost, 0, 'the run\'s own cost is not the key\'s spend');
+    assert.strictEqual(receipt.cost_usd, 0);
+    assert.deepStrictEqual(receipt.price, { in_per_mtok: null, out_per_mtok: null, cached_per_mtok: null, source: 'urn:openvibe:ai:unverified:unpriced' });
+    // listed: AI_PRICING_JSON prices it at $2000 a million in, so 100 tokens cost the run $0.20, and the receipt says so.
+    await addKey('max', 'openai', 'listed');
+    ({ cost, receipt } = await settled(await failedRun(tok('max'))));
+    assert.ok(near(cost, 0.2), `cost ${cost}`);
+    assert.deepStrictEqual(receipt.price, { in_per_mtok: 2000, out_per_mtok: 0, cached_per_mtok: 200, source: 'urn:openvibe:ai:unverified:pricing' });
+    assert.ok(near(receipt.cost_usd, receipt.usage.tokens_in * receipt.price.in_per_mtok / 1e6), `cost ${receipt.cost_usd} is its tokens at its price`);
+    // A person's own machine costs the run 0, whatever AI_PRICING_JSON says of its model: no price, failed or not.
+    const svc = token('chat', [...ALL, 'ai.credential.manage']);
+    const put = await request(h.base, 'PUT', `/api/v1/credentials/${people.nia}`, { tok: svc, body: { provider: 'link', machine: 'dev_01M5YGM39VC2RRGDQPRD6D4SHD', models: { chat: 'listed' } } });
+    assert.strictEqual(put.status, 200, put.text);
+    ({ cost, receipt } = await settled(await failedRun(svc, { credential: { subject: people.nia } })));
+    assert.strictEqual(receipt.offer.provider, `byo:chat:${people.nia}`, 'answered on nia\'s machine');
+    assert.strictEqual(receipt.usage.tokens_in, 100);
+    assert.strictEqual(cost, 0);
+    assert.strictEqual(receipt.cost_usd, 0);
+    assert.deepStrictEqual(receipt.price, { in_per_mtok: null, out_per_mtok: null, cached_per_mtok: null, source: null }, 'the price of a machine\'s answer is none, as when it succeeds');
 });
 
 t.test('shutdown', async () => { if (h) await h.stop(); });
