@@ -5,7 +5,8 @@ This is the engineering note for what OpenVibe.AI keeps. The public legal text i
 
 ## A run
 
-A run keeps the prompt (unless the workflow is passthrough or `history: false`), the answer, the model and why it
+A run keeps the prompt (unless the workflow is passthrough or `history: false`; with `history: false` a run that read a
+Media object keeps only that object's id, so Media is asked again before its output is read back), the answer, the model and why it
 was chosen, tokens, cost, payer and the receipt. Retention follows `AI_RUN_RETENTION_DAYS`; the receipt goes with
 the run. A person's own provider key is encrypted and never logged. See `README.md` ("Runs", "Presets, receipts,
 BYOK and the privacy label").

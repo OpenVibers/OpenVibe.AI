@@ -184,8 +184,10 @@ async function readableFor(check, id) {
 async function extraExport(db, subject, { rowLimit = 5000, runs = null } = {}) {
     const limit = Math.max(1, Number(rowLimit) || 5000);
     const own = await db.many(`SELECT ${RUN_COLUMNS} FROM runs WHERE ${PERSON_RUN} ORDER BY created_at DESC LIMIT 5000`, [subject]);
+    // Every Media run is asked about, not only one whose stored input still names its object: history: false clears
+    // the input, and runs.outputReadable finds the object (or, finding nothing to ask about, withholds the output).
     for (const run of own) {
-        if (!MEDIA_RUNS.has(run.workflow_key) || mediaIdOf(run.input) == null) continue;
+        if (!MEDIA_RUNS.has(run.workflow_key)) continue;
         if (!await readableFor(runs && runs.outputReadable, run.id)) Object.assign(run, { output: null, withheld: true });
     }
     const usage = await db.many('SELECT u.day,u.model,u.tokens_in,u.tokens_out,u.cost_usd,u.status FROM exchange_key_usage u JOIN exchange_api_keys k ON k.id=u.key_id WHERE k.owner=$1 ORDER BY u.day DESC LIMIT 5000', [subject]);
