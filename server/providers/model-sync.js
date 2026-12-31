@@ -5,6 +5,9 @@ const { AiError, providerSecret } = require('../util');
 const { guardedFetch } = require('./guarded-fetch');
 const { createModelMetadata } = require('../exchange/model-metadata');
 const pool = require('./pool-providers');
+const { publicIdOf, slugOf } = require('../exchange/catalog');
+const { upstreamOf } = require('./upstream');
+const { rulesFor } = require('../company-rules');
 const number = v => v != null && v !== '' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : null;
 const normal = v => String(v || '').replace(/\/+$/, '');
 
@@ -33,7 +36,7 @@ function enrichment(provider, dev, router) {
     };
 }
 
-function createModelSync({ db, registry, env = process.env, fetchImpl = globalThis.fetch, clock = { now: Date.now }, log = console, metadata = null, routerMetadata = null, providerPool = null }) {
+function createModelSync({ db, registry, env = process.env, fetchImpl = globalThis.fetch, clock = { now: Date.now }, log = console, metadata = null, routerMetadata = null, providerPool = null, ownerNotify = null }) {
     const now = () => clock.now();
     const source = metadata || createModelMetadata({ db, fetchImpl, now, log });
     const routerSource = routerMetadata || createModelMetadata({ db, fetchImpl, now, log, sourceId: 'openrouter',
@@ -55,6 +58,28 @@ function createModelSync({ db, registry, env = process.env, fetchImpl = globalTh
             ...ids(row.missing_models).map(model => ({ id: `${row.id}:retired:${model}`, type: 'model.retired', provider: row.provider_key,
                 model, occurred_at: row.finished_at, sync_id: row.id })),
         ]);
+    }
+
+    // Read only the models this sync just added. Use the same canonical id and company rules as the public catalogue.
+    // The notice is advisory: it does not change whether a model is offered, and a notice failure does not fail sync.
+    async function warnUncovered(provider, added) {
+        const uncovered = new Set();
+        const upstream = upstreamOf(provider);
+        for (const model of added) {
+            try {
+                const row = await registry.getModel(provider.key, model);
+                if (!row) { log.warn('[ai] company rules check could not read an added model'); continue; }
+                const slug = slugOf(publicIdOf(row, provider));
+                if (slug && !rulesFor({ slug, open_weights: row.metadata?.open_weights === true, providers: upstream ? [upstream.key] : [] }).company) uncovered.add(slug);
+            } catch { log.warn('[ai] company rules check could not read an added model'); }
+        }
+        if (!uncovered.size) return;
+        const names = [...uncovered].sort();
+        // One bounded, plain notice per sync; the existing log is useful even where owner notices are not configured.
+        const shown = names.slice(0, 10).map(name => name.slice(0, 120)).join(', ');
+        const message = `Model sync added ${names.length} model${names.length === 1 ? '' : 's'} with company rules not checked yet: ${shown}${names.length > 10 ? ', and more' : ''}. Review their company rules.`;
+        log.warn(`[ai] ${message}`);
+        if (ownerNotify) await ownerNotify({ title: 'Model company rules not checked yet', message });
     }
 
     function run(key, { actor = 'system', trigger = 'manual' } = {}) {
@@ -81,6 +106,8 @@ function createModelSync({ db, registry, env = process.env, fetchImpl = globalTh
                 }
                 await db.prepare("UPDATE provider_model_syncs SET status = 'succeeded', finished_at = ?, added = ?, updated = ?, missing = ?, added_models = ?, missing_models = ? WHERE id = ?")
                     .run(iso(), result.added.length, result.updated.length, result.missing.length, JSON.stringify(result.added), JSON.stringify(result.missing), row.id);
+                try { await warnUncovered(provider, result.added); }
+                catch { log.warn('[ai] company rules notice not sent'); }
                 return { id: row.id, provider: key, ...result, switched_on: successors.enabled, probe_failed: successors.failed };
             } catch (err) {
                 const safe = ['provider.auth', 'provider.http', 'provider.unreachable', 'provider.timeout', 'provider.catalog_invalid', 'provider.catalog_unsupported', 'provider.config', 'provider.no_credentials'].includes(err.code) ? err.code : 'provider.sync_failed';

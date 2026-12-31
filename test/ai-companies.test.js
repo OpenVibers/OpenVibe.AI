@@ -214,12 +214,14 @@ t.test('what the companies\' own pages answer, read 12-23, with the page; what t
     const c = by.get('Cloudflare');
     assert.deepStrictEqual([c.says, c.label, c.keeps.source, c.checked_on], ['Keeps nothing you send, and does not train on it.', 'anonymized',
         'https://developers.cloudflare.com/workers-ai/platform/data-usage/', '2026-12-23'], 'Workers AI\'s own model; the router\'s label is unchanged');
-    // A model Cloudflare passes on to its maker is not covered by Workers AI's page: the whole line goes back to unknown.
-    const gateway = companiesFrom({ providers: [catalogued('cloudflare')], env: {}, models: [
+    // A model Cloudflare passes on is not covered by Workers AI's page: its maker has a separate line.
+    const gateway = new Map(companiesFrom({ providers: [catalogued('cloudflare')], env: {}, models: [
         { provider_key: 'cloudflare', model_key: '@cf/black-forest-labs/flux-1-schnell', display_name: 'FLUX.1 schnell', type: 'image', status: 'active' },
         { provider_key: 'cloudflare', model_key: 'google/nano-banana', display_name: 'Nano Banana', type: 'image', status: 'active' },
-    ] })[0];
-    assert.deepStrictEqual([gateway.company, gateway.says, gateway.models], ['Cloudflare', 'We don\'t know if it keeps what you send or trains on it.', ['FLUX.1 schnell', 'Nano Banana']]);
+    ] }).map((c) => [c.company, c]));
+    assert.deepStrictEqual([gateway.get('Cloudflare').says, gateway.get('Cloudflare').models], [c.says, ['FLUX.1 schnell']]);
+    assert.deepStrictEqual([gateway.get('Google').says, gateway.get('Google').models], ['We don\'t know if it keeps what you send or trains on it.', ['Nano Banana']]);
+    assert.strictEqual(gateway.get('Google').policy_url, 'https://developers.cloudflare.com/ai/models/google/nano-banana/');
     // Half known: what the page says is said, and only the other half is "we don't know".
     const half = (data_policy) => companiesFrom({ providers: [{ key: 'half', display_name: 'Half Co', kind: 'openai', status: 'active', auth_mode: 'none', capabilities: ['chat'], metadata: { data_policy } }], env: {} })[0];
     assert.strictEqual(half({ trains: false }).says, 'We don\'t know if it keeps what you send, and does not train on it.');

@@ -13,7 +13,7 @@ const { freeChatOffer, FREE_BUSY, FREE_RETRY_AFTER_S } = require('../providers/f
 // /v1/messages answers only from providers that speak Anthropic's format (api/messages.js), so not from these yet.
 // /v1/responses and /v1/completions are rewritten into chat completions after the key was read: the same limits hold there.
 const FREE_PATHS = new Set(['/v1/chat/completions', '/v1/responses', '/v1/completions']);
-function platform({ db, auth, clock, log, searchFetch, credentials, registry, env = process.env, publicBase, valkey = null, llm = null, webhooks = null }) {
+function platform({ db, auth, clock, log, searchFetch, credentials, registry, env = process.env, publicBase, valkey = null, llm = null, webhooks = null, findProfiles = null }) {
     const keys = createKeys({ db, clock });
     const presets = require('../exchange/compat-presets').createCompatPresets(db);
     const search = createSearch({
@@ -27,6 +27,8 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
         db,
         // Search v2's model steps (query rewrites, follow-ups, sourced answers): the deep dive's JSON model client.
         llm, log,
+        // Find's profiles beyond the built-in ones (find-profiles.js profileSet): none unless the app is given some.
+        ...(findProfiles ? { findProfiles } : {}),
     });
     // Search monitors (12-04, Exa's Monitors; server/search/monitors.js): searches on a schedule as their owner, billed to
     // the Exchange key that made them (or on free engines only), new results to the owner's webhooks.
@@ -594,6 +596,6 @@ function platform({ db, auth, clock, log, searchFetch, credentials, registry, en
             sendError(res, e, req.ov, log);
         }
     }
-    return { router: r, keyMiddleware, monitors, batches, lists, research };
+    return { router: r, keyMiddleware, monitors, batches, lists, research, search };
 }
 module.exports = { platform };

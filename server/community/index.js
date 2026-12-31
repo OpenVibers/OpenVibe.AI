@@ -40,6 +40,7 @@ const { approxTokens } = require('../providers/common');
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
 const { AiError, sha256 } = require('../util');
 const pools = require('./pools');
+const { createSlowOffers, firstAnswerCut } = require('../providers/slow-offers');
 
 const TEXT_OPS = new Set(['chat', 'generate', 'summarize', 'classify', 'extract', 'enrich', 'complete', 'messages']);
 const USR = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -203,6 +204,9 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
     let refreshing = null;
     const followersCache = new Map();
     const aliasCache = new Map();       // subject -> survivor subject (account merges, 5 minutes)
+    // How long each offer took to answer, in memory per process as the router keeps it for network offers
+    // (server/providers/slow-offers.js): one measured slow gets only AI_FIRST_ANSWER_MS while a person waits.
+    const slowOffers = createSlowOffers({ clock, limitMs: () => config && config.routing && config.routing.firstAnswerMs });
 
     const keyOf = (offer, model) => `${offer.offer_id}|${model}${pools.identity(offer.pool)}`;
 
@@ -444,12 +448,14 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
 
     /** Low-level: one chat completion on the person's machine (through Bot), or on a registered endpoint (through the
      *  egress guard), as its owner. */
-    async function dispatch(offer, model, messages, { maxTokens = 512, temperature = null, tools = null, timeoutMs = 60000, requestId = null } = {}) {
+    async function dispatch(offer, model, messages, { maxTokens = 512, temperature = null, tools = null, timeoutMs = 60000, requestId = null, signal = null } = {}) {
+        // The caller's own signal (the run's Stop, and the first-answer cut) ends the call too, beside its timeout.
+        const ends = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(5000, timeoutMs) + 10000)]) : AbortSignal.timeout(Math.max(5000, timeoutMs) + 10000));
         if (offer.kind === 'endpoint') {
             try {
                 return await endpoints.chat(offer, {
                     model, messages, maxTokens, temperature, tools,
-                    timeoutMs: Math.max(5000, Math.min(300000, timeoutMs)), signal: AbortSignal.timeout(Math.max(5000, timeoutMs) + 10000),
+                    timeoutMs: Math.max(5000, Math.min(300000, timeoutMs)), signal: ends(),
                 });
             } catch (err) {
                 if (err && err.code === 'community.busy') throw new AiError(503, 'community.busy', String(err.message || 'the endpoint is busy'));
@@ -461,7 +467,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
             return await machines.chat({
                 machine: offer.machine_id, subject: offer.owner, model, messages, maxTokens, temperature, tools,
                 toolChoice: tools ? 'auto' : null, community: true,
-                timeoutMs: Math.max(5000, Math.min(300000, timeoutMs)), signal: AbortSignal.timeout(Math.max(5000, timeoutMs) + 10000),
+                timeoutMs: Math.max(5000, Math.min(300000, timeoutMs)), signal: ends(),
             });
         } catch (err) {
             const code = err && err.code;
@@ -768,7 +774,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
      * One opted-in answer from a community machine: canaries first (unless recently verified), then the request, then
      * the spot check, then the seller's ledger. → the provider-pool result, or null when no offer is eligible.
      */
-    async function execute({ route = null, operation = 'chat', req = {}, ctx = {} } = {}) {
+    async function execute({ route = null, operation = 'chat', req = {}, ctx = {}, measure = false, elseAnswers = null } = {}) {
         const chosen = await choose({ ctx, operation, route });
         if (!chosen) return null;
         try {
@@ -834,22 +840,48 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         const t0 = clock.now();
         let answer;
         let latencyMs;
+        // A person who waits is not kept on a machine measured slow while the network can still take the run (the router
+        // passes elseAnswers only then, and it is asked again when the limit is reached; unknown is no). The machine's
+        // answer comes whole, not streamed, so the limit bounds the answer itself. `measure` is the router's quick route.
+        const limit = typeof elseAnswers === 'function' && slowOffers.slow('community', chosen.key) && slowOffers.limit() < timeoutMs ? slowOffers.limit() : 0;
+        // The run's own Stop (ctx.signal) ends the call too, and is never read as the cut: cut.fired is our timer alone.
+        const stop = ctx.signal || null;
+        const cancelled = () => new AiError(409, 'run.cancelled', 'run was cancelled');
+        const cut = limit ? firstAnswerCut(limit, stop, elseAnswers) : null;
         try {
+            if (stop && stop.aborted) throw cancelled();
             // The hold prices an affordable output cap (session onRoute); dispatching past it would spend
             // tokens the requester never held for (AI#960 review). The route's own cap wins when present.
             const affordable = routed && Number(routed.maxTokens) > 0 ? Math.trunc(Number(routed.maxTokens)) : null;
             answer = await dispatch(chosen.offer, chosen.model, messages, {
                 maxTokens: Math.max(1, Math.min(Number(req.maxTokens) || 1024, 32768, affordable == null ? Infinity : affordable)),
                 temperature: req.temperature == null ? null : Number(req.temperature),
-                tools, timeoutMs, requestId,
+                tools, timeoutMs, requestId, signal: cut ? cut.signal : stop,
             });
+            cut?.clear();
+            // An answer that arrives after Stop is dropped: nothing measured, marked, earned or charged.
+            if (stop && stop.aborted) throw cancelled();
+            // An answer that arrives after our cut fired (a machine that answers whatever its signal says) is the cut
+            // too: the network answers, and this one is never measured as an answer, marked, earned or charged.
+            if (cut && cut.fired) throw new AiError(504, 'community.first_answer', 'answered after the first-answer limit');
             // The machine's latency is its answer's arrival, measured before any of AI's own bookkeeping: the
             // endpoint health write below and the spot re-run on a peer are never billed into its samples.
             latencyMs = clock.now() - t0;
+            if (measure) slowOffers.note('community', chosen.key, latencyMs);
             await noteDispatch(chosen.offer, chosen.model, true);
         } catch (err) {
+            cut?.clear();
             routed?.finishUsage?.(null);
+            // Stop, whatever the call ended with: no health mark and no sample, and the router asks no one after it.
+            if (stop && stop.aborted) throw cancelled();
+            // Our own cut, not the machine failing: no health mark, nothing earned or charged, and the network answers.
+            // It counts as "never" in the measure, as a timeout does.
+            if (cut && cut.fired) {
+                slowOffers.note('community', chosen.key, Infinity);
+                throw new AiError(504, 'community.first_answer', `no answer within ${Math.round(limit / 1000)} s while a person waits; the network answers`);
+            }
             if (err && (err.code === 'community.busy' || err.code === 'community.not_open')) return null;
+            if (measure && (err?.code === 'community.endpoint_timeout' || clock.now() - t0 >= timeoutMs)) slowOffers.note('community', chosen.key, Infinity);
             await noteDispatch(chosen.offer, chosen.model, false);
             throw err;
         }

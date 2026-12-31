@@ -3,6 +3,7 @@
  * Offers too slow for a person who waits (12-23: Gemini's free Gemma 4 26B answered 829 times in a week and ran into the
  * 30 s timeout 1,230 times; its median answer took 23 s, and a timeout was retried, so a person waited a minute before
  * the next model was asked). In memory per process, like the empty-answer breaker: a restart measures again.
+ * The router keeps one for network offers, server/community one for community machines (keyed 'community', offer key).
  *
  *   note(provider, model, ms)     one attempt's time to its answer; a timeout or a cut is "never" (Infinity)
  *   slow(provider, model)         at least MIN_SAMPLES attempts in the last 30 minutes, and their (lower) median is at or
@@ -52,4 +53,23 @@ function createSlowOffers({ clock = { now: () => Date.now() }, limitMs = 0 } = {
     return { note, slow, timedOut, answered, limit };
 }
 
-module.exports = { createSlowOffers, WINDOW_MS, MIN_SAMPLES };
+/**
+ * The first-answer limit: aborts the attempt after `ms` unless cleared, which the first
+ * streamed delta does. The caller's own signal still cancels it. `stillCut()` is asked again when the limit is reached:
+ * what was true when the call started (the next model had a free slot) may not be now, and then the attempt keeps its
+ * whole time rather than be cut for a model that would be skipped. → { signal, fired, clear() }
+ */
+function firstAnswerCut(ms, outer, stillCut = null) {
+    const ctl = new AbortController();
+    let cleared = false;
+    const cut = { fired: false, signal: outer ? AbortSignal.any([outer, ctl.signal]) : ctl.signal, clear: () => { cleared = true; clearTimeout(timer); } };
+    const timer = setTimeout(async () => {
+        const go = typeof stillCut === 'function' ? await Promise.resolve().then(stillCut).catch(() => false) : true;
+        if (!go || cleared) return;
+        cut.fired = true;
+        ctl.abort();
+    }, ms);
+    if (timer.unref) timer.unref();
+    return cut;
+}
+module.exports = { createSlowOffers, firstAnswerCut, WINDOW_MS, MIN_SAMPLES };
