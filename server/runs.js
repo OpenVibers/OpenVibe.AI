@@ -194,7 +194,7 @@ function routePinRequest(value, principal, wf, internal = false) {
     return { provider, model };
 }
 
-function createRuns({ choices = null, spendConsents = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null, shadowLineage = null }) {
+function createRuns({ choices = null, spendConsents = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null, shadowLineage = null, onInterrupted = null }) {
     // The owner's economy switches (server/owner-config.js). An unconfigured kind keeps its old
     // behaviour (ECONOMY_DEFAULTS), so this only ever turns a way of paying less off.
     const economyConfig = ownerConfig || (() => { try { return require('./owner-config').createOwnerConfig({ db, registry, clock }); } catch { return null; } })();
@@ -2843,7 +2843,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             for (const { id } of interrupted) {
                 // The run ended with the restart: its hold on the person's caps becomes what it spent (12-24).
                 if (spendConsents) await settleHeldHold(id);
-                await events.runChanged(await getRow(id));
+                const row = await getRow(id);
+                await events.runChanged(row);
+                // What the run's worker would have written ends with it too (a deep dive's row and its event), in this
+                // transaction: no worker is left to do it (12-31).
+                if (onInterrupted) await onInterrupted(row);
             }
             return r.changes;
         });

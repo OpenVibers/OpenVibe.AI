@@ -76,6 +76,16 @@ function createDeepDiveStore({ db, clock = { now: () => Date.now() }, log = cons
         return get(id);
     }
 
+    /**
+     * The dive ends without its worker (its run failed by a restart): written only while the row still waits, in one
+     * statement, so a row its worker already ended keeps that end. → the ended row, or null when nothing changed.
+     */
+    async function endWaiting(id, { status, steps, errorCode, errorDetail, finishedAt }) {
+        const r = await db.prepare("UPDATE deep_dives SET status = ?, steps = ?, error_code = ?, error_detail = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status IN ('queued', 'running', 'choosing')")
+            .run(status, JSON.stringify(steps || []), errorCode, errorDetail, finishedAt, iso(clock.now()), String(id));
+        return r && r.changes ? get(id) : null;
+    }
+
     /** Set one step's status and the overall progress; returns the updated row. */
     async function setStep(id, key, status, { progress = null, detail = null, startedAt = null, finishedAt = null } = {}) {
         const row = await get(id);
@@ -116,7 +126,7 @@ function createDeepDiveStore({ db, clock = { now: () => Date.now() }, log = cons
         await db.prepare('DELETE FROM capture_cache WHERE expires_at <= ?').run(iso(clock.now())).catch(() => {});
     }
 
-    return { ensure, get, patch, decide, closeChoice, setStep, cacheGet, cachePut, pruneCache, key };
+    return { ensure, get, patch, decide, closeChoice, endWaiting, setStep, cacheGet, cachePut, pruneCache, key };
 }
 
 module.exports = { createDeepDiveStore };
