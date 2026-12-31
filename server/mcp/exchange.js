@@ -25,6 +25,7 @@
  * missing token is refused before any request, and a 401 from the Exchange is refused back as the tool's error.
  */
 const { CATEGORY_NAMES } = require('../search/extras');
+const { findBody } = require('../search/find-profiles');
 const pkg = require('../../package.json');
 
 const MCP_PROTOCOL = '2024-11-05';
@@ -36,6 +37,9 @@ const SEARCH_TIMEOUT_MS = { instant: 20000, fast: 25000, standard: 50000, deep: 
 const DEPTHS = ['instant', 'fast', 'standard', 'deep'];
 const OUTPUTS = ['results', 'answer', 'structured'];
 const FETCH_TIMEOUT_MS = 45000;
+// tools/list waits this long for the Exchange finder's profiles (GET /v1/find/profiles), else lists the built-in ones.
+const PROFILES_TIMEOUT_MS = 5000;
+const PROFILE_ID = /^[a-z][a-z0-9_]{0,39}$/;
 const FETCH_TEXT_MAX = 60000;
 const MAX_BODY = 8 * 1024 * 1024;
 const MAX_MESSAGES = 200;
@@ -491,6 +495,31 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
         return data;
     }
 
+    /**
+     * The tools, exchange_find's profile enum the Exchange finder's own (GET /v1/find/profiles), so a profile set up there
+     * beyond the built-in ones is offered too. Read once a server and kept; two lists at once share one read. Without a token,
+     * or when the read fails, is late or answers no usable list, the built-in profiles are listed (every finder has them, and
+     * /v1/find checks the profile itself) and the next tools/list reads again.
+     */
+    let findTool = null, asking = null;
+    async function listTools() {
+        if (!findTool && authToken) {
+            if (!asking) {
+                const read = (async () => {
+                    let data;
+                    try { data = await call('/v1/find/profiles', { timeout: PROFILES_TIMEOUT_MS }); } catch { return; }
+                    const ids = data && Array.isArray(data.data) ? data.data.map((p) => p && p.id) : [];
+                    if (!ids.includes('any') || ids.length > 200 || ids.some((x) => typeof x !== 'string' || !PROFILE_ID.test(x)) || new Set(ids).size !== ids.length) return;
+                    findTool = { ...byName.get('exchange_find'), inputSchema: findBody(ids) };
+                })();
+                asking = read;
+                read.finally(() => { if (asking === read) asking = null; });
+            }
+            await asking;
+        }
+        return findTool ? TOOLS.map((t) => (t.name === 'exchange_find' ? findTool : t)) : TOOLS;
+    }
+
     /** One JSON-RPC message -> the response object, or null for a notification. */
     async function handle(message) {
         const isObject = message && typeof message === 'object' && !Array.isArray(message);
@@ -510,7 +539,7 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
         }
         if (!method || method.startsWith('notifications/')) return null;
         if (method === 'ping') return reply({});
-        if (method === 'tools/list') return reply({ tools: TOOLS });
+        if (method === 'tools/list') return reply({ tools: await listTools() });
         if (method === 'tools/call') {
             const name = text(message.params && message.params.name);
             const args = (message.params && message.params.arguments) || {};

@@ -220,7 +220,7 @@ function sharedTestdbView(testdb, state, lease) {
     return view;
 }
 
-async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFetch, research, search, capture, deepDive, deepDiveFetch, deepDiveReader, machineModels, log, variantEvidence, community, communityEndpoints, webhooks, memoryTransport, memoryLookup, ownerNotify, mediaStore, spawnImpl, videoAnalysis, valkey } = {}) {
+async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFetch, research, search, capture, deepDive, deepDiveFetch, deepDiveReader, machineModels, log, variantEvidence, community, communityEndpoints, webhooks, memoryTransport, memoryLookup, ownerNotify, mediaStore, spawnImpl, videoAnalysis, valkey, findProfiles } = {}) {
     const reuse = dir !== undefined;
     if (dir === undefined) dir = tmpDir();
     const fullEnv = {
@@ -291,7 +291,7 @@ async function boot({ searchFetch, env = {}, dir, clock, fetchImpl, credentialFe
     const webhookStore = typeof webhooks === 'function' ? webhooks(testdb.db) : webhooks;
     let h;
     try {
-        h = await start({ searchFetch, config, db: testdb.db, env: fullEnv, log: log || silent, clock, fetchImpl, credentialFetch, research: researcher, search, capture, deepDive, deepDiveFetch, deepDiveReader, machineModels, variantEvidence, community, communityEndpoints: endpointStore, webhooks: webhookStore, memoryTransport, memoryLookup, ownerNotify, mediaStore, spawnImpl, videoAnalysis, valkey });
+        h = await start({ findProfiles, searchFetch, config, db: testdb.db, env: fullEnv, log: log || silent, clock, fetchImpl, credentialFetch, research: researcher, search, capture, deepDive, deepDiveFetch, deepDiveReader, machineModels, variantEvidence, community, communityEndpoints: endpointStore, webhooks: webhookStore, memoryTransport, memoryLookup, ownerNotify, mediaStore, spawnImpl, videoAnalysis, valkey });
     } catch (err) {
         if (shared) {
             if (sharedRef && sharedRef.lease === sharedLease) { sharedRef.busy = false; sharedRef.lease = null; }

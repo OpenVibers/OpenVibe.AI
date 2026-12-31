@@ -184,6 +184,11 @@ only. A thing stands only when a page the model cites for it names it, or writes
 or addresses whole in its own words: a page about something else gives `things: []` and says so in `gaps`. Being at an
 address is no proof of what a page shows, and a bare number is no price ("bake at 250 degrees" is no US$250).
 
+The `profile` list in `/openapi.json` and in the MCP `exchange_find` tool is the running finder's set: a profile given to it
+as data (`createSearch`'s `findProfiles`, which production does not set) is listed beside the built-in ones. The MCP server
+reads that set from `GET /v1/find/profiles` once, and lists the built-in profiles when that read fails or takes over 5 s
+(`test/find-profiles-documented.test.js`).
+
 ```json
 { "url": "https://…", "image": { "data_url": "…" }, "q": "limited to 150 pairs?", "profile": "shoe_release" }
 ```

@@ -28,7 +28,7 @@ const { adminRoutes } = require('openvibe-shared/config');
 const ownerInputs = require('./owner-inputs');
 const { readAccountCap } = require('./setup/account-caps');
 
-function createApp({ machines = null, choices = null, spendConsents = null, searchFetch = null, config, db, registry, pool, quotas, cache, runs, auth, keys, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, credentials = null, preferences = null, grants = null, vault = null, settings = null, benchEvents = null, runBudgets = null, memory = null, memoryImport = null, memoryServices = null, memorySharing = null, community = null, endpoints = null, webhooks = null, presets = null, receipts = null, balance = null, creditGrants = null, sessionCookies = null, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, modelDiscovery = null, ownEndpoints = null, refusal = null, willingness = null, abliterationTax = null, batches = null, share = null, deepDive = null, videoAnalysis = null, mediaStore = null, search = null, valkey = null, decisionModels = null }) {
+function createApp({ machines = null, choices = null, spendConsents = null, searchFetch = null, config, db, registry, pool, quotas, cache, runs, auth, keys, env = process.env, clock = { now: () => Date.now() }, fetchImpl = globalThis.fetch, log = console, credentials = null, preferences = null, grants = null, vault = null, settings = null, benchEvents = null, runBudgets = null, memory = null, memoryImport = null, memoryServices = null, memorySharing = null, community = null, endpoints = null, webhooks = null, presets = null, receipts = null, balance = null, creditGrants = null, sessionCookies = null, gpus = null, gpuMarket = null, supply = null, abuse = null, priceBook = null, modelSync = null, modelDiscovery = null, ownEndpoints = null, refusal = null, willingness = null, abliterationTax = null, batches = null, share = null, deepDive = null, videoAnalysis = null, mediaStore = null, search = null, valkey = null, decisionModels = null, findProfiles = null }) {
     const app = express();
     // /.well-known/agent.json (openvibe-shared/agent-layer, SEO-2): what this site serves, for agents.
     // auto: false: the public pages moved to Exchange, and so did their Markdown twins (home.js sends each old address there). A twin made
@@ -159,8 +159,6 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
     // fail; provider configuration is optional and degrades it (see observability.js).
     const readiness = createAiReadiness({ db, registry, pool, keys, runs, release: release.release });
     app.get('/api/ready', readiness.handler);
-    // GET /openapi.json: the public OpenAPI 3.1 document (server/openapi.js); /api/v1/openapi.json redirects here.
-    openapi.mount(app);
     // Private CLIP precedes Exchange key admission: never create a paid hold, replay record or persisted run.
     require('./api/local-clip').mountLocalClip(app, { auth, config, registry, quotas, machines, log });
     // Opaque Exchange keys are admitted only by the platform middleware; management keeps Network auth.
@@ -170,7 +168,10 @@ function createApp({ machines = null, choices = null, spendConsents = null, sear
         return (req, res, next) => { if (req.exchangePrincipal) { req.principal = req.exchangePrincipal; return next(); } return guard(req, res, next); };
     } };
     const searchLlm = registry && pool ? require('./deep-dive/llm').createLlm({ registry, pool, config, log, clock }) : null;
-    const exchangePlatform = require('./platform/router').platform({ db, auth, clock, log, credentials, registry, env, searchFetch, publicBase: config.baseUrl, valkey, llm: searchLlm, webhooks });
+    const exchangePlatform = require('./platform/router').platform({ db, auth, clock, log, credentials, registry, env, searchFetch, publicBase: config.baseUrl, valkey, llm: searchLlm, webhooks, findProfiles });
+    // GET /openapi.json: the public OpenAPI 3.1 document (server/openapi.js); /api/v1/openapi.json redirects here. Its /v1/find
+    // profile list is the profiles of the finder that answers /v1/find, so an extra profile given to it is documented too.
+    openapi.mount(app, openapi.openapi({ findProfiles: exchangePlatform.search.findProfiles().data.map((p) => p.id) }));
     // Search monitors run on a timer the server starts (server/index.js), never in a test.
     app.locals.searchMonitors = exchangePlatform.monitors;
     app.locals.searchBatches = exchangePlatform.batches;

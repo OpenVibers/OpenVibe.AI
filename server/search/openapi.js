@@ -144,10 +144,11 @@ const find = require('./find-profiles');
 const factValue = { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'object', required: ['amount', 'currency'], properties: { amount: { type: 'number' }, currency: { type: ['string', 'null'] } } }] };
 const factStatus = { type: 'string', enum: ['confirmed', 'reported', 'disputed'] };
 const factSources = { type: 'array', items: { type: 'integer' }, description: 'Numbers in sources' };
-paths['/v1/find'] = { post: {
+/** POST /v1/find, its profile enum the given finder's profile ids (find-profiles.js findBody): the built-in ones by default. */
+const findPath = (ids) => { const body = find.findBody(ids); return { post: {
     operationId: 'find', tags: ['exchange'], summary: 'What a link, a photo or a few words are about: the thing, its facts and the pages that say so', security: [{ bearer: [] }],
     description: 'Reads what was given, searches, and answers the facts of the chosen profile. A fact is confirmed by the maker\'s own site or by `agree` separate sites (pages of one site, or with the same text, count once), else reported; when pages differ every value is kept in others, and two with the same standing are disputed. Prices in different currencies are separate facts, never a dispute; an amount whose currency no page tells has unknown: ["currency"]. A value no cited page carries is dropped. A link behind a sign-in or cookie wall counts as not read, and when a link or photo is given every thing answered is one it names. gaps says what could not be found. Held at every step\'s ceiling and charged what ran.',
-    requestBody: { required: true, ...json({ ...find.BODY, properties: { ...find.BODY.properties, purpose: properties.purpose, private: properties.private } }) },
+    requestBody: { required: true, ...json({ ...body, properties: { ...body.properties, purpose: properties.purpose, private: properties.private } }) },
     responses: { 200: { description: 'The things found, the pages read, and the receipt', ...json({ type: 'object', required: ['things', 'sources', 'gaps', 'receipt'], properties: {
         things: { type: 'array', items: { type: 'object', required: ['name', 'facts'], properties: {
             name: { type: 'string' }, kind: { type: 'string' }, maker: { type: ['string', 'null'] }, confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
@@ -162,7 +163,8 @@ paths['/v1/find'] = { post: {
         sources: { type: 'array', items: { type: 'object', required: ['n', 'url'], properties: { n: { type: 'integer' }, url: { type: 'string' }, title: { type: 'string' }, published: { type: ['string', 'null'] }, given: { type: 'boolean' } } } },
         gaps: { type: 'array', items: { type: 'string' } }, receipt: { type: 'object' },
     } }) }, ...errors },
-} };
+} }; };
+paths['/v1/find'] = findPath();
 paths['/v1/find/profiles'] = { get: { operationId: 'listFindProfiles', tags: ['exchange'], summary: 'The profiles /v1/find knows, with their fields', security: [{ bearer: [] }], responses: { 200: { description: 'The profiles', ...json({ type: 'object', properties: {
     data: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, about: { type: 'string' }, fields: { type: 'array', items: { type: 'object' } } } } }, types: { type: 'array', items: { type: 'string' } },
 } }) }, ...errors } } };
@@ -283,4 +285,4 @@ paths['/v1/fetch'] = { post: {
         url: { type: 'string', format: 'uri' }, text: { type: 'string' }, receipt: searchContract.extended('web').properties.receipt,
     } }) }, ...errors },
 } };
-module.exports = { paths };
+module.exports = { paths, findPath };
