@@ -1147,6 +1147,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (!cards || markup <= 0) return cards;
         return Object.fromEntries(Object.entries(cards).map(([kind, card]) => [kind, { ...card, unit_price_usd: Number(card.unit_price_usd) * (1 + markup / 100) }]));
     }
+    /**
+     * The cards the run of an answer on a person's own key is priced on (its cost_usd): AI_PRICING_JSON only, as typed
+     * (an unset price is 0, never the flat rates; no markup, no owner override). The run's receipt (server/runs.js
+     * writeReceipt) shows the same prices, so its per-million prices and its cost never disagree.
+     */
+    function ownKeyRunCards(providerKey, model) {
+        return rates.buildCards({ providerKey, model: model || null, pricing: config.pricing, flat: false });
+    }
+    /** Those prices for the receipt: { in, out, cached, source }, all null for a model AI_PRICING_JSON does not price. */
+    function ownKeyRunPrice(providerKey, model) {
+        const cards = ownKeyRunCards(providerKey, model);
+        const priced = Boolean(rates.tableEntry((config.pricing || {}).table, model || null));
+        return { ...(priced ? rates.pricesOf(cards) : { in: null, out: null, cached: null }), source: cards.in.source };
+    }
     async function priceFor(providerKey, model) {
         const cards = await rateCardsFor(providerKey, model);
         return cards ? rates.pricesOf(cards) : { in: 0, out: 0, cached: 0 };
@@ -2243,7 +2257,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const names = [...new Set(models.filter(Boolean))];
         const answered = names[0] || null;
         if (rates.tableEntry((config.pricing || {}).table, answered)) {
-            return { usd: rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: answered, pricing: config.pricing, flat: false }), usage), reported: false };
+            return { usd: rates.costOfUsage(ownKeyRunCards(cred.providerKey, answered), usage), reported: false };
         }
         if (reported != null) return { usd: reported, reported: true };
         return { usd: await catalogCost(cred, operation, names, usage), reported: false };
@@ -2346,7 +2360,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 // monthly cap and the supply report read it as what OpenVibe spent, and an own key's answer costs OpenVibe
                 // nothing. What the key spent (keyCost) goes on the key's request-log row, which its daily limit reads.
                 // Both are priced on the provider's own disjoint counts: costOfUsage bills the reasoning beside the output.
-                const cost = rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: result.model || model, pricing: config.pricing, flat: false }), result.usage || usage);
+                const cost = rates.costOfUsage(ownKeyRunCards(cred.providerKey, result.model || model), result.usage || usage);
                 const keyCost = await ownKeyCost(cred, operation, [result.model, model], result.usage || usage, usage.reported_usd ?? null);
                 const latency = Date.now() - t0;
                 charge = { model: result.model || model, cost: keyCost.usd, reported: keyCost.reported, tokensIn: usage.input || 0, tokensOut: usage.output || 0 };
@@ -3738,7 +3752,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return a && typeof a.refuses === 'function' ? a.refuses(operation, req) || null : null;
     }
 
-    return { adapter, refuses, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot, localShareReport: localShare.report, flushLocalShare: localShare.flush };
+    return { adapter, refuses, health, resetHealth, notifyOpenCircuits, execute, executeWithCredential, offers, constrainOffers, benchView, priceFor, costOf, rateCardsFor, ownKeyRunPrice, providerStates, allowanceUsed, forgetUsage, usageReadStats, stats, statFor, candidates, machines, routingEvidence, compatFacts, compatRecordSkip, constraintFacts, localShare: localShare.snapshot, localShareReport: localShare.report, flushLocalShare: localShare.flush };
 }
 
 module.exports = { createProviderPool, createFloorGuard, floorOnResult, policyAllows, machineMessages, machineTools };
