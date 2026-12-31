@@ -9,6 +9,7 @@ const { testDb } = require('./db');
 const { createKeys } = require('../server/platform/keys');
 const { CHARGE } = require('../server/search');
 const { createMonitors, STALE_MS } = require('../server/search/monitors');
+const { safeError } = require('../server/actions/items');
 
 const quiet = { warn() {}, log() {}, error() {} };
 const month = () => new Date().toISOString().slice(0, 7);
@@ -105,6 +106,13 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         assert.equal(left.status, 'running', 'a hold that could not be given back is never read as given back');
         assert.ok(left.hold, 'its ref stays on the row');
         assert.ok((await monthOf(key.id)).reserved > 0);
+        // Deleting the monitor then is refused, in plain words, and the monitor and the run's ref stay.
+        const busy = await boot(quick, broken).remove(owner, mon.id).then(() => null, (e) => e);
+        assert.deepEqual([busy && busy.status, busy && busy.code], [503, 'search.monitor_busy'], String(busy));
+        const said = safeError({ code: busy.code, detail: busy.message });
+        assert.ok(said.words !== safeError({ code: 'unknown' }).words && said.next && said.action === 'retry_later', `a refused delete says why in plain words: ${JSON.stringify(said)}`);
+        assert.equal((await next.get(owner, mon.id)).id, mon.id, 'the monitor stays');
+        assert.ok((await runOf(stuck)).hold, 'and so does the ref');
         await boot().tick();
         assert.equal((await runOf(stuck)).status, 'error');
         assert.equal((await monthOf(key.id)).reserved, 0, 'the next round gives it back');
