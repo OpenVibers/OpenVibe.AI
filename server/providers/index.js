@@ -61,25 +61,6 @@ const traits = require('./traits');
 const latency = require('../latency');
 const { tokensAbout } = require('./spend-cap');
 const usageParser = require('./usage');
-/**
- * The first-answer limit (server/providers/slow-offers.js): aborts the attempt after `ms` unless cleared, which the first
- * streamed delta does. The caller's own signal still cancels it. `stillCut()` is asked again when the limit is reached:
- * what was true when the call started (the next model had a free slot) may not be now, and then the attempt keeps its
- * whole time rather than be cut for a model that would be skipped. → { signal, fired, clear() }
- */
-function firstAnswerCut(ms, outer, stillCut = null) {
-    const ctl = new AbortController();
-    let cleared = false;
-    const cut = { fired: false, signal: outer ? AbortSignal.any([outer, ctl.signal]) : ctl.signal, clear: () => { cleared = true; clearTimeout(timer); } };
-    const timer = setTimeout(async () => {
-        const go = typeof stillCut === 'function' ? await Promise.resolve().then(stillCut).catch(() => false) : true;
-        if (!go || cleared) return;
-        cut.fired = true;
-        ctl.abort();
-    }, ms);
-    if (timer.unref) timer.unref();
-    return cut;
-}
 /** How an attempt ends without the provider ever saying what it billed. */
 const LOST = new Set(['provider.timeout', 'provider.unreachable', 'provider.stream_broken', 'provider.cancelled']);
 /** A capped physical attempt's ledger refusals: these end the run, those skip to the next offer (server/budget/physical-attempts.js). */
@@ -89,7 +70,7 @@ const PHYSICAL_BILLING = new Set([...PHYSICAL_STOP, ...PHYSICAL_SKIP]);
 const { detectTask, capabilitiesOf, hardNeeds, rank, reasonFor, workKind, leadingText, preferredTarget, preferMatches } = require('./task');
 const modelCatalog = require('./model-catalog');
 const { createWarmCache } = require('./warm-cache');
-const { createSlowOffers } = require('./slow-offers');
+const { createSlowOffers, firstAnswerCut } = require('./slow-offers');
 const { createProviderMetrics } = require('./metrics');
 const { createVariantEvidence } = require('./bench-variant');
 const { createRoutingEvidence, POLICIES: EVIDENCE_POLICIES } = require('./evidence');
@@ -2532,6 +2513,59 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     }
 
     /**
+     * Can one of `others` still take this run? Read-only, every check the execute() loop makes before it calls an offer,
+     * in its order (12-23, Gemma 4 on Gemini): a later offer the loop would skip (its concurrency cap reached by another
+     * request, over the person's price ceiling, no payer) cannot take the run. Asked before an offer measured slow is cut
+     * short for a person who waits: by the loop about the next network offers, and for a community machine about the
+     * network that answers after it (server/community). Unknown is no: the slow offer keeps its whole time, as before.
+     */
+    async function canTakeRun(others, { route, operation, req, ctx, features, latencyClass, rules, freeSources, ceiling, isExcluded = () => false }) {
+        const allowLimitedInteractive = Boolean(rules && rules.latency_limited_interactive === true);
+        const allowFlexInteractive = Boolean(rules && rules.flex_interactive === true);
+        const allowPrivateTraining = Boolean(rules && rules.private_training === true);
+        // The request's own hook (ctx.onRoute) is asked inside the attempt and may refuse a paid offer: a Balance hold that
+        // cannot be extended, a spend cap's over_budget. It holds money, so it cannot be asked ahead: a paid offer under a
+        // hook that may refuse is not one that can take the run. A hook that never refuses says so (mayRefuse: false).
+        const refusingHook = typeof ctx.onRoute === 'function' && ctx.onRoute.mayRefuse !== false;
+        // A capped run's ledger (ctx.physicalBudget, server/budget/physical-attempts.js) is such a hook too: inside each
+        // attempt it reads the offer's tariff and reserves its bound against what is left of max_cost_usd, and a cut
+        // attempt's own reserve stays held (no usage, no release). It cannot be asked ahead, so no later offer counts.
+        if (ctx.physicalBudget) return false;
+        try {
+            for (const other of others) {
+                const next = await adapter(other.provider);
+                const r = next && next.record;
+                if (!r) continue;
+                // An offer the caller excluded (it already wrote for this request) is never asked: it is no other.
+                if (isExcluded(other.provider, other.model, other.model || r.default_model)) continue;
+                const otherModel = other.model || r.default_model || null;
+                const row = otherModel ? await registry.getModel(r.key, otherModel) : null;
+                if (!traits.latencyAllows(r, row, latencyClass, 'standard', { allowLimitedInteractive, allowFlexInteractive })) continue;
+                if (!allowPrivateTraining && traits.isPrivateRequest(ctx) && traits.trainsOrRetains(r)) continue;
+                const otherCap = traits.concurrencyOf(r);
+                if (otherCap != null && (activeCalls.get(other.provider) || 0) >= otherCap) continue;
+                if (freeSources && !allowsProvider(other.provider, r, freeSources)) continue;
+                if (ceiling != null) {
+                    const cards = await rateCardsFor(other.provider, otherModel);
+                    if ((cards ? Number(rates.pricesOf(cards).out) || 0 : 0) > Number(ceiling)) continue;
+                }
+                if (ctx.creditsRequired && !isFreeProvider(r)) {
+                    const card = row ? modelCatalog.retailRate(row, r) : null;
+                    if (card && card.version) continue;
+                }
+                if (await skipReason(r, next.adapter, features, otherModel, { readOnly: true })) continue;
+                if (isLocalModel(r) && !localCanServe(route, operation, req)) continue;
+                // A caller over its local model budget is skipped there (local_budget): that offer cannot take the run.
+                if (isLocalModel(r) && localShare.enabled) { await localShare.ready(); if (!localShare.would(ctx)) continue; }
+                if (isLocalModel(r) && localActive >= localLimit) continue;
+                if (refusingHook && !isFreeProvider(r)) continue;
+                return true;
+            }
+        } catch (err) { log.warn(`[ai] could not tell whether another offer can answer: ${String(err && err.message || err).slice(0, 160)}`); }
+        return false;   // unknown is no: the offer keeps its whole time, as before
+    }
+
+    /**
      * ctx.planOnly (GET /api/v1/admin/console/aliases/:alias/route, server/routing/alias-plan.js): the order the
      * network router would try and why, returned just before the candidate loop as { planOnly, order, explain,
      * maxAttempts }. No provider is called, nothing is held, logged or stored: health reads skip the key-change
@@ -2720,6 +2754,31 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             }
         }
 
+        const latencyClass = latency.isClass(ctx.latencyClass) ? ctx.latencyClass : latency.DEFAULT;
+        // A route that outlasts the provider's timeout (an image, space.build, wiki.write) takes its time by design.
+        const quick = operation !== 'image' && !(route.options && route.options.outlast_provider_timeout);
+        const personWaits = quick && latencyClass === latency.DEFAULT && !ctx.exact;
+        const orderKind = features.includes('vision') ? 'vision' : features.includes('tools') ? 'tools' : operation;
+        // A community machine measured slow gets the same first-answer limit while a person waits, when the network that
+        // answers after it can take the run: the network's order as below (the owner's order, then candidates), and every
+        // check the loop makes before it calls an offer (canTakeRun). Asked when the limit is reached, read-only.
+        const networkCanAnswer = async () => {
+            const owned = await require('./order').createProviderOrder({ registry }).read(orderKind);
+            const inOrder = owned?.enabled === true;
+            const asked = inOrder ? { ...route, capability: route.capability || operation, pinned: owned.choices } : route;
+            let { order } = await candidates(asked, features, operation, ctx);
+            if (inOrder) order = require('./order').orderedSubset(order, owned.choices);
+            // The ranking below drops a model that cannot do this job (hardNeeds: its context window, vision, tools, ...)
+            // before the loop sees it, pinned route or not: such a model is no one that can take the run.
+            const able = [];
+            for (const c of order) {
+                if (c.provider !== 'stub' && hardNeeds((await describeCandidate(c)).caps, task).length) continue;
+                able.push(c);
+            }
+            order = able;
+            const rules = ownerSettings ? await ownerSettings.getRules().catch(() => null) : null;
+            return await canTakeRun(order, { route, operation, req, ctx, features, latencyClass, rules, freeSources, ceiling });
+        };
         // Community placement runs before the catalog pool. A preset with price, privacy, region, or quality
         // rules must use the catalog path so those rules are checked before any offer is called.
         const communityPresetSafe = !ctx.presetPolicy || Object.keys(ctx.presetPolicy).every((key) => key === 'community');
@@ -2732,9 +2791,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 freeProviderSkipped = true;
             } else {
                 try {
-                    const out = await community.execute({ route, operation, req, ctx });
+                    const out = await community.execute({ route, operation, req, ctx, measure: quick, elseAnswers: personWaits ? networkCanAnswer : null });
                     if (out) return out;
                 } catch (err) {
+                    // A Stop ends the run here: the network is never asked after it.
+                    if ((err && err.code === 'run.cancelled') || (ctx.signal && ctx.signal.aborted)) throw new AiError(409, 'run.cancelled', 'run was cancelled');
                     const why = String((err && (err.detail || err.message)) || err).slice(0, 300);
                     tried.push({ provider: 'community', error: why });
                     log.warn(`[ai] community ${operation} failed, falling back to the network: ${why}`);
@@ -2744,7 +2805,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // CHECKPOINT D3: an exact id runs only its own artifact. The candidates are the catalog's deployments of
         // that id, filtered first by commercial access and what the request needs; no other model is ever added.
         const exact = ctx.exact || null;
-        const ownerOrder = await require('./order').createProviderOrder({ registry }).read(features.includes('vision') ? 'vision' : features.includes('tools') ? 'tools' : operation);
+        const ownerOrder = await require('./order').createProviderOrder({ registry }).read(orderKind);
         const ordered = ownerOrder?.enabled === true;
         // Feed configured models through the existing eligibility and policy checks.
         if (ordered && !exact) route = { ...route, capability: route.capability || operation, pinned: ownerOrder.choices };
@@ -3039,7 +3100,6 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // take minutes: the host's own idle model first, when the route's quality allows it. The provider
         // order stays the router's own (the authority keeps critical work); what changes is the tier each
         // candidate runs on, and that is decided per candidate below.
-        const latencyClass = latency.isClass(ctx.latencyClass) ? ctx.latencyClass : latency.DEFAULT;
         // The owner's routing rules (migration 0075): the safe value is the default when no row exists.
         const inferenceRules = ownerSettings ? await ownerSettings.getRules().catch(() => null) : null;
         const allowLimitedInteractive = Boolean(inferenceRules && inferenceRules.latency_limited_interactive === true);
@@ -3055,51 +3115,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // offer that may still take this run? Read-only, every check the loop below makes before it calls an offer, in
         // its order (12-23, Gemma 4 on Gemini): a later offer the loop would skip (its concurrency cap reached by another
         // request, over the person's price ceiling, no payer) cannot take the run, so the slow one keeps its time.
-        // A route that outlasts the provider's timeout (an image, space.build, wiki.write) takes its time by design.
-        const quick = operation !== 'image' && !(route.options && route.options.outlast_provider_timeout);
-        const personWaits = quick && latencyClass === latency.DEFAULT && !exact;
-        // The request's own hook (ctx.onRoute) is asked inside the attempt and may refuse a paid offer: a Balance hold that
-        // cannot be extended, a spend cap's over_budget. It holds money, so it cannot be asked ahead: a paid offer under a
-        // hook that may refuse is not one that can take the run. A hook that never refuses says so (mayRefuse: false).
-        const refusingHook = typeof ctx.onRoute === 'function' && ctx.onRoute.mayRefuse !== false;
+        // (latencyClass, quick and personWaits are read once, above the community placement, which asks the same.)
         const anotherCanAnswer = async (i) => {
             if (!personWaits || attemptsMade >= maxAttempts) return false;
-            // A capped run's ledger (ctx.physicalBudget, server/budget/physical-attempts.js) is such a hook too: inside each
-            // attempt it reads the offer's tariff and reserves its bound against what is left of max_cost_usd, and a cut
-            // attempt's own reserve stays held (no usage, no release). It cannot be asked ahead, so no later offer counts.
-            if (ctx.physicalBudget) return false;
-            try {
-                for (const other of list.slice(i + 1)) {
-                    const next = await adapter(other.provider);
-                    const r = next && next.record;
-                    if (!r) continue;
-                    // An offer the caller excluded (it already wrote for this request) is never asked: it is no other.
-                    if (isExcluded(other.provider, other.model, other.model || r.default_model)) continue;
-                    const otherModel = other.model || r.default_model || null;
-                    const row = otherModel ? await registry.getModel(r.key, otherModel) : null;
-                    if (!traits.latencyAllows(r, row, latencyClass, 'standard', { allowLimitedInteractive, allowFlexInteractive })) continue;
-                    if (!allowPrivateTraining && traits.isPrivateRequest(ctx) && traits.trainsOrRetains(r)) continue;
-                    const otherCap = traits.concurrencyOf(r);
-                    if (otherCap != null && (activeCalls.get(other.provider) || 0) >= otherCap) continue;
-                    if (freeSources && !allowsProvider(other.provider, r, freeSources)) continue;
-                    if (ceiling != null) {
-                        const cards = await rateCardsFor(other.provider, otherModel);
-                        if ((cards ? Number(rates.pricesOf(cards).out) || 0 : 0) > Number(ceiling)) continue;
-                    }
-                    if (ctx.creditsRequired && !isFreeProvider(r)) {
-                        const card = row ? modelCatalog.retailRate(row, r) : null;
-                        if (card && card.version) continue;
-                    }
-                    if (await skipReason(r, next.adapter, features, otherModel, { readOnly: true })) continue;
-                    if (isLocalModel(r) && !localCanServe(route, operation, req)) continue;
-                    // A caller over its local model budget is skipped there (local_budget): that offer cannot take the run.
-                    if (isLocalModel(r) && localShare.enabled) { await localShare.ready(); if (!localShare.would(ctx)) continue; }
-                    if (isLocalModel(r) && localActive >= localLimit) continue;
-                    if (refusingHook && !isFreeProvider(r)) continue;
-                    return true;
-                }
-            } catch (err) { log.warn(`[ai] could not tell whether another offer can answer: ${String(err && err.message || err).slice(0, 160)}`); }
-            return false;   // unknown is no: the offer keeps its whole time, as before
+            return await canTakeRun(list.slice(i + 1), { route, operation, req, ctx, features, latencyClass, rules: inferenceRules, freeSources, ceiling, isExcluded });
         };
         candidate:
         for (let i = 0; i < list.length; i++) {

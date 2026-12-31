@@ -12,6 +12,11 @@
  * summary step says so). The schedule, the money (an Exchange key's cap, or free engines only) and the owner are the
  * monitor's: server/search/monitors.js.
  *
+ * A money field (a price) holds every price the pages give for it, one per currency, as [{ amount, currency }] sorted by
+ * currency: a shop in yen and one in dollars are two prices of one thing, never a change from one to the other. Each
+ * currency is kept and changed on its own (a page that gives only the dollar price leaves the yen one as it was), and an
+ * amount without an ISO 4217 code is left out: "$" can be several dollars, and the feed never guesses which.
+ *
  *   POST /v1/find/feeds { name, subject, fields: { <name>: { type, description? } }, key: [field…], ends?: field,
  *     every?, max_cost_usd?, search?: { include_domains, exclude_domains, category, from, to, include_text, exclude_text, depth, limit } }
  *   GET /v1/find/feeds, GET …/:id, PATCH …/:id { name, every, max_cost_usd, status }, DELETE …/:id, POST …/:id/run,
@@ -19,11 +24,15 @@
  */
 const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
-const { plainNumber } = require('./find-amounts');
+const { plainNumber, DOTTED } = require('./find-amounts');
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 const notFound = (id) => new AiError(404, 'find.feed_not_found', `no feed ${String(id).slice(0, 40)}`);
-const TYPES = { text: 'string', number: 'number', date: 'string', yes_no: 'boolean', url: 'string' };
+const TYPES = { text: 'string', number: 'number', money: 'array', date: 'string', yes_no: 'boolean', url: 'string' };
+const PRICE = { type: 'object', properties: { amount: { type: 'number' }, currency: { type: 'string' } }, required: ['amount', 'currency'] };
+const CURRENCIES = new Set(Intl.supportedValuesOf('currency'));   // the ISO 4217 codes
+const MAX_PRICES = 12;
+const MAX_SCHEMA = 4000;   // what search v2 takes as a summary.schema (server/search/contents.js)
 const FIELD = /^[a-z][a-z0-9_]{0,39}$/;
 const SEARCH_OPTIONS = ['include_domains', 'exclude_domains', 'category', 'from', 'to', 'include_text', 'exclude_text', 'depth', 'limit'];
 const EVENT_TYPES = ['new', 'changed', 'ending'];
@@ -44,18 +53,51 @@ function feedOf(b) {
         fields[name] = { type: spec.type, ...(spec.description ? { description: spec.description.trim() } : {}) };
     }
     const key = Array.isArray(b.key) ? b.key : [b.key];
-    if (!key.length || key.length > 3 || key.some((k) => !has(fields, k) || fields[k].type === 'yes_no')) throw invalid('key must be 1–3 of the fields (not yes_no): the facts that say which thing it is');
+    if (!key.length || key.length > 3 || key.some((k) => !has(fields, k) || ['yes_no', 'money'].includes(fields[k].type))) throw invalid('key must be 1–3 of the fields (not yes_no or money): the facts that say which thing it is');
     if (b.ends != null && (!has(fields, b.ends) || fields[b.ends].type !== 'date')) throw invalid('ends must be one of the date fields');
-    return { fields, key: [...new Set(key)], ends: b.ends || null };
+    const feed = { fields, key: [...new Set(key)], ends: b.ends || null };
+    if (JSON.stringify(schemaOf(feed)).length > MAX_SCHEMA) throw invalid('the fields and their descriptions are too long for one search: use fewer fields or shorter descriptions');
+    return feed;
 }
 
 /** The summary schema a feed asks search for: every field, null when the page does not say. */
 function schemaOf(feed) {
     const properties = {};
     for (const [name, f] of Object.entries(feed.fields)) {
+        if (f.type === 'money') { properties[name] = { type: ['array', 'null'], items: PRICE, description: `${f.description ? `${f.description}. ` : ''}Every price given, one per currency (ISO 4217 code)` }; continue; }
         properties[name] = { type: [TYPES[f.type], 'null'], ...(f.type === 'date' ? { description: `${f.description ? `${f.description}. ` : ''}YYYY-MM-DD` } : f.description ? { description: f.description } : {}) };
     }
     return { type: 'object', properties };
+}
+
+/**
+ * An amount a model gave for a price in a currency: a number, or a string read as Find's own answer reads one
+ * (find-amounts.js moneyOf), where the currency settles what a separator means. "1.299" in euros is one thousand two
+ * hundred and ninety-nine, never 1.299: the next run's 1299 is then the same price, not a change. A first group of 0 is
+ * never thousands (Find's readingsOf says so too): "0.500" in euros is half a euro, never 500.
+ */
+function amountOf(v, currency) {
+    const n = plainNumber(v);
+    if (n == null || typeof v !== 'string' || !DOTTED.has(currency) || !/^[+-]?(?!0\.)\d{1,3}\.\d{3}$/.test(v.trim())) return n;
+    return Number(v.trim().replace('.', ''));
+}
+
+/**
+ * A page's prices for one money field: [{ amount, currency }], one per currency, sorted by currency; null when it gives
+ * none. A price is an amount of 0 or more with an ISO 4217 code; one without (or with "$") is left out. A page that gives
+ * two amounts in one currency does not say which is the price, so that currency is left out for that page.
+ */
+function pricesOf(v) {
+    const by = new Map(), unclear = new Set();
+    for (const p of (Array.isArray(v) ? v : [v]).slice(0, MAX_PRICES * 2)) {
+        if (!p || typeof p !== 'object' || Array.isArray(p) || typeof p.currency !== 'string') continue;
+        const currency = p.currency.trim().toUpperCase(), amount = amountOf(p.amount, currency);
+        if (amount == null || amount < 0 || !CURRENCIES.has(currency)) continue;
+        if (by.has(currency) && by.get(currency) !== amount) unclear.add(currency);
+        by.set(currency, amount);
+    }
+    const out = [...by].filter(([c]) => !unclear.has(c)).sort(([a], [b]) => (a < b ? -1 : 1)).slice(0, MAX_PRICES).map(([currency, amount]) => ({ amount, currency }));
+    return out.length ? out : null;
 }
 
 /** A page's facts, kept to the feed's fields and types; anything else is dropped. */
@@ -66,6 +108,7 @@ function factsOf(feed, raw) {
         const v = raw[name];
         if (v == null) continue;
         if (f.type === 'number') { const n = plainNumber(v); if (n != null) out[name] = n; }   // " " or "N/A" is unknown (left out), never 0
+        else if (f.type === 'money') { const p = pricesOf(v); if (p) out[name] = p; }
         else if (f.type === 'yes_no') { if (typeof v === 'boolean') out[name] = v; }
         else if (f.type === 'date') { const m = /^(\d{4}-\d{2}-\d{2})/.exec(String(v)); if (m && Number.isFinite(Date.parse(m[1]))) out[name] = m[1]; }
         else if (f.type === 'url') { if (typeof v === 'string' && /^https?:\/\/\S+$/i.test(v) && v.length <= 2000) out[name] = v; }
@@ -84,6 +127,24 @@ function keyOf(feed, facts) {
         parts.push(s);
     }
     return parts.join('|');
+}
+
+/**
+ * A money field's prices after one run, currency by currency, by the same rule as any field: a currency's amount stays
+ * when any page this run still gives it, else the first page's is taken, and a currency no page gives stays as it was.
+ * Returns { prices, url: the first page that changed one } or null when nothing changed.
+ */
+function pricesNow(was, said) {
+    const by = new Map(was.filter((p) => p && typeof p.currency === 'string').map((p) => [p.currency, p.amount]));
+    let url = null;
+    for (const currency of [...new Set(said.flatMap((s) => s.prices.map((p) => p.currency)))]) {
+        const giving = said.map((s) => ({ url: s.url, p: s.prices.find((p) => p.currency === currency) })).filter((x) => x.p);
+        if (giving.some((x) => x.p.amount === by.get(currency))) continue;
+        by.set(currency, giving[0].p.amount);
+        url = url || giving[0].url;
+    }
+    if (!url) return null;
+    return { prices: [...by].sort(([a], [b]) => (a < b ? -1 : 1)).map(([currency, amount]) => ({ amount, currency })), url };
 }
 
 /**
@@ -139,6 +200,14 @@ async function absorb(db, m, results, runId, at, { webhooks = null, log = consol
                 const facts = { ...old }, changes = {};
                 let source = null;
                 for (const name of Object.keys(feed.fields)) {
+                    if (feed.fields[name].type === 'money') {
+                        const was = Array.isArray(old[name]) ? old[name] : [];
+                        const next = pricesNow(was, pages.filter((p) => p.facts[name] !== undefined).map((p) => ({ prices: p.facts[name], url: p.source.url })));
+                        if (!next) continue;
+                        facts[name] = next.prices;
+                        if (row) { changes[name] = { from: old[name] === undefined ? null : old[name], to: next.prices }; source = source || next.url; }
+                        continue;
+                    }
                     const said = pages.filter((p) => p.facts[name] !== undefined);
                     if (!said.length || said.some((p) => p.facts[name] === old[name])) continue;
                     facts[name] = said[0].facts[name];
@@ -246,4 +315,4 @@ function createFindFeeds({ db, monitors }) {
     return { create, list, get, update, remove, runNow, things, thing, events };
 }
 
-module.exports = { createFindFeeds, absorb, feedOf, schemaOf, factsOf, keyOf, EVENT_TYPES };
+module.exports = { createFindFeeds, absorb, feedOf, schemaOf, factsOf, keyOf, pricesOf, EVENT_TYPES };

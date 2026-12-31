@@ -24,8 +24,10 @@
  *   max_cost_usd      what it may cost: a limit over every step, its failed attempts included
  *
  * → { things: [{ name, kind, maker, confidence, facts: [{ field, value, status: confirmed | reported | disputed, sources,
- *     official?, others? }], matches: [{ site, title, url }] }], seen?, sources: [{ n, url, title, published, given? }],
- *     gaps, receipt }
+ *     official?, others? }], matches: [{ site, title, url }] }], fields: [{ name, label, type }], seen?,
+ *     sources: [{ n, url, title, published, given? }], gaps, receipt }
+ *   fields  every field asked for, in order, with the label and type its profile (or the caller) gives it, so a card
+ *           (openvibe-shared ov-find.js) shows the profile's own words and draws a value as its type
  *
  * The steps: read what was given, look at the photo, name the thing and how to search for it (one model step), search and
  * read (search v2), take the facts out with their pages (one model step), then decide in code what agrees
@@ -98,13 +100,15 @@ function fieldsOf(raw, profile, schema) {
     }
     if (raw == null) return profile.fields;
     if (!Array.isArray(raw) || !raw.length || raw.length > 24) throw invalid('fields must be a list of 1–24 names or { name, type, about, many, owner }');
-    const own = raw.filter((x) => typeof x !== 'string').map((x) => fieldOf(x, fail));
-    const named = raw.filter((x) => typeof x === 'string').map((n) => {
-        const f = profile.fields.find((x) => x.name === n);
-        if (!f) throw invalid(`this profile has no field "${line(n, 40)}" (${profile.fields.map((x) => x.name).join(', ')})`);
+    // Each entry where it was asked: a name is the profile's field, an object the caller's own. Only objects: the
+    // profile's fields first (less those the caller redefines), then the caller's.
+    const asked = raw.map((x) => {
+        if (typeof x !== 'string') return fieldOf(x, fail);
+        const f = profile.fields.find((p) => p.name === x);
+        if (!f) throw invalid(`this profile has no field "${line(x, 40)}" (${profile.fields.map((p) => p.name).join(', ')})`);
         return f;
     });
-    const all = [...(named.length ? named : profile.fields.filter((f) => !own.some((o) => o.name === f.name))), ...own];
+    const all = raw.some((x) => typeof x === 'string') ? asked : [...profile.fields.filter((f) => !asked.some((o) => o.name === f.name)), ...asked];
     if (new Set(all.map((f) => f.name)).size !== all.length) throw invalid('two fields have the same name');
     if (all.length > 30) throw invalid('at most 30 fields together with the profile\'s own');
     return all;
@@ -435,7 +439,7 @@ function createFind({ prepare, search, contents, llm: baseLlm = null, withCaller
             await Promise.all(things.map(async (t) => { t.matches = timeUp() ? [] : await ours(t.name, asks(v), ctx, work); }));
 
             const out = {
-                things, ...(seen ? { seen } : {}),
+                things, fields: v.fields.map((f) => ({ name: f.name, label: f.label, type: f.type })), ...(seen ? { seen } : {}),
                 sources: pool.map((s, i) => ({ n: i + 1, url: s.url, title: s.title, published: s.published, ...(s.given ? { given: true } : {}) })),
                 gaps,
                 receipt: { engine: 'find', profile: v.profile, queries, cost_usd: usd(charged), ...(usd(open) > 0 ? { unresolved_usd: usd(open) } : {}), time_ms: now() - started, steps, ...(dropped ? { facts_dropped: dropped } : {}), ...(all.length - about.length + elsewhere ? { things_dropped: all.length - about.length + elsewhere } : {}), hold_usd: usd(limit) },

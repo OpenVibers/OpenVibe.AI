@@ -271,4 +271,4 @@ function plainNumber(v) {
     return Number.isFinite(n) ? n : null;
 }
 
-module.exports = { amountsIn, numberOf, moneyOf, unitOf, supportAmount, localCurrency, tidy, plainNumber };
+module.exports = { amountsIn, numberOf, moneyOf, unitOf, supportAmount, localCurrency, tidy, plainNumber, DOTTED };
