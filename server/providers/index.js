@@ -2255,14 +2255,19 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
      * (OpenRouter's usage.cost), else the catalog's price for that model at that provider (its models row as typed: no
      * markup, no override), only when the key reaches that provider's own host; else 0, which the key's daily limit
      * still counts at the standard rates (server/key-day-limit.js). A catalog that cannot be read is logged and leaves 0.
+     * Returns { usd, reported }: reported is true only for the provider's own report, so its 0 (an OpenRouter ':free'
+     * model) is logged as free (requests.cost_reported) and the daily limit does not count it at the standard rates.
      */
     async function ownKeyCost(cred, operation, models, usage, reported) {
         const names = [...new Set(models.filter(Boolean))];
         const answered = names[0] || null;
         if (rates.tableEntry((config.pricing || {}).table, answered)) {
-            return rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: answered, pricing: config.pricing, flat: false }), usage);
+            return { usd: rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: answered, pricing: config.pricing, flat: false }), usage), reported: false };
         }
-        if (reported != null) return reported;
+        if (reported != null) return { usd: reported, reported: true };
+        return { usd: await catalogCost(cred, operation, names, usage), reported: false };
+    }
+    async function catalogCost(cred, operation, names, usage) {
         if (operation === 'image') return 0;   // a picture is not priced per token: never guessed from a token card
         try {
             const p = await registry.getProvider(cred.provider);
@@ -2363,10 +2368,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const cost = rates.costOfUsage(rates.buildCards({ providerKey: cred.providerKey, model: result.model || model, pricing: config.pricing, flat: false }), result.usage || usage);
                 const keyCost = await ownKeyCost(cred, operation, [result.model, model], result.usage || usage, usage.reported_usd ?? null);
                 const latency = Date.now() - t0;
-                charge = { model: result.model || model, cost: keyCost, tokensIn: usage.input || 0, tokensOut: usage.output || 0 };
+                charge = { model: result.model || model, cost: keyCost.usd, reported: keyCost.reported, tokensIn: usage.input || 0, tokensOut: usage.output || 0 };
                 if (ctx.logRequest) {
                     logged = ctx.logRequest({ ...base, model_key: result.model || model, status: 'ok', output_hash: sha256(result.json || result.text || ''), tokens_in: usage.input || 0, tokens_out: usage.output || 0, tokens_reasoning: usage.reasoning || 0,
-                        tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: keyCost, latency_ms: latency });
+                        tokens_cached: usage.cached || 0, tokens_cache_write: usage.cache_write || 0, tokens_estimated: usage.estimated ? 1 : 0, cost_usd: keyCost.usd, cost_reported: keyCost.reported, latency_ms: latency });
                 }
                 // A key stored with a gateway's endpoint (a base_url at OpenRouter on another provider's name): the receipt's
                 // privacy label must not read the house record of that name (server/exchange/privacy.js). Only the fact.
