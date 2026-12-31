@@ -4,7 +4,7 @@
 // link given (namedBy) or a page the search found (aboutIt). A post about another boot still names none of them.
 const assert = require('node:assert/strict');
 const { createSearch } = require('../server/search');
-const { namedBy } = require('../server/search/find-agree');
+const { namedBy, aboutIt } = require('../server/search/find-agree');
 const { outlineOf, kanaOf, inKana } = require('../server/search/find-kana');
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -23,6 +23,8 @@ const PAGES = {
     // Super Runner (スーパーランナー holds PRN, as "premium" is).
     'https://www.instagram.com/p/JpSneaker1/': ['nike_jp on Instagram', 'ナイキの新作スニーカー、ホワイトの新色が店頭に並びました。'],
     'https://www.instagram.com/p/EnSneaker1/': ['nike on Instagram', "Nike's new sneakers, a white colour now in store."],
+    // Katakana of the Sonic Boots, number 3: a page the search finds when Sonic Boots 2 are asked for.
+    'https://blog.example.jp/boots/sonic3': ['ソニック ブーツ 3', 'ソニック ブーツ 3 が登場。ティンバーランドとのコラボ、ウィートヌバックの新色です。'],
 };
 
 (async () => {
@@ -57,16 +59,36 @@ const PAGES = {
     assert.equal(namedBy('Timberland 6-inch Premium Waterproof Boots 2', 'Timberland', 'ティンバーランド プレミアム ウォータープルーフブーツ 6 2'), true, 'and the same number is no clash');
     ok('a katakana post names the boot it writes, never the Moc Toe Mid nor a boot it writes two words of');
 
+    // ── aboutIt: a found page with another number where the name has one is about another thing, in any script ──
+    const found = (name, text, row = { field: 'colourway', value: 'Wheat Nubuck', cited: [1] }) => aboutIt(name, [row], { fields: [{ name: 'colourway', type: 'text' }, { name: 'price', type: 'money' }], sources: [{ title: '', text }], cited: [1] });
+    for (const [name, text, want] of [
+        ['Sonic Boots 2', 'ソニック ブーツ 3', false], ['Sonic Boots 2', 'ソニック ブーツ 2', true], ['Sonic Boots 2', 'ソニックブーツ3', false],
+        ['Air Max 90', 'Air Max 1', false], ['Air Max 90', 'Air Max 90', true], ['Air Max 90', 'Air Max 1 and Air Max 90', true],
+    ]) {
+        assert.equal(found(name, text), want, `${name} in ${text}`);
+        assert.equal(found(name, text), namedBy(name, '', text), `aboutIt and namedBy agree on ${name} in ${text}`);
+    }
+    // Nor does such a page speak for the thing with a price it writes; a page with no number of a model still does.
+    const price = { field: 'price', value: '¥12,100', cited: [1] };
+    assert.equal(found('Sonic Boots 2', 'ソニック ブーツ 3 ¥12,100(税込)', price), false);
+    assert.equal(found('Air Max 90', 'Air Max 1 ¥12,100', price), false);
+    assert.equal(found('Sonic Boots 2', '新作 ¥12,100(税込)', price), true);
+    ok('a found page that writes another number where the name has one names none of it, in katakana as in Latin letters');
+
     // ── A whole find over recorded pages and a recorded model ──
     let answer = null;
     const fetchImpl = async (url) => {
         const u = new URL(url), page = PAGES[`${u.origin}${u.pathname}`];
-        if (u.hostname === 'api.search.brave.com') return json({ web: { results: [{ title: PAGES['https://blog.example.jp/boots/premium'][0], url: 'https://blog.example.jp/boots/premium', description: PAGES['https://blog.example.jp/boots/premium'][1].slice(0, 80) }] } });
+        if (u.hostname === 'api.search.brave.com') {
+            const hit = /sonic/i.test(u.searchParams.get('q') || '') ? 'https://blog.example.jp/boots/sonic3' : 'https://blog.example.jp/boots/premium';
+            return json({ web: { results: [{ title: PAGES[hit][0], url: hit, description: PAGES[hit][1].slice(0, 80) }] } });
+        }
         if (u.hostname === 'search.openvibe.network') return json({ results: [] });
         return page ? new Response(`<html><head><title>${page[0]}</title></head><body><p>${page[1]}</p></body></html>`, { status: 200, headers: { 'content-type': 'text/html' } }) : new Response('no', { status: 404 });
     };
+    let planned = PREMIUM;
     const llm = { call: async (req) => (req.schemaName === 'find_plan'
-        ? { json: { name: PREMIUM, queries: ['Timberland 6-inch Premium Waterproof Boots'] }, model: 'fake/small', cost_usd: 0.0004 }
+        ? { json: { name: planned, queries: [planned] }, model: 'fake/small', cost_usd: 0.0004 }
         : { json: { things: answer }, model: 'fake/reader', cost_usd: 0.002 }) };
     const s = createSearch({ fetchImpl, llm, targetGuard: async () => {}, env: { SEARCH_BRAVE_KEY: 'k' }, log: quiet });
     const boot = (name) => ({ name, kind: 'shoe', maker: 'Timberland', maker_cited: [1], facts: [{ field: 'colourway', value: 'Wheat Nubuck', cited: [1] }, { field: 'brand', value: 'Timberland', cited: [1] }] });
@@ -100,6 +122,18 @@ const PAGES = {
     const elsewhere = await s.find({ q: 'Timberland Moc Toe Mid', sources: 1, profile: 'shoe_release' });
     assert.deepEqual([elsewhere.things, elsewhere.receipt.things_dropped], [[], 1], JSON.stringify(elsewhere.things));
     ok('a found page in katakana is about the boot it writes, and not about one it never names');
+
+    // Sonic Boots 2 asked for, and the one page found is about the Sonic Boots 3: the thing is dropped, and the page is no source.
+    planned = 'Sonic Boots 2';
+    answer = [boot('Sonic Boots 2')];
+    const three = await s.find({ q: 'Sonic Boots 2', sources: 1, profile: 'shoe_release' });
+    assert.deepEqual(three.sources.map((x) => x.url), ['https://blog.example.jp/boots/sonic3'], JSON.stringify(three.sources));
+    assert.deepEqual([three.things, three.gaps.some((g) => g.startsWith('The pages read are about something else'))], [[], true], JSON.stringify([three.things, three.gaps]));
+    answer = [boot('Sonic Boots 3')];
+    planned = 'Sonic Boots 3';
+    const same = await s.find({ q: 'Sonic Boots 3', sources: 1, profile: 'shoe_release' });
+    assert.deepEqual(same.things.map((t) => t.name), ['Sonic Boots 3'], JSON.stringify([same.things, same.gaps]));
+    ok('a found page in katakana about the Sonic Boots 3 is no source for the Sonic Boots 2, and is for the 3');
 
     finished = true;
     console.log(`find-kana: ${pass} passed`);

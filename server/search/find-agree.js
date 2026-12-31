@@ -150,12 +150,20 @@ function namePieces(text) {
  * a Japanese post that writes "ウォータープルーフブーツ" says "Waterproof Boots".
  */
 function namedBy(name, maker, given) {
-    const theirs = new Set(namePieces(maker)), all = namePieces(name), there = namePieces(given), has = new Set(there), kana = kanaOf(given);
+    const theirs = new Set(namePieces(maker)), all = namePieces(name), has = new Set(namePieces(given)), kana = kanaOf(given);
     const own = [...new Set(all)].filter((w) => !theirs.has(w));
     if (!own.length) return false;
+    return !clashes(name, given) && own.filter((w) => has.has(w) || inKana(w, kana)).length * 2 >= own.length;
+}
+/**
+ * Whether a text writes another number where the name has one: a number of the name it does not write, where it writes a
+ * number right after the word before it, in Latin letters or in katakana ("Air Max 1" for "Air Max 90"; "ソニック ブーツ 3"
+ * for "Sonic Boots 2"). A text that writes the name's own number as well is no clash.
+ */
+function clashes(name, given) {
+    const all = namePieces(name), there = namePieces(given), has = new Set(there), kana = kanaOf(given);
     const after = (w) => new Set([...there.flatMap((x, i) => (x === w && i + 1 < there.length ? [there[i + 1]] : [])), ...numbersAfter(w, kana)]);
-    const clash = all.some((w, i) => /^\d+$/.test(w) && !has.has(w) && i > 0 && [...after(all[i - 1])].some((x) => /^\d+$/.test(x)));
-    return !clash && own.filter((w) => has.has(w) || inKana(w, kana)).length * 2 >= own.length;
+    return all.some((w, i) => /^\d+$/.test(w) && !has.has(w) && i > 0 && [...after(all[i - 1])].some((x) => /^\d+$/.test(x)));
 }
 
 /** The voices among pages: one per site, and pages that carry the same text are one voice wherever they are. */
@@ -259,14 +267,18 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
  * a thing stands only when a page the model cites for it names it (half of its name's words, on that page), or writes one
  * of its numbers, prices, days, codes or addresses whole in its own words. Not by being at that address (the link given is
  * no proof of what it shows), and not by a bare number where the value is a price ("bake at 250 degrees" is no US$250).
- * A page about something else names nothing. A word of the name it writes in katakana it names, as namedBy counts it.
+ * A page about something else names nothing, nor one that writes another number where the name has one ("Air Max 1" for
+ * "Air Max 90", "ソニック ブーツ 3" for "Sonic Boots 2"). A word of the name it writes in katakana it names, as namedBy counts it.
  * rows: what the model says of the thing, [{ field, value, cited }].
  */
 function aboutIt(name, rows, { fields, sources, cited = [] }) {
-    const want = [...piecesOf(name)];
+    const want = [...piecesOf(name)], textOf = (n) => (Number.isInteger(n) && sources[n - 1] ? `${sources[n - 1].title || ''}\n${sources[n - 1].text || ''}` : '');
+    // A page that writes another number where the name has one is about another thing, in any script, as namedBy says of the
+    // link given: it neither names this one nor speaks for it with a price it writes.
+    const other = new Set([...new Set([...cited, ...(Array.isArray(rows) ? rows : []).flatMap((r) => (r && Array.isArray(r.cited) ? r.cited : []))])].filter((n) => clashes(name, textOf(n))));
     const named = want.length && [...new Set(cited)].some((n) => {
-        const page = Number.isInteger(n) && sources[n - 1] ? `${sources[n - 1].title || ''}\n${sources[n - 1].text || ''}` : '';
-        const have = piecesOf(page), kana = kanaOf(page.slice(0, 4000));
+        if (other.has(n)) return false;
+        const page = textOf(n), have = piecesOf(page), kana = kanaOf(page.slice(0, 4000));
         return want.filter((w) => have.has(w) || inKana(w, kana)).length * 2 >= want.length;
     });
     if (named) return true;
@@ -277,7 +289,7 @@ function aboutIt(name, rows, { fields, sources, cited = [] }) {
         try {
             const v = read(field.type, row.value);
             return Boolean(v) && [...new Set(Array.isArray(row.cited) ? row.cited : [])].some((n) => {
-                const page = Number.isInteger(n) && sources[n - 1];
+                const page = Number.isInteger(n) && !other.has(n) && sources[n - 1];
                 const s = page && support(field.type, v, { title: page.title, text: page.text, published: page.published }, field);
                 return Boolean(s && s.whole && (field.type !== 'money' || s.marked));
             });
