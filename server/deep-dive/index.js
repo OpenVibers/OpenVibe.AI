@@ -547,7 +547,31 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
         }
     }
 
-    return { run, depths, researchDepths: general.depths, priceOf, limitOf, siteLimitOf, store, capture, mediaStore, sources, general };
+    /**
+     * A run a restart failed (runs.recoverInterrupted) leaves no worker to write its dive's row: queued, or waiting
+     * for the person's choice, it would say so for good. Called in the recovery's transaction with the run's row: the
+     * dive ends failed with the run's error, its running step failed, and a design dive sends its ai.deep_dive.updated
+     * (the research dive sends none; its steps are the design dive's). An error here fails the recovery, so the run
+     * and its dive never end apart. → the ended row, or null when it was not a waiting dive.
+     */
+    async function runInterrupted(runRow) {
+        if (!runRow || runRow.status !== 'failed' || !['design.deep_dive', 'research.deep_dive'].includes(runRow.workflow_key)) return null;
+        const row = await store.get(runRow.id);
+        if (!row || !['queued', 'running', 'choosing'].includes(row.status)) return null;
+        const at = iso(runRow.finished_at || clock.now());
+        const steps = (row.steps || []).map((x) => (x.status === 'running' ? { ...x, status: 'failed', finished_at: at } : x));
+        const error = { code: runRow.error_code || 'run.interrupted', detail: String(runRow.error_detail || 'the service restarted while this run was in progress').slice(0, 500) };
+        const ended = await store.endWaiting(row.id, { status: 'failed', steps, errorCode: error.code, errorDetail: error.detail, finishedAt: at });
+        if (!ended || ended.kind === 'research') return ended;
+        await events.deepDiveUpdated({
+            runId: ended.run_id || ended.id, deepDiveId: ended.id, status: 'failed', step: ended.step, progress: ended.progress, steps: ended.steps, depth: ended.depth,
+            requester: runRow.requester_type ? { type: runRow.requester_type, id: runRow.requester_id } : null, on_behalf_of: ended.owner || null,
+            url: `https://openvibe.exchange/deep-dive/${ended.run_id || ended.id}`, error,
+        });
+        return ended;
+    }
+
+    return { run, runInterrupted, depths, researchDepths: general.depths, priceOf, limitOf, siteLimitOf, store, capture, mediaStore, sources, general };
 }
 
 function capidSafe(n, j) { return `${n + 1}_${j + 1}`; }
