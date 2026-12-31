@@ -43,6 +43,24 @@ const COMPANY = {
     gemini: 'Google', google: 'Google', 'gemini-tts': 'Google', 'google-tts': 'Google', cloudflare: 'Cloudflare',
     polly: 'Amazon', meta: 'Meta', nebius: 'Nebius', mistral: 'Mistral AI',
 };
+// Cloudflare's public model catalogue distinguishes hosted @cf/ models from author/model
+// models forwarded by AI Gateway. These verified catalogue pages name the maker; they are
+// not evidence that the gateway's chosen provider or account uses the maker's direct policy.
+// Read 2026-12-31: https://developers.cloudflare.com/workers-ai/platform/data-usage/
+// and https://developers.cloudflare.com/ai-gateway/features/unified-billing/ (ZDR is conditional).
+const GATEWAY_MAKERS = {
+    'black-forest-labs': 'Black Forest Labs', bytedance: 'ByteDance', google: 'Google', klingai: 'Kling',
+    pruna: 'Pruna AI', recraft: 'Recraft', xai: 'xAI', openai: 'OpenAI', anthropic: 'Anthropic',
+};
+// Only exact, independently read model catalogue IDs become public links. A future model
+// with a known author may have a named row, but never a link to another model's page.
+const GATEWAY_MODEL_PAGES = new Set([
+    'black-forest-labs/flux-3-image-klein', 'black-forest-labs/flux-2-pro-preview', 'black-forest-labs/flux-1-kontext-pro',
+    'bytedance/seedream-4.0', 'bytedance/seedream-4.5', 'google/nano-banana', 'klingai/kling-v4-image',
+    'pruna/p-image', 'recraft/recraftv4-1', 'recraft/recraftv4-1-vector', 'xai/grok-imagine-image',
+]);
+const GATEWAY_READING = 'Cloudflare’s AI Gateway forwards a model from this maker; the model name does not establish which serving provider handles our request. Retention and training on this route are not established by the maker’s direct account policy.';
+
 // Where a company says it keeps what it is sent, in words (data_policy.region). A value not here is not printed.
 const REGIONS = { eu: 'the European Union', us: 'the United States', uk: 'the United Kingdom', ca: 'Canada', ch: 'Switzerland', china: 'China', singapore: 'Singapore' };
 // The ids of the lines that are not one upstream company. A company's own name never takes one: a provider called
@@ -121,6 +139,32 @@ function factsOf(p, kind, scope = null, now = Date.now()) {
     };
 }
 
+/** The display maker of a third-party Cloudflare model; an unfamiliar author is not a verified name.
+ * The @cf/ namespace is hosted by Workers AI, regardless of the model's original author.
+ */
+function gatewayMaker(p, key) {
+    if (companyOf(p).kind !== 'provider' || !(p.kind === 'cloudflare' || upstream.upstreamOf(p)?.key === 'cloudflare')) return null;
+    const id = String(key || '');
+    if (!id || id.startsWith('@cf/')) return null;
+    const author = /^([a-z0-9-]+)\/[^/]+$/.exec(id)?.[1];
+    const maker = author && Object.hasOwn(GATEWAY_MAKERS, author) ? GATEWAY_MAKERS[author] : null;
+    return maker ? { name: maker, source: GATEWAY_MODEL_PAGES.has(id) ? `https://developers.cloudflare.com/ai/models/${id}/` : null }
+        : { name: null, source: null };
+}
+
+/** A maker's own reading only, never Cloudflare's broad policy or another account's assurances. */
+function gatewayFacts(p, maker, scope, now) {
+    if (!maker.name) return factsOf(p, 'unnamed', null, now);
+    // Only an explicitly sourced and dated model-specific reading is evidence. Otherwise
+    // the maker's public catalogue page is a reference for its identity, not a retention claim.
+    const reading = scope && httpsUrl(scope.source) && day(scope.checked) ? scope : null;
+    const record = { metadata: { data_policy: reading || {}, privacy: { wording: GATEWAY_READING } } };
+    const facts = factsOf(record, 'provider', reading, now);
+    const label = privacy.labelFor({ record: p }).label;
+    return { ...facts, label: privacy.labelRank(label) > privacy.labelRank('anonymized') ? label : 'anonymized', accounts: [], gatewayReading: true,
+        policy_url: reading ? (httpsUrl(reading.terms_url) || reading.source) : maker.source };
+}
+
 /** Two records of one company: the weaker reading wins (yes over unknown over no), the older check day too. */
 function merge(a, b) {
     // Equal answers: the longer stay, and "for a short time" only when both records say so (a record that keeps for a
@@ -128,11 +172,13 @@ function merge(a, b) {
     const worse = (x, y) => (ANSWER_RANK[y.answer] > ANSWER_RANK[x.answer] ? y : (ANSWER_RANK[y.answer] < ANSWER_RANK[x.answer] ? x
         : { ...x, days: x.days == null || y.days == null ? (x.answer === 'yes' ? null : x.days) : Math.max(x.days, y.days),
             how: x.how === y.how ? x.how : undefined, source: x.source || y.source }));
+    const gateway = [a, b].filter((x) => x.gatewayReading).sort((x, y) => Number(!x.policy_url) - Number(!y.policy_url) || String(x.policy_url).localeCompare(String(y.policy_url)))[0];
     return {
+        gatewayReading: Boolean(gateway),
         label: privacy.labelRank(b.label) > privacy.labelRank(a.label) ? b.label : a.label,
         keeps: worse(a.keeps, b.keeps), trains: worse(a.trains, b.trains), accounts: mergeAccounts(a.accounts, b.accounts),
         region: a.region === b.region ? a.region : null,
-        wording: a.wording || b.wording, policy_url: a.policy_url || b.policy_url,
+        wording: gateway ? gateway.wording : (a.wording || b.wording), policy_url: gateway ? gateway.policy_url : (a.policy_url || b.policy_url),
         checked_on: !a.checked_on || !b.checked_on ? null : (a.checked_on < b.checked_on ? a.checked_on : b.checked_on),
     };
 }
@@ -194,8 +240,10 @@ function linesOf(p, rows) {
     const groups = new Map();
     for (const e of entries) {
         const scope = scopes.find((s) => String(e.key).startsWith(s.model_prefix)) || null;
-        if (!groups.has(scope)) groups.set(scope, { p, scope, names: [], uses: [] });
-        const g = groups.get(scope);
+        const maker = gatewayMaker(p, e.key);
+        const group = JSON.stringify([scopes.indexOf(scope), maker ? [maker.name || '', maker.source] : null]);
+        if (!groups.has(group)) groups.set(group, { p, scope, maker, names: [], uses: [] });
+        const g = groups.get(group);
         if (e.name) g.names.push(e.name);
         g.uses.push(...e.uses);
     }
@@ -211,10 +259,11 @@ function companiesFrom({ providers = [], models = [], env = process.env, now = D
         lines.push(...linesOf(p, models.filter((m) => m.provider_key === p.key && m.status === 'active' && !(m.metadata && m.metadata.missing_since))));
     }
     lines.push(...directUses(providers, env));
-    for (const { p, scope, names, uses } of lines) {
-        const who = companyOf(p);
+    for (const { p, scope, maker, names, uses } of lines) {
+        const who = maker ? (maker.name ? { name: maker.name, kind: 'provider' }
+            : { name: 'A provider we have not named', kind: 'unnamed' }) : companyOf(p);
         const id = who.kind === 'provider' ? companyId(who.name) : who.kind;
-        const facts = factsOf(p, who.kind, scope, now);
+        const facts = maker ? gatewayFacts(p, maker, scope, now) : factsOf(p, who.kind, scope, now);
         const prev = byCompany.get(id);
         if (!prev) byCompany.set(id, { id, company: who.name, kind: who.kind, models: new Set(names), uses: new Set(uses), facts });
         else { names.forEach((n) => prev.models.add(n)); uses.forEach((u) => prev.uses.add(u)); prev.facts = merge(prev.facts, facts); }

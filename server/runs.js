@@ -194,7 +194,7 @@ function routePinRequest(value, principal, wf, internal = false) {
     return { provider, model };
 }
 
-function createRuns({ choices = null, spendConsents = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null, shadowLineage = null }) {
+function createRuns({ choices = null, spendConsents = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null, shadowLineage = null, onInterrupted = null }) {
     // The owner's economy switches (server/owner-config.js). An unconfigured kind keeps its old
     // behaviour (ECONOMY_DEFAULTS), so this only ever turns a way of paying less off.
     const economyConfig = ownerConfig || (() => { try { return require('./owner-config').createOwnerConfig({ db, registry, clock }); } catch { return null; } })();
@@ -1461,16 +1461,19 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         try {
             const answerProvider = provider || row.provider_key || null;
             const answerModel = model || row.model_key || null;
-            // A person's own key is metered under byo:<owner>:<subject>: the offer that answered is their key's
-            // provider, and the price is that provider's list price (they pay it themselves, at no fee here).
+            // A person's own key is metered under byo:<owner>:<subject>: the offer that answered is their key's provider.
             const byok = Boolean(answerProvider && String(answerProvider).startsWith('byo:'));
             const credentialProvider = byok ? answeredKeyProvider(explain) : null;
-            let cards = answerProvider && pool ? await pool.rateCardsFor(answerProvider, answerModel) : null;
-            if (!cards && byok && credentialProvider && pool) cards = await pool.rateCardsFor(credentialProvider, answerModel);
-            const prices = cards ? {
-                in: cards.in.unit_price_usd, out: cards.out.unit_price_usd, cached: cards.cached.unit_price_usd,
-                source: cards.in.source,
-            } : null;
+            // Its price is the one the run's cost was worked out on (pool.ownKeyRunPrice: AI_PRICING_JSON as typed), not
+            // the network's card for that provider, which carries the network's markup and the owner's override (12-24).
+            // A model AI_PRICING_JSON does not price, and the person's own machine, cost the run 0: no price is shown.
+            let prices = null;
+            if (byok) {
+                if (pool && typeof pool.ownKeyRunPrice === 'function' && credentialProvider !== 'link') prices = pool.ownKeyRunPrice(answerProvider, answerModel);
+            } else {
+                const cards = answerProvider && pool ? await pool.rateCardsFor(answerProvider, answerModel) : null;
+                if (cards) prices = { in: cards.in.unit_price_usd, out: cards.out.unit_price_usd, cached: cards.cached.unit_price_usd, source: cards.in.source };
+            }
             const label = await privacyLabelFor({ provider: answerProvider, explain });
             const paidBy = (payer && payer.paid_by) || 'openvibe_key';
             const feeRate = paidBy === 'openvibe_key' ? Number((config.usage && config.usage.feeRate) || 0) : 0;
@@ -2840,7 +2843,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             for (const { id } of interrupted) {
                 // The run ended with the restart: its hold on the person's caps becomes what it spent (12-24).
                 if (spendConsents) await settleHeldHold(id);
-                await events.runChanged(await getRow(id));
+                const row = await getRow(id);
+                await events.runChanged(row);
+                // What the run's worker would have written ends with it too (a deep dive's row and its event), in this
+                // transaction: no worker is left to do it (12-31).
+                if (onInterrupted) await onInterrupted(row);
             }
             return r.changes;
         });

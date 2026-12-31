@@ -174,6 +174,11 @@ pages say so. One finder for every site: `profile` picks the facts (`any`, `shoe
 `software_release`, `event`, `media_release`; `GET /v1/find/profiles` lists their fields), and `fields` chooses among them
 or adds your own; `schema` instead gives your own JSON schema, and only its properties are answered (each a string, number,
 integer or boolean, or an array of one; `format` `date`, `date-time`, `uri`, `money` or `code`).
+The answer's `fields` is each field asked for, in the order asked (names and your own objects where you put them; only
+objects: the profile's fields, then yours), as `{ name, label, type }`: the profile's own label ("Made with",
+"Input price"), a field's own `label`, a schema property's `title`, else the name in words (`style_code` is "Style code"),
+so a site's card (openvibe-shared `ov-find.js`) shows those words and draws each value as its type
+(`test/find-fields.test.js`).
 
 A profile is data (`server/search/find-profiles.js`): `{ about, kinds, fields, look? }`, checked at boot. Nothing in the
 code names a profile or a field: a field marked `owner` (a brand, a publisher, a shop) names whose own site settles a fact,
@@ -183,6 +188,11 @@ row and no code; `test/find-profiles.test.js` proves every profile over recorded
 only. A thing stands only when a page the model cites for it names it, or writes one of its numbers, prices, days, codes
 or addresses whole in its own words: a page about something else gives `things: []` and says so in `gaps`. Being at an
 address is no proof of what a page shows, and a bare number is no price ("bake at 250 degrees" is no US$250).
+
+The `profile` list in `/openapi.json` and in the MCP `exchange_find` tool is the running finder's set: a profile given to it
+as data (`createSearch`'s `findProfiles`, which production does not set) is listed beside the built-in ones. The MCP server
+reads that set from `GET /v1/find/profiles` once, and lists the built-in profiles when that read fails or takes over 5 s
+(`test/find-profiles-documented.test.js`).
 
 ```json
 { "url": "https://…", "image": { "data_url": "…" }, "q": "limited to 150 pairs?", "profile": "shoe_release" }
@@ -277,6 +287,12 @@ A Find feed's events go to the same webhooks, each as its own type, so a receive
 `{ feed: { id, name }, event: { id, type, at, run }, thing: { id, version, facts, ends_at }, changes?: { field: { from,
 to } }, source?: <the page's address> }`: only the feed's own facts, never a page's text. The delivery's event id comes from the feed
 event's id, so a receiver can drop a repeat. They are offered and sent only while `AI_FIND_FEEDS=1` (off by default).
+
+A feed field of type `money` holds every price the pages give for it, one per currency: `[{ amount, currency }]`,
+sorted by currency, each with its ISO 4217 code. A price in yen and one in dollars are two prices of one thing, never a
+change from one to the other. Each currency changes on its own, and one no page gives this run stays as it was. An
+amount without a code (`$` alone) is left out, and so is a currency a page gives two amounts for. A money field is never
+part of the key.
 
 - **Money:** made with an Exchange key, each run is held and settled on that key's monthly cap, never more than
   `max_cost_usd` (0.05 by default, at most 5; 0 means free engines only). Made with a person's own sign-in, it runs on
