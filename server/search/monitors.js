@@ -32,6 +32,10 @@ const KEEP_NEW = 50;          // new results kept on a run, and sent
 const SEND_NEW = 25;          // new results in a webhook event
 const TICK_MS = 60_000;
 const DUE_PER_TICK = 5;
+// A run another process started and never finished (it restarted mid-run) is closed after this long: longer than any
+// one search runs. Runs going in this process are never closed this way, however long they take.
+const STALE_MS = 15 * 60000;
+const CUT_OFF = 'the service restarted while this run was going; the next run searches again';
 const ID = /^mon_[0-9A-HJKMNP-TV-Z]{26}$/;
 const iso = (ms) => new Date(ms).toISOString();
 const usd = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
@@ -49,6 +53,8 @@ function searchOf(raw) {
 }
 
 function createMonitors({ db, search, keys = null, webhooks = null, now = () => Date.now(), log = console, CHARGE, feeds = false }) {
+    const bootAt = now();          // a run started before this is not this process's
+    const live = new Set();        // ids of the runs going here now
     const view = (r, extra = {}) => ({
         id: r.id, name: r.name, search: typeof r.search === 'string' ? JSON.parse(r.search) : r.search,
         every: everyOf(Number(r.interval_s)), max_cost_usd: Number(r.max_cost_usd), status: r.status,
@@ -133,6 +139,9 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
     }
     async function remove(owner, id) {
         const r = await own(owner, id);
+        // A run a stopped process left going may hold on the key: it gives its hold back first, as its ref goes with the row.
+        if ((await closeCutOff({ before: bootAt, monitorId: r.id })).kept)
+            throw new AiError(503, 'search.monitor_busy', 'A run of this monitor still holds part of its key\'s cap and it could not be given back yet: try again in a minute');
         await db.prepare('DELETE FROM search_monitors WHERE id = ?').run(r.id);
         return { id: r.id, removed: true };
     }
@@ -147,6 +156,10 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
     async function runOne(m) {
         if (m.feed && !feeds) throw feedsOff();
         const runId = `monr_${ids.ulid()}`;
+        live.add(runId);
+        try { return await runIt(m, runId); } finally { live.delete(runId); }
+    }
+    async function runIt(m, runId) {
         const started = now();
         await db.prepare("INSERT INTO search_monitor_runs (id, monitor_id, started_at, status) VALUES (?, ?, ?, 'running')").run(runId, m.id, iso(started));
         const body = { ...(typeof m.search === 'string' ? JSON.parse(m.search) : m.search), cache: false };
@@ -160,6 +173,8 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 else {
                     body.max_cost_usd = maxCost;
                     hold = await keys.reserve(key, 'search:/v1/search/monitors', false, maxCost, true);
+                    // Kept with the run, so a restart before it settles can still give it back.
+                    await db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running'").run(JSON.stringify(hold.ref), runId);
                 }
             } else body.free_only = true;
             out = await search.search('web', body, { subject: m.owner_subject, ...(hold ? { budget: hold.amount } : {}) });
@@ -170,6 +185,10 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         } finally {
             if (hold) await hold.settle({ cost_usd: cost }).catch((e) => log.warn(`[monitors] settle ${m.id}: ${e.message}`));
         }
+        // Closed meanwhile as cut off (its hold given back at no charge, so the settle above charged nothing), or gone with
+        // its monitor: what it found is not kept, so the next run still finds it new, and nothing is sent.
+        const still = await db.prepare('SELECT status, cost_usd FROM search_monitor_runs WHERE id = ?').get(runId);
+        if (!still || still.status !== 'running') return { id: runId, status: 'error', new_count: 0, cost_usd: still ? usd(still.cost_usd) : usd(cost), error: still ? CUT_OFF : 'the monitor was removed while it ran' };
         const fresh = [];
         if (out) {
             for (const r of out.results || []) {
@@ -192,8 +211,9 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             if (facts && facts.status !== 'ok') error = error || `the feed's facts step did not run (${String(facts.reason || facts.status).slice(0, 60)}): nothing was read from the pages`;
         }
         const kept = fresh.slice(0, KEEP_NEW);
-        await db.prepare('UPDATE search_monitor_runs SET finished_at = ?, status = ?, found = ?, new_count = ?, cost_usd = ?, results = ?, error = ? WHERE id = ?')
-            .run(iso(now()), error ? 'error' : 'ok', out ? (out.results || []).length : 0, fresh.length, usd(cost), JSON.stringify(kept), error, runId);
+        const wrote = await db.prepare("UPDATE search_monitor_runs SET finished_at = ?, status = ?, found = ?, new_count = ?, cost_usd = ?, results = ?, error = ?, hold = NULL WHERE id = ? AND status = 'running' RETURNING id")
+            .get(iso(now()), error ? 'error' : 'ok', out ? (out.results || []).length : 0, fresh.length, usd(cost), JSON.stringify(kept), error, runId);
+        if (!wrote) return { id: runId, status: 'error', new_count: 0, cost_usd: 0, error: CUT_OFF };   // closed as cut off meanwhile: counted once
         await db.prepare('UPDATE search_monitors SET last_run_at = ?, last_error = ?, runs = runs + 1, updated_at = ? WHERE id = ?').run(iso(started), error, iso(now()), m.id);
         if (fresh.length && !m.feed && webhooks && typeof webhooks.emit === 'function') {
             await webhooks.emit({ owner: m.owner_subject, type: 'search.monitor', source: runId, data: {
@@ -209,7 +229,45 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         const r = await own(owner, id);
         const run = await runOne(r);
         const last = await db.prepare('SELECT * FROM search_monitor_runs WHERE id = ?').get(run.id);
+        if (!last) return run;   // the monitor was deleted while it ran, its runs with it
         return { ...runView(last), ...(run.feed ? { feed: run.feed } : {}) };
+    }
+
+    /**
+     * Runs left 'running' by a process that stopped mid-run: started before `before` and not going here. Each gives its
+     * key hold back (no answer, so no charge) and then ends as an error, its cost what the key was charged for it (0, or
+     * what the process that ran it settled first); when the hold cannot be given back the run is left as it is
+     * (`kept`), so the next round tries again and its ref is never lost.
+     */
+    async function closeCutOff({ before, monitorId = null }) {
+        const rows = await db.prepare(`SELECT id, monitor_id, started_at, hold FROM search_monitor_runs WHERE status = 'running' AND started_at < ?${monitorId ? ' AND monitor_id = ?' : ''}
+            ORDER BY started_at LIMIT 200`).all(...[iso(before), ...(monitorId ? [monitorId] : [])]);
+        let closed = 0, kept = 0;
+        for (const x of rows) {
+            if (live.has(x.id)) continue;
+            const ref = x.hold == null ? null : typeof x.hold === 'string' ? JSON.parse(x.hold) : x.hold;
+            let charged = 0;
+            if (ref) {
+                try {
+                    if (!keys) throw new Error('no Exchange keys here');
+                    const h = await keys.resume(ref);        // null: settled already, so nothing is held
+                    if (h) await h.settle({ cost_usd: 0 });
+                    const u = await db.prepare("SELECT cost_usd FROM exchange_key_usage WHERE id = ? AND key_id = ? AND status <> 'reserved'").get(String(ref.id), String(ref.key_id));
+                    charged = u ? usd(u.cost_usd) : 0;
+                } catch (e) { log.warn(`[monitors] settle ${x.monitor_id}: ${e.message}`); kept++; continue; }
+            }
+            const took = await db.prepare("UPDATE search_monitor_runs SET status = 'error', error = ?, cost_usd = ?, hold = NULL, finished_at = ? WHERE id = ? AND status = 'running' RETURNING id")
+                .get(CUT_OFF, charged, iso(now()), x.id);
+            if (!took) continue;
+            const at = new Date(x.started_at).toISOString();
+            await db.prepare(`UPDATE search_monitors SET runs = runs + 1, updated_at = ?,
+                last_error = CASE WHEN last_run_at IS NULL OR last_run_at <= ?::timestamptz THEN ? ELSE last_error END,
+                last_run_at = CASE WHEN last_run_at IS NULL OR last_run_at < ?::timestamptz THEN ?::timestamptz ELSE last_run_at END WHERE id = ?`)
+                .run(iso(now()), at, CUT_OFF, at, at, x.monitor_id);
+            closed++;
+        }
+        if (closed) log.warn(`[monitors] closed ${closed} run(s) cut off by a restart`);
+        return { closed, kept };
     }
 
     /** The due monitors, each taken (its next time moved on first, so one run never happens twice), then run. */
@@ -219,6 +277,8 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         busy = true;
         let ran = 0;
         try {
+            // Runs cut off by a restart close first, and give their holds back; that failing never stops the due runs.
+            await closeCutOff({ before: now() - STALE_MS }).catch((e) => log.warn(`[monitors] close: ${e && e.message}`));
             // A Find feed runs only while Find feeds are on; off, it waits (its next time unchanged) and spends nothing.
             const due = await db.prepare(`SELECT * FROM search_monitors WHERE status = 'active' AND next_run_at <= ?${feeds ? '' : ' AND feed IS NULL'} ORDER BY next_run_at LIMIT ?`).all(iso(now()), DUE_PER_TICK);
             for (const m of due) {
@@ -245,4 +305,4 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
     return { create, list, get, update, remove, runNow, runs, tick, start, stop, EVERY };
 }
 
-module.exports = { createMonitors, searchOf, EVERY };
+module.exports = { createMonitors, searchOf, EVERY, STALE_MS };
