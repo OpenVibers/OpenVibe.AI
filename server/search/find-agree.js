@@ -156,14 +156,19 @@ function namedBy(name, maker, given) {
     return !clashes(name, given) && own.filter((w) => has.has(w) || inKana(w, kana)).length * 2 >= own.length;
 }
 /**
- * Whether a text writes another number where the name has one: a number of the name it does not write, where it writes a
- * number right after the word before it, in Latin letters or in katakana ("Air Max 1" for "Air Max 90"; "ソニック ブーツ 3"
- * for "Sonic Boots 2"). A text that writes the name's own number as well is no clash.
+ * Whether a text writes another number where the name has one: right after the word before it, in Latin letters or in
+ * katakana, it writes a number and never the name's own ("Air Max 1" for "Air Max 90"; "ソニック ブーツ 3" for "Sonic Boots 2").
+ * A text that writes the name's own number after that word as well is no clash ("Air Max 1 and Air Max 90"); the same
+ * number elsewhere on the page is (the 2 of "ソニック ブーツ 3（全2色）", two colours, is no Sonic Boots 2).
  */
 function clashes(name, given) {
-    const all = namePieces(name), there = namePieces(given), has = new Set(there), kana = kanaOf(given);
+    const all = namePieces(name), there = namePieces(given), kana = kanaOf(given);
     const after = (w) => new Set([...there.flatMap((x, i) => (x === w && i + 1 < there.length ? [there[i + 1]] : [])), ...numbersAfter(w, kana)]);
-    return all.some((w, i) => /^\d+$/.test(w) && !has.has(w) && i > 0 && [...after(all[i - 1])].some((x) => /^\d+$/.test(x)));
+    return all.some((w, i) => {
+        if (!/^\d+$/.test(w) || i === 0) return false;
+        const next = after(all[i - 1]);
+        return !next.has(w) && [...next].some((x) => /^\d+$/.test(x));
+    });
 }
 
 /** The voices among pages: one per site, and pages that carry the same text are one voice wherever they are. */

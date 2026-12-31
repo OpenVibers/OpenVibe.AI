@@ -56,7 +56,7 @@ const PAGES = {
     assert.equal(namedBy('Moc Toe Mid', 'Timberland', premiumPost), false);
     assert.equal(namedBy(PREMIUM, 'Timberland', sonicPost), false, 'the Sonic post writes 6 and ブーツ, two of five');
     assert.equal(namedBy('Timberland 6-inch Premium Waterproof Boots 2', 'Timberland', 'ティンバーランド プレミアム ウォータープルーフブーツ 6 3'), false, 'a number that meets another one still clashes');
-    assert.equal(namedBy('Timberland 6-inch Premium Waterproof Boots 2', 'Timberland', 'ティンバーランド プレミアム ウォータープルーフブーツ 6 2'), true, 'and the same number is no clash');
+    assert.equal(namedBy('Timberland 6-inch Premium Waterproof Boots 2', 'Timberland', 'ティンバーランド 6インチ プレミアム ウォータープルーフブーツ 2'), true, 'and the same number is no clash');
     ok('a katakana post names the boot it writes, never the Moc Toe Mid nor a boot it writes two words of');
 
     // ── aboutIt: a found page with another number where the name has one is about another thing, in any script ──
@@ -68,6 +68,20 @@ const PAGES = {
         assert.equal(found(name, text), want, `${name} in ${text}`);
         assert.equal(found(name, text), namedBy(name, '', text), `aboutIt and namedBy agree on ${name} in ${text}`);
     }
+    // colour-count: the name's number written elsewhere on the page, not after the same model word, cancels no clash: the 2
+    // of 全2色 (two colours) is no Sonic Boots 2. The number after the model word decides, and a page writing both models is
+    // about both.
+    for (const [name, text, want] of [
+        ['Sonic Boots 2', 'ソニック ブーツ 3（全2色）', false], ['Sonic Boots 2', 'ソニック ブーツ ３（全２色）', false],
+        ['Sonic Boots 2', 'ソニック ブーツ 2（全3色）', true], ['Sonic Boots 2', 'ソニック ブーツ 3 と ソニック ブーツ 2', true],
+        ['Air Max 90', 'Air Max 1, sold in 90 shops', false], ['Air Max 90', 'Air Max 90, sold in 1 shop', true],
+    ]) {
+        assert.equal(found(name, text), want, `colour-count: ${name} in ${text}`);
+        assert.equal(namedBy(name, '', text), want, `colour-count: the link given, ${name} in ${text}`);
+    }
+    assert.equal(found('Sonic Boots 2', 'ソニック ブーツ 3（全2色）¥12,100(税込)', { field: 'price', value: '¥12,100', cited: [1] }), false);
+    ok('colour-count: a number elsewhere on the page is no model number; the one after the same model word decides');
+
     // Nor does such a page speak for the thing with a price it writes; a page with no number of a model still does.
     const price = { field: 'price', value: '¥12,100', cited: [1] };
     assert.equal(found('Sonic Boots 2', 'ソニック ブーツ 3 ¥12,100(税込)', price), false);
