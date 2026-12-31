@@ -851,6 +851,14 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
         const outSchema = citeStep ? narrowCitations(wf.output_schema, sources.length) : wf.output_schema;
         const v = schemas.validate(outSchema, last.output);
         if (!v.valid) throw new AiError(502, 'output.invalid', `output does not match ${wf.key} v${wf.version}: ${v.errors.map(e => `${e.path} ${e.message}`).join('; ')}`, { errors: v.errors });
+        // A pin selects an offer; it does not establish which model answered.
+        // Adapters keep their model fallback for billing. Only Bench's pinned
+        // comparisons need the distinction, including when read back later.
+        let explain = exec ? exec.explain || null : null;
+        if (wf.key === 'ai.generate' && ctx.routePin && ctx.requesterType === 'service' && ctx.requesterId === 'bench') {
+            const reported = exec?.result?.reportedModel;
+            if (typeof reported !== 'string' || !reported.trim()) explain = { ...explain, unconfirmed_model: true };
+        }
         const cited = collectCited(last.output);
         const citations = sources.map((s, i) => ({
             ordinal: i, source_type: s.source_type, source_id: s.source_id || null, url: s.url || null, title: s.title || null, author: s.author || null,
@@ -876,7 +884,7 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
             // BA1: the tier the answer really ran on, and what waiting for it earned.
             serviceTier: exec ? exec.serviceTier || null : null, savedUsd: saved,
             route: last.route || null,
-            explain: exec ? exec.explain || null : null,
+            explain,
         };
     }
 

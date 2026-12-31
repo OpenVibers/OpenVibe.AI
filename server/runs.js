@@ -229,6 +229,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     function decode(r) {
         if (!r) return null;
         const run = decodeRow(r);
+        // A blank label would make Bench fall back to the requested name.
+        if (run.source_service === 'bench' && run.explain?.unconfirmed_model === true) run.provenance.model = 'unknown';
         // Auto's receipt (plan §V.1 routing item 4): what answered and why, in one sentence (receipt-why.js).
         run.receipt = run.status === 'succeeded' ? require('./receipt-why').receiptOf(run) : null;
         return run;

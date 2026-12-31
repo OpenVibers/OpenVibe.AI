@@ -71,7 +71,7 @@ async function run() {
             // The local HTTP seam: a reason under either name, or none at all from an older server.
             assert.equal(http.url, '/v1');
             const reason = next.legacySeam ? {} : next.finish === 'max_tokens' ? { stop_reason: next.finish } : { finish_reason: next.finish || 'stop' };
-            return { text, model: req.model, usage: { input: 11, output: 21 }, ...reason };
+            return { text, ...(next.noModel ? {} : { model: req.model }), usage: { input: 11, output: 21 }, ...reason };
         }
         assert.match(http.url, /\/chat\/completions$/);
         return { status: 200, body: { model: req.model, choices: [{ message: { role: 'assistant', content: text }, finish_reason: cut ? 'length' : 'stop' }], usage } };
@@ -106,12 +106,18 @@ async function run() {
             assert.equal(polled.status, 200, polled.text);
             assert.deepEqual(polled.body.run.output, result.body.run.output, 'persisted form still includes scene provenance');
         }
-        // An HTTP seam server older than the reason field: the adapter's result keeps its old shape.
+        // An HTTP seam server older than the reason field: the adapter's result keeps its old shape,
+        // plus the model name the server reported, and nothing more when it reports none.
         mode = 'http';
         next = { text: fixtures[0].text, legacySeam: true };
         const seam = createHttpSeamProvider({ key: 'scene-seam', base_url: upstream.url + '/v1' });
         const legacyReply = await seam.generate({ model: 'scene-test-model', image: { mediaType: 'image/png', base64: PNG.split(',')[1] } });
-        assert.deepEqual(Object.keys(legacyReply).sort(), ['json', 'model', 'synthetic', 'text', 'usage', 'vectors']);
+        assert.deepEqual(Object.keys(legacyReply).sort(), ['json', 'model', 'reportedModel', 'synthetic', 'text', 'usage', 'vectors']);
+        assert.equal(legacyReply.reportedModel, 'scene-test-model');
+        next = { text: fixtures[0].text, legacySeam: true, noModel: true };
+        const unnamedReply = await seam.generate({ model: 'scene-test-model', image: { mediaType: 'image/png', base64: PNG.split(',')[1] } });
+        assert.deepEqual(Object.keys(unnamedReply).sort(), ['json', 'model', 'synthetic', 'text', 'usage', 'vectors']);
+        assert.equal(unnamedReply.model, 'scene-test-model', 'the fallback name stays for accounting');
         next = { text: fixtures[0].text, finish: 'length' };
         assert.equal((await seam.generate({ model: 'scene-test-model', image: { mediaType: 'image/png', base64: 'x' } })).finishReason, 'length');
 
