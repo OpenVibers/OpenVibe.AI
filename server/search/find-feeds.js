@@ -73,11 +73,12 @@ function schemaOf(feed) {
 /**
  * An amount a model gave for a price in a currency: a number, or a string read as Find's own answer reads one
  * (find-amounts.js moneyOf), where the currency settles what a separator means. "1.299" in euros is one thousand two
- * hundred and ninety-nine, never 1.299: the next run's 1299 is then the same price, not a change.
+ * hundred and ninety-nine, never 1.299: the next run's 1299 is then the same price, not a change. A first group of 0 is
+ * never thousands (Find's readingsOf says so too): "0.500" in euros is half a euro, never 500.
  */
 function amountOf(v, currency) {
     const n = plainNumber(v);
-    if (n == null || typeof v !== 'string' || !DOTTED.has(currency) || !/^[+-]?\d{1,3}\.\d{3}$/.test(v.trim())) return n;
+    if (n == null || typeof v !== 'string' || !DOTTED.has(currency) || !/^[+-]?(?!0\.)\d{1,3}\.\d{3}$/.test(v.trim())) return n;
     return Number(v.trim().replace('.', ''));
 }
 

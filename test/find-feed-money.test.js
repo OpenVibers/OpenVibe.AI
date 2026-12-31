@@ -9,6 +9,7 @@ const { testDb } = require('./db');
 const { CHARGE } = require('../server/search');
 const { createMonitors } = require('../server/search/monitors');
 const { createFindFeeds, feedOf, factsOf, schemaOf } = require('../server/search/find-feeds');
+const { moneyOf } = require('../server/search/find-amounts');
 
 const OWNER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
 const silent = { warn() {}, log() {}, error() {} };
@@ -33,6 +34,13 @@ const page = (url, price) => ({ url, title: url, summary: { model: 'Sonic x Timb
     // is 1299 (it was 1.299, and the next run's 1299 a change of a price that never moved); in dollars it stays 1.299.
     assert.deepEqual(factsOf(feed, { model: 'Boot', price: [{ amount: '1.299', currency: 'EUR' }, { amount: '1.299', currency: 'USD' }, { amount: '39.600', currency: 'VND' }] }).price,
         [{ amount: 1299, currency: 'EUR' }, { amount: 1.299, currency: 'USD' }, { amount: 39600, currency: 'VND' }], 'the currency says what the dot means');
+    // A first group of 0 is never thousands: "0.500" euros is half a euro (it was read as 500, and the next run's 0.5 a
+    // change of a price that never moved), as Find's own answer reads it.
+    assert.deepEqual(factsOf(feed, { model: 'Boot', price: [{ amount: '0.500', currency: 'EUR' }, { amount: '+0.990', currency: 'PLN' }] }).price,
+        [{ amount: 0.5, currency: 'EUR' }, { amount: 0.99, currency: 'PLN' }], '"0.500" euros is 0.5, never 500');
+    for (const [text, currency] of [['0.500', 'EUR'], ['1.299', 'EUR'], ['000.999', 'EUR'], ['1.299', 'USD'], ['0.500', 'VND']]) {
+        assert.equal(factsOf(feed, { model: 'Boot', price: [{ amount: text, currency }] }).price[0].amount, moneyOf(`${text} ${currency}`).amount, `${text} ${currency} as Find reads it`);
+    }
     ok('a money field is a list of prices, one per currency; it is never a key');
 
     const dbh = await testDb();
