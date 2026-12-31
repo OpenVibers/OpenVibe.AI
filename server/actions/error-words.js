@@ -14,6 +14,8 @@ const HERE = {
     'billing.physical_rate_unavailable': LATER,
     'billing.physical_unavailable': LATER,
     'setup.cap_unsupported': { words: 'This step has no monthly cap.', next: 'Open the task to check its details.', action: 'open' },
+    // A shared computer measured slow is cut while a person waits; the network normally answers, so this shows only if none could.
+    'community.first_answer': { words: 'The shared computer was too slow to answer while you waited.', next: 'Try again later.', action: 'retry_later' },
     'deep_dive.ended': { words: 'This research has ended, so its sites can no longer change.', next: 'Open the task to check its details.', action: 'open' },
     'deep_dive.too_many_sites': { words: 'The research has more sites than it can capture.', next: 'Drop a site for each one you add.', action: 'open' },
     'exchange.free_busy': { words: 'The free model is busy with other work right now.', next: 'Try again in a few seconds, or use a model paid from Balance.', action: 'retry_later' },
