@@ -41,6 +41,8 @@ const LID = 'slst_01JAB2C3D4E5F6G7H8J9K0MNPQ';
     const listed = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
     const names = listed.result.tools.map((t) => t.name);
     for (const n of ['exchange_search', 'exchange_contents', 'exchange_research', 'exchange_list']) assert.ok(names.includes(n), `${n} is listed`);
+    // The list asked for find's profiles (a 404 here, so the built-in ones): the tool calls below are counted from here.
+    assert.deepEqual(calls.splice(0).map((c) => c.path), ['/v1/find/profiles']);
     ok('the tools: search, contents, research and lists, as Exa\'s MCP server has');
 
     const pages = await callTool('exchange_contents', { urls: ['https://example.org/'], highlights: { query: 'lanterns' }, as_of: '2025-01-01', nope: 1 });

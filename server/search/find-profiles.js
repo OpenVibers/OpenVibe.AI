@@ -122,13 +122,16 @@ function profileSet(extra = null) {
 }
 
 
-/** The request as a JSON schema: the API document and the MCP tool show the same one. */
+/**
+ * The request as a JSON schema: the API document and the MCP tool show the same one. ids are the profiles the finder that
+ * answers has (its findProfiles().data ids): a finder given extra profiles documents them, and the built-in ones are the default.
+ */
 const DOMAINS = { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 253 } };
-const BODY = { type: 'object', additionalProperties: false, properties: {
+const findBody = (ids = Object.keys(PROFILES)) => ({ type: 'object', additionalProperties: false, properties: {
     url: { type: 'string', maxLength: 2000, description: 'A page to start from: a shop, an article, a post' },
     image: { type: 'object', additionalProperties: false, minProperties: 1, maxProperties: 1, properties: { url: { type: 'string', maxLength: 2000 }, data_url: { type: 'string', description: 'A base64 image data URL, 5 MB at most' } }, description: 'A photo to start from. It is read once and never kept, and nobody in it is named' },
     q: { type: 'string', maxLength: 500, description: 'Words to start from, or a hint beside a link or a photo. Give a url, an image or q' },
-    profile: { type: 'string', enum: Object.keys(PROFILES), default: 'any', description: 'Which facts are worth knowing (GET /v1/find/profiles lists each one\'s fields)' },
+    profile: { type: 'string', enum: [...ids], default: 'any', description: 'Which facts are worth knowing (GET /v1/find/profiles lists each one\'s fields)' },
     fields: { type: 'array', minItems: 1, maxItems: 24, items: { oneOf: [{ type: 'string' }, { type: 'object', required: ['name'], properties: {
         name: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,39}$' }, type: { type: 'string', enum: TYPES, default: 'text' }, about: { type: 'string', maxLength: 200 }, many: { type: 'boolean', description: 'It has several at once, like shops' },
         owner: { type: 'boolean', description: 'Its value names a maker or a shop, whose own site settles a fact' },
@@ -145,7 +148,8 @@ const BODY = { type: 'object', additionalProperties: false, properties: {
     include_domains: DOMAINS, exclude_domains: DOMAINS, free_only: { type: 'boolean', description: 'Only engines and page readers that cost nothing; the model steps still run' },
     language: { type: 'string', default: 'en', description: 'The language names and phrases are answered in' }, region: { type: 'string', pattern: '^[A-Z]{2}$', description: 'Where the asker is, like JP' },
     max_cost_usd: { type: 'number', minimum: 0.02, description: 'The most this call may spend' },
-} };
+} });
+const BODY = findBody();
 /**
  * How long a find may run before it answers with what it has (find.js). Below the 180 s api.openvibe.exchange's nginx waits
  * for /v1/find, and the MCP tool waits longer than this (mcp/exchange.js), so the answer always reaches whoever asked.
@@ -154,4 +158,4 @@ const FIND_TIME_MS = 150000;
 /** GET /v1/find/profiles: every profile with its fields. */
 const listProfiles = (profiles = PROFILES) => ({ data: Object.entries(profiles).map(([id, p]) => ({ id, about: p.about, fields: p.fields })), types: TYPES });
 
-module.exports = { PROFILES, TYPES, BODY, FIND_TIME_MS, listProfiles, profileSet, checkProfile, fieldOf, schemaFields };
+module.exports = { PROFILES, TYPES, BODY, findBody, FIND_TIME_MS, listProfiles, profileSet, checkProfile, fieldOf, schemaFields };
