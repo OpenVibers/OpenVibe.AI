@@ -278,6 +278,12 @@ A Find feed's events go to the same webhooks, each as its own type, so a receive
 to } }, source?: <the page's address> }`: only the feed's own facts, never a page's text. The delivery's event id comes from the feed
 event's id, so a receiver can drop a repeat. They are offered and sent only while `AI_FIND_FEEDS=1` (off by default).
 
+A feed field of type `money` holds every price the pages give for it, one per currency: `[{ amount, currency }]`,
+sorted by currency, each with its ISO 4217 code. A price in yen and one in dollars are two prices of one thing, never a
+change from one to the other. Each currency changes on its own, and one no page gives this run stays as it was. An
+amount without a code (`$` alone) is left out, and so is a currency a page gives two amounts for. A money field is never
+part of the key.
+
 - **Money:** made with an Exchange key, each run is held and settled on that key's monthly cap, never more than
   `max_cost_usd` (0.05 by default, at most 5; 0 means free engines only). Made with a person's own sign-in, it runs on
   free engines only.
