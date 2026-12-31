@@ -11,6 +11,7 @@ const { sceneTagOutputSchema } = require('./workflows/scene-tags');
  * audited, and never change its content.
  */
 const { sha256, parseJson, iso, AiError, secretRefValid, providerSecret } = require('./util');
+const rentKeys = require('./gpu/rent-key');
 const schemas = require('./schemas');
 const { provenance } = require('./providers/rate-cards');
 const { memo: readMemo } = require('./read-memo');
@@ -199,6 +200,11 @@ function createRegistry(db, { clock = { now: () => Date.now() }, env = process.e
             metadata: input.metadata || (prev && prev.metadata) || {},
         };
         checkProvider(p);
+        // A rented GPU's key reference (gpu-rent:<row id>) is written by the GPU provisioner only, with the base URL of
+        // the instance it was made for: no other writer may name it or move a record that holds it to another host.
+        if (origin !== 'gpu' && rentKeys.isRef(p.secret_ref) && (!prev || prev.secret_ref !== p.secret_ref || prev.base_url !== p.base_url)) {
+            throw new AiError(422, 'ai.invalid', 'a rented GPU key reference is set by the GPU provisioner only, for its own instance');
+        }
         const t = now();
         await db.prepare(`INSERT INTO providers (key, display_name, kind, status, base_url, auth_mode, secret_ref, default_model, capabilities, timeout_ms, priority, billing_profile, pool_key, provider_access, metadata, origin, created_at, updated_at)
             VALUES (@key, @display_name, @kind, @status, @base_url, @auth_mode, @secret_ref, @default_model, @capabilities, @timeout_ms, @priority, @billing_profile, @pool_key, @provider_access, @metadata, @origin, @t, @t)

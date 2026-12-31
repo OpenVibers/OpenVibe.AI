@@ -35,7 +35,15 @@ Without a key **or** without a cap no new instance is rented. Read-only quotes w
 3. **Register.** The endpoint becomes a normal provider (`kind: openai`, `provider_access:
    OWN_DEPLOYMENT`) with the model on it, so the router, the Exchange catalogue, the health checks,
    the breaker and the failover all work as they do for every other offer. Nothing new was written
-   for the router.
+   for the router. The rented GPU asks for a key: on a marketplace that starts the command it is given
+   (Vast.ai, RunPod, Salad, Shadeform) its llama-server starts with `--api-key`, one key per rent made from
+   the rent's id and `AI_CREDENTIALS_KEY` (`server/gpu/rent-key.js`, never stored). The offer is registered
+   with `auth_mode: bearer` and `secret_ref: gpu-rent:<rent id>`, so the health check and the router send that
+   key and nobody else can use the GPU AI pays for. The base URL and the reference change together; only the
+   provisioner may write such a reference, and no other writer may move a record that holds one to another
+   host. Without `AI_CREDENTIALS_KEY`, and on TensorDock, Verda, Thunder, RunPod Serverless or the reserved
+   server, a shared rent starts as before, with no key. The key still travels over the marketplace's own
+   address; using its HTTPS proxy where it has one is the next step.
 4. **Health.** The endpoint is checked (`/v1/models`). After two failed checks the instance is dead:
    the offer leaves the pool (the router fails over), the instance is given back and a new one is
    rented.
@@ -187,6 +195,10 @@ panel's Setup tab lists them with what they turn on and where to get them.
 - an instance the marketplace accepted before the row knew its id is recovered, not thrown away,
 - an instance with our label and no row of ours is found and given back,
 - a destroy that keeps failing is tried again every pass and the operator is alerted.
+
+`test/gpu-rent-key.test.js` covers the shared rent's key: the command, the health check and the router's call
+carry it, the replacement instance moves it with its address, no other writer may name or move it, and without
+`AI_CREDENTIALS_KEY` (or on a marketplace that never runs the command) nothing changes.
 
 `test/own-endpoints.test.js` covers the private rent with the same recorded marketplace, a fake clock, a
 local fake Billing and a canned GPU answer:
