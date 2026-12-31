@@ -100,13 +100,15 @@ function fieldsOf(raw, profile, schema) {
     }
     if (raw == null) return profile.fields;
     if (!Array.isArray(raw) || !raw.length || raw.length > 24) throw invalid('fields must be a list of 1–24 names or { name, type, about, many, owner }');
-    const own = raw.filter((x) => typeof x !== 'string').map((x) => fieldOf(x, fail));
-    const named = raw.filter((x) => typeof x === 'string').map((n) => {
-        const f = profile.fields.find((x) => x.name === n);
-        if (!f) throw invalid(`this profile has no field "${line(n, 40)}" (${profile.fields.map((x) => x.name).join(', ')})`);
+    // Each entry where it was asked: a name is the profile's field, an object the caller's own. Only objects: the
+    // profile's fields first (less those the caller redefines), then the caller's.
+    const asked = raw.map((x) => {
+        if (typeof x !== 'string') return fieldOf(x, fail);
+        const f = profile.fields.find((p) => p.name === x);
+        if (!f) throw invalid(`this profile has no field "${line(x, 40)}" (${profile.fields.map((p) => p.name).join(', ')})`);
         return f;
     });
-    const all = [...(named.length ? named : profile.fields.filter((f) => !own.some((o) => o.name === f.name))), ...own];
+    const all = raw.some((x) => typeof x === 'string') ? asked : [...profile.fields.filter((f) => !asked.some((o) => o.name === f.name)), ...asked];
     if (new Set(all.map((f) => f.name)).size !== all.length) throw invalid('two fields have the same name');
     if (all.length > 30) throw invalid('at most 30 fields together with the profile\'s own');
     return all;

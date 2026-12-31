@@ -1,7 +1,7 @@
 'use strict';
 // /v1/find answers `fields`: every field asked for, in order, with its label and type from the profile (or the caller), so a
 // site's card (openvibe-shared ov-find.js reads answer.fields) shows the profile's own words, "Made with" and not "With".
-// Over a stub search and a recorded model: the profile's fields, some of them by name, the caller's own, a JSON schema's
+// Over a stub search and a recorded model: the profile's fields, some of them by name, the caller's own (alone or interleaved with names), a JSON schema's
 // titles, a profile given as data, two finds at once, and a find that ran out of time (a moved clock).
 const assert = require('node:assert/strict');
 const { createSearch } = require('../server/search');
@@ -51,10 +51,19 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('end
     assert.deepEqual(labels(two), [['price', 'Price', 'money'], ['style_code', 'Style code', 'code']]);
     const own = await s.find({ q: 'Sonic Timberland boot', profile: 'shoe_release', fields: ['with', { name: 'resale', type: 'money', label: '  Resale  price ' }, { name: 'box_colour' }] });
     assert.deepEqual(labels(own), [['with', 'Made with', 'text'], ['resale', 'Resale price', 'money'], ['box_colour', 'Box colour', 'text']]);
+    // Interleaved: a name after an object stays after it, every entry where it was asked.
+    const mixed = await s.find({ q: 'Sonic Timberland boot', profile: 'shoe_release', fields: ['price', { name: 'box_colour' }, 'style_code'] });
+    assert.deepEqual(labels(mixed), [['price', 'Price', 'money'], ['box_colour', 'Box colour', 'text'], ['style_code', 'Style code', 'code']]);
+    assert.deepEqual(inputOf({ q: 'x', profile: 'shoe_release', fields: [{ name: 'box_colour' }, 'pairs', { name: 'resale', type: 'money' }, 'with'] }).fields.map((f) => f.name), ['box_colour', 'pairs', 'resale', 'with']);
+    // Only objects: the profile's fields still come first, less one the caller redefines, then the caller's own.
+    const objects = inputOf({ q: 'x', profile: 'shoe_release', fields: [{ name: 'box_colour' }, { name: 'pairs', label: 'Pairs' }] }).fields;
+    assert.deepEqual(objects.map((f) => f.name), [...PROFILES.shoe_release.fields.map((f) => f.name).filter((n) => n !== 'pairs'), 'box_colour', 'pairs']);
+    assert.equal(objects.at(-1).label, 'Pairs');
+    assert.throws(() => inputOf({ q: 'x', profile: 'shoe_release', fields: ['pairs', { name: 'pairs' }] }), /two fields have the same name/);
     for (const [bad, why] of [[{ name: 'x', label: 3 }, /label must be up to 60/], [{ name: 'x', label: 'L'.repeat(61) }, /label must be up to 60/], [{ name: 'x', title: 'X' }, /"title" is not a field setting \(name, label,/]])
         assert.throws(() => inputOf({ q: 'x', fields: [bad] }), why, JSON.stringify(bad));
     assert.equal(inputOf({ q: 'x', fields: [{ name: 'x_y', label: '   ' }] }).fields.find((f) => f.name === 'x_y').label, 'X y', 'a blank label is the name in words');
-    ok('fields by name keep only those, in order; a caller\'s own field has its own label, checked, or its name in words');
+    ok('fields by name keep only those, in order, interleaved with a caller\'s own where asked; a caller\'s own field has its own label, checked, or its name in words');
 
     // A JSON schema: a property's title is its label; a title that is not short words is let be, as before.
     const bike = await s.find({ q: 'Sonic Timberland boot', schema: { properties: {
