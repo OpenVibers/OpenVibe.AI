@@ -172,6 +172,31 @@ t.test('stop-before-limit: a Stop before the limit is passed to the machine; its
     }
 });
 
+t.test('late-success-after-cut: a machine that answers after the cut fired is still cut; the network answers once', async () => {
+    // No Stop: only the 300 ms cut aborts the call, and the machine (ignoring its signal) answers right after it.
+    ignoreStop = true;
+    try {
+        const calls = quick.calls;
+        const r = await ask('late-1');
+        assert.strictEqual(r.provider, 'quick', `the answer after the cut is not taken: ${JSON.stringify(r.tried)}`);
+        assert.strictEqual(seen.at(-1).aborted, true, 'the cut reached the call to the machine');
+        assert.strictEqual(seen.at(-1).answered, true, 'the machine did answer, after the cut');
+        assert.strictEqual(quick.calls, calls + 1, 'the network answered once');
+        assert.match(r.tried.find((x) => x.provider === 'community')?.error || '', /first-answer limit|while a person waits/);
+        assert.strictEqual(await usageOf('late-1'), 0, 'an answer after the cut earns and charges nothing');
+        // The same machine answering at 200 ms, inside the limit: it answers once, nothing cut.
+        answerMs = 200;
+        const ok = await ask('late-2');
+        assert.match(ok.provider, /^community:/, JSON.stringify(ok.tried));
+        assert.strictEqual(seen.at(-1).aborted, false);
+        assert.strictEqual(quick.calls, calls + 1);
+        assert.strictEqual(await usageOf('late-2'), 1);
+    } finally {
+        answerMs = ANSWER_MS;
+        ignoreStop = false;
+    }
+});
+
 t.test('measured slow, but the network cannot take the run: the machine keeps its whole time and answers', async () => {
     const off = await request(h.base, 'POST', '/api/v1/providers/quick/disable', { tok: admin });
     assert.strictEqual(off.status, 200, off.text);

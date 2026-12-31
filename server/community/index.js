@@ -861,6 +861,9 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
             cut?.clear();
             // An answer that arrives after Stop is dropped: nothing measured, marked, earned or charged.
             if (stop && stop.aborted) throw cancelled();
+            // An answer that arrives after our cut fired (a machine that answers whatever its signal says) is the cut
+            // too: the network answers, and this one is never measured as an answer, marked, earned or charged.
+            if (cut && cut.fired) throw new AiError(504, 'community.first_answer', 'answered after the first-answer limit');
             // The machine's latency is its answer's arrival, measured before any of AI's own bookkeeping: the
             // endpoint health write below and the spot re-run on a peer are never billed into its samples.
             latencyMs = clock.now() - t0;
