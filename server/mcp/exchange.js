@@ -499,7 +499,8 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
      * The tools, exchange_find's profile enum the Exchange finder's own (GET /v1/find/profiles), so a profile set up there
      * beyond the built-in ones is offered too. Read once a server and kept; two lists at once share one read. Without a token,
      * or when the read fails, is late or answers no usable list, the built-in profiles are listed (every finder has them, and
-     * /v1/find checks the profile itself) and the next tools/list reads again.
+     * /v1/find checks the profile itself) and the next tools/list reads again. No count of its own: the finder sets none
+     * (find-profiles.js profileSet), so the tool lists every profile /openapi.json does.
      */
     let findTool = null, asking = null;
     async function listTools() {
@@ -509,7 +510,7 @@ function createExchangeMcp({ token = null, baseUrl = DEFAULT_BASE, fetchImpl = g
                     let data;
                     try { data = await call('/v1/find/profiles', { timeout: PROFILES_TIMEOUT_MS }); } catch { return; }
                     const ids = data && Array.isArray(data.data) ? data.data.map((p) => p && p.id) : [];
-                    if (!ids.includes('any') || ids.length > 200 || ids.some((x) => typeof x !== 'string' || !PROFILE_ID.test(x)) || new Set(ids).size !== ids.length) return;
+                    if (!ids.includes('any') || ids.some((x) => typeof x !== 'string' || !PROFILE_ID.test(x)) || new Set(ids).size !== ids.length) return;
                     findTool = { ...byName.get('exchange_find'), inputSchema: findBody(ids) };
                 })();
                 asking = read;

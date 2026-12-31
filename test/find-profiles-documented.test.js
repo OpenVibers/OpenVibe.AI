@@ -5,7 +5,7 @@
 // by two lists at once, and the built-in set when that read fails, is late, or answers a list it cannot use.
 const assert = require('node:assert/strict');
 const H = require('./helpers');
-const { PROFILES } = require('../server/search/find-profiles');
+const { PROFILES, listProfiles, profileSet } = require('../server/search/find-profiles');
 const { createExchangeMcp, TOOLS } = require('../server/mcp/exchange');
 
 const BUILT_IN = Object.keys(PROFILES);
@@ -16,6 +16,11 @@ const enumOf = (doc) => doc.paths['/v1/find'].post.requestBody.content['applicat
 const findTool = (list) => list.result.tools.find((t) => t.name === 'exchange_find');
 const listOf = (mcp, id = 1) => mcp.handle({ jsonrpc: '2.0', id, method: 'tools/list' });
 const answer = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+// A run that stops before its last check fails: a wait nothing holds open (AbortSignal.timeout's timer is unref'd) would
+// otherwise end the process early with code 0 and the checks after it unrun.
+let finished = false;
+process.on('exit', () => { if (!finished) { console.error('the test ended before its last check'); process.exitCode = 1; } });
 
 (async () => {
     // The app given an extra profile: its document lists it, and the hashed copy is the same bytes.
@@ -78,7 +83,8 @@ const answer = (status, body) => new Response(JSON.stringify(body), { status, he
     });
     const slow = createExchangeMcp({ token: 'ovk_test', baseUrl: 'https://exchange.test', fetchImpl });
     const started = Date.now();
-    assert.deepEqual(findTool(await listOf(slow)).inputSchema.properties.profile.enum, BUILT_IN);
+    const hold = setInterval(() => {}, 60000); // keeps the process up while only the unref'd timeout is pending
+    try { assert.deepEqual(findTool(await listOf(slow)).inputSchema.properties.profile.enum, BUILT_IN); } finally { clearInterval(hold); }
     assert.ok(Date.now() - started < 10000, 'tools/list does not wait long');
     late();
     await new Promise((r) => setImmediate(r));
@@ -90,4 +96,22 @@ const answer = (status, body) => new Response(JSON.stringify(body), { status, he
     assert.deepEqual(findTool(await listOf(createExchangeMcp({ token: '', baseUrl: 'https://exchange.test', fetchImpl }))).inputSchema.properties.profile.enum, BUILT_IN);
     assert.equal(asked, 0);
     console.log('ok: the MCP exchange_find tool offers the Exchange finder\'s profiles, read once, the built-in ones when that read fails');
+
+    // profile-count: the finder takes any number of profiles, and the document and the tool list the same ones, all of them.
+    const copies = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`p${i + 1}`, BOARD_GAME.board_game]));
+    const big = await H.boot({ findProfiles: copies(193) });
+    try {
+        assert.equal(enumOf((await H.request(big.base, 'GET', '/openapi.json')).body).length, 201, 'the document lists all 201');
+    } finally { await big.stop(); }
+    for (const n of [191, 192, 193]) {
+        const ids = listProfiles(profileSet(copies(n))).data.map((p) => p.id);
+        assert.equal(ids.length, n + BUILT_IN.length);
+        reply = () => answer(200, listProfiles(profileSet(copies(n))));
+        const counted = createExchangeMcp({ token: 'ovk_test', baseUrl: 'https://exchange.test', fetchImpl });
+        assert.deepEqual(findTool(await listOf(counted)).inputSchema.properties.profile.enum, ids, `${ids.length} profiles: the tool lists every one`);
+    }
+    reply = () => { const body = listProfiles(profileSet(copies(193))); body.data.push({ id: 'p1' }); return answer(200, body); };
+    assert.deepEqual(findTool(await listOf(createExchangeMcp({ token: 'ovk_test', baseUrl: 'https://exchange.test', fetchImpl }))).inputSchema.properties.profile.enum, BUILT_IN, 'a list with an id twice is the built-in set');
+    console.log('ok: profile-count: 199, 200 and 201 profiles are each listed whole by the document and the tool');
+    finished = true;
 })().catch((err) => { console.error(err); process.exitCode = 1; });
