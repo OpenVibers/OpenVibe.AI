@@ -501,7 +501,7 @@ t.test('a private rent asks for a key of its own: the GPU starts with it, and on
         const args = String(m.api.calls.create[0].body.args);
         assert.ok(args.endsWith(' --api-key ' + key), 'the GPU\'s llama-server asks for that key: ' + args);
         assert.notStrictEqual(h.gpus.rentKey({ ...inst, id: inst.id + 'x' }), key, 'another rent has another key');
-        assert.strictEqual(h.gpus.rentKey({ ...inst, own_endpoint_id: null }), null, 'a shared offer is unchanged');
+        assert.strictEqual(h.gpus.rentKey({ ...inst, own_endpoint_id: null, marketplace: 'tensordock' }), null, 'a shared offer where the command is not run has none');
 
         // the health check sends the key, and it comes up
         now += 60_000;

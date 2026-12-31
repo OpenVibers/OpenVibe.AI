@@ -57,10 +57,13 @@ function sendError(res, err, ctx, log = console) {
 
 /**
  * A secret by reference, never logged: 'env:NAME' → the value of process.env.NAME; 'vault:<provider key>' → the key an
- * owner stored for that provider from the console (server/vault.js, encrypted at rest).
+ * owner stored for that provider from the console (server/vault.js, encrypted at rest); 'gpu-rent:<row id>' → the key
+ * of a GPU AI rented (server/gpu/rent-key.js, made from AI_CREDENTIALS_KEY, never stored).
  */
 function resolveSecret(ref, env = process.env) {
     if (!ref) return '';
+    const rentKeys = require('./gpu/rent-key');
+    if (rentKeys.isRef(ref)) return rentKeys.resolveRef(ref, env);
     const v = /^vault:([a-z0-9][a-z0-9._-]{0,63})$/.exec(String(ref));
     if (v) return require('./vault').get(v[1]);
     const m = /^env:([A-Z][A-Z0-9_]{0,63})$/.exec(String(ref));
@@ -74,12 +77,14 @@ function resolveSecret(ref, env = process.env) {
  */
 function providerSecret(p, env = process.env) {
     if (!p) return '';
+    // A rented GPU asks for its own key only: a stored key for the same provider name is never sent to it.
+    if (require('./gpu/rent-key').isRef(p.secret_ref)) return resolveSecret(p.secret_ref, env);
     const own = p.key ? require('./vault').get(p.key) : '';
     return own || resolveSecret(p.secret_ref, env);
 }
 
 function secretRefValid(ref) {
-    return ref == null || ref === '' || /^env:[A-Z][A-Z0-9_]{0,63}$/.test(String(ref)) || /^vault:[a-z0-9][a-z0-9._-]{0,63}$/.test(String(ref));
+    return ref == null || ref === '' || require('./gpu/rent-key').isRef(ref) || /^env:[A-Z][A-Z0-9_]{0,63}$/.test(String(ref)) || /^vault:[a-z0-9][a-z0-9._-]{0,63}$/.test(String(ref));
 }
 
 /** Loose JSON repair, ported from Live's llm.parseJsonLoose (models emit slightly broken JSON). */

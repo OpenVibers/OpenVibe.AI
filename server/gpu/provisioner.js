@@ -18,7 +18,7 @@
  *   4. It picks the cheapest offer that fits (VRAM, disk, reliability, region) and the choice is
  *      deterministic: the same offers in the same order always give the same instance.
  */
-const { randomUUID, createHmac } = require('node:crypto');
+const { randomUUID } = require('node:crypto');
 const { STRATEGIES } = require('openvibe-sdk/compute');
 const { AiError } = require('../util');
 const { createBackgroundBackoff } = require('../background-backoff');
@@ -27,6 +27,7 @@ const { createGpuPolicy } = require('./policy');
 const { createAdapter, KEYED, RUNS_COMMAND } = require('./adapters');
 const money = require('./money');
 const catalog = require('./catalog');
+const rentKeys = require('./rent-key');
 const { vastAdapter } = require('./vast');
 const { runpodAdapter } = require('./runpod');
 
@@ -116,28 +117,29 @@ function createGpuProvisioner({
     const ALL_PROVIDERS = Object.freeze([...KEYED, 'reserved']);
     let currentPolicies = new Map();
 
-    // ── a private rent's own key ──────────────────────────────────────────
-    // A person's own endpoint is theirs through AI's proxy only: its llama-server starts with --api-key, and AI sends
-    // that key on the health check and on every request it forwards. The key is one per rent, made from the row id
-    // and the server's AI_CREDENTIALS_KEY, so it is never stored and is the same after a restart. Without that key
-    // no private rent starts. A shared offer (no own endpoint) is unchanged.
+    // ── a rent's own key ──────────────────────────────────────────────────
+    // Every rent's llama-server starts with --api-key, so only AI can use the GPU it pays for (server/gpu/rent-key.js).
+    // A person's own endpoint is reached through AI's proxy only and is refused without the key. A shared catalog
+    // offer is keyed too when the key can be made and its marketplace runs our command (adapters.js RUNS_COMMAND),
+    // and the router sends it (register below). Without AI_CREDENTIALS_KEY, or on a marketplace that boots its own
+    // image or the owner's reserved box, a shared offer starts as before, with no key.
     const NO_RENT_KEY = 'Private endpoints need the server key AI_CREDENTIALS_KEY, so the GPU can ask for a key that only AI holds. The owner must set it first.';
-    function rentKeySecret() {
-        const hex = String((env && env.AI_CREDENTIALS_KEY) || '').trim();
-        return /^[0-9a-f]{64}$/i.test(hex) ? Buffer.from(hex, 'hex') : null;
-    }
-    /** Whether a private rent can be given its own key now. */
-    function canKeyRents() { return Boolean(rentKeySecret()); }
-    /** The key a private rent's llama-server asks for, or null for a shared offer (or when no key can be made). */
+    /** Whether a rent can be given its own key now. */
+    function canKeyRents() { return rentKeys.canKey(env); }
+    /** The key a rent's llama-server asks for, or null when it has none (or no key can be made). */
     function rentKey(row) {
-        if (!row || !row.own_endpoint_id || !row.id) return null;
-        const secret = rentKeySecret();
-        return secret ? createHmac('sha256', secret).update('ai.gpu-rent-key:' + String(row.id)).digest('base64url') : null;
+        if (!row || !row.id) return null;
+        if (!row.own_endpoint_id && !RUNS_COMMAND.includes(String(row.marketplace || ''))) return null;
+        return rentKeys.keyFor(row.id, env);
     }
-    /** The container command of a rent: a private one's llama-server asks for its key. */
+    /** The key a rent of this model starts with: only a llama.cpp server is given one (its --api-key). */
+    function startKey(spec, row) {
+        return spec && spec.runtime && spec.runtime.kind === 'llama.cpp' ? rentKey(row) : null;
+    }
+    /** The container command of a rent: its llama-server asks for its key. */
     function commandFor(spec, row) {
         const command = catalog.commandOf(spec);
-        const key = rentKey(row);
+        const key = startKey(spec, row);
         return key ? command + ' --api-key ' + key : command;
     }
 
@@ -658,7 +660,7 @@ function createGpuProvisioner({
         let created;
         try {
             created = await adapter.createInstance(offer, spec, {
-                command: commandFor(spec, { id, own_endpoint_id: ownEndpointId }),
+                command: commandFor(spec, { id, own_endpoint_id: ownEndpointId, marketplace }),
                 weights_url: catalog.weightsUrl(spec),
                 label: id,
                 job_class,
@@ -712,8 +714,9 @@ function createGpuProvisioner({
             kind: 'openai',
             status: 'active',
             base_url: base,
-            auth_mode: 'none',
-            secret_ref: null,
+            // The router sends this rent's key (gpu-rent:<row id>, server/gpu/rent-key.js); the base URL and the
+            // reference change together, so a key is only ever sent to the instance it was made for.
+            ...(startKey(spec, row) ? { auth_mode: 'bearer', secret_ref: rentKeys.refFor(row.id) } : { auth_mode: 'none', secret_ref: null }),
             default_model: spec.model_key,
             capabilities: ['chat'],
             timeout_ms: 300000,
