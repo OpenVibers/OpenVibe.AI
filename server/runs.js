@@ -275,6 +275,16 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         const row = await getRow(id);
         return await mediaReadable('video.analyze', row ? parseJson(row.input, {}) : input, rowMediaViewer(row));
     }
+    /**
+     * May the stored output of run `id` still be written out (the account export)? Read again now, as the run's
+     * verified viewer, like gateRun. True for a run that names no Media object; false when Media says no or the run is
+     * gone; a Media failure throws.
+     */
+    async function outputReadable(id) {
+        const row = await getRow(id);
+        if (!row) return false;
+        return await mediaReadable(row.workflow_key, parseJson(row.input, {}), rowMediaViewer(row));
+    }
     /** Recheck the stored run's verified Media viewer; throws the access/unavailable outcome for a withheld output. */
     async function assertTranscriptOutput(runId) {
         const row = await getRow(runId);
@@ -2971,7 +2981,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
 
     // Resolves once every late advice has been recorded or given back (the tests, and a shutdown that wants them).
     const adviceSettled = () => Promise.allSettled([...lateAdvice]);
-    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, adviceSettled, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, dropDeferred, deferred, assertTranscriptOutput, mediaViewerOf, videoAnalysisReadable };
+    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, adviceSettled, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, dropDeferred, deferred, assertTranscriptOutput, mediaViewerOf, videoAnalysisReadable, outputReadable };
 }
 
 module.exports = { createRuns, entityKey, subjectKey, verifiedMediaViewer };
