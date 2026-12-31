@@ -159,6 +159,7 @@ paths['/v1/find'] = { post: {
             matches: { type: 'array', items: { type: 'object', properties: { site: { type: 'string' }, title: { type: 'string' }, url: { type: 'string' } } }, description: 'The same thing on OpenVibe\'s own sites' },
         } } },
         seen: { type: 'object', description: 'What the photo shows: recognised, name, kind, maker, the words in it' },
+        fields: { type: 'array', description: 'Every field asked for, in order, with the label a card shows and its type', items: { type: 'object', required: ['name', 'label', 'type'], properties: { name: { type: 'string' }, label: { type: 'string' }, type: { type: 'string', enum: find.TYPES } } } },
         sources: { type: 'array', items: { type: 'object', required: ['n', 'url'], properties: { n: { type: 'integer' }, url: { type: 'string' }, title: { type: 'string' }, published: { type: ['string', 'null'] }, given: { type: 'boolean' } } } },
         gaps: { type: 'array', items: { type: 'string' } }, receipt: { type: 'object' },
     } }) }, ...errors },
