@@ -241,8 +241,9 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     const runs = createRuns({ choices, db, registry, engine, shadowLineage, cache, quotas, config, clock, log, userModules, credentials, preferences, tiers, projectSecrets, pool, runBudgets, credits: creditsRef, community, presets, receipts, abuse, webhooks, batch: batchRef, spendConsents, ownerConfig, caps: taskKindCaps,
         // BA2: a run that waits for a provider's batch answer is not interrupted by a restart: it stays
         // queued until the batcher finishes it (the provider is still working on it).
-        // A deep dive whose run a restart fails ends its own row too, and says so (server/deep-dive/).
-        onInterrupted: (row) => (deepDive && typeof deepDive.runInterrupted === 'function' ? deepDive.runInterrupted(row) : null),
+        // A deep dive whose run ends without its worker (a restart, a shutdown or a cancel while queued) ends its own
+        // row too, and says so (server/deep-dive/).
+        onEnded: (row) => (deepDive && typeof deepDive.runEnded === 'function' ? deepDive.runEnded(row) : null),
         batchWaiting: async (runId) => {
             const row = await db.prepare("SELECT 1 AS one FROM batch_queue WHERE run_id = ? AND status IN ('queued', 'submitted', 'settling') LIMIT 1").get(runId).catch(() => null);
             return Boolean(row);
@@ -254,6 +255,11 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
         .catch((err) => log.warn(`[config] provider origins: ${err.message}`));
     const interrupted = await runs.recoverInterrupted();
     if (interrupted) log.warn(`[ai] marked ${interrupted} interrupted run(s) failed (run.interrupted); callers can retry them`);
+    // Dives a release before this one left waiting after their run had ended: they end now, and say so.
+    if (deepDive && typeof deepDive.endStranded === 'function') {
+        const stranded = await deepDive.endStranded().catch((err) => { log.warn(`[deep-dive] stranded dives not ended: ${err && err.message}`); return 0; });
+        if (stranded) log.warn(`[deep-dive] ended ${stranded} dive(s) whose run had already ended`);
+    }
 
     // The Network signing keys live in the SDK's process-wide JWKS client (one per URL): freshness,
     // last-good-keys, backoff and rotation are its job. A pinned PEM never fetches. Not started under

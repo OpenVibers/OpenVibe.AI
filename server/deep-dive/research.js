@@ -296,9 +296,11 @@ function createResearch({ config = {}, store, llm, sources, reader, clock = { no
             row = await store.patch(row.id, { status: 'succeeded', step: 'write', progress: 1, report, gaps: report.gaps, finished_at: nowIso });
             return { output: report, usage, cost, models };
         } catch (err) {
-            const cancelled = (err && err.code === 'run.cancelled') || (ctx.signal && ctx.signal.aborted);
-            const code = cancelled ? 'run.cancelled' : ((err && err.code) || 'run.internal');
-            const detail = String((err && (err.detail || err.message)) || 'the run failed').slice(0, 500);
+            // A shutdown stops the run as failed (run.interrupted, retryable), never as the person's cancel.
+            const interrupted = Boolean(typeof ctx.interrupted === 'function' && ctx.interrupted());
+            const cancelled = !interrupted && ((err && err.code === 'run.cancelled') || (ctx.signal && ctx.signal.aborted));
+            const code = interrupted ? 'run.interrupted' : cancelled ? 'run.cancelled' : ((err && err.code) || 'run.internal');
+            const detail = interrupted ? 'the service shut down while this run was in progress' : String((err && (err.detail || err.message)) || 'the run failed').slice(0, 500);
             try {
                 const cur = await store.get(row.id);
                 const steps = (cur.steps || []).map((x) => (x.status === 'running' ? { ...x, status: cancelled ? 'skipped' : 'failed', finished_at: iso(clock.now()) } : x));

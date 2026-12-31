@@ -535,9 +535,11 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
             await emit(row, { step: 'done', status: 'succeeded' });
             return { output: report, usage, cost, models };
         } catch (err) {
-            const cancelled = (err && err.code === 'run.cancelled') || (ctx.signal && ctx.signal.aborted);
-            const code = cancelled ? 'run.cancelled' : ((err && err.code) || 'run.internal');
-            const detail = String((err && (err.detail || err.message)) || 'the run failed').slice(0, 500);
+            // A shutdown stops the run as failed (run.interrupted, retryable), never as the person's cancel.
+            const interrupted = Boolean(typeof ctx.interrupted === 'function' && ctx.interrupted());
+            const cancelled = !interrupted && ((err && err.code === 'run.cancelled') || (ctx.signal && ctx.signal.aborted));
+            const code = interrupted ? 'run.interrupted' : cancelled ? 'run.cancelled' : ((err && err.code) || 'run.internal');
+            const detail = interrupted ? 'the service shut down while this run was in progress' : String((err && (err.detail || err.message)) || 'the run failed').slice(0, 500);
             try {
                 const steps = (await store.get(row.id)).steps.map((x) => (x.status === 'running' ? { ...x, status: cancelled ? 'skipped' : 'failed', finished_at: iso(clock.now()) } : x));
                 const failed = await store.patch(row.id, { status: cancelled ? 'cancelled' : 'failed', steps, error_code: code, error_detail: detail, finished_at: iso(clock.now()) });
@@ -548,30 +550,51 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
     }
 
     /**
-     * A run a restart failed (runs.recoverInterrupted) leaves no worker to write its dive's row: queued, or waiting
-     * for the person's choice, it would say so for good. Called in the recovery's transaction with the run's row: the
-     * dive ends failed with the run's error, its running step failed, and a design dive sends its ai.deep_dive.updated
-     * (the research dive sends none; its steps are the design dive's). An error here fails the recovery, so the run
-     * and its dive never end apart. → the ended row, or null when it was not a waiting dive.
+     * A run that ended without its worker writing its dive's row: failed by a restart (runs.recoverInterrupted), failed
+     * or cancelled while still queued (a shutdown, a cancel), or a worker that could not record its end. Queued, or
+     * waiting for the person's choice, the row would say so for good. Called in the run's own end transaction with the
+     * run's row: the dive ends as its run did (failed or cancelled) with the run's error, its running step failed
+     * (skipped when cancelled, as the worker marks it), and a design dive sends its ai.deep_dive.updated (the research
+     * dive sends none; its steps are the design dive's). An error here fails that transaction, so the run and its dive
+     * never end apart. → the ended row, or null when it was not a waiting dive.
      */
-    async function runInterrupted(runRow) {
-        if (!runRow || runRow.status !== 'failed' || !['design.deep_dive', 'research.deep_dive'].includes(runRow.workflow_key)) return null;
+    async function runEnded(runRow) {
+        if (!runRow || !['failed', 'cancelled'].includes(runRow.status) || !['design.deep_dive', 'research.deep_dive'].includes(runRow.workflow_key)) return null;
         const row = await store.get(runRow.id);
         if (!row || !['queued', 'running', 'choosing'].includes(row.status)) return null;
+        const cancelled = runRow.status === 'cancelled';
         const at = iso(runRow.finished_at || clock.now());
-        const steps = (row.steps || []).map((x) => (x.status === 'running' ? { ...x, status: 'failed', finished_at: at } : x));
-        const error = { code: runRow.error_code || 'run.interrupted', detail: String(runRow.error_detail || 'the service restarted while this run was in progress').slice(0, 500) };
-        const ended = await store.endWaiting(row.id, { status: 'failed', steps, errorCode: error.code, errorDetail: error.detail, finishedAt: at });
+        const steps = (row.steps || []).map((x) => (x.status === 'running' ? { ...x, status: cancelled ? 'skipped' : 'failed', finished_at: at } : x));
+        const error = cancelled
+            ? { code: runRow.error_code || 'run.cancelled', detail: String(runRow.error_detail || 'cancelled').slice(0, 500) }
+            : { code: runRow.error_code || 'run.interrupted', detail: String(runRow.error_detail || 'the service restarted while this run was in progress').slice(0, 500) };
+        const ended = await store.endWaiting(row.id, { status: runRow.status, steps, errorCode: error.code, errorDetail: error.detail, finishedAt: at });
         if (!ended || ended.kind === 'research') return ended;
         await events.deepDiveUpdated({
-            runId: ended.run_id || ended.id, deepDiveId: ended.id, status: 'failed', step: ended.step, progress: ended.progress, steps: ended.steps, depth: ended.depth,
+            runId: ended.run_id || ended.id, deepDiveId: ended.id, status: ended.status, step: ended.step, progress: ended.progress, steps: ended.steps, depth: ended.depth,
             requester: runRow.requester_type ? { type: runRow.requester_type, id: runRow.requester_id } : null, on_behalf_of: ended.owner || null,
             url: `https://openvibe.exchange/deep-dive/${ended.run_id || ended.id}`, error,
         });
         return ended;
     }
 
-    return { run, runInterrupted, depths, researchDepths: general.depths, priceOf, limitOf, siteLimitOf, store, capture, mediaStore, sources, general };
+    /**
+     * Boot: every dive still waiting whose run has already failed or been cancelled (left so by a release before this
+     * one, or by a cancel whose row write failed) ends as its run did, each with its run in one transaction. One that
+     * cannot be ended is logged and tried again at the next boot. → how many were ended.
+     */
+    async function endStranded() {
+        const list = await db.prepare(`SELECT r.* FROM deep_dives d JOIN runs r ON r.id = d.run_id
+            WHERE d.status IN ('queued', 'running', 'choosing') AND r.status IN ('failed', 'cancelled')`).all();
+        let n = 0;
+        for (const runRow of list) {
+            try { if (await db.tx(() => runEnded(runRow))) n++; }
+            catch (err) { log.warn(`[deep-dive] ${runRow.id}: the ended run's dive was not ended: ${String((err && err.message) || err).slice(0, 160)}`); }
+        }
+        return n;
+    }
+
+    return { run, runEnded, endStranded, depths, researchDepths: general.depths, priceOf, limitOf, siteLimitOf, store, capture, mediaStore, sources, general };
 }
 
 function capidSafe(n, j) { return `${n + 1}_${j + 1}`; }

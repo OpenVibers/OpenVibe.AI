@@ -194,7 +194,7 @@ function routePinRequest(value, principal, wf, internal = false) {
     return { provider, model };
 }
 
-function createRuns({ choices = null, spendConsents = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null, shadowLineage = null, onInterrupted = null }) {
+function createRuns({ choices = null, spendConsents = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null, shadowLineage = null, onEnded = null }) {
     // The owner's economy switches (server/owner-config.js). An unconfigured kind keeps its old
     // behaviour (ECONOMY_DEFAULTS), so this only ever turns a way of paying less off.
     const economyConfig = ownerConfig || (() => { try { return require('./owner-config').createOwnerConfig({ db, registry, clock }); } catch { return null; } })();
@@ -1890,7 +1890,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 const answered = batchAnswer.output || { text: '' };
                 r = { output: batchAnswer.incomplete ? { ...answered, incomplete: true, stop_reason: String(batchAnswer.stopReason || 'the provider stopped before the answer was complete') } : answered, usage: batchAnswer.usage || { input: 0, output: 0, cached: 0, cache_write: 0 }, cost: Number(batchAnswer.cost) || 0, provider: batchAnswer.provider || null, model: batchAnswer.model || null, citations: [], explain: batchAnswer.explain || null, grounding: null, synthetic: false, fallbackUsed: false };
             }
-            if (!r) r = await whileResting(() => engine.execute(wf, row, input, { effortPolicy: opts.effort_policy, signal: controller.signal, logRequest, debugRaw, inputHash: row.input_hash, preferences,
+            if (!r) r = await whileResting(() => engine.execute(wf, row, input, { effortPolicy: opts.effort_policy, signal: controller.signal, interrupted: () => shuttingDown && controller.signal.aborted, logRequest, debugRaw, inputHash: row.input_hash, preferences,
                 // A developer app's run (ADR-014): the provider pool excludes a person's byok key, and the run is
                 // limited to free and local capacity when it is a sandbox run or when no tier budget governs its
                 // project (AI_GOVERN_TIERS off): metered capacity is only ever spent under a project budget.
@@ -2259,6 +2259,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     if (owes) await credit.stageSettlement(prepared, { durable: true });
                     const terminal = await getRow(id);
                     if (changed) await events.runChanged(terminal);
+                    if (changed && onEnded) await onEnded(terminal);
                     after = await accountFailed(terminal, true);
                     return terminal;
                 });
@@ -2298,6 +2299,10 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 }
                 const terminal = await getRow(id);
                 if (f.changes) await events.runChanged(terminal);
+                // A run that failed before its worker wrote anything (a queued run the shutdown stopped) or whose worker
+                // could not record its end: what the worker would have written ends with the run, in this transaction
+                // (a row the worker already ended keeps that end).
+                if (f.changes && onEnded) await onEnded(terminal);
                 return { terminal, wrote };
             });
             // A run that something else already ended is left alone and charged nothing here: a successful run is
@@ -2443,6 +2448,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             : null;
         if (r.changes && !executing && !sent && spendConsents) {
             await settleHeldHold(id).catch((err) => log.warn(`[runs] ${id}: the stopped run's hold was not settled: ${(err && err.message) || err}`));
+        }
+        // A run cancelled before its worker started (queued) has no worker to write what it would have (a deep dive's
+        // row and its event); an executing one writes its own. The cancel itself has committed: a failure here is
+        // logged, and the boot's sweep (deepDive.endStranded) ends the row.
+        if (r.changes && !executing && onEnded) {
+            await db.tx(async () => onEnded(await getRow(id)))
+                .catch((err) => log.warn(`[runs] ${id}: what the cancelled run's worker would have written was not: ${(err && err.message) || err}`));
         }
         return r;
     }
@@ -2847,7 +2859,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 await events.runChanged(row);
                 // What the run's worker would have written ends with it too (a deep dive's row and its event), in this
                 // transaction: no worker is left to do it (12-31).
-                if (onInterrupted) await onInterrupted(row);
+                if (onEnded) await onEnded(row);
             }
             return r.changes;
         });
