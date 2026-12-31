@@ -21,7 +21,8 @@
  * server/runs.js decode(). Nothing is inferred.
  */
 const pkg = require('../package.json');
-const searchPaths = { ...require('./search/openapi').paths, ...require('./exchange/compat-openapi').paths };
+const searchOpenapi = require('./search/openapi');
+const searchPaths = { ...searchOpenapi.paths, ...require('./exchange/compat-openapi').paths };
 
 const MOUNT = '/api/v1';
 // The public base of this API (BASE_URL in production).
@@ -1429,7 +1430,12 @@ route('get', '/receipts/{id}', {
     responses: { 200: json('The receipt', { type: 'object', required: ['receipt'], properties: { receipt: ref('Receipt') } }), 404: problem, ...errors([401, 403]) },
 });
 
-function openapi() {
+/**
+ * The document. findProfiles are the profile ids of the finder that answers /v1/find (search.findProfiles()), so a finder
+ * given extra profiles lists them in the profile enum; without them it is the built-in ones, as the finder is by default.
+ */
+function openapi({ findProfiles = null } = {}) {
+    const paths = findProfiles ? { ...searchPaths, '/v1/find': searchOpenapi.findPath(findProfiles) } : searchPaths;
     return {
         openapi: '3.1.0',
         info: {
@@ -1602,7 +1608,7 @@ function openapi() {
                 } },
             },
         },
-        paths: { ...searchPaths, ...Object.fromEntries(Object.entries(PATHS).sort(([a], [b]) => a.localeCompare(b)).map(([p, item]) => [MOUNT + p, item])) },
+        paths: { ...paths, ...Object.fromEntries(Object.entries(PATHS).sort(([a], [b]) => a.localeCompare(b)).map(([p, item]) => [MOUNT + p, item])) },
     };
 }
 

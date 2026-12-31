@@ -41,7 +41,7 @@ const { perThousand } = require('../search/rate-cards');
 const { datedLimit } = require('../providers/failure');
 const { KEY_REFUSED, adapters: searchAdapters } = require('../search');
 const { providerKeyState, providerKeyReport } = require('../owner-inputs');
-const { kindOfRoute, kindRunsWhere, COUNTED_STATUSES } = require('../setup/caps');
+const { kindOfRoute, kindRunsWhere, kindSpend, monthOf, COUNTED_STATUSES } = require('../setup/caps');
 
 const MONTH_MS = 30 * 24 * 3600 * 1000;
 /** The voice each speech provider's own test speaks with: one of that provider's own voices. */
@@ -285,8 +285,9 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
     }
 
     async function spendOf(routeKey) {
-        const since = new Date(clock.now() - MONTH_MS).toISOString();
-        const monthStart = new Date(clock.now());
+        const now = clock.now();
+        const since = new Date(now - MONTH_MS).toISOString();
+        const monthStart = new Date(now);
         monthStart.setUTCDate(1); monthStart.setUTCHours(0, 0, 0, 0);
         // A task kind's route shows the whole kind's spend, the same runs its monthly cap counts
         // (server/setup/caps.js); any other route shows its own runs and its aliases'.
@@ -298,11 +299,16 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
             const keys = [routeKey, ...aliases];
             where = { sql: `route_key IN (${keys.map(() => '?').join(', ')})`, args: keys };
         }
+        // A failed read of the calendar aggregate is not a known zero: let Setup's GET error handling say so.
+        const monthCost = kind ? await kindSpend({ db, kind, now }) : (await db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS cost
+            FROM run_route_month_spend WHERE month = ? AND ${where.sql}`).get(monthOf(now), ...where.args)).cost;
         try {
             const statuses = COUNTED_STATUSES.map(() => '?').join(', ');
             const last30 = await db.prepare(`SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
                 WHERE created_at >= ? AND ${where.sql} AND status IN (${statuses})`).get(since, ...where.args, ...COUNTED_STATUSES);
-            const month = await db.prepare(`SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM runs
+            // The calendar aggregate holds cost, not call counts. Keep the calendar count and the rolling
+            // 30-day reading separate (the first hours of a 31-day month can be outside the rolling window).
+            const month = await db.prepare(`SELECT COUNT(*)::int AS calls FROM runs
                 WHERE created_at >= ? AND ${where.sql} AND status IN (${statuses})`).get(monthStart.toISOString(), ...where.args, ...COUNTED_STATUSES);
             if (!last30 || !month) throw new Error('spend unavailable');
             // Decisions: Google's Decisions API answers with no run, and its cap counts those calls too (setup/caps
@@ -312,11 +318,13 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
                 const calls = `SELECT COUNT(*)::int AS calls, COALESCE(SUM(cost_usd), 0) AS cost FROM requests
                     WHERE provider_key = 'gemini' AND created_at >= ? AND model_key = 'gemini-decision-1' AND run_id IS NULL`;
                 api30 = await db.prepare(calls).get(since);
-                apiMonth = await db.prepare(calls).get(monthStart.toISOString());
+                // kindSpend already includes the no-run Decisions cost from the same monthly aggregate.
+                apiMonth = await db.prepare(`SELECT COUNT(*)::int AS calls FROM requests
+                    WHERE provider_key = 'gemini' AND created_at >= ? AND model_key = 'gemini-decision-1' AND run_id IS NULL`).get(monthStart.toISOString());
                 if (!api30 || !apiMonth) throw new Error('Decisions spend unavailable');
             }
             const sum = (a, b, f) => (Number(a && a[f]) || 0) + (Number(b && b[f]) || 0);
-            return { calls_30d: sum(last30, api30, 'calls'), cost_30d: money(sum(last30, api30, 'cost')), calls_month: sum(month, apiMonth, 'calls'), cost_month: money(sum(month, apiMonth, 'cost')) };
+            return { calls_30d: sum(last30, api30, 'calls'), cost_30d: money(sum(last30, api30, 'cost')), calls_month: sum(month, apiMonth, 'calls'), cost_month: money(monthCost) };
         } catch { return { calls_30d: null, cost_30d: null, calls_month: null, cost_month: null }; }
     }
 

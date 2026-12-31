@@ -623,7 +623,9 @@ never retried; a run of transient failures opens it for 30 s doubling to 10 min 
 `AI_BREAKER_TIMEOUT_REST_MS`, 5 min); rate limits and malformed requests never open it. A person who waits is
 not kept on a slow model: an interactive run gives an offer whose median answer is over `AI_FIRST_ANSWER_MS`
 (10 s) only that long, and does not retry a timeout, while another model can take the run
-(`test/slow-offer-first-answer.test.js`). A balance/auth circuit may probe the next real request after
+(`test/slow-offer-first-answer.test.js`). A community machine an opted-in person waits on gets the same limit
+when the network can answer instead; its answer comes whole, so the limit bounds the answer
+(`test/community-first-answer.test.js`). A balance/auth circuit may probe the next real request after
 `AI_BREAKER_EXHAUSTED_COOLDOWN_MS` (15 minutes) and closes on a success or when the provider's key
 changes. The catalogue reports `up`, `degraded` (over 5% of at least 10 requests in the last hour) or
 `down`, with `status_reason`, `status_since` and `status_class`. When nothing can serve, the run answers `ai.resting`; a fallback that answers is
@@ -1297,6 +1299,6 @@ The web, image, icon, reverse-image, Unsplash download-event and fetch APIs, pro
 
 <!-- versions:start -->
 - openvibe-contracts: v0.521.0
-- openvibe-sdk: v0.266.0
+- openvibe-sdk: v0.267.0
 - openvibe-shared: v4.590.0
 <!-- versions:end -->

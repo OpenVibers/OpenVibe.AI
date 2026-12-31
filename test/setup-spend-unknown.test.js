@@ -14,6 +14,11 @@ const db = {
     prepare(sql) {
         if (/FROM provider_(circuits|health)/.test(sql)) return { all: async () => [] };
         if (/FROM task_kind_caps/.test(sql)) return { get: async () => null };
+        // The calendar month's cost comes from the monthly aggregate (its failure is main's 500, not this test's).
+        if (/FROM run_route_month_spend/.test(sql)) return { get: async (month, ...args) => {
+            assert.equal(month, '2026-12');
+            return { cost: args.includes('default.chat') || args.includes('gemini/gemini-decision-1') ? 1.25 : 0 };
+        } };
         const decisions = /FROM requests/.test(sql);
         if (!decisions) assert.match(sql, /FROM runs/);
         return { get: async (since, ...args) => {
