@@ -400,9 +400,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     }
 
     const insReq = db.prepare(`INSERT INTO requests (run_id, seq, operation, provider_key, model_key, route_key, route_version, status, skip_reason, fallback, prompt_hash, input_hash, output_hash,
-        tokens_in, tokens_out, tokens_cached, tokens_cache_write, tokens_estimated, cost_usd, latency_ms, error, error_class, debug_prompt, debug_response, created_at)
+        tokens_in, tokens_out, tokens_cached, tokens_cache_write, tokens_estimated, cost_usd, cost_reported, latency_ms, error, error_class, debug_prompt, debug_response, created_at)
         VALUES (@run_id, @seq, @operation, @provider_key, @model_key, @route_key, @route_version, @status, @skip_reason, @fallback, @prompt_hash, @input_hash, @output_hash,
-        @tokens_in, @tokens_out, @tokens_cached, @tokens_cache_write, @tokens_estimated, @cost_usd, @latency_ms, @error, @error_class, @debug_prompt, @debug_response, @created_at)`);
+        @tokens_in, @tokens_out, @tokens_cached, @tokens_cache_write, @tokens_estimated, @cost_usd, @cost_reported, @latency_ms, @error, @error_class, @debug_prompt, @debug_response, @created_at)`);
 
     // ── Create ─────────────────────────────────────────────
     function validateRefs(body) {
@@ -1724,7 +1724,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const request = {
                 run_id: id, seq: seq++, operation: e.operation, provider_key: e.provider_key, model_key: e.model_key || null, route_key: e.route_key || null, route_version: e.route_version || null,
                 status: e.status, skip_reason: e.skip_reason || null, fallback: e.fallback || 0, prompt_hash: e.prompt_hash || null, input_hash: row.input_hash, output_hash: e.output_hash || null,
-                tokens_in: e.tokens_in || 0, tokens_out: e.tokens_out || 0, tokens_cached: e.tokens_cached || 0, tokens_cache_write: e.tokens_cache_write || 0, tokens_estimated: e.tokens_estimated || 0, cost_usd: e.cost_usd || 0,
+                tokens_in: e.tokens_in || 0, tokens_out: e.tokens_out || 0, tokens_cached: e.tokens_cached || 0, tokens_cache_write: e.tokens_cache_write || 0, tokens_estimated: e.tokens_estimated || 0, cost_usd: e.cost_usd || 0, cost_reported: e.cost_reported ? 1 : 0,
                 latency_ms: e.latency_ms == null ? null : e.latency_ms, error: e.error || null, error_class: e.error_class || null,
                 debug_prompt: debugRaw ? e.debug_prompt || null : null, debug_response: debugRaw ? e.debug_response || null : null,
                 created_at: iso(clock.now()),

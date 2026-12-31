@@ -7,17 +7,20 @@
 //     still counts at the standard rates);
 //   - a catalog that cannot be read is not taken for free by the limit;
 //   - a model AI_PRICING_JSON prices keeps that price;
+//   - an answer the provider reported cost $0 (an OpenRouter ':free' model) counts 0 in the limit, not the standard
+//     rates; a 0 nobody reported (a row from before requests.cost_reported, an answer not logged) is still not free;
 //   - an answer's reasoning is priced once: the key's row counts it in its output, its price counts it once;
 //   - what the key spent is the key's, not OpenVibe's: the run's own cost stays as before, so the Setup page's monthly
 //     cap and an Exchange key's monthly cap do not count it.
 const assert = require('assert');
 const { boot, request, token, suite, ALL } = require('./helpers');
 const { openAiCompatibleUsage, addUsage } = require('../server/providers/usage');
+const { createKeyDayLimit } = require('../server/key-day-limit');
 
 const t = suite('own-key-price');
 const KEY = 'cd'.repeat(32);
 const API_KEY = 'sk-test-price-0123456789WXYZ';
-const people = { ana: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC1', ben: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC2', cy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC3', di: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC4', ed: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC6', gus: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC7', hal: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC8', ivy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC9' };
+const people = { jo: 'usr_01JAB2C3D4E5F6G7H8J9K0PRD1', kim: 'usr_01JAB2C3D4E5F6G7H8J9K0PRD2', ana: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC1', ben: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC2', cy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC3', di: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC4', ed: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC6', gus: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC7', hal: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC8', ivy: 'usr_01JAB2C3D4E5F6G7H8J9K0PRC9' };
 const tok = (who) => token(who, ALL, { sub: people[who], actorType: 'user' });
 const logs = [];
 const capture = { log: (...a) => logs.push(a.join(' ')), info: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) };
@@ -31,8 +34,10 @@ const credentialFetch = async (url, init = {}) => {
     if (String(url).endsWith('/models')) return json({ data: [{ id: 'cat-model' }] });
     const body = JSON.parse(String(init.body || '{}'));
     sent.push(String(url));
+    // A ':free' model at OpenRouter: 100000 prompt tokens ($0.30 at the standard rates), and OpenRouter says $0.
     const usage = body.model === 'think-model'
         ? { prompt_tokens: 100, completion_tokens: 100, completion_tokens_details: { reasoning_tokens: 40 } }
+        : /:free$/.test(body.model) ? { prompt_tokens: 100000, completion_tokens: 0, ...(/openrouter\.ai/.test(String(url)) ? { cost: 0 } : {}) }
         : { prompt_tokens: 100, completion_tokens: 0, ...(/openrouter\.ai/.test(String(url)) ? { cost: 0.25 } : {}) };
     return json({ model: body.model, choices: [{ message: { role: 'assistant', content: 'from your own key' } }], usage });
 };
@@ -126,6 +131,48 @@ t.test('the cost OpenRouter reports is the price', async () => {
     assert.strictEqual(r.body.run.status, 'succeeded', r.text.slice(0, 600));
     assert.deepStrictEqual(await costs('ben', 'openrouter'), [0.25], 'what the provider said, over the catalog\'s $0.10');
     assert.ok(near((await limitOf('ben', 'openrouter')).used_usd_today, 0.25));
+});
+
+t.test('an answer OpenRouter reported cost $0 (a :free model) counts 0 in the daily limit, not the standard rates', async () => {
+    await addKey('jo', 'openrouter', 'llama-test:free');
+    await setLimit('jo', 'openrouter', 0.25);
+    for (let i = 0; i < 3; i++) {
+        const r = await ownRun('jo');
+        assert.strictEqual(r.body.run.status, 'succeeded', `request ${i + 1}: ${r.text.slice(0, 400)}`);
+    }
+    const rows = await h.db.prepare("SELECT cost_usd, cost_reported FROM requests WHERE provider_key = ? AND status = 'ok'").all(`byo:self:${people.jo}:openrouter`);
+    assert.deepStrictEqual(rows.map((r) => [Number(r.cost_usd), Number(r.cost_reported)]), [[0, 1], [0, 1], [0, 1]], 'logged as the provider\'s own $0');
+    const limit = await limitOf('jo', 'openrouter');
+    assert.deepStrictEqual([limit.used_usd_today, limit.unpriced_today, limit.reached], [0, 0, false], JSON.stringify(limit));
+    // A row from the release before this change has no report on it: its 0 is not known to be free.
+    await h.db.prepare(`INSERT INTO requests (operation, provider_key, model_key, status, tokens_in, tokens_out, cost_usd, created_at) VALUES ('chat', ?, 'llama-test:free', 'ok', 100000, 0, 0, ?)`)
+        .run(`byo:self:${people.jo}:openrouter`, new Date().toISOString());
+    const after = await limitOf('jo', 'openrouter');
+    assert.ok(near(after.used_usd_today, 0.3), `the old row counts at the standard rates: ${JSON.stringify(after)}`);
+    assert.strictEqual(after.reached, true);
+    assert.strictEqual((await ownRun('jo')).body.run.status, 'failed', 'and the limit stops the next request');
+});
+
+t.test('the same :free model on a key at another host reports nothing, so it still counts at the standard rates', async () => {
+    await addKey('kim', 'openai', 'llama-test:free');
+    await setLimit('kim', 'openai', 0.25);
+    assert.strictEqual((await ownRun('kim')).body.run.status, 'succeeded');
+    const row = await h.db.prepare("SELECT cost_usd, cost_reported FROM requests WHERE provider_key = ? AND status = 'ok'").get(`byo:self:${people.kim}:openai`);
+    assert.deepStrictEqual([Number(row.cost_usd), Number(row.cost_reported)], [0, 0]);
+    const limit = await limitOf('kim', 'openai');
+    assert.ok(near(limit.used_usd_today, 0.3) && limit.unpriced_today === 1, JSON.stringify(limit));
+    assert.strictEqual((await ownRun('kim')).body.run.status, 'failed', 'a name is not a price: the limit stops it');
+});
+
+t.test('an answer not logged counts a reported $0 as 0, and an unreported 0 at the standard rates', async () => {
+    const memDb = { prepare: () => ({ all: async () => [], get: async () => null, run: async () => ({ changes: 0 }) }) };
+    const lim = createKeyDayLimit({ db: memDb, keyOf: (row) => row.provider, pricing: { inputPerMtok: 3, outputPerMtok: 15 } });
+    const free = { owner: 'self', subject: people.jo, provider: 'reported', budget_usd_day: 1, budget_tz: 'UTC' };
+    await (await lim.hold(free)).done({ charge: { model: 'llama-test:free', cost: 0, reported: true, tokensIn: 100000, tokensOut: 0 }, logged: false });
+    assert.strictEqual((await lim.usage(free)).used, 0);
+    const unknown = { ...free, provider: 'unreported' };
+    await (await lim.hold(unknown)).done({ charge: { model: 'llama-test:free', cost: 0, tokensIn: 100000, tokensOut: 0 }, logged: false });
+    assert.ok(near((await lim.usage(unknown)).used, 0.3));
 });
 
 t.test('a key pointed at another host is not priced from that provider\'s catalog', async () => {

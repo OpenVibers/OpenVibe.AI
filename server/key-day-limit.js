@@ -9,7 +9,8 @@
  * the time zone the person saved with the limit (budget_tz; a row saved before it has none and counts the UTC day). An
  * answer still logged at 0 from a model AI_PRICING_JSON does not price (no entry, no default) is never taken for free:
  * the limit counts its tokens at the standard rates (AI_INPUT_COST_PER_MTOK / AI_OUTPUT_COST_PER_MTOK); a model
- * AI_PRICING_JSON prices at 0 counts 0.
+ * AI_PRICING_JSON prices at 0 counts 0, and so does an answer whose provider reported it cost $0 (an OpenRouter ':free'
+ * model: requests.cost_reported). A 0 the provider did not report (a row from before that column) is not free.
  *
  * hold() is taken right before a request is sent on the key and given back once its answer is logged:
  *   - at or over the limit, the request is refused with "Your daily limit for this key is reached" (429);
@@ -89,9 +90,9 @@ function createKeyDayLimit({ db, clock = { now: () => Date.now() }, keyOf, prici
     const flatOut = Number(pricing.outputPerMtok) || 0;
     const priced = (model) => Boolean(tableEntry(pricing.table, model));
     /** What one answer counts for, the same way usage() counts a logged one. */
-    function chargeOf({ model = null, cost = 0, tokensIn = 0, tokensOut = 0 } = {}) {
+    function chargeOf({ model = null, cost = 0, reported = false, tokensIn = 0, tokensOut = 0 } = {}) {
         const c = Number(cost) || 0;
-        if (c > 0 || priced(model)) return c;
+        if (c > 0 || reported === true || priced(model)) return c;
         return ((Number(tokensIn) || 0) * flatIn + (Number(tokensOut) || 0) * flatOut) / 1000000;
     }
 
@@ -102,11 +103,12 @@ function createKeyDayLimit({ db, clock = { now: () => Date.now() }, keyOf, prici
         const today = iso(w.startMs);
         const key = keyOf(row);
         // Per model, so an unpriced model's answers (cost 0) are counted at the standard rates and a priced one's as logged.
+        // A 0 the provider reported (cost_reported) is a free model's answer, not an unpriced one.
         const flat = '(tokens_in * CAST(? AS double precision) + tokens_out * CAST(? AS double precision)) / 1000000.0';
         const rows = await db.prepare(`SELECT model_key,
                 COALESCE(SUM(cost_usd), 0) AS used,
-                COALESCE(SUM(CASE WHEN cost_usd = 0 THEN ${flat} ELSE 0 END), 0) AS used_flat,
-                COALESCE(SUM(CASE WHEN cost_usd = 0 AND tokens_in + tokens_out > 0 THEN 1 ELSE 0 END), 0) AS unpriced
+                COALESCE(SUM(CASE WHEN cost_usd = 0 AND cost_reported = 0 THEN ${flat} ELSE 0 END), 0) AS used_flat,
+                COALESCE(SUM(CASE WHEN cost_usd = 0 AND cost_reported = 0 AND tokens_in + tokens_out > 0 THEN 1 ELSE 0 END), 0) AS unpriced
             FROM requests WHERE provider_key = ? AND status = 'ok' AND created_at >= ? AND created_at < ? GROUP BY model_key`)
             .all(flatIn, flatOut, key, today, iso(w.endMs));
         if (!Array.isArray(rows)) throw new Error('the day\'s use of the key could not be read');
@@ -190,8 +192,8 @@ function createKeyDayLimit({ db, clock = { now: () => Date.now() }, keyOf, prici
 
     /**
      * Right before a request is sent: null without a limit, else { done(answer) } to give back once its answer is
-     * logged. done({ charge: { model, cost, tokensIn, tokensOut }, logged: false }) counts an answer whose log row was
-     * not written.
+     * logged. done({ charge: { model, cost, reported, tokensIn, tokensOut }, logged: false }) counts an answer whose log
+     * row was not written (reported: cost is the provider's own report, so a 0 there counts 0).
      */
     async function hold(row, { disclose = false, signal = null } = {}) {
         const limit = limitOf(row);
