@@ -174,6 +174,11 @@ pages say so. One finder for every site: `profile` picks the facts (`any`, `shoe
 `software_release`, `event`, `media_release`; `GET /v1/find/profiles` lists their fields), and `fields` chooses among them
 or adds your own; `schema` instead gives your own JSON schema, and only its properties are answered (each a string, number,
 integer or boolean, or an array of one; `format` `date`, `date-time`, `uri`, `money` or `code`).
+The answer's `fields` is each field asked for, in the order asked (names and your own objects where you put them; only
+objects: the profile's fields, then yours), as `{ name, label, type }`: the profile's own label ("Made with",
+"Input price"), a field's own `label`, a schema property's `title`, else the name in words (`style_code` is "Style code"),
+so a site's card (openvibe-shared `ov-find.js`) shows those words and draws each value as its type
+(`test/find-fields.test.js`).
 
 A profile is data (`server/search/find-profiles.js`): `{ about, kinds, fields, look? }`, checked at boot. Nothing in the
 code names a profile or a field: a field marked `owner` (a brand, a publisher, a shop) names whose own site settles a fact,
@@ -183,6 +188,11 @@ row and no code; `test/find-profiles.test.js` proves every profile over recorded
 only. A thing stands only when a page the model cites for it names it, or writes one of its numbers, prices, days, codes
 or addresses whole in its own words: a page about something else gives `things: []` and says so in `gaps`. Being at an
 address is no proof of what a page shows, and a bare number is no price ("bake at 250 degrees" is no US$250).
+
+The `profile` list in `/openapi.json` and in the MCP `exchange_find` tool is the running finder's set: a profile given to it
+as data (`createSearch`'s `findProfiles`, which production does not set) is listed beside the built-in ones. The MCP server
+reads that set from `GET /v1/find/profiles` once, and lists the built-in profiles when that read fails or takes over 5 s
+(`test/find-profiles-documented.test.js`).
 
 ```json
 { "url": "https://…", "image": { "data_url": "…" }, "q": "limited to 150 pairs?", "profile": "shoe_release" }
