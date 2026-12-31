@@ -29,6 +29,10 @@ const page = (url, price) => ({ url, title: url, summary: { model: 'Sonic x Timb
         [{ amount: 39600, currency: 'JPY' }, { amount: 260, currency: 'USD' }], 'one price per currency, with its ISO code; "$", none, two in one currency and below 0 are left out');
     assert.deepEqual(factsOf(feed, { model: 'Boot', price: { amount: 260, currency: 'USD' } }).price, [{ amount: 260, currency: 'USD' }], 'one price alone is a list of one');
     assert.equal(factsOf(feed, { model: 'Boot', price: [{ amount: 30, currency: '$' }] }).price, undefined, 'no price with a currency is no price');
+    // An amount written as text is read as Find's own answer reads it: the currency settles the separator. "1.299" in euros
+    // is 1299 (it was 1.299, and the next run's 1299 a change of a price that never moved); in dollars it stays 1.299.
+    assert.deepEqual(factsOf(feed, { model: 'Boot', price: [{ amount: '1.299', currency: 'EUR' }, { amount: '1.299', currency: 'USD' }, { amount: '39.600', currency: 'VND' }] }).price,
+        [{ amount: 1299, currency: 'EUR' }, { amount: 1.299, currency: 'USD' }, { amount: 39600, currency: 'VND' }], 'the currency says what the dot means');
     ok('a money field is a list of prices, one per currency; it is never a key');
 
     const dbh = await testDb();
@@ -69,6 +73,14 @@ const page = (url, price) => ({ url, title: url, summary: { model: 'Sonic x Timb
         assert.equal(ev.source, 'https://timberland.co.jp/boot', 'the page that changed it');
         const sent = told.pop();
         assert.deepEqual([sent.event.type, sent.thing.version, sent.thing.facts.price, sent.event.changes], ['changed', 2, want, ev.changes], 'the webhook carries the same');
+
+        // Run 5 and 6: a German shop writes the euro price as text ("1.249", one thousand two hundred and forty-nine), then
+        // as a number: one change, to 1249, and then none.
+        pages = [page('https://boots.example/de', [{ amount: '1.249', currency: 'EUR' }])];
+        assert.deepEqual(await run(f.id), { new: 0, changed: 1, ending: 0 });
+        assert.deepEqual((await priceOf())[0], { amount: 1249, currency: 'EUR' }, '"1.249" euros is 1249');
+        pages = [page('https://boots.example/de', [{ amount: 1249, currency: 'EUR' }])];
+        assert.deepEqual(await run(f.id), { new: 0, changed: 0, ending: 0 }, 'the same price written as a number is no change');
         ok('one money field keeps a price per currency across runs, and each currency changes on its own');
     } finally { monitors.stop(); await dbh.close(); }
     console.log(`find feed money: ${pass} checks passed`);

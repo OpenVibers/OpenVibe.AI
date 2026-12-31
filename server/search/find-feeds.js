@@ -24,7 +24,7 @@
  */
 const { ids } = require('openvibe-contracts');
 const { AiError } = require('../util');
-const { plainNumber } = require('./find-amounts');
+const { plainNumber, DOTTED } = require('./find-amounts');
 
 const invalid = (m) => new AiError(422, 'ai.invalid', m);
 const notFound = (id) => new AiError(404, 'find.feed_not_found', `no feed ${String(id).slice(0, 40)}`);
@@ -71,6 +71,17 @@ function schemaOf(feed) {
 }
 
 /**
+ * An amount a model gave for a price in a currency: a number, or a string read as Find's own answer reads one
+ * (find-amounts.js moneyOf), where the currency settles what a separator means. "1.299" in euros is one thousand two
+ * hundred and ninety-nine, never 1.299: the next run's 1299 is then the same price, not a change.
+ */
+function amountOf(v, currency) {
+    const n = plainNumber(v);
+    if (n == null || typeof v !== 'string' || !DOTTED.has(currency) || !/^[+-]?\d{1,3}\.\d{3}$/.test(v.trim())) return n;
+    return Number(v.trim().replace('.', ''));
+}
+
+/**
  * A page's prices for one money field: [{ amount, currency }], one per currency, sorted by currency; null when it gives
  * none. A price is an amount of 0 or more with an ISO 4217 code; one without (or with "$") is left out. A page that gives
  * two amounts in one currency does not say which is the price, so that currency is left out for that page.
@@ -79,7 +90,7 @@ function pricesOf(v) {
     const by = new Map(), unclear = new Set();
     for (const p of (Array.isArray(v) ? v : [v]).slice(0, MAX_PRICES * 2)) {
         if (!p || typeof p !== 'object' || Array.isArray(p) || typeof p.currency !== 'string') continue;
-        const amount = plainNumber(p.amount), currency = p.currency.trim().toUpperCase();
+        const currency = p.currency.trim().toUpperCase(), amount = amountOf(p.amount, currency);
         if (amount == null || amount < 0 || !CURRENCIES.has(currency)) continue;
         if (by.has(currency) && by.get(currency) !== amount) unclear.add(currency);
         by.set(currency, amount);
