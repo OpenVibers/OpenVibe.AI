@@ -147,6 +147,8 @@ async function usageRow(h, { id, key, offerId, machine, model = 'llama3.1:8b', l
 function communityWith(db, { chat, offersList = null, spotRate = 0, defer = undefined, endpoints = null, clock = null } = {}) {
     const fetchImpl = async (url) => {
         if (url.includes('/internal/ai/offers')) return { ok: true, json: async () => ({ offers: offersList || [offerDoc()] }) };
+        // Network answers who an account is (merges, ADR-029): a paid allocation needs that proof (AI#960).
+        if (url.includes('/internal/identity/resolve')) return { ok: true, json: async () => ({ subject: { id: new URL(url).searchParams.get('subject_id') } }) };
         return { ok: false, status: 404, json: async () => null };
     };
     let ms = Date.parse('2026-11-06T12:00:00Z');
@@ -228,7 +230,7 @@ t.test('recordUsage: a reputation failure after the ledger commit never aborts t
         h.db.prepare = (sql, ...a) => { if (String(sql).includes('UPDATE community_offers SET reputation')) throw new Error('reputation write boom'); return origPrepare(sql, ...a); };
         let rec;
         try {
-            rec = await c._test.recordUsage(chosen, { requestId: 'req-rep-1', usage: { input: 100, output: 50 }, verified: true, requester: 'usr_someone_else', latencyMs: 120 });
+            rec = await c._test.recordUsage(chosen, { requestId: 'req-rep-1', usage: { input: 100, output: 50 }, verified: true, owner: OWNER, person: 'usr_someone_else', selfServed: false, latencyMs: 120 });
             await c._test.reputationIdle();   // the queued refresh hit the failing write and swallowed it
         } finally { h.db.prepare = origPrepare; }
         assert.strictEqual(rec.credits_micro, 2500, 'the ledger entry stands (100*10 + 50*30 micro-credits)');

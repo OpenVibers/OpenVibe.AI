@@ -1272,7 +1272,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
      * It answers the money it computed, so the receipt of the same run (server/exchange/receipts.js) carries the
      * same numbers and never a second, different price.
      */
-    async function publishUsage({ row, outcome, usage = {}, provider = null, model = null, attempts = 0, latencyMs = null, ttftMs = null, streamed = false, firstDeltaAt = null, workflow = null, calls = null, strict = false }) {
+    async function publishUsage({ row, outcome, usage = {}, provider = null, model = null, attempts = 0, latencyMs = null, ttftMs = null, streamed = false, firstDeltaAt = null, workflow = null, calls = null, strict = false, balanceCharge = undefined }) {
         try {
             const opts = parseJson(row.options, {});
             const explain = parseJson(row.explain, {}) || {};
@@ -1294,6 +1294,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const split = await perCallMoney({ calls, paidBy: payer.paid_by });
             if (split) money = confirmedCharge == null ? split
                 : { ...split, charged_usd: money.charged_usd, fee_usd: money.fee_usd };
+            // What the Balance settle charged (Billing's own answer), when this run settled one: the record carries that
+            // amount, or none when Billing has not answered yet. Calls on more than one model keep each call's own, and a
+            // capped physical run keeps its attempt ledger's exact charge.
+            else if (confirmedCharge == null && balanceCharge !== undefined) money.charged_usd = balanceCharge != null && /^[0-9]+$/.test(String(balanceCharge))
+                ? Number(balanceCharge) / 1e9 : null;
             // The attempt log is where the operation, the failed attempts and the error class come from. A run
             // served from the cache has no attempts; its workflow still names the operation.
             const requests = await db.prepare('SELECT operation, status, error_class, error FROM requests WHERE run_id = ? ORDER BY seq').all(row.id).catch(() => []);
@@ -1562,56 +1567,57 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         return { usage, supplyCostUsd, attempts };
     }
 
-    /** Settle the request's Balance hold once; a failure is logged, never allowed to fail an answer already made. */
-    async function settleCredits(credit, facts) {
+    /**
+     * The settle of the request's Balance hold, worked out before its terminal transaction: the exact body (with its
+     * run binding and the seller earnings it pays), { exceeded } for a batch whose route cost more than the customer
+     * was charged, or null. Preparing writes nothing and tells Billing nothing.
+     */
+    async function prepareCredits(credit, facts) {
         if (!credit || !credit.holdId) return null;
-        try {
-            return await credit.settle(await settleArgs(credit, facts));
-        } catch (err) {
-            log.warn(`[credits] settle ${credit.holdId} failed; queued for retry (a 409/422 needs review): ${err && err.message}`);
+        return credit.prepareSettlement({ ...(await settleArgs(credit, facts)), acceptedOnly: Boolean(facts.acceptedOnly) });
+    }
+
+    /**
+     * After the commit that staged it: tell Billing the settle. A failure never fails an answer already made: the
+     * staged row stays queued for the outbox (a 409/422 is held for review), and Billing expires a hold never settled.
+     * A batch whose route cost more than the customer was charged releases its hold here instead.
+     */
+    async function sendCredits(credit, prepared) {
+        if (!credit || !prepared) return null;
+        try { return await credit.deliverSettlement(prepared); }
+        catch (err) {
+            log.warn(`[credits] settle ${credit.holdId} deferred or held for review: ${err && err.message}`);
             return null;
         }
     }
 
     /**
-     * A batch answer's settle, written as owed inside the transaction that finishes its run: the run is never
-     * final without the settle that pays for it, and a worker that stops after that commit (or a Billing whose
-     * answer is lost) leaves the same body and idempotency key for the outbox. Billing is told after the
-     * commit (deliverCredits). Throws when the owed settle cannot be written, so nothing commits.
+     * What a prepared settle debits their Balance, in nano-USD: the charge of its frozen body on its own card (what
+     * Billing recomputes, and what the receipt binding's total must match). No projection of streamed characters.
+     * null when it cannot be worked out (the caller then counts high, never low).
      */
-    async function oweCredits(credit, facts) {
-        if (!credit || !credit.holdId) return null;
-        if (typeof credit.prepareSettle !== 'function' || typeof credit.owe !== 'function') return { legacy: facts };
-        const prepared = await credit.prepareSettle(await settleArgs(credit, facts));
-        if (prepared && prepared.body) await credit.owe(prepared);
-        return prepared;
-    }
-
-    /** After the commit: tell Billing the settle oweCredits wrote (a failure stays queued for the outbox). */
-    async function deliverCredits(credit, prepared) {
-        if (!credit || !prepared) return null;
+    function frozenChargeNano(prepared) {
         try {
-            if (prepared.legacy) return await settleCredits(credit, prepared.legacy);
-            return await credit.settle({}, { prepared });
-        } catch (err) {
-            log.warn(`[credits] settle ${credit.holdId} was not taken now; it is queued (a 409/422 needs review): ${err && err.message}`);
-            return null;
-        }
+            const body = prepared && prepared.body;
+            if (body && body.retail && body.usage) {
+                const u = body.usage;
+                return retailChargeNano(body.retail, { input: u.input_tokens, cached: u.cached_read_tokens, cacheWrite: u.cache_write_tokens, output: u.output_tokens });
+            }
+            return 0n;
+        } catch { return null; }
     }
 
     /**
      * What a failed run's settle charges their Balance, in nano-USD: Billing's own answer (the charge and any shortfall
-     * they owe), else the charge of the settled usage on the run's card, never less than the streamed output's projection.
+     * they owe), else the charge of the prepared settle body on its own card (what Billing recomputes), never less than
+     * the streamed output's projection.
      */
-    function settleChargeNano(credit, usage, reply) {
+    function settleChargeNano(credit, prepared, reply) {
         if (reply && reply.charge_nano_usd != null) {
             try { return BigInt(String(reply.charge_nano_usd)) + BigInt(String(reply.shortfall_nano_usd || '0')); } catch { /* the computed charge below */ }
         }
-        let charge = 0n;
-        try {
-            const u = credit.usageOf(usage);
-            if (credit.retail) charge = retailChargeNano(credit.retail, { input: u.input_tokens, cached: u.cached_read_tokens, cacheWrite: u.cache_write_tokens, output: u.output_tokens });
-        } catch { charge = 0n; }
+        let charge = frozenChargeNano(prepared) ?? 0n;
+        try { if (credit.chargedNano != null && BigInt(credit.chargedNano) > charge) charge = BigInt(credit.chargedNano); } catch { /* the computed charge */ }
         let projected = 0n;
         try { projected = BigInt(credit.projectedNano().charge || 0n); } catch { projected = 0n; }
         return charge > projected ? charge : projected;
@@ -1691,6 +1697,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             else await insReq.run(request);
         };
         let credit = null;
+        // The settlement whose recovery row committed with the success state: a later failure delivers it, never restages it.
+        let staged = null;
         let physicalBudget = null;
         let physicalBalance = null;
         let creditsOn = false;
@@ -1715,7 +1723,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // On for everyone, or the paying person is a tester (12-08: the owner tries the money path first).
             creditsOn = Boolean(credits && (credits.enabled || (typeof credits.enabledFor === 'function' && ctx.personPays !== false && !ctx.appId && credits.enabledFor(ctx.onBehalfOf))));
             if (opts.strict_cost_cap_nano != null) {
-                const begin = (id) => creditsOn ? credits.begin({ requestId: id, ctx, input,
+                // An attempt's request id is made here from the run's own id (<run>:physical:<n>), so it is already unique to
+                // the run: its hold and settle keep that key (ai-settle:<run>:physical:<n>) and bind no run of their own.
+                const begin = (id) => creditsOn ? credits.begin({ requestId: id, runId: null, ctx, input,
                     attribution: parseJson(row.attribution, null), onBehalfOf: ctx.onBehalfOf || null,
                     personPayer: ctx.personPays !== false }) : null;
                 physicalBalance = begin(`${id}:physical:quote`);
@@ -1732,7 +1742,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     } : null,
                 });
             } else if (creditsOn) {
-                credit = credits.begin({ requestId: row.request_id || id, ctx, input, attribution: parseJson(row.attribution, null), onBehalfOf: ctx.onBehalfOf || null, personPayer: ctx.personPays !== false });
+                credit = credits.begin({ requestId: row.request_id || id, runId: id, ctx, input, attribution: parseJson(row.attribution, null), onBehalfOf: ctx.onBehalfOf || null, personPayer: ctx.personPays !== false });
                 // No payer (or no project) on a run that is not BYOK: the pool must not serve a paid managed offer
                 // with a versioned card, because nobody could be charged for it. The exception is a calling service's
                 // own run-token budget: it pays for the run, counted against that budget, and the person's Balance is
@@ -1813,7 +1823,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (settleCancelled && batchAnswer && batchAnswer.ok) await logBatchAnswer();
             if (batchAnswer && batchAnswer.ok && credit && typeof credit.holdRoute === 'function') {
                 try {
-                    await credit.holdRoute({ card: batchAnswer.holdRetail || null, provider: batchAnswer.provider || null, model: batchAnswer.model || null, access: batchAnswer.access || null, maxTokens: batchAnswer.maxTokens || 4096 });
+                    await credit.holdRoute({ card: batchAnswer.holdRetail || null, provider: batchAnswer.provider || null, model: batchAnswer.model || null, access: batchAnswer.access || null, maxTokens: batchAnswer.maxTokens || 4096, usage: batchAnswer.usage || null });
                 } catch (holdErr) {
                     // The provider has answered and charged already: a refused hold fails the run with that
                     // measured spend on it, never with none.
@@ -1838,7 +1848,9 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 appRun: Boolean(ctx.appRun), freeOnly: Boolean(ctx.appRun && (ctx.sandbox || !(tiers && tiers.enabled))),
                 ...(physicalBudget ? { physicalBudget, physicalBalance, physicalServiceBudgeted: Boolean(ctx.serviceBudgeted) } : {}),
                 // Who asked, for a step that must not call the caller back (research: Search's own web ladder).
-                requesterType: ctx.requesterType, requesterId: ctx.requesterId,
+                runId: id, requesterType: ctx.requesterType, requesterId: ctx.requesterId,
+                ...(ctx.projectId ? { projectId: ctx.projectId } : {}),
+                ...(ctx.communityOfferId ? { communityOfferId: ctx.communityOfferId } : {}),
                 // AI Exchange F: no payer on this run (and not BYOK): the pool skips paid offers with a card.
                 creditsRequired: Boolean(ctx.creditsRequired),
                 // The free allowance / anonymous Try it: the router may use only offers under the output price ceiling.
@@ -1900,13 +1912,26 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 r.explain.physical_cost = physical.disclosure;
             }
             if (controller.signal.aborted) throw new AiError(409, 'run.cancelled', 'cancelled');
-            // The status, its citations and the ai.run.succeeded event commit together (with a batch answer's
-            // accounting: accountAnswered below).
+            // The settle is worked out before the terminal transaction (preparing writes nothing and tells Billing nothing).
+            // A batch answer whose settle cannot be worked out commits nothing: the batcher's replay settles it again.
+            const prepared = await prepareCredits(credit, { usage: r.usage, costUsd: r.cost, explain: r.explain, logged,
+                startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()) })
+                .catch((perr) => { if (batchSettle && perr && typeof perr === 'object') perr.batchUncommitted = true; throw perr; });
+            // The run's cost is each measured call at its own price; a max_cost_usd cap that clamped the charge is what it cost.
+            if (prepared && !prepared.exceeded && credit.cappedNano != null) r.cost = Number(credit.cappedNano) / 1e9;
+            // What their yes pays for this run goes on the task and day totals at what the settle debits their Balance,
+            // never less: a paid community answer measures no provider cost (its price is the seller's card), so its
+            // logged cost alone would count nothing and the next run of the task would get the whole cap again. That is
+            // the frozen settle (the measured usage Billing charges), never the streamed characters' projection: a
+            // stream that measured fewer tokens than its characters project would use up the cap early.
+            const consentSpend = Math.max(Number(r.cost) || 0, prepared && !prepared.exceeded
+                ? Number(frozenChargeNano(prepared) ?? settleChargeNano(credit, prepared, null)) / 1e9 : 0);
+            // The status, its citations, the settle it owes (with the seller earnings that settle pays) and the
+            // ai.run.succeeded event commit together (with a batch answer's accounting: accountAnswered below).
             const usedOwnKey = String(r.provider || '').startsWith('byo:self:');
             let afterCommit = null;
             let accounted = null;
             const accountAnswered = async () => {
-                const owed = credit ? await oweCredits(credit, { usage: r.usage, costUsd: r.cost, explain: r.explain, logged, startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()) }) : null;
                 const quota = r.provider && (reserved || (opts.self_subject && !usedOwnKey))
                     ? await quotas.account(ctx, reserved, { provider: r.provider, model: r.model, tokensIn: r.usage.input, tokensOut: r.usage.output, tokensCached: r.usage.cached, cost: r.cost, attempts: logged, runId: id, traceId: row.trace_id, hold, deferTiers: true })
                     : null;
@@ -1916,7 +1941,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 await writeReceipt({ row: finishedRun, explain: r.explain, usage: r.usage, provider: r.provider, model: r.model, ...timing, money: published && published.money, payer: published && published.payer, strict: true });
                 if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: r.usage.input + r.usage.output, cost: r.cost });
                 return async () => {
-                    if (credit) await deliverCredits(credit, owed);
+                    if (credit) await sendCredits(credit, prepared);
                     if (quota && quota.settleTiers) await quota.settleTiers();
                 };
             };
@@ -1930,8 +1955,11 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 await flushRequests();
                 // The run's hold on the person's cap becomes what it spent, in the same commit as its end (12-24). A capped
                 // physical run's settled attempts already moved their charge from the hold: what is left goes back.
-                if (spendConsents && ctx.paidBy === 'consent') await spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, physicalBudget ? 0 : r.cost, { held: false });
+                if (spendConsents && ctx.paidBy === 'consent') await spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, physicalBudget ? 0 : consentSpend, { held: false });
                 if (r.citations.length) await addCitations(id, r.citations, 'workflow');
+                // The owed settle commits with the run it pays for. A batch answer's must be kept: a service with no queue
+                // refuses it, and nothing of the finish commits.
+                if (prepared) await credit.stageSettlement(prepared, { durable: batchSettle });
                 await events.runChanged(await getRow(id));
                 if (batchSettle) {
                     try { afterCommit = await accountAnswered(); }
@@ -1948,10 +1976,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             if (!done.changes) throw new AiError(409, 'run.cancelled', 'cancelled while finishing');
             // Counted once: a step below that throws sends the run down the failure path, which must not count it again.
             if (spendConsents && ctx.paidBy === 'consent') taskSpendCounted = true;
+            // The settle committed with the success state: a later failure delivers it, never stages another.
+            staged = prepared && !prepared.exceeded ? prepared : null;
             if (afterCommit) await afterCommit();
             // One settle for the request, with the four token counts, the answering card, the supply cost and
-            // every attempt. A failure never turns the answer into an error: Billing expires an unsettled hold.
-            if (credit && !batchSettle) await settleCredits(credit, { usage: r.usage, costUsd: r.cost, explain: r.explain, logged, startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()) });
+            // every attempt, told to Billing now it has committed. A failure never turns the answer into an error:
+            // the staged row stays queued for the outbox.
+            const settled = credit && !batchSettle ? await sendCredits(credit, prepared) : null;
             // A self-key run has no reservation and no tier hold; if it fell back to the network, its usage is still
             // recorded (the fallback is named in explain). A run that used the person's own key spends nothing here.
             if (!batchSettle && r.provider && (reserved || (opts.self_subject && !usedOwnKey))) await quotas.account(ctx, reserved, { provider: r.provider, model: r.model, tokensIn: r.usage.input, tokensOut: r.usage.output, tokensCached: r.usage.cached, cost: r.cost, attempts: logged, runId: id, traceId: row.trace_id, hold });
@@ -1969,7 +2000,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 const finishedRun = await getRow(id);
                 const timing = { latencyMs: require('./exchange/timing').durationMs(finishedRun.started_at, finishedRun.finished_at),
                     ttftMs: firstDeltaAt === null ? null : Math.max(0, firstDeltaAt - startedAt) };
-                const published = await publishUsage({ row: finishedRun, outcome: 'succeeded', usage: r.usage, provider: r.provider, model: r.model, attempts, streamed, firstDeltaAt, workflow: wf, calls: measuredCalls(logged), ...timing });
+                const published = await publishUsage({ row: finishedRun, outcome: 'succeeded', usage: r.usage, provider: r.provider, model: r.model, attempts, streamed, firstDeltaAt, workflow: wf, calls: measuredCalls(logged), balanceCharge: prepared && !prepared.exceeded ? settled?.charge_nano_usd ?? null : undefined, ...timing });
                 // The receipt of the answer (server/exchange/receipts.js): the offer, the price, the tokens, the cache,
                 // the latency, why the router chose it, the fallbacks it would have used, the payer and the privacy label.
                 await writeReceipt({
@@ -2069,43 +2100,45 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // same answer again on its replay. A refusal (a 4xx) settles what was measured.
             if (settleCancelled && !(err instanceof AiError && err.status < 500)) throw err;
             const failExplain = failureExplain;
-            // What a run that ended without an answer still owes and records: its receipt, the settle (or release) of
-            // its hold, its usage record, the quota counts and its run token's budget. inTx: a batch answer's, inside
-            // the transaction of its terminal write, strictly (a failure commits nothing); what reaches another
-            // service is returned, to run once that transaction has committed.
-            const accountFailed = async (finished, inTx) => {
-                await writeReceipt({ row: finished, explain: parseJson(explain, null), usage, strict: inTx });
-                // Balance: nothing reached a provider (or it failed before the first token) releases the hold; an abort
-                // or a failure after tokens streamed settles the partial usage it did produce.
-                let owed = null;
-                let releaseHold = false;
-                let chargedNano = 0n;
-                if (credit && credit.holdId) {
-                    const streamedOut = Math.ceil(credit.streamedChars / 4);
-                    const spent = measured || streamedOut > 0 || (!viewerReply && logged.some(e => e.status === 'ok'));
-                    const facts = spent ? {
-                        usage: viewerReply ? usage : { ...usage, input: Math.max(usage.input, credit.inputTokens), output: Math.max(usage.output, streamedOut) },
-                        costUsd: cost, explain: failExplain, logged,
-                        startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),
-                    } : null;
-                    if (inTx) {
-                        if (facts) {
-                            owed = await oweCredits(credit, facts);
-                            // Billing hears of an owed settle after the commit: the charge counted is that usage's on
-                            // the run's card (none when the route cost more than the customer was charged).
-                            if (owed && !owed.exceeded) chargedNano = settleChargeNano(credit, facts.usage, null);
-                        } else releaseHold = true;
-                    } else {
-                        try {
-                            if (facts) {
-                                const settled = await settleCredits(credit, facts);
-                                chargedNano = credit.released ? 0n : settleChargeNano(credit, facts.usage, settled);
-                            } else await credit.release();
-                        } catch (cers) {
-                            log.warn(`[credits] ${id} ${cers && cers.code || 'release/settle'}: ${cers && cers.message}`);
-                        }
+            // Balance: nothing reached a provider (or it failed before the first token) releases the hold; an abort or a
+            // failure after tokens streamed settles the partial usage it did produce. The settle is worked out here,
+            // before the terminal transaction (preparing writes nothing and tells Billing nothing), and staged in it.
+            let prepared = null;
+            let unstaged = null;
+            let releaseHold = false;
+            if (credit && credit.holdId && !credit.settled && !credit.released) {
+                const streamedOut = Math.ceil(credit.streamedChars / 4);
+                // A live viewer reply pays only for accepted answers (no synthetic or estimated one, as its usage above):
+                // its finished steps count at their accepted part, so a reply nothing accepted gives its hold back.
+                const planned = viewerReply ? credit.acceptedNano : credit.plannedNano;
+                const spent = measured || streamedOut > 0 || (!viewerReply && logged.some(e => e.status === 'ok'))
+                    || (planned != null && planned > 0n);
+                if (spent) {
+                    try {
+                        prepared = await prepareCredits(credit, {
+                            usage: viewerReply ? usage : { ...usage, input: Math.max(usage.input, credit.inputTokens), output: Math.max(usage.output, streamedOut) },
+                            costUsd: cost, explain: failExplain, logged, acceptedOnly: viewerReply,
+                            startedAt: row.started_at || iso(clock.now()), endedAt: iso(clock.now()),
+                        });
+                    } catch (perr) {
+                        // Inside a batch answer's finish nothing commits without its settle: the replay settles it again.
+                        if (batchSettle) throw perr;
+                        unstaged = perr;
                     }
-                }
+                } else releaseHold = true;
+            }
+            let owes = Boolean(prepared && !prepared.exceeded);
+            // What a run that ended without an answer still owes and records: its receipt, the settle charge, its usage
+            // record, the quota counts and its run token's budget. inTx: a batch answer's, inside the transaction of its
+            // terminal write, strictly (a failure commits nothing); what reaches another service is returned, to run once
+            // that transaction has committed. settled: Billing's answer to a settle told before (an ordinary run).
+            const accountFailed = async (finished, inTx, settled = null) => {
+                const money = settled && settled.charge_nano_usd != null ? { charged_usd: Number(settled.charge_nano_usd) / 1e9 } : null;
+                await writeReceipt({ row: finished, explain: parseJson(explain, null), usage, money, strict: inTx });
+                // What the settle charged their Balance: Billing's answer, else the charge of the staged body (Billing
+                // hears of a batch answer's after the commit). None when the hold was released, or when the route cost
+                // more than the customer was charged.
+                const chargedNano = owes && !credit.released ? settleChargeNano(credit, prepared, settled) : 0n;
                 // A failed or cancelled run their yes paid for goes on the task and day totals too (12-24), so the next
                 // run of the task gets only what is left of the cap: the run's own cost, or what the settle charged for
                 // the streamed output when the request log has no cost for it (counted with the cap's margin: high,
@@ -2117,7 +2150,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // A capped physical run adds nothing here: each settled attempt already moved its exact charge from the
                 // hold onto both totals, so only what is left goes back.
                 if (spendConsents && ctx.paidBy === 'consent' && !taskSpendCounted) {
-                    const taskCost = physical ? 0 : Math.max(cost, Number(chargedNano) / 1e9);
+                    const taskCost = physical ? 0 : Math.max(cost, Number(finished.cost_usd) || 0, Number(chargedNano) / 1e9);
                     const held = settleCancelled ? false : !ctx.runJti;
                     if (inTx) await spendConsents.settle(id, ctx.runJti || id, ctx.personSubject, ctx.spendService, taskCost, { held });
                     else {
@@ -2126,10 +2159,12 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     }
                     taskSpendCounted = true;
                 }
-                // A run that broke still spent: its record says what it cost and who paid (L40).
+                // A run that broke still spent: its record says what it cost and who paid (L40), and what Billing charged
+                // when it has answered.
                 await publishUsage({ row: finished, outcome: finished.status,
                     usage, provider, model, attempts,
-                    streamed, firstDeltaAt, workflow: wf, calls: measuredCalls(logged, { skipEstimated: viewerReply }), strict: inTx });
+                    streamed, firstDeltaAt, workflow: wf, calls: measuredCalls(logged, { skipEstimated: viewerReply }), strict: inTx,
+                    balanceCharge: owes && !inTx ? settled?.charge_nano_usd ?? null : undefined });
                 // Account the spent tokens/cost as before, but always roll up the finished attempts (the failed
                 // ones included) into provider_stats_daily/placement_state: a run that answered nothing still
                 // tells the router a provider was unhealthy.
@@ -2143,18 +2178,17 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // A run that broke still spent (a refused turn, a half-written answer): it goes on the budget too.
                 if (runBudgets && ctx.runJti) await runBudgets.add(ctx.runJti, { tokens: usage.input + usage.output, cost });
                 return async () => {
-                    if (owed) await deliverCredits(credit, owed);
-                    if (releaseHold) {
-                        try { await credit.release(); }
-                        catch (cers) { log.warn(`[credits] ${id} ${cers && cers.code || 'release'}: ${cers && cers.message}`); }
-                    }
                     if (quota && quota.settleTiers) await quota.settleTiers();
                 };
             };
+            const releaseCredit = async () => {
+                try { await credit.release(); }
+                catch (cers) { log.warn(`[credits] ${id} ${cers && cers.code || 'release'}: ${cers && cers.message}`); }
+            };
             if (batchSettle) {
-                // The terminal write (or a cancelled run's one claim), its request rows and its accounting commit
-                // together, or nothing does: the batcher's replay then settles the same answer again. A run some
-                // other settle already finished, or claimed, is left alone and charged nothing more.
+                // The terminal write (or a cancelled run's one claim), its request rows, its owed settle and its
+                // accounting commit together, or nothing does: the batcher's replay then settles the same answer again.
+                // A run some other settle already finished, or claimed, is left alone and charged nothing more.
                 let after = null;
                 const finished = await db.tx(async () => {
                     let wrote = 0;
@@ -2173,14 +2207,22 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     }
                     if (!wrote) return null;
                     await flushRequests();
+                    if (owes) await credit.stageSettlement(prepared, { durable: true });
                     const terminal = await getRow(id);
                     if (changed) await events.runChanged(terminal);
                     after = await accountFailed(terminal, true);
                     return terminal;
                 });
-                if (finished && after) await after();
+                if (finished) {
+                    if (prepared) await sendCredits(credit, prepared);
+                    else if (releaseHold) await releaseCredit();
+                    if (after) await after();
+                }
                 return;
             }
+            // The terminal state commits with its settle. When the settle cannot be staged (a repeat of the fault that
+            // rolled back the success transaction), the savepoint drops only the settle: the run still ends, and its
+            // hold is released below rather than left running with nothing durable to settle.
             const finished = await db.tx(async () => {
                 const f = await db.prepare(`UPDATE runs SET status = ?, error_code = ?, error_detail = ?, attempts = ?, explain = COALESCE(?, explain),
                     tokens_in = ?, tokens_out = ?, cost_usd = ?, provider_key = ?, model_key = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
@@ -2194,17 +2236,40 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                     // run's explain still discloses its attempt ledger.
                     if (wrote && physical) await db.prepare("UPDATE runs SET explain = ? WHERE id = ? AND status = 'cancelled'").run(explain, id);
                 }
-                if (wrote) await flushRequests();
+                if (wrote) {
+                    await flushRequests();
+                    if (owes) {
+                        try { await db.tx(() => credit.stageSettlement(prepared)); }
+                        catch (serr) { unstaged = serr; }
+                    }
+                    // A max_cost_usd cap that clamped the staged charge is what the run cost.
+                    if (owes && !unstaged && credit.cappedNano != null) {
+                        await db.prepare('UPDATE runs SET cost_usd = ? WHERE id = ?').run(Number(credit.cappedNano) / 1e9, id);
+                    }
+                }
                 const terminal = await getRow(id);
                 if (f.changes) await events.runChanged(terminal);
                 return { terminal, wrote };
             });
             // A run that something else already ended is left alone and charged nothing here: a successful run is
-            // never settled again by a later bookkeeping error, and a run a restart marked run.interrupted
-            // (recoverInterrupted) is never charged, whatever its old worker still received; a batch item sends its
-            // prompt again and that answer is the one charged. Only a cancelled run settles what it measured.
-            if (!finished.wrote) return;
-            await accountFailed(finished.terminal, false);
+            // never settled again by a later bookkeeping error (the settle its success staged is delivered, never a
+            // second), and a run a restart marked run.interrupted (recoverInterrupted) is never charged, whatever its
+            // old worker still received; a batch item sends its prompt again and that answer is the one charged. Only a
+            // cancelled run settles what it measured.
+            if (!finished.wrote) {
+                if (staged) await sendCredits(credit, staged);
+                return;
+            }
+            let settled = null;
+            if (unstaged) {
+                log.error(`[credits] ${id}: no durable settlement could be staged; releasing hold ${credit.holdId} uncharged: ${unstaged && unstaged.message}`);
+                prepared = null;
+                owes = false;
+                await releaseCredit();
+            } else if (prepared) settled = await sendCredits(credit, prepared);
+            else if (releaseHold) await releaseCredit();
+            const after = await accountFailed(finished.terminal, false, settled);
+            if (after) await after();
         } finally {
             inflight.delete(id);
             // A line the provider answered is spent even when the run then failed (an empty audio, a late error): it was billed.
@@ -2816,7 +2881,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
                 // A run-level run re-routed to the background path is charged at the ordinary price, not half.
                 if (d.runLevel) { const rest = { ...baseCtx }; delete rest.discount; baseCtx = rest; }
             }
-            const ctx = { ...baseCtx, batchAnswer: Promise.resolve(answer), settleCancelled: Boolean(answer && answer.ok), ...(costCheck ? { costCheck } : {}) };
+            const ctx = { ...baseCtx, batchAnswer: Promise.resolve(answer), settleCancelled: Boolean(answer && answer.ok), ...(plan?.maxCostNano != null ? { maxCostNano: String(plan.maxCostNano) } : {}), ...(costCheck ? { costCheck } : {}) };
             try {
                 const reserved = await quotas.reserve(ctx).catch(() => null);
                 await execute(key, { controller: d.controller, reserved, scope: d.scope, ctx, input: d.input, hold: d.hold });

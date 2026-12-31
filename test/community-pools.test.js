@@ -34,11 +34,18 @@ const poolDoc = (machines = [head, member]) => offerDoc(head, { pool: { machines
  * A community module over fake Network offers and fake machines. `answers[machine]` is how a machine answers:
  * 'good' passes every canary, 'bad' fails the arithmetic canary, 'odd' passes canaries but answers prompts differently.
  */
-function setup(db, docs, answers = {}, { spotRate = 0 } = {}) {
+function setup(db, docs, answers = {}, { spotRate = 0, identity = true } = {}) {
     const calls = [];
     const community = createCommunity({ db, config: { networkInternalUrl: 'http://network.test', community: { enabled: true, refreshMs: 1, spotRate } },
         env: {}, tokens: { getToken: async () => 'test-token' },
-        fetchImpl: async () => ({ ok: true, json: async () => ({ offers: docs }) }),
+        // Network answers who an account is (merges, ADR-029): a paid allocation needs that proof; `identity: false` is Network unable to say.
+        fetchImpl: async (url) => {
+            const asked = new URL(String(url));
+            if (asked.pathname === '/internal/identity/resolve') {
+                return identity ? { ok: true, json: async () => ({ subject: { id: asked.searchParams.get('subject_id') } }) } : { ok: false, status: 503, json: async () => null };
+            }
+            return { ok: true, json: async () => ({ offers: docs }) };
+        },
         machines: { enabled: true, chat: async (request) => {
             calls.push(request);
             const how = answers[request.machine] || 'good';
@@ -143,6 +150,39 @@ t.test('a spot re-run that disagrees drops the answer and leaves the pool free t
     const freeOut = await alone.community.execute({ ctx: { ...FREE, runId: 'spot-2' }, req: ask });
     assert.equal(freeOut.explain.community.verification, 'failed');
     assert.equal(freeOut.explain.community.credits_micro, 0);
+});
+
+t.test('a paid pool allocation needs identity proof; the free tier does not, through canaries and once warmed', async () => {
+    const h = await fresh();
+    const blind = setup(h.db, [poolDoc()], {}, { identity: false });
+    // The first request passes the canary round on the free tier: answered, labelled verified, earning nothing.
+    const first = await blind.community.execute({ ctx: { ...FREE, runId: 'id-free-1' }, req: ask });
+    assert.ok(first, 'the free tier needs no identity answer');
+    assert.equal(first.explain.community.verification, 'verified');
+    assert.equal(first.explain.community.earning_status, 'free');
+    assert.equal(blind.calls.length, 4, 'three canaries and the prompt');
+    // Warmed: the free tier is still answered, the paid one is not allocated and the seller is never asked.
+    const warmFree = await blind.community.execute({ ctx: { ...FREE, runId: 'id-free-2' }, req: ask });
+    assert.equal(warmFree.explain.community.earning_status, 'free');
+    assert.equal(await blind.community.execute({ ctx: { ...PAID, runId: 'id-paid-blind' }, req: ask }), null, 'no identity proof, no paid allocation');
+    assert.equal(blind.calls.length, 5, 'the paid prompt never reached the pool');
+    // A stale canary makes the next paid request the first to pass canaries again: still no allocation without proof.
+    const stale = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
+    await h.db.prepare('UPDATE community_offers SET last_canary_at = ?').run(stale);
+    assert.equal(await blind.community.execute({ ctx: { ...PAID, runId: 'id-paid-canary-blind' }, req: ask }), null);
+    assert.equal(blind.calls.length, 8, 'the canary round ran, the paid prompt did not');
+    // With Network's answer the same paid request is allocated, after a fresh canary round and once warmed.
+    await h.db.prepare('UPDATE community_offers SET last_canary_at = ?').run(stale);
+    const seen = setup(h.db, [poolDoc()]);
+    const paidFirst = await seen.community.execute({ ctx: { ...PAID, runId: 'id-paid-canary' }, req: ask });
+    assert.equal(seen.calls.length, 4, 'a canary round, then the prompt');
+    assert.equal(paidFirst.explain.community.earning_status, 'pending');
+    const paidWarm = await seen.community.execute({ ctx: { ...PAID, runId: 'id-paid-warm' }, req: ask });
+    assert.equal(seen.calls.length, 5);
+    assert.equal(paidWarm.explain.community.earning_status, 'pending');
+    const rows = await usage(h.db);
+    assert.deepEqual(rows.map((r) => r.earning_status).sort(), ['free', 'free', 'pending', 'pending']);
+    assert.ok(rows.every((r) => (r.earning_status === 'pending') === (Number(r.credits_micro) > 0)), 'only proven paid allocations earn');
 });
 
 t.test('another member or head is a new, unverified pool', async () => {

@@ -234,7 +234,7 @@ async function getCommunityH() {
 }
 const CREDIT = 250;   // 10 in-tokens × 10 + 5 out-tokens × 30, per million → micro-credits
 
-t.test('(b) earning bookkeeping: pending without a charge reference, spendable with one recorded, self-served earns 0', async () => {
+t.test('(b) earning bookkeeping: pending without verified settlement, bare reference ignored, self-served earns 0', async () => {
     const hh = await getCommunityH();
     const c = await communityFor(hh.db, fakeMachines());
     const base = { communityOptIn: true, creditsRequired: true, requesterType: 'user', requesterId: OTHER };
@@ -246,10 +246,10 @@ t.test('(b) earning bookkeeping: pending without a charge reference, spendable w
 
     await c.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hello' }] }, ctx: { ...base, runId: 'mx-charged', requesterChargeId: 'chg_mx1' } });
     sell = await c.sell(OWNER);
-    assert.strictEqual(sell.totals.spendable_credits_micro, CREDIT, 'the run with a charge reference recorded is spendable (bookkeeping; charging itself is AI#960)');
-    assert.strictEqual(sell.totals.pending_credits_micro, 2 * CREDIT, 'the earlier pending runs stay pending');
+    assert.strictEqual(sell.totals.spendable_credits_micro, 0, 'a reference is not proof of a settled charge');
+    assert.strictEqual(sell.totals.pending_credits_micro, 3 * CREDIT, 'all uncharged runs stay pending');
     const rows = await hh.db.prepare('SELECT earning_status, charge_id FROM community_usage ORDER BY created_at, id').all();
-    assert.ok(rows.some((r) => r.earning_status === 'spendable' && r.charge_id === 'chg_mx1'), 'the spendable row carries its charge id');
+    assert.ok(rows.every((r) => r.earning_status === 'pending' && r.charge_id == null), 'no bare reference is recorded as a charge');
 
     await c.execute({ operation: 'chat', req: { messages: [{ role: 'user', content: 'hello' }] },
         ctx: { communityOptIn: true, creditsRequired: true, runId: 'mx-self', requesterType: 'user', requesterId: OWNER, requesterChargeId: 'chg_self' } });
