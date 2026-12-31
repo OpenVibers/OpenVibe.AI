@@ -9,6 +9,8 @@
  * - their ai.me-preferences (server/person-preferences.js): how their runs route. Their own settings, so they go;
  * - their runs: the workflows AI ran for them (runs.on_behalf_of is their SubjectRef) and the requests, citations and
  *   private cache entries under them. Those are the person's own content, so they go with the account (ADR-033);
+ * - their video analyses and transcripts of a Media object: exported only while Media still lets the run's viewer read
+ *   it (asked just before each is written); one deleted or made private since keeps its steps, never its report;
  * - the free-allowance usage the allowance ledger counts (server/free-allowance.js) and the usage counters: kept,
  *   because the allowance and the spend must still reconcile across their period; their free speech lines
  *   (server/speech-free.js) are exported, and kept with no subject as the network's spend under its caps;
@@ -139,8 +141,8 @@ const TABLES = [
         erase: { keep: 'money records: the daily loss budget sums what the network absorbed on the batch\'s items; extraErase clears their prompts and answers' } },
     { table: 'deep_dives', subject: 'owner_id', file: 'deep-dives.json', order: 'created_at', erase: 'delete',
         columns: ['id', 'run_id', 'kind', 'status', 'question', 'depth', 'site_limit', 'price_usd', 'report', 'gaps', 'error_code', 'created_at', 'updated_at', 'finished_at'] },
-    { table: 'video_analyses', subject: 'owner_id', file: 'video-analyses.json', order: 'created_at', erase: 'delete',
-        columns: ['id', 'run_id', 'status', 'media_id', 'depth', 'input', 'report', 'gaps', 'error_code', 'created_at', 'updated_at', 'finished_at'] },
+    // A video analysis is exported by extraExport below (video-analyses.json), which asks Media about each video first.
+    { table: 'video_analyses', subject: 'owner_id', file: null, erase: 'delete' },
     // The receipt of each answered request (server/exchange/receipts.js): what it cost and who paid, never the prompt
     // or the answer. The person reads theirs in the export; the row is a money record kept with the usage.
     { table: 'ai_receipts', subject: 'owner_id', file: 'receipts.json', columns: ['id', 'run_id', 'body', 'created_at'], order: 'created_at', erase: { keep: ledger } },
@@ -151,11 +153,61 @@ const TABLES = [
         .map((table) => ({ table, subject: 'updated_by', file: null, erase: { keep: 'the owner settings are the service\'s configuration; updated_by is the operator audit trail' } })),
 ];
 
-/** The runs AI made for the person, with their input and their answer. */
-async function extraExport(db, subject) {
-    const runs = await db.many(`SELECT ${RUN_COLUMNS} FROM runs WHERE ${PERSON_RUN} ORDER BY created_at DESC LIMIT 5000`, [subject]);
+const VIDEO_COLUMNS = 'id, run_id, status, media_id, depth, input, report, gaps, error_code, created_at, updated_at, finished_at';
+// The runs whose output is what a Media object showed or said (server/runs.js MEDIA_VIEWER_WORKFLOWS).
+const MEDIA_RUNS = new Set(['live.media.transcribe', 'video.analyze']);
+
+/** A stored JSON input as an object ({} when it is none). */
+function objectOf(input) {
+    let v = input;
+    if (typeof v === 'string') { try { v = JSON.parse(v); } catch { v = null; } }
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+}
+/** The Media object a stored input names (or the row's own media_id column), or null. */
+function mediaIdOf(input, column = null) {
+    const id = objectOf(input).media_id != null ? objectOf(input).media_id : column;
+    return id == null ? null : String(id);
+}
+
+/**
+ * A video its person has since deleted or made private: the export asks Media now, as the run's verified viewer, just
+ * before it writes each one, and leaves out what the video showed and said (the report, with its frames, transcript
+ * and summary). Only Media's "no" withholds; a failure throws, so the export event is retried and never sent with an
+ * analysis Media was not asked about.
+ */
+async function readableFor(check, id) {
+    if (typeof check !== 'function') throw new Error('account-data: Media access cannot be checked here, so a Media analysis cannot be exported');
+    return await check(id) === true;
+}
+
+/** The runs AI made for the person, with their input and their answer, and their video analyses. */
+async function extraExport(db, subject, { rowLimit = 5000, runs = null } = {}) {
+    const limit = Math.max(1, Number(rowLimit) || 5000);
+    const own = await db.many(`SELECT ${RUN_COLUMNS} FROM runs WHERE ${PERSON_RUN} ORDER BY created_at DESC LIMIT 5000`, [subject]);
+    // Every Media run is asked about, not only one whose stored input still names its object: history: false clears
+    // the input, and runs.outputReadable finds the object (or, finding nothing to ask about, withholds the output).
+    for (const run of own) {
+        if (!MEDIA_RUNS.has(run.workflow_key)) continue;
+        if (!await readableFor(runs && runs.outputReadable, run.id)) Object.assign(run, { output: null, withheld: true });
+    }
     const usage = await db.many('SELECT u.day,u.model,u.tokens_in,u.tokens_out,u.cost_usd,u.status FROM exchange_key_usage u JOIN exchange_api_keys k ON k.id=u.key_id WHERE k.owner=$1 ORDER BY u.day DESC LIMIT 5000', [subject]);
-    return [...(runs.length ? [{ name: 'runs.json', content: runs }] : []), { name:'exchange-key-usage.json', content:usage }];
+    const videos = await db.many(`SELECT ${VIDEO_COLUMNS} FROM video_analyses WHERE owner_id = $1 ORDER BY created_at DESC, id DESC LIMIT ${limit + 1}`, [subject]);
+    const cut = videos.length > limit;
+    const analyses = [];
+    for (const va of videos.slice(0, limit)) {
+        const mediaId = mediaIdOf(va.input, va.media_id);
+        let readable = true;
+        if (mediaId != null) {
+            const input = { ...objectOf(va.input), media_id: mediaId };
+            readable = await readableFor(runs && runs.videoAnalysisReadable && ((id) => runs.videoAnalysisReadable(id, input)), va.id);
+        }
+        analyses.push(readable ? { ...va, withheld: false } : { ...va, report: null, withheld: true });
+    }
+    return [
+        ...(own.length ? [{ name: 'runs.json', content: own }] : []),
+        { name: 'exchange-key-usage.json', content: usage },
+        ...(analyses.length ? [{ name: 'video-analyses.json', content: analyses, ...(cut ? { truncated: true } : {}) }] : []),
+    ];
 }
 
 /**
@@ -223,8 +275,8 @@ function create({ db, log = console, memory = null, runs = null, config = null }
     const videoDir = config && config.videoAnalysis ? config.videoAnalysis.workDir : null;
     // Memory text is sealed; the person's own export gets it decrypted from the module that holds the key. Without the
     // key the rest of the account data still exports, and the memory file says it is unavailable (never any text).
-    const exportAll = async (handle, subject) => {
-        const files = await extraExport(handle, subject);
+    const exportAll = async (handle, subject, opts = {}) => {
+        const files = await extraExport(handle, subject, { ...opts, runs });
         if (!memory) return files;
         try { files.push(...(await memory.exportFor(subject))); }
         catch (err) { log.warn(`[account-data] memory export unavailable: ${err.code || err.message}`); files.push({ name: 'memory-items.json', content: { unavailable: 'AI_MEMORY_KEY is not configured on this service' } }); }

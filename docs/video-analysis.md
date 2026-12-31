@@ -126,6 +126,12 @@ video or stop sharing it after the analysis. When Media says no, the analysis, t
 `output: null`), and the frames route answers `404 media.not_readable` for the Media copy and the copy on this host.
 When Media cannot answer, the read is an error (`503`), never the stored analysis. The person's receipt page and
 Action Center never carry the analysis.
+The account export (`server/account-data.js`) asks the same question just before it writes each one: in
+`video-analyses.json` and `runs.json` a video (or a transcript's recording) Media no longer lets the viewer read has
+`report: null` / `output: null` and `withheld: true`. When Media cannot answer, the export fails and is retried.
+A person whose `ai.preferences` say `history: false` has the run's input cleared, so the run keeps the Media id in
+`options.media_id` and the check still finds the video (an analysis cleared before that, through its analysis row); a
+cleared transcript with nothing left that names its recording is withheld from the export.
 
 Event: `ai.video_analysis.updated@1` (Contracts 0.427.0), one per step transition and one at the end. Subject
 `run:<id>`, internal, low priority (`important` on failure). Payload: ids, status, step, progress, the seven step

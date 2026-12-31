@@ -263,17 +263,53 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
      * Recheck current Media access before a stored transcript or video analysis output is read back (poll/history). A
      * denied object omits the stored output (output: null); an authority/Media-availability failure stays an error.
      */
-    async function gateRun(run, viewer) {
+    async function gateRun(run, viewer, row = null) {
         if (!run) return null;
-        return await mediaReadable(run.workflow?.key, run.input, viewer) ? run : { ...run, output: null };
+        const input = row && MEDIA_VIEWER_WORKFLOWS.has(row.workflow_key) ? (await storedMediaInput(row)).input : run.input;
+        return await mediaReadable(run.workflow?.key, input, viewer) ? run : { ...run, output: null };
+    }
+    /**
+     * What a stored Media run read, for the recheck: { input, known }. A person's history: false clears the run's input
+     * when it runs (execute), so the input alone no longer names the object: the run keeps it in options.media_id (null
+     * when it named none), and a video analysis cleared before that still has it on its analysis row. known is false
+     * only for a Media run whose input is gone with nothing left that names its object.
+     */
+    async function storedMediaInput(row) {
+        if (!row || !MEDIA_VIEWER_WORKFLOWS.has(row.workflow_key)) return { input: row ? parseJson(row.input, null) : null, known: true };
+        const input = parseJson(row.input, null);
+        const kept = Boolean(input && typeof input === 'object' && !Array.isArray(input));
+        if (kept && input.media_id != null) return { input, known: true };
+        const opts = parseJson(row.options, {}) || {};
+        if (opts.media_id != null) return { input: { media_id: String(opts.media_id) }, known: true };
+        if (!kept && row.workflow_key === 'video.analyze') {
+            const va = await db.prepare('SELECT media_id, input FROM video_analyses WHERE id = ?').get(row.id);
+            const vaInput = va ? parseJson(va.input, null) : null;
+            const mediaId = vaInput && typeof vaInput === 'object' && vaInput.media_id != null ? vaInput.media_id : (va ? va.media_id : null);
+            if (mediaId != null) return { input: { media_id: String(mediaId) }, known: true };
+        }
+        return { input: kept ? input : null, known: kept || Object.prototype.hasOwnProperty.call(opts, 'media_id') };
     }
     /**
      * May the stored video analysis `id` still be read? Asked as the run's verified viewer; a run row that is gone
-     * leaves nobody as the viewer, so only an object anyone may read stays readable.
+     * leaves nobody as the viewer, so only an object anyone may read stays readable. The run names the video; when its
+     * input was cleared (history: false), the analysis's own input does.
      */
     async function videoAnalysisReadable(id, input) {
         const row = await getRow(id);
-        return await mediaReadable('video.analyze', row ? parseJson(row.input, {}) : input, rowMediaViewer(row));
+        const stored = row ? (await storedMediaInput(row)).input : null;
+        return await mediaReadable('video.analyze', stored && stored.media_id != null ? stored : (input || stored || {}), rowMediaViewer(row));
+    }
+    /**
+     * May the stored output of run `id` still be written out (the account export)? Read again now, as the run's
+     * verified viewer, like gateRun. True for a run that names no Media object; false when Media says no, the run is
+     * gone, or its input was cleared with nothing left to ask Media about; a Media failure throws.
+     */
+    async function outputReadable(id) {
+        const row = await getRow(id);
+        if (!row) return false;
+        const { input, known } = await storedMediaInput(row);
+        if (!known) return false;
+        return await mediaReadable(row.workflow_key, input || {}, rowMediaViewer(row));
     }
     /** Recheck the stored run's verified Media viewer; throws the access/unavailable outcome for a withheld output. */
     async function assertTranscriptOutput(runId) {
@@ -329,7 +365,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     const get = async (id, { viewer = undefined, gate = true } = {}) => {
         const row = await getRow(id);
         if (!gate) return decode(row);
-        return await gateRun(decode(row), viewer !== undefined ? viewer : rowMediaViewer(row));
+        return await gateRun(decode(row), viewer !== undefined ? viewer : rowMediaViewer(row), row);
     };
 
     // The advice runs a call stopped waiting for (advise): each records its use, or gives it back, when it ends.
@@ -1777,10 +1813,20 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             // slow model for a paid next one only when nothing here can refuse that one (server/providers/index.js).
             if (onRoute) onRoute.mayRefuse = Boolean(credit || speechHold);
             // A run on a person's behalf follows their ai.preferences (Network user module): style, length and
-            // perspective shape the prompt; history: false keeps neither their input nor a cache entry.
+            // perspective shape the prompt; history: false keeps neither their input nor a cache entry. A run that read a
+            // Media object keeps that object's id (null when it named none), so its stored output is still rechecked
+            // against Media on every later read and in the account export (storedMediaInput).
             const preferences = userModules && row.on_behalf_of ? await userModules.preferencesFor(row.on_behalf_of) : {};
             if (preferences.history === false) {
-                await db.prepare("UPDATE runs SET input = 'null', cache_key = NULL, options = (COALESCE(options, '{}')::jsonb || jsonb_build_object('input_retained', false, 'history', false))::text WHERE id = ?").run(id);
+                const keep = { input_retained: false, history: false };
+                if (MEDIA_VIEWER_WORKFLOWS.has(row.workflow_key)) {
+                    // A run executed again (a takeover, a replay) after its input was cleared still names its object.
+                    const isObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+                    const named = [input, parseJson(row.input, null)].find((v) => isObj(v) && v.media_id != null);
+                    if (named) keep.media_id = String(named.media_id);
+                    else if (isObj(input) && !Object.prototype.hasOwnProperty.call(parseJson(row.options, {}) || {}, 'media_id')) keep.media_id = null;
+                }
+                await db.prepare("UPDATE runs SET input = 'null', cache_key = NULL, options = (COALESCE(options, '{}')::jsonb || ?::jsonb)::text WHERE id = ?").run(JSON.stringify(keep), id);
             }
             const credential = opts.credential_subject ? await credentials.forRun(row.requester_id, opts.credential_subject, opts.credential_provider || null)
                 : opts.project_provider ? await projectCredential(opts.project_provider, ctx) : null;
@@ -2700,7 +2746,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         if (before) { where.push('id < ?'); args.push(before); }
         const rows = await db.prepare(`SELECT * FROM runs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...args, Math.min(200, Number(limit) || 50));
         if (!gate) return rows.map(decode);
-        return await Promise.all(rows.map(async (r) => await gateRun(decode(r), viewer !== undefined ? viewer : rowMediaViewer(r))));
+        return await Promise.all(rows.map(async (r) => await gateRun(decode(r), viewer !== undefined ? viewer : rowMediaViewer(r), r)));
     }
 
     // The person's Action Center and receipt never receive raw input, trace or idempotency identifiers.
@@ -2971,7 +3017,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
 
     // Resolves once every late advice has been recorded or given back (the tests, and a shutdown that wants them).
     const adviceSettled = () => Promise.allSettled([...lateAdvice]);
-    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, adviceSettled, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, dropDeferred, deferred, assertTranscriptOutput, mediaViewerOf, videoAnalysisReadable };
+    return { create, wait, get, getReceipt, list, listOnBehalfOf, cancel, retry, advise, adviceSettled, citations, addCitations, requestsFor, explained, recoverInterrupted, prune, drain, stats, inflight, TERMINAL, decode, completeBatch, dropDeferred, deferred, assertTranscriptOutput, mediaViewerOf, videoAnalysisReadable, outputReadable };
 }
 
 module.exports = { createRuns, entityKey, subjectKey, verifiedMediaViewer };
