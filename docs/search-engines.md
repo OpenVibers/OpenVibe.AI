@@ -174,6 +174,11 @@ pages say so. One finder for every site: `profile` picks the facts (`any`, `shoe
 `software_release`, `event`, `media_release`; `GET /v1/find/profiles` lists their fields), and `fields` chooses among them
 or adds your own; `schema` instead gives your own JSON schema, and only its properties are answered (each a string, number,
 integer or boolean, or an array of one; `format` `date`, `date-time`, `uri`, `money` or `code`).
+The answer's `fields` is each field asked for, in the order asked (names and your own objects where you put them; only
+objects: the profile's fields, then yours), as `{ name, label, type }`: the profile's own label ("Made with",
+"Input price"), a field's own `label`, a schema property's `title`, else the name in words (`style_code` is "Style code"),
+so a site's card (openvibe-shared `ov-find.js`) shows those words and draws each value as its type
+(`test/find-fields.test.js`).
 
 A profile is data (`server/search/find-profiles.js`): `{ about, kinds, fields, look? }`, checked at boot. Nothing in the
 code names a profile or a field: a field marked `owner` (a brand, a publisher, a shop) names whose own site settles a fact,
